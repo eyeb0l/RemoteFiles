@@ -115,7 +115,7 @@ This covers keys held by the device itself. Security keys such as a YubiKey (`sk
 - a handle that opens another key, or none;
 - deletion.
 
-The [Secure Enclave acceptance](../Tests/SecureEnclaveAcceptance/README.md) suite uses the real Secure Enclave. It signs in to the isolated OpenSSH fixture with a new key, checks that sshd accepted that key, and checks that export is refused. It then opens the key again from a new store and deletes it. A second test, which needs a person, checks that a key requiring confirmation asks once, before signing.
+The [Secure Enclave acceptance](../Tests/SecureEnclaveAcceptance/README.md) suite uses the real Secure Enclave. It signs in to the isolated OpenSSH fixture with a new key, checks that sshd accepted that key, and checks that export is refused. It then opens the key again from a new store and deletes it. A second test, which needs a person, checks that a key requiring confirmation asks once, before signing. Both passed on a Mac mini on 1 December 2026. The same night, on an iPhone 17 Pro, a Secure Enclave key generated in the app signed in to OpenSSH 10.2. Face ID was asked once per foreground session, as described above.
 
 ## Public keys and host trust
 
