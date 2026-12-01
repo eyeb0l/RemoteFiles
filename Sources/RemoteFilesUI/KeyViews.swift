@@ -28,7 +28,7 @@ struct KeyManagerView: View {
                         IdentityDetailsView(model: model, identity: identity)
                     } label: {
                         LocationRow(name: identity.name,
-                                    subtitle: "\(identity.algorithmName) · \(identity.requiresPassphrase ? "Passphrase protected" : "Device Keychain")",
+                                    subtitle: "\(identity.algorithmName) · \(identity.protectionSummary)",
                                     symbol: "key")
                     }
                 }
@@ -71,7 +71,18 @@ private struct IdentityDetailsView: View {
                 ShareLink(item: identity.publicKey) { Label("Share Public Key", systemImage: "square.and.arrow.up") }
                 Button("Install Public Key on Server", systemImage: "server.rack") { showInstallation = true }.disabled(model.demo)
             } header: { Text("Public identity") } footer: {
-                Text("Add this public key to the server account's ~/.ssh/authorized_keys file. The private key remains in this device's Keychain.")
+                Text("Add this public key to the server account's ~/.ssh/authorized_keys file. "
+                     + (identity.isHardwareBacked ? "The private key stays in this device's Secure Enclave." : "The private key remains in this device's Keychain."))
+            }
+            if let secureEnclave = identity.secureEnclave {
+                Section {
+                    LabeledContent("Stored in", value: "Secure Enclave")
+                    LabeledContent("Before use", value: secureEnclave.requiresUserPresence ? "Ask for \(BiometricUnlock.name ?? "Passcode")" : "Device unlocked")
+                } header: { Text("Protection") } footer: {
+                    Text("This key was created in this device's Secure Enclave and can't be exported, copied or backed up. "
+                         + "If this device is lost, replaced or erased, generate a new key and add it to your servers."
+                         + (secureEnclave.requiresUserPresence ? " \(BiometricUnlock.orPasscode) is asked for before the key is first used after RemoteFiles returns to the foreground." : ""))
+                }
             }
             if identity.requiresPassphrase, biometricUnlock || BiometricUnlock.name != nil {
                 Section {
@@ -93,11 +104,13 @@ private struct IdentityDetailsView: View {
                     Text("Choose another identity for these connections before deleting this key.")
                 }
             }
-            Section {
-                Button("Export Private Key", systemImage: "square.and.arrow.up") { showExport = true }
-                    .disabled(model.demo)
-            } footer: {
-                Text("Save a copy to Files for backup or use on another device. Anyone with an unencrypted private key can use this identity.")
+            if !identity.isHardwareBacked {
+                Section {
+                    Button("Export Private Key", systemImage: "square.and.arrow.up") { showExport = true }
+                        .disabled(model.demo)
+                } footer: {
+                    Text("Save a copy to Files for backup or use on another device. Anyone with an unencrypted private key can use this identity.")
+                }
             }
             Section {
                 Button("Delete Identity", role: .destructive) { confirmDeletion = true }.disabled(!connections.isEmpty)
@@ -154,6 +167,8 @@ private struct KeyCreationView: View {
     @State private var isWorking = false
     @State private var message: String?
     @State private var operation: Task<Void, Never>?
+    @State private var secureEnclave = false
+    @State private var requireUserPresence = true
 
     var body: some View {
         Form {
@@ -176,6 +191,22 @@ private struct KeyCreationView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
                 } header: { Text("OpenSSH private key") } footer: {
                     Text("Choose the private-key file, including extensionless files. Its passphrase is used only to unlock the key. Encrypted keys stay encrypted in Keychain.")
+                }
+            } else if model.identities.canGenerateSecureEnclaveKeys {
+                Section {
+                    Picker("Key type", selection: $secureEnclave) {
+                        Text("Ed25519").tag(false)
+                        Text("Secure Enclave").tag(true)
+                    }
+                    if secureEnclave {
+                        Toggle("Ask for \(BiometricUnlock.name ?? "Passcode") Before Use", isOn: $requireUserPresence)
+                    }
+                } footer: {
+                    Text(secureEnclave
+                         ? "An ECDSA P-256 key is created in this device's Secure Enclave. It can't be exported or backed up, so if this device is lost or erased you'll need a new key. "
+                            + (requireUserPresence ? "\(BiometricUnlock.orPasscode) is asked for before the key is first used after RemoteFiles returns to the foreground. " : "")
+                            + "After creating it, copy or share its public key to authorise access on the server."
+                         : "The private key is generated on this device and kept in Keychain, from where you can export it. After creating it, copy or share its public key to authorise access on the server.")
                 }
             } else {
                 Section {
@@ -242,7 +273,10 @@ private struct KeyCreationView: View {
         operation = Task {
             do {
                 let identity: IdentityMetadata
-                if mode == .generate {
+                if mode == .generate, secureEnclave {
+                    identity = try await model.identities.generateSecureEnclaveKey(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                                                   requiringUserPresence: requireUserPresence)
+                } else if mode == .generate {
                     identity = try await model.identities.generate(name: name.trimmingCharacters(in: .whitespacesAndNewlines))
                 } else {
                     identity = try await model.identities.importKey(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -374,6 +408,8 @@ enum BiometricUnlock {
         }
     }
     static func symbol(for name: String) -> String { name == "Touch ID" ? "touchid" : "faceid" }
+    /// What a Secure Enclave key that requires user presence accepts, as the start of a sentence.
+    static var orPasscode: String { name.map { "\($0) or the device passcode" } ?? "The device passcode" }
 }
 
 struct UnlockKeyView: View {

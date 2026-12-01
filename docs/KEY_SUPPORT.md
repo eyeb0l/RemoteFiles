@@ -1,12 +1,13 @@
 # SSH identity and server-key support
 
-RemoteFiles generates dedicated Ed25519 keys with Swift Crypto and imports single-key OpenSSH Ed25519, RSA and ECDSA private files. Private-key decryption uses Citadel; the app's small container-header reader only identifies formats and rejects unsupported configurations before decryption. File extensions are not used to identify keys.
+RemoteFiles generates dedicated Ed25519 keys with Swift Crypto, or ECDSA P-256 keys in the [Secure Enclave](#secure-enclave-keys), and imports single-key OpenSSH Ed25519, RSA and ECDSA private files. Private-key decryption uses Citadel; the app's small container-header reader only identifies formats and rejects unsupported configurations before decryption. File extensions are not used to identify keys.
 
 The implementation extends [Citadel's pinned OpenSSH parser](https://github.com/orlandos-nl/Citadel/blob/ae8562f895de06ccb86fdb1cbb65fd99c8976e12/Sources/Citadel/OpenSSHKey.swift). Its bcrypt restriction is a dependency limit, not a recommendation for choosing protection on existing keys.
 
 | Identity format | Preview behaviour |
 | --- | --- |
 | Generated Ed25519 | Supported; private seed stored only in Keychain |
+| Generated Secure Enclave ECDSA P-256 | Supported where the device has a Secure Enclave (not the Simulator); the private key never leaves it, and Keychain holds only its device-bound handle |
 | OpenSSH Ed25519, RSA 2048–8192 bits, ECDSA P-256/P-384/P-521, unencrypted (`none`) | Supported; original private representation stored only in Keychain |
 | Any supported OpenSSH key above, AES-256-CTR + bcrypt 1–31 rounds | Supported; includes ordinary `ssh-keygen` defaults in the tested matrix |
 | Any supported OpenSSH key above, AES-128-CTR + bcrypt 1–31 rounds | Supported |
@@ -92,6 +93,29 @@ Tests use a fake biometric store for the unlock rules, and the hosted iOS suite 
 - **`testSimulatedFaceIDReadsTheStoredKey`:** reads a stored item through a real Face ID prompt. The Simulator needs Face ID enrolled, and the host sends `com.apple.BiometricKit_Sim.pearl.match` via `xcrun simctl spawn … notifyutil -p`.
 - **`testCancellingFaceIDDismissesThePromptWithoutReading`:** same setup without sending a match; cancelling must close the prompt without reading the item.
 - **`testSimulatedEnrolmentChangeInvalidatesTheStoredKey`:** needs a physical device. The Simulator's biometric domain state does not change when enrolment is toggled, so it cannot show the invalidation. On a physical iPad a read before any change succeeded, and after an alternate appearance was added the read was refused even though Face ID matched ([18 November iPad session](REAL_SERVER_ACCEPTANCE.md#18-november-2026-ipad-session)).
+
+## Secure Enclave keys
+
+On a device with a Secure Enclave, **Settings → SSH Keys → Generate Key** offers a second key type, **Secure Enclave**. The key is an ECDSA P-256 key (`ecdsa-sha2-nistp256`), which every OpenSSH server accepts. It is created inside the Secure Enclave and is used there: the app sends data to be signed and gets back a signature. The private key can't be read, exported, copied or backed up, even by RemoteFiles. Keychain holds only an encrypted handle that this device's Secure Enclave alone can use, with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` like the other keys. Ed25519 stays the default, because the Secure Enclave doesn't support it and its keys can be exported.
+
+- **Asking before use:** on by default, and fixed when the key is created. RemoteFiles then asks for Face ID, Touch ID or the device passcode before the key is first used after it returns to the foreground. As with a passphrase or Face ID unlock, the key stays unlocked for that foreground session, and Disconnect or backgrounding locks it again. The prompt appears before the connection opens, and the confirmed authentication goes with the key, so signing never waits for a prompt on the network thread. Without this option, the key works whenever the device is unlocked, like a generated Ed25519 key.
+- **What can't be done:** **Export Private Key** isn't offered, and Face ID unlock doesn't apply, because there is no passphrase. A new device, or this one after it is erased, can't use the key. Generate a key there and add its public key to the server; the old one keeps working on this device until it is deleted.
+- **Where it isn't available:** the Simulator, and devices without a Secure Enclave, show only Ed25519. A Secure Enclave key whose handle can't be opened, for example one restored to another device, fails with a message saying to generate a new key.
+
+This covers keys held by the device itself. Security keys such as a YubiKey (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`) are still not supported.
+
+`SecureEnclaveIdentityTests` checks the store's handling with a software stand-in, because the Simulator and the CI machines have no Secure Enclave. It covers:
+
+- the metadata saved, and metadata saved before these keys existed;
+- one confirmation per session, again after the session ends, and none without the option;
+- a refused confirmation, or a missing passcode, unlocking nothing;
+- ending the session while the prompt shows;
+- refusing export and a biometric copy;
+- no Secure Enclave at all;
+- a handle that opens another key, or none;
+- deletion.
+
+The [Secure Enclave acceptance](../Tests/SecureEnclaveAcceptance/README.md) suite uses the real Secure Enclave. It signs in to the isolated OpenSSH fixture with a new key, checks that sshd accepted that key, and checks that export is refused. It then opens the key again from a new store and deletes it. A second test, which needs a person, checks that a key requiring confirmation asks once, before signing. Both passed on a Mac mini on 1 December 2026. The same night, on an iPhone 17 Pro, a Secure Enclave key generated in the app signed in to OpenSSH 10.2. Face ID was asked once per foreground session, as described above.
 
 ## Public keys and host trust
 

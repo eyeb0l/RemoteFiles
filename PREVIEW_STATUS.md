@@ -2,6 +2,21 @@
 
 This is a dated record of feature work and validation, not a live test dashboard. Each result applies to the build, environment and date described with it; an installation or Simulator pass does not establish later physical-device acceptance. For current behavior, start with the [documentation index](docs/README.md). For checks still to perform, see [manual acceptance](docs/MANUAL_ACCEPTANCE.md) and the [roadmap](ROADMAP.md).
 
+**1 December 2026: Secure Enclave keys.**
+
+**Generate Key** offers an ECDSA P-256 key created in the device's Secure Enclave, which can't be exported. By default it asks for Face ID, Touch ID or the passcode before its first use in each foreground session. See [Secure Enclave keys](docs/KEY_SUPPORT.md#secure-enclave-keys).
+
+Built and tested on the Mac mini (macOS 27.2). `SecureEnclaveIdentityTests` (12, with a software stand-in) passed five times in a row with `IdentityTests` and `IdentitySelectiveClearTests`. 123 transport and identity tests passed against the OpenSSH fixture, none skipped. [Secure Enclave acceptance](Tests/SecureEnclaveAcceptance/README.md) ran `testSecureEnclaveKeySignsInToOpenSSHAndNeverLeavesTheDevice` on the mini's real Secure Enclave. It created a key, sshd logged accepting it, and export was refused; the key reopened from its handle and was deleted. The Mac's screen was locked, so the key used "after first unlock" instead of the app's "when unlocked". `RemoteFilesUI` built for iOS.
+
+Later that night, with Iris at the Mac, both acceptance tests passed with the app's "when unlocked" class, including the user-presence test. She confirmed once, and signing then used that confirmation without asking again.
+
+On her iPhone 17 Pro, Iris used a signed Release build of this branch merged with the two post-quantum key-exchange branches. She generated a Secure Enclave key asking for Face ID, and its page showed it stored in the Secure Enclave with no export. She signed in to two disposable OpenSSH 10.2 servers on a Linux host:
+- Face ID was asked once for the first connection, not for the second, and once again after the app came back from the background.
+- The servers logged accepting the key (`ECDSA SHA256:LV5WXczLbc8so2rRq/qP/UhEBGxiBnL9dH9la4MPuMY`) for every signed-in session.
+- The key exchange was `mlkem768x25519-sha256` on the default server and `sntrup761x25519-sha512` on the one limited to it.
+
+The Simulator lanes can't show the new controls, because the Simulator has no Secure Enclave and offers only Ed25519.
+
 **1 December 2026: post-quantum key exchange.**
 
 Every connection now offers `mlkem768x25519-sha256`, the ML-KEM-768 and X25519 hybrid that OpenSSH has preferred since 10.0, ahead of the classical exchanges, which remain for servers without it. See [key exchange](docs/KEY_SUPPORT.md#key-exchange).
