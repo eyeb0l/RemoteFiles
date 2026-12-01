@@ -469,6 +469,9 @@ struct TransferDestinationPicker: View {
             } header: { Text("Choose a server, then a folder") }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color(uiColor: .systemBackground))
+        .presentationBackground(Color(uiColor: .systemBackground))
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
@@ -512,6 +515,8 @@ private struct TransferDestinationFolder: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(Color(uiColor: .systemBackground))
                 .safeAreaInset(edge: .bottom) {
                     VStack(spacing: 6) {
                         if holdsSource {
@@ -534,6 +539,7 @@ private struct TransferDestinationFolder: View {
                 actions: { Button("Try Again") { attempt += 1 }.buttonStyle(.bordered) }
             } else { LoadingPlaceholder(label: "Connecting and opening folder…") }
         }
+        .presentationBackground(Color(uiColor: .systemBackground))
         .navigationTitle(RemotePath.displayName(RemotePath.name(of: path)))
         .navigationSubtitle(profile.name)
         .navigationBarTitleDisplayMode(.inline)
