@@ -13,7 +13,8 @@ from urllib.parse import quote
 REPOSITORY_ONLY = ("docs/*", "README.md", "AGENTS.md", "ROADMAP.md", "PREVIEW_STATUS.md",
                    "LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", ".gitignore",
                    "Vendor/*/UPSTREAM.md", "Tests/LinuxSearchAcceptance/README.md",
-                   "Tests/ServerCompatibilityAcceptance/README.md", "design/*",
+                   "Tests/ServerCompatibilityAcceptance/README.md", "Tests/DeviceAcceptance/README.md",
+                   "Tests/NetworkFaultAcceptance/README.md", "Tests/SecureEnclaveAcceptance/README.md", "design/*",
                    # Runs only in Xcode Cloud; scripts/test_testflight_release.py covers it in Repository checks.
                    "ci_scripts/*")
 # A change to the workflow, the runner or its launchers must prove every lane.
@@ -30,7 +31,8 @@ UI = ("Tests/RemoteFilesUITests/*", "App/*", "Package.swift", "Package.resolved"
 # Covered by the hosted core and macOS lanes, or not executed by CI at all.
 QUICK_ONLY = ("Sources/*", "Tests/RemoteFilesCoreTests/*", "RemoteFiles.xcodeproj/*",
               "Tests/SmallFeatureFixtures/*", "Tests/ImageOpenFixtures/*", "Tests/ReadingAnchorFixtures/*",
-              "Tests/LinuxSearchAcceptance/*", "Tests/ServerCompatibilityAcceptance/*")
+              "Tests/LinuxSearchAcceptance/*", "Tests/ServerCompatibilityAcceptance/*", "Tests/DeviceAcceptance/*",
+              "Tests/NetworkFaultAcceptance/*", "Tests/SecureEnclaveAcceptance/*")
 LANES = ("ui", "voiceover", "release")
 CI_WORKFLOW = ".github/workflows/ci.yml"
 # The jobs that prove each lane. A push to main skips a lane when a pull request run already

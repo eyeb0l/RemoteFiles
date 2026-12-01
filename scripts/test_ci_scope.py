@@ -72,11 +72,16 @@ class CIScopeTests(unittest.TestCase):
 
     def test_opt_in_server_acceptance_suites_never_select_acceptance_lanes(self):
         # Their launchers copy them into isolated snapshots; no CI target compiles them.
-        for readme in ("Tests/LinuxSearchAcceptance/README.md", "Tests/ServerCompatibilityAcceptance/README.md"):
+        for readme in ("Tests/LinuxSearchAcceptance/README.md", "Tests/ServerCompatibilityAcceptance/README.md",
+                       "Tests/DeviceAcceptance/README.md", "Tests/NetworkFaultAcceptance/README.md",
+                       "Tests/SecureEnclaveAcceptance/README.md"):
             with self.subTest(path=readme):
                 self.assertEqual(lanes(classify([readme])), NOTHING)
         for path in ("Tests/LinuxSearchAcceptance/LinuxServerSearchAcceptanceTests.swift",
-                     "Tests/ServerCompatibilityAcceptance/ServerCompatibilityTests.swift"):
+                     "Tests/ServerCompatibilityAcceptance/ServerCompatibilityTests.swift",
+                     "Tests/DeviceAcceptance/DeviceChannelAcceptanceTests.swift", "Tests/DeviceAcceptance/fault-gate.sh",
+                     "Tests/NetworkFaultAcceptance/NetworkFaultAcceptanceTests.swift", "Tests/NetworkFaultAcceptance/fault.sh",
+                     "Tests/SecureEnclaveAcceptance/SecureEnclaveAcceptanceTests.swift"):
             with self.subTest(path=path):
                 result = classify([path])
                 self.assertEqual(lanes(result), QUICK_ONLY)
