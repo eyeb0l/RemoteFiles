@@ -128,6 +128,10 @@ public struct SSHClientSettings: Sendable {
     /// Called on the event loop as soon as the socket exists, before SSH negotiation.
     /// RemoteFiles uses this to close the underlying socket on cancellation.
     public var onChannelCreated: (@Sendable (Channel) -> Void)?
+    /// Called on the event loop with the name of each key exchange agreed with the server.
+    public var onKeyExchangeAgreed: (@Sendable (String) -> Void)?
+    /// Offer only post-quantum hybrid key exchanges, so a server without one is refused.
+    public var requiresPostQuantumKeyExchange = false
 
     public init(
         host: String,
@@ -197,6 +201,8 @@ final class SSHClientSession: Sendable {
         )
         
         settings.algorithms.apply(to: &clientConfiguration)
+        if settings.requiresPostQuantumKeyExchange { clientConfiguration.requirePostQuantumKeyExchange() }
+        clientConfiguration.keyExchangeAgreed = settings.onKeyExchangeAgreed
         
         for option in settings.protocolOptions {
             option.apply(to: &clientConfiguration)
@@ -232,6 +238,8 @@ final class SSHClientSession: Sendable {
         )
         
         settings.algorithms.apply(to: &clientConfiguration)
+        if settings.requiresPostQuantumKeyExchange { clientConfiguration.requirePostQuantumKeyExchange() }
+        clientConfiguration.keyExchangeAgreed = settings.onKeyExchangeAgreed
         
         for option in settings.protocolOptions {
             option.apply(to: &clientConfiguration)

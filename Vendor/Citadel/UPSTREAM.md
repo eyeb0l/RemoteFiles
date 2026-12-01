@@ -148,6 +148,9 @@ change was needed.
 `SSHAuthenticationMethod.privateKey(username:privateKey:)` offers any `NIOSSHPrivateKey`; RemoteFiles uses it
 for Secure Enclave P-256 identities, which NIOSSH signs with directly. It shares the private initialiser that
 `rsaSHA2` uses, so the offer and its failures behave as for the other keys.
+`SSHClientSettings` gains `onKeyExchangeAgreed` and `requiresPostQuantumKeyExchange`, which both client
+configuration paths (`connect` and `addHandlers`, used for jump hosts) pass to NIOSSH's local
+`keyExchangeAgreed` and `requirePostQuantumKeyExchange()` after applying `algorithms`.
 Generated Ed25519 identities, cipher/KDF limits and host-key defaults are unchanged.
 Runtime `ssh-keygen` import/fingerprint tests and independent OpenSSH authentication
 cover every supported curve, encrypted/unencrypted originals and RSA SHA-2 fallback.

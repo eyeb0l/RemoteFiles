@@ -1011,6 +1011,11 @@ final class AppModel {
         await disconnect()
         isDisconnecting = false
     }
+    /// The key exchange of this server's open connection; nil when it isn't connected, and in Demo.
+    func keyExchange(of connectionID: UUID) async -> ConnectionKeyExchange? {
+        await (searchService as? any KeyExchangeReporting)?.keyExchange(of: connectionID)
+    }
+
     /// Disconnects one server and leaves the others connected, each where it was. With no other server
     /// connected this is Disconnect as it has always been: everything closes, transfers stop and keys lock.
     func disconnect(_ profile: ConnectionProfile) async {

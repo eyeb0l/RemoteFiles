@@ -9,6 +9,9 @@ import Foundation
 import NIOCore
 import NIOFoundationCompat
 
+/// Marks key exchanges that resist a quantum computer, for `SSHClientConfiguration.requirePostQuantumKeyExchange()`.
+protocol PostQuantumKeyExchange {}
+
 /// A post-quantum key encapsulation mechanism paired with X25519 in an SSH hybrid key exchange.
 protocol HybridKEM {
     /// The exchange's hash: of the two secrets, of the exchange hash's inputs and in key derivation.
@@ -126,6 +129,8 @@ struct HybridKeyExchange<KEM: HybridKEM>: NIOSSHKeyExchangeAlgorithmProtocol {
         return KeyExchangeResult(sessionID: result.sessionID, keys: result.keys)
     }
 }
+
+extension HybridKeyExchange: PostQuantumKeyExchange {}
 
 extension HybridKeyExchange {
     struct Result {

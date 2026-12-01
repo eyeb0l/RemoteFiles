@@ -25,6 +25,7 @@ struct ConnectionEditor: View {
     @State private var installWhenSaving = false
     @State private var installation: ConnectionKeySetup?
     @State private var advancedExpanded = false
+    @State private var requirePostQuantum = false
 
     private struct ConnectionKeySetup: Identifiable {
         let profile: ConnectionProfile
@@ -42,7 +43,8 @@ struct ConnectionEditor: View {
         return ConnectionProfile(id: existing?.id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                                  host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: targetPort,
                                  username: username.trimmingCharacters(in: .whitespacesAndNewlines), identityID: identityID,
-                                 startingDirectory: directory, usesTailscale: tailscale, jumpHost: hop)
+                                 startingDirectory: directory, usesTailscale: tailscale, jumpHost: hop,
+                                 requiresPostQuantumKeyExchange: requirePostQuantum)
     }
     private var valid: Bool {
         guard let connection else { return false }
@@ -101,6 +103,11 @@ struct ConnectionEditor: View {
                         }
                     }
                     if existing != nil { Button("Reset Trusted Host Key", role: .destructive) { resetTrust = true } }
+                    Toggle("Require Post-Quantum Key Exchange", isOn: $requirePostQuantum)
+                    Text(requirePostQuantum
+                         ? "Connects only if the server\(useJumpHost ? " and the jump host" : "") offer a post-quantum key exchange, as OpenSSH 8.5 and later do, so a recording of the connection can't be decrypted later by a quantum computer. Other servers are refused."
+                         : "RemoteFiles always prefers a post-quantum key exchange and uses a classical one only when the server has none. Turn this on to refuse such servers instead.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             Section {
@@ -148,8 +155,9 @@ struct ConnectionEditor: View {
                     jumpUsername = jump.username; jumpIdentityID = jump.identityID
                 }
                 port = String(existing.port); directory = existing.startingDirectory; tailscale = existing.usesTailscale; identityID = existing.identityID
+                requirePostQuantum = existing.requiresPostQuantumKeyExchange
                 // Anything set here shouldn't be hidden from whoever is editing it.
-                advancedExpanded = existing.port != 22 || existing.jumpHost != nil
+                advancedExpanded = existing.port != 22 || existing.jumpHost != nil || existing.requiresPostQuantumKeyExchange
             }
             if identityID == nil { identityID = model.metadata.identities.first?.id }
             if jumpIdentityID == nil { jumpIdentityID = identityID }

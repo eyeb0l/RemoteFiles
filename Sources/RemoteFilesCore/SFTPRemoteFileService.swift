@@ -10,7 +10,7 @@ import NIOSSH
 /// Everything but `uploadFile` and `removePartialUpload` only reads. The SSH connection is reused, and
 /// listings, metadata and document reads share one SFTP channel per session. Streaming downloads and
 /// uploads own a child channel, so cancelling one also releases all of its remote file handles.
-public actor SFTPRemoteFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, ResumableManagedDownloading, HostKeyAttesting {
+public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, ResumableManagedDownloading, HostKeyAttesting {
     private let identityStore: IdentityStore
     private let trustStore: HostTrustStore
     private let metadataStore: MetadataStore
@@ -827,6 +827,12 @@ public actor SFTPRemoteFileService: RemoteFileService, ProgressiveFolderListing,
         }
     }
 
+    /// The key exchange of the open connection, if it is the one for `connectionID`.
+    public func keyExchange(of connectionID: UUID) -> ConnectionKeyExchange? {
+        guard let active, active.profile.id == connectionID else { return nil }
+        return active.keyExchange
+    }
+
     public func disconnect() async {
         closeTransport()
         await identityStore.clearSession()
@@ -892,6 +898,7 @@ public actor SFTPRemoteFileService: RemoteFileService, ProgressiveFolderListing,
         let timeout = timeoutSeconds
         let started = Date()
         let destinationKey = VerifiedHostKey(), jumpHostKey = profile.jumpHost == nil ? nil : VerifiedHostKey()
+        let destinationExchange = AgreedKeyExchange(), jumpExchange = profile.jumpHost == nil ? nil : AgreedKeyExchange()
         let task = Task<LiveSession, Error> {
             // Unlock both keys before opening sockets. Each error carries the identity needing UI.
             func key(_ id: UUID) async throws -> IdentityPrivateKey {
@@ -904,7 +911,7 @@ public actor SFTPRemoteFileService: RemoteFileService, ProgressiveFolderListing,
             let privateKey = try await key(profile.identityID)
             return try await Self.deadline(seconds: timeout, close: { control.close() }) {
                 func settings(host: String, port: Int, username: String, key: IdentityPrivateKey, trusted: HostEndpoint,
-                              verified: VerifiedHostKey?) -> SSHClientSettings {
+                              verified: VerifiedHostKey?, exchange: AgreedKeyExchange?) -> SSHClientSettings {
                     var value = SSHClientSettings(
                         host: host, port: port,
                         authenticationMethod: { key.authentication(username: username) },
@@ -914,18 +921,21 @@ public actor SFTPRemoteFileService: RemoteFileService, ProgressiveFolderListing,
                     // NIOSSH also uses this as its receive window, which has to hold a full transfer window.
                     value.protocolOptions = [.maximumPacketSize(1 << 23)]
                     value.onChannelCreated = { control.install($0) }
+                    value.onKeyExchangeAgreed = { exchange?.record($0) }
+                    value.requiresPostQuantumKeyExchange = profile.requiresPostQuantumKeyExchange
                     return value
                 }
                 do {
                     try Task.checkCancellation()
                     // Trusted as the server behind this jump host, not as that address reached directly.
                     let destination = settings(host: profile.host, port: profile.port, username: profile.username, key: privateKey,
-                                               trusted: .destination(of: profile), verified: destinationKey)
+                                               trusted: .destination(of: profile), verified: destinationKey, exchange: destinationExchange)
                     let client: SSHClient
                     var bastion: SSHClient?
                     if let hop = profile.jumpHost, let jumpKey {
                         let jump = try await SSHClient.connect(to: settings(host: hop.host, port: hop.port, username: hop.username, key: jumpKey,
-                                                                            trusted: HostEndpoint(host: hop.host, port: hop.port), verified: jumpHostKey))
+                                                                            trusted: HostEndpoint(host: hop.host, port: hop.port), verified: jumpHostKey,
+                                                                            exchange: jumpExchange))
                         bastion = jump
                         try Task.checkCancellation()
                         client = try await jump.jump(to: destination)
@@ -933,8 +943,15 @@ public actor SFTPRemoteFileService: RemoteFileService, ProgressiveFolderListing,
                         client = try await SSHClient.connect(to: destination)
                     }
                     try Task.checkCancellation()
+                    // The offer already excludes classical exchanges; this holds even if an implementation slipped in.
+                    let hops = [destinationExchange] + (jumpExchange.map { [$0] } ?? [])
+                    if profile.requiresPostQuantumKeyExchange,
+                       !hops.allSatisfy({ $0.value.map(KeyExchangeAlgorithm.isPostQuantum) ?? false }) {
+                        throw RemoteFileError.unavailable(Self.noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
+                    }
                     return LiveSession(profile: profile, client: client, control: control, bastion: bastion,
-                                       destinationKey: destinationKey, jumpHostKey: jumpHostKey)
+                                       destinationKey: destinationKey, jumpHostKey: jumpHostKey,
+                                       destinationExchange: destinationExchange, jumpExchange: jumpExchange)
                 } catch {
                     control.close()
                     throw error
@@ -981,6 +998,9 @@ public actor SFTPRemoteFileService: RemoteFileService, ProgressiveFolderListing,
             return RemoteFileError.unavailable("The jump host couldn't reach the destination. Check its hostname and port, and that the jump host permits TCP forwarding to it.")
         }
         if let sshError = error as? NIOSSHError, sshError.type == .keyExchangeNegotiationFailure {
+            if profile.requiresPostQuantumKeyExchange, sshError.isMissingCommonKeyExchangeAlgorithm {
+                return RemoteFileError.unavailable(noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
+            }
             return RemoteFileError.unavailable(noCommonAlgorithms(jumpHost: profile.jumpHost != nil))
         }
         if error is NIOConnectionError {
@@ -992,6 +1012,13 @@ public actor SFTPRemoteFileService: RemoteFileService, ProgressiveFolderListing,
     /// The SSH stack reports every key-exchange, host-key, cipher and MAC mismatch as the same error, without
     /// saying which list failed, so the message names everything the app needs rather than guessing. A missing
     /// AES-GCM cipher (stock Dropbear offers none) is the common case. No weaker algorithm is enabled as a fallback.
+    /// A connection that requires a post-quantum key exchange, refused by a server, or jump host, without one.
+    nonisolated static func noPostQuantumKeyExchange(jumpHost: Bool) -> String {
+        "This connection requires a post-quantum key exchange, and this server\(jumpHost ? " or its jump host" : "") offers none. "
+            + "RemoteFiles supports mlkem768x25519-sha256 (OpenSSH 9.9 or later) and sntrup761x25519-sha512 (OpenSSH 8.5 or later). "
+            + "Update the server, or turn off Require Post-Quantum Key Exchange in the connection's Advanced settings."
+    }
+
     nonisolated static func noCommonAlgorithms(jumpHost: Bool) -> String {
         "RemoteFiles and this server\(jumpHost ? " or its jump host" : "") have no secure connection method in common, so it can't connect. "
             + "RemoteFiles needs AES-GCM encryption (aes128-gcm@openssh.com or aes256-gcm@openssh.com), "
@@ -2374,6 +2401,15 @@ private final class LiveSession: @unchecked Sendable {
     /// What the trust store accepted while this connection was set up.
     let destinationKey: VerifiedHostKey
     let jumpHostKey: VerifiedHostKey?
+    /// What each hop's key exchange agreed while this connection was set up, and at any re-key since.
+    let destinationExchange: AgreedKeyExchange
+    let jumpExchange: AgreedKeyExchange?
+    var keyExchange: ConnectionKeyExchange? {
+        guard let destination = destinationExchange.value else { return nil }
+        guard let jumpExchange else { return ConnectionKeyExchange(destination: destination) }
+        guard let jump = jumpExchange.value else { return nil }
+        return ConnectionKeyExchange(destination: destination, jumpHost: jump)
+    }
     /// The keys this connection's bytes come through, or nil if either was not recorded.
     var hostKeys: ServerHostKeys? {
         guard let destination = destinationKey.value else { return nil }
@@ -2382,7 +2418,9 @@ private final class LiveSession: @unchecked Sendable {
         return ServerHostKeys(destination: destination, jumpHost: jump)
     }
     init(profile: ConnectionProfile, client: SSHClient, control: SocketControl, bastion: SSHClient? = nil,
-         destinationKey: VerifiedHostKey, jumpHostKey: VerifiedHostKey?) {
+         destinationKey: VerifiedHostKey, jumpHostKey: VerifiedHostKey?,
+         destinationExchange: AgreedKeyExchange = AgreedKeyExchange(), jumpExchange: AgreedKeyExchange? = nil) {
+        self.destinationExchange = destinationExchange; self.jumpExchange = jumpExchange
         self.profile = profile; self.client = client; self.control = control; self.bastion = bastion
         self.destinationKey = destinationKey; self.jumpHostKey = jumpHostKey
     }

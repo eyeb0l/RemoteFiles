@@ -12,6 +12,9 @@ public struct PublicKeyInstallationRequest: Identifiable, Hashable, Sendable {
     public let identityName: String
     public let publicKey: String
     public let fingerprint: String
+    /// Set from a connection that requires a post-quantum key exchange; the password is then only ever sent
+    /// over one.
+    public var requiresPostQuantumKeyExchange = false
     public var id: String { account + ":" + publicKey }
     public var account: String { "\(username)@\(host):\(port)" }
 
@@ -53,7 +56,7 @@ public struct PublicKeyInstallationRequest: Identifiable, Hashable, Sendable {
 public enum PublicKeyInstallationResult: String, Sendable { case installed, alreadyInstalled }
 public enum PublicKeyInstallationError: LocalizedError, Sendable {
     case invalidTarget, invalidPublicKey, busy, passwordRequired, passwordUnavailable, authenticationFailed
-    case unsafeDestination, uncertainOutcome
+    case unsafeDestination, uncertainOutcome, noPostQuantumKeyExchange
     public var errorDescription: String? {
         switch self {
         case .invalidTarget: return "Enter a valid server address, account username and SSH port."
@@ -63,6 +66,7 @@ public enum PublicKeyInstallationError: LocalizedError, Sendable {
         case .passwordUnavailable: return "This server does not offer SSH password authentication. Install the public key manually or choose a server that already supports password login."
         case .authenticationFailed: return "Password login failed. Check the account and password, then try again."
         case .unsafeDestination: return "The server’s SSH directory or authorized_keys file is not safe to update. No existing keys were removed. Check it on the server."
+        case .noPostQuantumKeyExchange: return "This connection requires a post-quantum key exchange, and this server offers none, so the password wasn't sent. Update the server, or turn off Require Post-Quantum Key Exchange in the connection's Advanced settings."
         case .uncertainOutcome: return "Installation could not be confirmed. The key may have been added. Retry to check safely; existing keys are preserved and duplicates are not added."
         }
     }
@@ -97,6 +101,8 @@ public actor SSHPublicKeyInstaller: PublicKeyInstalling {
                     hostKeyValidator: .custom(TrustValidator(store: trust, endpoint: .init(host: request.host, port: request.port))))
                 settings.connectTimeout = .seconds(Int64(timeout))
                 settings.onChannelCreated = { control.install($0) }
+                // Only post-quantum exchanges are offered, so none other can be agreed before the password is sent.
+                settings.requiresPostQuantumKeyExchange = request.requiresPostQuantumKeyExchange
                 let client = try await SSHClient.connect(to: settings)
                 guard authentication.hasOfferedPassword else { throw SSHClientError.unsupportedPasswordAuthentication }
                 try Task.checkCancellation()
@@ -111,6 +117,9 @@ public actor SSHPublicKeyInstaller: PublicKeyInstalling {
         } catch {
             if Task.isCancelled || control.isCancelled && active?.0 != token { throw CancellationError() }
             if error is HostTrustError { throw error }
+            if request.requiresPostQuantumKeyExchange, (error as? NIOSSHError)?.isMissingCommonKeyExchangeAlgorithm == true {
+                throw PublicKeyInstallationError.noPostQuantumKeyExchange
+            }
             if let auth = error as? SSHClientError {
                 switch auth {
                 case .unsupportedPasswordAuthentication: throw PublicKeyInstallationError.passwordUnavailable

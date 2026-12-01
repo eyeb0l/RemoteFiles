@@ -87,6 +87,10 @@ extension NIOSSHError {
 
     internal static let keyExchangeNegotiationFailure = NIOSSHError(type: .keyExchangeNegotiationFailure, diagnostics: nil)
 
+    /// Local addition: a negotiation failure because the peers offer no key exchange algorithm in common.
+    internal static let noCommonKeyExchangeAlgorithm = NIOSSHError(type: .keyExchangeNegotiationFailure,
+                                                                   diagnostics: "no key exchange algorithm in common")
+
     @inline(never)
     internal static func unsupportedVersion(_ version: String) -> NIOSSHError {
         NIOSSHError(type: .unsupportedVersion, diagnostics: "Version \(version) offered by the remote peer is not supported")
@@ -143,6 +147,14 @@ extension NIOSSHError {
 }
 
 // MARK: - NIOSSHError CustomStringConvertible conformance.
+
+extension NIOSSHError {
+    /// Local addition: whether negotiation failed because the peers offer no key exchange algorithm in common,
+    /// rather than no host key, cipher or MAC.
+    public var isMissingCommonKeyExchangeAlgorithm: Bool {
+        self.type == .keyExchangeNegotiationFailure && self.diagnostics == Self.noCommonKeyExchangeAlgorithm.diagnostics
+    }
+}
 
 extension NIOSSHError: CustomStringConvertible {
     public var description: String {

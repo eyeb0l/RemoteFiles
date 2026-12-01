@@ -2,6 +2,17 @@
 
 This is a dated record of feature work and validation, not a live test dashboard. Each result applies to the build, environment and date described with it; an installation or Simulator pass does not establish later physical-device acceptance. For current behavior, start with the [documentation index](docs/README.md). For checks still to perform, see [manual acceptance](docs/MANUAL_ACCEPTANCE.md) and the [roadmap](ROADMAP.md).
 
+**1 December 2026: seeing and requiring a post-quantum key exchange.**
+
+A folder's actions menu has **Connection Details**, which shows whether the open connection's key exchange is post-quantum, for the server and any jump host. **Require Post-Quantum Key Exchange**, under **Advanced** in the connection form, refuses servers without one. See [seeing and requiring it](docs/KEY_SUPPORT.md#seeing-and-requiring-it).
+
+Built and tested on the Mac mini (macOS 27.2, OpenSSH 10.5p1).
+- **New and affected tests:** 31 passed with `scripts/test-openssh.sh swift test`. These include `ConnectionKeyExchangeTests` (3), `OfferedAlgorithmsTests` (3) and the key-exchange fixture tests. In each fixture test the reported key exchange matched the one sshd logged.
+- **With the requirement:** a classical-only server was refused with the post-quantum message and saw no sign-in, and either hybrid connected. A missing cipher still got the general message, key installation never reached a classical-only server, and a jump-host connection reported both hops.
+- **Wider regression:** 161 transport and identity tests passed, none skipped.
+- **Builds:** `RemoteFilesUI` built for iOS.
+- **Not run:** the new screen and toggle on a device or in the Simulator, and the Simulator lanes.
+
 **1 December 2026: Secure Enclave keys.**
 
 **Generate Key** offers an ECDSA P-256 key created in the device's Secure Enclave, which can't be exported. By default it asks for Face ID, Touch ID or the passcode before its first use in each foreground session. See [Secure Enclave keys](docs/KEY_SUPPORT.md#secure-enclave-keys).

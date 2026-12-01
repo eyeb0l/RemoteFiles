@@ -182,6 +182,7 @@ struct FolderView: View {
     @State private var searchOptions = SearchQueryOptions()
     @State private var extraction = SearchExtractionOptions()
     @State private var showingSearchIndex = false
+    @State private var showingConnectionDetails = false
     @State private var searchPresented = false
     @FocusState private var searchFocused: Bool
     /// The row a hardware keyboard's arrow keys have selected; Return opens it.
@@ -308,6 +309,7 @@ struct FolderView: View {
                         }
                     }
                     Section {
+                        Button("Connection Details", systemImage: "lock.shield") { showingConnectionDetails = true }
                         Button("Disconnect", systemImage: "network.slash") { Task { await model.disconnect(profile) } }
                     }
                 } label: { Label("Folder actions", systemImage: "ellipsis") }
@@ -315,6 +317,9 @@ struct FolderView: View {
         }
         .task(id: ReloadWork(foreground: model.isForeground, session: model.sessionRevision, refresh: refreshID,
                              changes: model.folderChangeCount(profile.id, path: path))) { await reloadIfNeeded() }
+        .sheet(isPresented: $showingConnectionDetails) {
+            NavigationStack { ConnectionDetailsView(model: model, profile: profile) }
+        }
         .sheet(isPresented: $choosingUploads) {
             UploadFilePicker { beginUpload($0) }.ignoresSafeArea().coversKeyboardCommands()
         }
