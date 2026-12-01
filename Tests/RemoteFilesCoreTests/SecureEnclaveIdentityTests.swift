@@ -121,6 +121,40 @@ final class SecureEnclaveIdentityTests: XCTestCase {
         XCTAssertEqual(enclave.prompts, 1)
     }
 
+    /// A confirmation begun before the session ended never unlocks the key in the next one, even for an unlock
+    /// that starts while it is still showing.
+    func testConfirmationFromAnEndedSessionIsNotShared() async throws {
+        let enclave = SoftwareSecureEnclave()
+        let store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: nil, secureEnclave: enclave)
+        let identity = try await store.generateSecureEnclaveKey(name: "Enclave", requiringUserPresence: true)
+        enclave.answer = .wait
+        let before = Task { try await store.unlock(identity) }
+        try await enclave.waitForPrompt()
+        await store.clearSession()
+        let after = Task { try await store.unlock(identity) }
+        try await enclave.waitForPrompt(count: 2)
+        enclave.release()
+        await assertThrows(IdentityError.sessionEnded) { _ = try await before.value }
+        _ = try await after.value
+        XCTAssertEqual(enclave.prompts, 2, "The unlock in the new session asked for itself")
+    }
+
+    /// Locking one key while it is being confirmed, as when its last connection is removed, ends that confirmation.
+    func testSelectiveClearEndsThatKeysConfirmation() async throws {
+        let enclave = SoftwareSecureEnclave()
+        let store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: nil, secureEnclave: enclave)
+        let identity = try await store.generateSecureEnclaveKey(name: "Enclave", requiringUserPresence: true)
+        enclave.answer = .wait
+        let unlocking = Task { try await store.unlock(identity) }
+        try await enclave.waitForPrompt()
+        await store.clearSession(keeping: [])
+        enclave.release()
+        await assertThrows(IdentityError.sessionEnded) { _ = try await unlocking.value }
+        enclave.answer = .confirmed
+        _ = try await store.unlock(identity)
+        XCTAssertEqual(enclave.prompts, 2)
+    }
+
     /// Cancelling the connection that asked dismisses its prompt; one that was waiting then asks itself.
     func testCancellingTheAskingUnlockLetsAWaitingOneAsk() async throws {
         let enclave = SoftwareSecureEnclave()
@@ -201,7 +235,7 @@ final class SoftwareSecureEnclave: SecureEnclaveKeyStore, @unchecked Sendable {
     private var keys: [Data: P256.Signing.PrivateKey] = [:]
     private var _isAvailable = true, _answer = Answer.confirmed
     private var _prompts = 0, _opened = 0, _reasons: [String] = [], _handles: [Data] = []
-    private var waiting: CheckedContinuation<Void, Never>?
+    private var waiting: [CheckedContinuation<Void, Never>] = []
     struct NoPrompt: Error {}
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
@@ -229,7 +263,7 @@ final class SoftwareSecureEnclave: SecureEnclaveKeyStore, @unchecked Sendable {
             case .declined: throw IdentityError.hardwareKeyDeclined
             case .passcodeNotSet: throw IdentityError.hardwareKeyNeedsPasscode
             case .wait:
-                await withCheckedContinuation { continuation in locked { waiting = continuation } }
+                await withCheckedContinuation { continuation in locked { waiting.append(continuation) } }
                 try Task.checkCancellation() // As a cancelled prompt is dismissed unanswered.
             }
         }
@@ -238,16 +272,17 @@ final class SoftwareSecureEnclave: SecureEnclaveKeyStore, @unchecked Sendable {
         return .p256(key)
     }
 
-    /// Returns once a confirmation is waiting for `release()`.
-    func waitForPrompt() async throws {
+    /// Returns once `count` confirmations are waiting for `release()`.
+    func waitForPrompt(count: Int = 1) async throws {
         let deadline = ContinuousClock.now + .seconds(60)
-        while locked({ waiting == nil }) {
+        while locked({ waiting.count < count }) {
             guard ContinuousClock.now < deadline else { throw NoPrompt() }
             try await Task.sleep(for: .milliseconds(5))
         }
     }
 
-    func release() { locked { () -> CheckedContinuation<Void, Never>? in defer { waiting = nil }; return waiting }?.resume() }
+    /// Answers every waiting confirmation.
+    func release() { locked { () -> [CheckedContinuation<Void, Never>] in defer { waiting = [] }; return waiting }.forEach { $0.resume() } }
     func replaceKeys() { locked { for handle in keys.keys { keys[handle] = P256.Signing.PrivateKey() } } }
     func forgetKeys() { locked { keys.removeAll() } }
 }

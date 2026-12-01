@@ -218,8 +218,9 @@ public actor IdentityStore {
     /// Unlocks that have begun and not finished, per identity, so a selective clear knows to end them.
     private var unlocking: [UUID: Int] = [:]
     /// The Secure Enclave confirmation in progress for each key, so that connections unlocking it together,
-    /// such as several servers reconnecting in the foreground, ask once.
-    private var confirming: [UUID: Task<IdentityPrivateKey, Error>] = [:]
+    /// such as several servers reconnecting in the foreground, ask once. Only unlocks in the same session
+    /// share one; clearing the session cancels it.
+    private var confirming: [UUID: (task: Task<IdentityPrivateKey, Error>, generation: UInt64, identityGeneration: UInt64)] = [:]
 
     public init(secretStore: any IdentitySecretStore = KeychainIdentitySecretStore(),
                 biometricStore: (any BiometricKeyStore)? = IdentityStore.defaultBiometricStore,
@@ -295,8 +296,8 @@ public actor IdentityStore {
             guard let secureEnclave, let options = metadata.secureEnclave else { throw IdentityError.hardwareKeyUnavailable }
             // Another unlock's confirmation serves this one too, unless it was refused or cancelled; then this one asks.
             var shared: IdentityPrivateKey?
-            if let pending = confirming[metadata.id] {
-                shared = try? await pending.value
+            if let pending = confirming[metadata.id], pending.generation == generation, pending.identityGeneration == identityGeneration {
+                shared = try? await pending.task.value
                 try Task.checkCancellation()
             }
             if let shared {
@@ -306,10 +307,18 @@ public actor IdentityStore {
                 let confirmation = Task {
                     try await secureEnclave.signingKey(handle: handle, requiringUserPresence: options.requiresUserPresence, reason: reason)
                 }
-                confirming[metadata.id] = confirmation
-                defer { if confirming[metadata.id] == confirmation { confirming.removeValue(forKey: metadata.id) } }
-                // Only the unlock that asked dismisses the prompt when cancelled; those waiting on it don't.
-                key = try await withTaskCancellationHandler { try await confirmation.value } onCancel: { confirmation.cancel() }
+                confirming[metadata.id] = (confirmation, generation, identityGeneration)
+                defer { if confirming[metadata.id]?.task == confirmation { confirming.removeValue(forKey: metadata.id) } }
+                do {
+                    // Only the unlock that asked dismisses the prompt when cancelled; those waiting on it don't.
+                    key = try await withTaskCancellationHandler { try await confirmation.value } onCancel: { confirmation.cancel() }
+                } catch {
+                    // Clearing the session cancels the prompt; report that as for any other unlock it ends.
+                    guard generation == sessionGeneration, identityGeneration == identityGenerations[metadata.id, default: 0] else {
+                        throw IdentityError.sessionEnded
+                    }
+                    throw error
+                }
             }
         } else {
             key = try await Task.detached(priority: .userInitiated) {
@@ -421,6 +430,8 @@ public actor IdentityStore {
     public func clearSession() {
         sessionGeneration &+= 1
         unlocked.removeAll(keepingCapacity: false)
+        for pending in confirming.values { pending.task.cancel() }
+        confirming.removeAll()
     }
 
     /// Locks every unlocked key except those in `retained`, and ends any unlock of one of them that is still
@@ -431,6 +442,7 @@ public actor IdentityStore {
         for id in Set(unlocked.keys).union(unlocking.keys) where !retained.contains(id) {
             identityGenerations[id, default: 0] &+= 1
             unlocked.removeValue(forKey: id)
+            confirming.removeValue(forKey: id)?.task.cancel()
         }
     }
 
