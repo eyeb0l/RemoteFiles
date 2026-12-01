@@ -26,9 +26,12 @@ struct ConnectionDetailsView: View {
                 if model.demo {
                     Text("Demo has no server connection.").foregroundStyle(.secondary)
                 } else if let exchange {
-                    let hops = exchange.jumpHost != nil
-                    KeyExchangeRow(title: hops ? "Server, inside the tunnel" : "Algorithm", name: exchange.destination, showsStatus: hops)
-                    if let jump = exchange.jumpHost { KeyExchangeRow(title: "Jump host", name: jump, showsStatus: true) }
+                    if let jump = exchange.jumpHost {
+                        KeyExchangeRow(name: exchange.destination, hop: "Server")
+                        KeyExchangeRow(name: jump, hop: "Jump host")
+                    } else {
+                        KeyExchangeRow(name: exchange.destination, hop: nil)
+                    }
                 } else if loaded {
                     Text("Not connected. Open a folder on this server to connect.").foregroundStyle(.secondary)
                 }
@@ -69,12 +72,19 @@ private extension KeyExchangeAlgorithm {
 private struct KeyExchangeSummary: View {
     let postQuantum: Bool
     let explanation: String
+    @ScaledMetric(relativeTo: .title2) private var iconWidth = 30
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 14) {
+        // At accessibility sizes the icon goes above the text, which then has the row's whole width.
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 14))
+        layout {
             Image(systemName: KeyExchangeAlgorithm.statusSymbol(postQuantum: postQuantum))
                 .font(.title2)
                 .foregroundStyle(KeyExchangeAlgorithm.statusTint(postQuantum: postQuantum))
+                .frame(width: dynamicTypeSize.isAccessibilitySize ? nil : iconWidth)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(KeyExchangeAlgorithm.statusName(postQuantum: postQuantum)).font(.headline)
@@ -86,38 +96,54 @@ private struct KeyExchangeSummary: View {
     }
 }
 
-/// One hop's agreed algorithm, by its readable and its SSH name. With a jump host each hop also shows whether it
-/// is post-quantum, because the two can differ.
+/// One hop's agreed algorithm, by its readable and its SSH name. Behind a jump host each row also names its hop
+/// and shows whether that hop is post-quantum, because the two hops can differ.
 private struct KeyExchangeRow: View {
-    let title: String
     let name: String
-    let showsStatus: Bool
+    let hop: String?
+    @ScaledMetric private var iconWidth = 24
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private var postQuantum: Bool { KeyExchangeAlgorithm.isPostQuantum(name) }
     private var readable: String { KeyExchangeAlgorithm.displayName(name) }
 
     var body: some View {
-        LabeledContent {
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(readable).foregroundStyle(.primary)
-                if readable != name {
-                    Text(name).font(.footnote.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-                }
-            }
-            .multilineTextAlignment(.trailing)
-        } label: {
-            if showsStatus {
-                Label {
-                    Text(title)
-                } icon: {
-                    Image(systemName: KeyExchangeAlgorithm.statusSymbol(postQuantum: postQuantum))
-                        .foregroundStyle(KeyExchangeAlgorithm.statusTint(postQuantum: postQuantum))
-                        .accessibilityLabel(KeyExchangeAlgorithm.statusName(postQuantum: postQuantum))
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                // The hop goes above the names, which then have the row's whole width.
+                VStack(alignment: .leading, spacing: 4) {
+                    if let hop { HStack(alignment: .firstTextBaseline) { status; Text(hop).foregroundStyle(.secondary) } }
+                    names
                 }
             } else {
-                Text(title)
+                HStack(alignment: .firstTextBaseline) {
+                    if hop != nil { status.frame(width: iconWidth) }
+                    names
+                    if let hop {
+                        Spacer(minLength: 12)
+                        Text(hop).foregroundStyle(.secondary).fixedSize()
+                    }
+                }
             }
         }
-        .accessibilityElement(children: .combine)
+        // VoiceOver reads the hop first, wherever it is shown.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([hop, readable].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityValue([hop.map { _ in KeyExchangeAlgorithm.statusName(postQuantum: postQuantum) }, readable == name ? nil : name]
+            .compactMap { $0 }.joined(separator: ", "))
+    }
+
+    private var status: some View {
+        Image(systemName: KeyExchangeAlgorithm.statusSymbol(postQuantum: postQuantum))
+            .foregroundStyle(KeyExchangeAlgorithm.statusTint(postQuantum: postQuantum))
+    }
+
+    private var names: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(readable)
+            if readable != name {
+                Text(name).font(.footnote.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }
     }
 }
 #endif
