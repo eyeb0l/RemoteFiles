@@ -103,15 +103,25 @@ Trust is scoped to normalised hostname/address and port. Unknown keys block conn
 
 ## Key exchange
 
-Every connection, jump hosts and public-key installation included, offers the post-quantum hybrid `mlkem768x25519-sha256` first, then `ecdh-sha2-nistp384`, `ecdh-sha2-nistp256`, `ecdh-sha2-nistp521`, `curve25519-sha256` and `curve25519-sha256@libssh.org`. The server takes the first of these it also supports. OpenSSH has supported the hybrid since 9.9 and preferred it since 10.0, so current OpenSSH servers agree on it; a server without it connects with a classical exchange, as before.
+Every connection, jump hosts and public-key installation included, offers two post-quantum hybrids first: `mlkem768x25519-sha256`, then `sntrup761x25519-sha512` under its current name and its older name `sntrup761x25519-sha512@openssh.com`. The classical `ecdh-sha2-nistp384`, `ecdh-sha2-nistp256`, `ecdh-sha2-nistp521`, `curve25519-sha256` and `curve25519-sha256@libssh.org` follow. The server takes the first of these it also supports:
 
-The hybrid follows [draft-ietf-sshm-mlkem-hybrid-kex](https://datatracker.ietf.org/doc/draft-ietf-sshm-mlkem-hybrid-kex/). The client sends an ML-KEM-768 ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)) encapsulation key and an X25519 public key; the server replies with a ciphertext for the first and its own X25519 key. The shared secret is SHA-256 of both secrets, so someone who records a session now can decrypt it later only by breaking both ML-KEM-768 and X25519. A quantum computer breaks X25519, not ML-KEM. Identity keys are a different case: a signature forged later cannot reach into a session that has ended, so they protect only logins made after such a computer exists, and replacing them then is enough. ML-KEM comes from CryptoKit (iOS 26 and macOS 26 or later); the exchange is a local addition to the vendored SwiftNIO SSH ([provenance](../Vendor/swift-nio-ssh/UPSTREAM.md)).
+| Server | Agreed exchange |
+| --- | --- |
+| OpenSSH 9.9 or later | `mlkem768x25519-sha256` (OpenSSH's preference since 10.0) |
+| OpenSSH 8.5 to 9.8, for example Ubuntu 22.04 (8.9) and Debian 12 (9.2) | `sntrup761x25519-sha512@openssh.com` |
+| Older OpenSSH, and servers with neither hybrid | A classical exchange, as before |
+
+Both hybrids have the same shape. The client sends a post-quantum public key and an X25519 public key; the server replies with a ciphertext for the first and its own X25519 key. The shared secret is a hash of both secrets, so someone who records a session now can decrypt it later only by breaking both the post-quantum scheme and X25519. A quantum computer breaks X25519, not the lattice schemes. Identity keys are a different case: a signature forged later cannot reach into a session that has ended, so they protect only logins made after such a computer exists, and replacing them then is enough.
+
+- **`mlkem768x25519-sha256`** follows [draft-ietf-sshm-mlkem-hybrid-kex](https://datatracker.ietf.org/doc/draft-ietf-sshm-mlkem-hybrid-kex/): ML-KEM-768 ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)) from CryptoKit (iOS 26 and macOS 26 or later), with SHA-256.
+- **`sntrup761x25519-sha512`** follows [draft-josefsson-ntruprime-ssh](https://datatracker.ietf.org/doc/draft-josefsson-ntruprime-ssh/): Streamlined NTRU Prime 761, with SHA-512. It rests on a different lattice problem from ML-KEM's (NTRU over a ring chosen to avoid the structure of the rings ML-KEM uses), so it is an alternative if attacks on ML-KEM's structure improve. CryptoKit has no implementation; the app carries OpenSSH's public-domain copy of the reference code from SUPERCOP, unchanged.
+
+Both are local additions to the vendored SwiftNIO SSH ([provenance](../Vendor/swift-nio-ssh/UPSTREAM.md)).
 
 What is not done yet:
 
-- The app does not show which exchange a connection used, and cannot require the hybrid for a connection.
-- `sntrup761x25519-sha512`, which OpenSSH also offers, rests on a different lattice problem (NTRU Prime) and would leave an alternative if ML-KEM weakened. CryptoKit has no implementation.
-- ML-KEM-1024 hybrids such as the draft's `mlkem1024nistp384-sha384` give a higher security level, but OpenSSH 10.5 doesn't offer one, so a server would rarely agree.
-- Strict key exchange, the Terrapin countermeasure, is still absent; the hybrid does not change that, and the ciphers stay pinned to AES-GCM (`OfferedAlgorithmsTests`).
+- The app does not show which exchange a connection used, and cannot require a post-quantum one for a connection.
+- ML-KEM-1024 hybrids such as the draft's `mlkem1024nistp384-sha384` give a higher security level, but OpenSSH 10.6 doesn't offer one, so a server would rarely agree.
+- Strict key exchange, the Terrapin countermeasure, is still absent; the hybrids do not change that, and the ciphers stay pinned to AES-GCM (`OfferedAlgorithmsTests`).
 
-`HybridKeyExchangeTests` checks the exchange against an independent server written in the test from the draft, including both cases where encoding the shared secret as an `mpint` instead of a `string` would change it (a first byte of zero, and one with its top bit set), plus rekeying, a tampered ciphertext, an all-zero X25519 secret and messages of the wrong length. `SFTPIntegrationTests` checks that OpenSSH agrees on the hybrid and that a server offering only `curve25519-sha256` still connects.
+`HybridKeyExchangeTests` covers both hybrids. Client and server must agree; rekeying must keep the session; keys and ciphertexts must be fresh. A ciphertext tampered at either end must fail the host signature. An all-zero X25519 secret and messages of the wrong length must be refused. It also checks `mlkem768x25519-sha256` against an independent server written in the test from the draft. That covers both cases where encoding the shared secret as an `mpint` instead of a `string` would change it: a first byte of zero, and one with its top bit set. The encoding is shared code, and only the vendored C implements sntrup761, so this check uses ML-KEM. `SFTPIntegrationTests` checks agreement with OpenSSH on `mlkem768x25519-sha256`, and on `sntrup761x25519-sha512` under both names. It also checks that a server offering only `curve25519-sha256` still connects.

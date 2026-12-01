@@ -40,13 +40,13 @@ not reach.
 
 ### Checking the local changes
 
-On 1 December 2026, with the post-quantum key exchange, `Sources/NIOSSH` differed from the fork at
-the pinned revision in eleven files (329 lines added, 36 removed, ignoring trailing whitespace):
-`SSHChildChannel.swift`, `SSHConnectionStateMachine.swift`, `HybridMLKEMKeyExchange.swift` (new),
-`SSHKeyExchangeStateMachine.swift`, `CustomKeys.swift`, `NIOSSHPublicKey.swift`,
+On 1 December 2026, with both post-quantum key exchanges, `Sources/NIOSSH` differed from the fork at
+the pinned revision in twelve files (434 lines added, 36 removed, ignoring trailing whitespace):
+`SSHChildChannel.swift`, `SSHConnectionStateMachine.swift`, `HybridKeyExchange.swift` and
+`HybridKEMs.swift` (both new), `SSHKeyExchangeStateMachine.swift`, `CustomKeys.swift`, `NIOSSHPublicKey.swift`,
 `NIOSSHSignature.swift`, `NIOSSHHandler.swift`, `SSHMessages.swift`, `SSHPacketParser.swift` and
-`UserAuthSignablePayload.swift`. Those are the changes described below, and nothing else. To repeat
-the comparison:
+`UserAuthSignablePayload.swift`. Those are the changes described below, and nothing else. The `CNIOSSHSntrup761`
+target is also new; its source is described at the end. To repeat the comparison:
 
 ```sh
 git clone https://github.com/Wellz26/swift-nio-ssh fork && git -C fork checkout d88989f3d3bb1dfb2a38ce4af598afbf7fc3095c
@@ -89,14 +89,51 @@ be reached (`NIOSSHError.invalidExchangeHashSignature`). Apple fixed this in Jul
 the fork diverged. `SFTPDirectoryReadTests.testLinesBeforeTheServersVersionStringDoNotBreakKeyExchange`
 covers it.
 
-Local addition: the post-quantum hybrid key exchange `mlkem768x25519-sha256`
-(draft-ietf-sshm-mlkem-hybrid-kex), in `Key Exchange/HybridMLKEMKeyExchange.swift`. Neither the fork
-nor Apple's `main` has it. It uses CryptoKit's ML-KEM-768 and X25519, so it exists only on macOS 26,
-iOS 26 and the matching releases of other platforms, and is left out of the list elsewhere.
-`SSHKeyExchangeStateMachine.bundledKeyExchangeImplementations` puts it first, which makes it the
-client's first offer; the order of the elliptic-curve exchanges after it is unchanged. Unlike them,
-it hashes the shared secret as an SSH `string`, not an `mpint`, in the exchange hash and in key
-derivation, and it rejects an all-zero X25519 secret. The state machine and message formats are
-untouched: the hybrid reuses message numbers 30 and 31 and their single-string payloads.
-`HybridKeyExchangeTests` and `SFTPIntegrationTests` cover it; see
-[key exchange](../../docs/KEY_SUPPORT.md#key-exchange).
+Local addition: the post-quantum hybrid key exchanges `mlkem768x25519-sha256`
+(draft-ietf-sshm-mlkem-hybrid-kex) and `sntrup761x25519-sha512`, also offered as
+`sntrup761x25519-sha512@openssh.com` (draft-josefsson-ntruprime-ssh). Neither the fork nor Apple's
+`main` has them. `Key Exchange/HybridKeyExchange.swift` implements both as `HybridKeyExchange`,
+generic over the KEM; `Key Exchange/HybridKEMs.swift` adapts CryptoKit's ML-KEM-768 (macOS 26, iOS 26
+and the matching releases of other platforms; left out elsewhere) and the vendored sntrup761 (Apple
+platforms only). `SSHKeyExchangeStateMachine.bundledKeyExchangeImplementations` lists them first, in
+that order, which makes them the client's first offers; the order of the elliptic-curve exchanges after
+them is unchanged. Unlike those, they hash the shared secret as an SSH `string`, not an `mpint`, in the
+exchange hash and in key derivation, and they reject an all-zero X25519 secret. Only the negotiated
+exchange generates a key. The state machine and message formats are untouched: the hybrids reuse
+message numbers 30 and 31 and their single-string payloads. `HybridKeyExchangeTests` and
+`SFTPIntegrationTests` cover them; see [key exchange](../../docs/KEY_SUPPORT.md#key-exchange).
+
+## `CNIOSSHSntrup761`
+
+`Sources/CNIOSSHSntrup761/sntrup761.c` is OpenSSH's file, unchanged, from
+https://github.com/openssh/openssh-portable at tag `V_10_6_P2`, commit
+`d449e662b6b8b8cb20e852d8084c269af1c5e8f1` (SHA-256 of the file
+`61560b7d7f0a6749090ebe807321baab5bfe7d69a861ff28e65b1b459b6549b0`; `$OpenBSD: sntrup761.c,v 1.9`). It is
+in the public domain (Bernstein, Chuengsatiansup, Lange and van Vredendaal). OpenSSH's `sntrup761.sh`
+generated it from SUPERCOP 20240808's `crypto_kem/sntrup761/compact` and constant-time integer and
+sorting code, with 64-bit intermediates in `crypto_int32_minmax` so it needs no `-fwrapv`.
+
+The other files are local glue in place of OpenSSH's headers:
+
+- `includes.h` enables the code on Apple platforms only and requests `memset_s`.
+- `crypto_api.h` supplies the integer types, `randombytes` and `small_random32` from `arc4random` as
+  OpenSSH does, SHA-512 from CommonCrypto, `explicit_bzero` as `memset_s`, and prefixes the exported
+  names with `nio_ssh_sntrup761_`. Built for arm64 and x86_64, the object exports only the three KEM
+  functions.
+- `optblocker.c` defines the three zero-valued `volatile` optimisation blockers, which OpenSSH defines in
+  `kexsntrup761x25519.c`.
+- `include/CNIOSSHSntrup761.h` declares the KEM functions and sizes for Swift.
+
+Xcode's default `-Wshorten-64-to-32` reports seven narrowing conversions in `sntrup761.c` (lines 544,
+1070, 1592, 1605, 1725, 1728 and 2133 at this revision). Each value fits: four are bit counts of at most 64,
+two are quotients bounded below 2^32 by construction, and one is a 0 or -1 mask. They are left as upstream
+has them rather than silenced with an unsafe compiler flag.
+
+To check the file against upstream:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/openssh/openssh-portable/d449e662b6b8b8cb20e852d8084c269af1c5e8f1/sntrup761.c | shasum -a 256
+```
+
+To update it, take the file from a newer OpenSSH release unchanged, record its commit and checksum here,
+and run the sntrup761 tests in `HybridKeyExchangeTests` and `SFTPIntegrationTests`.

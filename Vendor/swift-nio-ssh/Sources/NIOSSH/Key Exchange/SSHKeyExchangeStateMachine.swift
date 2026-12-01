@@ -543,12 +543,16 @@ struct SSHKeyExchangeStateMachine {
 extension SSHKeyExchangeStateMachine {
     // For now this is a static list.
     /// In order of preference: a client's first choice that the server also supports is used. The
-    /// post-quantum hybrid comes first wherever the platform has ML-KEM.
+    /// post-quantum hybrids come first: ML-KEM wherever the platform has it, then Streamlined NTRU
+    /// Prime, which OpenSSH servers from 8.5 to 9.8 offer instead.
     static let bundledKeyExchangeImplementations: [NIOSSHKeyExchangeAlgorithmProtocol.Type] = {
         var implementations: [NIOSSHKeyExchangeAlgorithmProtocol.Type] = []
         if #available(macOS 26.0, iOS 26.0, watchOS 26.0, tvOS 26.0, macCatalyst 26.0, visionOS 26.0, *) {
-            implementations.append(HybridMLKEMKeyExchange.self)
+            implementations.append(HybridKeyExchange<MLKEM768X25519KEM>.self)
         }
+        #if canImport(Darwin)
+        implementations.append(HybridKeyExchange<SNTRUP761X25519KEM>.self)
+        #endif
         implementations += [
             EllipticCurveKeyExchange<P384.KeyAgreement.PrivateKey>.self,
             EllipticCurveKeyExchange<P256.KeyAgreement.PrivateKey>.self,

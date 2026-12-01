@@ -175,8 +175,20 @@ final class SFTPIntegrationTests: XCTestCase {
         try await assertKeyExchange("mlkem768x25519-sha256", options: [])
     }
 
-    /// A server without the hybrid, such as OpenSSH before 9.9, still connects with a classical exchange.
-    func testServerWithoutThePostQuantumHybridFallsBackToCurve25519() async throws {
+    /// OpenSSH 9.9 to 10.x without ML-KEM enabled still has Streamlined NTRU Prime, which the app prefers
+    /// to a classical exchange.
+    func testServerWithoutMLKEMAgreesOnStreamlinedNTRUPrime() async throws {
+        try await assertKeyExchange("sntrup761x25519-sha512", options: ["KexAlgorithms=curve25519-sha256,sntrup761x25519-sha512"])
+    }
+
+    /// OpenSSH 8.5 to 9.8 knows Streamlined NTRU Prime only by its vendor name.
+    func testOlderOpenSSHAgreesOnStreamlinedNTRUPrimeByItsVendorName() async throws {
+        try await assertKeyExchange("sntrup761x25519-sha512@openssh.com",
+                                    options: ["KexAlgorithms=curve25519-sha256,sntrup761x25519-sha512@openssh.com"])
+    }
+
+    /// A server without either hybrid, such as OpenSSH before 8.5, still connects with a classical exchange.
+    func testServerWithoutAPostQuantumHybridFallsBackToCurve25519() async throws {
         try await assertKeyExchange("curve25519-sha256", options: ["KexAlgorithms=curve25519-sha256"])
     }
 
