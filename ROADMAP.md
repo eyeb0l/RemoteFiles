@@ -16,7 +16,8 @@ does not block RemoteFiles; see [dependency maintenance](docs/CITADEL_UPSTREAM.m
 
 ## Improvements under consideration
 
-- More verified private-key protection formats and hardware-backed security-key identities. OpenSSH RSA/ECDSA imports and optional biometric unlock are already available; see [key support](docs/KEY_SUPPORT.md).
+- More verified private-key protection formats, post-quantum identities and hardware-backed security-key identities. OpenSSH's only post-quantum identity, a composite of ML-DSA-44 and Ed25519, was experimental in 10.4 and is reported to be enabled under a new name in 10.6, so importing it waits for that name to settle. OpenSSH RSA/ECDSA imports and optional biometric unlock are already available; see [key support](docs/KEY_SUPPORT.md).
+- A second post-quantum key exchange (`sntrup761x25519-sha512`), showing which exchange a connection used, and an option to require a post-quantum one. See [key exchange](docs/KEY_SUPPORT.md#key-exchange).
 - Physical-device layout and memory acceptance of reading history. Layout-independent text/block anchors cover Markdown, Source (including plain text) and static HTML; remote and offline PDFs save their page position; offline copies share the connected reader's history; inactive reader-content eviction is implemented. Standalone images fit their view and have no position to save. See [reader behavior](docs/READER.md).
 - Updating saved search indexes while the app is closed. Indexes set to **Update Automatically** update only while the app is open and connected; see [folder search](docs/FOLDER_BROWSING.md#updating-automatically).
 - Offline synchronization, File Provider, multiple jump hops, other protocols such as FTP/FTPS, optional terminal handoff, deeper Tailscale onboarding and additional iPad multiwindow workflows. Keyboard shortcuts, arrow-key selection in folder lists and Escape to close Find are available; see [iPad workspace](docs/IPAD.md#keyboard-shortcuts).
@@ -25,6 +26,7 @@ does not block RemoteFiles; see [dependency maintenance](docs/CITADEL_UPSTREAM.m
 <a id="separate-write-capable-iteration"></a>
 ## Newly implemented
 
+- Post-quantum key exchange: connections offer `mlkem768x25519-sha256` first, which current OpenSSH servers agree on, so a session recorded now can't be decrypted later by a quantum computer alone. See [key exchange](docs/KEY_SUPPORT.md#key-exchange).
 - Uploads, and copies from one server to another, with a taken name always asked about and interrupted transfers continued from the bytes the server kept. See [uploads and copies](docs/TRANSFERS.md).
 - Several servers stay connected at once, each where it was left, so switching between them in the iPad library is immediate. See [iPad workspace](docs/IPAD.md#several-servers-at-once).
 - Downloads accept files up to 16 GiB and hold up to 64 GiB in total, always leaving 1 GiB of device storage free. See [downloads](docs/DOWNLOADS.md).

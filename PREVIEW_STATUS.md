@@ -2,6 +2,12 @@
 
 This is a dated record of feature work and validation, not a live test dashboard. Each result applies to the build, environment and date described with it; an installation or Simulator pass does not establish later physical-device acceptance. For current behavior, start with the [documentation index](docs/README.md). For checks still to perform, see [manual acceptance](docs/MANUAL_ACCEPTANCE.md) and the [roadmap](ROADMAP.md).
 
+**1 December 2026: post-quantum key exchange.**
+
+Every connection now offers `mlkem768x25519-sha256`, the ML-KEM-768 and X25519 hybrid that OpenSSH has preferred since 10.0, ahead of the classical exchanges, which remain for servers without it. See [key exchange](docs/KEY_SUPPORT.md#key-exchange).
+
+Built and tested on the Mac mini (macOS 27.2, OpenSSH 10.5p1) with `scripts/test-openssh.sh swift test`, filtered to the affected suites: `HybridKeyExchangeTests` (8), `OfferedAlgorithmsTests` (2), `SFTPDirectoryReadTests` (21, against NIOSSH's own server), and 95 transport tests from `SFTPIntegrationTests`, `SFTPUploadIntegrationTests`, `IdentityAlgorithmTests`, `PublicKeyInstallerTests` and the jump-host tests, which now all use the hybrid. All passed, none skipped. With sshd at `DEBUG1`, OpenSSH logged `kex: algorithm: mlkem768x25519-sha256`. The full package suite, the Simulator lanes and a physical device were not run.
+
 **21 November 2026: several servers at once, uploads, and copies between servers.**
 
 Opening a second server now leaves the first connected: each server has its own SSH connection, the library marks every connected one, and a connection's row returns to the folder and file it was showing ([iPad workspace](docs/IPAD.md#several-servers-at-once)). Disconnect closes one server and leaves the others. A file can be uploaded from the device, by the Files picker, the photo library picker or by dragging onto a folder on iPad, and copied from one server to another, through a queue beside Downloads ([uploads and copies](docs/TRANSFERS.md)). Every transfer is written under a hidden partial name and named only when complete; a taken name is asked about; an interrupted transfer continues from the bytes the server kept. Downloads now accept files up to 16 GiB and hold 64 GiB. Browsing still writes nothing.
