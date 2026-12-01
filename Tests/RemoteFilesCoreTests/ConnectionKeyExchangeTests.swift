@@ -19,6 +19,20 @@ final class ConnectionKeyExchangeTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(ConnectionProfile.self, from: JSONEncoder().encode(required)), required)
     }
 
+    /// Installing a key from a connection keeps its requirement while the target is that server, however its
+    /// name is capitalised or spaced, and only then.
+    func testKeyInstallationKeepsTheRequirementForTheSameServer() {
+        var profile = ConnectionProfile(name: "Files", host: "Files.Example", port: 2222, username: "iris", identityID: UUID(),
+                                        requiresPostQuantumKeyExchange: true)
+        XCTAssertTrue(profile.requiresPostQuantumKeyExchange(installingTo: "Files.Example", port: 2222))
+        XCTAssertTrue(profile.requiresPostQuantumKeyExchange(installingTo: "files.example", port: 2222))
+        XCTAssertTrue(profile.requiresPostQuantumKeyExchange(installingTo: "  FILES.EXAMPLE ", port: 2222))
+        XCTAssertFalse(profile.requiresPostQuantumKeyExchange(installingTo: "other.example", port: 2222))
+        XCTAssertFalse(profile.requiresPostQuantumKeyExchange(installingTo: "files.example", port: 22))
+        profile.requiresPostQuantumKeyExchange = false
+        XCTAssertFalse(profile.requiresPostQuantumKeyExchange(installingTo: "files.example", port: 2222))
+    }
+
     func testEveryHopMustBePostQuantum() {
         XCTAssertTrue(ConnectionKeyExchange(destination: "mlkem768x25519-sha256").isPostQuantum)
         XCTAssertTrue(ConnectionKeyExchange(destination: "sntrup761x25519-sha512@openssh.com", jumpHost: "mlkem768x25519-sha256").isPostQuantum)

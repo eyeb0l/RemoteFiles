@@ -123,11 +123,8 @@ struct PublicKeyInstallationView: View {
             }
             Section {
                 Button("Review Installation") {
-                    let target = host.trimmingCharacters(in: .whitespacesAndNewlines)
                     flow.prepare(host: host, port: Int(port) ?? 0, username: username, identity: identity,
-                                 requiresPostQuantumKeyExchange: connection.map {
-                                     $0.requiresPostQuantumKeyExchange && $0.host == target && $0.port == Int(port)
-                                 } ?? false)
+                                 requiresPostQuantumKeyExchange: connection?.requiresPostQuantumKeyExchange(installingTo: host, port: Int(port) ?? 0) ?? false)
                 }.disabled(password.isEmpty || flow.isWorking || model.demo || !model.isForeground)
                 if flow.isWorking {
                     ProgressView("Installing public key…")

@@ -17,6 +17,14 @@ public struct ConnectionKeyExchange: Hashable, Sendable {
     }
 }
 
+public extension ConnectionProfile {
+    /// Whether installing a key on `host` and `port` keeps this connection's requirement: while the target is still
+    /// its server. Servers are compared as trust compares them, so a change of case or spacing keeps it.
+    func requiresPostQuantumKeyExchange(installingTo host: String, port: Int) -> Bool {
+        requiresPostQuantumKeyExchange && HostEndpoint(host: host, port: port) == HostEndpoint(host: self.host, port: self.port)
+    }
+}
+
 public enum KeyExchangeAlgorithm {
     /// The post-quantum hybrids the SSH stack implements, under every name it offers them by.
     public static let postQuantumNames: Set<String> = [
