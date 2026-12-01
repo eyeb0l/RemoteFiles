@@ -17,10 +17,11 @@ final class PublicKeyInstallationFlow {
     init(installer: any PublicKeyInstalling, onInstalled: (() -> Void)? = nil) {
         self.installer = installer; self.onInstalled = onInstalled
     }
-    func prepare(host: String, port: Int, username: String, identity: IdentityMetadata) {
+    func prepare(host: String, port: Int, username: String, identity: IdentityMetadata, requiresPostQuantumKeyExchange: Bool = false) {
         guard !isWorking else { return }
         do {
             review = try PublicKeyInstallationRequest(host: host, port: port, username: username, identity: identity)
+            review?.requiresPostQuantumKeyExchange = requiresPostQuantumKeyExchange
             message = nil; result = nil; unverifiedHost = nil
         } catch { message = error.localizedDescription }
     }
@@ -64,6 +65,8 @@ struct PublicKeyInstallationView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var host: String
     @State private var username: String
+    /// The connection the sheet was opened for, whose key-exchange requirement applies while its server is the target.
+    private let connection: ConnectionProfile?
     @State private var port: String
     @State private var password = ""
     @State private var flow: PublicKeyInstallationFlow
@@ -74,6 +77,7 @@ struct PublicKeyInstallationView: View {
          onInstalled: (() -> Void)? = nil) {
         self.model = model; self.identity = identity
         self.onInstalled = onInstalled
+        self.connection = connection
         _host = State(initialValue: connection?.host ?? "")
         _username = State(initialValue: connection?.username ?? "")
         _port = State(initialValue: String(connection?.port ?? 22))
@@ -119,7 +123,8 @@ struct PublicKeyInstallationView: View {
             }
             Section {
                 Button("Review Installation") {
-                    flow.prepare(host: host, port: Int(port) ?? 0, username: username, identity: identity)
+                    flow.prepare(host: host, port: Int(port) ?? 0, username: username, identity: identity,
+                                 requiresPostQuantumKeyExchange: connection?.requiresPostQuantumKeyExchange(installingTo: host, port: Int(port) ?? 0) ?? false)
                 }.disabled(password.isEmpty || flow.isWorking || model.demo || !model.isForeground)
                 if flow.isWorking {
                     ProgressView("Installing public key…")

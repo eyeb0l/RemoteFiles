@@ -16,7 +16,8 @@ public protocol ProgressiveFolderListing: Sendable {
 
 /// Shares an in-flight request for the same resource. Cancellation retires the shared request;
 /// all its waiters observe cancellation, and the next explicit request starts fresh work.
-public actor CoalescingFileService: RemoteFileService, ProgressiveFolderListing, RemoteFileSessionClosing, HostSessionClosing {
+public actor CoalescingFileService: RemoteFileService, ProgressiveFolderListing, RemoteFileSessionClosing, HostSessionClosing,
+    KeyExchangeReporting {
     private struct Key: Hashable {
         let profile: ConnectionProfile; let path: RemotePathKey; let limit: Int
         init(profile: ConnectionProfile, path: String, limit: Int) { self.profile = profile; self.path = RemotePathKey(path); self.limit = limit }
@@ -122,6 +123,10 @@ public actor CoalescingFileService: RemoteFileService, ProgressiveFolderListing,
         if let closer = base as? any RemoteFileSessionClosing { await closer.closeSessionPreservingUnlockedIdentities() }
         else { await base.disconnect() }
     }
+    public func keyExchange(of connectionID: UUID) async -> ConnectionKeyExchange? {
+        await (base as? any KeyExchangeReporting)?.keyExchange(of: connectionID)
+    }
+
     /// Closes one server's connection where the base keeps one for each, and everything otherwise.
     public func closeSession(of connectionID: UUID) async {
         guard let closer = base as? any HostSessionClosing else { await closeSessionPreservingUnlockedIdentities(); return }

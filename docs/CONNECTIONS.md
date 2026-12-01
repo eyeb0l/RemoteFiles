@@ -6,7 +6,7 @@ Connect to an existing SSH/SFTP server, verify its identity, and understand how 
 
 ## Before you connect
 
-The connection form shows what every connection needs. **Advanced** holds the SSH port and jump host; it opens by itself when editing a connection that uses them. **Before you connect** summarises the requirements below, including a Tailscale tip. Connections saved with the former **Show Tailscale Setup Tips** option keep that stored value, which never changed how the app connects.
+The connection form shows what every connection needs. **Advanced** holds the SSH port, the jump host and **Require Post-Quantum Key Exchange**; it opens by itself when editing a connection that uses any of them. A folder's actions menu has **Connection Details**, which shows whether the open connection's key exchange is post-quantum; see [seeing and requiring it](KEY_SUPPORT.md#seeing-and-requiring-it). **Before you connect** summarises the requirements below, including a Tailscale tip. Connections saved with the former **Show Tailscale Setup Tips** option keep that stored value, which never changed how the app connects.
 
 <img src="screenshots/simplified-ui/connection.png" width="240" alt="Add Connection form with Server and SSH identity sections, and Advanced expanded to show only the SSH port and Use Jump Host">
 
@@ -52,6 +52,8 @@ The first connection on a local network may require iOS Local Network permission
 If the app says it and the server have no secure connection method in common, the server lacks at least one of the algorithm types RemoteFiles needs: AES-GCM encryption (`aes128-gcm@openssh.com` or `aes256-gcm@openssh.com`), Curve25519 or elliptic-curve Diffie-Hellman key exchange, or an Ed25519 or ECDSA host key. The SSH library does not report which one failed, and RemoteFiles does not fall back to weaker algorithms. A missing cipher is the usual cause: some servers, including Dropbear on routers and small storage devices, don't offer AES-GCM. The server's administrator has to enable what is missing. See [server compatibility](SERVER_COMPATIBILITY.md#nas-stand-ins-9-november-2026).
 
 If a host key changes, stop and verify the new fingerprint through a trusted channel before resetting trust. A changed key can be legitimate, but can also mean you reached a different server.
+
+If the connection requires a post-quantum key exchange and the server, or its jump host, has none, the message says so and names the OpenSSH versions that have one (9.9 for `mlkem768x25519-sha256`, 8.5 for `sntrup761x25519-sha512`). Update the server, or turn off **Require Post-Quantum Key Exchange** under **Advanced**.
 
 ## Keys and trust
 

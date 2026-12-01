@@ -15,7 +15,7 @@ public protocol HostSessionClosing: Sendable {
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
     ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, ResumableManagedDownloading, HostKeyAttesting,
-    SnapshotBatchDownloading, BatchedUploading, BatchedStreaming, @unchecked Sendable {
+    SnapshotBatchDownloading, BatchedUploading, BatchedStreaming, KeyExchangeReporting, @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
     private let lock = NSLock()
     private var hosts: [UUID: SFTPRemoteFileService] = [:]
@@ -49,6 +49,10 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
 
     // MARK: Sessions
+
+    public func keyExchange(of connectionID: UUID) async -> ConnectionKeyExchange? {
+        await existing(connectionID)?.keyExchange(of: connectionID)
+    }
 
     public func disconnect() async {
         let all = removeAll()

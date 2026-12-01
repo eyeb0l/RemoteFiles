@@ -12,13 +12,32 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
     /// Only shows Tailscale setup tips in the connection editor; connections never route differently.
     /// The stored name is kept so saved profiles keep decoding.
     public var usesTailscale: Bool
+    /// Connect only with a post-quantum hybrid key exchange, to the server and to its jump host, and refuse a
+    /// server that has none. Absent from connections saved before the option existed.
+    public var requiresPostQuantumKeyExchange: Bool
     public init(id: UUID = UUID(), name: String, host: String, port: Int = 22, username: String,
-                identityID: UUID, startingDirectory: String = ".", usesTailscale: Bool = false, jumpHost: JumpHost? = nil) {
+                identityID: UUID, startingDirectory: String = ".", usesTailscale: Bool = false, jumpHost: JumpHost? = nil,
+                requiresPostQuantumKeyExchange: Bool = false) {
         self.id = id; self.name = name; self.host = host; self.port = port
         self.username = username; self.identityID = identityID
         self.startingDirectory = startingDirectory.isEmpty ? "." : startingDirectory
         self.usesTailscale = usesTailscale
         self.jumpHost = jumpHost
+        self.requiresPostQuantumKeyExchange = requiresPostQuantumKeyExchange
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        host = try values.decode(String.self, forKey: .host)
+        port = try values.decode(Int.self, forKey: .port)
+        username = try values.decode(String.self, forKey: .username)
+        identityID = try values.decode(UUID.self, forKey: .identityID)
+        jumpHost = try values.decodeIfPresent(JumpHost.self, forKey: .jumpHost)
+        startingDirectory = try values.decode(String.self, forKey: .startingDirectory)
+        usesTailscale = try values.decode(Bool.self, forKey: .usesTailscale)
+        requiresPostQuantumKeyExchange = try values.decodeIfPresent(Bool.self, forKey: .requiresPostQuantumKeyExchange) ?? false
     }
 }
 

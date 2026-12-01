@@ -423,10 +423,12 @@ struct SSHKeyExchangeStateMachine {
         }
 
         // Let's find the first protocol the client supports that the server does too.
+        var sharesKeyExchange = false
         for algorithm in clientAlgorithms {
             guard serverAlgorithms.contains(algorithm) else {
                 continue
             }
+            sharesKeyExchange = true
 
             // Ok, got one. We need a signing capable host key algorithm, which for us is all of them.
             // Again, we prefer the first one the client supports that the server does too.
@@ -440,8 +442,9 @@ struct SSHKeyExchangeStateMachine {
             }
         }
 
-        // Completed the loop with usable protocols, we have to throw.
-        throw NIOSSHError.keyExchangeNegotiationFailure
+        // Completed the loop with usable protocols, we have to throw. Local change: say whether it was the
+        // key exchange or the host key that had nothing in common.
+        throw sharesKeyExchange ? NIOSSHError.keyExchangeNegotiationFailure : NIOSSHError.noCommonKeyExchangeAlgorithm
     }
 
     private func negotiatedTransportProtection(peerEncryptionAlgorithms: [Substring], peerMacAlgorithms: [Substring]) throws -> (encryption: Substring, mac: Substring) {
@@ -492,6 +495,7 @@ struct SSHKeyExchangeStateMachine {
     private func exchangerForAlgorithm(_ algorithm: Substring) throws -> NIOSSHKeyExchangeAlgorithmProtocol {
         for implementation in self.keyExchangeAlgorithms {
             if implementation.keyExchangeAlgorithmNames.contains(algorithm) {
+                if case .client(let configuration) = self.role { configuration.keyExchangeAgreed?(String(algorithm)) }
                 return implementation.init(ourRole: self.role, previousSessionIdentifier: self.previousSessionIdentifier)
             }
         }

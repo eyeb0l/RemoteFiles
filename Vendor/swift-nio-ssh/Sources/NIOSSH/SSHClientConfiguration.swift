@@ -42,6 +42,16 @@ public struct SSHClientConfiguration {
     /// If not set, host certificate validation will accept any hostname.
     public var hostname: String?
 
+    /// Local addition: called on the connection's event loop with the name of each key exchange agreed with
+    /// the server, at the start of the connection and at any later re-key, before that exchange runs.
+    public var keyExchangeAgreed: (@Sendable (String) -> Void)?
+
+    /// Local addition: offers only the post-quantum hybrid key exchanges, so a server without one is refused
+    /// instead of reached with a classical exchange. Call after any other change to `keyExchangeAlgorithms`.
+    public mutating func requirePostQuantumKeyExchange() {
+        self.keyExchangeAlgorithms = self.keyExchangeAlgorithms.filter { $0 is PostQuantumKeyExchange.Type }
+    }
+
     public init(userAuthDelegate: NIOSSHClientUserAuthenticationDelegate,
                 serverAuthDelegate: NIOSSHClientServerAuthenticationDelegate,
                 globalRequestDelegate: GlobalRequestDelegate? = nil)

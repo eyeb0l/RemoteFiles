@@ -40,11 +40,12 @@ not reach.
 
 ### Checking the local changes
 
-On 1 December 2026, with both post-quantum key exchanges, `Sources/NIOSSH` differed from the fork at
-the pinned revision in twelve files (434 lines added, 36 removed, ignoring trailing whitespace):
-`SSHChildChannel.swift`, `SSHConnectionStateMachine.swift`, `HybridKeyExchange.swift` and
-`HybridKEMs.swift` (both new), `SSHKeyExchangeStateMachine.swift`, `CustomKeys.swift`, `NIOSSHPublicKey.swift`,
-`NIOSSHSignature.swift`, `NIOSSHHandler.swift`, `SSHMessages.swift`, `SSHPacketParser.swift` and
+On 1 December 2026, with both post-quantum key exchanges and the key-exchange reporting, `Sources/NIOSSH`
+differed from the fork at the pinned revision in fourteen files (467 lines added, 38 removed, ignoring
+trailing whitespace): `SSHChildChannel.swift`, `SSHConnectionStateMachine.swift`, `HybridKeyExchange.swift`
+and `HybridKEMs.swift` (both new), `SSHKeyExchangeStateMachine.swift`, `CustomKeys.swift`,
+`NIOSSHPublicKey.swift`, `NIOSSHSignature.swift`, `NIOSSHError.swift`, `NIOSSHHandler.swift`,
+`SSHClientConfiguration.swift`, `SSHMessages.swift`, `SSHPacketParser.swift` and
 `UserAuthSignablePayload.swift`. Those are the changes described below, and nothing else. The `CNIOSSHSntrup761`
 target is also new; its source is described at the end. To repeat the comparison:
 
@@ -102,6 +103,17 @@ exchange hash and in key derivation, and they reject an all-zero X25519 secret. 
 exchange generates a key. The state machine and message formats are untouched: the hybrids reuse
 message numbers 30 and 31 and their single-string payloads. `HybridKeyExchangeTests` and
 `SFTPIntegrationTests` cover them; see [key exchange](../../docs/KEY_SUPPORT.md#key-exchange).
+
+Local addition: reporting and requiring the key exchange. `SSHClientConfiguration.keyExchangeAgreed` is
+called on the event loop with the name of each key exchange the client agrees, from
+`SSHKeyExchangeStateMachine.exchangerForAlgorithm`, at the start and at any re-key.
+`SSHClientConfiguration.requirePostQuantumKeyExchange()` keeps only the exchanges marked
+`PostQuantumKeyExchange`, which `HybridKeyExchange` is. When negotiation finds no key exchange in common,
+`negotiatedKeyExchangeAlgorithm` now throws `keyExchangeNegotiationFailure` with a diagnostic saying so,
+which `NIOSSHError.isMissingCommonKeyExchangeAlgorithm` reports. A shared key exchange without a shared host
+key, and cipher or MAC mismatches, throw the same error type as before without it. Nothing changes for code
+that sets neither property. `SFTPIntegrationTests` and `OfferedAlgorithmsTests` cover these through the app;
+see [seeing and requiring it](../../docs/KEY_SUPPORT.md#seeing-and-requiring-it).
 
 ## `CNIOSSHSntrup761`
 

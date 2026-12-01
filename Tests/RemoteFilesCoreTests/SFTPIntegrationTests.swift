@@ -201,6 +201,80 @@ final class SFTPIntegrationTests: XCTestCase {
             line.range(of: "kex: algorithm: ").flatMap { line[$0.upperBound...].split(separator: " ").first.map(String.init) }
         }
         XCTAssertEqual(agreed, [algorithm])
+        // What the app reports is what the server logged.
+        let reported = await server.service.keyExchange(of: server.profile.id)
+        XCTAssertEqual(reported, ConnectionKeyExchange(destination: algorithm))
+        XCTAssertEqual(reported?.isPostQuantum, KeyExchangeAlgorithm.isPostQuantum(algorithm))
+        let other = await server.service.keyExchange(of: UUID())
+        XCTAssertNil(other, "Only the open connection's key exchange is reported")
+        await server.service.disconnect()
+        let disconnected = await server.service.keyExchange(of: server.profile.id)
+        XCTAssertNil(disconnected)
+    }
+
+    /// With the requirement, a server offering only classical key exchanges is refused, and the message says why.
+    func testRequiredPostQuantumKeyExchangeRefusesAClassicalOnlyServer() async throws {
+        let server = try await limitedServer(sessions: 10, options: ["KexAlgorithms=curve25519-sha256,ecdh-sha2-nistp256"])
+        var profile = server.profile; profile.requiresPostQuantumKeyExchange = true
+        do {
+            _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
+            XCTFail("A classical-only server must be refused")
+        } catch RemoteFileError.unavailable(let message) {
+            XCTAssertEqual(message, SFTPRemoteFileService.noPostQuantumKeyExchange(jumpHost: false))
+        }
+        try await waitForLog(server, containing: "no matching key exchange method found")
+        XCTAssertFalse(try server.log().contains("Accepted publickey"), "Nothing is signed for a server that was refused")
+        // Without the requirement the same server is reached, classically.
+        _ = try await server.service.listDirectory(profile: server.profile, path: server.fixture.files)
+        let reported = await server.service.keyExchange(of: server.profile.id)
+        XCTAssertEqual(reported?.isPostQuantum, false)
+    }
+
+    /// With the requirement, either hybrid will do, under any name OpenSSH has given it.
+    func testRequiredPostQuantumKeyExchangeConnectsWithEitherHybrid() async throws {
+        for (options, expected) in [([String](), "mlkem768x25519-sha256"),
+                                    (["KexAlgorithms=curve25519-sha256,sntrup761x25519-sha512@openssh.com"], "sntrup761x25519-sha512@openssh.com")] {
+            let server = try await limitedServer(sessions: 10, options: options)
+            var profile = server.profile; profile.requiresPostQuantumKeyExchange = true
+            _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
+            let reported = await server.service.keyExchange(of: profile.id)
+            XCTAssertEqual(reported, ConnectionKeyExchange(destination: expected))
+        }
+    }
+
+    /// The requirement explains only a key-exchange mismatch; a missing cipher still gets the general message.
+    func testRequirementLeavesOtherMismatchesWithTheGeneralMessage() async throws {
+        let server = try await limitedServer(sessions: 10, options: ["Ciphers=chacha20-poly1305@openssh.com,aes128-ctr"])
+        var profile = server.profile; profile.requiresPostQuantumKeyExchange = true
+        do {
+            _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
+            XCTFail("A server without AES-GCM must not connect")
+        } catch RemoteFileError.unavailable(let message) {
+            XCTAssertEqual(message, SFTPRemoteFileService.noCommonAlgorithms(jumpHost: false))
+        }
+    }
+
+    /// Installing a key sends the account password, so with the requirement it is never sent over a classical exchange.
+    func testKeyInstallationWithTheRequirementNeverReachesAClassicalOnlyServer() async throws {
+        let server = try await limitedServer(sessions: 10, options: ["KexAlgorithms=curve25519-sha256"])
+        let identity = try await IdentityStore(secretStore: IntegrationSecrets()).generate(name: "Install")
+        var request = try PublicKeyInstallationRequest(host: server.profile.host, port: server.profile.port,
+                                                       username: server.profile.username, identity: identity)
+        request.requiresPostQuantumKeyExchange = true
+        let trust = try HostTrustStore(fileURL: URL(fileURLWithPath: server.directory).appendingPathComponent("install-trust-\(UUID().uuidString).json"))
+        do {
+            _ = try await SSHPublicKeyInstaller(trust: trust, timeoutSeconds: 60).install(request, password: "never-sent")
+            XCTFail("A classical-only server must be refused")
+        } catch PublicKeyInstallationError.noPostQuantumKeyExchange {}
+        try await waitForLog(server, containing: "no matching key exchange method found")
+    }
+
+    private func waitForLog(_ server: LimitedServer, containing text: String) async throws {
+        let deadline = ContinuousClock.now + .seconds(60)
+        while try !server.log().contains(text) {
+            guard ContinuousClock.now < deadline else { return XCTFail("The server must have logged \"\(text)\": \(try server.log())") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     private func assertNoCommonAlgorithms(options: [String], serverLog: String) async throws {
@@ -624,6 +698,26 @@ final class SFTPIntegrationTests: XCTestCase {
         let hopLog = try String(contentsOfFile: fixture.directory + "/jump-sshd.log", encoding: .utf8)
         XCTAssertTrue(hopLog.contains("Accepted publickey"))
         XCTAssertFalse(String(hopLog.dropFirst(hopBefore.count)).contains("Failed publickey"), "Destination key must never be offered to the bastion")
+    }
+
+    /// Both hops' key exchanges are reported, and the requirement applies to both.
+    func testJumpHostReportsBothKeyExchangesAndHonoursTheRequirement() async throws {
+        let (_, stores, profile) = try await jumpFixture()
+        let hop = try XCTUnwrap(profile.jumpHost)
+        let jumpEndpoint = HostEndpoint(host: hop.host, port: hop.port)
+        let fixture = try Fixture()
+        let jumpPublic = try String(contentsOfFile: fixture.directory + "/jump-host.pub", encoding: .utf8)
+        try await stores.trust.trustUnknown(endpoint: jumpEndpoint, key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: jumpPublic)))
+        try await stores.trustFixtureHost(through: jumpEndpoint)
+        var required = profile; required.requiresPostQuantumKeyExchange = true
+        for value in [profile, required] {
+            let service = stores.service()
+            addTeardownBlock { await service.disconnect() }
+            _ = try await service.listDirectory(profile: value, path: fixture.files)
+            let reported = await service.keyExchange(of: value.id)
+            XCTAssertEqual(reported, ConnectionKeyExchange(destination: "mlkem768x25519-sha256", jumpHost: "mlkem768x25519-sha256"))
+            XCTAssertEqual(reported?.isPostQuantum, true)
+        }
     }
 
     func testJumpHostChangedDestinationKeyBlocksDestinationAuthentication() async throws {
