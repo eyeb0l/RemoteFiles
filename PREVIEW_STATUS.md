@@ -2,6 +2,17 @@
 
 This is a dated record of feature work and validation, not a live test dashboard. Each result applies to the build, environment and date described with it; an installation or Simulator pass does not establish later physical-device acceptance. For current behavior, start with the [documentation index](docs/README.md). For checks still to perform, see [manual acceptance](docs/MANUAL_ACCEPTANCE.md) and the [roadmap](ROADMAP.md).
 
+**1 December 2026: Secure Enclave keys.**
+
+**Generate Key** offers an ECDSA P-256 key created in the device's Secure Enclave, which can't be exported. By default it asks for Face ID, Touch ID or the passcode before its first use in each foreground session. See [Secure Enclave keys](docs/KEY_SUPPORT.md#secure-enclave-keys).
+
+Built and tested on the Mac mini (macOS 27.2). `SecureEnclaveIdentityTests` (12, with a software stand-in) passed five times in a row with `IdentityTests` and `IdentitySelectiveClearTests`. 123 transport and identity tests passed against the OpenSSH fixture, none skipped. [Secure Enclave acceptance](Tests/SecureEnclaveAcceptance/README.md) ran `testSecureEnclaveKeySignsInToOpenSSHAndNeverLeavesTheDevice` on the mini's real Secure Enclave. It created a key, sshd logged accepting it, and export was refused; the key reopened from its handle and was deleted. The Mac's screen was locked, so the key used "after first unlock" instead of the app's "when unlocked". `RemoteFilesUI` built for iOS.
+
+Not yet run:
+- The user-presence acceptance test, which needs a person.
+- The Simulator lanes. The Simulator has no Secure Enclave, so it shows only Ed25519.
+- Generating and using a key on an iPhone or iPad.
+
 **1 December 2026: post-quantum key exchange.**
 
 Every connection now offers `mlkem768x25519-sha256`, the ML-KEM-768 and X25519 hybrid that OpenSSH has preferred since 10.0, ahead of the classical exchanges, which remain for servers without it. See [key exchange](docs/KEY_SUPPORT.md#key-exchange).

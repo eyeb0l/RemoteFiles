@@ -14,19 +14,30 @@ public struct IdentityMetadata: Identifiable, Codable, Hashable, Sendable {
     public let fingerprint: String
     public let requiresPassphrase: Bool
     public let keychainReference: String
+    /// Set for a key created in the Secure Enclave. Absent from metadata saved before such keys existed.
+    public let secureEnclave: SecureEnclaveIdentity?
 
     public init(id: UUID = UUID(), name: String, algorithm: String = "ssh-ed25519", publicKey: String,
-                fingerprint: String, requiresPassphrase: Bool, keychainReference: String) {
+                fingerprint: String, requiresPassphrase: Bool, keychainReference: String,
+                secureEnclave: SecureEnclaveIdentity? = nil) {
         self.id = id; self.name = name; self.algorithm = algorithm; self.publicKey = publicKey
         self.fingerprint = fingerprint; self.requiresPassphrase = requiresPassphrase
-        self.keychainReference = keychainReference
+        self.keychainReference = keychainReference; self.secureEnclave = secureEnclave
     }
+}
+
+/// How a Secure Enclave key may be used. Fixed when the key is created.
+public struct SecureEnclaveIdentity: Codable, Hashable, Sendable {
+    /// Face ID, Touch ID or the device passcode is asked for before the key is used in each foreground session.
+    public let requiresUserPresence: Bool
+    public init(requiresUserPresence: Bool) { self.requiresUserPresence = requiresUserPresence }
 }
 
 public enum IdentityError: LocalizedError, Equatable, Sendable {
     case publicKeyOnly, malformedKey, unsupportedFormat(String), missingPassphrase, decryptionFailed
     case missingSecret, keychain(Int32), identityInUse, sessionEnded
     case biometricsUnavailable, biometricsDeclined
+    case secureEnclaveUnavailable, hardwareKeyUnavailable, hardwareKeyDeclined, hardwareKeyNeedsPasscode, notExportable
 
     public var errorDescription: String? {
         switch self {
@@ -41,6 +52,11 @@ public enum IdentityError: LocalizedError, Equatable, Sendable {
         case .sessionEnded: return "The connection session ended. Unlock the identity again to reconnect."
         case .biometricsUnavailable: return "Face ID unlock is no longer available for this key, for example because Face ID changed. Enter its passphrase; you can turn Face ID unlock on again."
         case .biometricsDeclined: return "Face ID didn't unlock the key. Enter its passphrase instead."
+        case .secureEnclaveUnavailable: return "This device's Secure Enclave couldn't create a key. Generate an Ed25519 key instead."
+        case .hardwareKeyUnavailable: return "This key's Secure Enclave isn't available, for example because the key was created on another device or before this one was erased. Generate a new key and add its public key to the server."
+        case .hardwareKeyDeclined: return "The key wasn't used because Face ID or the passcode wasn't confirmed. Connect again to try again."
+        case .hardwareKeyNeedsPasscode: return "Asking for Face ID or the passcode before using this key needs a device passcode. Set one in Settings, then try again."
+        case .notExportable: return "This key was created in the Secure Enclave and can't leave this device. To connect from another device, generate a key there and add its public key to the server."
         }
     }
 }
@@ -182,7 +198,7 @@ public struct KeychainBiometricKeyStore: BiometricKeyStore {
 
 public actor IdentityStore {
     private struct StoredSecret: Codable {
-        enum Format: String, Codable { case generatedEd25519, importedOpenSSH, biometricSigningKey }
+        enum Format: String, Codable { case generatedEd25519, importedOpenSSH, biometricSigningKey, secureEnclaveP256 }
         let version: Int
         let format: Format
         let bytes: Data
@@ -191,6 +207,8 @@ public actor IdentityStore {
     private let secretStore: any IdentitySecretStore
     /// Nil where biometric Keychain items are unavailable, such as the macOS test host.
     private let biometricStore: (any BiometricKeyStore)?
+    /// Nil where there is no Secure Enclave to use.
+    private let secureEnclave: (any SecureEnclaveKeyStore)?
     private var unlocked: [UUID: IdentityPrivateKey] = [:]
     private var sessionGeneration: UInt64 = 0
     /// Counts the times a selective clear locked or discarded one identity. An unlock that began before
@@ -199,12 +217,20 @@ public actor IdentityStore {
     private var identityGenerations: [UUID: UInt64] = [:]
     /// Unlocks that have begun and not finished, per identity, so a selective clear knows to end them.
     private var unlocking: [UUID: Int] = [:]
+    /// The Secure Enclave confirmation in progress for each key, so that connections unlocking it together,
+    /// such as several servers reconnecting in the foreground, ask once.
+    private var confirming: [UUID: Task<IdentityPrivateKey, Error>] = [:]
 
     public init(secretStore: any IdentitySecretStore = KeychainIdentitySecretStore(),
-                biometricStore: (any BiometricKeyStore)? = IdentityStore.defaultBiometricStore) {
+                biometricStore: (any BiometricKeyStore)? = IdentityStore.defaultBiometricStore,
+                secureEnclave: (any SecureEnclaveKeyStore)? = CryptoKitSecureEnclaveKeyStore()) {
         self.secretStore = secretStore
         self.biometricStore = biometricStore
+        self.secureEnclave = secureEnclave
     }
+
+    /// Whether `generateSecureEnclaveKey` can work here. False in the Simulator.
+    public nonisolated var canGenerateSecureEnclaveKeys: Bool { secureEnclave?.isAvailable ?? false }
 
     public static var defaultBiometricStore: (any BiometricKeyStore)? {
         #if os(iOS)
@@ -218,6 +244,22 @@ public actor IdentityStore {
         let key = Curve25519.Signing.PrivateKey()
         let metadata = try makeMetadata(name: name, key: .ed25519(key), requiresPassphrase: false)
         let secret = StoredSecret(version: 1, format: .generatedEd25519, bytes: key.rawRepresentation)
+        try secretStore.save(JSONEncoder().encode(secret), reference: metadata.keychainReference)
+        return metadata
+    }
+
+    /// Creates a P-256 key in the Secure Enclave. Keychain keeps only its device-bound handle; the key can't be
+    /// exported. With `requiringUserPresence`, Face ID, Touch ID or the passcode is asked for before each use.
+    public func generateSecureEnclaveKey(name: String, requiringUserPresence: Bool) throws -> IdentityMetadata {
+        guard let secureEnclave, secureEnclave.isAvailable else { throw IdentityError.secureEnclaveUnavailable }
+        let created = try secureEnclave.generate(requiringUserPresence: requiringUserPresence)
+        let details = try HostKeyDetails(publicKey: created.publicKey)
+        guard details.algorithm == "ecdsa-sha2-nistp256" else { throw IdentityError.secureEnclaveUnavailable }
+        let id = UUID()
+        let metadata = IdentityMetadata(id: id, name: name, algorithm: details.algorithm, publicKey: details.publicKey,
+                                        fingerprint: details.fingerprint, requiresPassphrase: false, keychainReference: id.uuidString,
+                                        secureEnclave: SecureEnclaveIdentity(requiresUserPresence: requiringUserPresence))
+        let secret = StoredSecret(version: 1, format: .secureEnclaveP256, bytes: created.handle)
         try secretStore.save(JSONEncoder().encode(secret), reference: metadata.keychainReference)
         return metadata
     }
@@ -237,7 +279,9 @@ public actor IdentityStore {
         return metadata
     }
 
-    public func unlock(_ metadata: IdentityMetadata, passphrase: String? = nil) async throws -> IdentityPrivateKey {
+    /// A Secure Enclave key that requires user presence asks for Face ID, Touch ID or the passcode here, with
+    /// `reason`, or a default naming the key.
+    public func unlock(_ metadata: IdentityMetadata, passphrase: String? = nil, reason: String? = nil) async throws -> IdentityPrivateKey {
         if let key = unlocked[metadata.id] { return key }
         let data = try secretStore.load(reference: metadata.keychainReference)
         guard let secret = try? JSONDecoder().decode(StoredSecret.self, from: data), secret.version == 1 else {
@@ -246,17 +290,40 @@ public actor IdentityStore {
         let generation = sessionGeneration, identityGeneration = identityGenerations[metadata.id, default: 0]
         unlocking[metadata.id, default: 0] += 1
         defer { finishedUnlocking(metadata.id) }
-        let key = try await Task.detached(priority: .userInitiated) {
-            switch secret.format {
-            case .generatedEd25519:
-                return IdentityPrivateKey.ed25519(try Curve25519.Signing.PrivateKey(rawRepresentation: secret.bytes))
-            case .importedOpenSSH:
-                guard let text = String(data: secret.bytes, encoding: .utf8) else { throw IdentityError.malformedKey }
-                return try OpenSSHIdentityParser.parse(text, passphrase: passphrase).key
-            case .biometricSigningKey:
-                throw IdentityError.malformedKey // Never stored as the primary secret.
+        let key: IdentityPrivateKey
+        if secret.format == .secureEnclaveP256 {
+            guard let secureEnclave, let options = metadata.secureEnclave else { throw IdentityError.hardwareKeyUnavailable }
+            // Another unlock's confirmation serves this one too, unless it was refused or cancelled; then this one asks.
+            var shared: IdentityPrivateKey?
+            if let pending = confirming[metadata.id] {
+                shared = try? await pending.value
+                try Task.checkCancellation()
             }
-        }.value
+            if let shared {
+                key = shared
+            } else {
+                let handle = secret.bytes, reason = reason ?? "Use the SSH key “\(metadata.name)” to connect."
+                let confirmation = Task {
+                    try await secureEnclave.signingKey(handle: handle, requiringUserPresence: options.requiresUserPresence, reason: reason)
+                }
+                confirming[metadata.id] = confirmation
+                defer { if confirming[metadata.id] == confirmation { confirming.removeValue(forKey: metadata.id) } }
+                // Only the unlock that asked dismisses the prompt when cancelled; those waiting on it don't.
+                key = try await withTaskCancellationHandler { try await confirmation.value } onCancel: { confirmation.cancel() }
+            }
+        } else {
+            key = try await Task.detached(priority: .userInitiated) {
+                switch secret.format {
+                case .generatedEd25519:
+                    return IdentityPrivateKey.ed25519(try Curve25519.Signing.PrivateKey(rawRepresentation: secret.bytes))
+                case .importedOpenSSH:
+                    guard let text = String(data: secret.bytes, encoding: .utf8) else { throw IdentityError.malformedKey }
+                    return try OpenSSHIdentityParser.parse(text, passphrase: passphrase).key
+                case .biometricSigningKey, .secureEnclaveP256:
+                    throw IdentityError.malformedKey // Never stored as the primary secret, or handled above.
+                }
+            }.value
+        }
         try Task.checkCancellation()
         guard generation == sessionGeneration, identityGeneration == identityGenerations[metadata.id, default: 0] else {
             throw IdentityError.sessionEnded
@@ -299,6 +366,8 @@ public actor IdentityStore {
             exported = secret.bytes
         case .biometricSigningKey:
             throw IdentityError.malformedKey
+        case .secureEnclaveP256:
+            throw IdentityError.notExportable
         }
         try Task.checkCancellation()
         return exported
@@ -312,7 +381,7 @@ public actor IdentityStore {
     /// Keeps this encrypted identity's unlocked key behind the currently enrolled biometrics. It must
     /// already be unlocked with its passphrase in this session; the passphrase itself is never stored.
     public func enableBiometricUnlock(_ metadata: IdentityMetadata) throws {
-        guard metadata.requiresPassphrase, let key = unlocked[metadata.id] else { throw IdentityError.missingPassphrase }
+        guard metadata.requiresPassphrase, !metadata.isHardwareBacked, let key = unlocked[metadata.id] else { throw IdentityError.missingPassphrase }
         guard let biometricStore else { throw IdentityError.biometricsUnavailable }
         let secret = StoredSecret(version: 1, format: .biometricSigningKey, bytes: key.rawRepresentation)
         try biometricStore.save(JSONEncoder().encode(secret), reference: metadata.keychainReference)

@@ -16,7 +16,7 @@ does not block RemoteFiles; see [dependency maintenance](docs/CITADEL_UPSTREAM.m
 
 ## Improvements under consideration
 
-- More verified private-key protection formats, post-quantum identities and hardware-backed security-key identities. OpenSSH's only post-quantum identity, `ssh-mldsa44-ed25519`, is enabled from 10.6 (October 2026), whose keys replace those of the experimental `@openssh.com` version in 10.4 and 10.5. Importing it waits for wider server support and a settled specification (its draft was replaced in 2026), and needs an ML-DSA-44 implementation, which neither CryptoKit nor swift-crypto has. OpenSSH RSA/ECDSA imports and optional biometric unlock are already available; see [key support](docs/KEY_SUPPORT.md).
+- More verified private-key protection formats, post-quantum identities, and security keys such as a YubiKey (`sk-` identities). OpenSSH's only post-quantum identity, `ssh-mldsa44-ed25519`, is enabled from 10.6 (October 2026), whose keys replace those of the experimental `@openssh.com` version in 10.4 and 10.5. Importing it waits for wider server support and a settled specification (its draft was replaced in 2026), and needs an ML-DSA-44 implementation, which neither CryptoKit nor swift-crypto has. OpenSSH RSA/ECDSA imports, optional biometric unlock and [Secure Enclave keys](docs/KEY_SUPPORT.md#secure-enclave-keys) are already available; see [key support](docs/KEY_SUPPORT.md).
 - Showing which key exchange a connection used, and an option to require a post-quantum one. See [key exchange](docs/KEY_SUPPORT.md#key-exchange).
 - Physical-device layout and memory acceptance of reading history. Layout-independent text/block anchors cover Markdown, Source (including plain text) and static HTML; remote and offline PDFs save their page position; offline copies share the connected reader's history; inactive reader-content eviction is implemented. Standalone images fit their view and have no position to save. See [reader behavior](docs/READER.md).
 - Updating saved search indexes while the app is closed. Indexes set to **Update Automatically** update only while the app is open and connected; see [folder search](docs/FOLDER_BROWSING.md#updating-automatically).
@@ -26,6 +26,7 @@ does not block RemoteFiles; see [dependency maintenance](docs/CITADEL_UPSTREAM.m
 <a id="separate-write-capable-iteration"></a>
 ## Newly implemented
 
+- Secure Enclave keys: an ECDSA P-256 key created in the device's Secure Enclave, which can't be exported, optionally confirmed with Face ID, Touch ID or the passcode before use. See [Secure Enclave keys](docs/KEY_SUPPORT.md#secure-enclave-keys).
 - Post-quantum key exchange: connections offer `mlkem768x25519-sha256` first, then `sntrup761x25519-sha512`, which OpenSSH servers from 8.5 agree on, so a session recorded now can't be decrypted later by a quantum computer alone. See [key exchange](docs/KEY_SUPPORT.md#key-exchange).
 - Uploads, and copies from one server to another, with a taken name always asked about and interrupted transfers continued from the bytes the server kept. See [uploads and copies](docs/TRANSFERS.md).
 - Several servers stay connected at once, each where it was left, so switching between them in the iPad library is immediate. See [iPad workspace](docs/IPAD.md#several-servers-at-once).

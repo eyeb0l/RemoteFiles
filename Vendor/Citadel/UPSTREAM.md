@@ -145,6 +145,9 @@ needs distinct authentication and public-key-format identifiers (RFC 8332).
 The manifest requires swift-crypto 5.1.1 or later where upstream requires 3.12.3. Citadel still
 imports `CCryptoBoringSSL` and `_CryptoExtras` directly; both are still shipped, and no source
 change was needed.
+`SSHAuthenticationMethod.privateKey(username:privateKey:)` offers any `NIOSSHPrivateKey`; RemoteFiles uses it
+for Secure Enclave P-256 identities, which NIOSSH signs with directly. It shares the private initialiser that
+`rsaSHA2` uses, so the offer and its failures behave as for the other keys.
 Generated Ed25519 identities, cipher/KDF limits and host-key defaults are unchanged.
 Runtime `ssh-keygen` import/fingerprint tests and independent OpenSSH authentication
 cover every supported curve, encrypted/unencrypted originals and RSA SHA-2 fallback.

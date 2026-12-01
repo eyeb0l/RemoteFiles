@@ -98,6 +98,11 @@ public final class SSHAuthenticationMethod: NIOSSHClientUserAuthenticationDelega
         return SSHAuthenticationMethod(username: username, offer: .privateKey(.init(privateKey: .init(p521Key: privateKey))))
     }
     
+    /// Any key NIOSSH can sign with, such as one held in the Secure Enclave.
+    public static func privateKey(username: String, privateKey: NIOSSHPrivateKey) -> SSHAuthenticationMethod {
+        SSHAuthenticationMethod(username: username, keys: [privateKey])
+    }
+
     public static func custom(_ auth: NIOSSHClientUserAuthenticationDelegate) -> SSHAuthenticationMethod {
         return SSHAuthenticationMethod(custom: auth)
     }

@@ -1073,7 +1073,7 @@ final class AppModel {
         if keepingListings {
             documents.removeAll(); documentOrder.removeAll()
             for profile in metadata.connections where profile.identityIDs.contains(where: { id in
-                metadata.identities.contains { $0.id == id && $0.requiresPassphrase }
+                metadata.identities.contains { $0.id == id && $0.needsInteractiveUnlock }
             }) { forgetListings(of: profile.id) }
             for key in directories.keys { directories[key]?.storedAt = nil }
         } else { clearCaches() }
