@@ -52,7 +52,11 @@ struct ConnectionDetailsView: View {
         if exchange.isPostQuantum {
             return "The keys come from a lattice-based exchange combined with X25519, so a recording of this connection can't be decrypted later without breaking both, even by a quantum computer."
         }
-        return "This server\(profile.jumpHost == nil ? "" : " or its jump host") offers no post-quantum key exchange. Someone who records this connection could decrypt it if they later have a quantum computer large enough to break it."
+        if KeyExchangeAlgorithm.isPostQuantum(exchange.destination) {
+            // Only the jump hop is classical: the server's own session inside the tunnel keeps its post-quantum exchange.
+            return "The jump host offers no post-quantum key exchange, so a recording of the tunnel through it could be decrypted later by a large enough quantum computer. The server's own exchange inside the tunnel is post-quantum, so what you open on the server stays protected."
+        }
+        return "This server offers no post-quantum key exchange. Someone who records this connection could decrypt it if they later have a quantum computer large enough to break it."
     }
 
     private func footnote(_ exchange: ConnectionKeyExchange) -> String? {
@@ -97,7 +101,7 @@ private struct KeyExchangeSummary: View {
 }
 
 /// One hop's agreed algorithm, by its readable and its SSH name. Behind a jump host each row also names its hop
-/// and shows whether that hop is post-quantum, because the two hops can differ.
+/// and says whether that hop is post-quantum, because the two hops can differ.
 private struct KeyExchangeRow: View {
     let name: String
     let hop: String?
@@ -111,7 +115,10 @@ private struct KeyExchangeRow: View {
             if dynamicTypeSize.isAccessibilitySize {
                 // The hop goes above the names, which then have the row's whole width.
                 VStack(alignment: .leading, spacing: 4) {
-                    if let hop { HStack(alignment: .firstTextBaseline) { status; Text(hop).foregroundStyle(.secondary) } }
+                    if let hop {
+                        HStack(alignment: .firstTextBaseline) { status; Text(hop).foregroundStyle(.secondary) }
+                        statusName
+                    }
                     names
                 }
             } else {
@@ -120,7 +127,11 @@ private struct KeyExchangeRow: View {
                     names
                     if let hop {
                         Spacer(minLength: 12)
-                        Text(hop).foregroundStyle(.secondary).fixedSize()
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(hop).foregroundStyle(.secondary)
+                            statusName
+                        }
+                        .fixedSize()
                     }
                 }
             }
@@ -134,6 +145,12 @@ private struct KeyExchangeRow: View {
 
     private var status: some View {
         Image(systemName: KeyExchangeAlgorithm.statusSymbol(postQuantum: postQuantum))
+            .foregroundStyle(KeyExchangeAlgorithm.statusTint(postQuantum: postQuantum))
+    }
+
+    private var statusName: some View {
+        Text(KeyExchangeAlgorithm.statusName(postQuantum: postQuantum))
+            .font(.footnote)
             .foregroundStyle(KeyExchangeAlgorithm.statusTint(postQuantum: postQuantum))
     }
 
