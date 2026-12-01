@@ -296,13 +296,16 @@ public actor IdentityStore {
             guard let secureEnclave, let options = metadata.secureEnclave else { throw IdentityError.hardwareKeyUnavailable }
             // Another unlock's confirmation serves this one too, unless it was refused or cancelled; then this one asks.
             var shared: IdentityPrivateKey?
-            if let pending = confirming[metadata.id], pending.generation == generation, pending.identityGeneration == identityGeneration {
+            while shared == nil, let pending = confirming[metadata.id],
+                  pending.generation == generation, pending.identityGeneration == identityGeneration {
                 shared = try? await pending.task.value
                 try Task.checkCancellation()
                 // A session cleared meanwhile cancelled that confirmation; this unlock can't succeed, so don't ask again.
                 guard generation == sessionGeneration, identityGeneration == identityGenerations[metadata.id, default: 0] else {
                     throw IdentityError.sessionEnded
                 }
+                // Refused or cancelled: join a replacement another waiter has started, or ask if there is none yet.
+                if shared == nil, confirming[metadata.id]?.task == pending.task { break }
             }
             if let shared {
                 key = shared
