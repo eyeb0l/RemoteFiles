@@ -100,3 +100,18 @@ Public keys use NIOSSH's canonical OpenSSH serialisation, including the SSH algo
 Fingerprints and public keys are shown in monospaced, selectable text typeset as non-linguistic content (`zxx`). Long values wrap between any two characters without the hyphen iOS otherwise adds to wrapped English words, so every visible character belongs to the value. Copied text and VoiceOver labels use the unchanged string. `FingerprintWrapTests` checks the laid-out glyphs at narrow widths and large Dynamic Type sizes.
 
 Trust is scoped to normalised hostname/address and port. Unknown keys block connection and expose a fingerprint for explicit acceptance. Trusted keys persist atomically in a separate versioned metadata document. A changed key blocks and cannot be overwritten by the unknown-key acceptance method. Reset removes trust; a subsequent connection must still be independently verified and explicitly accepted. A corrupt trust document blocks loading rather than silently discarding previous trust. The asynchronous transport validator completes without holding a networking event loop open for UI interaction.
+
+## Key exchange
+
+Every connection, jump hosts and public-key installation included, offers the post-quantum hybrid `mlkem768x25519-sha256` first, then `ecdh-sha2-nistp384`, `ecdh-sha2-nistp256`, `ecdh-sha2-nistp521`, `curve25519-sha256` and `curve25519-sha256@libssh.org`. The server takes the first of these it also supports. OpenSSH has supported the hybrid since 9.9 and preferred it since 10.0, so current OpenSSH servers agree on it; a server without it connects with a classical exchange, as before.
+
+The hybrid follows [draft-ietf-sshm-mlkem-hybrid-kex](https://datatracker.ietf.org/doc/draft-ietf-sshm-mlkem-hybrid-kex/). The client sends an ML-KEM-768 ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)) encapsulation key and an X25519 public key; the server replies with a ciphertext for the first and its own X25519 key. The shared secret is SHA-256 of both secrets, so someone who records a session now can decrypt it later only by breaking both ML-KEM-768 and X25519. A quantum computer breaks X25519, not ML-KEM. Identity keys are a different case: a signature forged later cannot reach into a session that has ended, so they protect only logins made after such a computer exists, and replacing them then is enough. ML-KEM comes from CryptoKit (iOS 26 and macOS 26 or later); the exchange is a local addition to the vendored SwiftNIO SSH ([provenance](../Vendor/swift-nio-ssh/UPSTREAM.md)).
+
+What is not done yet:
+
+- The app does not show which exchange a connection used, and cannot require the hybrid for a connection.
+- `sntrup761x25519-sha512`, which OpenSSH also offers, rests on a different lattice problem (NTRU Prime) and would leave an alternative if ML-KEM weakened. CryptoKit has no implementation.
+- ML-KEM-1024 hybrids such as the draft's `mlkem1024nistp384-sha384` give a higher security level, but OpenSSH 10.5 doesn't offer one, so a server would rarely agree.
+- Strict key exchange, the Terrapin countermeasure, is still absent; the hybrid does not change that, and the ciphers stay pinned to AES-GCM (`OfferedAlgorithmsTests`).
+
+`HybridKeyExchangeTests` checks the exchange against an independent server written in the test from the draft, including both cases where encoding the shared secret as an `mpint` instead of a `string` would change it (a first byte of zero, and one with its top bit set), plus rekeying, a tampered ciphertext, an all-zero X25519 secret and messages of the wrong length. `SFTPIntegrationTests` checks that OpenSSH agrees on the hybrid and that a server offering only `curve25519-sha256` still connects.

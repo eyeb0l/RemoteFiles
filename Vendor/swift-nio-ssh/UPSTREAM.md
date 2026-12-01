@@ -40,11 +40,13 @@ not reach.
 
 ### Checking the local changes
 
-On 14 November 2026, at `50b8aaa`, `Sources/NIOSSH` differed from the fork at the pinned revision in
-seven files (91 lines added, 14 removed, ignoring trailing whitespace): `SSHChildChannel.swift`,
-`CustomKeys.swift`, `NIOSSHPublicKey.swift`, `NIOSSHSignature.swift`, `SSHMessages.swift`,
-`SSHPacketParser.swift` and `UserAuthSignablePayload.swift`. Those are the changes described below,
-and nothing else. To repeat the comparison:
+On 1 December 2026, with the post-quantum key exchange, `Sources/NIOSSH` differed from the fork at
+the pinned revision in eleven files (329 lines added, 36 removed, ignoring trailing whitespace):
+`SSHChildChannel.swift`, `SSHConnectionStateMachine.swift`, `HybridMLKEMKeyExchange.swift` (new),
+`SSHKeyExchangeStateMachine.swift`, `CustomKeys.swift`, `NIOSSHPublicKey.swift`,
+`NIOSSHSignature.swift`, `NIOSSHHandler.swift`, `SSHMessages.swift`, `SSHPacketParser.swift` and
+`UserAuthSignablePayload.swift`. Those are the changes described below, and nothing else. To repeat
+the comparison:
 
 ```sh
 git clone https://github.com/Wellz26/swift-nio-ssh fork && git -C fork checkout d88989f3d3bb1dfb2a38ce4af598afbf7fc3095c
@@ -86,3 +88,15 @@ returned those lines with it, so the host's signature never verified and such a 
 be reached (`NIOSSHError.invalidExchangeHashSignature`). Apple fixed this in July 2023 (#153), after
 the fork diverged. `SFTPDirectoryReadTests.testLinesBeforeTheServersVersionStringDoNotBreakKeyExchange`
 covers it.
+
+Local addition: the post-quantum hybrid key exchange `mlkem768x25519-sha256`
+(draft-ietf-sshm-mlkem-hybrid-kex), in `Key Exchange/HybridMLKEMKeyExchange.swift`. Neither the fork
+nor Apple's `main` has it. It uses CryptoKit's ML-KEM-768 and X25519, so it exists only on macOS 26,
+iOS 26 and the matching releases of other platforms, and is left out of the list elsewhere.
+`SSHKeyExchangeStateMachine.bundledKeyExchangeImplementations` puts it first, which makes it the
+client's first offer; the order of the elliptic-curve exchanges after it is unchanged. Unlike them,
+it hashes the shared secret as an SSH `string`, not an `mpint`, in the exchange hash and in key
+derivation, and it rejects an all-zero X25519 secret. The state machine and message formats are
+untouched: the hybrid reuses message numbers 30 and 31 and their single-string payloads.
+`HybridKeyExchangeTests` and `SFTPIntegrationTests` cover it; see
+[key exchange](../../docs/KEY_SUPPORT.md#key-exchange).

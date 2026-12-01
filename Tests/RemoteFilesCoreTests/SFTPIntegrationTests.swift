@@ -169,6 +169,28 @@ final class SFTPIntegrationTests: XCTestCase {
             options: ["KexAlgorithms=diffie-hellman-group14-sha256"], serverLog: "no matching key exchange method found")
     }
 
+    /// The app offers the post-quantum hybrid first, so it is what OpenSSH (which has supported it since 9.9)
+    /// agrees on. Keys derived differently from OpenSSH's would fail the host signature or the first packet.
+    func testOpenSSHAgreesOnThePostQuantumHybridKeyExchange() async throws {
+        try await assertKeyExchange("mlkem768x25519-sha256", options: [])
+    }
+
+    /// A server without the hybrid, such as OpenSSH before 9.9, still connects with a classical exchange.
+    func testServerWithoutThePostQuantumHybridFallsBackToCurve25519() async throws {
+        try await assertKeyExchange("curve25519-sha256", options: ["KexAlgorithms=curve25519-sha256"])
+    }
+
+    private func assertKeyExchange(_ algorithm: String, options: [String]) async throws {
+        let server = try await limitedServer(sessions: 10, options: options + ["LogLevel=DEBUG1"])
+        let listing = try await server.service.listDirectory(profile: server.profile, path: server.fixture.files)
+        XCTAssertFalse(listing.entries.isEmpty)
+        // sshd ends its lines with CR LF, which Swift reads as one character.
+        let agreed = try server.log().split(whereSeparator: \.isNewline).compactMap { line in
+            line.range(of: "kex: algorithm: ").flatMap { line[$0.upperBound...].split(separator: " ").first.map(String.init) }
+        }
+        XCTAssertEqual(agreed, [algorithm])
+    }
+
     private func assertNoCommonAlgorithms(options: [String], serverLog: String) async throws {
         let server = try await limitedServer(sessions: 10, options: options)
         do {
