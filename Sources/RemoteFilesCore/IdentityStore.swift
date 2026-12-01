@@ -299,6 +299,10 @@ public actor IdentityStore {
             if let pending = confirming[metadata.id], pending.generation == generation, pending.identityGeneration == identityGeneration {
                 shared = try? await pending.task.value
                 try Task.checkCancellation()
+                // A session cleared meanwhile cancelled that confirmation; this unlock can't succeed, so don't ask again.
+                guard generation == sessionGeneration, identityGeneration == identityGenerations[metadata.id, default: 0] else {
+                    throw IdentityError.sessionEnded
+                }
             }
             if let shared {
                 key = shared

@@ -139,6 +139,23 @@ final class SecureEnclaveIdentityTests: XCTestCase {
         XCTAssertEqual(enclave.prompts, 2, "The unlock in the new session asked for itself")
     }
 
+    /// Ending the session while two unlocks share a confirmation ends both, without asking again.
+    func testSessionEndingWhileUnlocksShareAConfirmationAsksNoMore() async throws {
+        let enclave = SoftwareSecureEnclave()
+        let store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: nil, secureEnclave: enclave)
+        let identity = try await store.generateSecureEnclaveKey(name: "Enclave", requiringUserPresence: true)
+        enclave.answer = .wait
+        let asking = Task { try await store.unlock(identity) }
+        try await enclave.waitForPrompt()
+        let waiting = Task { try await store.unlock(identity) }
+        try await Task.sleep(for: .milliseconds(50))
+        await store.clearSession()
+        enclave.release()
+        await assertThrows(IdentityError.sessionEnded) { _ = try await asking.value }
+        await assertThrows(IdentityError.sessionEnded) { _ = try await waiting.value }
+        XCTAssertEqual(enclave.prompts, 1)
+    }
+
     /// Locking one key while it is being confirmed, as when its last connection is removed, ends that confirmation.
     func testSelectiveClearEndsThatKeysConfirmation() async throws {
         let enclave = SoftwareSecureEnclave()
