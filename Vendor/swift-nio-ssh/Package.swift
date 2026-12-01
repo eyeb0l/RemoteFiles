@@ -50,9 +50,11 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-atomics.git", from: "1.0.2"),
     ],
     targets: [
+        .target(name: "CNIOSSHSntrup761"),
         .target(
             name: "NIOSSH",
             dependencies: [
+                "CNIOSSHSntrup761",
                 .product(name: "NIO", package: "swift-nio"),
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOConcurrencyHelpers", package: "swift-nio"),

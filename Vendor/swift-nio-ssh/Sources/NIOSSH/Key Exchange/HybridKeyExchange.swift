@@ -9,45 +9,61 @@ import Foundation
 import NIOCore
 import NIOFoundationCompat
 
-/// `mlkem768x25519-sha256`: the post-quantum hybrid key exchange OpenSSH has preferred by default
-/// since 10.0, as specified in draft-ietf-sshm-mlkem-hybrid-kex.
+/// A post-quantum key encapsulation mechanism paired with X25519 in an SSH hybrid key exchange.
+protocol HybridKEM {
+    /// The exchange's hash: of the two secrets, of the exchange hash's inputs and in key derivation.
+    associatedtype Hasher: HashFunction
+    associatedtype DecapsulationKey
+
+    static var keyExchangeAlgorithmNames: [Substring] { get }
+    static var publicKeyLength: Int { get }
+    static var ciphertextLength: Int { get }
+
+    static func generateDecapsulationKey() -> (key: DecapsulationKey, publicKey: [UInt8])
+    /// `publicKey` has `publicKeyLength` bytes.
+    static func encapsulate(to publicKey: [UInt8]) throws -> (sharedSecret: SymmetricKey, ciphertext: [UInt8])
+    /// `ciphertext` has `ciphertextLength` bytes.
+    static func decapsulate(_ ciphertext: [UInt8], with key: DecapsulationKey) throws -> SymmetricKey
+}
+
+/// The hybrid key exchanges OpenSSH offers, `mlkem768x25519-sha256` (draft-ietf-sshm-mlkem-hybrid-kex)
+/// and `sntrup761x25519-sha512` (draft-josefsson-ntruprime-ssh). Both have the same shape:
 ///
-/// The client sends `C_INIT`, an ML-KEM-768 encapsulation key (1,184 bytes) followed by an X25519
-/// public key (32 bytes). The server encapsulates to the first and agrees on the second, and replies
-/// with `S_REPLY`, the ML-KEM ciphertext (1,088 bytes) followed by its own X25519 public key. Both
-/// derive `K = SHA-256(K_PQ || K_CL)`, where `K_PQ` is the ML-KEM shared secret and `K_CL` the raw
-/// X25519 shared secret. An attacker has to break both ML-KEM-768 and X25519 to recover `K`.
+/// The client sends `C_INIT`, a post-quantum public key followed by an X25519 public key (32 bytes).
+/// The server encapsulates to the first and agrees on the second, and replies with `S_REPLY`, the
+/// ciphertext followed by its own X25519 public key. Both derive `K = HASH(K_PQ || K_CL)`, where
+/// `K_PQ` is the KEM's shared secret and `K_CL` the raw X25519 shared secret. An attacker has to
+/// break both the KEM and X25519 to recover `K`.
 ///
 /// Unlike the elliptic-curve exchanges, `K` enters the exchange hash and every key derivation as an
 /// SSH `string`, not an `mpint`: no leading zero bytes are stripped and no sign byte is added.
-@available(macOS 26.0, iOS 26.0, watchOS 26.0, tvOS 26.0, macCatalyst 26.0, visionOS 26.0, *)
-struct HybridMLKEMKeyExchange: NIOSSHKeyExchangeAlgorithmProtocol {
-    static let mlkemPublicKeyLength = 1184
-    static let mlkemCiphertextLength = 1088
-    static let x25519PublicKeyLength = 32
+struct HybridKeyExchange<KEM: HybridKEM>: NIOSSHKeyExchangeAlgorithmProtocol {
+    static var x25519PublicKeyLength: Int { 32 }
+    static var clientInitLength: Int { KEM.publicKeyLength + x25519PublicKeyLength }
+    static var serverReplyLength: Int { KEM.ciphertextLength + x25519PublicKeyLength }
 
     static var keyExchangeInitMessageId: UInt8 { 30 }
     static var keyExchangeReplyMessageId: UInt8 { 31 }
-    static var keyExchangeAlgorithmNames: [Substring] { ["mlkem768x25519-sha256"] }
+    static var keyExchangeAlgorithmNames: [Substring] { KEM.keyExchangeAlgorithmNames }
 
     private let ourRole: SSHConnectionRole
     private let previousSessionIdentifier: ByteBuffer?
     private let ourX25519Key = Curve25519.KeyAgreement.PrivateKey()
-    /// Only the client generates an ML-KEM key; the server encapsulates to the client's.
-    private let ourMLKEMKey: MLKEM768.PrivateKey?
+    /// Only the client generates a KEM key; the server encapsulates to the client's.
+    private let ourKEMKey: (key: KEM.DecapsulationKey, publicKey: [UInt8])?
 
     init(ourRole: SSHConnectionRole, previousSessionIdentifier: ByteBuffer?) {
         self.ourRole = ourRole
         self.previousSessionIdentifier = previousSessionIdentifier
-        // Generation fails only if the system random number generator does. The protocol's initialiser
-        // cannot throw, and continuing without a post-quantum key would silently weaken the exchange.
-        self.ourMLKEMKey = ourRole.isClient ? try! MLKEM768.PrivateKey.generate() : nil
+        self.ourKEMKey = ourRole.isClient ? KEM.generateDecapsulationKey() : nil
     }
+
+    private var name: Substring { KEM.keyExchangeAlgorithmNames[0] }
 
     func initiateKeyExchangeClientSide(allocator: ByteBufferAllocator) -> ByteBuffer {
         precondition(self.ourRole.isClient, "Only clients may initiate the client side key exchange!")
-        var buffer = allocator.buffer(capacity: Self.mlkemPublicKeyLength + Self.x25519PublicKeyLength)
-        buffer.writeContiguousBytes(self.ourMLKEMKey!.publicKey.rawRepresentation)
+        var buffer = allocator.buffer(capacity: Self.clientInitLength)
+        buffer.writeBytes(self.ourKEMKey!.publicKey)
         buffer.writeContiguousBytes(self.ourX25519Key.publicKey.rawRepresentation)
         return buffer
     }
@@ -59,19 +75,18 @@ struct HybridMLKEMKeyExchange: NIOSSHKeyExchangeAlgorithmProtocol {
                                                 expectedKeySizes: ExpectedKeySizes) throws -> (KeyExchangeResult, NIOSSHKeyExchangeServerReply)
     {
         precondition(self.ourRole.isServer, "Only servers may receive a client key exchange packet!")
-        guard message.readableBytes == Self.mlkemPublicKeyLength + Self.x25519PublicKeyLength else {
-            throw NIOSSHError.invalidSSHMessage(reason: "mlkem768x25519-sha256 client key exchange has the wrong length")
+        guard message.readableBytes == Self.clientInitLength else {
+            throw NIOSSHError.invalidSSHMessage(reason: "\(self.name) client key exchange has the wrong length")
         }
         let view = message.readableBytesView
-        let encapsulationKey = try MLKEM768.PublicKey(rawRepresentation: Data(view.prefix(Self.mlkemPublicKeyLength)))
         let theirX25519Key = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: Data(view.suffix(Self.x25519PublicKeyLength)))
 
-        let encapsulation = try encapsulationKey.encapsulate()
+        let encapsulation = try KEM.encapsulate(to: Array(view.prefix(KEM.publicKeyLength)))
         let classical = try self.ourX25519Key.generatedSharedSecret(with: theirX25519Key)
         let sharedSecret = Self.combine(postQuantum: encapsulation.sharedSecret, classical: classical)
 
-        var reply = allocator.buffer(capacity: Self.mlkemCiphertextLength + Self.x25519PublicKeyLength)
-        reply.writeContiguousBytes(encapsulation.encapsulated)
+        var reply = allocator.buffer(capacity: Self.serverReplyLength)
+        reply.writeBytes(encapsulation.ciphertext)
         reply.writeContiguousBytes(self.ourX25519Key.publicKey.rawRepresentation)
 
         let result = self.finalize(clientInit: message, serverReply: reply, sharedSecret: sharedSecret,
@@ -89,15 +104,15 @@ struct HybridMLKEMKeyExchange: NIOSSHKeyExchangeAlgorithmProtocol {
     {
         precondition(self.ourRole.isClient, "Only clients may receive a server key exchange packet!")
         let reply = serverKeyExchangeMessage.publicKey
-        guard reply.readableBytes == Self.mlkemCiphertextLength + Self.x25519PublicKeyLength else {
-            throw NIOSSHError.invalidSSHMessage(reason: "mlkem768x25519-sha256 server key exchange reply has the wrong length")
+        guard reply.readableBytes == Self.serverReplyLength else {
+            throw NIOSSHError.invalidSSHMessage(reason: "\(self.name) server key exchange reply has the wrong length")
         }
         let view = reply.readableBytesView
         let theirX25519Key = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: Data(view.suffix(Self.x25519PublicKeyLength)))
 
-        // ML-KEM decapsulation rejects implicitly: a tampered ciphertext yields an unrelated secret, so
-        // the exchange fails at the host-key signature or the first packet rather than here.
-        let postQuantum = try self.ourMLKEMKey!.decapsulate(Data(view.prefix(Self.mlkemCiphertextLength)))
+        // Both KEMs reject implicitly: a tampered ciphertext yields an unrelated secret, so the
+        // exchange fails at the host-key signature or the first packet rather than here.
+        let postQuantum = try KEM.decapsulate(Array(view.prefix(KEM.ciphertextLength)), with: self.ourKEMKey!.key)
         let classical = try self.ourX25519Key.generatedSharedSecret(with: theirX25519Key)
         let sharedSecret = Self.combine(postQuantum: postQuantum, classical: classical)
 
@@ -112,24 +127,23 @@ struct HybridMLKEMKeyExchange: NIOSSHKeyExchangeAlgorithmProtocol {
     }
 }
 
-@available(macOS 26.0, iOS 26.0, watchOS 26.0, tvOS 26.0, macCatalyst 26.0, visionOS 26.0, *)
-extension HybridMLKEMKeyExchange {
+extension HybridKeyExchange {
     struct Result {
         var sessionID: ByteBuffer
-        var exchangeHash: SHA256.Digest
+        var exchangeHash: KEM.Hasher.Digest
         var keys: NIOSSHSessionKeys
     }
 
-    /// `K = SHA-256(K_PQ || K_CL)`, kept in a `SymmetricKey` rather than a `ByteBuffer`.
+    /// `K = HASH(K_PQ || K_CL)`, kept in a `SymmetricKey` rather than a `ByteBuffer`.
     static func combine(postQuantum: SymmetricKey, classical: SharedSecret) -> SymmetricKey {
-        var hasher = SHA256()
+        var hasher = KEM.Hasher()
         postQuantum.withUnsafeBytes { hasher.update(bufferPointer: $0) }
         classical.withUnsafeBytes { hasher.update(bufferPointer: $0) }
         return SymmetricKey(data: hasher.finalize())
     }
 
     /// Feeds `K` to a hash as an SSH `string`: a four-byte big-endian length, then the bytes.
-    static func update(_ hasher: inout SHA256, withEncoded sharedSecret: SymmetricKey) {
+    static func update(_ hasher: inout KEM.Hasher, withEncoded sharedSecret: SymmetricKey) {
         sharedSecret.withUnsafeBytes { bytes in
             let length = UInt32(bytes.count).bigEndian
             withUnsafeBytes(of: length) { hasher.update(bufferPointer: $0) }
@@ -148,7 +162,7 @@ extension HybridMLKEMKeyExchange {
         initialExchangeBytes.writeSSHString(&clientInit)
         initialExchangeBytes.writeSSHString(&serverReply)
 
-        var hasher = SHA256()
+        var hasher = KEM.Hasher()
         hasher.update(data: initialExchangeBytes.readableBytesView)
         Self.update(&hasher, withEncoded: sharedSecret)
         let exchangeHash = hasher.finalize()
@@ -157,7 +171,7 @@ extension HybridMLKEMKeyExchange {
         if let previousSessionIdentifier = self.previousSessionIdentifier {
             sessionID = previousSessionIdentifier
         } else {
-            var hashBytes = allocator.buffer(capacity: SHA256.Digest.byteCount)
+            var hashBytes = allocator.buffer(capacity: KEM.Hasher.Digest.byteCount)
             hashBytes.writeContiguousBytes(exchangeHash)
             sessionID = hashBytes
         }
@@ -167,16 +181,17 @@ extension HybridMLKEMKeyExchange {
     }
 
     /// RFC 4253, section 7.2: each key is `HASH(K || H || letter || session_id)`, truncated. `K` is
-    /// encoded as above. AES-GCM needs at most 32 bytes, one SHA-256 output, so no extension is needed.
-    static func deriveKeys(sharedSecret: SymmetricKey, exchangeHash: SHA256.Digest, sessionID: ByteBuffer,
+    /// encoded as above. AES-GCM needs at most 32 bytes, within one output of either hash, so no
+    /// extension is needed.
+    static func deriveKeys(sharedSecret: SymmetricKey, exchangeHash: KEM.Hasher.Digest, sessionID: ByteBuffer,
                            role: SSHConnectionRole, expectedKeySizes: ExpectedKeySizes) -> NIOSSHSessionKeys
     {
-        var base = SHA256()
+        var base = KEM.Hasher()
         Self.update(&base, withEncoded: sharedSecret)
         exchangeHash.withUnsafeBytes { base.update(bufferPointer: $0) }
 
-        func derive(_ letter: Character, _ length: Int) -> SHA256.Digest {
-            precondition(length <= SHA256.Digest.byteCount, "Key longer than one SHA-256 output")
+        func derive(_ letter: Character, _ length: Int) -> KEM.Hasher.Digest {
+            precondition(length <= KEM.Hasher.Digest.byteCount, "Key longer than one hash output")
             var hasher = base
             hasher.update(data: [letter.asciiValue!])
             hasher.update(data: sessionID.readableBytesView)
