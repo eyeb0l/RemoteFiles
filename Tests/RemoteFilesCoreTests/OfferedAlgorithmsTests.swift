@@ -6,12 +6,10 @@ import NIOPosix
 
 /// What the app offers a server before any key is agreed, read from its first key-exchange packet.
 ///
-/// Neither vendored SSH package implements strict key exchange, the countermeasure to the Terrapin
-/// prefix-truncation attack. That is safe only while every offered cipher is AES-GCM, which the attack
-/// does not reach. Offering ChaCha20-Poly1305, or a CBC or CTR cipher with an encrypt-then-MAC code,
-/// would reopen it, so these lists are pinned: changing them has to be a decision, made here.
+/// AES-GCM remains required on every connection, including peers without strict key exchange.
 final class OfferedAlgorithmsTests: XCTestCase {
     private static let ciphers = ["aes256-gcm@openssh.com", "aes128-gcm@openssh.com"]
+    private static let strictMarkers = ["kex-strict-c", "kex-strict-c-v00@openssh.com"]
 
     func testBrowsingOffersOnlyAESGCM() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offered-\(UUID().uuidString)")
@@ -49,9 +47,12 @@ final class OfferedAlgorithmsTests: XCTestCase {
             try await metadata.save(saved)
             _ = try? await service.listDirectory(profile: profile, path: "/")
         }
-        XCTAssertEqual(offer.keyExchange, ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"])
-        XCTAssertEqual(Set(offer.keyExchange), KeyExchangeAlgorithm.postQuantumNames, "The app's list of hybrids matches what the SSH stack offers")
+        let methods = Array(offer.keyExchange.dropLast(Self.strictMarkers.count))
+        XCTAssertEqual(methods, ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"])
+        XCTAssertEqual(Set(methods), KeyExchangeAlgorithm.postQuantumNames, "The app's list of hybrids matches what the SSH stack offers")
+        XCTAssertEqual(Array(offer.keyExchange.suffix(Self.strictMarkers.count)), Self.strictMarkers)
         XCTAssertEqual(offer.ciphersToServer, Self.ciphers)
+        XCTAssertEqual(offer.ciphersToClient, Self.ciphers)
     }
 
     func testPublicKeyInstallationOffersOnlyAESGCM() async throws {
@@ -74,7 +75,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
             "mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com",
             "ecdh-sha2-nistp384", "ecdh-sha2-nistp256", "ecdh-sha2-nistp521",
             "curve25519-sha256", "curve25519-sha256@libssh.org",
-        ], "No strict key exchange is offered, which is why the ciphers are pinned", file: file, line: line)
+        ] + Self.strictMarkers, file: file, line: line)
         XCTAssertEqual(offer.hostKeys, ["ssh-ed25519", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp521"],
                        "No SHA-1 RSA host keys", file: file, line: line)
     }

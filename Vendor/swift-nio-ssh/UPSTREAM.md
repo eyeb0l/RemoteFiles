@@ -31,12 +31,12 @@ Checked 14 November 2026 against the three repositories.
 | #238, June 2026 | A bare line feed as the first byte crashed a server | Server role only, and the fork's parser has no such index |
 | #245 and #247, July 2026 | Configurable maximum packet size; a limit on client authentication attempts | The fork takes the packet size as a protocol option; the other is server-side |
 | #143, April 2023 | A window update sent after a local close | The fork carries its own change of 12 September 2026 |
-| #150, June 2023 | Space reserved in a buffer by moving the writer index | Not included; the reserved bytes are written before the buffer is sent, and no effect is known |
+| #150, June 2023 | Space reserved in a buffer by moving the writer index | The local SSH string and packet header writers grow the buffer before writing their placeholders |
 | Sendable and strict-concurrency adoption, 2023 to 2025 | Compile-time checking | Not included |
 
-Neither Apple's `main` nor the fork implements strict key exchange, the countermeasure to the
-Terrapin attack. `OfferedAlgorithmsTests` pins the offered ciphers to AES-GCM, which the attack does
-not reach.
+Neither Apple's `main` (0.15.3 on 2 December 2026) nor the pinned fork implements strict key
+exchange. The local implementation is described below. `OfferedAlgorithmsTests` pins the offered ciphers
+to AES-GCM on every connection.
 
 ### Checking the local changes
 
@@ -114,6 +114,17 @@ which `NIOSSHError.isMissingCommonKeyExchangeAlgorithm` reports. A shared key ex
 key, and cipher or MAC mismatches, throw the same error type as before without it. Nothing changes for code
 that sets neither property. `SFTPIntegrationTests` and `OfferedAlgorithmsTests` cover these through the app;
 see [seeing and requiring it](../../docs/KEY_SUPPORT.md#seeing-and-requiring-it).
+
+Local addition: strict key exchange follows the initial proposal and directional `NEWKEYS` rules in
+[draft-ietf-sshm-strict-kex-03](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-strict-kex-03#section-3).
+The key-exchange state machine adds both role-specific marker families to the initial transcript.
+After a matching offer, the parser checks that the peer's first binary packet was `KEXINIT`.
+The parser and serializer enforce the initial packet allowlist and reset their own packet sequence
+when applying new protection after each `NEWKEYS`, including on rekey. The packet parser handles a
+wrong optimistic guess before method decoding and retains the receive sequence for `UNIMPLEMENTED`
+replies to unrecognised packet types. When the peer switches first, those replies wait for local
+`NEWKEYS` in a bounded buffer. `StrictKeyExchangeTests` observes both sequence counters
+through an AES-GCM recorder, and `SFTPIntegrationTests` forces an independent OpenSSH rekey.
 
 ## `CNIOSSHSntrup761`
 

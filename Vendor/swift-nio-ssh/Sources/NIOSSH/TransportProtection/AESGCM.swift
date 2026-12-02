@@ -130,7 +130,7 @@ extension AESGCMTransportProtection: NIOSSHTransportProtection {
         let packetPaddingIndex = outboundBuffer.writerIndex + packetLengthLength
         let packetPaddingLength = MemoryLayout<UInt8>.size
 
-        outboundBuffer.moveWriterIndex(forwardBy: packetLengthLength + packetPaddingLength)
+        outboundBuffer.writeRepeatingByte(0, count: packetLengthLength + packetPaddingLength)
 
         // First, we write the packet.
         let payloadBytes = outboundBuffer.writeEncryptablePayload(packet)

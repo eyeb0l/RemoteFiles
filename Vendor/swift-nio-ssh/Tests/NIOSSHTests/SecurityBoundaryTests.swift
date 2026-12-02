@@ -3,6 +3,15 @@ import NIOCore
 import XCTest
 
 final class SecurityBoundaryTests: XCTestCase {
+    func testCompositeSSHStringGrowsAFullBufferForItsLength() {
+        var buffer = ByteBufferAllocator().buffer(capacity: 16)
+        buffer.writeRepeatingByte(0, count: buffer.capacity)
+        let prefix = buffer.writerIndex
+        buffer.writeCompositeSSHString { $0.writeString("fixture") }
+        XCTAssertEqual(buffer.getInteger(at: prefix, as: UInt32.self), 7)
+        XCTAssertEqual(buffer.getString(at: prefix + 4, length: 7), "fixture")
+    }
+
     func testEncryptedPacketLengthRejectsIntegerOverflowAndInexactMACLengths() throws {
         XCTAssertThrowsError(
             try SSHPacketParser.validatedEncryptedPacketLength(

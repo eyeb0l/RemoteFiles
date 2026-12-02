@@ -23,6 +23,9 @@ enum SSHMessage: Equatable {
     }
 
     case version(String)
+    // Parser results without a corresponding outbound message.
+    case discardedKeyExchangeGuess
+    case unrecognizedPacket(sequenceNumber: UInt32)
     case disconnect(DisconnectMessage)
     case ignore(IgnoreMessage)
     case unimplemented(UnimplementedMessage)
@@ -55,6 +58,18 @@ enum SSHMessage: Equatable {
 }
 
 extension SSHMessage {
+    func validateStrictInitialKeyExchange(sequenceNumber: UInt32) throws {
+        guard sequenceNumber != .max else {
+            throw NIOSSHError.protocolViolation(protocolName: "strict key exchange", violation: "Initial packet sequence exhausted")
+        }
+        switch self {
+        case .keyExchange, .keyExchangeInit, .keyExchangeReply, .newKeys, .discardedKeyExchangeGuess:
+            break
+        default:
+            throw NIOSSHError.protocolViolation(protocolName: "strict key exchange", violation: "Non-KEX packet before NEWKEYS")
+        }
+    }
+
     struct DisconnectMessage: Equatable {
         static let id: UInt8 = 1
 
@@ -1124,6 +1139,8 @@ extension ByteBuffer {
     mutating func writeSSHMessage(_ message: SSHMessage) -> Int {
         var writtenBytes = 0
         switch message {
+        case .discardedKeyExchangeGuess, .unrecognizedPacket:
+            preconditionFailure("Parser-only result cannot be serialized")
         case .version(let version):
             writtenBytes += self.writeString(version)
             writtenBytes += self.writeString("\r\n")

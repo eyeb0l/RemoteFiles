@@ -69,6 +69,8 @@ let package = Package(
             dependencies: [
                 "NIOSSH",
                 .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOEmbedded", package: "swift-nio"),
+                .product(name: "Crypto", package: "swift-crypto"),
             ],
             swiftSettings: strictConcurrencySettings
         ),

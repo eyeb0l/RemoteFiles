@@ -23,6 +23,7 @@ struct SSHPacketSerializer {
 
     private var state: State = .initialized
     private var sequenceNumber: UInt32 = 0
+    var strictKeyExchange = false
 
     /// Encryption schemes can be added to a packet serializer whenever encryption is negotiated.
     mutating func addEncryption(_ protection: NIOSSHTransportProtection) {
@@ -33,6 +34,9 @@ struct SSHPacketSerializer {
             self.state = .encrypted(protection)
         case .initialized:
             preconditionFailure("Adding encryption in invalid state: \(self.state)")
+        }
+        if self.strictKeyExchange {
+            self.sequenceNumber = 0
         }
     }
 
@@ -50,6 +54,9 @@ struct SSHPacketSerializer {
                 preconditionFailure("only .version message is allowed at this point")
             }
         case .cleartext:
+            if self.strictKeyExchange {
+                try message.validateStrictInitialKeyExchange(sequenceNumber: self.sequenceNumber)
+            }
             let index = buffer.writerIndex
 
             /// Each packet is in the following format:
@@ -61,7 +68,7 @@ struct SSHPacketSerializer {
             ///   byte[m]   mac (Message Authentication Code - MAC); m = mac_length
 
             /// payload
-            buffer.moveWriterIndex(forwardBy: 5)
+            buffer.writeRepeatingByte(0, count: 5)
             let messageLength = buffer.writeSSHMessage(message)
 
             /// RFC 4253 § 6:

@@ -26,6 +26,9 @@ struct SSHPacketParser {
     private var buffer: ByteBuffer
     private var state: State
     private var sequenceNumber: UInt32 = 0
+    private var firstPacketWasKeyExchange: Bool?
+    var strictKeyExchange = false
+    var discardNextKeyExchangeGuess = false
     private let maximumPacketSize: Int
     internal static let defaultMaximumPacketSize = 1 << 17
 
@@ -68,9 +71,29 @@ struct SSHPacketParser {
         case .cleartextWaitingForBytes, .initialized, .encryptedWaitingForBytes:
             preconditionFailure("Adding encryption in invalid state: \(self.state)")
         }
+        if self.strictKeyExchange {
+            self.sequenceNumber = 0
+        }
+    }
+
+    func validateStrictKeyExchangeStart() throws {
+        guard self.firstPacketWasKeyExchange == true, self.sequenceNumber == 1 else {
+            throw NIOSSHError.protocolViolation(protocolName: "strict key exchange", violation: "KEXINIT was not the first binary packet")
+        }
     }
 
     mutating func nextPacket() throws -> SSHMessage? {
+        while let message = try self.readPacket() {
+            if case .discardedKeyExchangeGuess = message {
+                self.discardNextKeyExchangeGuess = false
+                continue
+            }
+            return message
+        }
+        return nil
+    }
+
+    private mutating func readPacket() throws -> SSHMessage? {
         // This parser has a slightly strange strategy: we leave the packet length field in the buffer until we're done.
         // This is necessary because some transport protection schemes need the length field for MACing purposes, and can
         // benefit from us maintaining the state instead of having to do it themselves.
@@ -93,7 +116,6 @@ struct SSHPacketParser {
 
                 if let message = try self.parsePlaintext(length: length) {
                     self.state = .cleartextWaitingForLength
-                    self.sequenceNumber = self.sequenceNumber &+ 1
                     return message
                 }
                 self.state = .cleartextWaitingForBytes(length)
@@ -103,7 +125,6 @@ struct SSHPacketParser {
         case .cleartextWaitingForBytes(let length):
             if let message = try self.parsePlaintext(length: length) {
                 self.state = .cleartextWaitingForLength
-                self.sequenceNumber = self.sequenceNumber &+ 1
                 return message
             }
             return nil
@@ -221,7 +242,7 @@ struct SSHPacketParser {
     }
 
     private mutating func parsePlaintext(length: UInt32) throws -> SSHMessage? {
-        try self.buffer.rewindReaderOnError { buffer in
+        let message: SSHMessage? = try self.buffer.rewindReaderOnError { buffer in
             guard var buffer = buffer.readSlice(length: Int(length) + MemoryLayout<UInt32>.size) else {
                 return nil
             }
@@ -229,14 +250,23 @@ struct SSHPacketParser {
             // We have enough length. Skip over the frame length now.
             buffer.moveReaderIndex(forwardBy: MemoryLayout<UInt32>.size)
 
-            var content = try buffer.sliceContentFromPadding()
-            guard let message = try content.readSSHMessage(), content.readableBytes == 0, buffer.readableBytes == 0 else {
-                // Throw this error if the content wasn't exactly the right length for the message.
-                throw NIOSSHError.invalidPacketFormat
-            }
-
-            return message
+            let content = try buffer.sliceContentFromPadding()
+            guard buffer.readableBytes == 0 else { throw NIOSSHError.invalidPacketFormat }
+            return try Self.decode(content, sequenceNumber: sequenceNumber, discardGuess: discardNextKeyExchangeGuess)
         }
+        guard let message else { return nil }
+        if self.strictKeyExchange {
+            try message.validateStrictInitialKeyExchange(sequenceNumber: self.sequenceNumber)
+        }
+        if self.firstPacketWasKeyExchange == nil {
+            if case .keyExchange = message {
+                self.firstPacketWasKeyExchange = true
+            } else {
+                self.firstPacketWasKeyExchange = false
+            }
+        }
+        self.sequenceNumber = self.sequenceNumber &+ 1
+        return message
     }
 
     private mutating func parseCiphertext(length: UInt32, protection: NIOSSHTransportProtection) throws -> SSHMessage? {
@@ -245,13 +275,31 @@ struct SSHPacketParser {
                 return nil
             }
 
-            var content = try protection.decryptAndVerifyRemainingPacket(&buffer, sequenceNumber: sequenceNumber)
-            guard let message = try content.readSSHMessage(), content.readableBytes == 0, buffer.readableBytes == 0 else {
-                // Throw this error if the content wasn't exactly the right length for the message.
+            let content = try protection.decryptAndVerifyRemainingPacket(&buffer, sequenceNumber: sequenceNumber)
+            guard buffer.readableBytes == 0 else { throw NIOSSHError.invalidPacketFormat }
+            return try Self.decode(content, sequenceNumber: sequenceNumber, discardGuess: discardNextKeyExchangeGuess)
+        }
+    }
+
+    private static func decode(_ payload: ByteBuffer, sequenceNumber: UInt32, discardGuess: Bool) throws -> SSHMessage {
+        var payload = payload
+        if discardGuess {
+            // RFC 4253 reserves 30 through 49 for method-specific packets. The guessed
+            // method's wire format can differ from the method we agreed to use.
+            guard let type = payload.getInteger(at: payload.readerIndex, as: UInt8.self),
+                  (30...49).contains(type) else {
+                throw NIOSSHError.protocolViolation(protocolName: "key exchange", violation: "Expected a guessed method packet")
+            }
+            return .discardedKeyExchangeGuess
+        }
+
+        do {
+            guard let message = try payload.readSSHMessage(), payload.readableBytes == 0 else {
                 throw NIOSSHError.invalidPacketFormat
             }
-
             return message
+        } catch SSHMessage.ParsingError.unknownType {
+            return .unrecognizedPacket(sequenceNumber: sequenceNumber)
         }
     }
 }

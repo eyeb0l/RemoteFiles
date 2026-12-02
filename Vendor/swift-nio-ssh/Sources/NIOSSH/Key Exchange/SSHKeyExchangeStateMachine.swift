@@ -21,6 +21,24 @@ struct SSHKeyExchangeStateMachine {
         case inconsistentState
     }
 
+    static let strictClientMarkers: [Substring] = ["kex-strict-c", "kex-strict-c-v00@openssh.com"]
+    static let strictServerMarkers: [Substring] = ["kex-strict-s", "kex-strict-s-v00@openssh.com"]
+
+    static func negotiatesStrictKeyExchange(client: [Substring], server: [Substring]) -> Bool {
+        zip(self.strictClientMarkers, self.strictServerMarkers).contains { clientMarker, serverMarker in
+            client.contains(clientMarker) && server.contains(serverMarker)
+        }
+    }
+
+    func negotiatesStrictInitialKeyExchange(with peer: SSHMessage.KeyExchangeMessage) -> Bool {
+        guard case .keyExchangeSent(let local) = self.state, self.previousSessionIdentifier == nil else {
+            return false
+        }
+        let client = self.role.isClient ? local : peer
+        let server = self.role.isClient ? peer : local
+        return Self.negotiatesStrictKeyExchange(client: client.keyExchangeAlgorithms, server: server.keyExchangeAlgorithms)
+    }
+
     enum State {
         /// Key exchange has not begun yet.
         case idle
@@ -39,10 +57,7 @@ struct SSHKeyExchangeStateMachine {
         /// party can enter this state. The remote peer may be sending a guess as well.
         ///
         /// We store the message we sent for later.
-        case keyExchangeReceived(exchange: NIOSSHKeyExchangeAlgorithmProtocol, negotiated: NegotiationResult, expectingGuess: Bool)
-
-        /// The peer has guessed what key exchange init packet is coming, and guessed wrong. We need to wait for them to send that packet.
-        case awaitingKeyExchangeInitInvalidGuess(exchange: NIOSSHKeyExchangeAlgorithmProtocol, negotiated: NegotiationResult)
+        case keyExchangeReceived(exchange: NIOSSHKeyExchangeAlgorithmProtocol, negotiated: NegotiationResult)
 
         /// Both sides have sent their initial key exchange message but we have not begun actually performing a key exchange.
         case awaitingKeyExchangeInit(exchange: NIOSSHKeyExchangeAlgorithmProtocol, negotiated: NegotiationResult)
@@ -103,9 +118,10 @@ struct SSHKeyExchangeStateMachine {
         let encryptionAlgorithms = self.supportedEncryptionAlgorithms
         let macAlgorithms = self.supportedMacAlgorithms
 
+        let strictMarkers = self.role.isClient ? Self.strictClientMarkers : Self.strictServerMarkers
         return .init(
             cookie: rng.randomCookie(allocator: self.allocator),
-            keyExchangeAlgorithms: self.role.keyExchangeAlgorithmNames,
+            keyExchangeAlgorithms: self.role.keyExchangeAlgorithmNames + (self.previousSessionIdentifier == nil ? strictMarkers : []),
             serverHostKeyAlgorithms: self.supportedHostKeyAlgorithms,
             encryptionAlgorithmsClientToServer: encryptionAlgorithms,
             encryptionAlgorithmsServerToClient: encryptionAlgorithms,
@@ -142,12 +158,7 @@ struct SSHKeyExchangeStateMachine {
                 let negotiated = try self.negotiatedAlgorithms(message)
                 let exchanger = try self.exchangerForAlgorithm(negotiated.negotiatedKeyExchangeAlgorithm)
 
-                // Ok, we're waiting for them to go. They might be sending a wrong guess, which we want to ignore.
-                if self.expectingIncorrectGuess(message) {
-                    self.state = .awaitingKeyExchangeInitInvalidGuess(exchange: exchanger, negotiated: negotiated)
-                } else {
-                    self.state = .awaitingKeyExchangeInit(exchange: exchanger, negotiated: negotiated)
-                }
+                self.state = .awaitingKeyExchangeInit(exchange: exchanger, negotiated: negotiated)
                 return nil
             }
         case .idle:
@@ -174,10 +185,10 @@ struct SSHKeyExchangeStateMachine {
                 result = SSHMultiMessage(.keyExchange(ourMessage))
             }
 
-            self.state = .keyExchangeReceived(exchange: exchanger, negotiated: negotiated, expectingGuess: self.expectingIncorrectGuess(message))
+            self.state = .keyExchangeReceived(exchange: exchanger, negotiated: negotiated)
             return result
 
-        case .keyExchangeReceived, .awaitingKeyExchangeInit, .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitReceived, .keyExchangeInitSent, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
+        case .keyExchangeReceived, .awaitingKeyExchangeInit, .keyExchangeInitReceived, .keyExchangeInitSent, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
             throw SSHKeyExchangeError.unexpectedMessage
         }
     }
@@ -186,21 +197,9 @@ struct SSHKeyExchangeStateMachine {
         switch self.state {
         case .idle:
             self.state = .keyExchangeSent(message: message)
-        case .keyExchangeReceived(let exchanger, let negotiated, let expectingGuess):
-            switch self.role {
-            case .server:
-                // Ok, we're waiting for a key exchange init message.
-                if expectingGuess {
-                    self.state = .awaitingKeyExchangeInitInvalidGuess(exchange: exchanger, negotiated: negotiated)
-                } else {
-                    self.state = .awaitingKeyExchangeInit(exchange: exchanger, negotiated: negotiated)
-                }
-
-            case .client:
-                // We're going to send a key exchange init message.
-                self.state = .awaitingKeyExchangeInit(exchange: exchanger, negotiated: negotiated)
-            }
-        case .keyExchangeSent, .awaitingKeyExchangeInit, .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitReceived, .keyExchangeInitSent, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
+        case .keyExchangeReceived(let exchanger, let negotiated):
+            self.state = .awaitingKeyExchangeInit(exchange: exchanger, negotiated: negotiated)
+        case .keyExchangeSent, .awaitingKeyExchangeInit, .keyExchangeInitReceived, .keyExchangeInitSent, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
             // This is a precondition not a throw because we control the sending of this message.
             preconditionFailure("Cannot send key exchange message after idle")
         }
@@ -208,12 +207,6 @@ struct SSHKeyExchangeStateMachine {
 
     mutating func handle(keyExchangeInit message: ByteBuffer) throws -> SSHMultiMessage? {
         switch self.state {
-        case .awaitingKeyExchangeInitInvalidGuess(exchange: let exchanger, negotiated: let negotiated):
-            // We're going to ignore this one, we already know it's wrong.
-            assert(self.role.isServer, "Clients cannot be expecting invalid guess from the peer")
-            self.state = .awaitingKeyExchangeInit(exchange: exchanger, negotiated: negotiated)
-            return nil
-
         case .awaitingKeyExchangeInit(exchange: var exchanger, negotiated: let negotiated):
             switch self.role {
             case .client:
@@ -240,7 +233,7 @@ struct SSHKeyExchangeStateMachine {
         case .awaitingKeyExchangeInit(exchange: let exchanger, negotiated: let negotiated):
             precondition(self.role.isClient, "Servers must not send ecdh key exchange init messages")
             self.state = .keyExchangeInitSent(exchange: exchanger, negotiated: negotiated)
-        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitSent, .keyExchangeInitReceived, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
+        case .idle, .keyExchangeSent, .keyExchangeReceived, .keyExchangeInitSent, .keyExchangeInitReceived, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
             // This is a precondition not a throw because we control the sending of this message.
             preconditionFailure("Cannot send ECDH key exchange message in state \(self.state)")
         }
@@ -313,7 +306,7 @@ struct SSHKeyExchangeStateMachine {
             case .server:
                 preconditionFailure("Servers cannot enter key exchange init sent.")
             }
-        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitReceived, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
+        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .keyExchangeInitReceived, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
             throw SSHKeyExchangeError.unexpectedMessage
         }
     }
@@ -325,7 +318,7 @@ struct SSHKeyExchangeStateMachine {
 
             let protection = try negotiated.negotiatedProtection.init(initialKeys: result.keys, mac: negotiated.negotiatedMacAlgorithm.map { String($0) })
             self.state = .keysExchanged(result: result, protection: protection, negotiated: negotiated)
-        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitSent, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
+        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .keyExchangeInitSent, .keysExchanged, .newKeysSent, .newKeysReceived, .complete:
             // This is a precondition not a throw because we control the sending of this message.
             preconditionFailure("Cannot send ECDH key exchange message in state \(self.state)")
         }
@@ -339,7 +332,7 @@ struct SSHKeyExchangeStateMachine {
         case .newKeysSent(result: let result, protection: let protection, _):
             self.state = .complete(result: result)
             return protection
-        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitSent, .keyExchangeInitReceived, .newKeysReceived, .complete:
+        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .keyExchangeInitSent, .keyExchangeInitReceived, .newKeysReceived, .complete:
             throw SSHKeyExchangeError.unexpectedMessage
         }
     }
@@ -352,7 +345,7 @@ struct SSHKeyExchangeStateMachine {
         case .newKeysReceived(result: let result, protection: let protection, _):
             self.state = .complete(result: result)
             return protection
-        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitSent, .keyExchangeInitReceived, .newKeysSent, .complete:
+        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .keyExchangeInitSent, .keyExchangeInitReceived, .newKeysSent, .complete:
             // This is a precondition not a throw because we control the sending of this message.
             preconditionFailure("Cannot send ECDH key exchange message in state \(self.state)")
         }
@@ -504,7 +497,7 @@ struct SSHKeyExchangeStateMachine {
         throw NIOSSHError.keyExchangeNegotiationFailure
     }
 
-    private func expectingIncorrectGuess(_ kexMessage: SSHMessage.KeyExchangeMessage) -> Bool {
+    func expectingIncorrectGuess(_ kexMessage: SSHMessage.KeyExchangeMessage) -> Bool {
         // A guess is wrong if the key exchange algorithm and/or the host key algorithm differ from our preference.
         kexMessage.firstKexPacketFollows && (
             kexMessage.keyExchangeAlgorithms.first != self.role.keyExchangeAlgorithmNames.first ||
@@ -604,7 +597,7 @@ extension SSHKeyExchangeStateMachine {
              .complete(result: let result):
             return result.sessionID
 
-        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .awaitingKeyExchangeInitInvalidGuess, .keyExchangeInitSent:
+        case .idle, .keyExchangeSent, .keyExchangeReceived, .awaitingKeyExchangeInit, .keyExchangeInitSent:
             return nil
         }
     }
@@ -614,8 +607,7 @@ extension SSHKeyExchangeStateMachine {
         case .idle, .keyExchangeSent, .complete:
             return nil
 
-        case .keyExchangeReceived(_, negotiated: let negotiated, _),
-             .awaitingKeyExchangeInitInvalidGuess(_, negotiated: let negotiated),
+        case .keyExchangeReceived(_, negotiated: let negotiated),
              .awaitingKeyExchangeInit(_, negotiated: let negotiated),
              .keyExchangeInitReceived(_, negotiated: let negotiated),
              .keyExchangeInitSent(_, negotiated: let negotiated),
