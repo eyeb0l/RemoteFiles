@@ -346,55 +346,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     /// A second, disposable daemon from the usual fixture's keys and configuration, allowing `sessions` channels.
     private func limitedServer(sessions: Int, options: [String] = []) async throws -> LimitedServer {
-        let original = try Fixture()
-        let reservation = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
-            .bind(host: "127.0.0.1", port: 0).get()
-        let port = try XCTUnwrap(reservation.localAddress?.port)
-        try await reservation.close()
-        let name = "limited-\(sessions)-\(port)"
-        let logURL = URL(fileURLWithPath: original.directory + "/\(name)-sshd.log")
-        _ = FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        let log = try FileHandle(forWritingTo: logURL)
-        let server = Process()
-        server.executableURL = URL(fileURLWithPath: "/usr/sbin/sshd")
-        server.arguments = ["-D", "-e", "-f", original.directory + "/sshd_config", "-p", String(port),
-                            "-o", "MaxSessions=\(sessions)", "-o", "PidFile=" + original.directory + "/\(name).pid"]
-            + options.flatMap { ["-o", $0] }
-        server.environment = ProcessInfo.processInfo.environment.merging(["TZ": ""]) { _, new in new }
-        server.standardOutput = log; server.standardError = log
-        try server.run()
-        addTeardownBlock {
-            // Not `waitUntilExit()`: called here, on the main thread, it sometimes polls forever after sshd
-            // has exited and `isRunning` is already false (docs/CI_HISTORY.md, 14 November 2026).
-            if server.isRunning { server.terminate() }
-            let deadline = ContinuousClock.now + .seconds(60)
-            while server.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if server.isRunning {
-                kill(server.processIdentifier, SIGKILL)
-                XCTFail("The limited fixture \(name) did not exit within 60 seconds of SIGTERM")
-            }
-            try? log.close()
-            if let evidence = ProcessInfo.processInfo.environment["REMOTEFILES_SSHD_LOG"] {
-                let retained = URL(fileURLWithPath: evidence).deletingPathExtension().appendingPathExtension("\(name).log")
-                try? Data(contentsOf: logURL).write(to: retained, options: .atomic)
-            }
-        }
-        let deadline = ContinuousClock.now + .seconds(60)
-        while true {
-            guard server.isRunning else {
-                XCTFail("Limited fixture failed: \((try? String(contentsOf: logURL, encoding: .utf8)) ?? "no log")")
-                throw RemoteFileError.connectionEnded
-            }
-            do {
-                let probe = try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
-                    .connectTimeout(.seconds(1)).connect(host: "127.0.0.1", port: port).get()
-                try await probe.close()
-                break
-            } catch {
-                guard ContinuousClock.now < deadline else { throw error }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-        }
+        let (port, logURL) = try await startLimitedSSHD(sessions: sessions, options: options)
         let fixture = try Fixture(port: port), stores = try Stores(fixture: fixture)
         let key = try await stores.identity.generate(name: "Limited fixture \(sessions)")
         try fixture.authorize(key.publicKey)
@@ -402,7 +354,7 @@ final class SFTPIntegrationTests: XCTestCase {
         try await stores.trustFixtureHost()
         let service = stores.service()
         addTeardownBlock { await service.disconnect() }
-        return LimitedServer(service: service, profile: profile, fixture: fixture, directory: original.directory, logURL: logURL)
+        return LimitedServer(service: service, profile: profile, fixture: fixture, directory: fixture.directory, logURL: logURL)
     }
     #endif
 
@@ -2642,6 +2594,64 @@ private struct HookedOfflineService: RemoteFileService, SnapshotBatchDownloading
     func endSnapshotBatch(_ batch: SnapshotTransferBatch) async { await base.endSnapshotBatch(batch) }
     func disconnect() async { await base.disconnect() }
 }
+
+#if os(macOS)
+extension XCTestCase {
+    /// Starts a disposable sshd on the loopback fixture with this test's channel limit and options.
+    func startLimitedSSHD(sessions: Int, options: [String] = []) async throws -> (port: Int, logURL: URL) {
+        let original = try Fixture()
+        let reservation = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .bind(host: "127.0.0.1", port: 0).get()
+        let port = try XCTUnwrap(reservation.localAddress?.port)
+        try await reservation.close()
+        let name = "limited-\(sessions)-\(port)"
+        let logURL = URL(fileURLWithPath: original.directory + "/\(name)-sshd.log")
+        _ = FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        let log = try FileHandle(forWritingTo: logURL)
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: "/usr/sbin/sshd")
+        server.arguments = ["-D", "-e", "-f", original.directory + "/sshd_config", "-p", String(port),
+                            "-o", "MaxSessions=\(sessions)", "-o", "PidFile=" + original.directory + "/\(name).pid"]
+            + options.flatMap { ["-o", $0] }
+        server.environment = ProcessInfo.processInfo.environment.merging(["TZ": ""]) { _, new in new }
+        server.standardOutput = log; server.standardError = log
+        try server.run()
+        addTeardownBlock {
+            // Not `waitUntilExit()`: called here, on the main thread, it sometimes polls forever after sshd
+            // has exited and `isRunning` is already false (docs/CI_HISTORY.md, 14 November 2026).
+            if server.isRunning { server.terminate() }
+            let deadline = ContinuousClock.now + .seconds(60)
+            while server.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+            if server.isRunning {
+                kill(server.processIdentifier, SIGKILL)
+                XCTFail("The limited fixture \(name) did not exit within 60 seconds of SIGTERM")
+            }
+            try? log.close()
+            if let evidence = ProcessInfo.processInfo.environment["REMOTEFILES_SSHD_LOG"] {
+                let retained = URL(fileURLWithPath: evidence).deletingPathExtension().appendingPathExtension("\(name).log")
+                try? Data(contentsOf: logURL).write(to: retained, options: .atomic)
+            }
+        }
+        let deadline = ContinuousClock.now + .seconds(60)
+        while true {
+            guard server.isRunning else {
+                XCTFail("Limited fixture failed: \((try? String(contentsOf: logURL, encoding: .utf8)) ?? "no log")")
+                throw RemoteFileError.connectionEnded
+            }
+            do {
+                let probe = try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+                    .connectTimeout(.seconds(1)).connect(host: "127.0.0.1", port: port).get()
+                try await probe.close()
+                break
+            } catch {
+                guard ContinuousClock.now < deadline else { throw error }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        return (port, logURL)
+    }
+}
+#endif
 
 private struct Fixture {
     let directory: String
