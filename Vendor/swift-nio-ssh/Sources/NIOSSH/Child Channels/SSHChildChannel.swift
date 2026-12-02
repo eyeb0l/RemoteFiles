@@ -829,6 +829,17 @@ extension SSHChildChannel {
     private func handleInboundChannelClose(_ message: SSHMessage.ChannelCloseMessage) throws {
         try self.state.receiveChannelClose(message)
 
+        // A window adjustment in the same read may have staged writes that have yet to reach
+        // the multiplexer. Keep a locally staged close as the acknowledgement.
+        let pending = self.pendingWritesForMultiplexer
+        self.pendingWritesForMultiplexer.removeAll(keepingCapacity: true)
+        for write in pending {
+            if case .channelClose = write.0 {
+                self.pendingWritesForMultiplexer.append(write)
+            }
+        }
+        self.multiplexer.peerClosedChildChannel(self.state.localChannelIdentifier)
+
         // If we didn't throw, this must be acceptable to process.
         if self.state.isClosed {
             self.closedCleanly()
@@ -836,6 +847,11 @@ extension SSHChildChannel {
             // We need to issue a close immediately.
             let closeMessage = SSHMessage.channelClose(.init(recipientChannel: self.state.remoteChannelIdentifier!))
             self.processOutboundMessage(closeMessage, promise: nil)
+        }
+
+        for (message, promise) in pending {
+            if case .channelClose = message { continue }
+            promise?.fail(ChannelError.eof)
         }
     }
 
@@ -1020,7 +1036,7 @@ extension SSHChildChannel {
         var didWrite = false
         while let (write, promise) = self.pendingWritesForMultiplexer.popFirst() {
             didWrite = true
-            self.multiplexer.writeFromChannel(write, promise)
+            self.multiplexer.writeFromChannel(write, channelID: self.state.localChannelIdentifier, promise)
         }
 
         if didWrite {

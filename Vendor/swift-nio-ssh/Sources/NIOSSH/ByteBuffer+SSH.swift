@@ -203,9 +203,9 @@ extension ByteBuffer {
     /// wrap the body into this function, which will take the returned total length and use that as the string length.
     @discardableResult
     mutating func writeCompositeSSHString(_ compositeFunction: (inout ByteBuffer) throws -> Int) rethrows -> Int {
-        // Reserve 4 bytes for the length.
+        // Writing a placeholder also reserves capacity when the buffer is full.
         let originalWriterIndex = self.writerIndex
-        self.moveWriterIndex(forwardBy: 4)
+        self.writeInteger(UInt32(0))
 
         var writtenLength: Int
         do {

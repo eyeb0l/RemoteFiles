@@ -61,13 +61,17 @@ final class SSHChannelMultiplexer {
 
 extension SSHChannelMultiplexer {
     /// An `SSHChildChannel` has issued a write.
-    func writeFromChannel(_ message: SSHMessage, _ promise: EventLoopPromise<Void>?) {
+    func writeFromChannel(_ message: SSHMessage, channelID: UInt32, _ promise: EventLoopPromise<Void>?) {
         guard let delegate = self.delegate else {
             promise?.fail(ChannelError.ioOnClosedChannel)
             return
         }
 
-        delegate.writeFromChildChannel(message, promise)
+        delegate.writeFromChildChannel(message, channelID: channelID, promise)
+    }
+
+    func peerClosedChildChannel(_ channelID: UInt32) {
+        self.delegate?.discardRekeyWrites(forChildChannel: channelID)
     }
 
     /// An `SSHChildChannel` has issued a flush.
@@ -227,7 +231,9 @@ protocol SSHMultiplexerDelegate {
 
     var username: String? { get }
 
-    func writeFromChildChannel(_: SSHMessage, _: EventLoopPromise<Void>?)
+    func writeFromChildChannel(_: SSHMessage, channelID: UInt32, _: EventLoopPromise<Void>?)
+
+    func discardRekeyWrites(forChildChannel: UInt32)
 
     func flushFromChildChannel()
 }

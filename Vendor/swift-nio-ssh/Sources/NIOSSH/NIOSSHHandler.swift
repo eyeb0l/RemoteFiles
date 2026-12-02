@@ -40,6 +40,19 @@ public final class NIOSSHHandler {
     /// Whether there's a pending unflushed write.
     private var pendingWrite: Bool
 
+    private struct RekeyWrite {
+        var message: SSHMessage
+        var childChannelID: UInt32?
+        var promise: EventLoopPromise<Void>?
+        var byteCount: Int
+    }
+
+    private static let maximumRekeyWrites = 4096
+    private static let maximumRekeyWriteBytes = 8 * 1024 * 1024
+    private var pendingRekeyWrites = CircularBuffer<RekeyWrite>()
+    private var pendingRekeyWriteBytes = 0
+    private var failedRekeyWrites = false
+
     private var context: ChannelHandlerContext?
 
     // Must be optional as we need to pass it a reference to self.
@@ -120,6 +133,7 @@ extension NIOSSHHandler: ChannelDuplexHandler {
 
     public func handlerRemoved(context: ChannelHandlerContext) {
         self.context = nil
+        self.failRekeyWrites(ChannelError.eof)
 
         // We don't actually need to nil out the multiplexer here (it will nil its reference to us)
         // but we _can_, and it doesn't hurt.
@@ -152,6 +166,7 @@ extension NIOSSHHandler: ChannelDuplexHandler {
     }
 
     public func channelInactive(context: ChannelHandlerContext) {
+        self.failRekeyWrites(ChannelError.eof)
         self.multiplexer?.parentChannelInactive()
     }
 
@@ -194,10 +209,56 @@ extension NIOSSHHandler: ChannelDuplexHandler {
         context.write(self.wrapOutboundOut(self.outboundFrameBuffer), promise: promise)
     }
 
+    private func writeApplicationMessage(_ message: SSHMessage, context: ChannelHandlerContext, childChannelID: UInt32? = nil, promise: EventLoopPromise<Void>? = nil) throws {
+        guard !self.failedRekeyWrites, !self.stateMachine.disconnected else { throw ChannelError.ioOnClosedChannel }
+        if !self.stateMachine.awaitsOutboundRekeyNewKeys, self.pendingRekeyWrites.isEmpty {
+            try self.writeMessage(.init(message), context: context, promise: promise)
+            return
+        }
+
+        // Charge the complete message payload. Count and byte bounds also cover control messages
+        // with no caller promise, such as window adjustments.
+        var payload = context.channel.allocator.buffer(capacity: 0)
+        let byteCount = payload.writeSSHMessage(message)
+        guard self.pendingRekeyWrites.count < Self.maximumRekeyWrites,
+              byteCount <= Self.maximumRekeyWriteBytes - self.pendingRekeyWriteBytes else {
+            let error = NIOSSHError.protocolViolation(protocolName: "key exchange", violation: "Pending application writes exceed the rekey buffer limit")
+            self.failRekeyWrites(error)
+            context.fireErrorCaught(error)
+            context.close(promise: nil)
+            throw error
+        }
+        self.pendingRekeyWriteBytes += byteCount
+        self.pendingRekeyWrites.append(.init(message: message, childChannelID: childChannelID, promise: promise, byteCount: byteCount))
+    }
+
+    private func resumeRekeyWrites(context: ChannelHandlerContext) throws {
+        while !self.stateMachine.awaitsOutboundRekeyNewKeys, let write = self.pendingRekeyWrites.popFirst() {
+            self.pendingRekeyWriteBytes -= write.byteCount
+            do {
+                try self.writeMessage(.init(write.message), context: context, promise: write.promise)
+            } catch {
+                write.promise?.fail(error)
+                self.failRekeyWrites(error)
+                context.close(promise: nil)
+                throw error
+            }
+        }
+    }
+
+    private func failRekeyWrites(_ error: Error) {
+        self.failedRekeyWrites = true
+        while let write = self.pendingRekeyWrites.popFirst() {
+            write.promise?.fail(error)
+        }
+        self.pendingRekeyWriteBytes = 0
+    }
+
     private func processInboundMessageResult(_ result: SSHConnectionStateMachine.StateMachineInboundProcessResult, context: ChannelHandlerContext) throws {
         switch result {
         case .emitMessage(let message):
             try self.writeMessage(message, context: context)
+            try self.resumeRekeyWrites(context: context)
         case .noMessage:
             break
         case .possibleFutureMessage(let future):
@@ -207,6 +268,7 @@ extension NIOSSHHandler: ChannelDuplexHandler {
                 case .success(.some(let message)):
                     do {
                         try self.writeMessage(message, context: context)
+                        try self.resumeRekeyWrites(context: context)
                         self.pendingWrite = false
                         context.flush()
                     } catch {
@@ -334,7 +396,7 @@ extension NIOSSHHandler {
             if message.wantReply {
                 // There's no way to tell what message this is and how to respond from here.
                 // The only reasonable solution is to reply `SSH_MSG_REQUEST_FAILURE`
-                try self.writeMessage(.init(.requestFailure), context: context)
+                try self.writeApplicationMessage(.requestFailure, context: context)
             }
             return
         case .tcpipForward(let host, let port):
@@ -366,11 +428,11 @@ extension NIOSSHHandler {
             do {
                 switch result {
                 case .success(let tcpForwardingResponse):
-                    try self.writeMessage(.init(.requestSuccess(.init(.tcpForwarding(tcpForwardingResponse), allocator: context.channel.allocator))), context: context)
+                    try self.writeApplicationMessage(.requestSuccess(.init(.tcpForwarding(tcpForwardingResponse), allocator: context.channel.allocator)), context: context)
                     context.flush()
                 case .failure:
                     // We don't care why, we just say no.
-                    try self.writeMessage(.init(.requestFailure), context: context)
+                    try self.writeApplicationMessage(.requestFailure, context: context)
                     context.flush()
                 }
             } catch {
@@ -462,17 +524,37 @@ extension NIOSSHHandler {
 // MARK: Functions called from the multiplexer
 
 extension NIOSSHHandler: SSHMultiplexerDelegate {
-    func writeFromChildChannel(_ message: SSHMessage, _ promise: EventLoopPromise<Void>?) {
+    func writeFromChildChannel(_ message: SSHMessage, channelID: UInt32, _ promise: EventLoopPromise<Void>?) {
         guard let context = self.context else {
             promise?.fail(ChannelError.ioOnClosedChannel)
             return
         }
 
         do {
-            try self.writeMessage(SSHMultiMessage(message), context: context, promise: promise)
+            try self.writeApplicationMessage(message, context: context, childChannelID: channelID, promise: promise)
         } catch {
             promise?.fail(error)
         }
+    }
+
+    func discardRekeyWrites(forChildChannel channelID: UInt32) {
+        guard !self.pendingRekeyWrites.isEmpty else { return }
+        let pending = self.pendingRekeyWrites
+        self.pendingRekeyWrites.removeAll(keepingCapacity: true)
+        var discardedPromises: [EventLoopPromise<Void>] = []
+        for write in pending {
+            if case .channelClose = write.message {
+                // A locally queued close still serves as the acknowledgement.
+                self.pendingRekeyWrites.append(write)
+            } else if write.childChannelID == channelID {
+                self.pendingRekeyWriteBytes -= write.byteCount
+                if let promise = write.promise { discardedPromises.append(promise) }
+            } else {
+                self.pendingRekeyWrites.append(write)
+            }
+        }
+        // A promise callback can synchronously enqueue another write.
+        for promise in discardedPromises { promise.fail(ChannelError.eof) }
     }
 
     func flushFromChildChannel() {

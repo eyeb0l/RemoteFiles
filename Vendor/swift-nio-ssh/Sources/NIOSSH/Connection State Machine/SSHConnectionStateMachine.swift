@@ -1098,6 +1098,15 @@ extension SSHConnectionStateMachine {
 // MARK: Helper properties
 
 extension SSHConnectionStateMachine {
+    var awaitsOutboundRekeyNewKeys: Bool {
+        switch self.state {
+        case .receivedKexInitWhenActive, .sentKexInitWhenActive, .rekeying, .rekeyingReceivedNewKeysState:
+            return true
+        default:
+            return false
+        }
+    }
+
     var isActive: Bool {
         switch self.state {
         case .active:
