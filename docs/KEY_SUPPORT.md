@@ -148,10 +148,12 @@ Both are local additions to the vendored SwiftNIO SSH ([provenance](../Vendor/sw
 
 **Require Post-Quantum Key Exchange**, under **Advanced** in the connection form, makes that connection offer only the hybrids, to the server and to its jump host. A server with neither is refused before anything is signed, with a message naming the OpenSSH versions that have them. A server refused for another reason, such as no AES-GCM cipher, gets the usual message, because the SSH stack now says when negotiation failed on the key exchange specifically. **Install Public Key on Server** follows the setting of the connection it was opened for while its server is the target, so the account password is never sent over a classical exchange. The setting is off by default: RemoteFiles always prefers a hybrid, and turning it on only refuses servers that have none.
 
-What is not done yet:
+RemoteFiles advertises both strict key exchange marker families from the
+[IETF draft](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-strict-kex-03#section-3).
+With a matching peer it checks initial packet order and resets the packet sequence after each
+direction's `NEWKEYS`, including on rekey. The AES-GCM policy applies to every peer.
 
-- ML-KEM-1024 hybrids such as the draft's `mlkem1024nistp384-sha384` give a higher security level, but OpenSSH 10.6 doesn't offer one, so a server would rarely agree.
-- Strict key exchange, the Terrapin countermeasure, is still absent; the hybrids do not change that, and the ciphers stay pinned to AES-GCM (`OfferedAlgorithmsTests`).
+ML-KEM-1024 hybrids such as the draft's `mlkem1024nistp384-sha384` give a higher security level, but OpenSSH 10.6 doesn't offer one, so a server would rarely agree.
 
 `HybridKeyExchangeTests` covers both hybrids. Client and server must agree; rekeying must keep the session; keys and ciphertexts must be fresh. A ciphertext tampered at either end must fail the host signature. An all-zero X25519 secret and messages of the wrong length must be refused. It also checks `mlkem768x25519-sha256` against an independent server written in the test from the draft. That covers both cases where encoding the shared secret as an `mpint` instead of a `string` would change it: a first byte of zero, and one with its top bit set. The encoding is shared code, and only the vendored C implements sntrup761, so this check uses ML-KEM. `SFTPIntegrationTests` checks agreement with OpenSSH on `mlkem768x25519-sha256`, and on `sntrup761x25519-sha512` under both names. It also checks that a server offering only `curve25519-sha256` still connects. In each case, the key exchange the app reports matches the one the server logged. With the requirement:
 - a classical-only server is refused with the post-quantum message, and signs nothing;
@@ -160,4 +162,5 @@ What is not done yet:
 - key installation never reaches a classical-only server;
 - a jump-host connection reports both hops.
 
-`OfferedAlgorithmsTests` pins the offer with the requirement to the three hybrid names.
+`OfferedAlgorithmsTests` pins the three real hybrid methods offered with the requirement, the two
+strict key exchange markers and the AES-GCM cipher lists in both directions.

@@ -168,7 +168,17 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .keyExchange(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .keyExchange(let message):
+                if state.keyExchangeStateMachine.negotiatesStrictInitialKeyExchange(with: message) {
+                    state.parser.strictKeyExchange = true
+                    state.serializer.strictKeyExchange = true
+                    // Persist the mode before validation so the handler closes on failure.
+                    self.state = .keyExchange(state)
+                    try state.parser.validateStrictKeyExchangeStart()
+                }
                 let result = try state.receiveKeyExchangeMessage(message)
                 self.state = .keyExchange(state)
                 return result
@@ -220,6 +230,9 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .sentNewKeys(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .keyExchange(let message):
                 let result = try state.receiveKeyExchangeMessage(message)
                 self.state = .sentNewKeys(state)
@@ -275,6 +288,17 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                if state.serializer.strictKeyExchange {
+                    guard state.pendingUnimplemented.count < 32 else {
+                        throw NIOSSHError.protocolViolation(protocolName: "strict key exchange", violation: "Too many replies pending local NEWKEYS")
+                    }
+                    state.pendingUnimplemented.append(sequenceNumber)
+                    self.state = .receivedNewKeys(state)
+                    return .noMessage
+                }
+                self.state = .receivedNewKeys(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .serviceRequest(let message):
                 let result = try state.receiveServiceRequest(message)
                 self.state = .receivedNewKeys(state)
@@ -307,6 +331,9 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .userAuthentication(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .serviceRequest(let message):
                 let result = try state.receiveServiceRequest(message)
                 self.state = .userAuthentication(state)
@@ -361,6 +388,9 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .active(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .channelOpen(let message):
                 try state.receiveChannelOpen(message)
             case .channelOpenConfirmation(let message):
@@ -427,6 +457,9 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .receivedKexInitWhenActive(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .keyExchange(let message):
                 let result = try state.receiveKeyExchangeMessage(message)
                 self.state = .receivedKexInitWhenActive(state)
@@ -472,6 +505,9 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .sentKexInitWhenActive(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .keyExchange(let message):
                 let result = try state.receiveKeyExchangeMessage(message)
                 self.state = .rekeying(.init(state))
@@ -536,6 +572,9 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .rekeying(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .keyExchange(let message):
                 let result = try state.receiveKeyExchangeMessage(message)
                 self.state = .rekeying(state)
@@ -590,6 +629,9 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .rekeyingReceivedNewKeysState(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             // TODO(cory): One day soon we'll need to support re-keying in this state.
             // For now we only support channel messages.
             case .channelOpen(let message):
@@ -651,6 +693,9 @@ struct SSHConnectionStateMachine {
             }
 
             switch message {
+            case .unrecognizedPacket(let sequenceNumber):
+                self.state = .rekeyingSentNewKeysState(state)
+                return .emitMessage(SSHMultiMessage(.unimplemented(.init(sequenceNumber: sequenceNumber))))
             case .keyExchange(let message):
                 let result = try state.receiveKeyExchangeMessage(message)
                 self.state = .rekeyingSentNewKeysState(state)
@@ -778,6 +823,10 @@ struct SSHConnectionStateMachine {
                 self.state = .receivedNewKeys(kex)
             case .newKeys:
                 try kex.writeNewKeysMessage(into: &buffer)
+
+                for sequenceNumber in kex.pendingUnimplemented {
+                    try kex.serializer.serialize(message: .unimplemented(.init(sequenceNumber: sequenceNumber)), to: &buffer)
+                }
 
                 let newState = UserAuthenticationState(receivedNewKeysState: kex)
                 let possibleMessage = newState.userAuthStateMachine.beginAuthentication()
@@ -1118,6 +1167,21 @@ extension SSHConnectionStateMachine {
              .rekeyingSentNewKeysState:
             return false
         }
+    }
+
+    /// No further packets or asynchronous handshake replies are processed after an initial strict KEX failure.
+    mutating func terminateIfStrictInitialKeyExchange() -> Bool {
+        switch self.state {
+        case .keyExchange(let state) where state.parser.strictKeyExchange:
+            self.state = .receivedDisconnect(state.role)
+        case .sentNewKeys(let state) where state.parser.strictKeyExchange:
+            self.state = .receivedDisconnect(state.role)
+        case .receivedNewKeys(let state) where state.serializer.strictKeyExchange:
+            self.state = .receivedDisconnect(state.role)
+        default:
+            return false
+        }
+        return true
     }
 
     /// Like `isActive`, but covers all states past `.active`.

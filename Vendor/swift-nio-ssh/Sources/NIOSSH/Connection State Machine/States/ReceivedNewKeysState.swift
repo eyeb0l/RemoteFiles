@@ -27,6 +27,9 @@ extension SSHConnectionStateMachine {
         /// The packet serializer used by this state machine.
         var serializer: SSHPacketSerializer
 
+        // The peer can send encrypted packets while our outbound direction is still in initial KEX.
+        var pendingUnimplemented: [UInt32] = []
+
         var remoteVersion: String
 
         var sessionIdentifier: ByteBuffer

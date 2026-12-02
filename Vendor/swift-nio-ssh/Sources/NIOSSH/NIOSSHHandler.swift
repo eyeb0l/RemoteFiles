@@ -166,7 +166,21 @@ extension NIOSSHHandler: ChannelDuplexHandler {
                 try self.processInboundMessageResult(result, context: context)
             }
         } catch {
-            context.fireErrorCaught(error)
+            self.reportHandshakeError(error, context: context)
+        }
+    }
+
+    private func reportHandshakeError(_ error: Error, context: ChannelHandlerContext) {
+        let close = self.stateMachine.terminateIfStrictInitialKeyExchange()
+        if close, (error as? NIOSSHError)?.type == .keyExchangeNegotiationFailure, self.pendingWrite {
+            // The peer may have sent its identification and proposal in the same read. Let it
+            // receive our valid proposal and diagnose the mismatch before we close the transport.
+            self.pendingWrite = false
+            context.flush()
+        }
+        context.fireErrorCaught(error)
+        if close {
+            context.close(promise: nil)
         }
     }
 
@@ -203,6 +217,7 @@ extension NIOSSHHandler: ChannelDuplexHandler {
         case .possibleFutureMessage(let future):
             // TODO(cory): This is not right, but for now it's good enough.
             future.whenComplete { result in
+                guard !self.stateMachine.disconnected, context.channel.isActive else { return }
                 switch result {
                 case .success(.some(let message)):
                     do {
@@ -210,13 +225,13 @@ extension NIOSSHHandler: ChannelDuplexHandler {
                         self.pendingWrite = false
                         context.flush()
                     } catch {
-                        context.fireErrorCaught(error)
+                        self.reportHandshakeError(error, context: context)
                     }
                 case .success(.none):
                     // Do nothing
                     break
                 case .failure(let error):
-                    context.fireErrorCaught(error)
+                    self.reportHandshakeError(error, context: context)
                 }
             }
         case .forwardToMultiplexer(let message):

@@ -20,7 +20,9 @@ protocol AcceptsKeyExchangeMessages {
 
 extension AcceptsKeyExchangeMessages {
     mutating func receiveKeyExchangeMessage(_ message: SSHMessage.KeyExchangeMessage) throws -> SSHConnectionStateMachine.StateMachineInboundProcessResult {
+        let discardGuess = self.keyExchangeStateMachine.expectingIncorrectGuess(message)
         let message = try self.keyExchangeStateMachine.handle(keyExchange: message)
+        self.parser.discardNextKeyExchangeGuess = discardGuess
 
         if let message = message {
             return .emitMessage(message)

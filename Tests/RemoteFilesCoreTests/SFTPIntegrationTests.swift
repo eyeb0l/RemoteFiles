@@ -175,6 +175,26 @@ final class SFTPIntegrationTests: XCTestCase {
         try await assertKeyExchange("mlkem768x25519-sha256", options: [])
     }
 
+    func testStrictOpenSSHRekeysDuringAPostQuantumFileRead() async throws {
+        let server = try await limitedServer(sessions: 10, options: ["LogLevel=DEBUG3", "RekeyLimit=32K"])
+        var profile = server.profile
+        profile.requiresPostQuantumKeyExchange = true
+        _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
+
+        let path = server.fixture.files + "/large-report.md"
+        let bytes = try await server.service.readFile(profile: profile, path: path, limit: 262_144)
+        XCTAssertEqual(bytes, try Data(contentsOf: URL(fileURLWithPath: path)))
+
+        let log = try server.log()
+        XCTAssertTrue(log.contains("will use strict KEX ordering"))
+        XCTAssertGreaterThanOrEqual(log.components(separatedBy: "SSH2_MSG_NEWKEYS received").count - 1, 2)
+        XCTAssertTrue(log.contains("dequeue packet: 94"), "OpenSSH sent queued SSH_MSG_CHANNEL_DATA with refreshed keys")
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        let reported = await server.service.keyExchange(of: profile.id)
+        XCTAssertEqual(reported, ConnectionKeyExchange(destination: "mlkem768x25519-sha256"))
+    }
+
     /// OpenSSH 9.9 to 10.x without ML-KEM enabled still has Streamlined NTRU Prime, which the app prefers
     /// to a classical exchange.
     func testServerWithoutMLKEMAgreesOnStreamlinedNTRUPrime() async throws {
