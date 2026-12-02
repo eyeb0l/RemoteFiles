@@ -11,6 +11,25 @@ import Citadel
 /// A skip without that fixture must never be reported as an authentication pass.
 final class SFTPIntegrationTests: XCTestCase {
     #if os(macOS)
+    func testNewSFTPRequestOverlappingRekeyCompletes() async throws {
+        let server = try await limitedServer(sessions: 10, options: ["LogLevel=DEBUG3", "RekeyLimit=32K"])
+        var profile = server.profile
+        profile.requiresPostQuantumKeyExchange = true
+        _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
+
+        let path = server.fixture.files + "/large-report.md"
+        let bytes = try await server.service.readFile(profile: profile, path: path, limit: 262_144)
+        XCTAssertEqual(bytes, try Data(contentsOf: URL(fileURLWithPath: path)))
+        _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files + "/empty")
+
+        let log = try server.log()
+        XCTAssertGreaterThanOrEqual(log.components(separatedBy: "SSH2_MSG_NEWKEYS received").count - 1, 2)
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        let reported = await server.service.keyExchange(of: profile.id)
+        XCTAssertEqual(reported, ConnectionKeyExchange(destination: "mlkem768x25519-sha256"))
+    }
+
     func testTwoChannelServerReclaimsTheWalkForAnOfflineSave() async throws {
         let server = try await limitedServer(sessions: 2)
         let (service, profile, fixture) = (server.service, server.profile, server.fixture)

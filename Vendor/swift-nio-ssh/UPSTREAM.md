@@ -59,6 +59,14 @@ The pinned commit exists only in that personal fork. If it disappears, start fro
 
 ## Local changes
 
+Local fix: `NIOSSHHandler` holds application writes while a rekey is waiting for local
+`NEWKEYS`. The queue is bounded by message count and payload size. It drains in order after
+the outbound keys change. Peer channel closure discards that channel’s unsent writes while
+preserving its close acknowledgement and the other channels’ order. The composite SSH string
+writer grows the buffer for its length placeholder, following Apple's #150, so payload sizing
+can serialise channel requests safely. `SFTPIntegrationTests` covers an SFTP request crossing a
+server-initiated rekey.
+
 Local change: custom public keys expose a defaulted `authenticationAlgorithm` distinct from
 `publicKeyPrefix`. Client user-authentication payloads and requests use it while the public-key
 blob and fingerprint keep their original encoding. This permits RFC 8332 RSA SHA-2 authentication
