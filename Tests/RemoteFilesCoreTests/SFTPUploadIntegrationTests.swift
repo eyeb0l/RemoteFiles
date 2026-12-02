@@ -1,7 +1,5 @@
 import XCTest
 import NIOSSH
-import NIOCore
-import NIOPosix
 @testable import RemoteFilesCore
 
 /// Uploads and copies between connections against the isolated OpenSSH fixture
@@ -185,37 +183,52 @@ final class SFTPUploadIntegrationTests: XCTestCase {
     }
 
     #if os(macOS)
+    func testUploadSurvivesRepeatedPostQuantumRekeys() async throws {
+        let (port, logURL) = try await startLimitedSSHD(sessions: 10, options: ["LogLevel=DEBUG3", "RekeyLimit=32K"])
+        let server = try await connected(name: "Upload across rekeys", port: port)
+        var profile = server.profile
+        profile.requiresPostQuantumKeyExchange = true
+        _ = try await server.service.listDirectory(profile: profile, path: server.folder)
+        // A whole window of pipelined writes can reach sshd before the client answers its first rekey.
+        let bytes = Self.pattern(9 * 1024 * 1024 + 123)
+        let local = try stage(bytes, modified: .now)
+        let name = "rekey.bin"
+
+        // Read only the exchanges during upload, between the two browsing requests.
+        let log = try FileHandle(forReadingFrom: logURL)
+        defer { try? log.close() }
+        try log.seekToEnd()
+        let entry = try await server.service.uploadFile(profile: profile,
+            request: .init(directory: server.folder, name: name, conflict: .fail,
+                           partialName: UploadRequest.partialName(for: UUID()), limit: UInt64(bytes.count)),
+            source: LocalFileTransferSource(url: local), started: { _, _ in }, progress: { _ in })
+        let uploadLog = String(decoding: try log.readToEnd() ?? Data(), as: UTF8.self)
+        let lines = uploadLog.split(whereSeparator: \.isNewline)
+        let completed = lines.filter { $0.contains("SSH2_MSG_NEWKEYS received") }.count
+        XCTAssertGreaterThanOrEqual(completed, 2, "The upload must complete at least two rekeys")
+        let algorithms = lines.compactMap { line in
+            line.range(of: "kex: algorithm: ").flatMap { line[$0.upperBound...].split(separator: " ").first }
+        }
+        XCTAssertGreaterThanOrEqual(algorithms.count, completed)
+        XCTAssertEqual(Set(algorithms), ["mlkem768x25519-sha256"])
+
+        XCTAssertEqual(entry.path, server.folder + "/" + name)
+        XCTAssertEqual(entry.size, UInt64(bytes.count))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: server.folder), [name], "No partial copy is left")
+        let listing = try await server.service.listDirectory(profile: profile, path: server.folder)
+        XCTAssertEqual(listing.entries.map(\.name), [name])
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.bytesSent, bytes.count)
+        XCTAssertEqual(metrics.connections, 1)
+        let reported = await server.service.keyExchange(of: profile.id)
+        XCTAssertEqual(reported, ConnectionKeyExchange(destination: "mlkem768x25519-sha256"))
+    }
+
     /// A copy within one server reads over the channel it writes on, so a server that allows one channel can
     /// still copy a file from one of its folders to another, and continue one that was interrupted.
     func testACopyWithinAServerThatAllowsOneChannelNeedsNoSecond() async throws {
-        let original = try UploadFixture()
-        let reservation = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton).bind(host: "127.0.0.1", port: 0).get()
-        let port = try XCTUnwrap(reservation.localAddress?.port)
-        try await reservation.close()
-        let logURL = URL(fileURLWithPath: original.directory + "/one-channel-copy-\(port).log")
-        _ = FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        let log = try FileHandle(forWritingTo: logURL)
-        let server = Process()
-        server.executableURL = URL(fileURLWithPath: "/usr/sbin/sshd")
-        server.arguments = ["-D", "-e", "-f", original.directory + "/sshd_config", "-p", String(port),
-                            "-o", "MaxSessions=1", "-o", "PidFile=" + original.directory + "/one-channel-copy-\(port).pid"]
-        server.environment = ProcessInfo.processInfo.environment.merging(["TZ": ""]) { _, new in new }
-        server.standardOutput = log; server.standardError = log
-        try server.run()
-        addTeardownBlock {
-            // Not `waitUntilExit()`, which can poll forever on the main thread after sshd has gone.
-            if server.isRunning { server.terminate() }
-            let deadline = ContinuousClock.now + .seconds(60)
-            while server.isRunning, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
-            if server.isRunning { kill(server.processIdentifier, SIGKILL) }
-            try? log.close()
-        }
-        try await waitUntil("the one-channel server listens") {
-            guard let probe = try? await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
-                .connectTimeout(.seconds(1)).connect(host: "127.0.0.1", port: port).get() else { return false }
-            try? await probe.close()
-            return true
-        }
+        let (port, logURL) = try await startLimitedSSHD(sessions: 1)
         let fixture = try UploadFixture(port: port), stores = try UploadStores(fixture: fixture)
         let key = try await stores.identity.generate(name: "One-channel copy")
         try fixture.authorize(key.publicKey)
@@ -713,8 +726,8 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         let folder: String
     }
 
-    private func connected(name: String) async throws -> Connected {
-        let fixture = try UploadFixture()
+    private func connected(name: String, port: Int? = nil) async throws -> Connected {
+        let fixture = try UploadFixture(port: port)
         let stores = try UploadStores(fixture: fixture)
         let key = try await stores.identity.generate(name: name)
         try fixture.authorize(key.publicKey)
