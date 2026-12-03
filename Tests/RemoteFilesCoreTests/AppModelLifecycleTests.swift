@@ -1287,6 +1287,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let model = try AppModel(directory: directory, fileService: BackgroundExportService())
         await model.load()
         let profile = ConnectionProfile(name: "Lifecycle", host: "fixture.invalid", username: "reader", identityID: UUID())
+        model.openFromLibrary(.folder(profile.id, profile.startingDirectory))
         let revision = model.sessionRevision
         model.sceneBecameActive()
         model.connectionStates[profile.id] = "Connected"
@@ -1310,6 +1311,40 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         model.connectionStates[profile.id] = "Connected"
         model.sceneBecameActive()
         XCTAssertEqual(model.sessionRevision, revision + 2)
+    }
+
+    func testDeclinedHardwareConfirmationWaitsForRetryOrReturnFromBackground() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        await model.load()
+        let protected = ConnectionProfile(name: "Protected", host: "fixture.invalid", username: "reader", identityID: UUID())
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: UUID())
+        let relay = ScenePhaseRelay()
+        let revision = model.sessionRevision
+        model.openFromLibrary(.folder(protected.id, protected.startingDirectory))
+
+        relay.changed(to: .inactive, model: model)
+        model.handle(IdentityError.hardwareKeyDeclined, profile: protected)
+        await relay.changed(to: .active, model: model)?.value
+        XCTAssertEqual(model.sessionRevision, revision, "Dismissing Face ID must not restart the folder task")
+        XCTAssertEqual(model.connectionStates[protected.id], "Disconnected")
+
+        model.handle(RemoteFileError.timedOut, profile: other)
+        relay.changed(to: .inactive, model: model)
+        await relay.changed(to: .active, model: model)?.value
+        XCTAssertEqual(model.sessionRevision, revision, "A parked server's failure must not restart the protected folder")
+
+        // If Try Again fails at the network instead, the decline no longer describes the current failure.
+        model.handle(RemoteFileError.timedOut, profile: protected)
+        relay.changed(to: .inactive, model: model)
+        await relay.changed(to: .active, model: model)?.value
+        XCTAssertEqual(model.sessionRevision, revision + 1, "The current server can still recover after a network failure")
+
+        model.handle(IdentityError.hardwareKeyDeclined, profile: protected)
+        await relay.changed(to: .background, model: model)?.value
+        await relay.changed(to: .active, model: model)?.value
+        XCTAssertEqual(model.sessionRevision, revision + 2, "A genuine return starts a new foreground session")
     }
 
     func testRecordingTheNewestRecentAgainChangesNothing() async throws {

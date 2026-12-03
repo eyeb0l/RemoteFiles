@@ -148,6 +148,7 @@ final class AppModel {
     var errorMessage: String?
     var sessionRevision = 0
     var connectionStates: [UUID: String] = [:]
+    @ObservationIgnored private var declinedConfirmations: Set<UUID> = []
     private var mediaSecurityFailures: [UUID: String] = [:]
     @ObservationIgnored private var connectionFailureRevisions: [UUID: Int] = [:]
     func mediaSecurityFailure(_ id: UUID) -> String? { mediaSecurityFailures[id] }
@@ -534,13 +535,17 @@ final class AppModel {
     /// Notification Centre, a system prompt and Face ID leave the scene inactive with its connection
     /// open: starting again then would list the folder again, restart a search from nothing, close
     /// the Saved Search Index sheet on its build and reload a video from its first frame.
-    /// A connection that had failed is still tried again, since what made the scene inactive may be
-    /// what it was waiting for: the Local Network prompt, or Wi-Fi turned on in Control Centre.
+    /// Retry a failure on the visible connection because the scene may have been waiting for the Local
+    /// Network prompt or for Wi-Fi. A declined key confirmation waits for an explicit retry.
     func sceneBecameActive() {
         let returning = !isForeground
         isForeground = true
         foregroundDownloads()
-        if returning || connectionStates.values.contains(Self.disconnectedState) { sessionRevision += 1 }
+        if !returning {
+            guard let id = routes.last?.connectionID, connectionStates[id] == Self.disconnectedState,
+                  !declinedConfirmations.contains(id) else { return }
+        }
+        sessionRevision += 1
     }
     private static let disconnectedState = "Disconnected"
     private func loadOfflineLibrary() async {
@@ -917,6 +922,11 @@ final class AppModel {
         guard !isDisconnecting else { return }
         connectionFailureRevisions[profile.id, default: 0] += 1
         connectionStates[profile.id] = Self.disconnectedState
+        if (error as? IdentityError) == .hardwareKeyDeclined {
+            declinedConfirmations.insert(profile.id)
+        } else {
+            declinedConfirmations.remove(profile.id)
+        }
         // A path outside its boundary says nothing about the connection; these do.
         if isConnectionSecurityError(error) {
             mediaSecurityFailures[profile.id] = error.localizedDescription
@@ -1030,6 +1040,7 @@ final class AppModel {
         if pinConnectionID == id { cancelOfflinePin() }
         forgetListings(of: id)
         connectionStates[id] = nil; mediaSecurityFailures[id] = nil
+        declinedConfirmations.remove(id)
         await closeHostSession(id)
         // Its key locks unless a server still connected, or a transfer under way, uses it too.
         var inUse = Set(metadata.connections.filter { connectionStates[$0.id] != nil }.flatMap(\.identityIDs))
@@ -1072,6 +1083,7 @@ final class AppModel {
         exportService = nil
         if !keepingKeys { await identities.clearSession() }
         connectionStates = [:]; hostOrder = []
+        declinedConfirmations.removeAll()
         // Names already seen stay in memory for an instant return from the background, unless they
         // were read with a key that locks again now. All are checked with the server when next
         // shown; an explicit disconnect forgets them.
@@ -1235,6 +1247,7 @@ final class AppModel {
         guard keepsSessionPerServer else {
             // Opening this server ended any other's session, so Home must not still show it connected.
             connectionStates = connectionStates.filter { $0.key == id }; hostOrder = [id]
+            declinedConfirmations.formIntersection([id])
             return
         }
         // Every server keeps its own session, so the others stay connected. Past the limit, the one used
@@ -1242,6 +1255,7 @@ final class AppModel {
         while hostOrder.count > Self.liveHostLimit, let oldest = hostOrder.first(where: { $0 != pinConnectionID }), oldest != id {
             hostOrder.removeAll { $0 == oldest }
             connectionStates[oldest] = nil
+            declinedConfirmations.remove(oldest)
             forgetListings(of: oldest)
             Task { await closeHostSession(oldest) }
         }

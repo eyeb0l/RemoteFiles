@@ -44,10 +44,15 @@ enum EncryptedKeyFixture {
 final class FixtureIdentitySecrets: IdentitySecretStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
+    private let didLoad: @Sendable () -> Void
+    init(didLoad: @escaping @Sendable () -> Void = {}) { self.didLoad = didLoad }
     func save(_ data: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; values[reference] = data }
     func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard let data = values[reference] else { throw IdentityError.missingSecret }
+        lock.lock()
+        let data = values[reference]
+        lock.unlock()
+        guard let data else { throw IdentityError.missingSecret }
+        didLoad()
         return data
     }
     func delete(reference: String) throws { lock.lock(); defer { lock.unlock() }; values.removeValue(forKey: reference) }

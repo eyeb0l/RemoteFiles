@@ -2,6 +2,7 @@ import XCTest
 import Foundation
 import Crypto
 import NIOSSH
+import Security
 @testable import RemoteFilesCore
 
 /// Opt-in: the real Secure Enclave, signing in to the isolated OpenSSH fixture. CI machines and the Simulator
@@ -16,7 +17,7 @@ final class SecureEnclaveAcceptanceTests: XCTestCase {
     }
 
     func testSecureEnclaveKeySignsInToOpenSSHAndNeverLeavesTheDevice() async throws {
-        XCTAssertTrue(enclave.isAvailable, "This machine has no Secure Enclave")
+        try requireSecureEnclave()
         let fixture = try FixtureServer()
         let folder = URL(fileURLWithPath: fixture.directory).appendingPathComponent("secure-enclave-" + UUID().uuidString)
         let secrets = AcceptanceSecrets()
@@ -38,43 +39,77 @@ final class SecureEnclaveAcceptanceTests: XCTestCase {
         let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
         addTeardownBlock { await service.disconnect() }
         let listing = try await service.listDirectory(profile: profile, path: fixture.directory + "/files")
-        XCTAssertFalse(listing.entries.isEmpty)
+        XCTAssertTrue(listing.entries.contains { $0.name == "report.md" })
         let log = try String(contentsOfFile: fixture.directory + "/sshd.log", encoding: .utf8)
-        XCTAssertTrue(log.contains("Accepted publickey for \(fixture.username)") && log.contains("ECDSA \(identity.fingerprint)"),
-                      "sshd must have accepted this key")
+        XCTAssertTrue(log.split(whereSeparator: \.isNewline).contains {
+            $0.contains("Accepted publickey for \(fixture.username) ") && $0.hasSuffix("ECDSA \(identity.fingerprint)")
+        }, "sshd must have accepted this key")
 
-        do { _ = try await identities.exportOpenSSH(identity); XCTFail("A Secure Enclave key must not export") }
-        catch { XCTAssertEqual(error as? IdentityError, .notExportable) }
+        await assertExportRefused(identity, from: identities)
 
         // A new store, as after relaunching, opens the same key from its handle.
         let relaunched = IdentityStore(secretStore: secrets, biometricStore: nil, secureEnclave: enclave)
-        let key = try await relaunched.unlock(identity)
-        guard case .secureEnclaveP256(let enclaveKey) = key else { return XCTFail("Expected a Secure Enclave key, got \(key)") }
-        let message = Data("RemoteFiles".utf8)
-        XCTAssertTrue(enclaveKey.publicKey.isValidSignature(try enclaveKey.signature(for: message), for: message))
+        try assertValidSignature(try await relaunched.unlock(identity))
 
         try await relaunched.delete(identity, referencedBy: [])
-        do { _ = try await IdentityStore(secretStore: secrets, biometricStore: nil, secureEnclave: enclave).unlock(identity); XCTFail("Deleted") }
-        catch { XCTAssertEqual(error as? IdentityError, .missingSecret) }
+        await assertMissingSecret(identity, from: IdentityStore(secretStore: secrets, biometricStore: nil, secureEnclave: enclave))
     }
 
-    /// Needs a person: confirm with Touch ID, Face ID or the password when asked, once.
-    func testUserPresenceIsAskedBeforeSigningAndOnlyOnce() async throws {
+    #if os(iOS)
+    /// Runs on an unlocked physical device without a server or a confirmation prompt.
+    func testKeychainHandleReopensOnDeviceAndRefusesExport() async throws {
+        try requireSecureEnclave()
+        let service = "app.remotefiles.secure-enclave-acceptance.\(UUID().uuidString)"
+        let secrets = KeychainIdentitySecretStore(service: service)
+        let identities = IdentityStore(secretStore: secrets, biometricStore: nil)
+        let identity = try await identities.generateSecureEnclaveKey(name: "Hardware acceptance", requiringUserPresence: false)
+        addTeardownBlock { try secrets.delete(reference: identity.keychainReference) }
+        XCTAssertEqual(identity.algorithm, "ecdsa-sha2-nistp256")
+        XCTAssertEqual(identity.secureEnclave, SecureEnclaveIdentity(requiresUserPresence: false))
+        await identities.clearSession()
+
+        let reopened = IdentityStore(secretStore: KeychainIdentitySecretStore(service: service), biometricStore: nil)
+        try assertValidSignature(try await reopened.unlock(identity))
+        await assertExportRefused(identity, from: reopened)
+        try await reopened.delete(identity, referencedBy: [])
+        let afterDeletion = IdentityStore(secretStore: KeychainIdentitySecretStore(service: service), biometricStore: nil)
+        await assertMissingSecret(identity, from: afterDeletion)
+    }
+    #endif
+
+    /// A person observes when the prompt appears and counts prompts. XCTest verifies the signatures.
+    func testConfirmedKeySignsAndCanBeReused() async throws {
         guard ProcessInfo.processInfo.environment["SECURE_ENCLAVE_USER_PRESENCE"] == "1" else {
             return XCTFail("Set SECURE_ENCLAVE_USER_PRESENCE=1 and be ready to confirm, or filter this test out")
         }
+        try requireSecureEnclave()
         let identities = IdentityStore(secretStore: AcceptanceSecrets(), biometricStore: nil, secureEnclave: enclave)
         let identity = try await identities.generateSecureEnclaveKey(name: "Confirmed", requiringUserPresence: true)
         print("CONFIRM NOW")
         let key = try await identities.unlock(identity, reason: "Confirm the RemoteFiles Secure Enclave acceptance test.")
-        guard case .secureEnclaveP256(let enclaveKey) = key else { return XCTFail("Expected a Secure Enclave key") }
-        let started = ContinuousClock.now
-        let message = Data("RemoteFiles".utf8)
-        let signature = try enclaveKey.signature(for: message)
-        XCTAssertLessThan(ContinuousClock.now - started, .seconds(1), "Signing must use the confirmed context, not ask again")
-        XCTAssertTrue(enclaveKey.publicKey.isValidSignature(signature, for: message))
-        _ = try await identities.unlock(identity)
+        try assertValidSignature(key)
+        try assertValidSignature(try await identities.unlock(identity))
         try await identities.delete(identity, referencedBy: [])
+    }
+
+    private func requireSecureEnclave() throws {
+        _ = try XCTUnwrap(enclave.isAvailable ? enclave : nil, "This device has no Secure Enclave")
+    }
+
+    private func assertValidSignature(_ key: IdentityPrivateKey) throws {
+        guard case .secureEnclaveP256(let enclaveKey) = key else { return XCTFail("Expected a Secure Enclave key") }
+        let challenge = Data(UUID().uuidString.utf8)
+        XCTAssertTrue(enclaveKey.publicKey.isValidSignature(try enclaveKey.signature(for: challenge), for: challenge))
+    }
+
+    private func assertExportRefused(_ identity: IdentityMetadata, from identities: IdentityStore) async {
+        do { _ = try await identities.exportOpenSSH(identity); XCTFail("A Secure Enclave key must not export") }
+        catch { XCTAssertEqual(error as? IdentityError, .notExportable) }
+    }
+
+    private func assertMissingSecret(_ identity: IdentityMetadata, from identities: IdentityStore) async {
+        do { _ = try await identities.unlock(identity); XCTFail("The deleted handle must not reopen") }
+        catch { XCTAssertEqual(error as? IdentityError, .missingSecret) }
     }
 }
 
