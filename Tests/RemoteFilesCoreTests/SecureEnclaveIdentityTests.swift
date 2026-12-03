@@ -89,6 +89,31 @@ final class SecureEnclaveIdentityTests: XCTestCase {
         XCTAssertEqual(enclave.prompts, 3, "Nothing was cached by the refused attempts")
     }
 
+    func testConcurrentUnlocksShareADeclinedConfirmationUntilExplicitRetry() async throws {
+        let enclave = SoftwareSecureEnclave()
+        let loaded = expectation(description: "Both unlocks loaded the handle")
+        loaded.expectedFulfillmentCount = 2
+        // Only the two pending unlocks need to be observed. The explicit retry uses the same store.
+        loaded.assertForOverFulfill = false
+        let store = IdentityStore(secretStore: FixtureIdentitySecrets { loaded.fulfill() }, biometricStore: nil, secureEnclave: enclave)
+        let identity = try await store.generateSecureEnclaveKey(name: "Enclave", requiringUserPresence: true)
+        enclave.answer = .waitToDecline
+        let asking = Task { try await store.unlock(identity) }
+        try await enclave.waitForPrompt()
+        let waiting = Task { try await store.unlock(identity) }
+        await fulfillment(of: [loaded], timeout: 60)
+
+        enclave.answer = .confirmed
+        enclave.release()
+        await assertThrows(IdentityError.hardwareKeyDeclined) { _ = try await asking.value }
+        await assertThrows(IdentityError.hardwareKeyDeclined) { _ = try await waiting.value }
+        XCTAssertEqual(enclave.prompts, 1, "Dismissal ends every unlock sharing that prompt")
+        XCTAssertEqual(enclave.opened, 0)
+
+        _ = try await store.unlock(identity)
+        XCTAssertEqual(enclave.prompts, 2, "An explicit retry gets a fresh confirmation")
+    }
+
     /// Disconnecting or backgrounding while Face ID is showing must not leave the key unlocked once it is confirmed.
     func testSessionEndingDuringConfirmationCachesNothing() async throws {
         let enclave = SoftwareSecureEnclave()
@@ -267,7 +292,7 @@ final class SecureEnclaveIdentityTests: XCTestCase {
 
 /// Software keys behind the Secure Enclave interface. The handle stands in for the device-bound blob.
 final class SoftwareSecureEnclave: SecureEnclaveKeyStore, @unchecked Sendable {
-    enum Answer { case confirmed, declined, passcodeNotSet, wait }
+    enum Answer { case confirmed, declined, passcodeNotSet, wait, waitToDecline }
 
     private let lock = NSLock()
     private var keys: [Data: P256.Signing.PrivateKey] = [:]
@@ -300,9 +325,10 @@ final class SoftwareSecureEnclave: SecureEnclaveKeyStore, @unchecked Sendable {
             case .confirmed: break
             case .declined: throw IdentityError.hardwareKeyDeclined
             case .passcodeNotSet: throw IdentityError.hardwareKeyNeedsPasscode
-            case .wait:
+            case .wait, .waitToDecline:
                 await withCheckedContinuation { continuation in locked { waiting.append(continuation) } }
                 try Task.checkCancellation() // As a cancelled prompt is dismissed unanswered.
+                if case .waitToDecline = answer { throw IdentityError.hardwareKeyDeclined }
             }
         }
         let key: P256.Signing.PrivateKey? = locked { _opened += 1; return keys[handle] }
