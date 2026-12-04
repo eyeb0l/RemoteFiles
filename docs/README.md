@@ -24,7 +24,7 @@ For a closer look at specific behavior, see [rich Markdown](MARKDOWN_RENDERING.m
 ## Build, change and verify the app
 
 - [Build and test](DEVELOPMENT.md): Xcode, signing, fixtures and local commands. Run shell examples from the repository root.
-- [Contributor guide](../AGENTS.md): project layout and repository conventions.
+- [Working on the shared Mac and reviewing merge-gate changes](../AGENTS.md).
 - [CI policy](CI.md): which lanes run, timing and how to reproduce them.
 - [CI history](CI_HISTORY.md): dated investigations of past CI failures and timing baselines.
 - [Automated acceptance](AUTOMATED_ACCEPTANCE.md): runner usage, required results, allowed skips and evidence.
@@ -37,6 +37,6 @@ For a closer look at specific behavior, see [rich Markdown](MARKDOWN_RENDERING.m
 - [Project status](../PREVIEW_STATUS.md) records dated build and acceptance results; [roadmap](../ROADMAP.md) describes deferred work.
 - [SSH transport investigation](SSH_SPIKE.md) and [renderer investigation](RENDERER_SPIKE.md) document earlier dependency choices and their verification.
 - [Performance](PERFORMANCE.md): what limits each operation, measured results and how to benchmark a change.
-- [Reader performance](READER_PERFORMANCE.md) and [Markdown viewport rendering](markdown-viewport-rendering.md) explain specific performance and layout work.
+- [Reader performance](READER_PERFORMANCE.md) describes measured changes in rendering and layout.
 - [Citadel local maintenance and optional release migration](CITADEL_UPSTREAM.md).
 - Vendored dependency provenance: [Citadel](../Vendor/Citadel/UPSTREAM.md) and [Textual](../Vendor/Textual/UPSTREAM.md).

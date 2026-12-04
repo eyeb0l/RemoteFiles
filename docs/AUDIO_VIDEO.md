@@ -69,8 +69,6 @@ the iPhone has played photos and a rotated video ([7 November](REAL_SERVER_ACCEP
 
 ## Verification
 
-Hosted tests exercise AVKit assets, seeking, cache unlinking, cancellation, damaged refreshes, runtime failures, fullscreen presentation and background cleanup. The Demo UI journey exercises audio and video controls. An isolated OpenSSH check exercises streamed download progress and the existing path and size limits.
-
 Simulator tests have decoded MP4/H.264, MOV/H.264, M4A/AAC, MP3, WAV/PCM, FLAC, AIFF/PCM and ADTS AAC. Other recognized extensions depend on the device, container and codec. Simulator playback is not proof of physical-device codec compatibility.
 
 <details>

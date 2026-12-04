@@ -70,7 +70,7 @@ See [Markdown preparation](READER_PERFORMANCE.md#markdown-preparation-one-parse-
 ## Offline rendering and limits
 
 The app bundles Marked, DOMPurify, KaTeX and Mermaid, with versions, hashes and
-licenses under [MarkdownRenderer](../Sources/RemoteFilesCore/Resources/MarkdownRenderer/UPSTREAM.md).
+licenses under [MarkdownRenderer](../Sources/RemoteFilesCore/Resources/MarkdownRenderer/upstream.json).
 No CDN, font download, browser account, or running web server is involved.
 Libraries execute in an app-owned isolated WebKit world; document JavaScript is
 disabled. DOMPurify applies a semantic allowlist before HTML reaches the live DOM.
@@ -91,15 +91,3 @@ do not promise rendering every diagram accepted by an unrestricted desktop Merma
 installation.
 
 Standalone HTML retains its separate [static preview](HTML_PREVIEWS.md).
-
-## Verification
-
-`EnhancedMarkdownPolicyTests` checks semantic renderer selection, literal code
-examples, the quick pre-check against the search it guards, and bundled resources.
-`DocumentTextIndexTests` checks that the single parse gives the parts, headings, Find
-results, links to confirm and renderer choice that separate parses gave, on this
-repository's documentation, the demo documents and cases for each preparation rule.
-Hosted `EnhancedMarkdownDisplayTests` checks Mermaid SVG geometry, MathML, block
-and inline HTML, literal multiline code, read-only task states, heading reveal, malicious scripts/resources,
-readable invalid notation, size/expression budgets and live Dynamic Type layout. Simulator results do not
-establish physical-device acceptance.

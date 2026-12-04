@@ -122,8 +122,6 @@ the position held, not whether the text grew. The reader now requests
 `.mobile`, as an iPhone already resolves, and `testTextSizeEnlargesRenderedTextInMobileContentMode`
 checks the configuration (which fails on an iPhone if it is removed) and the rendered line pitch.
 
-Hosted WebKit tests check static content and styling, script and resource blocking, and the explanation for script-only entries. A demo UI journey checks switching modes, copying source and refreshing. These are simulator checks; they do not establish physical-device HTML interaction.
-
 <details>
 <summary>Historical verification details (6 October 2026)</summary>
 

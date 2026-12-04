@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 # Documentation and repository metadata: Repository checks only, no Mac runner.
 REPOSITORY_ONLY = ("docs/*", "README.md", "AGENTS.md", "ROADMAP.md", "PREVIEW_STATUS.md",
-                   "LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", ".gitignore",
+                   "LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", ".gitignore", ".editorconfig",
                    "Vendor/*/UPSTREAM.md", "Tests/LinuxSearchAcceptance/README.md",
                    "Tests/ServerCompatibilityAcceptance/README.md", "Tests/DeviceAcceptance/README.md",
                    "Tests/NetworkFaultAcceptance/README.md", "Tests/SecureEnclaveAcceptance/README.md", "design/*",
@@ -35,6 +35,7 @@ QUICK_ONLY = ("Sources/*", "Tests/RemoteFilesCoreTests/*", "RemoteFiles.xcodepro
               "Tests/NetworkFaultAcceptance/*", "Tests/SecureEnclaveAcceptance/*")
 LANES = ("ui", "voiceover", "release")
 CI_WORKFLOW = ".github/workflows/ci.yml"
+JOBS_PER_PAGE = 100
 # The jobs that prove each lane. A push to main skips a lane when a pull request run already
 # passed every one of its jobs on the same tree.
 LANE_JOBS = {"quick": ("Quick / macos-openssh", "Quick / simulator-core"),
@@ -96,11 +97,21 @@ def tree_of(commit):
     return subprocess.check_output(["git", "rev-parse", "--verify", commit + "^{tree}"], text=True).strip()
 
 
-def passed_lanes(jobs, wanted):
+def passed_lanes(listing, wanted):
     """The wanted lanes whose every job succeeded in this attempt.
 
     A skipped, cancelled or missing job is not evidence, and neither is one of two jobs sharing a name.
     """
+    jobs = listing["jobs"]
+    count = listing["total_count"]
+    if not isinstance(jobs, list) or type(count) is not int or count != len(jobs) or count > JOBS_PER_PAGE:
+        raise ValueError("Incomplete workflow job listing")
+    for job in jobs:
+        if not isinstance(job, dict) or not isinstance(job.get("name"), str) or not job["name"]:
+            raise ValueError("Workflow job has no name")
+        if "conclusion" not in job or (job["conclusion"] is not None and not isinstance(job["conclusion"], str)):
+            raise ValueError("Invalid workflow job conclusion")
+
     return {lane for lane in wanted
             if all({job.get("conclusion") for job in jobs if job.get("name") == name} == {"success"} for name in LANE_JOBS[lane])}
 
@@ -135,7 +146,8 @@ def find_evidence(repository, base, head, api, wanted, created_before=None):
                     and run["event"] == "pull_request" and run["conclusion"] == "success" and run["path"] == CI_WORKFLOW
                     and run["head_repository"]["full_name"] == repository):  # A fork's run executes the fork's workflow.
                 continue
-            passed = passed_lanes(api(root + "actions/runs/" + str(run["id"]) + "/jobs?filter=latest&per_page=100")["jobs"], missing)
+            listing = api(root + f"actions/runs/{run['id']}/jobs?filter=latest&per_page={JOBS_PER_PAGE}")
+            passed = passed_lanes(listing, missing)
             if passed and api(root + "compare/" + base + "..." + run["head_sha"] + "?per_page=1")["status"] in ("ahead", "identical"):
                 found.update(dict.fromkeys(passed, run))
     except Exception as error:  # Deliberately broad: whatever went wrong, every selected lane runs.

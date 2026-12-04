@@ -53,8 +53,6 @@ preserved. Names are separated at the slash byte, as the server separates them,
 so a `..` next to a combining mark or joiner is still a `..`. The target is
 canonicalized again and must be a regular file within
 the canonical starting directory. Symlinks outside it fail before navigation.
-The two REALPATH requests travel together, and so do the target's REALPATH and
-the request for what it is: two round trips in all, judged in the same order.
 Markdown, supported UTF-8 text/source, images, PDFs, supported audio/video files and [certificate files](CERTIFICATE_PREVIEWS.md) are valid destinations.
 
 Linked entries carry their canonical navigation root. Text reads and refreshes
@@ -88,43 +86,7 @@ Cancel, navigation away, session change or backgrounding cancels an in-flight
 request; request IDs and session checks prevent late publication from a transport
 that completes after cancellation.
 
-Every reader route owns separate Rendered and Source scroll coordinates.
-`ScrollPosition` and `onScrollGeometryChange` restore those coordinates after
-push/back, mode changes and content remounts. Restoration waits for the rendered
-text geometry instead of treating Textual's initial empty layout as the saved
-position. Returning to an unchanged reader does not refetch its text. Reopening a
-cached document, returning to the foreground or unlocking a key first compares the
-remote size and modification time with the displayed copy, and transfers the text
-only when they differ. Root confinement is still checked before that comparison.
-SFTP times have one-second resolution, so **Refresh** always reads the full file. Reading coordinates are additionally
-saved in a separate bounded, atomic, protected history file after a 600 ms pause
-and on leaving/backgrounding. A content fingerprint prevents restoring an old
-offset into changed text. Demo never writes this history. Deleting a connection
-removes its positions and rejects late saves from its previous reader. A user scroll takes over restoration
-if an updated document has become shorter.
-
-## Automated acceptance
-
-- `DocumentNavigationTests` covers normalized parent/nested paths, exact-once
-  percent decoding, Unicode, root confinement, unsafe references, actionable
-  transport fragment/query rejection, missing Demo files, cancellation, and unchanged image
-  boundaries.
-- `DocumentReadingPositionTests` uses the production `DocumentContentView` in a
-  hosted iOS `NavigationStack`, reads actual native scroll offsets, and verifies
-  push/back, independent modes and a fresh content subtree. It also checks the
-  short document’s actual native parent-link hit map after mount, push/back and
-  remount and a paragraph layout shift on the same overlay. UIKit receives the
-  current Textual layout during overlay updates, with resolved origins included
-  in layout equality.
-- The Demo `Navigation guide.md` contains unique reading markers and links near
-  its end. `Open nested note` opens `Reports/Linked notes.md`; its parent link
-  resolves back within `/Projects`. Additional links cover fragments, missing
-  files, an escaping parent and an unsupported archive without a real server.
-- SFTP integration checks canonical in-root links, an escaping symlink, configured
-  root aliases, and target replacement before a confined reread. The host fixture
-  also changes bytes after explicit disconnect and requires a new SSH connection.
-- Ordinary demo UI tests check nested/parent links, native Back marker coordinates,
-  actionable errors retaining the reader, and native export picker cancellation.
+Rendered and Source remember their reading positions separately. Back restores the previous position. Reopening a cached document checks its size and modification time. Use **Refresh** to reread a file that changed within the same second. Changing the document contents invalidates a saved position. Deleting a connection removes its reading history. Demo keeps no persistent history.
 
 Physical iPhone/VoiceOver gestures, rotor and Braille acceptance remain a human
 step. Simulator structural/speech evidence must be reported separately.

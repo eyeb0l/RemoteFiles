@@ -43,17 +43,6 @@ pixels. Use **Save Original to Files** when original image or PDF bytes matter.
 
 ## Verification
 
-`OriginalFileExportTests` exercises exact Unicode/CRLF/whitespace/binary bytes,
-filename and canonical-alias preservation, empty/unknown-size files, byte bounds,
-nonregular entries, confinement, unsafe filenames, cancellation, single-transfer
-serialization, stale leases, timeout, expiry and prior-process cleanup. SFTP
-fixture tests cover real exact-byte streaming and canonical symlink escape.
-`AppModelLifecycleTests` checks production background cancellation/drain, cache
-clearing and replacement exporter behavior with an in-process transport. These
-checks do not establish physical app background socket timing.
-
-The ordinary demo UI suite checks native picker cancellation/dismissal, reopening and continued
-reader actions. A real save into a Files provider, reopened byte/name comparison,
-physical background/disconnect during preparation and picker presentation, and
-accessibility gestures remain explicit acceptance steps. See
-[automated acceptance](AUTOMATED_ACCEPTANCE.md) for the runner and required evidence.
+On a device, save into a Files provider and compare the reopened file's name and bytes.
+Exercise backgrounding and disconnect during preparation and picker presentation, and check accessibility gestures.
+See [automated acceptance](AUTOMATED_ACCEPTANCE.md) for the runner and required evidence.

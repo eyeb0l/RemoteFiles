@@ -124,21 +124,7 @@ Focused verification:
 scripts/test-openssh.sh swift test --filter 'SFTPIntegrationTests|SFTPDirectoryReadTests|PublicKeyInstallerTests|IdentityTests|BoundedPreviewReaderTests'
 ```
 
-In particular, `SFTPIntegrationTests` must pass
-`testCancellationAndDeadlineCloseSilentHandshakeSocket`,
-`testJumpHostCancellationAndDeadlineCloseTheSilentDestinationTunnel`,
-`testBoundedSearchExecClosesOnOutputOverflowCancellationAndDeadlineWithoutClosingSFTP`,
-`testCancelBeforeConnectDoesNotAuthenticate`, and the changed/unknown-host,
-shared-channel retirement and reconnect tests. The remaining selected suites
-cover listing drains and bounds, malformed frames, FSTAT, password discovery,
-key parsing and the application's detached cancellation/deadline behavior.
-`testCitadelJumpChannelCloseFinishesHandshakeWithoutClosingParent` directly checks
-immediate and delayed child closure against OpenSSH, bypassing the application's
-detached deadline wrapper. It requires the retained Citadel handshake to finish
-within two seconds and verifies continued SFTP use on the parent connection.
-
-Full local acceptance includes macOS/OpenSSH, signed hosted Simulator and UI,
-VoiceOver, and optimized generic-device compilation:
+Run the full acceptance suite before removing the vendored package.
 
 ```sh
 python3 -B scripts/generate-project.py
@@ -148,8 +134,7 @@ python3 -B scripts/test-acceptance.py --allow-dirty \
   --output /private/tmp/remotefiles-citadel-release-NEW_RUN
 ```
 
-Use a fresh output directory outside the checkout and one run per simulator;
-pass `--port 22223` if the default fixture ports are occupied. Omit
+Pass `--port 22223` if the default fixture ports are occupied. Omit
 `--allow-dirty` for a committed candidate. Follow
 [automated acceptance](AUTOMATED_ACCEPTANCE.md) for allowed skips and evidence
 requirements, and [CI policy](CI.md) for the additional lanes selected by a

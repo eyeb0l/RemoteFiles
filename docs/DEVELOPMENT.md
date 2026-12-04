@@ -9,10 +9,6 @@ in step 3 below. To validate a change, choose a test command based on the behavi
 you changed and use [automated acceptance](AUTOMATED_ACCEPTANCE.md) when you need
 the full integration evidence.
 
-`Sources/RemoteFilesCore` contains connection, persistence and document policies;
-`Sources/RemoteFilesUI` contains the views and presentation state. The runnable
-app is in `App`, and tests and their fixture apps are in `Tests`.
-
 ## Build and run
 
 1. Open `RemoteFiles.xcodeproj` in Xcode 27.0 or newer.
@@ -31,7 +27,7 @@ xcodebuild -project RemoteFiles.xcodeproj -scheme RemoteFiles \
 
 Simulator signing is ad hoc and requires no personal development team. The generic device command checks compilation; it does not produce an installable signed iPhone build.
 
-The local Swift package contains `RemoteFilesCore` and `RemoteFilesUI`. Xcode owns the runnable app, hosted iOS core-test target, and native UI-test target. The UI test uses the explicit demo workspace and exercises browsing, rendered/source reading, refresh, and back navigation without touching saved real connections. Tests use the separate minimal `RemoteFilesTestHost`. The hosted image lifecycle regressions also link `RemoteFilesUI` to check the production viewer and memory-warning handler. After adding test files, regenerate its small project with `python3 -B scripts/generate-project.py`; the script does not fetch packages or modify source files. Commit both `Package.resolved` and `RemoteFiles.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved` when dependency resolution changes.
+After adding test files, run `python3 -B scripts/generate-project.py` to include them in the hosted Xcode targets.
 
 ## Reproducible verification
 
@@ -86,21 +82,7 @@ from the physical-device and human checks that remain.
 
 ## GitHub Actions CI
 
-[CI](https://github.com/eyeb0l/RemoteFiles/actions/workflows/ci.yml) runs repository
-checks on every pull request and main push. Changes to documentation, or to scripts no
-lane executes, stop there.
-Code changes run macOS/OpenSSH tests and all hosted iOS core tests in parallel.
-A push to `main` then runs the demo UI journeys in one job. It skips any lane a PR
-run already passed on the same tree; a PR runs the UI journeys before merge only when it
-changes the UI journeys, the app target, packages, vendored code, fixtures, demo
-resources or CI itself. VoiceOver and Release compilation run nightly on `main`,
-for CI changes, and on request. Use the `full-acceptance` PR label or a manual
-workflow dispatch to run every lane for another change.
-
-See [CI policy and timing](CI.md) for the exact selection rules, timing budgets,
-cache behavior, evidence and local reproduction commands, and
-[CI history](CI_HISTORY.md) for past investigations. The default local acceptance
-command still runs all four original lanes.
+[Preview the lanes for a change](CI.md#selection-rules) or [investigate a failed run](CI.md#investigating-a-failure).
 
 ## Renderer performance
 

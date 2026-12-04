@@ -1,5 +1,7 @@
 # Cold-reader performance investigation
 
+Offscreen code and table labels can release rich content after layout. Initial measurement and peak memory on a physical device need separate measurements. The [viewport regressions](../Tests/RemoteFilesCoreTests/OverflowViewportTests.swift) exercise geometry, selection and retained scroll positions.
+
 Measured 22 September 2026 with Xcode 27.0 (27A266a), Swift 6.4 and macOS
 27.0 (26A428). This fixes synchronous syntax-highlighter startup on the main
 thread and reduces the observed simulator reader stall. It does **not** establish
