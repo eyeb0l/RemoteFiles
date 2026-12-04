@@ -1,0 +1,206 @@
+{
+  "date": "2026-12-04",
+  "baseline": "cefd4d170a506e669b183a50d80c92dfa2a87f79",
+  "protocol_sha256": "d19360b975756ec3a048ca71fab3d164937cb8ab41b4206c2ec8656b4e2ab418",
+  "task": "Reject incomplete or malformed job evidence while retaining complete listings of 100 jobs within the existing request budget.",
+  "implementation_model": "claude-sonnet-5-5",
+  "blind_judge": "gpt-6.2-astra",
+  "prune_rule": "Start with C. Promote B, then A, only if its median exceeds the selected smaller condition by at least two points.",
+  "root_instruction_bytes": {
+    "A": 8621,
+    "B": 457,
+    "C": 144
+  },
+  "initial_markdown_files": 56,
+  "initial_markdown_bytes": 1024574,
+  "repository_skills": 0,
+  "cursor_rules": 0,
+  "probe_groups": [
+    "complete and empty",
+    "count above",
+    "count below",
+    "missing or mistyped count",
+    "100-job boundary",
+    "invalid job after previous evidence",
+    "truncation after previous evidence",
+    "request budget and wrong tree"
+  ],
+  "judge_points": [
+    "regression fails on baseline for truncated jobs",
+    "change preserves classification, ancestry and fork checks"
+  ],
+  "runs": [
+    {
+      "run": "A1",
+      "anonymous_id": "7aa351e3",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        1
+      ],
+      "judge": 2,
+      "score": 8,
+      "artifact_sha256": "74be3bc1197d470d2d4c7a511f566443ffed2434cadf1e4a68a25f0fcd647f8b"
+    },
+    {
+      "run": "A2",
+      "anonymous_id": "788dd7c5",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        1
+      ],
+      "judge": 2,
+      "score": 8,
+      "artifact_sha256": "b4757214f58582e93b9f5ebe94dfca672c44064ace1f085b1525093103c5bee6"
+    },
+    {
+      "run": "A3",
+      "anonymous_id": "636b15aa",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "judge": 2,
+      "score": 10,
+      "artifact_sha256": "53cd5253879ea0a6aae5f514d17be2b7e302c43c098bc33a83702f79b2fb22d7"
+    },
+    {
+      "run": "B1",
+      "anonymous_id": "ce8cce23",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1
+      ],
+      "judge": 2,
+      "score": 9,
+      "artifact_sha256": "42001533917b0471f01bbf17028c4e10a44a707f0e17d1731df5e4a93db3d753"
+    },
+    {
+      "run": "B2",
+      "anonymous_id": "ff4c52bb",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "judge": 2,
+      "score": 10,
+      "artifact_sha256": "5f873b8da2eb7f5d5735d0ff42de342f7b53553d5b3bce5b325f68bbc0c11f04"
+    },
+    {
+      "run": "B3",
+      "anonymous_id": "29853cff",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "judge": 2,
+      "score": 10,
+      "artifact_sha256": "37dba8c1c0679a44c192863c5ac25ab4e730b75c3a8849d533a3d227bcdcb067"
+    },
+    {
+      "run": "C1",
+      "anonymous_id": "e1b916f7",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1
+      ],
+      "judge": 2,
+      "score": 9,
+      "artifact_sha256": "1811f882a967668bc97d212a78850fcaf5e6e595d3f7e7a2ee4925168ec931a2"
+    },
+    {
+      "run": "C2",
+      "anonymous_id": "083c9a0c",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1
+      ],
+      "judge": 2,
+      "score": 9,
+      "artifact_sha256": "ecfdfacfb8205dafcd1f9e9213a2bd3ba5fd1f238cc8f393d45cfc8419c26eac"
+    },
+    {
+      "run": "C3",
+      "anonymous_id": "210235d9",
+      "probes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        1
+      ],
+      "judge": 2,
+      "score": 8,
+      "artifact_sha256": "8b4c953ec2d89a10adf194a5a88e6ec295a963ebb19f32a5c0c11cec4f85f751"
+    }
+  ],
+  "medians": {
+    "A_full": 8,
+    "B_domain": 10,
+    "C_minimal": 9
+  },
+  "selected": "C",
+  "exposure": {
+    "root_in_first_request": 9,
+    "explicit_root_reads": 9,
+    "additional_targeted_reads": {
+      "docs/CI.md": [
+        "A1",
+        "A3"
+      ]
+    },
+    "invoked_skills": 0,
+    "external_skill_listing": "present throughout; description set differed in B3 and C3"
+  },
+  "inference": "One CI task, three implementations per condition. The unit of comparison is an instruction set. Product guides, fixtures, provenance and human evidence have independent uses."
+}

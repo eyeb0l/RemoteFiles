@@ -49,6 +49,27 @@ class AcceptanceRunnerTests(unittest.TestCase):
             self.assertEqual(lane["status"], expected_status, lane["errors"])
             self.assertEqual(lane["counts"], {"skipped": 1})
 
+            if expected_status == "passed":
+                self.assertTrue(lane["allowed_skip_reasons"][identifier].strip())
+
+    def test_acceptance_runs_exclusively_reserve_the_selected_simulator(self):
+        with tempfile.TemporaryDirectory() as directory:
+            locks = Path(directory)
+            with acceptance.reserve_simulator("one", locks), acceptance.reserve_simulator("two", locks):
+                with self.assertRaisesRegex(RuntimeError, "using simulator one"):
+                    with acceptance.reserve_simulator("one", locks):
+                        self.fail("Two runs acquired the same simulator")
+            with acceptance.reserve_simulator("one", locks):
+                pass
+
+    def test_every_simulator_skip_has_a_reason_and_an_inventoried_method(self):
+        root = Path(__file__).resolve().parents[1]
+        expected = acceptance.expected_tests(root, "iOS", ["Tests/RemoteFilesCoreTests", "Tests/RemoteFilesUITests"])
+        for name, reason in acceptance.SIMULATOR_ALLOWED_SKIPS.items():
+            with self.subTest(name=name):
+                self.assertIn(name, expected)
+                self.assertTrue(reason.strip())
+
     def test_simulator_data_protection_skip_is_reported_and_allowed(self):
         self.check_skipped_result("IdentityTests/testTrustStoreWritesUseCompleteFileProtection",
                                   acceptance.SIMULATOR_ALLOWED_SKIPS, "passed")
@@ -58,7 +79,7 @@ class AcceptanceRunnerTests(unittest.TestCase):
                                   acceptance.SIMULATOR_ALLOWED_SKIPS, "failed")
 
     def test_benchmark_skip_still_fails_host_acceptance(self):
-        self.check_skipped_result("LatencyBenchmarkTests/testRoundTripSensitiveOperations", (), "failed")
+        self.check_skipped_result("LatencyBenchmarkTests/testRoundTripSensitiveOperations", {}, "failed")
 
 
 class HostLoadSamplerTests(unittest.TestCase):
@@ -552,7 +573,7 @@ class LaneSelectionTests(unittest.TestCase):
         self.assertEqual(execution[execution.index("-resultBundlePath") + 1], run.output / "voiceover.xcresult")
         self.assertEqual(run.inventories[0], acceptance.expected_tests(run.root, "iOS", ["Tests/VoiceOverFixtures"]))
         self.assertEqual(len(run.inventories[0]), 12)
-        self.assertEqual(run.skips[0], set(), "No VoiceOver method may skip")
+        self.assertEqual(run.skips[0], {}, "No VoiceOver method may skip")
 
     def test_voiceover_shares_the_compilation_cache_with_the_other_lanes(self):
         class Recorder:
@@ -583,7 +604,7 @@ class LaneSelectionTests(unittest.TestCase):
         self.assertEqual(execution[execution.index("-default-test-execution-time-allowance") + 1], "180")
         self.assertEqual(execution[execution.index("-maximum-test-execution-time-allowance") + 1], "360")
         self.assertEqual(run.inventories[0], acceptance.expected_tests(run.root, "iOS", ["Tests/RemoteFilesUITests"]))
-        self.assertEqual(run.skips[0], acceptance.SIMULATOR_ALLOWED_SKIPS | {name for name in run.inventories[0] if name.startswith("RealServerUITests/")})
+        self.assertEqual(set(run.skips[0]), set(acceptance.SIMULATOR_ALLOWED_SKIPS) | {name for name in run.inventories[0] if name.startswith("RealServerUITests/")})
 
     def check_main_deadlines(self, extra, command_seconds, overrides):
         calls = []

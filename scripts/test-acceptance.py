@@ -12,6 +12,7 @@ import argparse
 import contextlib
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -25,13 +26,11 @@ import sys
 import threading
 
 
-# Simulator filesystems cannot establish physical-device Data Protection classes. The Face ID
-# checks are opt-in: one needs a host-sent biometric match, the other a physical device.
 SIMULATOR_ALLOWED_SKIPS = {
-    "IdentityTests/testTrustStoreWritesUseCompleteFileProtection",
-    "IdentityTests/testSimulatedFaceIDReadsTheStoredKey",
-    "IdentityTests/testCancellingFaceIDDismissesThePromptWithoutReading",
-    "IdentityTests/testSimulatedEnrolmentChangeInvalidatesTheStoredKey",
+    "IdentityTests/testTrustStoreWritesUseCompleteFileProtection": "Data Protection classes require device storage.",
+    "IdentityTests/testSimulatedFaceIDReadsTheStoredKey": "Requires a host-sent Face ID match.",
+    "IdentityTests/testCancellingFaceIDDismissesThePromptWithoutReading": "Requires an enrolled Face ID fixture.",
+    "IdentityTests/testSimulatedEnrolmentChangeInvalidatesTheStoredKey": "Requires changing enrolment on a physical device.",
 }
 DEFAULT_LANES = ("macos-openssh", "simulator", "voiceover", "release-device-compile")
 AVAILABLE_LANES = DEFAULT_LANES + ("simulator-core", "simulator-ui")
@@ -435,7 +434,9 @@ class Run:
         self.save()
         return lane
 
-    def tests(self, lane, expected, allowed_skips=(), xcresult=None):
+    def tests(self, lane, expected, allowed_skips=None, xcresult=None):
+        if allowed_skips is None:
+            allowed_skips = {}
         try:
             results = log_tests(Path(lane["log"]))
             missing, extra = sorted(expected - results.keys()), sorted(results.keys() - expected)
@@ -448,6 +449,8 @@ class Run:
                 lane["errors"].append("Unexpected skips: " + ", ".join(unexpected_skips))
             if any(value == "failed" for value in results.values()):
                 lane["errors"].append("One or more XCTest methods failed")
+            lane["allowed_skip_reasons"] = {name: allowed_skips[name] for name, result in results.items()
+                                           if result == "skipped" and name in allowed_skips}
             lane["tests"] = results
             lane["expected_test_count"] = len(expected)
             lane["counts"] = dict(Counter(results.values()))
@@ -526,6 +529,18 @@ class Run:
         (self.output / "SUMMARY.md").write_text("\n".join(lines) + "\n")
 
 
+@contextlib.contextmanager
+def reserve_simulator(udid, directory):
+    """Coordinate acceptance runs across checkouts. Closing the file releases the lock, even on process death."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / udid).open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"Another acceptance run is using simulator {udid}") from None
+        yield
+
+
 def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_simulator=False, compilation_cache=None, ui_shard=None, execution_deadlines=EXECUTION_DEADLINE_SECONDS):
     if ui_shard is not None and tuple(lanes) != ("simulator-ui",):
         raise ValueError("--ui-shard requires exactly --lane simulator-ui")
@@ -547,7 +562,10 @@ def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_s
             execution_name += "-shard-" + str(ui_shard)
         # VoiceOver journeys use only local fixtures: no server wrapper, and no method may skip.
         wrapper = [] if lane == "voiceover" else ["scripts/test-openssh.sh"]
-        ordinary_skips = set() if lane == "voiceover" else SIMULATOR_ALLOWED_SKIPS | {name for name in expected if name.startswith("RealServerUITests/")}
+        ordinary_skips = {} if lane == "voiceover" else {
+            **SIMULATOR_ALLOWED_SKIPS,
+            **dict.fromkeys((name for name in expected if name.startswith("RealServerUITests/")), "Requires an opt-in real server."),
+        }
         sim_result = output / (execution_name + ".xcresult")
         simulator_base = list(base)
         simulator_base[simulator_base.index("-scheme") + 1] = scheme
@@ -652,8 +670,11 @@ def main():
         packages = (args.source_packages or output / "SourcePackages").expanduser().resolve()
         scratch = (args.swift_scratch or output / "SwiftBuild").expanduser().resolve()
         derived = (args.derived_data or output / "DerivedData").expanduser().resolve()
-        execute_lanes(run, lanes, packages, scratch, derived, args.simulator, args.boot_simulator, compilation_cache, args.ui_shard,
-                      {} if args.timeout_minutes else EXECUTION_DEADLINE_SECONDS)
+        reservation = (reserve_simulator(device[0][1]["udid"], Path.home() / "Library/Caches/RemoteFilesAcceptance/simulators")
+                       if needs_simulator else contextlib.nullcontext())
+        with reservation:
+            execute_lanes(run, lanes, packages, scratch, derived, args.simulator, args.boot_simulator, compilation_cache, args.ui_shard,
+                          {} if args.timeout_minutes else EXECUTION_DEADLINE_SECONDS)
         verified_at = time.monotonic()
         frozen_manifest = json.loads((output / "source-manifest.json").read_text())
         verified_files = source_files(root) if args.use_checkout else [entry["path"] for entry in frozen_manifest]

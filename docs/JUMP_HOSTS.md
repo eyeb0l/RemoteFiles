@@ -17,7 +17,3 @@ Resource caches include the jump endpoint, account and identity as well as the d
 Saved profiles remain compatible: older profiles without `jumpHost` connect directly. No passwords or private material are stored in profile JSON. Identities used only by a jump host cannot be deleted while referenced.
 
 This release supports one hop, not chains or imported SSH configuration. Public-key installation remains a separate direct connection with explicit confirmation; it does not use a browsing profile's jump host.
-
-## Verification
-
-The isolated OpenSSH launcher starts two loopback-only servers with different host keys and authorized identities. Integration regressions cover independent trust, changed destination trust before authentication, key selection, connection/channel reuse, disconnect/reconnect, and cancellation/deadline of a silent destination. These are automated local fixtures, not physical-device or production bastion acceptance.

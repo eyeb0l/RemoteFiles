@@ -41,7 +41,7 @@ scripts/test-acceptance.py --allow-dirty \
   --derived-data /private/tmp/remotefiles-acceptance-DerivedData
 ```
 
-Run one acceptance process at a time per simulator/build cache. Builds use two
+Use separate shared build caches for concurrent runs. Builds use two
 compiler jobs to keep an 8 GB Mac responsive. The isolated sshd binds
 `127.0.0.1:22222`; pass `--port 22223` if another disposable fixture owns that
 port. A port collision fails the lane. Each fixture-backed lane keeps the
@@ -68,13 +68,7 @@ allows its fixture cleanup trap to finish before escalation to termination.
 
 ## CI selection
 
-The default local command below still requires all four lanes. GitHub CI uses
-independently inventoried lanes: quick macOS/hosted-core validation on every code
-change, the UI journeys on pushes to `main` whose tree no PR run has already passed
-and on PRs whose changes only the UI lane exercises, and VoiceOver and Release
-compilation nightly or on request. CI runs the whole UI inventory in one job. See
-[CI policy and timing](CI.md). `--lane` reports its selected coverage explicitly; it
-does not count unrequested lanes as passed.
+[Preview the CI selection for your change](CI.md#selection-rules). The local runner records the lanes you select in `summary.json`.
 
 For a shorter local run, use `--lane simulator-ui --ui-shard 1` or `--ui-shard 2`
 with a fresh output directory for each; CI no longer shards. The sorted full UI
@@ -105,52 +99,9 @@ There are no automatic retries. An investigated rerun uses a fresh evidence
 directory; retain and disclose the first failure. Summary status stays `running`
 until all required lanes finish, or `failed` as soon as a lane fails.
 
-The demo reader VoiceOver journey enables the service before launching the app
-so the initial screen change establishes focus. The long JSON and SVG journey
-likewise enables VoiceOver before opening each preview, then focuses and
-double-taps the touch-staged row, and stays in VoiceOver to switch the SVG to
-Source. Opening a row first waits for VoiceOver to answer, then for it to speak the
-tapped row, because a tap before it answers is an ordinary tap. After the double-tap
-it waits for VoiceOver focus to leave the row and the `Reading document…` placeholder:
-a preview's elements can exist before VoiceOver handles the screen change. JSON/SVG and
-the slow-load check observe actual focus events for that wait, since speech may still name
-the row after focus has moved. A separate journey opens a document that takes 3 seconds to load and requires reading to reach
-its first lines; see
-[Reader loading focus](CI_HISTORY.md#reader-loading-focus).
+For reader landing, use an iPad as well as an iPhone. The iPad retains the folder during detail selection. Consult the [focus investigation](CI_HISTORY.md#reader-loading-focus) and [first-speech timings](CI_HISTORY.md#first-voiceover-speech) when interpreting failures. Physical gestures, rotor navigation and Braille require device acceptance.
 
-The demo reader journey and `testFolderRowReaderLanding` assert the landing itself from
-`UIAccessibility.elementFocusedNotification`, including the header trait, before any
-forward traversal. The initial cursor is recorded separately: navigation can briefly
-relocate it before the app's targeted post is delivered. The hand-off must reach the
-loading placeholder, Back or the reader title; once loading settles, focus must remain
-on Back or the title. A stale row or persistent bottom-toolbar landing fails explicitly. The focused check stages the bottom Markdown
-row in touch mode, activates it with VoiceOver, and requires forward traversal to reach
-the first content heading. Run it on an iPad too: it exercises workspace detail selection
-while retaining the folder, rather than relying on a navigation push. Its six-second
-quiet check reuses the existing source-watch settling bound; it never moves focus.
-
-The first speech read after each enable waits up to 30 seconds for VoiceOver to
-answer, because `enable()` returns before it can; see
-[First VoiceOver speech](CI_HISTORY.md#first-voiceover-speech). That wait accepts
-any phrase and is not evidence for an assertion. Every later read fails at once, and
-every speech, navigation and state-restoration assertion is unchanged.
-
-`RealServerUITests` are explicitly skipped in the Simulator run. The single
-`IdentityTests/testTrustStoreWritesUseCompleteFileProtection` method may also skip
-because Simulator filesystems do not report Data Protection classes; its actual
-protection assertion still requires a physical device; it passed on a physical iPad ([18 November iPad session](REAL_SERVER_ACCEPTANCE.md#18-november-2026-ipad-session)). The three opt-in Face ID
-methods in `IdentityTests` also skip unless given the setup described in
-[KEY_SUPPORT.md](KEY_SUPPORT.md). Keychain tests must run.
-`PerformanceBenchmarkTests` runs once at its smallest size in the same lanes, asserting nothing about timing, so the [performance harness](PERFORMANCE.md) keeps working. The opt-in latency benchmark's operations run once against the generated
-loopback fixture on both platforms, with no latency proxy or performance
-threshold. These timings are smoke coverage, not network-latency evidence. The runner
-clears inherited real-server opt-in variables and never touches a real server.
-The current `testSeventyMegabyteImageUsesBoundedDisplayPixels` creates a valid
-PNG over 70 MB inside its temporary directory on both platforms, then checks
-decoded bounds; fixture generation retains a single row. Both platform runs
-must pass. This replaces the baseline's macOS-only method body and removes its
-manual fixture prerequisite. Simulator speech/focus does not prove touch
-gestures, rotor or Braille behavior.
+Read `allowed_skip_reasons` in the lane summary for each permitted skip. [Face ID setup](KEY_SUPPORT.md) and the [physical iPad results](REAL_SERVER_ACCEPTANCE.md#18-november-2026-ipad-session) describe the device requirements. Benchmark timings in the loopback lanes are smoke checks. Measure network latency separately with the [performance harness](PERFORMANCE.md).
 
 The VoiceOver checks can also be run independently, from the
 `RemoteFilesAccessibility` scheme in Xcode or with the script below, which takes an
@@ -202,95 +153,9 @@ VoiceOver journeys failed on `main` there as well, mostly unable to reach a targ
 the wider layout; with the change, five of those seven still failed and none newly did. CI runs
 VoiceOver on an iPhone.
 
-## Feature-specific coverage
+## Verifying search scheduling
 
-These sections identify the regression tests and the limits of the evidence
-for changes that affect transport, offline storage or search. They supplement the required
-lane and failure rules above.
-
-### Vendored SSH cancellation
-
-`SFTPIntegrationTests.testCitadelJumpChannelCloseFinishesHandshakeWithoutClosingParent`
-uses the isolated OpenSSH fixture and calls Citadel directly, bypassing RemoteFiles'
-detached deadline wrapper. Immediate and delayed child-channel closure must finish
-the retained authentication wait within two seconds; SFTP over the parent must
-remain usable. This guards the local close-future observer because NIOSSH consumes
-`channelInactive`. The existing direct/jump cancellation, deadline and bounded-exec
-methods cover the application wrapper. Run these tests with the fixture; an ordinary
-`swift test` skip is not evidence of working SSH cancellation.
-
-### Offline copies
-
-`OfflineFolderTests` covers complete recursive snapshots, empty/hidden folders,
-skipped links, legacy metadata, independent overlapping copies, byte-sensitive
-names, atomic replacement, count/byte/traversal bounds, cancellation/deadlines,
-redirects and corrupt membership. The folder UI journey browses a nested saved
-document after disconnect, backgrounding and relaunch, then removes the snapshot.
-The OpenSSH folder check rejects changed canonical roots and aliases before
-downloading and verifies locally saved bytes after disconnect. No skips or
-deadlines are added to accommodate these checks.
-
-`OfflineFileTests` verifies exact originals, persistent metadata, atomic refresh,
-corrupt/symlinked local files, count/byte/lease limits, and cancellation with late
-writers. `AppModelLifecycleTests` covers background cancellation, changed/deleted
-connections and ownership of a shared store across windows, including a window
-opened after its library directory is created. `OfflineFileTests` also checks
-actor reuse across equivalent absolute, relative and directory-hinted URLs.
-The OpenSSH suite pins a real fixture file, reads it after disconnect, and
-rejects a canonical-root escape. The Demo UI journey pins, disconnects, reopens
-after relaunch, removes the copy and checks that the remote original is still
-readable. These methods are part of the normal generated inventories; they add
-no allowed skips.
-
-Offline-link checks in `OfflineFileTests` and `OfflineFolderTests` cover saved-route
-and snapshot isolation, parent/nested/percent-encoded paths, Unicode byte names,
-missing/excluded destinations, stale/removed sources, relaunch and cancellation.
-The Demo UI journeys follow local and linked heading fragments, navigate nested
-saved documents, return with Back and recover from missing/out-of-folder links
-after disconnect.
-
-The offline reader has no SFTP/resource service. Its media/renderer policies are
-the existing bounded preview policies. Simulator permissions/backup-exclusion
-checks do not establish locked-device Data Protection; physical acceptance is
-listed in [offline files](OFFLINE_FILES.md).
-
-### Bounded file-content search
-
-`FileContentSearchTests` covers source matching, Unicode line/snippet handling,
-binary/hidden/link/size exclusions, incremental updates, read/file/match/depth/time
-budgets, failed-read accounting, and cancellation that cannot publish late bytes
-or cancel a foreground preview. `FolderBrowsingTests` covers Contents scope
-identity, retained completed results and rejection of updates for an obsolete scope.
-
-`SFTPIntegrationTests.testContentSearchReadsSourceOverSFTPAndNeverFollowsEscapeLinks`
-checks real bounded source reads with the disposable server. The macOS-only
-`testContentSearchRejectsAnEntireRootRedirectedAfterListing` replaces only a
-synthetic fixture directory with a symlink and checks the fixed canonical boundary.
-The UI journey `testContentSearchShowsSourceSnippetsAndKeepsResultsWhenOpeningAFile`
-checks snippet/line accessibility labels, recursive results, reader navigation and
-scope changes, with an adaptive iPad path. These checks do not establish physical
-device interaction or cellular performance.
-
-### Recursive search timeout recovery
-
-`SFTPIntegrationTests.testSubfolderSearchRecoversListingsInterruptedByAPeersDeadline`
-uses the existing loopback OpenSSH fixture and reply-stalling relay. It staggers
-four real `SFTPRemoteFileService` listings so the first deadline closes their
-shared SFTP channel before its peers reach their own deadlines, then releases
-the held replies. Assertions require the first listing's actual `timedOut`,
-three actual `connectionEnded` failures with one retry each, retained ordered
-matches, traversal of queued descendants, a replaced SFTP channel on the same
-authenticated connection, and a successful foreground listing afterwards.
-The scheduling wrapper never injects snapshots or errors. The existing
-`FolderSearchTests` still cover persistent connection failure and root errors;
-`testConnectionRecoveryDoesNotStartAListingAfterTheSearchDeadline` covers the
-retry's scheduling budget separately.
-
-`FolderSearchTests.testNewlyDiscoveredFoldersAreConsumedAfterTheLastListingFinishes`
-and the corresponding `FileContentSearchTests` regression walk nested trees with
-one and four listing slots. They require every discovered folder and match to
-be consumed even when the previous listing was the last outstanding child.
-Run these suites in optimized builds as well as Debug when changing scheduling:
+When changing scheduling, run the affected suites in Debug and Release.
 
 ```sh
 swift test -c release --filter 'FolderSearchTests|FileContentSearchTests|OfflineFileTests'
@@ -302,13 +167,7 @@ Run just this investigation's suites on a supported Mac with:
 scripts/test-openssh.sh swift test --filter 'FolderSearchTests|SFTPIntegrationTests'
 ```
 
-The relay holds encrypted server replies on loopback while OpenSSH continues
-working. This exercises a real timeout and channel-close cascade, but does not
-establish how an external SFTP server behaves when only one filesystem operation
-stalls while other responses continue. Physical iPhone checks are still needed
-for cellular/Tailscale interruptions, background/foreground cancellation and
-post-recovery navigation during a recursive search. Neither a simulator run nor
-Release device compilation supplies that evidence.
+The loopback relay stalls encrypted replies while OpenSSH continues working. Check cellular or Tailscale interruption, backgrounding and post-recovery navigation separately on an iPhone.
 
 <a id="october-3-baseline"></a>
 ## Historical baseline: October 3

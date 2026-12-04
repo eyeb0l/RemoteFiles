@@ -81,7 +81,3 @@ This recognizes key formats. It isn't a secret scanner, and a format it doesn't 
 ## Limits
 
 Detection scans the whole of the 2 MiB a text preview can read. A larger file isn't read as text at all, so a marker can't fall past the end of a read. The scan is a single forward pass, so hostile input stays linear. Hiding a character takes three bytes instead of one in UTF-8, so a document with large keys in it uses a search's text budget slightly sooner.
-
-## Tests
-
-`PrivateKeyRedactionTests` covers formats, encodings, what must stay untouched, offsets and hostile input, and `PrivateKeyRouteTests` the routes through the policy. `FileContentSearchTests`, `ServerFolderSearchTests`, `SearchIndexStoreTests`, `SearchDocumentExtractorTests`, `OfflineFileTests`, `RemoteResourceTests` and `AppModelLifecycleTests` each cover their own route, including the real helper script. Keys in the tests are pseudorandom bytes, and markers are assembled at run time so secret scanners don't flag them.

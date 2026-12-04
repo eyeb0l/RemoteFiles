@@ -11,13 +11,7 @@ failures and the original timing baselines are in [CI history](CI_HISTORY.md).
 
 ## Tiers
 
-| Tier | Jobs | Runs for |
-|---|---|---|
-| Repository checks, Linux, about one minute | Generated-project consistency, the Python selector and runner regressions, change classification, `git diff --check` across the complete change | Every PR, push to `main`, nightly run and manual dispatch |
-| CI gate, Linux, no builds or test reruns | Requires successful repository checks and successful selected lanes; accepts unselected lanes only if successful or skipped | Every run, even after a dependency fails or skips |
-| Quick, two Mac jobs in parallel, about 25 minutes | **Quick / macos-openssh**: every inventoried macOS core test with the loopback OpenSSH and bastion fixtures. **Quick / simulator-core**: every inventoried hosted iOS core test, with the fixture, on a disposable simulator | Every change outside documentation and scripts no lane executes, except a push to `main` whose exact tree already passed them in a PR run |
-| UI, one Mac job, about 50 minutes | **Acceptance / simulator-ui**: the whole UI journey inventory on one disposable simulator | Every push to `main` with code, unless its exact tree already passed the UI journeys in a PR run; PRs that change UI journeys, `App/`, packages, vendored code, `Fixtures/` or demo resources; CI infrastructure; unknown paths; the `full-acceptance` label |
-| Extended, two Mac jobs, about 30 minutes | **Acceptance / voiceover**: twelve `XCUIVoiceOverService` journeys against production views in the generated `RemoteFilesAccessibility` fixture app. **Acceptance / release-device-compile**: unsigned optimized device build | Nightly at 02:30 UTC on `main`; the label or a manual dispatch; VoiceOver fixture changes (VoiceOver only); CI infrastructure; unknown paths |
+The [workflow](../.github/workflows/ci.yml) defines each job and its schedule. The [lane selector](../scripts/ci_scope.py) prints the jobs a change needs.
 
 The quick tier finds logic, transport, Keychain, persistence and reader regressions
 within about twenty-five minutes and rarely fails for environmental reasons. The UI and
@@ -31,53 +25,7 @@ had a quick lane fail first, so starting at once costs about 4 Mac-hours a week.
 
 ## Selection rules
 
-`scripts/ci_scope.py` classifies the complete change: every commit of a PR, both
-sides of a rename, and deletions. A push to `main` classifies everything since the nearest
-earlier commit whose push or nightly run on `main` succeeded, not just since the previous
-tip: each push cancels the run before it, and the cancelled commits would otherwise wait
-for the nightly run. If no such commit can be read from the API, it classifies every file. The first matching rule applies to each path, and
-the change receives the broadest tier of any of its paths.
-
-- Documentation and repository metadata start no Mac runner: `docs/`, `README.md`,
-  `AGENTS.md`, `ROADMAP.md`, `PREVIEW_STATUS.md`, licences, `.gitignore`,
-  `Vendor/*/UPSTREAM.md` and `design/`.
-- CI infrastructure runs every lane, so a change to it proves itself: `.github/`,
-  `scripts/ci_scope.py`, `scripts/ci_gate.py`, `scripts/test-acceptance.py`, `scripts/runner_finalization.py`,
-  `scripts/test-openssh.sh` and `scripts/generate-project.py`.
-- `Tests/VoiceOverFixtures/` adds VoiceOver.
-- `Tests/RemoteFilesUITests/`, `App/`, `Package.swift`, every `Package.resolved`,
-  vendored code, `Fixtures/` and `Sources/RemoteFilesCore/Resources/` add the UI tier,
-  because only the UI lane builds the app target or exercises them.
-- Other scripts start no Mac runner either: Repository checks run their regressions,
-  and no lane executes them. That includes local launchers such as
-  `scripts/test-voiceover.sh`, the benchmark tools and `scripts/testflight_release.py`.
-  `scripts/test_ci_scope.py` fails if the workflow, its action, the runner, the fixture
-  launcher, the project, `Package.swift` or test code names a script outside the
-  infrastructure list, so a script a lane starts to run moves there.
-- `Sources/`, `Tests/RemoteFilesCoreTests/`, the generated `RemoteFiles.xcodeproj` and the
-  local-only fixture apps run the quick tier only.
-- Any other path runs every lane.
-- A push to `main` adds the UI tier to any code change. It then skips every selected lane
-  that a PR run already passed on the same tree, as described below.
-- The `full-acceptance` label, the nightly schedule, and a manual dispatch with
-  **full_acceptance** on run every lane for any change. A dispatch with it off runs
-  the quick tier.
-
-A push to `main` skips a selected lane (both quick jobs count as one lane) when one of the
-50 most recent successful `pull_request` runs of `ci.yml` meets every condition below.
-Different lanes may be proved by different runs. The selector reads this from the GitHub API,
-using the workflow's `actions: read` permission.
-
-- The run's head commit has the same tree as the pushed commit.
-- The head branch belongs to this repository. A fork's run executes the fork's copy of
-  the workflow, so it proves nothing.
-- Every job of the lane concluded `success` in the run's latest attempt: both **Quick** jobs,
-  **Acceptance / simulator-ui**, **Acceptance / voiceover** or
-  **Acceptance / release-device-compile**. A PR that was not selected for a lane skipped it,
-  so its merge still runs that lane: most PRs never run the UI journeys, so most merges do.
-- The head contains `main`'s previous tip. A `pull_request` run tests a merge of its head
-  into its base, and that merge has the head's tree only when the head contains the base.
-  Every `main` base the run can have used is at or before the previous tip.
+A push to `main` considers changes since the last validated base, because a new push can cancel the previous run. For an evidence-based skip, the [selector tests](../scripts/test_ci_scope.py) cover tree identity, ancestry, fork exclusion and completeness of the job listing.
 
 Any API error, timeout, rate limit or malformed response runs every selected lane, and the
 job log names the cause. The log also names the run behind each skip. When the quick lanes
@@ -104,22 +52,7 @@ Actions** app (ID `15368`). Do not require individual Mac jobs: they intentional
 skip for changes outside their tier. GitHub accepts skipped required jobs, so
 requiring those names alone would not prove that a selected lane actually ran.
 
-The gate uses `always()` and directly depends on every other job. It reads the
-repository job's explicit `true`/`false` scope outputs and the dependency results:
-
-| Selection | Accepted result | Rejected result |
-|---|---|---|
-| Repository checks, always required | `success` | Anything else |
-| Selected lane, including the aggregate quick matrix | `success` | `failure`, `cancelled`, `skipped`, missing or unknown |
-| Unselected lane | `skipped` or `success` | `failure`, `cancelled`, missing or unknown |
-
-Missing or malformed scope outputs fail the gate. A failed quick matrix child
-fails the matrix job; `fail-fast: false` lets both quick lanes finish, and no job
-uses `continue-on-error`. The UI journeys start alongside the quick lanes and finish even
-if a quick lane fails; VoiceOver and the Release compile wait for the quick lanes. If quick
-checks fail and those are skipped as a consequence, the gate fails. Documentation-only PRs pass after repository checks
-with all Mac jobs skipped. Nightly and full-acceptance runs still require every
-selected lane. No test is executed again by the gate.
+The [gate checks](../scripts/test_ci_gate.py) exercise success, failure, cancellation, skipped jobs and missing selection outputs.
 
 Protection must apply to administrators, block force pushes and deletions, and
 require PRs with zero mandatory approvals. Keep **Require branches to be up to

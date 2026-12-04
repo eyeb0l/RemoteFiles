@@ -23,7 +23,7 @@ def lanes(result):
 
 class CIScopeTests(unittest.TestCase):
     def test_documentation_only_avoids_mac_runners(self):
-        result = classify(["docs/DEVELOPMENT.md", "README.md", "Vendor/Citadel/UPSTREAM.md", "design/icon-options/a.png",
+        result = classify([".editorconfig", "docs/DEVELOPMENT.md", "README.md", "Vendor/Citadel/UPSTREAM.md", "design/icon-options/a.png",
                            "ci_scripts/ci_post_clone.sh"])
         self.assertEqual(lanes(result), NOTHING)
         self.assertEqual(result["reasons"], {})
@@ -176,7 +176,7 @@ class FakeAPI:
         if "/runs?" in path:
             return {"workflow_runs": self.runs}
         if "/jobs?" in path:
-            return {"jobs": self.run_jobs}
+            return {"jobs": self.run_jobs, "total_count": len(self.run_jobs)}
         if "/compare/" in path:
             return {"status": self.compare}
         raise AssertionError("Unexpected request: " + path)
@@ -199,6 +199,34 @@ class EvidenceTests(unittest.TestCase):
             "repos/owner/repo/actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=50",
             "repos/owner/repo/actions/runs/7/jobs?filter=latest&per_page=100",
             "repos/owner/repo/compare/" + BASE + "..." + PR_HEAD + "?per_page=1"])
+
+    def test_complete_hundred_job_listing_is_usable_with_one_request(self):
+        listed = jobs()
+        listed.extend({"name": f"build-{n}", "conclusion": "success"} for n in range(100 - len(listed)))
+        api = FakeAPI(run_jobs=listed)
+        self.assertIsNotNone(self.find(api))
+        self.assertEqual(sum("/jobs?" in path for path in api.paths), 1)
+
+    def test_uncertain_job_listing_discards_other_runs_evidence(self):
+        good = [{"name": UI_JOB, "conclusion": "success"}]
+        bad_listings = [
+            {"jobs": good, "total_count": 101}, {"jobs": good, "total_count": 0},
+            {"jobs": good}, {"jobs": good, "total_count": True}, {"jobs": good, "total_count": 1.0},
+            {"jobs": good, "total_count": "1"}, {"jobs": {}, "total_count": 0},
+            {"jobs": [{}], "total_count": 1}, {"jobs": [None], "total_count": 1},
+            {"jobs": [{"name": None, "conclusion": "success"}], "total_count": 1},
+            {"jobs": [{"name": UI_JOB}], "total_count": 1},
+        ]
+        for listing in bad_listings:
+            with self.subTest(listing=listing):
+                api = FakeAPI(runs=[pull_request_run(id=8), pull_request_run(id=7)], run_jobs=good)
+
+                def respond(path):
+                    if "/runs/7/jobs?" in path:
+                        return listing
+                    return api(path)
+
+                self.assertEqual(self.evidence(respond, wanted=("ui", "release")), {})
 
     def test_head_identical_to_previous_main_tip_is_evidence(self):
         self.assertIsNotNone(self.find(FakeAPI(compare="identical")))

@@ -34,18 +34,8 @@ model in a later navigation change.
 
 ## Loading and cache policy
 
-- Foundation parses Markdown; its attributed image runs become image blocks interleaved
-  with native Textual text segments. No regex Markdown parser. Images occupy their own
-  row, including images embedded in prose; selection is per text segment.
-- Text rows mount eagerly so Textual can populate its initially empty layout. Image
-  geometry requests bytes only within 300 points of the viewport. Leaving that region releases the row's decoded image; its measured
-  height is retained to avoid collapsing content above the reader.
-- Equal normalized references within a connection/document root share one in-flight
-  transfer. Each consumer has independent cancellation; the final cancellation retires
-  the flight. Leaving the document cancels its view-owned tasks. Two transfers run at
-  most; remaining visible requests wait cancellably.
-- Transfers reuse `SFTPRemoteFileService`'s authenticated session and own SFTP child
-  channels. Only the referenced file is opened: no sibling enumeration/prefetch.
+Images appear on their own rows and load as they approach the viewport. Repeated references share a transfer. Leaving the document cancels its requests.
+
 - Source bytes stream to disk in order from up to sixteen pipelined 64 KiB reads, with a **128 MiB** per-file
   receive-time limit (also checked against FSTAT). A resource operation allows up to
   180 seconds; existing text operation deadlines are unchanged.
@@ -58,25 +48,7 @@ model in a later navigation change.
   **Refresh** still invalidates and re-downloads its images. At most two bounded partial transfers add up to 256 MiB transient
   disk usage. The cache directory is revalidated as a real directory with mode `0700`,
   backup exclusion and complete iOS file protection before every hit or transfer.
-  Partial files are created with mode `0600` and complete protection before remote bytes
-  are written; completed entries are revalidated before reuse. Failed/cancelled partials
-  are removed, and partials abandoned by a previous process are removed on first use.
-  Process-scoped names keep one window's cleanup from deleting another window's active transfer.
-  A transfer that began before the cache was cleared, in any window, still gives its file to its own
-  readers, but under a name no later reader looks up, so it cannot stand in for what was cleared.
-  Cache filenames hash the normalized endpoint, username, identity, document root,
-  canonicalized lexical path and jump route, so renaming a connection or editing its starting folder keeps
-  cached images, while different accounts/identities/endpoints/routes never share entries. A second hash in
-  the name is of the host keys the bytes came through: the server's and, on a jump route, the jump host's,
-  as the transfer's own SSH connection verified them, not as trusted when it finished. A copy is looked up
-  under the keys trusted now, read from the trust store, so with no connection too: a copy that came
-  through any other key is never served, and none is while a key is untrusted. This matters on iPad, where
-  resetting trust disconnects only the window that asked: another window still connected to the server
-  keeps reading over the connection that verified the old key, and what it previews stays the old key's,
-  served again only if that key is trusted again. A transfer whose connection cannot name its keys keeps
-  its file under a name no later reader looks up. Files named before host keys were part of the name are
-  never looked up, and go within 24 hours, by the size limit, or on **Refresh**. Demo has no trust and
-  names no keys. This is `Library/Caches`, excluded from backup, with complete iOS file protection.
+  Failed or cancelled transfers leave no reusable image. Reuse is scoped to the account, route, document root and verified host keys, including the jump host. Withdrawing trust prevents another window from serving an image fetched under the old key.
 - Decoded image cache: **32 MiB** explicit LRU. Rows/viewer also retain their currently
   displayed thumbnail. Memory warnings clear the decoded LRU along with document/folder caches. Background/disconnect clears decoded caches and cancels flights.
 - ImageIO downsamples from the disk URL, disables full-source caching, and decodes away

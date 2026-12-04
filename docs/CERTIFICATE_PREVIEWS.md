@@ -76,7 +76,3 @@ Parsing uses `swift-asn1`, with a small field reader on top in `CertificatePrevi
 The cost is about 750 lines here, including the summary types and name tables, which have to be kept correct by the tests rather than by a library. Those tests compare fields and fingerprints with OpenSSL's report, and truncate and corrupt real certificates.
 
 PKCS #7 and CSR support were kept because they turned out cheap with that reader: about 20 lines each, with no new dependency. Decoding the fields needs no signature verification.
-
-## Tests
-
-`CertificatePreviewTests` and `CertificatePolicyTests` cover parsing, limits, hostile input, and the routes a key must not take; `FileContentSearchTests`, `ServerFolderSearchTests` and `RemoteResourceTests` check that search, the server helper and the disk cache refuse these files. Fixtures are synthetic, and key markers in test source are assembled at run time so secret scanners don't flag them.

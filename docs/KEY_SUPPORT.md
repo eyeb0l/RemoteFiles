@@ -104,17 +104,6 @@ On a device with a Secure Enclave, **Settings → SSH Keys → Generate Key** of
 
 This covers keys held by the device itself. Security keys such as a YubiKey (`sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`) are still not supported.
 
-`SecureEnclaveIdentityTests` checks the store's handling with a software stand-in, because the Simulator and the CI machines have no Secure Enclave. It covers:
-
-- the metadata saved, and metadata saved before these keys existed;
-- one confirmation per session, again after the session ends, and none without the option;
-- a refused confirmation, or a missing passcode, unlocking nothing;
-- ending the session while the prompt shows;
-- refusing export and a biometric copy;
-- no Secure Enclave at all;
-- a handle that opens another key, or none;
-- deletion.
-
 The [Secure Enclave acceptance](../Tests/SecureEnclaveAcceptance/README.md) suite uses the real Secure Enclave. It signs in to the isolated OpenSSH fixture with a new key, checks that sshd accepted that key, and checks that export is refused. It then opens the key again from a new store and deletes it. A second test verifies signatures after a person confirms and observes the system prompt. Both passed on a Mac mini on 1 December 2026. The same night, on an iPhone 17 Pro, a Secure Enclave key generated in the app signed in to OpenSSH 10.2. Face ID was asked once per foreground session, as described above.
 
 The [2 December M5 iPad Pro hardware result](SECURE_ENCLAVE_IPAD_ACCEPTANCE.md#2-december-2026-hardware-result) covers Keychain persistence, per-window confirmation, backgrounding, export refusal and replacement after revocation. The [3 December retest](SECURE_ENCLAVE_IPAD_ACCEPTANCE.md#3-december-2026-cancellation-retest) verified that one dismissal ends the attempt and **Try Again** starts a fresh confirmation.
@@ -156,13 +145,3 @@ With a matching peer it checks initial packet order and resets the packet sequen
 direction's `NEWKEYS`, including on rekey. The AES-GCM policy applies to every peer.
 
 ML-KEM-1024 hybrids such as the draft's `mlkem1024nistp384-sha384` give a higher security level, but OpenSSH 10.6 doesn't offer one, so a server would rarely agree.
-
-`HybridKeyExchangeTests` covers both hybrids. Client and server must agree; rekeying must keep the session; keys and ciphertexts must be fresh. A ciphertext tampered at either end must fail the host signature. An all-zero X25519 secret and messages of the wrong length must be refused. It also checks `mlkem768x25519-sha256` against an independent server written in the test from the draft. That covers both cases where encoding the shared secret as an `mpint` instead of a `string` would change it: a first byte of zero, and one with its top bit set. The encoding is shared code, and only the vendored C implements sntrup761, so this check uses ML-KEM. `SFTPIntegrationTests` checks agreement with OpenSSH on `mlkem768x25519-sha256`, and on `sntrup761x25519-sha512` under both names. It also checks that a server offering only `curve25519-sha256` still connects. In each case, the key exchange the app reports matches the one the server logged. With the requirement:
-- a classical-only server is refused with the post-quantum message, and signs nothing;
-- either hybrid is accepted, under any of its names;
-- a missing cipher keeps the general message;
-- key installation never reaches a classical-only server;
-- a jump-host connection reports both hops.
-
-`OfferedAlgorithmsTests` pins the three real hybrid methods offered with the requirement, the two
-strict key exchange markers and the AES-GCM cipher lists in both directions.

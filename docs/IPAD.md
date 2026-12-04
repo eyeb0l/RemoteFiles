@@ -18,7 +18,7 @@ A compact width or height, such as a folded iPhone Duo or a landscape iPhone, us
 
 Editing or deleting the visible connection clears its selected routes so old-server content is not shown under changed settings. Disconnect closes that server; when it was the only one connected, all columns return to their initial state ([several servers at once](#several-servers-at-once)). Backgrounding retains location while closing connections and clearing unlocked keys; an edit leaves the keys other connections use unlocked. Demo uses the same workspace without contacting a server.
 
-Automated navigation tests cover route projection, preview replacement, folder history, recents, disconnect and the size-class layout decision. Simulator UI journeys include assertions for the workspace and adaptive overlays; consult their results for the build being tested. Thirteen journeys are written for the iPhone and fail on an iPad ([which, and why](AUTOMATED_ACCEPTANCE.md#ui-journeys-on-an-ipad)). Simulator results do not establish physical iPad, iPhone Duo or Stage Manager behavior. On a physical iPad the workspace, rotation, Stage Manager, Split View and two windows passed by hand ([18 November iPad session](REAL_SERVER_ACCEPTANCE.md#18-november-2026-ipad-session)); an iPhone Duo has not been tested.
+Thirteen journeys are written for the iPhone and fail on an iPad ([which, and why](AUTOMATED_ACCEPTANCE.md#ui-journeys-on-an-ipad)). Simulator results do not establish physical iPad, iPhone Duo or Stage Manager behavior. On a physical iPad the workspace, rotation, Stage Manager, Split View and two windows passed by hand ([18 November iPad session](REAL_SERVER_ACCEPTANCE.md#18-november-2026-ipad-session)); an iPhone Duo has not been tested.
 
 ## Several servers at once
 
@@ -34,7 +34,7 @@ A window keeps at most six servers connected. Opening a seventh closes the one u
 
 Connections are per window, so two windows on one server use two connections. [Uploads and copies between servers](TRANSFERS.md) and downloads use connections of their own.
 
-`AppModelTransferTests` covers keeping the first server connected and returning to its place, adding a connection while another is connected, disconnecting one server and then the last, and the six-server limit; `SFTPUploadIntegrationTests` holds two real sessions open, closes one and uses the other. On an iPad Pro 11-inch (M5) Simulator (iOS 27.2), two connections to a loopback OpenSSH server showed Connected together, and the first returned to its subfolder and open file. On a physical iPad Pro 11-inch (M5) and a physical iPhone 17 Pro, two connections to an OpenSSH server over Tailscale showed Connected together, before and after a 96 MiB file was copied from one to the other ([session](REAL_SERVER_ACCEPTANCE.md#21-november-2026-transfers-on-ipad)); returning to a parked subfolder and open file was not repeated there.
+On an iPad Pro 11-inch (M5) Simulator (iOS 27.2), two connections to a loopback OpenSSH server showed Connected together, and the first returned to its subfolder and open file. On a physical iPad Pro 11-inch (M5) and a physical iPhone 17 Pro, two connections to an OpenSSH server over Tailscale showed Connected together, before and after a 96 MiB file was copied from one to the other ([session](REAL_SERVER_ACCEPTANCE.md#21-november-2026-transfers-on-ipad)); returning to a parked subfolder and open file was not repeated there.
 
 ## Several windows
 
