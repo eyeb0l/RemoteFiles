@@ -659,7 +659,11 @@ extension SFTPRemoteFileService {
                 continue
             }
             if occupants[index] == nil, claimed.insert(RemotePathKey(move.destination)).inserted {
-                renames.append((index, sftp.sendRename(at: move.source, to: move.destination)))
+                let renamed = sftp.sendRename(at: move.source, to: move.destination)
+                // Noted as its answer comes: a server may answer out of order, and a rename it confirmed
+                // is known even when an earlier one's answer is lost with the connection.
+                renamed.whenSuccess { record(index, .moved(path: move.destination)) }
+                renames.append((index, renamed))
             } else {
                 later.append(index)
             }

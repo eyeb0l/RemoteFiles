@@ -350,10 +350,13 @@ struct ReaderView: View {
     }
     /// Shows what the editor has just saved, without reading it back: the bytes are the server's now.
     private func showSaved(_ bytes: Data, version: RemoteFileVersion?) async {
+        // A read still under way began before the save, so what it brings is older than this; and so
+        // is an earlier save still being prepared when this one lands, which must not be shown over it.
+        let token = UUID(); requestID = token
         let saved = await Self.decode(bytes, filename: entry.name)
-        // A read still under way began before the save, so what it brings is older than this.
-        requestID = UUID()
+        guard token == requestID else { return }
         await prepareReading(saved.preview)
+        guard token == requestID else { return }
         if case .text = saved.preview {} else { navigation.clear() }
         preview = saved.preview; textFormat = saved.format; editRefusal = saved.refusal
         contentRevision = navigation.revision; loadedAt = .now; copied = false
