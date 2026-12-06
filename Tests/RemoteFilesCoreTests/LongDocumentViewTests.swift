@@ -633,8 +633,11 @@ private struct LongDocumentFixture: View {
             }
         }
         let listingBody = lines.joined(separator: "\n")
-        // Build a divided document (~1,100 blocks) with our probe listing first followed by varied listings.
-        var doc = "# Code Reference\n\n## Probe\n\n```swift\n\(listingBody)\n```\n\n"
+        // Also verify a listing with 1 nonblank line followed by 97 trailing blank lines (which
+        // creates trailing all-blank chunks) copies with the exact trailing newline count.
+        let trailingBlankListing = "let trailing_blank_probe = 1" + String(repeating: "\n", count: 97)
+        // Build a divided document (~1,100 blocks) with our probe listings first followed by varied listings.
+        var doc = "# Code Reference\n\n## Probe\n\n```swift\n\(listingBody)\n```\n\n## Trailing Blanks\n\n```swift\n\(trailingBlankListing)\n```\n\n"
         doc += Self.codeListingsSource(blocks: 1_100, language: "swift", withProse: true, lineRange: 60...110)
 
         let state = LongDocumentFixtureState()
@@ -683,6 +686,26 @@ private struct LongDocumentFixture: View {
         XCTAssertEqual(state.navigation.matches.count, 1)
         try await waitUntil(6, { state.navigation.pendingRevealID == nil }, "Find revealed the match inside an offscreen code chunk")
         XCTAssertGreaterThan(scroll.contentOffset.y, 1_000, "Find scrolled down to line 98 inside the chunked listing")
+
+        // 3b. Reveal the 1-nonblank + 97-trailing-blank-lines listing and verify exact copy & offset count.
+        state.navigation.query = "trailing_blank_probe"
+        await state.navigation.search(inSource: false)
+        XCTAssertEqual(state.navigation.matches.count, 1)
+        try await waitUntil(6, { state.navigation.pendingRevealID == nil }, "Find revealed the trailing-blank listing")
+        let trailingScroll = try XCTUnwrap(allScrolls(window).first { candidate in
+            candidate !== scroll && textViews(candidate).first.map {
+                let m = $0.model
+                return m.attributedText(in: TextRange(start: m.startPosition, end: m.endPosition)).string.contains("trailing_blank_probe")
+            } == true
+        }, "Found the trailing-blank probe code listing")
+        let trailingModel = try XCTUnwrap(textViews(trailingScroll).first?.model)
+        trailingModel.selectedRange = TextRange(start: trailingModel.startPosition, end: trailingModel.endPosition)
+        try await waitUntil(4, {
+            trailingModel.offset(from: trailingModel.startPosition, to: trailingModel.endPosition) == trailingBlankListing.utf16.count
+        }, "All trailing-blank chunks mount with exact newline count")
+        let trailingFull = TextRange(start: trailingModel.startPosition, end: trailingModel.endPosition)
+        XCTAssertEqual(Formatter(trailingModel.attributedText(in: trailingFull)).plainText(), trailingBlankListing)
+        trailingModel.selectedRange = nil
         state.navigation.isFinding = false; state.navigation.query = ""
 
         // 4. Jumping across the document keeps memory bounded (no runaway ARGB backing-store bloat).

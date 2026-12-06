@@ -38,8 +38,21 @@
   }
 
   final class LiveTextLayout: TextLayout {
+    private var hasSyntheticTrailingNewline: Bool {
+      guard base.count >= 2 else { return false }
+      let last = base.index(before: base.endIndex)
+      let prev = base.index(before: last)
+      guard base[last].isEmpty, base[prev].isEmpty else { return false }
+      let full = joinedAttributedString.joined
+      return full.length >= 2 && full.string.utf8.last == 0x0A
+    }
+
     var attributedString: NSAttributedString {
-      joinedAttributedString.joined
+      let full = joinedAttributedString.joined
+      if hasSyntheticTrailingNewline {
+        return full.attributedSubstring(from: NSRange(location: 0, length: full.length - 1))
+      }
+      return full
     }
 
     let origin: CGPoint
@@ -74,21 +87,31 @@
     }
 
     private func makeLines() -> [any TextLine] {
+      let trimLastEmpty = hasSyntheticTrailingNewline
+      let maxOffset = attributedString.length
       guard contents.attributedStrings.count > 1 else {
-        return base.map {
-          LiveTextLine(base: $0)
+        let count = base.count
+        return base.enumerated().map { index, line in
+          let isTrimmedLast = trimLastEmpty && index == count - 1
+          return LiveTextLine(base: line, offset: isTrimmedLast ? maxOffset : 0, emptyLength: isTrimmedLast ? 0 : 1)
         }
       }
 
       // Get the offset mappings on the layout strings to maintain object identity
       let (_, characterOffsets) = contents.layoutAttributedStrings.joined()
+      let pairs = Array(zip(base, contents.lineFragments))
 
-      return zip(base, contents.lineFragments).compactMap { line, lineFragment in
+      return pairs.enumerated().compactMap { index, pair in
+        let (line, lineFragment) = pair
         guard let offset = characterOffsets[.init(lineFragment.attributedString)] else {
           return nil
         }
-
-        return LiveTextLine(base: line, offset: offset)
+        let isTrimmedLast = trimLastEmpty && index == pairs.count - 1
+        return LiveTextLine(
+          base: line,
+          offset: min(offset, maxOffset),
+          emptyLength: isTrimmedLast ? 0 : 1
+        )
       }
     }
   }
@@ -106,21 +129,23 @@
 
     let base: Text.Layout.Line
     let offset: Int
+    let emptyLength: Int
 
-    init(base: Text.Layout.Line, offset: Int = 0) {
+    init(base: Text.Layout.Line, offset: Int = 0, emptyLength: Int = 1) {
       self.base = base
       self.offset = offset
+      self.emptyLength = emptyLength
     }
 
     private func makeRuns() -> [any TextRun] {
       if base.isEmpty {
-        // Return a newline run for empty lines
+        // Return a newline run for empty lines (zero-length for a trimmed synthetic trailing line)
         return [
           EmptyRun(
             typographicBounds: base.typographicBounds.rect,
             slice: .init(
               typographicBounds: base.typographicBounds.rect,
-              characterRange: offset..<(offset + 1)
+              characterRange: offset..<(offset + emptyLength)
             )
           )
         ]

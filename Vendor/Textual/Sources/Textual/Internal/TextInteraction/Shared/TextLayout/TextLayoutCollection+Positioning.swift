@@ -49,7 +49,7 @@
         }
 
         localTarget -= length
-        if layout + 1 < layouts.count, Self.joinsCodeChunks(layouts[layout], layouts[layout + 1]) {
+        if joinsCodeChunk(before: layout + 1) {
           localTarget -= 1
         }
         layout += 1
@@ -66,7 +66,7 @@
       var base = 0
       for index in 0..<position.indexPath.layout {
         base += layouts[index].attributedString.length
-        if index + 1 < layouts.count, Self.joinsCodeChunks(layouts[index], layouts[index + 1]) {
+        if joinsCodeChunk(before: index + 1) {
           base += 1
         }
       }
@@ -310,7 +310,7 @@
   }
 
   extension TextLayoutCollection {
-    fileprivate static func codeBlockID(of layout: any TextLayout) -> Int? {
+    static func codeBlockID(of layout: any TextLayout) -> Int? {
       if let chunk = layout.codeChunk { return chunk.blockID }
       let attr = layout.attributedString
       guard attr.length > 0,
