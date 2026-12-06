@@ -25,9 +25,12 @@ struct TextSelectionInteraction: ViewModifier {
         #if canImport(UIKit)
           // UIKit receives the current resolved layout in its representable update.
           // A separate onChange overlay can leave a short document's model empty.
-          content.modifier(PlatformTextSelectionInteraction(model: model, coordinator: coordinator))
+          content
+            .environment(\.localTextSelectionModel, model)
+            .modifier(PlatformTextSelectionInteraction(model: model, coordinator: coordinator))
         #else
           content
+            .environment(\.localTextSelectionModel, model)
             .overlayTextLayoutCollection { layoutCollection in
               Color.clear
                 .onChange(of: AnyTextLayoutCollection(layoutCollection), initial: true) {
@@ -52,5 +55,7 @@ struct TextSelectionInteraction: ViewModifier {
     @available(watchOS, unavailable)
     @usableFromInline
     @Entry var textSelection: any TextSelectability.Type = DisabledTextSelectability.self
+
+    @Entry var localTextSelectionModel: TextSelectionModel? = nil
   }
 #endif

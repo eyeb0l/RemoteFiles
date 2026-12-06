@@ -41,6 +41,7 @@ public struct Overflow<Content: View>: View {
   @Environment(\.overflowMode) private var mode
   @State private var containerWidth: CGFloat?
   @Environment(\.overflowViewport) private var viewport
+  @Environment(\.overflowIsCodeBlock) private var isCodeBlock
   @Environment(\.overflowContentRevision) private var contentRevision
   @Environment(\.textEnvironment) private var textEnvironment
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
@@ -64,19 +65,23 @@ public struct Overflow<Content: View>: View {
     #endif
   }
 
+  private var disablesOffscreenRetirement: Bool {
+    isCodeBlock && viewport?.retiresOffscreenCodeBlocks == false
+  }
+
   private var retainContent: Bool {
     #if TEXTUAL_ENABLE_TEXT_SELECTION
-    viewport == nil || voiceOverEnabled || assistiveContentRequired ||
+    viewport == nil || disablesOffscreenRetirement || voiceOverEnabled || assistiveContentRequired ||
       (selectionCoordinator?.hasActiveSelection ?? false)
     #else
-    viewport == nil || voiceOverEnabled || assistiveContentRequired
+    viewport == nil || disablesOffscreenRetirement || voiceOverEnabled || assistiveContentRequired
     #endif
   }
 
   #if TEXTUAL_ENABLE_TEXT_SELECTION
   /// Settled offscreen content that stays mounted only because a selection is active.
   private var retainedOnlyForSelection: Bool {
-    viewport != nil && !voiceOverEnabled && !assistiveContentRequired && !isNearViewport &&
+    viewport != nil && !disablesOffscreenRetirement && !voiceOverEnabled && !assistiveContentRequired && !isNearViewport &&
       (defersInitialContent || contentSize != nil) && (selectionCoordinator?.hasActiveSelection ?? false)
   }
   #endif
@@ -276,11 +281,13 @@ struct OverflowViewport: Hashable, Sendable {
   let coordinateSpaceName: String
   let height: CGFloat
   var defersInitialContent = false
+  var retiresOffscreenCodeBlocks = true
   var cache: OverflowGeometryCache? = nil
 }
 
 extension EnvironmentValues {
   @Entry var overflowViewport: OverflowViewport? = nil
+  @Entry var overflowIsCodeBlock = false
   @Entry var overflowReadinessTracking = false
   @Entry var overflowContentRevision: AttributedString? = nil
 }
@@ -290,9 +297,12 @@ extension TextualNamespace where Base: View {
   /// Selection and active assistive technologies retain the complete content.
   public func viewportOverflowRendering(in coordinateSpaceName: String, viewportHeight: CGFloat,
                                        deferInitialOffscreenContent: Bool = false,
+                                       retiresOffscreenCodeBlocks: Bool = true,
                                        geometryCache: OverflowGeometryCache? = nil) -> some View {
     base.environment(\.overflowViewport, OverflowViewport(coordinateSpaceName: coordinateSpaceName, height: viewportHeight,
-                                                         defersInitialContent: deferInitialOffscreenContent, cache: geometryCache))
+                                                         defersInitialContent: deferInitialOffscreenContent,
+                                                         retiresOffscreenCodeBlocks: retiresOffscreenCodeBlocks,
+                                                         cache: geometryCache))
       .background {
         #if os(iOS) && TEXTUAL_ENABLE_TEXT_SELECTION
         if let geometryCache {

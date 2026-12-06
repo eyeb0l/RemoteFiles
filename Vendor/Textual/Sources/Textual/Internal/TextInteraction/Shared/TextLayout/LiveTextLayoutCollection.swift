@@ -46,6 +46,7 @@
 
     private(set) lazy var bounds: CGRect = makeBounds()
     private(set) lazy var lines: [any TextLine] = makeLines()
+    var codeChunk: CodeChunkAttribute? { base.codeChunk }
 
     let base: Text.Layout
 

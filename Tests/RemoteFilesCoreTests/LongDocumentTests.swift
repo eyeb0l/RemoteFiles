@@ -400,4 +400,93 @@ final class LongDocumentTests: XCTestCase {
             XCTAssertLessThan(zip(tall, tall.dropFirst()).map { $1.minY - $0.maxY }.max() ?? 0, 60, "\(times) times as tall")
         }
     }
+
+    func testLongCodeListingsCutPiecesAtSoftLineBudgetWithoutChangingDocumentAdmission() throws {
+        // A small document with a single huge 1,500-line code block stays undivided and is never
+        // rejected as `blockTooLarge`.
+        let hugeBlock = "```swift\n" + (0..<1_500).map { "let line_\($0) = \($0)" }.joined(separator: "\n") + "\n```\n"
+        let small = try DocumentTextIndex(text: "# Title\n\n" + hugeBlock, markdown: true)
+        XCTAssertFalse(small.isSourceOnly)
+        XCTAssertFalse(small.isDivided)
+
+        // An already-divided document of back-to-back 90-line listings cuts after each long listing
+        // instead of packing 8 listings (720 lines) into a single piece.
+        let body = (0..<90).map { "let v\($0) = \($0)" }.joined(separator: "\n")
+        let listings = (0..<1_020).map { section in
+            "```swift\n// \(section)\n\(body)\n```\n\n"
+        }.joined()
+        let divided = try DocumentTextIndex(text: listings, markdown: true)
+        XCTAssertFalse(divided.isSourceOnly)
+        XCTAssertTrue(divided.isDivided)
+        let pieces = divided.parts.compactMap(\.piece)
+        XCTAssertEqual(pieces.count, 1_020)
+        XCTAssertTrue(pieces.allSatisfy { $0.codeBlocks == 1 && $0.codeLines == 91 && $0.proseLength == 0 })
+        // Ahead batching charges long code listings by line weight so one listing fills a batch.
+        let first = try XCTUnwrap(pieces.first)
+        XCTAssertGreaterThanOrEqual(LongDocument.aheadWeight(cost: first.cost, codeLines: first.codeLines), LongDocument.aheadCost)
+
+        // Height estimation uses unwrapped code lines rather than treating short code lines as prose.
+        let phone = LongDocumentEstimate(width: 362, fontSize: 17)
+        let proseStyleEstimate = phone.height(blocks: 1, characters: 1_800)
+        let codeEstimate = phone.height(blocks: 1, characters: 1_800, codeBlocks: 1, codeLines: 100, proseCharacters: 0)
+        XCTAssertGreaterThan(codeEstimate, proseStyleEstimate * 1.8)
+    }
+
+    func testLegacyPieceSnapshotsTranslateAcrossCodeLineCutUpgrade() throws {
+        let body = (0..<85).map { "let line\($0) = \($0)" }.joined(separator: "\n")
+        func half(_ prefix: String) -> String {
+            (0..<180).map { i in
+                "## \(prefix) \(i)\n\nIntro paragraph \(i).\n\n```swift\n// \(prefix)\(i)\n\(body)\n```\n\n"
+            }.joined()
+        }
+        let text = half("First") + "![diagram](diagram.png)\n\n" + half("Second")
+        let document = try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true)
+        let legacyPlan = try LongDocument.plan(document, useCodeLineBudget: false)
+        let newIndex = try DocumentTextIndex(text: text, markdown: true)
+        XCTAssertTrue(newIndex.isDivided)
+        XCTAssertGreaterThan(newIndex.parts.count, legacyPlan.cuts.count + 20, "Code-line cuts produce more pieces")
+
+        // Build the legacy parts array using the pre-code-cut plan to compute exact legacy character offsets.
+        var legacyRanges: [(isImage: Bool, stretch: Int, start: Int, count: Int)] = []
+        var cuts = legacyPlan.cuts[...], stretch = 0, runStart = document.startIndex
+        func recordStretch(_ range: Range<AttributedString.Index>) {
+            guard !range.isEmpty else { return }
+            var start = range.lowerBound, charsBefore = 0
+            while let cut = cuts.first, cut.index < range.upperBound {
+                cuts.removeFirst()
+                guard cut.index > start else { continue }
+                let len = String(document[start..<cut.index].characters).count
+                legacyRanges.append((false, stretch, charsBefore, len))
+                charsBefore += len; start = cut.index
+            }
+            let len = String(document[start..<range.upperBound].characters).count
+            legacyRanges.append((false, stretch, charsBefore, len))
+            stretch += 1
+        }
+        for run in document.runs where run.imageURL != nil {
+            recordStretch(runStart..<run.range.lowerBound)
+            legacyRanges.append((true, -1, 0, 0))
+            runStart = run.range.upperBound
+        }
+        recordStretch(runStart..<document.endIndex)
+
+        let imagePartID = try XCTUnwrap(newIndex.parts.first { if case .image = $0.content { return true }; return false }?.id)
+        for (legacyOrdinal, entry) in legacyRanges.enumerated() {
+            if entry.isImage {
+                let mapped = try XCTUnwrap(LongDocument.legacyPlace(forLegacyPart: legacyOrdinal, fraction: 0.4, in: newIndex.parts))
+                XCTAssertEqual(mapped.piece, imagePartID)
+                XCTAssertEqual(mapped.fraction, 0.4, accuracy: 0.001)
+            } else {
+                for fraction in [0.0, 0.5, 0.9] {
+                    let mapped = try XCTUnwrap(LongDocument.legacyPlace(forLegacyPart: legacyOrdinal, fraction: fraction, in: newIndex.parts))
+                    let targetPiece = try XCTUnwrap(newIndex.parts[mapped.piece].piece)
+                    XCTAssertEqual(targetPiece.stretch, entry.stretch)
+                    let expectedChar = Double(entry.start) + Double(entry.count) * fraction
+                    let actualChar = Double(targetPiece.charactersBefore) + Double(targetPiece.characters) * Double(mapped.fraction)
+                    XCTAssertEqual(actualChar, expectedChar, accuracy: 2.0)
+                }
+            }
+        }
+        XCTAssertNil(LongDocument.legacyPlace(forLegacyPart: legacyRanges.count, fraction: 0, in: newIndex.parts))
+    }
 }

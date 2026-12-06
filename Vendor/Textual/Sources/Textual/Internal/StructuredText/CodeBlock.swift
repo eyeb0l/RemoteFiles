@@ -9,12 +9,15 @@ extension StructuredText {
     private let languageHint: String?
 
     init(_ content: AttributedSubstring, languageHint: String?) {
-      if let last = content.characters.indices.last, content.characters[last] == "\n" {
-        self.content = content[..<last]
-      } else {
-        self.content = content
-      }
+      self.content = Self.trimmed(content)
       self.languageHint = languageHint
+    }
+
+    nonisolated static func trimmed(_ content: AttributedSubstring) -> AttributedSubstring {
+      if let last = content.characters.indices.last, content.characters[last] == "\n" {
+        return content[..<last]
+      }
+      return content
     }
 
     var body: some View {
@@ -33,7 +36,11 @@ extension StructuredText {
       )
       let resolvedStyle = codeBlockStyle.resolve(configuration: configuration)
 
-      AnyView(resolvedStyle.environment(\.overflowContentRevision, AttributedString(content)))
+      AnyView(
+        resolvedStyle
+          .environment(\.overflowContentRevision, AttributedString(content))
+          .environment(\.overflowIsCodeBlock, true)
+      )
     }
 
     private var indentationLevel: Int {

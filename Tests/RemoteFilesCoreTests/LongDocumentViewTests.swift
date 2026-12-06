@@ -170,7 +170,8 @@ private struct LongDocumentFixture: View {
         XCTAssertEqual(snapshot.kind, LongDocumentPlace.kind)
         // Recorded with it, so the place is the reader's own and not one a test put there.
         XCTAssertEqual(state.position.rendered.y, scroll.contentOffset.y + scroll.adjustedContentInset.top, accuracy: 1)
-        return .init(piece: snapshot.ordinal, fraction: CGFloat(snapshot.fraction))
+        let parts = try XCTUnwrap(state.navigation.index?.renderableParts)
+        return try XCTUnwrap(LongDocumentPlace.saved(snapshot, in: parts))
     }
 
     /// How many characters into its piece the text at the top of the screen is.
@@ -357,12 +358,14 @@ private struct LongDocumentFixture: View {
         XCTAssertNil(LongDocumentPlace.saved(.init(kind: LongDocumentPlace.kind, ordinal: parts.count, character: 0, fraction: 0, viewportY: 0), in: parts))
         XCTAssertNil(LongDocumentPlace.saved(nil, in: parts))
         let round = LongDocumentLayout.Place(piece: second.id, fraction: 0.75)
-        XCTAssertEqual(LongDocumentPlace.saved(LongDocumentPlace.snapshot(round), in: parts), round)
+        let roundRestored = try XCTUnwrap(LongDocumentPlace.saved(LongDocumentPlace.snapshot(round, in: parts), in: parts))
+        XCTAssertEqual(roundRestored.piece, round.piece)
+        XCTAssertEqual(roundRestored.fraction, round.fraction, accuracy: 0.0001)
         // The top of the screen can be in an image, which is a part with no text of its own.
         let image = try XCTUnwrap(parts.first { if case .image = $0.content { return true } else { return false } })
         XCTAssertNil(image.piece)
         let onImage = LongDocumentLayout.Place(piece: image.id, fraction: 0.5)
-        XCTAssertEqual(LongDocumentPlace.saved(LongDocumentPlace.snapshot(onImage), in: parts), onImage)
+        XCTAssertEqual(LongDocumentPlace.saved(LongDocumentPlace.snapshot(onImage, in: parts), in: parts), onImage)
     }
 
     /// A place being restored is held for a second or more while the pieces around it take their
@@ -524,6 +527,19 @@ private struct LongDocumentFixture: View {
         }
         XCTAssertFalse(keeper.fingerMayFlickOn)
         try await waitUntil(2, { self.widestBareBand(window, texts()) < 60 }, "A finger dragging slowly was given no text")
+
+        // Fast scrollbar-thumb scrubbing moves contentOffset rapidly with zero pan velocity.
+        keeper.fingerSpeedForTests = nil
+        scroll.contentOffset.y += scroll.bounds.height * 25
+        keeper.fingerCame()
+        for _ in 0..<12 {
+            try await Task.sleep(for: .milliseconds(10))
+            scroll.contentOffset.y += 100
+            XCTAssertTrue(keeper.fingerMayFlickOn, "Fast offset scrubbing holds off text builds like a fast flick")
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertFalse(keeper.fingerMayFlickOn, "Pausing the scrubber immediately allows text to build")
+        try await waitUntil(2, { self.widestBareBand(window, texts()) < 60 }, "A paused scrubber was given no text")
         keeper.fingerIsDown = false; keeper.isMoving = false; keeper.fingerSpeedForTests = nil
     }
 
@@ -595,6 +611,143 @@ private struct LongDocumentFixture: View {
         // A tap on text in another piece, as `UITextInteractionView` handles one.
         first.dismissSelection()
         XCTAssertNil(last.selectedRange, "A tap in one piece left the selection in another")
+    }
+
+    /// A long document of 60–140 line Swift listings virtualizes each tall listing into line chunks
+    /// inside its Overflow container while keeping exact newline copy across chunk boundaries,
+    /// full horizontal scroll width for an offscreen widest line, Find reveal into an offscreen
+    /// chunk, and bounded memory across jumps.
+    func testLongCodeListingsKeepExactCopyWidestWidthFindRevealAndBoundedMemory() async throws {
+        StructuredText.clearCodeHighlightCache()
+        var lines: [String] = []
+        for i in 0..<110 {
+            if i == 23 || (24..<50).contains(i) {
+                // Covers both a blank boundary line (23) and a full 24+ line all-blank middle chunk.
+                lines.append("")
+            } else if i == 105 {
+                lines.append("let widest_offscreen_marker = \"" + String(repeating: "x", count: 160) + "\"")
+            } else if i == 98 {
+                lines.append("let deep_find_target_alpha = 98")
+            } else {
+                lines.append("let line_\(i) = step(\(i))")
+            }
+        }
+        let listingBody = lines.joined(separator: "\n")
+        // Build a divided document (~1,100 blocks) with our probe listing first followed by varied listings.
+        var doc = "# Code Reference\n\n## Probe\n\n```swift\n\(listingBody)\n```\n\n"
+        doc += Self.codeListingsSource(blocks: 1_100, language: "swift", withProse: true, lineRange: 60...110)
+
+        let state = LongDocumentFixtureState()
+        let memBefore = Self.footprint()
+        let (window, scroll, shown) = try await open(doc, state)
+        XCTAssertLessThan(shown, .seconds(6))
+        try await settle(scroll)
+
+        // 1. Widest line at line 105 (in an offscreen chunk) still gives the horizontal scroll view
+        //    its full horizontal scroll width.
+        func allScrolls(_ root: UIView) -> [UIScrollView] {
+            (root is UIScrollView ? [root as! UIScrollView] : []) + root.subviews.flatMap(allScrolls)
+        }
+        let codeScroll = try XCTUnwrap(allScrolls(window).first { $0 !== scroll && $0.contentSize.width > $0.bounds.width + 200 },
+                                       "The chunked listing kept the full width of its widest offscreen line")
+        XCTAssertGreaterThan(codeScroll.contentSize.width, 900)
+
+        // 2. Selection & copy across chunk 0 -> all-blank chunk 1 -> chunk 2 preserves the exact
+        //    newlines, reconciles the active selection itself as offscreen chunks mount, keeps
+        //    offset math consistent with copied text, and reconstructs a single Swift code block.
+        let codeOverlay = try XCTUnwrap(textViews(codeScroll).first)
+        let model = codeOverlay.model
+        let initialEnd = model.endPosition
+        // Selecting triggers retainAllChunks so every chunk in the code block mounts while the
+        // existing selectedRange reconciles without dropping.
+        model.selectedRange = TextRange(start: model.startPosition, end: initialEnd)
+        try await waitUntil(4, {
+            let full = model.attributedText(in: TextRange(start: model.startPosition, end: model.endPosition))
+            return full.string.contains("widest_offscreen_marker")
+        }, "Active selection mounts all chunks of the listing")
+        XCTAssertNotNil(model.selectedRange, "Active selection must survive offscreen chunk mounting")
+        let fullRange = TextRange(start: model.startPosition, end: model.endPosition)
+        let selected = model.attributedText(in: fullRange)
+        XCTAssertEqual(model.offset(from: fullRange.start, to: fullRange.end), listingBody.utf16.count,
+                       "Selection offsets must stay consistent with joined chunk newlines")
+        let formatter = Formatter(selected)
+        XCTAssertEqual(formatter.plainText(), listingBody, "Copy across chunk boundaries must preserve exact newlines and all-blank chunks")
+        XCTAssertTrue(formatter.html().hasPrefix("<pre><code class=\"language-swift\">"))
+        XCTAssertEqual(formatter.html().components(separatedBy: "<pre>").count - 1, 1, "All chunks merge into one code block")
+        model.selectedRange = nil
+
+        // 3. Find reveals a match at line 98 inside an initially offscreen chunk.
+        state.navigation.isFinding = true
+        state.navigation.query = "deep_find_target_alpha"
+        await state.navigation.search(inSource: false)
+        XCTAssertEqual(state.navigation.matches.count, 1)
+        try await waitUntil(6, { state.navigation.pendingRevealID == nil }, "Find revealed the match inside an offscreen code chunk")
+        XCTAssertGreaterThan(scroll.contentOffset.y, 1_000, "Find scrolled down to line 98 inside the chunked listing")
+        state.navigation.isFinding = false; state.navigation.query = ""
+
+        // 4. Jumping across the document keeps memory bounded (no runaway ARGB backing-store bloat).
+        for frac in [0.25, 0.55, 0.80] as [CGFloat] {
+            scroll.contentOffset.y = (scroll.contentSize.height * frac).rounded()
+            try await Task.sleep(for: .milliseconds(700))
+        }
+        XCTAssertLessThan(Self.footprint() - memBefore, 180, "MiB added across long Swift code listings")
+
+        // 5. Keeper and prehighlighter do not form a retain cycle when wired together.
+        weak var weakKeeper: LongDocumentKeeper?
+        weak var weakPrehighlighter: LongDocumentPrehighlighter?
+        do {
+            let keeper = LongDocumentKeeper()
+            let prehighlighter = LongDocumentPrehighlighter()
+            let parts = state.navigation.index?.parts ?? []
+            let pieces = parts.map(LongDocumentStack.Piece.init)
+            keeper.onLandingPredicted = { [weak prehighlighter] indices in
+                prehighlighter?.prehighlight(indices: indices, in: parts, pieces: pieces)
+            }
+            weakKeeper = keeper
+            weakPrehighlighter = prehighlighter
+        }
+        XCTAssertNil(weakKeeper, "LongDocumentKeeper must deallocate without a retain cycle")
+        XCTAssertNil(weakPrehighlighter, "LongDocumentPrehighlighter must deallocate cleanly")
+    }
+
+    private static func codeListingsSource(blocks targetBlocks: Int, language: String?, withProse: Bool, lineRange: ClosedRange<Int> = 60...140) -> String {
+        var generator = Seeded(state: 0xC0DE_1234)
+        let linesPool = [
+            "let count = items.count",
+            "guard let value = cache[key] else { return nil }",
+            "for index in 0..<limit {",
+            "    total += step(index, scale: 2)",
+            "    // keep the frame inside budget",
+            "    if total > threshold { break }",
+            "}",
+            "let message = \"piece \\(index) ready\"",
+            "return Result(width: width, height: total)",
+            "private func step(_ n: Int, scale: Int) -> Int {",
+            "    let base = (n &* 31) ^ scale",
+            "    return base & 0xFF",
+            "}",
+        ]
+        let fence = language.map { "```\($0)" } ?? "```"
+        var out = "# Code Listings\n\n"
+        var blocks = 1
+        var section = 0
+        while blocks < targetBlocks {
+            section += 1
+            if withProse {
+                out += "## Listing \(section)\n\n"
+                out += "Short note introducing listing \(section) before the fenced block.\n\n"
+                blocks += 2
+            }
+            let lineCount = Int.random(in: lineRange, using: &generator)
+            out += "\(fence)\n"
+            for i in 0..<lineCount {
+                let line = linesPool[(i + section) % linesPool.count]
+                out += i == 0 ? "\(line) // s\(section)\n" : "\(line)\n"
+            }
+            out += "```\n\n"
+            blocks += 1
+        }
+        return out
     }
 }
 #endif
