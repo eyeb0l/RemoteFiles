@@ -1,0 +1,271 @@
+#if os(iOS)
+import SwiftUI
+import UIKit
+import RemoteFilesCore
+
+/// A text file handed to the editor: the text to type into, and what saving must put back around it.
+struct EditorDocument: Identifiable {
+    let id = UUID()
+    /// The text to edit, with plain line feeds where the file has Windows line endings throughout.
+    let text: String
+    let format: TextFileFormat
+    /// The server's copy the text was read from, which a save must still find there.
+    let version: RemoteFileVersion?
+    /// Changes typed earlier and never saved, to start from in place of `text`.
+    var recovered: String? = nil
+    /// Where the reader's source was scrolled to, so that the editor opens on the same lines.
+    var opening: EditorOpeningPosition? = nil
+}
+
+/// A character of the text, and how far below the top of the view its line was showing.
+struct EditorOpeningPosition: Equatable {
+    var character: Int
+    var viewportY: CGFloat
+}
+
+/// Edits one text file over the whole window, so that nothing else in the app can take its place while
+/// there are unsaved changes. Save writes to the server and stays; Close asks before discarding anything.
+struct DocumentEditorView: View {
+    let model: AppModel
+    let profile: ConnectionProfile
+    let entry: RemoteEntry
+    let document: EditorDocument
+    /// Called after each save with the bytes now on the server, for the reader beneath to show.
+    let onSaved: (Data, RemoteFileVersion?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var session: DocumentEditorSession
+    @State private var expectation: RemoteSaveExpectation
+    @State private var saving = false
+    @State private var failure: String?
+    @State private var conflict: Conflict?
+    @State private var confirmingClose = false
+    @State private var closeAfterSave = false
+    @State private var saves = 0
+    /// A save was cut off, so the server may hold it even though it was reported as failed.
+    @State private var uncertain = false
+    @State private var draftTask: Task<Void, Never>?
+
+    private enum Conflict: Identifiable {
+        case changed, missing
+        var id: Self { self }
+    }
+
+    init(model: AppModel, profile: ConnectionProfile, entry: RemoteEntry, document: EditorDocument,
+         onSaved: @escaping (Data, RemoteFileVersion?) -> Void) {
+        self.model = model; self.profile = profile; self.entry = entry; self.document = document; self.onSaved = onSaved
+        let session = DocumentEditorSession(filename: entry.name, text: document.recovered ?? document.text,
+                                            saved: document.recovered == nil ? nil : document.text)
+        session.opening = document.opening
+        _session = State(initialValue: session)
+        _expectation = State(initialValue: document.version.map { .version($0) } ?? .anything)
+    }
+
+    var body: some View {
+        NavigationStack {
+            EditorTextArea(session: session)
+                .ignoresSafeArea(.container, edges: .bottom)
+                .contentStatus(progress: saving ? "Saving…" : nil, failure: failure.map { "Not saved · \($0)" }, retry: { save() })
+                .background(Color(uiColor: .systemBackground))
+                .navigationTitle(RemotePath.displayName(entry.name))
+                .navigationSubtitle(subtitle)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(session.isDirty ? "Cancel" : "Close") { close() }
+                            .disabled(saving)
+                            .accessibilityIdentifier("editor-close")
+                            .confirmationDialog("Save changes to “\(RemotePath.displayName(entry.name))”?", isPresented: $confirmingClose, titleVisibility: .visible) {
+                                Button("Save") { closeAfterSave = true; save() }
+                                Button("Discard Changes", role: .destructive) { discardDraft(); dismiss() }
+                                Button("Keep Editing", role: .cancel) {}
+                            } message: { Text("Your changes haven’t been saved to the server.") }
+                    }
+                    // Find is here as well as on the keyboard's own bar and ⌘F, so that it can be reached
+                    // with the keyboard put away.
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Find", systemImage: "magnifyingglass") { session.view?.showFind() }
+                            .accessibilityIdentifier("editor-find")
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        if saving {
+                            ProgressView().accessibilityLabel("Saving")
+                        } else {
+                            // The shortcut is the button's own as well as the text view's, so ⌘S saves
+                            // whether or not the text has the keyboard.
+                            Button("Save") { save() }
+                                .keyboardShortcut("s", modifiers: .command)
+                                .disabled(!session.isDirty || !model.canEditFiles)
+                                .accessibilityIdentifier("editor-save")
+                        }
+                    }
+                }
+        }
+        .tint(RemoteFilesStyle.accent)
+        .interactiveDismissDisabled()
+        .coversKeyboardCommands()
+        .sensoryFeedback(.success, trigger: saves)
+        // The alert leaving says nothing about which answer was given, and it may be told before the
+        // button is: only Keep Editing gives up closing after the save.
+        .alert(conflictTitle, isPresented: Binding(get: { conflict != nil }, set: { if !$0 { conflict = nil } })) {
+            Button(conflict == .missing ? "Save Anyway" : "Replace Server Copy", role: .destructive) {
+                conflict = nil
+                save(over: true)
+            }
+            Button("Keep Editing", role: .cancel) { conflict = nil; closeAfterSave = false }
+        } message: { Text(conflictMessage) }
+        // A key to unlock or a host to verify is asked for here: nothing beneath this cover can show it.
+        .sheet(item: Binding(get: { model.sheet.flatMap { $0.isSecurityPrompt ? $0 : nil } }, set: { if $0 == nil { model.sheet = nil } })) { sheet in
+            NavigationStack {
+                switch sheet {
+                case .trust(let endpoint, let key): TrustView(model: model, endpoint: endpoint, key: key)
+                case .changed(let endpoint, let previous, let current): ChangedHostView(model: model, endpoint: endpoint, previous: previous, current: current)
+                case .unlock(let identity): UnlockKeyView(model: model, identity: identity)
+                default: EmptyView()
+                }
+            }
+            .tint(RemoteFilesStyle.accent)
+        }
+        .onAppear {
+            model.editorCovers = true
+            session.save = { save() }
+            session.edited = { scheduleDraft() }
+            // Recovered changes are still unsaved, so they stay kept until they are saved or discarded.
+        }
+        .onDisappear {
+            model.editorCovers = false
+            session.save = nil; session.edited = nil
+            draftTask?.cancel()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // The app can be ended without warning once it is in the background.
+            if phase != .active { keepDraftNow() }
+        }
+    }
+
+    private var subtitle: String {
+        if saving { return "Saving…" }
+        if session.isDirty { return "Edited" }
+        return saves > 0 ? "Saved" : profile.name
+    }
+    private var conflictTitle: String {
+        conflict == .missing ? "This file is no longer on the server" : "This file changed on the server"
+    }
+    private var conflictMessage: String {
+        switch conflict {
+        case .missing: return "It was deleted, moved or renamed after you opened it. Saving puts it back with your text."
+        default:
+            return "It was changed after you opened it. Replacing puts your text in place of what is there now."
+                + (uncertain ? " If an earlier save was cut off or could not be confirmed, it may be that save that changed it." : "")
+        }
+    }
+
+    private func close() {
+        guard session.isDirty else { discardDraft(); dismiss(); return }
+        // The question hangs from the button and leaves the keyboard live beneath it, so typing is put
+        // away first: nothing more goes into the text while it is being asked what to do with it.
+        session.view?.resignFirstResponder()
+        confirmingClose = true
+    }
+
+    /// Writes the text to the server. `over` saves whatever the server now holds, once that has been agreed to.
+    private func save(over: Bool = false) {
+        guard !saving else { return }
+        guard session.isDirty || over else {
+            if closeAfterSave { dismiss() }
+            return
+        }
+        let sent = session.textForSaving(), text = sent.text, format = document.format, expecting = over ? .anything : expectation
+        saving = true; failure = nil
+        Task {
+            defer { saving = false }
+            let data = await Task.detached(priority: .userInitiated) { format.data(for: text) }.value
+            if let refusal = DocumentEditing.saveRefusal(for: data) {
+                failure = refusal.explanation; closeAfterSave = false
+                return
+            }
+            do {
+                let result = try await model.saveFile(profile: profile, path: entry.path, contents: data, expecting: expecting)
+                session.markSaved(sent)
+                if let version = result.version {
+                    expectation = .version(version); uncertain = false
+                } else {
+                    // The server did not say what it now holds, so the next save has nothing to be checked
+                    // against. It keeps the old version to compare with, which will no longer match: the
+                    // save then asks before replacing, where it would otherwise replace unasked.
+                    uncertain = true
+                }
+                saves += 1
+                UIAccessibility.post(notification: .announcement, argument: "Saved")
+                onSaved(data, result.version)
+                if session.isDirty {
+                    // More was typed while this was being sent. It is not on the server, so the editor
+                    // stays, with what it holds kept on this device at once.
+                    closeAfterSave = false
+                    keepDraftNow()
+                } else {
+                    discardDraft()
+                    if closeAfterSave { dismiss() }
+                }
+            } catch RemoteSaveError.changed {
+                conflict = .changed
+            } catch RemoteSaveError.missing {
+                conflict = .missing
+            } catch let error as RemoteSaveError {
+                closeAfterSave = false
+                if error == .interrupted { uncertain = true }
+                failure = error.localizedDescription
+            } catch {
+                closeAfterSave = false
+                uncertain = true
+                if error is CancellationError {
+                    failure = "Saving was interrupted. Your text is still here."
+                } else {
+                    model.handle(error, profile: profile)
+                    failure = model.errorMessage ?? error.localizedDescription
+                    model.errorMessage = nil
+                }
+            }
+        }
+    }
+
+    // MARK: Unsaved changes kept on this device
+
+    /// Keeps what has been typed a moment after typing pauses, so that the app being ended in the
+    /// background costs at most the last couple of seconds.
+    private func scheduleDraft() {
+        draftTask?.cancel()
+        draftTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            keepDraftNow()
+        }
+    }
+    private func keepDraftNow() {
+        draftTask?.cancel(); draftTask = nil
+        guard let drafts = model.editorDrafts else { return }
+        guard session.isDirty else { discardDraft(); return }
+        let base: RemoteFileVersion?
+        if case .version(let version) = expectation { base = version } else { base = nil }
+        let draft = EditorDraft(connectionID: profile.id, path: entry.path, text: session.text, baseVersion: base)
+        model.afterEarlierDraftWork { try? await drafts.keep(draft) }
+    }
+    private func discardDraft() {
+        draftTask?.cancel(); draftTask = nil
+        guard let drafts = model.editorDrafts else { return }
+        let id = profile.id, path = entry.path
+        model.afterEarlierDraftWork { await drafts.remove(connectionID: id, path: path) }
+    }
+}
+
+extension AppModel.Sheet {
+    /// A question about a key or a host, which whatever is in front has to be able to ask.
+    var isSecurityPrompt: Bool {
+        switch self {
+        case .trust, .changed, .unlock: return true
+        default: return false
+        }
+    }
+}
+#endif

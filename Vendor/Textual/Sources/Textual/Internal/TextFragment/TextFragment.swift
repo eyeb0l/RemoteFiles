@@ -28,7 +28,7 @@ import SwiftUI
 struct TextFragment<Content: AttributedStringProtocol>: View {
   @Environment(\.overflowReadinessTracking) private var overflowReadinessTracking
   @Environment(\.textEnvironment) private var textEnvironment
-  @State private var textBuilder: TextBuilder?
+  @State private var builders = Builders()
 
   private let content: Content
 
@@ -37,26 +37,37 @@ struct TextFragment<Content: AttributedStringProtocol>: View {
   }
 
   var body: some View {
+    // The builder is made here rather than after a first, empty layout.
+    let builder = builders.builder(for: content, environment: textEnvironment)
+    let attachments = content.attachments()
     let readiness = overflowReadinessTracking
-      ? OverflowContentReadiness(ready: textBuilder != nil) : OverflowContentReadiness()
-    text
+      ? OverflowContentReadiness(ready: true) : OverflowContentReadiness()
+    builder.text
       .customAttribute(TextFragmentAttribute())
       .transformPreference(OverflowContentReadyKey.self) { $0.merge(readiness) }
-      .onGeometryChange(for: CGSize?.self, of: \.textContainerSize) { size in
-        guard let size, let textBuilder else { return }
-        textBuilder.sizeChanged(size, environment: textEnvironment)
-      }
-      .onChange(of: content, initial: true) { _, newValue in
-        self.textBuilder = TextBuilder(newValue, environment: textEnvironment)
-      }
+      .modifier(AttachmentSizing(isNeeded: !attachments.isEmpty) { size in
+        builder.sizeChanged(size, environment: textEnvironment)
+      })
       .modifier(TextSelectionBackground())
-      .modifier(AttachmentOverlay(attachments: content.attachments()))
-      .modifier(TextLinkInteraction())
+      .modifier(AttachmentOverlay(attachments: attachments))
+      .modifier(TextLinkInteraction(hasLinks: content.runs.contains { $0.link != nil }))
       .modifier(NavigationTargetOverlay())
   }
+}
 
-  private var text: Text {
-    textBuilder?.text ?? Text(verbatim: "")
+/// Tells a fragment the size of its container, which only the attachments in it are sized by.
+private struct AttachmentSizing: ViewModifier {
+  let isNeeded: Bool
+  let action: (CGSize) -> Void
+
+  func body(content: Content) -> some View {
+    if isNeeded {
+      content.onGeometryChange(for: CGSize?.self, of: \.textContainerSize) { size in
+        if let size { action(size) }
+      }
+    } else {
+      content
+    }
   }
 }
 

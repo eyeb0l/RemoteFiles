@@ -233,5 +233,16 @@ through as success, and upstream discarded the response, so a request that chang
 count an `eof` as done. RemoteFiles calls `remove` and `rename` only for uploads; `createDirectory` is
 not called.
 
+`SFTPMessage` gains `lstat` as a request the client can send (the parser already read it for the bundled
+server), and `SFTPClient` gains `sendLinkAttributes`, `sendRemove`, `sendRemoveDirectory`, `sendRename`,
+`sendPosixRename`, `sendOpenDirectory`, `sendReadDirectory` and `sendCloseDirectory`. Each queues one
+request and returns its future without waiting, so that RemoteFiles can send many removals, renames and
+directory reads in one round trip when deleting, moving and saving. `sendOpenFile` takes the attributes
+for a file it creates, which gives a saved edit's hidden copy a private mode from its first byte.
+`sendReadDirectory` rejects a `NAME` reply with no names, which would otherwise keep a caller reading for
+as long as the server liked. `rmdir` now requires an `ok` status like the calls above: upstream discarded
+the reply, so a directory the server refused to remove counted as removed.
+`SFTPFileManagementIntegrationTests` exercises these against real OpenSSH.
+
 `SFTPUploadIntegrationTests` exercises all of these against real OpenSSH, including replacement with
 `posix-rename` and, through a test switch, without it.

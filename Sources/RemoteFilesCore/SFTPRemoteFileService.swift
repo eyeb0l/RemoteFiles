@@ -7,7 +7,8 @@ import NIOPosix
 import NIOSSH
 
 /// SFTP adapter for one server at a time (`MultiHostFileService` keeps one of these for each server).
-/// Everything but `uploadFile` and `removePartialUpload` only reads. The SSH connection is reused, and
+/// Everything but uploads (`uploadFile`, `removePartialUpload`) and the changes in `SFTPFileManagement.swift`
+/// (`deleteItems`, `moveItems`, `saveFile`) only reads. The SSH connection is reused, and
 /// listings, metadata and document reads share one SFTP channel per session. Streaming downloads and
 /// uploads own a child channel, so cancelling one also releases all of its remote file handles.
 public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, ResumableManagedDownloading, HostKeyAttesting {
@@ -1498,7 +1499,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private static let connectionEnded = RemoteFileError.connectionEnded
 
     /// Errors NIO, NIOSSH and Citadel raise once the SSH connection or its SFTP channel has closed.
-    private nonisolated static func endsConnection(_ error: Error) -> Bool {
+    nonisolated static func endsConnection(_ error: Error) -> Bool {
         switch error {
         case ChannelError.alreadyClosed, ChannelError.outputClosed, ChannelError.ioOnClosedChannel, ChannelError.eof,
              SFTPError.connectionClosed:
@@ -1510,7 +1511,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
-    private nonisolated static func validated(_ path: String) throws -> String {
+    nonisolated static func validated(_ path: String) throws -> String {
         guard !path.contains("\0") else { throw RemoteFileError.invalidPath }
         return path.isEmpty ? "." : path
     }
@@ -1775,18 +1776,18 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
         return try await readSource(offset, overlap) == remote
     }
 
-    private nonisolated static func removeIgnoringMissing(_ path: String, sftp: SFTPClient) async throws {
+    nonisolated static func removeIgnoringMissing(_ path: String, sftp: SFTPClient) async throws {
         do { try await sftp.remove(at: path) }
         catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile {}
     }
 
     /// What is under a name, or nil if it is free. A link that leads nowhere still takes the name.
-    private nonisolated static func occupant(of path: String, sftp: SFTPClient) async throws -> RemoteEntry.Kind? {
+    nonisolated static func occupant(of path: String, sftp: SFTPClient) async throws -> RemoteEntry.Kind? {
         try await PendingOccupant(of: path, sftp: sftp).kind()
     }
 
     /// The question of what is under a name, already sent, so that its answer can come with others.
-    private struct PendingOccupant {
+    struct PendingOccupant {
         let path: String
         let described: EventLoopFuture<SFTPFileAttributes>
         let link: EventLoopFuture<String>
@@ -1816,7 +1817,7 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
     /// file created under the name in that instant is replaced. SFTP v3 offers nothing else that refuses a
     /// taken name in one step, so this is a stated limit (docs/SECURITY.md, docs/TRANSFERS.md) and not one
     /// this can close: refusing instead would refuse every upload to such a folder.
-    private struct NoReplaceMove {
+    struct NoReplaceMove {
         let sftp: SFTPClient
         var usesHardLinks: Bool
         private(set) var linked = false
@@ -1854,7 +1855,7 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
     /// The hidden names a file is moved aside under while it is replaced on a server without
     /// `posix-rename@openssh.com`: this transfer's own, the first free one each time, so that a file moved
     /// aside by an attempt that stopped there is never moved over.
-    private nonisolated static func backupPaths(for partialName: String, in directory: String) -> [String] {
+    nonisolated static func backupPaths(for partialName: String, in directory: String) -> [String] {
         let stem = String(partialName.dropLast(UploadRequest.partialSuffix.count)) + UploadRequest.backupSuffix
         return [stem, stem + ".2", stem + ".3"].map { RemotePath.appending($0, to: directory) }
     }
@@ -1865,8 +1866,8 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
     /// `posix-rename@openssh.com`, which swaps the file in one step. A server without it moves the old file
     /// aside under a name of this transfer's own, names the new one, and only then removes what was moved
     /// aside, so a failure part-way leaves the old file on the server, under its name or the hidden one.
-    private nonisolated static func publish(_ partialPath: String, in directory: String, request: UploadRequest, atomicReplace: Bool,
-                                            hardLinks: Bool, asked: PendingOccupant?, sftp: SFTPClient) async throws -> (name: String, linked: Bool) {
+    nonisolated static func publish(_ partialPath: String, in directory: String, request: UploadRequest, atomicReplace: Bool,
+                                    hardLinks: Bool, asked: PendingOccupant?, sftp: SFTPClient) async throws -> (name: String, linked: Bool) {
         var mover = NoReplaceMove(sftp: sftp, usesHardLinks: hardLinks)
         switch request.conflict {
         case .fail:
@@ -1931,6 +1932,31 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
             }
         }
     }
+
+    // MARK: Deleting, moving and saving (SFTPFileManagement.swift)
+
+    /// A short change on the channel browsing uses: a move, or a save of a few round trips. `progress` keeps
+    /// its deadline from running out while replies are still arriving.
+    func manage<T: Sendable>(profile: ConnectionProfile, progress: DeadlineExtension? = nil,
+                             operation: @escaping @Sendable (SFTPClient) async throws -> T) async throws -> T {
+        let session = try await session(for: profile)
+        let value = try await perform(session: session, progress: progress) { sftp, _ in try await operation(sftp) }
+        measurements.fileOperations += 1
+        return value
+    }
+
+    /// A long change on a channel of its own, as a transfer has: it fails only after `managedTransferIdle`
+    /// without a reply, browsing never queues behind it, and a cancelled caller returns once the channel has
+    /// closed, so nothing more is asked of the server after that.
+    func manageOnOwnChannel<T: Sendable>(profile: ConnectionProfile,
+                                         operation: @escaping @Sendable (SFTPClient, TransferActivity) async throws -> T) async throws -> T {
+        let session = try await session(for: profile)
+        let value = try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
+        measurements.directoryOperations += 1
+        return value
+    }
+
+    var replacesAtomically: Bool { replacesWithPosixRename }
 
     /// Opens a regular file whose root and path must both still be exactly canonical, checked again once
     /// it is open, as a saved-index download does.
@@ -2513,7 +2539,7 @@ private final class ResumeOnce: @unchecked Sendable {
     }
 }
 
-private extension RemoteFileVersion {
+extension RemoteFileVersion {
     init?(attributes: SFTPFileAttributes) {
         self.init(size: attributes.size, modifiedAt: attributes.accessModificationTime?.modificationTime)
     }

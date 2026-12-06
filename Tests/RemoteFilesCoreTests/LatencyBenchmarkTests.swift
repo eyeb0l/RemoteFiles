@@ -120,6 +120,101 @@ final class LatencyBenchmarkTests: XCTestCase {
         try await queuedCopy()
         try await measure("copy 3 MiB file between connections, queued") { try await queuedCopy() }
         await reader.endSnapshotBatch(reads); await warm.endSnapshotBatch(writes)
+
+        // Saving an edit, renaming, moving and deleting. What each run needs is made on the fixture's own
+        // disk beforehand, outside the timing.
+        let managed = files + "/benchmark-managed-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: managed, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(atPath: managed) }
+        func prepared(_ name: String, setUp: () throws -> Void, _ body: () async throws -> Void) async throws {
+            var samples: [Double] = []
+            for _ in 0..<runs {
+                try setUp()
+                let start = ContinuousClock.now
+                try await body()
+                let elapsed = ContinuousClock.now - start
+                samples.append(Double(elapsed.components.attoseconds) / 1e15 + Double(elapsed.components.seconds) * 1000)
+            }
+            samples.sort()
+            lines.append(String(format: "BENCH %@ | %@ | median %.0f ms | fastest %.0f ms", label, name, samples[samples.count / 2], samples[0]))
+        }
+        // The fixture's umask makes new files private. A file others can read is the common case and is
+        // saved without waiting for its hidden copy's mode; a private one waits one round trip for it.
+        for (name, size, mode) in [("save 2 KB edit", 2_000, 0o644), ("save 200 KB edit", 200_000, 0o644),
+                                   ("save 2 MiB edit", 2 * 1024 * 1024, 0o644), ("save 2 KB edit to a file only its owner can read", 2_000, 0o600)] {
+            let path = managed + "/edited-\(size)-\(mode).md"
+            try Data(repeating: 0x61, count: size).write(to: URL(fileURLWithPath: path))
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path)
+            guard case .contents(_, var expected?) = try await warm.readFileIfChanged(
+                profile: profile, path: path, allowedRoot: nil, limit: 4 * 1024 * 1024, since: nil) else { return XCTFail() }
+            var round = UInt8(0)
+            try await measure(name) {
+                round &+= 1
+                let saved = try await warm.saveFile(profile: profile, path: path, contents: Data(repeating: 0x62 &+ round % 20, count: size),
+                                                    expecting: .version(expected), limit: 4 * 1024 * 1024)
+                expected = try XCTUnwrap(saved.version)
+            }
+        }
+        var renames = 0
+        try Data("x".utf8).write(to: URL(fileURLWithPath: managed + "/renamed-0"))
+        try await measure("rename a file") {
+            let results = try await warm.moveItems(profile: profile, moves: [
+                RemoteMove(source: managed + "/renamed-\(renames)", directory: managed, name: "renamed-\(renames + 1)")])
+            XCTAssertEqual(results, [.moved(path: managed + "/renamed-\(renames + 1)")])
+            renames += 1
+        }
+        var batchNumber = 0
+        try await prepared("move 200 files to another folder", setUp: {
+            batchNumber += 1
+            try FileManager.default.createDirectory(atPath: managed + "/from-\(batchNumber)", withIntermediateDirectories: false)
+            try FileManager.default.createDirectory(atPath: managed + "/to-\(batchNumber)", withIntermediateDirectories: false)
+            for index in 0..<200 { FileManager.default.createFile(atPath: managed + "/from-\(batchNumber)/f\(index)", contents: nil) }
+        }) {
+            let moves = (0..<200).map { RemoteMove(source: managed + "/from-\(batchNumber)/f\($0)", directory: managed + "/to-\(batchNumber)", name: "f\($0)") }
+            let results = try await warm.moveItems(profile: profile, moves: moves)
+            XCTAssertEqual(results.count, 200)
+        }
+        try await prepared("move 200 files over older copies, replacing them", setUp: {
+            batchNumber += 1
+            for side in ["from", "to"] {
+                try FileManager.default.createDirectory(atPath: managed + "/\(side)-\(batchNumber)", withIntermediateDirectories: false)
+                for index in 0..<200 { FileManager.default.createFile(atPath: managed + "/\(side)-\(batchNumber)/f\(index)", contents: nil) }
+            }
+        }) {
+            let moves = (0..<200).map {
+                RemoteMove(source: managed + "/from-\(batchNumber)/f\($0)", directory: managed + "/to-\(batchNumber)", name: "f\($0)", conflict: .replace)
+            }
+            let results = try await warm.moveItems(profile: profile, moves: moves)
+            XCTAssertEqual(results, (0..<200).map { .moved(path: managed + "/to-\(batchNumber)/f\($0)") })
+        }
+        func deleting(_ name: String, items: Int, make: @escaping (String) throws -> Void) async throws {
+            let tree = managed + "/tree"
+            try await prepared(name, setUp: { try make(tree) }) {
+                let outcome = try await warm.deleteItems(profile: profile, items: [.init(path: tree, kind: .directory)]) { _ in }
+                XCTAssertEqual(outcome, RemoteDeleteOutcome(removed: items))
+            }
+        }
+        try await deleting("delete a folder of 2,000 files", items: 2_001) { tree in
+            try FileManager.default.createDirectory(atPath: tree, withIntermediateDirectories: false)
+            for index in 0..<2_000 { FileManager.default.createFile(atPath: tree + "/f\(index)", contents: nil) }
+        }
+        try await deleting("delete 200 folders of 10 files", items: 2_201) { tree in
+            for folder in 0..<200 {
+                try FileManager.default.createDirectory(atPath: tree + "/d\(folder)", withIntermediateDirectories: true)
+                for index in 0..<10 { FileManager.default.createFile(atPath: tree + "/d\(folder)/f\(index)", contents: nil) }
+            }
+        }
+        try await deleting("delete a tree 6 deep of 1,365 folders and 4,096 files", items: 5_461) { tree in
+            // Four folders in each folder, five levels down, and four files in each of the 1,024 at the bottom.
+            func fill(_ folder: String, depth: Int) throws {
+                try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false)
+                for index in 0..<4 {
+                    if depth == 5 { FileManager.default.createFile(atPath: folder + "/f\(index)", contents: nil) }
+                    else { try fill(folder + "/d\(index)", depth: depth + 1) }
+                }
+            }
+            try fill(tree, depth: 0)
+        }
         print(lines.joined(separator: "\n"))
     }
 }

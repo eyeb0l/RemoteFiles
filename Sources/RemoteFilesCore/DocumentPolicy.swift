@@ -202,6 +202,8 @@ public enum DocumentPolicy {
 
 public enum MarkdownLimitError: Error, Equatable, Sendable {
     case tooManyMarkers, tableTooWide, tooDeeplyNested, tooManyRuns
+    /// One table or list item of a long document costs more to lay out than a piece of it may.
+    case blockTooLarge
 }
 
 /// Bounds on what one Markdown document may ask of the parser and the renderer. A file within the
@@ -254,8 +256,28 @@ public enum MarkdownLimits {
 
 public struct MarkdownPart: Identifiable, Sendable {
     public enum Content: Sendable { case text(AttributedString), image(reference: String, alt: String) }
+    /// What the reader needs to know of a text part that is one piece of a long document.
+    public struct Piece: Equatable, Sendable {
+        public let blocks: Int
+        /// What the piece costs to lay out: `LongDocument.cost(of:)` for each of its blocks.
+        public let cost: Int
+        /// UTF-16 units of rendered text, for estimating the piece's height.
+        public let length: Int
+        /// The piece begins, or ends, between two items of one list.
+        public let continuesListBefore: Bool
+        public var continuesListAfter: Bool
+        /// Which stretch of text between images the piece is from, and the characters of that
+        /// stretch before it: where a position saved before documents were divided now lies.
+        public let stretch: Int
+        public let charactersBefore: Int
+        public let characters: Int
+    }
     public let id: Int
     public let content: Content
+    /// Nil for a document laid out at once, and for an image.
+    public internal(set) var piece: Piece?
+
+    init(id: Int, content: Content, piece: Piece? = nil) { self.id = id; self.content = content; self.piece = piece }
 }
 
 public extension DocumentPolicy {

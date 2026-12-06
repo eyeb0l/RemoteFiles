@@ -50,7 +50,18 @@ public actor DemoRemoteFileService: RemoteFileService {
         if let failure { throw RemoteFileError.unavailable(failure) }
     }
     public func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
-        await DemoUploads.shared.merged(into: try await sampleListing(profile: profile, path: path))
+        let path = path == "." ? "/Projects" : path
+        guard !(await DemoUploads.shared.isRemoved(path)) else { try await pause(); throw RemoteFileError.notFound }
+        // A folder that was moved or renamed in Demo still shows its sample, under its new path.
+        let sample = await DemoUploads.shared.sample(for: path)
+        var listing = try await sampleListing(profile: profile, path: sample)
+        if sample != path {
+            listing = DirectorySnapshot(path: path, entries: listing.entries.map {
+                RemoteEntry(name: $0.name, path: RemotePath.appending($0.name, to: path), kind: $0.kind, size: $0.size,
+                            modifiedAt: $0.modifiedAt, link: $0.link)
+            })
+        }
+        return await DemoUploads.shared.merged(into: listing)
     }
     private func sampleListing(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         try await pause()
@@ -123,6 +134,8 @@ public actor DemoRemoteFileService: RemoteFileService {
             guard let uploaded, uploaded.count <= limit else { throw RemoteFileError.tooLarge(limit) }
             return uploaded
         }
+        guard !(await DemoUploads.shared.isRemoved(path)) else { throw RemoteFileError.notFound }
+        let path = await DemoUploads.shared.sample(for: path)
         if let file = Self.searchSampleFile(path) ?? Self.mediaFile(RemotePath.name(of: path)) {
             let bytes = try Data(contentsOf: file)
             guard bytes.count <= limit else { throw RemoteFileError.tooLarge(limit) }
@@ -151,6 +164,8 @@ public actor DemoRemoteFileService: RemoteFileService {
     public func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
         try await pause()
         if let uploaded = await DemoUploads.shared.entry(at: path) { return uploaded }
+        guard !(await DemoUploads.shared.isRemoved(path)) else { throw RemoteFileError.notFound }
+        if await DemoUploads.shared.isMovedFolder(path) { return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .directory) }
         if path == "." || path == "/Projects" || path == Self.searchSampleFolder || path == Self.thousandFilesFolder || path == DemoCertificates.folder ||
             path.hasSuffix("/Reports") || path.hasSuffix("/Reports/2026") || path.hasSuffix("/Empty") {
             let canonical = path == "." ? "/Projects" : path

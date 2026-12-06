@@ -50,6 +50,8 @@ With a hardware keyboard, open the iPad menu bar (swipe down from the top, move 
 | ⌘G / ⇧⌘G | Find Next / Find Previous while Find is open | Edit › Find |
 | ⇧⌘F | Search Folder: focus the folder's search field | Edit |
 | ⌥⌘U | Show Source / Show Rendered | View |
+| ⇧⌘E | Edit Document: opens the [editor](FILE_MANAGEMENT.md#editing-text-files) for a text file | Edit |
+| ⌘S | Save, in the editor | Not listed |
 | ⇧⌘. | Show or Hide Hidden Files | View |
 | ⌘R | Refresh Document | View |
 | ⇧⌘R | Refresh Folder | View |

@@ -146,3 +146,42 @@ Local changes:
 Before/after evidence and limitations are recorded in
 `../../docs/READER_PERFORMANCE.md`. Keep this fork small and return to the pinned
 upstream package when an equivalent verified fix is available.
+- `BlockVStack.swift`, `BlockContent.swift`: a `StructuredText` can be told it is a fragment of
+  a longer document (`.textual.structuredTextFragment`, `StructuredText.Fragment`). The root
+  block stack then reports the spacing its first block asks for above and its last below
+  (`StructuredText.EdgeSpacingKey`), the list-item spacing where the fragment continues a list
+  from the fragment before or into the one after. RemoteFiles lays a long document out as
+  fragments in a layout of its own and collapses the spacing between two of them as
+  `BlockVStackLayout` does between two blocks. Without a fragment nothing is reported and
+  rendering is unchanged.
+- `TextSelectionCoordinator.swift`: a fragment reports whether it holds a selection
+  (`StructuredText.SelectionKey`), so RemoteFiles keeps the views of a selected fragment while it
+  is far from the screen. An ordinary document reads no flag and reports `false`.
+- `TextSelectionCoordinator.swift`, `TextSelectionModel.swift`, `UITextInteractionView.swift`:
+  fragments can share a `StructuredText.SelectionGroup`
+  (`.textual.structuredTextSelectionGroup(_:)`). Each fragment has a coordinator of its own, so
+  upstream a selection made in one left the selection in another standing, and a tap cleared only
+  the fragment tapped. A coordinator in a group ends the selections of the others when text is
+  selected in it or a tap dismisses its selection. Without a group nothing changes.
+  `LongDocumentViewTests.testASelectionOrATapInOnePieceEndsTheSelectionInAnother` covers both.
+- `OrderedList.swift`: a list marker is laid out at the width it needs (`fixedSize()`). Beside a
+  paragraph the item's stack offered a three-digit marker less than that, so "100." wrapped to
+  "10" over "0." and reported the narrower width, and the marker column never grew. Seen in any
+  numbered list of a hundred items, laid out at once or in pieces.
+- `WithInlineStyle.swift`, `TextFragment.swift`, `TextBuilder.swift`: a paragraph's text is there
+  for its first layout. Upstream styled the inline runs in an `onChange` after a first layout with
+  an empty string, and built the `Text` in another after that, so each paragraph was laid out
+  three times and was briefly a line high. The styled string and the builder are now made while
+  the body is evaluated, and kept for an unchanged input in a reference held by `@State`.
+  `TextBuilder.sizeChanged` no longer sets `text` when the attachment sizes are the ones it
+  already has, which laid the fragment out once more for the same text. Overflow readiness, which
+  waited for both steps, is reported at once.
+- `TextLinkInteraction.swift`, `AttachmentOverlay.swift`, `TextFragment.swift`: a fragment with no
+  link has no link overlay, and one with no attachment has neither the attachment overlay nor the
+  observer of its container's size. Upstream gave every paragraph both overlays, each with a
+  `GeometryReader` over the text's layout, and a tap gesture over its whole area. Links and
+  attachments behave as before. A tap on a paragraph without a link is no longer taken by that
+  gesture.
+  Together these took the main-thread time to build eight paragraphs from about 40 ms to about
+  29 ms, and stopped it growing with the number of paragraphs already built (48 to 54 ms with
+  twice as many, now 29 to 33 ms); figures and method in `../../docs/READER_PERFORMANCE.md`.

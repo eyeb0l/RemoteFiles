@@ -74,6 +74,13 @@
       )
     }
 
+    /// RemoteFiles: a tap on text puts away the selection here and, where the text is one fragment of
+    /// a document, in the document's other fragments.
+    func dismissSelection() {
+      selectedRange = nil
+      coordinator?.selectionDismissed()
+    }
+
     func setCoordinator(_ coordinator: TextSelectionCoordinator?) {
       if self.coordinator === coordinator {
         return

@@ -16,6 +16,7 @@ Choose a guide by what you want to do.
 - [Read and preview files](READER.md): supported formats, navigation, source, sharing and size limits.
 - [Manage downloads](DOWNLOADS.md): queues, progress, retry, Files export and background SSH transfers.
 - [Upload files and copy between servers](TRANSFERS.md): what is written and where, taken names, retry and limits.
+- [Rename, move, delete and edit](FILE_MANAGEMENT.md): what each does on the server, the text editor, what saving keeps, and limits.
 - [Save files and folders for offline use](OFFLINE_FILES.md): snapshots, updates, storage limits and offline links.
 - [Use the iPad workspace](IPAD.md): navigate the library, folder and reader in different window sizes, with several servers connected at once.
 

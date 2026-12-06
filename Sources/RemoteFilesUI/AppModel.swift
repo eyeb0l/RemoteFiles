@@ -52,7 +52,7 @@ final class AppModel {
         }
     }
     enum Sheet: Identifiable {
-        case connection(UUID?), settings, offlineFiles, downloads, transfers, copy(ConnectionProfile, [RemoteEntry]), trust(HostEndpoint, HostKeyDetails), changed(HostEndpoint, HostKeyDetails, HostKeyDetails), unlock(IdentityMetadata)
+        case connection(UUID?), settings, offlineFiles, downloads, transfers, copy(ConnectionProfile, [RemoteEntry]), move(ConnectionProfile, String, [RemoteEntry], Bool), trust(HostEndpoint, HostKeyDetails), changed(HostEndpoint, HostKeyDetails, HostKeyDetails), unlock(IdentityMetadata)
         var id: String {
             switch self {
             case .connection: return "connection"
@@ -61,6 +61,7 @@ final class AppModel {
             case .downloads: return "downloads"
             case .transfers: return "transfers"
             case .copy: return "copy"
+            case .move: return "move"
             case .trust: return "trust"
             case .changed: return "changed"
             case .unlock: return "unlock"
@@ -101,9 +102,26 @@ final class AppModel {
     private let transferTransport: (any RemoteFileUploading)?
     private let demoTransferTransport = DemoRemoteFileService()
     var uploadTransport: (any RemoteFileUploading)? { demo ? demoTransferTransport : transferTransport }
-    /// Counts what uploads and copies have added to each folder, so one on screen lists itself again. The
-    /// queue keeps the count, since every window shares it: the transfer may have been started in another.
-    func folderChangeCount(_ id: UUID, path: String) -> Int { transfers?.arrivals(on: id, in: path) ?? 0 }
+    /// Counts what uploads and copies have added to each folder and what was renamed, moved, deleted or
+    /// saved in it, so one on screen lists itself again. The queue keeps the count, since every window
+    /// shares it: the change may have been made in another. A window without a queue counts its own.
+    func folderChangeCount(_ id: UUID, path: String) -> Int {
+        (transfers?.arrivals(on: id, in: path) ?? 0) &+ files.changeCount(id, path: path)
+    }
+    /// Deletions, moves, renames and saved edits asked for on servers. See FileManagementModel.swift.
+    let files = FileActivity()
+    /// Nil when the transport can only read, as an injected one may.
+    var fileManager: (any RemoteFileManaging)? { searchService as? any RemoteFileManaging }
+    var fileEditor: (any RemoteFileEditing)? { searchService as? any RemoteFileEditing }
+    var canManageFiles: Bool { isForeground && !isDisconnecting && disconnectWork == nil && fileManager != nil }
+    var canEditFiles: Bool { isForeground && !isDisconnecting && disconnectWork == nil && fileEditor != nil }
+    /// Edits not yet saved to their server, kept so that the app being ended doesn't lose them. Demo has its own.
+    private let draftStore: EditorDraftStore, demoDraftStore: EditorDraftStore
+    var editorDrafts: EditorDraftStore? { demo ? demoDraftStore : draftStore }
+    /// An editor covers this window. It asks about a key or a host itself, since nothing beneath it can.
+    var editorCovers = false
+    /// The last keeping or removing of a draft asked for, which the next waits for. It outlives the editor.
+    @ObservationIgnored var draftWork: Task<Void, Never>?
     let offlineDirectory: URL
     private(set) var offlineStore: OfflineFileStore?
     private(set) var offlinePins: [OfflinePin] = []
@@ -216,6 +234,9 @@ final class AppModel {
         downloadDirectory = directory.appendingPathComponent("Downloads-v1", isDirectory: true)
         transferDirectory = directory.appendingPathComponent("Transfers-v1", isDirectory: true)
         offlineDirectory = directory.appendingPathComponent("Offline-v1", isDirectory: true)
+        let drafts = directory.appendingPathComponent("EditorDrafts-v1", isDirectory: true)
+        draftStore = EditorDraftStore(directory: drafts)
+        demoDraftStore = EditorDraftStore(directory: drafts.appendingPathComponent("Demo", isDirectory: true))
         resourceDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("RemoteImages-v1")
         // Shared with every other window on this library: each has its own model, and with a store
         // apiece each would write back its own copy of these files over what another had saved.
@@ -530,6 +551,71 @@ final class AppModel {
             directories[key]?.storedAt = nil
         }
     }
+    /// Names were removed from `folders`, added to them or changed in them, and `gone` are paths that no
+    /// longer hold what they did: deleted, or moved away. Nothing remembered under a path that has gone is
+    /// shown again, a reader open on one closes, and each folder on screen lists itself again.
+    func itemsChanged(on id: UUID, in folders: [String], gone: [String] = []) {
+        // Each remembered path asks after its own ancestors, which costs its depth however many have gone.
+        let goneKeys = Set(gone.map(RemotePathKey.init))
+        func isGone(_ path: String) -> Bool {
+            RemotePath.selfAndAncestors(of: path).contains { goneKeys.contains(RemotePathKey($0)) }
+        }
+        if !goneKeys.isEmpty {
+            for key in directoryOrder where key.id == id {
+                if let listing = directories[key]?.listing, isGone(listing.path) || isGone(key.path.path) { directories.removeValue(forKey: key) }
+            }
+            directoryOrder.removeAll { directories[$0] == nil }
+            for key in documentOrder where key.id == id && isGone(key.path.path) { documents.removeValue(forKey: key) }
+            documentOrder.removeAll { documents[$0] == nil }
+            folderPrefetchQueue.removeAll { $0.profile.id == id && isGone($0.path) }
+            var closed: RemoteEntry?
+            routes.removeAll { route in
+                guard case .file(id, let entry) = route, isGone(entry.path) else { return false }
+                closed = entry
+                return true
+            }
+            // A recent file is shown beside its folder with no route for the folder. When the file goes,
+            // the folder it was chosen in stays on screen.
+            if let closed, !routes.contains(where: { if case .folder(id, _) = $0 { return true }; return false }) {
+                let folder = RemotePath.parent(of: closed.path)
+                if !isGone(folder) { routes.append(.folder(id, folder)) }
+            }
+        }
+        for folder in folders {
+            folderChanged(id, path: folder)
+            if let transfers { transfers.noteChange(on: id, in: folder) } else { files.noteChange(id, path: folder) }
+        }
+    }
+    /// Takes paths that have gone out of the favourites and recents, or points them at where a move put them.
+    func updateSavedLocations(on id: UUID, gone: [String], moved: [(from: String, to: String)] = []) async {
+        // Unsaved edits kept for a file follow it, or go with it.
+        if let drafts = editorDrafts { afterEarlierDraftWork { await drafts.follow(connectionID: id, gone: gone, moved: moved) } }
+        let goneKeys = Set(gone.map(RemotePathKey.init))
+        let destinations = Dictionary(moved.map { (RemotePathKey($0.from), $0.to) }, uniquingKeysWith: { _, last in last })
+        // Nil when nothing above the path changed; otherwise where it is now, or nil within for one that has gone.
+        let fate: @Sendable (String) -> String?? = { path in
+            for place in RemotePath.selfAndAncestors(of: path) {
+                let key = RemotePathKey(place)
+                if goneKeys.contains(key) { return .some(nil) }
+                // What follows the moved item's own path is kept: a favourite inside a moved folder moves with it.
+                if let destination = destinations[key] {
+                    return destination + String(decoding: path.utf8.dropFirst(place.utf8.count), as: UTF8.self)
+                }
+            }
+            return nil
+        }
+        guard (metadata.favourites + metadata.recents).contains(where: { $0.connectionID == id && fate($0.path) != nil }) else { return }
+        let rewrite: @Sendable (SavedLocation) -> SavedLocation? = { location in
+            guard location.connectionID == id, let fate = fate(location.path) else { return location }
+            guard let destination = fate else { return nil }
+            let renamed = destinations[RemotePathKey(location.path)] != nil ? RemotePath.name(of: destination) : location.name
+            return SavedLocation(id: location.id, connectionID: id, path: destination, name: renamed, visitedAt: location.visitedAt)
+        }
+        await updateLibrary { library in
+            library.favourites = library.favourites.compactMap(rewrite)
+            library.recents = library.recents.compactMap(rewrite)
+        }
+    }
     /// The scene is active again. Only the background ends a session, so only a return from it starts
     /// a new one, which has every folder, reader and search on screen read again. Control Centre,
     /// Notification Centre, a system prompt and Face ID leave the scene inactive with its connection
@@ -732,6 +818,7 @@ final class AppModel {
         do { try await searchIndexStore().remove(connectionID: profile.id) }
         catch { errorMessage = error.localizedDescription }
         let id = profile.id
+        await editorDrafts?.removeAll(connectionID: id)
         if !demo {
             do { try await readingPositions.remove(connectionID: id) }
             catch { errorMessage = error.localizedDescription }
@@ -1041,6 +1128,7 @@ final class AppModel {
         forgetListings(of: id)
         connectionStates[id] = nil; mediaSecurityFailures[id] = nil
         declinedConfirmations.remove(id)
+        files.stop(connection: id)
         await closeHostSession(id)
         // Its key locks unless a server still connected, or a transfer under way, uses it too.
         var inUse = Set(metadata.connections.filter { connectionStates[$0.id] != nil }.flatMap(\.identityIDs))
@@ -1065,6 +1153,9 @@ final class AppModel {
     }
     private func closeSession(keepingListings: Bool = false, keepingKeys: Bool = false) async {
         let previousPin = pinTask
+        // A deletion still under way stops and says how far it got: closing its connection on purpose is
+        // not a failure to report.
+        files.stop()
         cancelPrefetch()
         cancelOfflinePin()
         indexUpdates.cancelAll()
@@ -1099,6 +1190,8 @@ final class AppModel {
         // Offline navigation owns no connection or credentials. Keep its stack while the reader
         // releases protected local resources; transient trust/key/edit sheets still disappear.
         if case .offlineFiles = sheet { } else if case .downloads = sheet { } else if case .transfers = sheet { } else { sheet = nil }
+        // A deletion or a save that is nearly done finishes over the connection it is using.
+        await files.settle()
         downloads?.setForeground(false, sceneID: downloadSceneRegistration?.id)
         transfers?.setForeground(false, sceneID: downloadSceneRegistration?.id)
         await disconnect(preservingDownloads: downloads?.isForeground == true || backgroundDownloads.canContinue,

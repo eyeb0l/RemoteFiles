@@ -42,6 +42,20 @@ import SwiftUI
         weakModel.wrapped?.selectedRange = nil
       }
       compact()
+      group?.clear(except: self)
+    }
+
+    // RemoteFiles: the other fragments of one document, each with a coordinator of its own.
+    @ObservationIgnored weak var group: StructuredText.SelectionGroup?
+
+    /// Ends every selection among this coordinator's models.
+    func clear() {
+      for weakModel in models where weakModel.wrapped?.selectedRange != nil { weakModel.wrapped?.selectedRange = nil }
+    }
+
+    /// A tap put a selection away here; it puts away those in the document's other fragments too.
+    func selectionDismissed() {
+      group?.clear(except: self)
     }
 
     /// Recomputes the observed flag after a registered model's selection changes or it is released.
@@ -113,14 +127,73 @@ import SwiftUI
   }
 #endif
 
+extension StructuredText {
+  /// Whether a fragment of a longer document has text selected, so that the container laying the
+  /// fragments out can keep that one when it would otherwise let its views go.
+  ///
+  /// Reported only inside ``TextualNamespace/structuredTextFragment(_:)``.
+  public struct SelectionKey: PreferenceKey {
+    public static let defaultValue = false
+
+    public static func reduce(value: inout Bool, nextValue: () -> Bool) {
+      value = value || nextValue()
+    }
+  }
+}
+
+extension StructuredText {
+  /// The fragments of one document, each of which keeps its selection apart from the others'.
+  /// With a group, a selection begun in one fragment, or a tap that puts one away, ends the
+  /// selection in the rest, as it does between the regions of a single fragment.
+  ///
+  /// Supplied with ``TextualNamespace/structuredTextSelectionGroup(_:)``.
+  public final class SelectionGroup {
+    public init() {}
+
+    #if TEXTUAL_ENABLE_TEXT_SELECTION
+      private var members: [WeakBox<TextSelectionCoordinator>] = []
+
+      func join(_ coordinator: TextSelectionCoordinator) {
+        members.removeAll { $0.wrapped == nil || $0.wrapped === coordinator }
+        members.append(WeakBox(coordinator))
+      }
+
+      func clear(except coordinator: TextSelectionCoordinator) {
+        for member in members where member.wrapped !== coordinator { member.wrapped?.clear() }
+      }
+    #endif
+  }
+}
+
+extension EnvironmentValues {
+  @Entry var structuredTextSelectionGroup: StructuredText.SelectionGroup? = nil
+}
+
+extension TextualNamespace where Base: View {
+  /// Has the structured text fragments in this view end one another's selections.
+  public func structuredTextSelectionGroup(_ group: StructuredText.SelectionGroup?) -> some View {
+    base.environment(\.structuredTextSelectionGroup, group)
+  }
+}
+
 struct TextSelectionCoordination: ViewModifier {
   #if TEXTUAL_ENABLE_TEXT_SELECTION
     @State private var coordinator = TextSelectionCoordinator()
+    @Environment(\.structuredTextFragment) private var fragment
+    @Environment(\.structuredTextSelectionGroup) private var group
   #endif
 
   func body(content: Content) -> some View {
     #if TEXTUAL_ENABLE_TEXT_SELECTION
       content.environment(coordinator)
+        // RemoteFiles: an ordinary document never reads the flag, so it observes nothing here.
+        .preference(
+          key: StructuredText.SelectionKey.self,
+          value: fragment != nil && coordinator.hasActiveSelection)
+        .onChange(of: group.map(ObjectIdentifier.init), initial: true) {
+          coordinator.group = group
+          group?.join(coordinator)
+        }
     #else
       content
     #endif

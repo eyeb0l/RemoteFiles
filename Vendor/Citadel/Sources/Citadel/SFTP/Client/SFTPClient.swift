@@ -336,9 +336,70 @@ public final class SFTPClient: Sendable {
         }
     }
 
-    /// RemoteFiles: queues OPEN for reading at once and returns without waiting.
-    public func sendOpenFile(filePath: String, flags: SFTPOpenFileFlags) -> EventLoopFuture<SFTPFile> {
-        sendRequestFuture(.openFile(.init(requestId: allocateRequestId(), filePath: filePath, pFlags: flags, attributes: .none)))
+    /// RemoteFiles: queues LSTAT at once and returns without waiting. Unlike STAT it describes a symbolic link
+    /// itself, which is what a caller about to remove or rename the name needs to know.
+    public func sendLinkAttributes(at filePath: String) -> EventLoopFuture<SFTPFileAttributes> {
+        sendRequestFuture(.lstat(.init(requestId: allocateRequestId(), path: filePath))).flatMapThrowing { response in
+            guard case .attributes(let attributes) = response else { throw SFTPError.invalidResponse }
+            return attributes.attributes
+        }
+    }
+
+    /// RemoteFiles: queues REMOVE at once and returns without waiting, so many removals share a round trip.
+    public func sendRemove(at filePath: String) -> EventLoopFuture<Void> {
+        sendRequestFuture(.remove(.init(requestId: allocateRequestId(), filename: filePath)))
+            .flatMapThrowing { try Self.requireOK($0) }
+    }
+
+    /// RemoteFiles: queues RMDIR at once and returns without waiting.
+    public func sendRemoveDirectory(at filePath: String) -> EventLoopFuture<Void> {
+        sendRequestFuture(.rmdir(.init(requestId: allocateRequestId(), filePath: filePath)))
+            .flatMapThrowing { try Self.requireOK($0) }
+    }
+
+    /// RemoteFiles: queues a version 3 RENAME at once and returns without waiting.
+    public func sendRename(at oldPath: String, to newPath: String) -> EventLoopFuture<Void> {
+        sendRequestFuture(.rename(.init(requestId: allocateRequestId(), oldPath: oldPath, newPath: newPath, flags: 0)))
+            .flatMapThrowing { try Self.requireOK($0) }
+    }
+
+    /// RemoteFiles: queues `posix-rename@openssh.com` at once and returns without waiting.
+    public func sendPosixRename(at oldPath: String, to newPath: String) -> EventLoopFuture<Void> {
+        sendRequestFuture(.posixRename(.init(requestId: allocateRequestId(), oldPath: oldPath, newPath: newPath)))
+            .flatMapThrowing { try Self.requireOK($0) }
+    }
+
+    /// RemoteFiles: queues OPENDIR at once and returns without waiting.
+    public func sendOpenDirectory(atPath path: String) -> EventLoopFuture<ByteBuffer> {
+        sendRequestFuture(.opendir(.init(requestId: allocateRequestId(), handle: path))).flatMapThrowing { response in
+            guard case .handle(let handle) = response else { throw SFTPError.invalidResponse }
+            return handle.handle
+        }
+    }
+
+    /// RemoteFiles: queues one READDIR on a handle from `sendOpenDirectory`. `nil` is the end of the folder.
+    public func sendReadDirectory(handle: ByteBuffer) -> EventLoopFuture<[SFTPPathComponent]?> {
+        sendRequestFuture(.readdir(.init(requestId: allocateRequestId(), handle: handle))).flatMapThrowing { response in
+            switch response {
+            case .name(let name):
+                // A batch with no names would keep a caller reading for as long as the server liked.
+                guard !name.components.isEmpty else { throw SFTPError.invalidResponse }
+                return name.components
+            case .status(let status) where status.errorCode == .eof: return nil
+            default: throw SFTPError.invalidResponse
+            }
+        }
+    }
+
+    /// RemoteFiles: queues CLOSE for a handle from `sendOpenDirectory`.
+    public func sendCloseDirectory(handle: ByteBuffer) -> EventLoopFuture<Void> {
+        sendRequestFuture(.closeFile(.init(requestId: allocateRequestId(), handle: handle)))
+            .flatMapThrowing { try Self.requireOK($0) }
+    }
+
+    /// RemoteFiles: queues OPEN at once and returns without waiting. `attributes` apply to a file it creates.
+    public func sendOpenFile(filePath: String, flags: SFTPOpenFileFlags, attributes: SFTPFileAttributes = .none) -> EventLoopFuture<SFTPFile> {
+        sendRequestFuture(.openFile(.init(requestId: allocateRequestId(), filePath: filePath, pFlags: flags, attributes: attributes)))
             .flatMapThrowing { response in
                 guard case .handle(let handle) = response else { throw SFTPError.invalidResponse }
                 return SFTPFile(client: self, path: filePath, handle: handle.handle)
@@ -537,10 +598,11 @@ public final class SFTPClient: Sendable {
     ) async throws {
         self.logger.info("SFTP requesting remove directory at '\(filePath)'")
 
-        let _ = try await sendRequest(.rmdir(.init(
+        // RemoteFiles: upstream discarded the reply, so a directory the server refused to remove counted as removed.
+        try Self.requireOK(try await sendRequest(.rmdir(.init(
             requestId: allocateRequestId(),
             filePath: filePath
-        )))
+        ))))
 
         self.logger.debug("SFTP removed directory at \(filePath)")
     }

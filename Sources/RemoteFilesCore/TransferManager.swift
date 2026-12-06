@@ -81,10 +81,13 @@ public final class TransferManager {
     public private(set) var items: [ManagedTransfer] = []
     public private(set) var persistenceError: String?
     public private(set) var activeID: UUID?
-    /// How many transfers have arrived in each folder since launch. Every window shares this queue, so one
-    /// showing a folder can list it again whichever window the transfer was started in.
+    /// How many transfers have arrived in each folder since launch, and how many other changes a window
+    /// has made to it. Every window shares this queue, so one showing a folder can list it again whichever
+    /// window the transfer was started in or the change was made from.
     private var arrivals: [String: Int] = [:]
     public func arrivals(on connection: UUID, in directory: String) -> Int { arrivals[connection.uuidString + "|" + directory, default: 0] }
+    /// A window renamed, moved or deleted something in `directory`, or saved an edit there.
+    public func noteChange(on connection: UUID, in directory: String) { arrivals[connection.uuidString + "|" + directory, default: 0] += 1 }
     public var didChange: (() -> Void)?
     private let directory: URL
     private var worker: Task<Void, Never>?

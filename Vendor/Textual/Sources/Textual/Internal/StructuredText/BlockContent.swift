@@ -13,7 +13,7 @@ extension StructuredText {
     var body: some View {
       let runs = content.blockRuns(parent: parent)
 
-      BlockVStack {
+      BlockVStack(isRoot: parent == nil) {
         ForEach(runs.indices, id: \.self) { index in
           let run = runs[index]
           Block(intent: run.intent, content: content[run.range])

@@ -1,0 +1,439 @@
+#if os(iOS)
+import SwiftUI
+import RemoteFilesCore
+
+/// A deletion's progress, with Cancel, and a line about what has just finished. It sits above whatever
+/// is on screen, as an offline save's progress does, so that it shows wherever the app is taken meanwhile.
+struct FileActivityBar: View {
+    let files: FileActivity
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// At the largest text sizes one line holds a word or two, so what is said gets room to be read.
+    private var lines: Int { dynamicTypeSize.isAccessibilitySize ? 3 : 1 }
+    var body: some View {
+        Group {
+            if let deletion = files.deletion {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Text(title(of: deletion))
+                            .font(.footnote.weight(.medium)).lineLimit(lines).truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Button { files.cancelDeletion() } label: {
+                            Text("Cancel").font(.footnote).frame(minHeight: 44).padding(.leading, 12).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(deletion.cancelling)
+                        .accessibilityLabel("Cancel deleting")
+                    }
+                    ThinProgress(fraction: nil)
+                    Text(count)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(lines).monospacedDigit()
+                        .contentTransition(.numericText())
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+                .padding(.horizontal, 16).padding(.bottom, 10)
+                .glassEffect(.regular, in: .rect(cornerRadius: 20))
+                .padding(.horizontal, 12).padding(.bottom, 4)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("delete-progress")
+            } else if let notice = files.notice {
+                Label(notice, systemImage: "checkmark.circle")
+                    .font(.footnote).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 2)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.regularMaterial, in: .capsule)
+                    .padding(.bottom, 8)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+                    .accessibilityIdentifier("file-notice")
+            }
+        }
+        .animation(RemoteFilesStyle.statusSpring, value: files.deletion?.id)
+        .animation(RemoteFilesStyle.statusSpring, value: files.notice)
+    }
+    private func title(of deletion: FileActivity.Deletion) -> String {
+        if deletion.cancelling { return "Stopping…" }
+        return deletion.name.map { "Deleting “\($0)”…" } ?? "Deleting \(deletion.count.formatted()) items…"
+    }
+    private var count: String {
+        let removed = files.progress.removed, failed = files.progress.failed
+        let done = removed == 1 ? "1 item deleted" : "\(removed.formatted()) items deleted"
+        return failed == 0 ? done : "\(done) · \(failed.formatted()) couldn’t be"
+    }
+}
+
+/// What a folder asks before it deletes: what goes, and that it can't be taken back.
+struct DeleteRequest: Identifiable {
+    let id = UUID()
+    let entries: [RemoteEntry]
+    var title: String {
+        entries.count == 1 ? "Delete “\(RemotePath.displayName(entries[0].name))”?" : "Delete \(entries.count.formatted()) Items?"
+    }
+    var message: String {
+        let folders = entries.filter { $0.kind == .directory }.count
+        let links = entries.filter { $0.kind == .symlink }.count
+        var said: [String] = []
+        if entries.count == 1 {
+            if folders == 1 { said.append("This folder and everything in it will be deleted from the server.") }
+            else if links == 1 { said.append("This deletes the link from the server, not what it leads to.") }
+            else { said.append("This file will be deleted from the server.") }
+        } else {
+            said.append(folders > 0 ? "These items, and everything in the folders among them, will be deleted from the server."
+                        : "These items will be deleted from the server.")
+            if links > 0 { said.append("A link is deleted as a link: what it leads to stays.") }
+        }
+        said.append("This can’t be undone.")
+        return said.joined(separator: " ")
+    }
+    var confirm: String { entries.count == 1 ? "Delete" : "Delete \(entries.count.formatted()) Items" }
+}
+
+extension View {
+    func deleteConfirmation(_ request: Binding<DeleteRequest?>, delete: @escaping ([RemoteEntry]) -> Void) -> some View {
+        modifier(DeleteConfirmation(request: request, delete: delete))
+    }
+    func renamePrompt(_ entry: Binding<RemoteEntry?>, taken: @escaping (String) -> Bool, rename: @escaping (RemoteEntry, String) -> Void) -> some View {
+        modifier(RenamePrompt(entry: entry, taken: taken, rename: rename))
+    }
+}
+
+/// An alert, not a sheet of actions: it is the same wherever Delete was chosen from, a row, a menu or the
+/// selection bar, and nothing about it can be taken back.
+private struct DeleteConfirmation: ViewModifier {
+    @Binding var request: DeleteRequest?
+    let delete: ([RemoteEntry]) -> Void
+    /// Kept while the alert closes, when the binding is already nil.
+    @State private var shown: DeleteRequest?
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: request?.id) { if let request { shown = request } }
+            .alert((request ?? shown)?.title ?? "", isPresented: Binding(get: { request != nil }, set: { if !$0 { request = nil } })) {
+                Button((request ?? shown)?.confirm ?? "Delete", role: .destructive) {
+                    if let entries = (request ?? shown)?.entries { delete(entries) }
+                }
+                .accessibilityIdentifier("confirm-delete")
+                Button("Cancel", role: .cancel) {}
+            } message: { Text((request ?? shown)?.message ?? "") }
+    }
+}
+
+/// Asks for a new name in the system's own alert. The name is checked as it is typed, so Rename is
+/// offered only for one the server could take and the folder doesn't already show.
+private struct RenamePrompt: ViewModifier {
+    @Binding var entry: RemoteEntry?
+    let taken: (String) -> Bool
+    let rename: (RemoteEntry, String) -> Void
+    @State private var name = ""
+    @State private var shown: RemoteEntry?
+    /// The entry whose name has had its stem selected, so that it is done once for each time it is asked.
+    @State private var selectedFor: RemoteEntry?
+    private var problem: String? {
+        guard let current = entry ?? shown, name != current.name, !name.isEmpty else { return nil }
+        if !UploadRequest.isValidName(name) { return Self.reason(against: name) }
+        if taken(name) { return "“\(RemotePath.displayName(name))” is already in this folder." }
+        return nil
+    }
+    private var canRename: Bool {
+        guard let current = entry ?? shown else { return false }
+        return !name.isEmpty && name != current.name && problem == nil
+    }
+    /// Why the server could not take `name`, in the terms of the rule it breaks.
+    static func reason(against name: String) -> String {
+        if name == "." || name == ".." || name.utf8.contains(0x2F) { return "A name can’t contain “/”, and can’t be “.” or “..”." }
+        if name.utf8.count > 255 { return "That name is too long: a name can be 255 bytes at most." }
+        if name.hasPrefix(UploadRequest.reservedPrefix) { return "Names that start with “\(UploadRequest.reservedPrefix)” are kept for transfers still under way." }
+        return "A name can’t contain line breaks or other control characters."
+    }
+    /// How much of a name a rename usually changes, in UTF-16 units: all of a folder's, and a file's
+    /// without its extension. A name that is only an extension, such as ".env", is selected whole.
+    static func stemLength(of entry: RemoteEntry) -> Int {
+        let name = entry.name as NSString
+        guard entry.kind != .directory else { return name.length }
+        let stem = name.deletingPathExtension as NSString
+        return stem.length > 0 && stem.length < name.length ? stem.length : name.length
+    }
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: entry) { _, new in
+                guard let new else { return }
+                shown = new; name = new.name; selectedFor = nil
+            }
+            // An alert's field takes no selection from SwiftUI, so it is given one as it starts editing.
+            .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { note in
+                guard let current = entry, selectedFor != current, let field = note.object as? UITextField,
+                      !(field is UISearchTextField), field.text == current.name else { return }
+                selectedFor = current
+                field.accessibilityIdentifier = "rename-field"
+                let length = Self.stemLength(of: current)
+                // After the field has placed its own insertion point at the end.
+                DispatchQueue.main.async {
+                    guard field.text == current.name, let end = field.position(from: field.beginningOfDocument, offset: length) else { return }
+                    field.selectedTextRange = field.textRange(from: field.beginningOfDocument, to: end)
+                }
+            }
+            .alert("Rename", isPresented: Binding(get: { entry != nil }, set: { if !$0 { entry = nil } })) {
+                TextField("Name", text: $name)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("rename-field")
+                Button("Rename") {
+                    if let current = entry ?? shown { rename(current, name) }
+                }
+                .disabled(!canRename)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(problem ?? "Enter a new name for “\(RemotePath.displayName((entry ?? shown)?.name ?? ""))”.")
+            }
+    }
+}
+
+// MARK: - Choosing where a move goes
+
+/// Picks a folder on the same server to move items into. It opens on the folder the items are in, with the
+/// folders above it behind it, so that a place nearby is a tap or two away in either direction.
+struct MoveDestinationPicker: View {
+    let model: AppModel
+    let profile: ConnectionProfile
+    /// The canonical path of the folder the items are in.
+    let folder: String
+    let entries: [RemoteEntry]
+    /// Whether the folder the move was asked from shows hidden files, so that the same folders are offered.
+    let showHidden: Bool
+    @State private var path: [MovePlace]
+    @State private var working = false
+
+    init(model: AppModel, profile: ConnectionProfile, folder: String, entries: [RemoteEntry], showHidden: Bool = false) {
+        self.model = model; self.profile = profile; self.folder = folder; self.entries = entries; self.showHidden = showHidden
+        _path = State(initialValue: Self.ancestors(of: folder))
+    }
+
+    /// Every folder on the way down to `folder`, itself last.
+    static func ancestors(of folder: String) -> [MovePlace] {
+        var places: [MovePlace] = [], current = ""
+        for component in RemotePath.components(of: folder) {
+            current += "/" + component
+            places.append(MovePlace(path: current))
+        }
+        return places
+    }
+
+    private var title: String {
+        entries.count == 1 ? "Move “\(RemotePath.displayName(entries[0].name))”" : "Move \(entries.count.formatted()) Items"
+    }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            MoveDestinationFolder(model: model, profile: profile, source: folder, entries: entries, requestedPath: "/", title: title, showHidden: showHidden, working: $working)
+                .navigationDestination(for: MovePlace.self) { place in
+                    MoveDestinationFolder(model: model, profile: profile, source: folder, entries: entries, requestedPath: place.path, title: title, showHidden: showHidden, working: $working)
+                }
+        }
+        .interactiveDismissDisabled(working)
+    }
+}
+
+struct MovePlace: Hashable { let path: String }
+
+private struct MoveDestinationFolder: View {
+    let model: AppModel
+    let profile: ConnectionProfile
+    let source: String
+    let entries: [RemoteEntry]
+    let requestedPath: String
+    let title: String
+    let showHidden: Bool
+    @Binding var working: Bool
+    @State private var listing: FolderListing?
+    @State private var folders: [FolderRow] = []
+    @State private var error: String?
+    @State private var attempt = 0
+    @State private var conflict: TransferConflictPrompt?
+    @State private var failure: FileActivity.Failure?
+    /// Whether the sheet closes once `failure` has been read: something did move, so what was chosen is
+    /// no longer all where the sheet thinks it is.
+    @State private var closesAfterFailure = false
+    private var path: String { listing?.path ?? requestedPath }
+    private var holdsItems: Bool {
+        guard let listing else { return false }
+        return listing.path.utf8.elementsEqual(source.utf8)
+    }
+    /// A folder can't go into itself, or into anything inside it.
+    private func isBeingMoved(_ path: String) -> Bool {
+        let candidate = RemotePath.childPrefix(of: path).utf8
+        return entries.contains { $0.kind == .directory && candidate.starts(with: RemotePath.childPrefix(of: $0.path).utf8) }
+    }
+    private var note: String? {
+        guard let listing else { return nil }
+        if holdsItems { return entries.count == 1 ? "This is the folder it is in. Choose another." : "This is the folder they are in. Choose another." }
+        if isBeingMoved(listing.path) { return "A folder can’t be moved into itself." }
+        return nil
+    }
+    var body: some View {
+        Group {
+            if let listing {
+                List {
+                    if folders.isEmpty {
+                        ContentUnavailableView("No folders here", systemImage: "folder",
+                                               description: Text(note == nil ? "Move Here puts \(entries.count == 1 ? "it" : "them") in this folder."
+                                                                 : "Go back to choose another folder."))
+                            .listRowSeparator(.hidden)
+                    }
+                    ForEach(folders) { row in
+                        let target = row.entry.followingLink()?.path ?? row.entry.path
+                        // A link to a folder says so, as it does in the folder itself: it leads somewhere else.
+                        let linked = row.entry.kind == .symlink
+                        // A row that can't be chosen says why: nothing is moved into itself.
+                        let moving = isBeingMoved(target) || isBeingMoved(row.entry.path)
+                        let reason = !moving ? nil : linked ? "Link to a folder being moved" : "Being moved"
+                        NavigationLink(value: MovePlace(path: target)) {
+                            LocationRow(name: row.entry.name, subtitle: reason ?? (linked ? "Link to folder" : "Folder"), symbol: "folder.fill",
+                                        color: RemoteFilesStyle.accent, visibleSubtitle: .some(reason ?? (linked ? "Link to folder" : nil)))
+                        }
+                        .disabled(moving)
+                    }
+                    .listSectionSeparator(.hidden, edges: .top)
+                }
+                .listStyle(.plain)
+                // Nothing here leads anywhere while the move is being made: its answer comes back to this folder.
+                .disabled(working)
+                .scrollContentBackground(.hidden)
+                .background(Color(uiColor: .systemBackground))
+                .safeAreaBar(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 8) {
+                        if let note { Text(note).font(.footnote).foregroundStyle(.secondary) }
+                        Button { askThenMove(to: listing) } label: {
+                            HStack(spacing: 8) {
+                                if working { ProgressView().controlSize(.small) }
+                                Label("Move Here", systemImage: "folder").frame(maxWidth: working ? nil : .infinity)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.glassProminent).controlSize(.large)
+                        .disabled(note != nil || working || !model.canManageFiles)
+                        .accessibilityIdentifier("move-here")
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                    // The bar stays on screen whatever is scrolled, so at the largest text sizes it stops
+                    // growing while the list still has room for the folders to choose from.
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+                }
+            } else if let error {
+                ContentUnavailableView {
+                    Label("Couldn’t open folder", systemImage: "folder.badge.questionmark")
+                } description: { Text(error) }
+                actions: { Button("Try Again") { attempt += 1 }.buttonStyle(.bordered) }
+            } else { LoadingPlaceholder(label: "Opening folder…") }
+        }
+        .presentationBackground(Color(uiColor: .systemBackground))
+        .navigationTitle(path == "/" ? profile.name : RemotePath.displayName(RemotePath.name(of: path)))
+        .navigationSubtitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(working)
+        // Beside the way back up a folder, Cancel would crowd it; on the far side it reads as the sheet's.
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Cancel") { model.sheet = nil }.disabled(working) } }
+        .task(id: attempt) { await load() }
+        .transferConflictDialog($conflict)
+        .alert(failure?.title ?? "", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK") {
+                failure = nil
+                if closesAfterFailure { model.sheet = nil }
+            }
+        } message: { Text(failure?.message ?? "") }
+    }
+    private func load() async {
+        error = nil
+        do {
+            let snapshot = try await model.service.listDirectory(profile: profile, path: requestedPath)
+            let hidden = showHidden
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (FolderListing, [FolderRow]) in
+                let value = FolderListing(snapshot)
+                return (value, value.visible(query: "", showHidden: hidden, order: .name, options: .init()).filter { $0.entry.effectiveKind == .directory })
+            }.value
+            guard !Task.isCancelled else { return }
+            listing = prepared.0; folders = prepared.1
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            self.error = error.localizedDescription
+        }
+    }
+    /// Asks about the names this folder already holds before anything moves, so that Cancel leaves
+    /// everything where it was, then moves what was chosen in one go.
+    private func askThenMove(to listing: FolderListing) {
+        guard !working else { return }
+        var held: [RemotePathKey: RemoteEntry] = [:]
+        for row in listing.rows { held[RemotePathKey(row.entry.name)] = row.entry }
+        let taken = entries.filter { held[RemotePathKey($0.name)] != nil }
+        guard !taken.isEmpty else { move(to: listing) { _ in .fail }; return }
+        // A folder is never replaced and never takes another item's place, so Replace is offered only
+        // when it could be carried out for every name asked about.
+        let canReplace = taken.allSatisfy { $0.kind != .directory && held[RemotePathKey($0.name)]?.kind != .directory }
+        let asked = Set(taken.map { RemotePathKey($0.path) })
+        conflict = .init(names: taken.map(\.name), total: entries.count, resolve: { answer in
+            if let answer { move(to: listing) { asked.contains(RemotePathKey($0.path)) ? answer : .fail } }
+            else { move(to: listing, leavingOut: asked) { _ in .fail } }
+        }, cancel: {}, moving: true, canReplace: canReplace)
+    }
+    private func move(to listing: FolderListing, leavingOut skipped: Set<RemotePathKey> = [], conflict: @escaping (RemoteEntry) -> UploadConflictPolicy) {
+        guard !working else { return }
+        let moving = skipped.isEmpty ? entries : entries.filter { !skipped.contains(RemotePathKey($0.path)) }
+        guard !moving.isEmpty else { model.sheet = nil; return }
+        working = true
+        let directory = listing.path
+        Task {
+            let outcome = await model.moveItems(moving, from: source, to: directory, profile: profile, conflict: conflict)
+            working = false
+            let moved = outcome.moved.count
+            if let stopped = outcome.stopped {
+                // With some of it done the selection is no longer what this sheet was opened for.
+                closesAfterFailure = moved > 0
+                let done = moved == 0 ? "" : moved == 1 ? "One item was moved. " : "\(moved.formatted()) items were moved. "
+                failure = .init(title: "Moving stopped", message: done + stopped)
+                return
+            }
+            // A name taken since this folder was listed was not asked about, so it was left where it was.
+            if let said = AppModel.moveFailure(outcome.failures, renaming: false, moved: moved, taken: outcome.taken) {
+                // Read here, over the sheet; the folders behind it have already been brought up to date.
+                closesAfterFailure = moved > 0
+                failure = said
+                return
+            }
+            if moved > 0 {
+                let place = directory == "/" ? profile.name : RemotePath.displayName(RemotePath.name(of: directory))
+                model.files.say(moved == 1 && entries.count == 1 ? "Moved “\(RemotePath.displayName(entries[0].name))” to \(place)"
+                                : "Moved \(moved.formatted()) \(moved == 1 ? "item" : "items") to \(place)")
+            }
+            model.sheet = nil
+        }
+    }
+}
+
+/// What a folder offers for the items marked in it, in place of its usual bottom edge.
+struct FolderSelectionBar: ToolbarContent {
+    let count: Int
+    let canAct: Bool
+    let move: () -> Void
+    let delete: () -> Void
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .bottomBar) {
+            Button("Move", systemImage: "folder", action: move)
+                .disabled(count == 0 || !canAct)
+                .accessibilityIdentifier("selection-move")
+        }
+        ToolbarSpacer(.flexible, placement: .bottomBar)
+        ToolbarItem(placement: .bottomBar) {
+            Text(count == 0 ? "Select Items" : count == 1 ? "1 Selected" : "\(count.formatted()) Selected")
+                .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+                .contentTransition(.numericText())
+                .accessibilityIdentifier("selection-count")
+        }
+        .sharedBackgroundVisibility(.hidden)
+        ToolbarSpacer(.flexible, placement: .bottomBar)
+        ToolbarItem(placement: .bottomBar) {
+            Button("Delete", systemImage: "trash", role: .destructive, action: delete)
+                .tint(.red)
+                .disabled(count == 0 || !canAct)
+                .accessibilityIdentifier("selection-delete")
+        }
+    }
+}
+#endif

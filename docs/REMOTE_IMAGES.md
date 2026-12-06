@@ -136,7 +136,10 @@ Final installed-build audit rerun: **passed at 15:52:53**, including inline imag
 The image integration's `LazyVStack` could retain Textual's initial empty row at
 zero height, leaving image-free Markdown blank even though Source was available.
 Text rows now mount in a `VStack`; image downloads remain gated by viewport
-geometry and retain their cancellation/cache behavior.
+geometry and retain their cancellation/cache behavior. Since 5 December 2026 a document of
+more than about 1,000 blocks is laid out in pieces by a layout of the reader's own, still not a lazy
+stack; see [long documents](READER_PERFORMANCE.md#long-documents-views-for-the-parts-near-the-screen-5-december-2026).
+Its images keep their views throughout.
 
 The new physical-device README regression test failed before the fix and passed
 after it, checking actual rendered heading text, Source → Rendered, and Refresh.

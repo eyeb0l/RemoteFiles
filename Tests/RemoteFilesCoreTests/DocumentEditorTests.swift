@@ -1,0 +1,804 @@
+#if os(iOS)
+import XCTest
+import UIKit
+@testable import RemoteFilesCore
+@testable import RemoteFilesUI
+
+@MainActor final class DocumentEditorTests: XCTestCase {
+    private var windows: [UIWindow] = []
+    /// A text view holds its delegate weakly, as the editor's representable holds its coordinator.
+    private var coordinators: [EditorTextArea.Coordinator] = []
+    override func tearDown() async throws {
+        for window in windows { window.isHidden = true }
+        windows = []; coordinators = []
+    }
+
+    /// An editor's text view on screen, with the delegate the editor gives it.
+    private func editor(_ text: String, filename: String = "notes.txt", saved: String? = nil, opening: EditorOpeningPosition? = nil) throws
+        -> (session: DocumentEditorSession, view: EditorTextView, coordinator: EditorTextArea.Coordinator) {
+        let session = DocumentEditorSession(filename: filename, text: text, saved: saved)
+        session.opening = opening
+        let view = EditorTextView(session: session)
+        let coordinator = EditorTextArea.Coordinator(session: session)
+        view.delegate = coordinator
+        coordinator.attach(view)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        controller.view.addSubview(view)
+        view.frame = controller.view.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        window.rootViewController = controller
+        window.isHidden = false
+        window.layoutIfNeeded()
+        windows.append(window); coordinators.append(coordinator)
+        return (session, view, coordinator)
+    }
+
+    func testTheTextViewUsesTextKit2AndTheReadersSourceFont() throws {
+        let (_, view, _) = try editor("let value = 1\n", filename: "a.swift")
+        XCTAssertNotNil(view.textLayoutManager, "TextKit 1 lays out a whole document; the editor depends on TextKit 2's viewport")
+        let font = try XCTUnwrap(view.textStorage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.traitMonoSpace))
+        XCTAssertTrue(view.isFindInteractionEnabled)
+        XCTAssertEqual(view.smartQuotesType, .no)
+        XCTAssertEqual(view.smartDashesType, .no)
+    }
+
+    func testProseGetsTheKeyboardsHelpAndEverythingElseIsTakenAsTyped() throws {
+        XCTAssertEqual(EditorTextKind(filename: "README.md"), .prose)
+        XCTAssertEqual(EditorTextKind(filename: "Notes.TXT"), .prose)
+        for name in ["nginx.conf", ".env", "Makefile", "data.json", "index.html", "a.swift", "notes"] {
+            XCTAssertEqual(EditorTextKind(filename: name), .code, name)
+        }
+        let (_, prose, _) = try editor("text", filename: "a.md")
+        XCTAssertEqual(prose.autocapitalizationType, .sentences)
+        XCTAssertNotEqual(prose.autocorrectionType, .no)
+        let (_, code, _) = try editor("text", filename: "config.yaml")
+        XCTAssertEqual(code.autocapitalizationType, .none)
+        XCTAssertEqual(code.autocorrectionType, .no)
+        XCTAssertEqual(code.spellCheckingType, .no)
+    }
+
+    func testUnsavedChangesAreTrackedThroughEditsUndoneAndSaved() throws {
+        let (session, view, _) = try editor("one\n")
+        XCTAssertFalse(session.isDirty)
+        view.selectedRange = NSRange(location: 4, length: 0)
+        view.insertText("two")
+        XCTAssertTrue(session.isDirty, "typing must mark the document edited")
+        XCTAssertEqual(session.text, "one\ntwo")
+        // Back to what was opened: nothing to save.
+        for _ in 0..<3 { view.deleteBackward() }
+        XCTAssertFalse(session.isDirty)
+        // Same length, different text.
+        view.selectedRange = NSRange(location: 0, length: 1)
+        view.insertText("O")
+        XCTAssertTrue(session.isDirty)
+        // What was saved becomes the new baseline; typing after it is unsaved again.
+        session.markSaved(session.text)
+        XCTAssertFalse(session.isDirty)
+        view.insertText("!")
+        XCTAssertTrue(session.isDirty)
+    }
+
+    /// Whether there is anything to save is worked out from the stretch edits have touched, not from the
+    /// whole text. It has to agree with comparing the whole text, whatever the edits and wherever they fall.
+    func testUnsavedChangesAgreeWithComparingTheWholeTextAfterAnyEdits() throws {
+        var state: UInt64 = 0x9E3779B97F4A7C15
+        func next(_ bound: Int) -> Int {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Int((state >> 33) % UInt64(max(1, bound)))
+        }
+        var saved = "alpha\nbeta\ngamma\ndelta\n"
+        let (session, view, _) = try editor(saved)
+        for step in 0..<600 {
+            let length = (view.text as NSString).length
+            switch next(10) {
+            case 0...3:
+                view.selectedRange = NSRange(location: next(length + 1), length: 0)
+                view.insertText(["a", "é", "\n", "xy", "東"][next(5)])
+            case 4...6 where length > 0:
+                let start = next(length)
+                view.selectedRange = NSRange(location: start, length: min(1 + next(3), length - start))
+                view.insertText("")
+            case 7 where length > 0:
+                // Typing over a selection, which keeps the length as often as not.
+                view.selectedRange = NSRange(location: next(length), length: 1)
+                view.insertText(["a", "b", "\n"][next(3)])
+            case 8:
+                // Back to the saved text in one edit, as Undo and Replace All can do.
+                view.selectedRange = NSRange(location: 0, length: length)
+                view.insertText(saved)
+            default:
+                saved = view.text
+                session.markSaved(saved)
+            }
+            XCTAssertEqual(session.isDirty, view.text != saved || (view.text as NSString).length != (saved as NSString).length,
+                           "step \(step): \(view.text.debugDescription) against \(saved.debugDescription)")
+            if session.isDirty != !sameBytes(view.text, saved) { return XCTFail("step \(step) disagrees with the bytes") }
+        }
+    }
+
+    func testTextTypedWhileASaveWasSentStillCountsAsUnsaved() throws {
+        let (session, view, _) = try editor("saved text\n")
+        view.selectedRange = NSRange(location: 0, length: 0)
+        view.insertText("first ")
+        let sent = session.text
+        // More is typed, at the other end, before the server answers.
+        view.selectedRange = NSRange(location: (view.text as NSString).length, length: 0)
+        view.insertText("later")
+        session.markSaved(sent)
+        XCTAssertTrue(session.isDirty, "what was typed during the save is not on the server")
+        for _ in 0..<5 { view.deleteBackward() }
+        XCTAssertFalse(session.isDirty)
+        XCTAssertEqual(DocumentEditorSession.agreement(of: "abcXdef", with: "abcYYdef").start, 3)
+        XCTAssertEqual(DocumentEditorSession.agreement(of: "abcXdef", with: "abcYYdef").end, 3)
+        XCTAssertEqual(DocumentEditorSession.agreement(of: "aaa", with: "aa").start, 2)
+        XCTAssertEqual(DocumentEditorSession.agreement(of: "aaa", with: "aa").end, 0, "what the start has claimed is not counted again from the end")
+    }
+
+    func testRecoveredChangesOpenAsUnsaved() throws {
+        let (session, view, _) = try editor("typed earlier\n", saved: "on the server\n")
+        XCTAssertTrue(session.isDirty)
+        XCTAssertEqual(view.text, "typed earlier\n")
+        session.markSaved("typed earlier\n")
+        XCTAssertFalse(session.isDirty)
+    }
+
+    func testReturnKeepsTheLinesIndentation() throws {
+        typealias Coordinator = EditorTextArea.Coordinator
+        XCTAssertEqual(Coordinator.indentation(before: 9, in: "    value" as NSString), "    ")
+        XCTAssertEqual(Coordinator.indentation(before: 2, in: "    value" as NSString), "  ")
+        XCTAssertEqual(Coordinator.indentation(before: 8, in: "a\n\t\tdeep" as NSString), "\t\t")
+        XCTAssertEqual(Coordinator.indentation(before: 3, in: "abc" as NSString), "")
+        XCTAssertEqual(Coordinator.indentation(before: 0, in: "" as NSString), "")
+        XCTAssertEqual(Coordinator.indentation(before: 99, in: "short" as NSString), "")
+
+        let (session, view, coordinator) = try editor("  - item")
+        view.selectedRange = NSRange(location: 8, length: 0)
+        // The keyboard asks before a Return goes in; the editor puts in the line and its indentation itself.
+        XCTAssertFalse(coordinator.textView(view, shouldChangeTextIn: view.selectedRange, replacementText: "\n"))
+        XCTAssertEqual(session.text, "  - item\n  ")
+        XCTAssertTrue(coordinator.textView(view, shouldChangeTextIn: view.selectedRange, replacementText: "x"))
+    }
+
+    func testTheEditorOpensWhereTheReaderWas() async throws {
+        let lines = (1...4_000).map { "line \($0) of a long file" }
+        let text = lines.joined(separator: "\n")
+        let character = (lines[..<2_500].joined(separator: "\n") as NSString).length + 1 // The start of line 2,501.
+        let (_, view, _) = try editor(text, opening: .init(character: character, viewportY: 120))
+        try await wait { !view.isOpeningAtReadersPlace }
+        let position = try XCTUnwrap(view.position(from: view.beginningOfDocument, offset: character))
+        XCTAssertEqual(view.caretRect(for: position).minY - view.contentOffset.y, 120, accuracy: 2, "the line sits where it did in the reader")
+        XCTAssertFalse(view.isFirstResponder, "opening somewhere brings up no keyboard")
+        XCTAssertEqual(view.selectedRange.location, 0)
+        // With nowhere to go it stays at the top.
+        let (_, top, _) = try editor(text)
+        XCTAssertFalse(top.isOpeningAtReadersPlace)
+        XCTAssertLessThanOrEqual(top.contentOffset.y, 0)
+    }
+
+    func testColoursFollowTypingAndOnlyWhatChangedIsTouched() async throws {
+        let source = "import Foundation\n// a comment\nlet value = \"text\"\n"
+        let (_, view, coordinator) = try editor(source, filename: "a.swift")
+        let highlighter = try XCTUnwrap(coordinator.highlighter)
+        try await wait { highlighter.applications == 1 }
+        func colour(at location: Int) -> UIColor? { view.textStorage.attribute(.foregroundColor, at: location, effectiveRange: nil) as? UIColor }
+        let keyword = try XCTUnwrap(colour(at: 0)), comment = try XCTUnwrap(colour(at: 20))
+        XCTAssertNotEqual(keyword, UIColor.label)
+        XCTAssertNotEqual(comment.cgColor, keyword.cgColor)
+
+        // Asked again for the same text, nothing differs, so nothing is laid on.
+        highlighter.schedule(after: .zero)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(highlighter.applications, 1)
+
+        // Typing a new line of code colours it after the pause, and leaves the rest as it was.
+        view.selectedRange = NSRange(location: (source as NSString).length, length: 0)
+        view.insertText("let other = 2\n")
+        try await wait { highlighter.applications == 2 }
+        XCTAssertEqual(colour(at: (source as NSString).length)?.cgColor, colour(at: 31)?.cgColor, "both are the keyword let")
+        XCTAssertEqual(colour(at: 0)?.cgColor, keyword.cgColor)
+        XCTAssertEqual(view.text, source + "let other = 2\n", "colouring never changes the text")
+    }
+
+    func testPlainTextAndOversizedFilesAreNotColoured() async throws {
+        let (_, plain, plainCoordinator) = try editor("just words\n", filename: "notes.txt")
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(plainCoordinator.highlighter?.applications, 0)
+        XCTAssertEqual(plain.textStorage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor, .label)
+        let large = String(repeating: "let value = 1\n", count: SourceHighlighting.byteLimit / 14 + 1)
+        let (_, _, largeCoordinator) = try editor(large, filename: "a.swift")
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(largeCoordinator.highlighter?.applications, 0)
+    }
+
+    /// Typing into the largest file the app opens stays well inside a frame per key: the work per
+    /// keystroke must not grow with the document.
+    func testTypingInALargeDocumentIsNotSlowedByItsSize() throws {
+        let line = "The quick brown fox jumps over the lazy dog, again and again.\n"
+        let large = String(repeating: line, count: DocumentPolicy.previewByteLimit / line.utf8.count)
+        XCTAssertGreaterThan(large.utf8.count, DocumentPolicy.previewByteLimit - line.utf8.count)
+        let clock = ContinuousClock()
+        var result: (session: DocumentEditorSession, view: EditorTextView, coordinator: EditorTextArea.Coordinator)!
+        let opening = try clock.measure { result = try editor(large, filename: "big.txt") }
+        let view = try XCTUnwrap(result?.view), session = try XCTUnwrap(result?.session)
+        view.selectedRange = NSRange(location: (large as NSString).length / 2, length: 0)
+        let keys = 200
+        let typing = clock.measure {
+            for index in 0..<keys {
+                view.insertText(index % 10 == 9 ? "\n" : "x")
+                view.layoutIfNeeded()
+            }
+        }
+        XCTAssertTrue(session.isDirty)
+        let perKey = typing / keys
+        print("EDITOR-BENCH open 2 MiB: \(opening), per key: \(perKey)")
+        XCTAssertLessThan(opening, .seconds(2))
+        XCTAssertLessThan(perKey, .milliseconds(16), "a keystroke took \(perKey) in a \(large.utf8.count)-byte document")
+    }
+
+    /// Typing a character and deleting it, or typing over a selection, leaves the text as long as the
+    /// saved one, which is when the two are compared: where they are, without copying either.
+    /// Edits at both ends of a long file leave everything between them to be compared. The comparison
+    /// stops at the first difference and starts there the next time, and a save that lands looks only at
+    /// what was typed while it was on its way.
+    func testEditsFarApartAndASaveLandingAreNotSlowedByTheDocumentsSize() throws {
+        let line = String(repeating: "x", count: 63) + "\n", text = String(repeating: line, count: 32 * 1_024)
+        let (session, view, _) = try editor(text, filename: "large.txt")
+        let length = (text as NSString).length
+        func replace(_ location: Int, with character: String) {
+            view.selectedRange = NSRange(location: location, length: 1)
+            view.insertText(character)
+        }
+        replace(0, with: "A"); replace(length - 2, with: "Z")
+        XCTAssertTrue(session.isDirty)
+        replace(0, with: "x")
+        XCTAssertTrue(session.isDirty, "the end still differs")
+        let clock = ContinuousClock()
+        var slowest: Duration = .zero
+        for round in 0..<40 {
+            let took = clock.measure { replace(length - 2, with: round % 2 == 0 ? "Y" : "Z") }
+            slowest = max(slowest, took)
+            XCTAssertTrue(session.isDirty)
+        }
+        replace(length - 2, with: "x")
+        XCTAssertFalse(session.isDirty, "every character is the saved one again")
+        print("EDITOR-BENCH far-apart type over in 2 MiB: slowest \(slowest)")
+        XCTAssertLessThan(slowest, .milliseconds(8), "typing over the end with an edit at the start behind it took \(slowest)")
+
+        // A save lands with nothing typed meanwhile, and then with something.
+        replace(length - 2, with: "Q")
+        var sent = session.textForSaving()
+        let quiet = clock.measure { session.markSaved(sent) }
+        XCTAssertFalse(session.isDirty)
+        replace(1_000, with: "R")
+        sent = session.textForSaving()
+        replace(length - 2, with: "S")
+        let busy = clock.measure { session.markSaved(sent) }
+        XCTAssertTrue(session.isDirty, "what was typed while the save was sent is not on the server")
+        replace(length - 2, with: "Q")
+        XCTAssertFalse(session.isDirty, "and with it put back, the text is what was sent")
+        XCTAssertEqual(session.text, sent.text)
+        print("EDITOR-BENCH save lands in 2 MiB: untouched \(quiet), typed meanwhile \(busy)")
+        XCTAssertLessThan(max(quiet, busy), .milliseconds(4), "a save landing took \(max(quiet, busy))")
+    }
+
+    func testEditsThatKeepTheLengthAreNotSlowedByTheDocumentsSize() throws {
+        let line = "The quick brown fox jumps over the lazy dog, again and again.\n"
+        let large = String(repeating: line, count: DocumentPolicy.previewByteLimit / line.utf8.count)
+        let (session, view, _) = try editor(large, filename: "big.txt")
+        let end = (large as NSString).length
+        view.selectedRange = NSRange(location: end, length: 0)
+        let clock = ContinuousClock(), rounds = 100
+        // The worst case: back to exactly the saved text, so the comparison reads all of it.
+        let undone = clock.measure {
+            for _ in 0..<rounds {
+                view.insertText("x")
+                view.deleteBackward()
+            }
+        }
+        XCTAssertFalse(session.isDirty, "typed and deleted again, the text is the saved one")
+        view.selectedRange = NSRange(location: end - 2, length: 1)
+        let over = clock.measure {
+            for index in 0..<rounds {
+                view.insertText(index % 2 == 0 ? "y" : "z")
+                view.selectedRange = NSRange(location: end - 2, length: 1)
+            }
+        }
+        XCTAssertTrue(session.isDirty)
+        let perPair = undone / rounds, perReplacement = over / rounds
+        print("EDITOR-BENCH same length in 2 MiB: type and delete \(perPair), type over \(perReplacement)")
+        XCTAssertLessThan(perPair, .milliseconds(16), "typing a character and deleting it took \(perPair)")
+        XCTAssertLessThan(perReplacement, .milliseconds(16))
+    }
+
+    /// Return asks for the line's indentation, which is read from the text where it is.
+    func testReturnInALargeDocumentIsNotSlowedByItsSize() throws {
+        let line = "    indented: a line of configuration, as long as most are\n"
+        let large = String(repeating: line, count: DocumentPolicy.previewByteLimit / line.utf8.count)
+        let (_, view, coordinator) = try editor(large, filename: "big.yaml")
+        let lineLength = (line as NSString).length
+        var location = lineLength * 10_000 + lineLength - 1
+        let clock = ContinuousClock(), keys = 100
+        let typing = clock.measure {
+            for _ in 0..<keys {
+                let range = NSRange(location: location, length: 0)
+                view.selectedRange = range
+                XCTAssertFalse(coordinator.textView(view, shouldChangeTextIn: range, replacementText: "\n"), "the editor types the line break itself")
+                location += 5
+            }
+        }
+        XCTAssertEqual((view.textStorage.string as NSString).substring(with: NSRange(location: lineLength * 10_000 + lineLength - 1, length: 5)), "\n    ")
+        let perKey = typing / keys
+        print("EDITOR-BENCH Return in 2 MiB: \(perKey)")
+        XCTAssertLessThan(perKey, .milliseconds(16), "Return took \(perKey)")
+    }
+
+    /// The colours of a file near the most that is coloured, after a character typed at its very start:
+    /// every run then begins one place later, and what is laid on must still be only what differs.
+    func testRecolouringALargeFileAfterTypingAtItsStartFitsAFrame() async throws {
+        var source = ""
+        var index = 0
+        while source.utf8.count < 60_000 { source += "let value\(index) = \"text\" // note \(index)\n"; index += 1 }
+        let (_, view, coordinator) = try editor(source, filename: "a.swift")
+        let highlighter = try XCTUnwrap(coordinator.highlighter)
+        try await wait { highlighter.applications == 1 }
+        let first = highlighter.lastApply
+        XCTAssertNotEqual(view.textStorage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor, UIColor.label, "the file is coloured")
+        view.selectedRange = NSRange(location: 0, length: 0)
+        view.insertText("x")
+        try await wait { highlighter.applications == 2 }
+        let again = highlighter.lastApply
+        print("EDITOR-BENCH recolour \(source.utf8.count) bytes, \(index) lines: first \(first), after typing at the start \(again)")
+        XCTAssertLessThan(again, .milliseconds(16), "laying colours on after one keystroke took \(again)")
+    }
+
+    func testTheKeyRowTypesWhatItShowsAndFollowsTheKindOfText() throws {
+        func keys(in bar: UIView) -> [UIButton] {
+            bar.subviews.flatMap { ($0 as? UIButton).map { [$0] } ?? keys(in: $0) }
+        }
+        let (session, view, _) = try editor("", filename: "nginx.conf")
+        view.installAccessoryBar()
+        let bar = try XCTUnwrap(view.inputAccessoryView as? EditorAccessoryBar)
+        let code = keys(in: bar)
+        XCTAssertEqual(code.compactMap { $0.configuration?.title }, EditorAccessoryBar.codeKeys)
+        XCTAssertEqual(code.filter { $0.configuration?.title == nil }.compactMap(\.accessibilityLabel), ["Tab", "Undo", "Redo", "Hide Keyboard"])
+        // Laid out at an iPhone's width, every key is a full touch target, the narrow punctuation included.
+        bar.frame = CGRect(x: 0, y: 0, width: 393, height: 56)
+        bar.layoutIfNeeded()
+        for key in code {
+            let name = key.configuration?.title ?? key.accessibilityLabel ?? "?"
+            XCTAssertGreaterThanOrEqual(key.bounds.width, 44, "\(name) is \(key.bounds.width) points wide")
+            XCTAssertGreaterThanOrEqual(key.bounds.height, 44, "\(name) is \(key.bounds.height) points tall")
+        }
+        // On an iPad the row stands in for the system's shortcut bar and is not shown beside it.
+        XCTAssertTrue(view.inputAssistantItem.leadingBarButtonGroups.isEmpty)
+        XCTAssertTrue(view.inputAssistantItem.trailingBarButtonGroups.isEmpty)
+        let undo = try XCTUnwrap(code.first { $0.accessibilityLabel == "Undo" })
+        XCTAssertFalse(undo.isEnabled, "nothing to undo yet")
+        try XCTUnwrap(code.first { $0.configuration?.title == "{" }).sendActions(for: .primaryActionTriggered)
+        try XCTUnwrap(code.first { $0.accessibilityLabel == "Tab" }).sendActions(for: .primaryActionTriggered)
+        try XCTUnwrap(code.first { $0.configuration?.title == "#" }).sendActions(for: .primaryActionTriggered)
+        XCTAssertEqual(view.text, "{\t#")
+        XCTAssertTrue(session.isDirty, "a key on the row is typing like any other")
+        XCTAssertTrue(undo.isEnabled)
+
+        let (_, prose, _) = try editor("", filename: "notes.md")
+        prose.installAccessoryBar()
+        let proseBar = try XCTUnwrap(prose.inputAccessoryView as? EditorAccessoryBar)
+        XCTAssertEqual(keys(in: proseBar).compactMap { $0.configuration?.title }, EditorAccessoryBar.proseKeys)
+    }
+
+    func testEditIsOfferedOnlyForTextReadWithAVersionFromItsOwnFolder() {
+        let version = RemoteFileVersion(size: 10, modifiedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertNil(ReaderView.editObstacle(refusal: nil, fromSavedSearch: false, stale: false, version: version))
+        // A saved search reads without a version, so a save from there could not tell that the file had changed.
+        XCTAssertNotNil(ReaderView.editObstacle(refusal: nil, fromSavedSearch: true, stale: false, version: version))
+        XCTAssertNotNil(ReaderView.editObstacle(refusal: nil, fromSavedSearch: false, stale: false, version: nil))
+        XCTAssertEqual(ReaderView.editObstacle(refusal: nil, fromSavedSearch: false, stale: true, version: version),
+                       "This copy was loaded earlier, and the server can’t be reached. Refresh to edit.")
+    }
+
+    private func wait(_ condition: @MainActor () -> Bool, timeout: Duration = .seconds(10)) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return XCTFail("timed out waiting") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+}
+
+@MainActor final class AppModelFileManagementTests: XCTestCase {
+    private var directory: URL!
+    private let profile = ConnectionProfile(id: UUID(), name: "Demo", host: "demo.invalid", username: "demo", identityID: UUID(), startingDirectory: "/Projects")
+
+    override func setUp() async throws {
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("file-management-\(UUID().uuidString)", isDirectory: true)
+        await DemoUploads.shared.reset()
+    }
+    override func tearDown() async throws {
+        await DemoUploads.shared.reset()
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private func model() throws -> (AppModel, DemoRemoteFileService) {
+        let service = DemoRemoteFileService(delayNanoseconds: 0)
+        return (try AppModel(directory: directory, fileService: service), service)
+    }
+    private func listing(_ path: String, _ service: DemoRemoteFileService) async throws -> FolderListing {
+        FolderListing(try await service.listDirectory(profile: profile, path: path))
+    }
+    private func wait(_ condition: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return XCTFail("timed out waiting") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    func testDeletingForgetsWhatWasRememberedClosesItsReaderAndHasTheFolderListedAgain() async throws {
+        let (model, service) = try model()
+        let projects = try await listing("/Projects", service)
+        model.cache(projects, id: profile.id, requestedPath: "/Projects")
+        model.cache(try await listing("/Projects/Thousand files", service), id: profile.id, requestedPath: "/Projects/Thousand files")
+        model.cache(try await listing("/Projects/Reports", service), id: profile.id, requestedPath: "/Projects/Reports")
+        let file = try XCTUnwrap(projects.rows.first { $0.entry.name == "Example.swift" }?.entry)
+        let folder = try XCTUnwrap(projects.rows.first { $0.entry.name == "Thousand files" }?.entry)
+        model.cache(Data("bytes".utf8), id: profile.id, path: file.path)
+        model.routes = [.folder(profile.id, "/Projects"), .file(profile.id, file)]
+        let changes = model.folderChangeCount(profile.id, path: "/Projects")
+
+        model.deleteItems([file, folder], in: "/Projects", profile: profile)
+        XCTAssertEqual(model.files.deletion?.paths, [RemotePathKey(file.path), RemotePathKey(folder.path)])
+        XCTAssertEqual(model.files.deletion?.count, 2)
+        // At once: nothing under what is going is shown or opened again.
+        XCTAssertNil(model.cachedListing(profile.id, path: "/Projects/Thousand files"))
+        XCTAssertNil(model.cachedDocument(profile.id, path: file.path))
+        XCTAssertEqual(model.routes, [.folder(profile.id, "/Projects")])
+        // A second deletion waits for the first.
+        model.deleteItems([file], in: "/Projects", profile: profile)
+        XCTAssertEqual(model.files.deletion?.count, 2)
+
+        try await wait { model.files.deletion == nil }
+        XCTAssertEqual(model.files.notice, "Deleted 1,002 items")
+        XCTAssertNil(model.files.failure)
+        XCTAssertEqual(model.folderChangeCount(profile.id, path: "/Projects"), changes + 1)
+        XCTAssertFalse(model.isListingFresh(profile.id, path: "/Projects"))
+        XCTAssertNotNil(model.cachedListing(profile.id, path: "/Projects/Reports"), "a sibling folder is untouched")
+        let names = Set(try await service.listDirectory(profile: profile, path: "/Projects").entries.map(\.name))
+        XCTAssertFalse(names.contains("Example.swift") || names.contains("Thousand files"))
+    }
+
+    func testMovingTakesFavouritesAndRecentsAlongAndListsBothFoldersAgain() async throws {
+        let (model, service) = try model()
+        await model.load()
+        model.metadata.connections = [profile]
+        await model.favourite(profile: profile, path: "/Projects/Reports")
+        let projects = try await listing("/Projects", service)
+        let reports = try XCTUnwrap(projects.rows.first { $0.entry.name == "Reports" }?.entry)
+        let reportRows = try await listing("/Projects/Reports", service)
+        let inside = try XCTUnwrap(reportRows.rows.first { $0.entry.kind == .file }?.entry)
+        await model.recordRecent(profile: profile, entry: inside)
+        model.cache(try await listing("/Projects/Reports", service), id: profile.id, requestedPath: "/Projects/Reports")
+
+        let outcome = await model.moveItems([reports], from: "/Projects", to: "/Projects/Empty", profile: profile)
+        XCTAssertNil(outcome.stopped)
+        XCTAssertEqual(outcome.moved.map(\.to), ["/Projects/Empty/Reports"])
+        XCTAssertTrue(outcome.taken.isEmpty && outcome.failures.isEmpty)
+        XCTAssertEqual(model.metadata.favourites.filter { $0.connectionID == profile.id }.map(\.path), ["/Projects/Empty/Reports"])
+        XCTAssertEqual(model.metadata.recents.first?.path, "/Projects/Empty/Reports/" + inside.name)
+        XCTAssertEqual(model.metadata.recents.first?.name, inside.name)
+        XCTAssertNil(model.cachedListing(profile.id, path: "/Projects/Reports"))
+        XCTAssertEqual(model.folderChangeCount(profile.id, path: "/Projects"), 1)
+        XCTAssertEqual(model.folderChangeCount(profile.id, path: "/Projects/Empty"), 1)
+
+        // A rename in place keeps a favourite pointing at the folder, under its new name.
+        let moved = RemoteEntry(name: "Reports", path: "/Projects/Empty/Reports", kind: .directory)
+        let renamed = await model.moveItems([moved], from: "/Projects/Empty", to: "/Projects/Empty", profile: profile, named: "Archive")
+        XCTAssertEqual(renamed.moved.map(\.to), ["/Projects/Empty/Archive"])
+        XCTAssertEqual(model.metadata.favourites.filter { $0.connectionID == profile.id }.map(\.name), ["Archive"])
+    }
+
+    func testATakenNameIsHandedBackUntouchedAndRefusalsAreExplained() async throws {
+        let (model, service) = try model()
+        let projects = try await listing("/Projects", service)
+        let file = try XCTUnwrap(projects.rows.first { $0.entry.name == "Example.swift" }?.entry)
+        let folder = try XCTUnwrap(projects.rows.first { $0.entry.name == "Empty" }?.entry)
+        let taken = await model.moveItems([file], from: "/Projects", to: "/Projects", profile: profile, named: "Icon.svg")
+        XCTAssertEqual(taken.taken, [file])
+        XCTAssertTrue(taken.moved.isEmpty)
+        XCTAssertEqual(model.folderChangeCount(profile.id, path: "/Projects"), 0, "nothing changed, so nothing is listed again")
+
+        let refused = await model.moveItems([folder], from: "/Projects", to: "/Projects/Empty", profile: profile)
+        XCTAssertEqual(refused.failures.map(\.error), [.intoItself])
+        let said = try XCTUnwrap(AppModel.moveFailure(refused.failures, renaming: false))
+        XCTAssertEqual(said.title, "Couldn’t move “Empty”")
+        XCTAssertEqual(said.message, "A folder can’t be moved into itself.")
+        XCTAssertNil(AppModel.moveFailure([], renaming: false))
+    }
+
+    func testSavingAnEditHasItsFolderListedAgain() async throws {
+        let (model, service) = try model()
+        let saved = try await model.saveFile(profile: profile, path: "/Projects/Example.swift", contents: Data("// new\n".utf8), expecting: .anything)
+        XCTAssertEqual(saved.version?.size, 7)
+        XCTAssertEqual(model.folderChangeCount(profile.id, path: "/Projects"), 1)
+        let read = try await service.readFile(profile: profile, path: "/Projects/Example.swift", limit: 100)
+        XCTAssertEqual(read, Data("// new\n".utf8))
+        // In the background nothing is sent: the connection is about to close.
+        model.isForeground = false
+        do { _ = try await model.saveFile(profile: profile, path: "/Projects/Example.swift", contents: Data(), expecting: .anything); XCTFail("should not save") }
+        catch {}
+    }
+
+    func testTheFolderARecentFileWasShownBesideStaysWhenTheFileGoes() async throws {
+        let (model, service) = try model()
+        let projects = try await listing("/Projects", service)
+        let file = try XCTUnwrap(projects.rows.first { $0.entry.name == "Example.swift" }?.entry)
+        // A recent file opens with no route for its folder, which an iPad shows beside it all the same.
+        model.routes = [.file(profile.id, file)]
+        XCTAssertEqual(model.workspaceFolder, .folder(profile.id, "/Projects"))
+        model.deleteItems([file], in: "/Projects", profile: profile)
+        XCTAssertEqual(model.routes, [.folder(profile.id, "/Projects")])
+        XCTAssertEqual(model.workspaceFolder, .folder(profile.id, "/Projects"))
+        try await wait { model.files.deletion == nil }
+    }
+
+    func testUnsavedEditsFollowAMoveAndGoWithADeletion() async throws {
+        let (model, service) = try model()
+        await model.load()
+        let drafts = try XCTUnwrap(model.editorDrafts)
+        let projects = try await listing("/Projects", service)
+        let file = try XCTUnwrap(projects.rows.first { $0.entry.name == "Example.swift" }?.entry)
+        let reports = try XCTUnwrap(projects.rows.first { $0.entry.name == "Reports" }?.entry)
+        let reportRows = try await listing("/Projects/Reports", service)
+        let inside = try XCTUnwrap(reportRows.rows.first { $0.entry.kind == .file }?.entry)
+        try await drafts.keep(EditorDraft(connectionID: profile.id, path: file.path, text: "typed", baseVersion: nil))
+        try await drafts.keep(EditorDraft(connectionID: profile.id, path: inside.path, text: "typed inside", baseVersion: nil))
+        try await drafts.keep(EditorDraft(connectionID: UUID(), path: file.path, text: "another server's", baseVersion: nil))
+
+        _ = await model.moveItems([reports], from: "/Projects", to: "/Projects/Empty", profile: profile)
+        await model.draftWork?.value
+        let followed = await drafts.draft(connectionID: profile.id, path: "/Projects/Empty/Reports/" + inside.name)
+        XCTAssertEqual(followed?.text, "typed inside", "a draft inside a moved folder moves with it")
+        let left = await drafts.draft(connectionID: profile.id, path: inside.path)
+        XCTAssertNil(left)
+
+        model.deleteItems([file], in: "/Projects", profile: profile)
+        try await wait { model.files.deletion == nil }
+        await model.draftWork?.value
+        let gone = await drafts.draft(connectionID: profile.id, path: file.path)
+        XCTAssertNil(gone, "a file later made at this path is not offered another's text")
+        let count = await drafts.count
+        XCTAssertEqual(count, 2, "the moved draft, and the other server's")
+    }
+
+    /// A move of many items that the connection cut short still moved the ones the server had answered
+    /// for: those are counted, and what was remembered of them follows them.
+    func testAMoveThatStopsPartWayAccountsForWhatHadMoved() async throws {
+        let service = ScriptedManager()
+        let model = try AppModel(directory: directory, fileService: service)
+        await model.load()
+        let drafts = try XCTUnwrap(model.editorDrafts)
+        let entries = ["a.txt", "b.txt", "c.txt"].map { RemoteEntry(name: $0, path: "/from/" + $0, kind: .file) }
+        for entry in entries { try await drafts.keep(EditorDraft(connectionID: profile.id, path: entry.path, text: entry.name, baseVersion: nil)) }
+        await service.stop(after: [.moved(path: "/to/a.txt"), nil, nil])
+
+        let outcome = await model.moveItems(entries, from: "/from", to: "/to", profile: profile)
+        XCTAssertNotNil(outcome.stopped)
+        XCTAssertEqual(outcome.moved.map(\.to), ["/to/a.txt"])
+        XCTAssertEqual(model.folderChangeCount(profile.id, path: "/from"), 1, "both folders are listed again")
+        XCTAssertEqual(model.folderChangeCount(profile.id, path: "/to"), 1)
+        await model.draftWork?.value
+        let followed = await drafts.draft(connectionID: profile.id, path: "/to/a.txt"), left = await drafts.draft(connectionID: profile.id, path: "/from/a.txt")
+        XCTAssertEqual(followed?.text, "a.txt")
+        XCTAssertNil(left)
+        let unanswered = await drafts.draft(connectionID: profile.id, path: "/from/b.txt")
+        XCTAssertEqual(unanswered?.text, "b.txt", "what was not answered for is left as it was")
+    }
+
+    /// A deletion that could not remove everything still removed some of it, and what was kept for a file
+    /// that went must not be offered to another later made in its place.
+    func testADeletionThatLeavesSomethingForgetsOnlyWhatWent() async throws {
+        let service = ScriptedManager()
+        let model = try AppModel(directory: directory, fileService: service)
+        await model.load()
+        let drafts = try XCTUnwrap(model.editorDrafts)
+        let gone = RemoteEntry(name: "gone.txt", path: "/srv/gone.txt", kind: .file), kept = RemoteEntry(name: "kept", path: "/srv/kept", kind: .directory)
+        try await drafts.keep(EditorDraft(connectionID: profile.id, path: gone.path, text: "gone", baseVersion: nil))
+        try await drafts.keep(EditorDraft(connectionID: profile.id, path: "/srv/kept/inner/notes.md", text: "kept", baseVersion: nil))
+        await service.delete(giving: RemoteDeleteOutcome(removed: 3, failed: 1, failures: [.init(path: "/srv/kept/inner/locked", reason: .permissionDenied)]))
+
+        model.deleteItems([gone, kept], in: "/srv", profile: profile)
+        try await wait { model.files.deletion == nil }
+        await model.draftWork?.value
+        XCTAssertNotNil(model.files.failure)
+        let removed = await drafts.draft(connectionID: profile.id, path: gone.path)
+        XCTAssertNil(removed)
+        let inside = await drafts.draft(connectionID: profile.id, path: "/srv/kept/inner/notes.md")
+        XCTAssertEqual(inside?.text, "kept", "a folder something was refused in is still there, and so is what was typed under it")
+
+        // With more refused than are listed, which items went is not known, and nothing is forgotten.
+        let many = RemoteDeleteOutcome(removed: 1, failed: RemoteDeleteOutcome.keptFailures + 1,
+                                       failures: (0..<RemoteDeleteOutcome.keptFailures).map { .init(path: "/srv/kept/\($0)", reason: .other) })
+        XCTAssertEqual(AppModel.removedWhole(["/srv/gone.txt", "/srv/kept"], many), [])
+        XCTAssertEqual(AppModel.removedWhole(["/srv/a", "/srv/b"], RemoteDeleteOutcome(removed: 1, failed: 1, failures: [.init(path: "/srv/b", reason: .changed)])), ["/srv/a"])
+    }
+
+    /// Two of the connection's threads can report out of order. A deletion that stops is described from
+    /// the last count the relay has, which an older one arriving late must not take back.
+    func testAnOlderCountArrivingLateDoesNotTakeBackANewerOne() {
+        let relay = DeleteProgressRelay { _ in }
+        relay.send(RemoteDeleteProgress(removed: 1, failed: 1))
+        relay.send(RemoteDeleteProgress(removed: 0, failed: 1))
+        relay.send(RemoteDeleteProgress(removed: 1, failed: 0))
+        XCTAssertEqual(relay.finish(), RemoteDeleteProgress(removed: 1, failed: 1))
+    }
+
+    func testDisconnectingStopsADeletionWithoutCallingItAFailure() async throws {
+        let service = DemoRemoteFileService(delayNanoseconds: 300_000_000)
+        let model = try AppModel(directory: directory, fileService: service)
+        let folder = RemoteEntry(name: "Thousand files", path: "/Projects/Thousand files", kind: .directory)
+        model.deleteItems([folder], in: "/Projects", profile: profile)
+        XCTAssertNotNil(model.files.deletion)
+        await model.disconnectAndGoHome()
+        try await wait { model.files.deletion == nil }
+        XCTAssertNil(model.files.failure, "closing the connection on purpose is not a failure to report")
+        XCTAssertEqual(model.files.notice?.hasPrefix("Deleting stopped"), true)
+    }
+
+    /// The few seconds a notice is shown for are over long before anyone is back from a locked device, and
+    /// a tree deleted in part with nothing said was what a hand trial on an iPad found.
+    func testADeletionStoppedByLeavingTheAppSaysSoInAMessageThatStays() async throws {
+        let service = DemoRemoteFileService(delayNanoseconds: 300_000_000)
+        let model = try AppModel(directory: directory, fileService: service)
+        let folder = RemoteEntry(name: "Thousand files", path: "/Projects/Thousand files", kind: .directory)
+        model.deleteItems([folder], in: "/Projects", profile: profile)
+        XCTAssertNotNil(model.files.deletion)
+        await model.files.settle(within: .milliseconds(50))
+        XCTAssertNil(model.files.deletion)
+        XCTAssertEqual(model.files.failure?.title, "Deleting stopped")
+        XCTAssertEqual(model.files.failure?.message, "The app left the foreground before this finished. No deletion was confirmed. Check the folder for what is left.")
+        XCTAssertNil(model.files.notice, "a notice would have gone by the time the app was back")
+
+        // One stopped by a Cancel afterwards is still only a notice: what was left before is not remembered.
+        model.files.failure = nil
+        model.deleteItems([folder], in: "/Projects", profile: profile)
+        model.files.cancelDeletion()
+        try await wait { model.files.deletion == nil }
+        XCTAssertNil(model.files.failure)
+        XCTAssertEqual(model.files.notice, "Deleting stopped")
+    }
+
+    /// The sheet a move was asked from is closed as the app leaves, so what it would have said is said by the window.
+    func testAMoveStoppedByLeavingTheAppIsSaidByTheWindow() async throws {
+        let service = DemoRemoteFileService(delayNanoseconds: 300_000_000)
+        let model = try AppModel(directory: directory, fileService: service)
+        let reports = RemoteEntry(name: "Reports", path: "/Projects/Reports", kind: .directory)
+        let moving = Task { await model.moveItems([reports], from: "/Projects", to: "/Projects/Empty", profile: profile) }
+        try await Task.sleep(for: .milliseconds(50))
+        await model.files.settle(within: .milliseconds(50))
+        let outcome = await moving.value
+        XCTAssertTrue(outcome.said)
+        XCTAssertEqual(outcome.moved.count, 0)
+        XCTAssertEqual(model.files.failure?.title, "Moving stopped")
+        XCTAssertEqual(model.files.failure?.message, "The app left the foreground before this finished. No move was confirmed. Check both folders.")
+    }
+
+    /// Windows share one queue and each has its own folders, so a change made from one must reach a
+    /// folder another is showing.
+    func testAChangeMadeInOneWindowHasTheFolderListedAgainInAnother() async throws {
+        let (window, service) = try model()
+        let beside = try AppModel(directory: directory, fileService: service)
+        await window.load(); await beside.load()
+        XCTAssertNotNil(window.transfers)
+        XCTAssertTrue(window.transfers === beside.transfers)
+        let projects = try await listing("/Projects", service)
+        let file = try XCTUnwrap(projects.rows.first { $0.entry.name == "Example.swift" }?.entry)
+
+        let outcome = await window.moveItems([file], from: "/Projects", to: "/Projects/Empty", profile: profile)
+        XCTAssertEqual(outcome.moved.count, 1)
+        XCTAssertEqual(beside.folderChangeCount(profile.id, path: "/Projects"), 1)
+        XCTAssertEqual(beside.folderChangeCount(profile.id, path: "/Projects/Empty"), 1)
+        XCTAssertEqual(window.folderChangeCount(profile.id, path: "/Projects"), 1, "counted once, not once for each way of counting")
+        XCTAssertEqual(beside.folderChangeCount(profile.id, path: "/Projects/Reports"), 0)
+    }
+
+    func testAMoveSaysWhatMovedAsWellAsWhatDidNot() {
+        let locked = RemoteEntry(name: "locked.txt", path: "/a/locked.txt", kind: .file), late = RemoteEntry(name: "late.txt", path: "/a/late.txt", kind: .file)
+        let one = AppModel.moveFailure([(locked, .permissionDenied)], renaming: false, moved: 2)
+        XCTAssertEqual(one?.title, "Couldn’t move “locked.txt”")
+        XCTAssertEqual(one?.message.hasPrefix("2 items were moved. "), true)
+        let both = AppModel.moveFailure([(locked, .permissionDenied)], renaming: false, moved: 1, taken: [late])
+        XCTAssertEqual(both?.title, "2 items weren’t moved")
+        XCTAssertEqual(both?.message.hasPrefix("One item was moved. "), true)
+        XCTAssertEqual(both?.message.hasSuffix("“late.txt” is already there now."), true)
+        let taken = AppModel.moveFailure([], renaming: false, taken: [late])
+        XCTAssertEqual(taken?.title, "Couldn’t move “late.txt”")
+        XCTAssertEqual(taken?.message, "“late.txt” is already there now.")
+    }
+
+    func testNamesThatDifferOnlyInHowAnAccentIsWrittenAreToldApart() {
+        let composed = "/docs/caf\u{E9}.txt", decomposed = "/docs/cafe\u{301}.txt"
+        XCTAssertEqual(composed, decomposed, "Swift compares them as one string, which a server does not")
+        let listing = FolderListing(DirectorySnapshot(path: "/docs", entries: [
+            RemoteEntry(name: RemotePath.name(of: composed), path: composed, kind: .file, size: 1),
+            RemoteEntry(name: RemotePath.name(of: decomposed), path: decomposed, kind: .file, size: 2),
+            RemoteEntry(name: "other.txt", path: "/docs/other.txt", kind: .file),
+        ]))
+        let without = listing.removing([RemotePathKey(composed)])
+        XCTAssertEqual(without.rows.count, 2)
+        XCTAssertTrue(without.rows.contains { $0.id.utf8.elementsEqual(decomposed.utf8) }, "the other spelling is still listed")
+        XCTAssertFalse(without.rows.contains { $0.id.utf8.elementsEqual(composed.utf8) })
+
+        // A rename shows under its new name, where that name sorts, before the folder is listed again.
+        let renamed = listing.renaming("/docs/other.txt", to: "/docs/a first.txt")
+        XCTAssertEqual(renamed.rows.count, 3)
+        XCTAssertEqual(renamed.rows.first?.entry.name, "a first.txt")
+        XCTAssertFalse(renamed.rows.contains { $0.entry.name == "other.txt" })
+        XCTAssertEqual(listing.renaming("/docs/missing", to: "/docs/x").rows.count, 3)
+    }
+
+    func testWhatADeletionLeftBehindIsExplained() {
+        let outcome = RemoteDeleteOutcome(removed: 40, failed: 3, failures: [
+            .init(path: "/srv/site/locked.txt", reason: .permissionDenied),
+            .init(path: "/srv/site/assets", reason: .notEmpty),
+            .init(path: "/srv/site", reason: .notEmpty),
+        ])
+        let failure = AppModel.deleteFailure(outcome, name: "site")
+        XCTAssertEqual(failure.title, "Some items weren’t deleted")
+        XCTAssertEqual(failure.message, "40 items were deleted. This account isn’t allowed to delete “locked.txt”.")
+        let changed = AppModel.deleteFailure(.init(removed: 0, failed: 1, failures: [.init(path: "/srv/notes", reason: .changed)]), name: "notes")
+        XCTAssertEqual(changed.message, "“notes” is no longer what this folder showed, so it was left alone. Refresh and look again.")
+        let nothing = AppModel.deleteFailure(.init(removed: 0, failed: 1, failures: [.init(path: "/srv/site", reason: .moved)]), name: "site")
+        XCTAssertEqual(nothing.title, "Couldn’t delete “site”")
+        XCTAssertEqual(nothing.message, "“site” now leads somewhere else, so nothing in it was touched.")
+        XCTAssertEqual(AppModel.deletedNotice(name: "a.txt", removed: 1), "Deleted “a.txt”")
+        XCTAssertEqual(AppModel.deletedNotice(name: "site", removed: 4_902), "Deleted “site” · 4,902 items")
+        XCTAssertEqual(AppModel.deletedNotice(name: nil, removed: 3), "Deleted 3 items")
+    }
+
+    func testDeleteIsAskedInWordsThatSayWhatGoes() {
+        let file = RemoteEntry(name: "a.txt", path: "/a.txt", kind: .file), folder = RemoteEntry(name: "site", path: "/site", kind: .directory)
+        let link = RemoteEntry(name: "current", path: "/current", kind: .symlink)
+        XCTAssertEqual(DeleteRequest(entries: [file]).title, "Delete “a.txt”?")
+        XCTAssertTrue(DeleteRequest(entries: [folder]).message.contains("everything in it"))
+        XCTAssertTrue(DeleteRequest(entries: [link]).message.contains("not what it leads to"))
+        let several = DeleteRequest(entries: [file, folder, link])
+        XCTAssertEqual(several.title, "Delete 3 Items?")
+        XCTAssertEqual(several.confirm, "Delete 3 Items")
+        XCTAssertTrue(several.message.contains("everything in the folders") && several.message.contains("A link is deleted as a link"))
+        XCTAssertTrue(DeleteRequest(entries: [file]).message.hasSuffix("This can’t be undone."))
+    }
+
+    func testAListingCanLeaveOutRowsBeingDeletedAndAMoveOpensOnTheWayToItsFolder() async throws {
+        let (_, service) = try model()
+        let projects = try await listing("/Projects", service)
+        let without = projects.removing([RemotePathKey("/Projects/Example.swift"), RemotePathKey("/Projects/Empty")])
+        XCTAssertEqual(without.rows.count, projects.rows.count - 2)
+        XCTAssertEqual(without.rows.map(\.id), projects.rows.map(\.id).filter { !["/Projects/Example.swift", "/Projects/Empty"].contains($0) })
+        XCTAssertEqual(without.defaultRows.count, projects.defaultRows.count - 2)
+        XCTAssertEqual(projects.removing([]).rows.count, projects.rows.count)
+        XCTAssertEqual(MoveDestinationPicker.ancestors(of: "/srv/www/site").map(\.path), ["/srv", "/srv/www", "/srv/www/site"])
+        XCTAssertEqual(MoveDestinationPicker.ancestors(of: "/").map(\.path), [])
+    }
+}
+
+/// A server that answers a move or a deletion as it was told to.
+private actor ScriptedManager: RemoteFileService, RemoteFileManaging {
+    private var answered: [RemoteMoveResult?] = [], outcome = RemoteDeleteOutcome()
+    func stop(after answered: [RemoteMoveResult?]) { self.answered = answered }
+    func delete(giving outcome: RemoteDeleteOutcome) { self.outcome = outcome }
+    func disconnect() async {}
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { .init(path: path, entries: []) }
+    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { Data() }
+    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { .init(name: RemotePath.name(of: path), path: path, kind: .file) }
+    func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
+        throw RemoteFileError.connectionEnded
+    }
+    func deleteItems(profile: ConnectionProfile, items: [RemoteDeleteItem], progress: @escaping RemoteDeleteProgressHandler) async throws -> RemoteDeleteOutcome { outcome }
+    func moveItems(profile: ConnectionProfile, moves: [RemoteMove]) async throws -> [RemoteMoveResult] {
+        throw RemoteMoveInterruption(results: answered, underlying: RemoteFileError.connectionEnded)
+    }
+}
+#endif

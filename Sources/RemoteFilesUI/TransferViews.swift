@@ -399,6 +399,11 @@ struct TransferConflictPrompt: Identifiable {
     let resolve: (UploadConflictPolicy?) -> Void
     /// Nothing is sent.
     let cancel: () -> Void
+    /// The items are being moved on one server, not sent to it, and may be folders.
+    var moving = false
+    /// Whether what holds a name can give way to what was chosen. A folder never does, and never takes
+    /// another's place.
+    var canReplace = true
 }
 
 private struct TransferConflictDialog: ViewModifier {
@@ -408,17 +413,34 @@ private struct TransferConflictDialog: ViewModifier {
     @State private var answered = false
     func body(content: Content) -> some View {
         content
-            .onChange(of: prompt?.id) { if let prompt { shown = prompt; answered = false } }
+            .onChange(of: prompt?.id) { old, _ in
+                guard let asked = prompt else { return }
+                // A question that takes another's place is put up afresh. On an iPad the first may have
+                // been put away by a tap outside it without this binding being told, and a binding that
+                // was never false presents nothing new. The first, if it was never answered, is cancelled
+                // here, before the binding goes false: whatever closing it then reports is about a
+                // question already settled, and can't be taken for an answer to the new one.
+                guard old == nil else {
+                    if !answered { answered = true; shown?.cancel() }
+                    prompt = nil
+                    Task { @MainActor in if prompt == nil { prompt = asked } }
+                    return
+                }
+                shown = asked; answered = false
+            }
             .confirmationDialog(title, isPresented: Binding(get: { prompt != nil }, set: { presented in
                 guard !presented else { return }
                 // Closed without choosing counts as Cancel.
                 if !answered { answered = true; (prompt ?? shown)?.cancel() }
                 prompt = nil
             }), titleVisibility: .visible) {
-                Button("Replace", role: .destructive) { answer { $0.resolve(.replace) } }
+                if (prompt ?? shown)?.canReplace != false {
+                    Button("Replace", role: .destructive) { answer { $0.resolve(.replace) } }
+                }
                 Button("Keep Both") { answer { $0.resolve(.keepBoth) } }
                 if let shown = prompt ?? shown, shown.total > shown.names.count {
-                    Button(shown.names.count == 1 ? "Skip This File" : "Skip These Files") { answer { $0.resolve(nil) } }
+                    let noun = shown.moving ? "Item" : "File"
+                    Button(shown.names.count == 1 ? "Skip This \(noun)" : "Skip These \(noun)s") { answer { $0.resolve(nil) } }
                 }
                 Button("Cancel", role: .cancel) { answer { $0.cancel() } }
             } message: { Text(message) }
@@ -431,13 +453,15 @@ private struct TransferConflictDialog: ViewModifier {
     private var title: String {
         guard let shown = prompt ?? shown else { return "" }
         return shown.names.count == 1 ? "“\(RemotePath.displayName(shown.names[0]))” is already in this folder"
-            : "\(shown.names.count) of these files are already in this folder"
+            : "\(shown.names.count) of these \(shown.moving ? "items" : "files") are already in this folder"
     }
     private var message: String {
         guard let shown = prompt ?? shown else { return "" }
         let listed = shown.names.prefix(3).map { RemotePath.displayName($0) }.joined(separator: ", ")
         let names = shown.names.count > 1 ? listed + (shown.names.count > 3 ? " and \(shown.names.count - 3) more. " : ". ") : ""
-        return names + "Replace overwrites what is on the server. Keep Both adds a number to the new name."
+        guard shown.moving else { return names + "Replace overwrites what is on the server. Keep Both adds a number to the new name." }
+        return names + (shown.canReplace ? "Replace deletes what is there now. Keep Both adds a number to the name of what you move."
+                        : "Keep Both adds a number to the name of what you move. A folder is never replaced, and never takes another item’s place.")
     }
 }
 

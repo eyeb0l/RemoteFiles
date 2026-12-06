@@ -55,6 +55,14 @@ with **Find** working there. Such a document has no headings list:
   that are mostly tables up to about 170,000 of the characters; 2 MiB of `*a* ` has a million
   stretches, which took 11 seconds and 750 MiB to parse.
 
+- **One very large block:** a single table of more than 4,000 cells, or a single list item
+  holding more than 1,000 blocks. The reader lays a document that costs more than that out in
+  pieces ([long documents](READER.md#long-documents)), and neither can be divided: a table is
+  one view, and a second piece of a list item would draw its marker again. A table of 4,000
+  cells measured 420 MiB and three seconds to lay out in a debug build on the simulator. This
+  limit is the native renderer's alone: the rich renderer lays its page out itself, in no
+  pieces, and a document it shows is not held to it.
+
 The table width and the character count are checked before the parser runs, because a parse cannot
 be interrupted once started. Images after the first 128 in a document become their
 alternative text, in both renderers.

@@ -22,6 +22,7 @@ extension TextFragment {
 
     @ObservationIgnored private let content: Content
     @ObservationIgnored private let cache: NSCache<KeyBox<[AttachmentKey: CGSize]>, Box<Text>>
+    @ObservationIgnored private var sizes: [AttachmentKey: CGSize]
 
     init(_ content: Content, environment: TextEnvironmentValues) {
       let attachmentSizes = content.attachmentSizes(for: .unspecified, in: environment)
@@ -32,6 +33,7 @@ extension TextFragment {
         in: environment
       )
       self.content = content
+      self.sizes = attachmentSizes
       self.cache = NSCache()
       self.cache.countLimit = 10
 
@@ -40,6 +42,9 @@ extension TextFragment {
 
     func sizeChanged(_ size: CGSize, environment: TextEnvironmentValues) {
       let attachmentSizes = content.attachmentSizes(for: .init(size), in: environment)
+      // Unchanged sizes give the same text; setting it again would lay the fragment out again.
+      guard attachmentSizes != sizes else { return }
+      sizes = attachmentSizes
       let cacheKey = KeyBox(attachmentSizes)
 
       if let text = cache.object(forKey: cacheKey) {
@@ -54,6 +59,20 @@ extension TextFragment {
 
         self.text = text
       }
+    }
+  }
+}
+
+extension TextFragment {
+  /// Keeps the builder for the content being shown, so its text is there for the first layout.
+  @MainActor final class Builders {
+    private var held: (content: Content, builder: TextBuilder)?
+
+    func builder(for content: Content, environment: TextEnvironmentValues) -> TextBuilder {
+      if let held, held.content == content { return held.builder }
+      let builder = TextBuilder(content, environment: environment)
+      held = (content, builder)
+      return builder
     }
   }
 }

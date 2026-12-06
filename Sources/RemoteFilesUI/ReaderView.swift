@@ -40,6 +40,31 @@ struct ReaderView: View {
     @State private var contentRevision = UUID()
     @State private var openedAt = ContinuousClock.now
     @State private var documentArrivedAt: ContinuousClock.Instant?
+    /// What saving an edit must put back around the text on screen: a byte order mark, Windows line endings.
+    @State private var textFormat = TextFileFormat()
+    /// Why the document on screen can't be edited here, or nil if it can.
+    @State private var editRefusal: DocumentEditing.Refusal?
+    @State private var editing: EditorDocument?
+    @State private var preparingEdit = false
+    /// Changes typed earlier and never saved, waiting to be restored or discarded.
+    @State private var recovery: EditRecovery?
+    private struct EditRecovery: Identifiable {
+        let id = UUID()
+        let draft: EditorDraft
+        let document: EditorDocument
+    }
+    /// A file's bytes as the reader shows them, with what an editor needs to know about them.
+    private struct Decoded: Sendable {
+        let preview: DocumentPreview
+        let format: TextFileFormat
+        let refusal: DocumentEditing.Refusal?
+    }
+    private static func decode(_ bytes: Data, filename: String) async -> Decoded {
+        await Task.detached(priority: .userInitiated) {
+            let preview = DocumentPolicy.decode(bytes, filename: filename)
+            return Decoded(preview: preview, format: TextFileFormat(data: bytes), refusal: DocumentEditing.refusal(for: preview))
+        }.value
+    }
     private struct ContentIdentity: Hashable { let revision: UUID; let images: Int }
     private struct VoiceOverArrival: Equatable {
         let documentArrivedAt: ContinuousClock.Instant?
@@ -116,11 +141,23 @@ struct ReaderView: View {
             ToolbarItem(placement: .principal) {
                 ReaderTitle(text: entry.name, landing: titleLanding, isActive: isFrontmost && model.isForeground)
             }
+            if canEdit {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Edit", systemImage: "square.and.pencil") { beginEditing() }
+                        .disabled(!model.canEditFiles || preparingEdit)
+                        .accessibilityIdentifier("reader-edit")
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Section {
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                         OfflinePinActions(model: model, profile: profile, entry: entry)
+                    }
+                    if let editObstacle {
+                        Section(editObstacle) {
+                            Button("Can’t Edit Here", systemImage: "pencil.slash") {}.disabled(true)
+                        }
                     }
                     if case .text(let text, _, _) = preview {
                         // VoiceOver reaches the bottom bar after the whole document; these are a shortcut.
@@ -171,6 +208,30 @@ struct ReaderView: View {
         .alert("Couldn’t open link", isPresented: Binding(get: { linkError != nil }, set: { if !$0 { linkError = nil } })) {
             Button("OK", role: .cancel) { linkError = nil }
         } message: { Text(linkError ?? "") }
+        .fullScreenCover(item: $editing) { document in
+            DocumentEditorView(model: model, profile: profile, entry: entry, document: document) { bytes, version in
+                Task { await showSaved(bytes, version: version) }
+            }
+        }
+        .alert("Restore unsaved changes?", isPresented: Binding(get: { recovery != nil }, set: { if !$0 { recovery = nil } }), presenting: recovery) { found in
+            Button("Restore") {
+                var document = found.document
+                document.recovered = found.draft.text
+                editing = EditorDocument(text: document.text, format: document.format, version: found.draft.baseVersion ?? document.version,
+                                         recovered: found.draft.text, opening: document.opening)
+            }
+            Button("Discard", role: .destructive) {
+                // In turn with the editor's own keeping and removing, so nothing kept earlier comes after it.
+                if let drafts = model.editorDrafts {
+                    let id = profile.id, path = entry.path
+                    model.afterEarlierDraftWork { await drafts.remove(connectionID: id, path: path) }
+                }
+                editing = found.document
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { found in
+            Text("Changes from \(QuietDate.saved(found.draft.keptAt)) were kept on this device and never saved to the server.")
+        }
         .sheet(isPresented: $headingsPresented, onDismiss: {
             navigation.restoreFindKeyboard()
         }) {
@@ -228,7 +289,80 @@ struct ReaderView: View {
             if navigation.index?.headings.isEmpty == false { actions.headings = { headingsPresented = true } }
         }
         if hasRenderedMode { actions.toggleSource = { source.toggle() } }
+        if canEdit, model.canEditFiles, !preparingEdit { actions.edit = { beginEditing() } }
         return actions
+    }
+    /// Text the reader shows in full can be edited: not media, not a file whose keys it hides, and not one
+    /// with lines so long a text view can't keep up.
+    private var canEdit: Bool { showsEditableText && editObstacle == nil }
+    private var showsEditableText: Bool {
+        guard model.fileEditor != nil, !loadsOwnContent else { return false }
+        switch preview {
+        case .text, .empty: return true
+        default: return false
+        }
+    }
+    /// Why text on screen can't be edited from here, for the menu to say. A save is checked against the
+    /// version that was read, so text is edited only when the server has just given it with one.
+    private var editObstacle: String? {
+        guard showsEditableText else { return nil }
+        return Self.editObstacle(refusal: editRefusal, fromSavedSearch: entry.canonicalRoot != nil, stale: error != nil, version: displayedVersion)
+    }
+    static func editObstacle(refusal: DocumentEditing.Refusal?, fromSavedSearch: Bool, stale: Bool, version: RemoteFileVersion?) -> String? {
+        if let refusal { return refusal.explanation }
+        if fromSavedSearch { return "This file was opened from a saved search. Open it from its folder to edit it." }
+        if stale { return "This copy was loaded earlier, and the server can’t be reached. Refresh to edit." }
+        if version == nil {
+            return "The server didn’t say when this file was last changed, so a save couldn’t tell whether someone else had changed it."
+        }
+        return nil
+    }
+    private func beginEditing() {
+        guard canEdit, !preparingEdit, editing == nil, let preview else { return }
+        let format = textFormat, version = displayedVersion
+        // The source view's own place: its text is the editor's, in the same font and measure.
+        let anchor = showsSource ? readingPosition.sourceAnchor : nil
+        preparingEdit = true
+        Task {
+            defer { preparingEdit = false }
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (Result<String, DocumentEditing.Refusal>, EditorOpeningPosition?) in
+                var opening: EditorOpeningPosition?
+                if let anchor, case .text(let shown, _, _) = preview {
+                    opening = EditorOpeningPosition(character: DocumentEditing.editingOffset(of: anchor.character, in: shown, format: format),
+                                                    viewportY: anchor.viewportY)
+                }
+                return (DocumentEditing.text(of: preview, format: format), opening)
+            }.value
+            guard case .success(let text) = prepared.0 else { return }
+            let document = EditorDocument(text: text, format: format, version: version, opening: prepared.1)
+            // A draft still being kept or removed for the editor that has just closed is settled first.
+            await model.draftWork?.value
+            if let drafts = model.editorDrafts, let draft = await drafts.draft(connectionID: profile.id, path: entry.path) {
+                // Nothing to restore when what was kept is what the server holds.
+                if sameBytes(draft.text, text) {
+                    let id = profile.id, path = entry.path
+                    model.afterEarlierDraftWork { await drafts.remove(connectionID: id, path: path) }
+                } else { recovery = EditRecovery(draft: draft, document: document); return }
+            }
+            guard canEdit, editing == nil else { return }
+            editing = document
+        }
+    }
+    /// Shows what the editor has just saved, without reading it back: the bytes are the server's now.
+    private func showSaved(_ bytes: Data, version: RemoteFileVersion?) async {
+        // A read still under way began before the save, so what it brings is older than this; and so
+        // is an earlier save still being prepared when this one lands, which must not be shown over it.
+        let token = UUID(); requestID = token
+        let saved = await Self.decode(bytes, filename: entry.name)
+        guard token == requestID else { return }
+        await prepareReading(saved.preview)
+        guard token == requestID else { return }
+        if case .text = saved.preview {} else { navigation.clear() }
+        preview = saved.preview; textFormat = saved.format; editRefusal = saved.refusal
+        contentRevision = navigation.revision; loadedAt = .now; copied = false
+        displayedVersion = version
+        loading = false; error = nil
+        model.cache(bytes, decodedAs: saved.preview, version: version, id: profile.id, path: entry.path)
     }
     /// Bounded source's syntax colours replace its accessibility elements and can send focus
     /// to a tall later line. Keep its first-line correction, after the push and text layout.
@@ -386,7 +520,8 @@ struct ReaderView: View {
         var knownVersion = preview == nil ? nil : displayedVersion
         if entry.navigationRoot == nil, entry.canonicalRoot == nil, preview == nil, let bytes = model.cachedDocument(profile.id, path: entry.path) {
             let version = model.cachedDocumentVersion(profile.id, path: entry.path)
-            let cached = await Task.detached(priority: .userInitiated) { DocumentPolicy.decode(bytes, filename: entry.name) }.value
+            let kept = await Self.decode(bytes, filename: entry.name)
+            let cached = kept.preview
             await prepareReading(cached)
             guard !Task.isCancelled, isCurrent() else {
                 // Nothing is on screen for what was just prepared to describe.
@@ -394,6 +529,7 @@ struct ReaderView: View {
                 return
             }
             preview = cached; contentRevision = navigation.revision; displayedVersion = version
+            textFormat = kept.format; editRefusal = kept.refusal
             knownVersion = version
         }
         do {
@@ -410,7 +546,8 @@ struct ReaderView: View {
                 if token == requestID { loading = false }
                 return
             }
-            let decoded = await Task.detached(priority: .userInitiated) { DocumentPolicy.decode(bytes, filename: entry.name) }.value
+            let fresh = await Self.decode(bytes, filename: entry.name)
+            let decoded = fresh.preview
             try Task.checkCancellation()
             guard isCurrent() else { return }
             let oldParts = navigation.index?.parts ?? []
@@ -439,6 +576,7 @@ struct ReaderView: View {
                     if refreshImages { lastImageRefresh = refreshID; imageVersion += 1 }
                     if case .text = decoded {} else { navigation.clear() }
                     preview = decoded; contentRevision = navigation.revision; loadedAt = .now; copied = false
+                    textFormat = fresh.format; editRefusal = fresh.refusal
                     displayedVersion = version
                     model.cache(bytes, decodedAs: decoded, version: version, id: profile.id, path: entry.path)
                     model.connectionStates[profile.id] = "Connected"
