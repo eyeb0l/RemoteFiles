@@ -113,11 +113,16 @@ extension StructuredText {
     static let defaultValue: TextAlignment? = nil
   }
 
+  fileprivate struct BlockSpacingReadyKey: LayoutValueKey {
+    static let defaultValue = false
+  }
+
   fileprivate struct BlockLayoutView<Content: View>: View {
     @Environment(\.listItemSpacingEnabled) private var listItemSpacingEnabled
     @Environment(\.resolvedListItemSpacing) private var resolvedListItemSpacing
 
     @State private var blockSpacing = BlockSpacing()
+    @State private var hasReportedSpacing = false
 
     private let content: Content
     private let edge: FragmentEdge?
@@ -133,8 +138,15 @@ extension StructuredText {
         .onPreferenceChange(BlockSpacingKey.self) { @MainActor value in
           // Override with the resolved list item spacing if enabled
           blockSpacing = listItemSpacingEnabled ? resolvedListItemSpacing : value
+          hasReportedSpacing = true
+        }
+        .onAppear {
+          // Styles that never set BlockSpacingKey may not emit an initial preference change;
+          // once frame 1 has appeared, allow BlockVStackLayout to fall back to preferred spacing.
+          if !hasReportedSpacing { hasReportedSpacing = true }
         }
         .layoutValue(key: BlockSpacingKey.self, value: blockSpacing)
+        .layoutValue(key: BlockSpacingReadyKey.self, value: hasReportedSpacing)
       if let edge {
         block.modifier(EdgeSpacingReport(edge: edge, blockSpacing: blockSpacing))
       } else {
@@ -158,9 +170,16 @@ extension StructuredText {
           let currentBottom = current[BlockSpacingKey.self].bottom
           let nextTop = next[BlockSpacingKey.self].top
 
-          // Take the maximum block spacing, otherwise the preferred view spacing
-          return [currentBottom, nextTop].compactMap(\.self).max()
-            ?? current.spacing.distance(to: next.spacing, along: .vertical)
+          // Take the maximum block spacing, otherwise the preferred view spacing once reported.
+          // Querying `subview.spacing` before the first preference arrives forces CoreText to
+          // typeset every block just to compute a spacing that is replaced on the next pass.
+          if let explicit = [currentBottom, nextTop].compactMap(\.self).max() {
+            return explicit
+          }
+          guard current[BlockSpacingReadyKey.self] || next[BlockSpacingReadyKey.self] else {
+            return 12
+          }
+          return current.spacing.distance(to: next.spacing, along: .vertical)
         }
       )
     }

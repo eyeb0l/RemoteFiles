@@ -49,6 +49,9 @@
         }
 
         localTarget -= length
+        if joinsCodeChunk(before: layout + 1) {
+          localTarget -= 1
+        }
         layout += 1
       }
 
@@ -60,9 +63,13 @@
     }
 
     func characterIndex(at position: TextPosition) -> Int {
-      let base = layouts.prefix(position.indexPath.layout)
-        .map(\.attributedString.length)
-        .reduce(0, +)
+      var base = 0
+      for index in 0..<position.indexPath.layout {
+        base += layouts[index].attributedString.length
+        if joinsCodeChunk(before: index + 1) {
+          base += 1
+        }
+      }
       return base + localCharacterIndex(at: position)
     }
 
@@ -148,8 +155,14 @@
     }
 
     func reconcileRange(_ range: TextRange, from other: any TextLayoutCollection) -> TextRange? {
+      let sameCount = layouts.count == other.layouts.count
+      let hasChunkMatch =
+        other.layouts.indices.contains(range.start.indexPath.layout)
+        && other.layouts.indices.contains(range.end.indexPath.layout)
+        && Self.codeBlockID(of: other.layouts[range.start.indexPath.layout]) != nil
+        && Self.codeBlockID(of: other.layouts[range.end.indexPath.layout]) != nil
       guard
-        layouts.count == other.layouts.count,
+        sameCount || hasChunkMatch,
         let start = reconcilePosition(range.start, from: other),
         let end = reconcilePosition(range.end, from: other)
       else {
@@ -297,12 +310,63 @@
   }
 
   extension TextLayoutCollection {
+    static func codeBlockID(of layout: any TextLayout) -> Int? {
+      if let chunk = layout.codeChunk { return chunk.blockID }
+      let attr = layout.attributedString
+      guard attr.length > 0,
+        let intent = attr.attribute(.textual.presentationIntent, at: 0, effectiveRange: nil)
+          as? PresentationIntent,
+        let leaf = intent.components.first,
+        case .codeBlock = leaf.kind
+      else { return nil }
+      return leaf.identity
+    }
+
     fileprivate func reconcilePosition(
       _ position: TextPosition,
       from other: any TextLayoutCollection
     ) -> TextPosition? {
-      self.position(
-        at: position.indexPath.layout,
+      let sourceIndex = position.indexPath.layout
+      let targetLayout: Int
+      if other.layouts.indices.contains(sourceIndex),
+        let chunk = other.layouts[sourceIndex].codeChunk
+      {
+        guard let matched = layouts.firstIndex(where: { $0.codeChunk == chunk }) else {
+          return nil
+        }
+        targetLayout = matched
+      } else if other.layouts.indices.contains(sourceIndex),
+        let blockID = Self.codeBlockID(of: other.layouts[sourceIndex])
+      {
+        // All-blank code chunk has no glyph runs carrying CodeChunkAttribute; infer its target
+        // layout from the nearest sibling chunk of the same code block.
+        if let siblingIndex = other.layouts.indices.min(by: { lhs, rhs in
+          let lhsValid = other.layouts[lhs].codeChunk?.blockID == blockID
+          let rhsValid = other.layouts[rhs].codeChunk?.blockID == blockID
+          if lhsValid != rhsValid { return lhsValid }
+          return abs(lhs - sourceIndex) < abs(rhs - sourceIndex)
+        }),
+          let siblingChunk = other.layouts[siblingIndex].codeChunk,
+          siblingChunk.blockID == blockID,
+          let matchedSibling = layouts.firstIndex(where: { $0.codeChunk == siblingChunk })
+        {
+          let inferred = matchedSibling + (sourceIndex - siblingIndex)
+          guard layouts.indices.contains(inferred),
+            Self.codeBlockID(of: layouts[inferred]) == blockID
+          else { return nil }
+          targetLayout = inferred
+        } else if layouts.indices.contains(sourceIndex),
+          Self.codeBlockID(of: layouts[sourceIndex]) == blockID
+        {
+          targetLayout = sourceIndex
+        } else {
+          return nil
+        }
+      } else {
+        targetLayout = sourceIndex
+      }
+      return self.position(
+        at: targetLayout,
         localCharacterIndex: other.localCharacterIndex(at: position)
       )
     }

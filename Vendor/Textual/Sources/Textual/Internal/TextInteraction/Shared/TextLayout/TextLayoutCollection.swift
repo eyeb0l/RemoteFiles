@@ -42,9 +42,12 @@
     var origin: CGPoint { get }
     var bounds: CGRect { get }
     var lines: [any TextLine] { get }
+    var codeChunk: CodeChunkAttribute? { get }
   }
 
   extension TextLayout {
+    var codeChunk: CodeChunkAttribute? { nil }
+
     var frame: CGRect {
       bounds.offsetBy(dx: origin.x, dy: origin.y)
     }

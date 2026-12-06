@@ -31,27 +31,37 @@ struct TextFragment<Content: AttributedStringProtocol>: View {
   @State private var builders = Builders()
 
   private let content: Content
+  private let codeChunk: CodeChunkAttribute?
 
-  init(_ content: Content) {
+  init(_ content: Content, codeChunk: CodeChunkAttribute? = nil) {
     self.content = content
+    self.codeChunk = codeChunk
   }
 
   var body: some View {
     // The builder is made here rather than after a first, empty layout.
     let builder = builders.builder(for: content, environment: textEnvironment)
-    let attachments = content.attachments()
+    let attachments = builder.attachments
     let readiness = overflowReadinessTracking
       ? OverflowContentReadiness(ready: true) : OverflowContentReadiness()
-    builder.text
-      .customAttribute(TextFragmentAttribute())
+    let baseText =
+      if let codeChunk {
+        builder.text
+          .customAttribute(TextFragmentAttribute())
+          .customAttribute(codeChunk)
+      } else {
+        builder.text
+          .customAttribute(TextFragmentAttribute())
+      }
+    baseText
       .transformPreference(OverflowContentReadyKey.self) { $0.merge(readiness) }
       .modifier(AttachmentSizing(isNeeded: !attachments.isEmpty) { size in
         builder.sizeChanged(size, environment: textEnvironment)
       })
       .modifier(TextSelectionBackground())
       .modifier(AttachmentOverlay(attachments: attachments))
-      .modifier(TextLinkInteraction(hasLinks: content.runs.contains { $0.link != nil }))
-      .modifier(NavigationTargetOverlay())
+      .modifier(TextLinkInteraction(hasLinks: builder.hasLinks))
+      .modifier(NavigationTargetOverlay(hasNavigationTarget: builder.hasNavigationTarget))
   }
 }
 
@@ -74,9 +84,43 @@ private struct AttachmentSizing: ViewModifier {
 struct TextFragmentAttribute: TextAttribute {
 }
 
+/// Tags a vertical line-chunk of a tall code block so copy/paste restores the logical newline
+/// between adjacent chunks of the same block.
+struct CodeChunkAttribute: TextAttribute, Equatable {
+  let blockID: Int
+  let chunkIndex: Int
+}
+
 extension Text.Layout {
   var isTextFragment: Bool {
-    first?.first?[TextFragmentAttribute.self] != nil
+    for line in self {
+      if let first = line.first {
+        return first[TextFragmentAttribute.self] != nil
+      }
+    }
+    #if TEXTUAL_ENABLE_TEXT_SELECTION
+      // An all-blank code chunk has empty lines with no glyph runs, so SwiftUI
+      // never attaches TextFragmentAttribute to a Run; recognize it via its
+      // line fragment's `.codeBlock` presentation intent.
+      if let attr = self.first?.lineFragment?.attributedString,
+        attr.length > 0,
+        let intent = attr.attribute(.textual.presentationIntent, at: 0, effectiveRange: nil)
+          as? PresentationIntent,
+        case .codeBlock = intent.components.first?.kind
+      {
+        return true
+      }
+    #endif
+    return false
+  }
+
+  var codeChunk: CodeChunkAttribute? {
+    for line in self {
+      if let first = line.first {
+        return first[CodeChunkAttribute.self]
+      }
+    }
+    return nil
   }
 }
 

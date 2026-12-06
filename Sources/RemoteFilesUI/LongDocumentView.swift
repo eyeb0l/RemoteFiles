@@ -46,6 +46,8 @@ struct LongDocumentView<Header: View, Piece: View>: View {
     @State private var spacingRevision = 0
     /// When the pieces around the screen last changed.
     @State private var stepped: CFTimeInterval = 0
+    /// Speculative off-main code pre-highlighting for upcoming pieces (cancelled on new target).
+    @State private var prehighlighter = LongDocumentPrehighlighter()
     @ScaledMetric(relativeTo: .body) private var fontSize: CGFloat = 17
 
     var body: some View {
@@ -70,8 +72,12 @@ struct LongDocumentView<Header: View, Piece: View>: View {
                 }
                 .background { LongDocumentBridge(keeper: keeper).accessibilityHidden(true) }
             }
-            // A piece is whole while it is shown, so its code and tables need no deferring of their own.
-            .textual.viewportOverflowRendering(in: "readerViewport", viewportHeight: viewportHeight)
+            // LongDocumentView manages piece-level mounting and unmounting across keptScreens, and
+            // tall code blocks virtualize their own line chunks against this viewport, so code-block
+            // Overflow containers stay mounted without 250 ms retire/remount churn (while tables
+            // continue retiring offscreen).
+            .textual.viewportOverflowRendering(in: "readerViewport", viewportHeight: viewportHeight,
+                                               retiresOffscreenCodeBlocks: false)
             .textual.structuredTextSelectionGroup(selections)
             .padding(20)
             // A wide iPad window keeps lines at a comfortable length.
@@ -100,7 +106,10 @@ struct LongDocumentView<Header: View, Piece: View>: View {
         // free between them for a finger arriving.
         .onChange(of: mounted) { _, _ in
             Task { @MainActor in
-                if resting || keeper.hasNearlyStopped, !keeper.isHolding, keeper.screenIsWithin(mounted) { try? await Task.sleep(for: .milliseconds(30)) }
+                if resting || keeper.hasNearlyStopped, !keeper.isHolding, keeper.screenIsWithin(mounted) {
+                    prehighlightNextRestPiece()
+                    try? await Task.sleep(for: .milliseconds(30))
+                }
                 refresh()
             }
         }
@@ -113,7 +122,17 @@ struct LongDocumentView<Header: View, Piece: View>: View {
         .onChange(of: navigation?.pendingRevealID) { _, id in
             if id != nil { keeper.letGo() }
         }
-        .onAppear { restore() }
+        .onAppear {
+            let parts = parts, pieces = pieces, prehighlighter = prehighlighter
+            keeper.onLandingPredicted = { [weak prehighlighter] indices in
+                prehighlighter?.prehighlight(indices: indices, in: parts, pieces: pieces)
+            }
+            restore()
+        }
+        .onDisappear {
+            keeper.onLandingPredicted = nil
+            prehighlighter.cancel()
+        }
     }
 
     /// The first piece, before the first layout says which are near.
@@ -186,6 +205,15 @@ struct LongDocumentView<Header: View, Piece: View>: View {
         Set(held).union(apart).union(kept).union(images).sorted().compactMap { parts.indices.contains($0) ? parts[$0] : nil }
     }
 
+    private func prehighlightNextRestPiece() {
+        let screen = max(viewportHeight, 400)
+        let next = keeper.wanted(holding: mounted, reach: screen * LongDocument.restScreens, keep: screen * LongDocument.keptScreens)
+        guard next != mounted else { return }
+        let added = next.filter { !mounted.contains($0) && pieces.indices.contains($0) && pieces[$0].codeBlocks > 0 }
+        guard !added.isEmpty else { return }
+        prehighlighter.prehighlight(indices: added, in: parts, pieces: pieces)
+    }
+
     private func restore() {
         guard !keeper.isHolding, navigation?.pendingRevealID == nil,
               let place = LongDocumentPlace.saved(position.overflowGeometry.snapshot, in: parts) else { return }
@@ -197,25 +225,85 @@ struct LongDocumentView<Header: View, Piece: View>: View {
         // A place being restored, or a result being revealed, isn't yet where the reader is.
         guard keeper.isAttached, !keeper.isHolding, navigation?.pendingRevealID == nil else { return }
         let y = keeper.scrolled
-        position.overflowGeometry.snapshot = y > 1 ? keeper.place().map(LongDocumentPlace.snapshot) : nil
+        position.overflowGeometry.snapshot = y > 1 ? keeper.place().map { LongDocumentPlace.snapshot($0, in: parts) } : nil
         if abs(position.rendered.y - y) >= 0.5 { position.rendered = CGPoint(x: 0, y: y) }
     }
 }
 
-/// A place in a long document as the reading history keeps it: a piece and how far through it.
+/// Owns the cancellable speculative off-main code pre-highlighting task separately from
+/// `LongDocumentKeeper` so landing callbacks never form a retain cycle back to the view state.
+@MainActor final class LongDocumentPrehighlighter {
+    private var task: Task<Void, Never>?
+
+    deinit { task?.cancel() }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
+
+    func prehighlight(indices: [Int], in parts: [MarkdownPart], pieces: [LongDocumentStack.Piece]) {
+        // Always cancel stale prefetch work even when the new target is prose-only or empty.
+        task?.cancel()
+        task = nil
+        let documents: [AttributedString] = indices.compactMap { index in
+            guard parts.indices.contains(index), pieces.indices.contains(index),
+                  pieces[index].codeBlocks > 0,
+                  case .text(let attributed) = parts[index].content else { return nil }
+            return attributed
+        }
+        guard !documents.isEmpty else { return }
+        task = Task.detached(priority: .utility) {
+            for document in documents {
+                guard !Task.isCancelled else { return }
+                await StructuredText.prehighlightCodeBlocks(in: document)
+            }
+        }
+    }
+}
+
+/// A place in a long document as the reading history keeps it: cut-independent stretch + character
+/// offset for text pieces, or image ordinal for images, with migration from legacy `"piece"` anchors.
 enum LongDocumentPlace {
     static let kind = LongDocument.placeKind
 
-    static func snapshot(_ place: LongDocumentLayout.Place) -> OverflowGeometryCache.Snapshot {
-        .init(kind: kind, ordinal: place.piece, character: 0, fraction: Double(place.fraction), viewportY: 0)
+    static func snapshot(_ place: LongDocumentLayout.Place, in parts: [MarkdownPart]) -> OverflowGeometryCache.Snapshot {
+        let clamped = min(1, max(0, Double(place.fraction)))
+        if parts.indices.contains(place.piece), let piece = parts[place.piece].piece {
+            let count = max(1, piece.characters)
+            let exact = Double(count) * clamped
+            let offset = min(count - 1, max(0, Int(exact.rounded(.down))))
+            let remainder = min(1, max(0, exact - Double(offset)))
+            return .init(kind: kind, ordinal: piece.stretch,
+                         character: piece.charactersBefore + offset,
+                         fraction: remainder, viewportY: 0)
+        }
+        if parts.indices.contains(place.piece) {
+            let imageOrdinal = parts[..<place.piece].reduce(0) { total, part in
+                if case .image = part.content { return total + 1 }
+                return total
+            }
+            return .init(kind: "image", ordinal: imageOrdinal, character: 0, fraction: clamped, viewportY: 0)
+        }
+        return .init(kind: LongDocument.legacyPlaceKind, ordinal: place.piece, character: 0, fraction: clamped, viewportY: 0)
     }
 
     static func saved(_ snapshot: OverflowGeometryCache.Snapshot?, in parts: [MarkdownPart]) -> LongDocumentLayout.Place? {
         guard let snapshot else { return nil }
         if snapshot.kind == kind {
-            // An image is a part too, and the top of the screen can be in one.
-            guard parts.indices.contains(snapshot.ordinal) else { return nil }
-            return .init(piece: snapshot.ordinal, fraction: CGFloat(snapshot.fraction))
+            let candidates = parts.filter { $0.piece?.stretch == snapshot.ordinal }
+            guard let part = candidates.last(where: { ($0.piece?.charactersBefore ?? 0) <= snapshot.character }) ?? candidates.first,
+                  let piece = part.piece else { return nil }
+            let within = (Double(snapshot.character - piece.charactersBefore) + snapshot.fraction) / Double(max(1, piece.characters))
+            return .init(piece: part.id, fraction: CGFloat(min(1, max(0, within))))
+        }
+        if snapshot.kind == "image" {
+            let images = parts.filter { if case .image = $0.content { return true }; return false }
+            guard images.indices.contains(snapshot.ordinal) else { return nil }
+            return .init(piece: images[snapshot.ordinal].id, fraction: CGFloat(min(1, max(0, snapshot.fraction))))
+        }
+        if snapshot.kind == LongDocument.legacyPlaceKind {
+            return LongDocument.legacyPlace(forLegacyPart: snapshot.ordinal, fraction: snapshot.fraction, in: parts)
         }
         // A place saved when the document was laid out at once: so many characters into one of the
         // stretches of text between its images. The piece that now holds them is near enough.
@@ -264,10 +352,20 @@ struct LongDocumentStack: Layout {
         var isImage: Bool
         var blocks: Int
         var cost: Int
+        var aheadWeight: Int
         var length: Int
+        var codeBlocks: Int
+        var codeLines: Int
+        var proseLength: Int
         init(_ part: MarkdownPart) {
             if case .image = part.content { isImage = true } else { isImage = false }
-            blocks = part.piece?.blocks ?? 1; cost = part.piece?.cost ?? 1; length = part.piece?.length ?? 0
+            blocks = part.piece?.blocks ?? 1
+            cost = part.piece?.cost ?? 1
+            length = part.piece?.length ?? 0
+            codeBlocks = part.piece?.codeBlocks ?? 0
+            codeLines = part.piece?.codeLines ?? 0
+            proseLength = part.piece?.proseLength ?? length
+            aheadWeight = LongDocument.aheadWeight(cost: cost, codeLines: codeLines)
         }
     }
     struct IndexKey: LayoutValueKey { static let defaultValue = -1 }
@@ -355,7 +453,9 @@ struct LongDocumentStack: Layout {
         /// Changes whenever anything else here does.
         var generation: Int
         func height(_ index: Int, _ piece: LongDocumentStack.Piece) -> CGFloat {
-            measured[index] ?? estimate.height(blocks: piece.blocks, characters: piece.length)
+            measured[index] ?? estimate.height(blocks: piece.blocks, characters: piece.length,
+                                               codeBlocks: piece.codeBlocks, codeLines: piece.codeLines,
+                                               proseCharacters: piece.proseLength)
         }
     }
     private struct Hold {
@@ -375,6 +475,10 @@ struct LongDocumentStack: Layout {
     private var shown: Set<Int> = []
     private var correction: CGFloat = 1
     private var costs: [Int] = []
+    private var aheadWeights: [Int] = []
+    /// Called when a flick's landing zone is known so off-main code highlighting can warm it
+    /// during the wait before landing pieces mount.
+    var onLandingPredicted: (([Int]) -> Void)?
     private weak var scroll: UIScrollView?
     private weak var bridge: UIView?
     /// A move of the scroll position owed for a layout not yet on screen.
@@ -400,8 +504,9 @@ struct LongDocumentStack: Layout {
     private var watch: NSKeyValueObservation?
     /// When the finger last left a scroll to go where it was going.
     private var launched: CFTimeInterval = 0
-    /// Where the scroll position last was, and when it last changed.
+    /// Where the scroll position last was, when it last changed, and its observed offset speed (pt/s).
     private var moved: (y: CGFloat, at: CFTimeInterval) = (0, 0)
+    private var observedSpeed: CGFloat = 0
 
     var isAttached: Bool { scroll != nil }
     var isHolding: Bool { activeHold != nil }
@@ -453,7 +558,10 @@ struct LongDocumentStack: Layout {
             if correction != was { generation += 1 }
         }
         layout = new; self.fontSize = fontSize
-        if costs.count != pieces.count { costs = pieces.map(\.cost) }
+        if costs.count != pieces.count {
+            costs = pieces.map(\.cost)
+            aheadWeights = pieces.map(\.aheadWeight)
+        }
         guard new != old, let current = top else { return }
         if reflowed, activeHold == nil, !old.isEmpty, current > 1, let place = old.place(at: current) {
             // A turned device or a new text size moves everything; the place read is held until
@@ -487,7 +595,10 @@ struct LongDocumentStack: Layout {
     private func calibrate(_ estimate: LongDocumentEstimate, pieces: [LongDocumentStack.Piece]) {
         var heights: CGFloat = 0, estimates: CGFloat = 0, count = 0
         for (index, height) in measured where !shown.contains(index) && index < pieces.count {
-            heights += height; estimates += estimate.height(blocks: pieces[index].blocks, characters: pieces[index].length)
+            heights += height
+            estimates += estimate.height(blocks: pieces[index].blocks, characters: pieces[index].length,
+                                         codeBlocks: pieces[index].codeBlocks, codeLines: pieces[index].codeLines,
+                                         proseCharacters: pieces[index].proseLength)
             count += 1
         }
         guard count >= 4, estimates > 0, heights > 0 else { return }
@@ -522,7 +633,12 @@ struct LongDocumentStack: Layout {
     }
 
     private func positionChanged() {
-        if let y = scroll?.contentOffset.y, y != moved.y { moved = (y, CACurrentMediaTime()) }
+        if let y = scroll?.contentOffset.y, y != moved.y {
+            let now = CACurrentMediaTime()
+            let dt = now - moved.at
+            observedSpeed = (moved.at > 0 && dt > 0.001 && dt < 0.1) ? abs(y - moved.y) / CGFloat(dt) : 0
+            moved = (y, now)
+        }
         sketchMissing()
     }
 
@@ -583,8 +699,19 @@ struct LongDocumentStack: Layout {
     /// will then be scrolled from its top.
     func willStop(at offset: CGFloat) {
         guard let scroll, let bridge, bridge.window != nil else { landing = nil; return }
-        landing = offset - bridge.convert(CGPoint.zero, to: scroll).y + pending
+        let target = offset - bridge.convert(CGPoint.zero, to: scroll).y + pending
+        landing = target
         launched = CACurrentMediaTime()
+        if !layout.isEmpty, let currentTop = top, let onLandingPredicted {
+            let stop = layout.pieces(from: target, to: target + height)
+            let zone = layout.landing(from: currentTop, at: target, viewport: height)
+            // Prioritize the stopping screen first, then approach pieces, bounded to a few pieces.
+            var ordered: [Int] = []
+            for index in stop where !shown.contains(index) { ordered.append(index) }
+            for index in zone where !stop.contains(index) && !shown.contains(index) { ordered.append(index) }
+            // Always notify so stale code prefetch cancels even on prose-only or already-shown landings.
+            onLandingPredicted(Array(ordered.prefix(6)))
+        }
     }
 
     func forgetLanding() { landing = nil }
@@ -593,7 +720,7 @@ struct LongDocumentStack: Layout {
 
     private var touched: CFTimeInterval = 0
     /// Where the scroll it caught was going no longer says where this one will stop.
-    func fingerCame() { touched = CACurrentMediaTime(); landing = nil }
+    func fingerCame() { touched = CACurrentMediaTime(); landing = nil; observedSpeed = 0; onLandingPredicted?([]) }
     var fingerHasJustCome: Bool { CACurrentMediaTime() - touched < 0.15 }
 
     /// A finger come down where a flick has carried the screen past everything built. It is more
@@ -608,7 +735,9 @@ struct LongDocumentStack: Layout {
         let now = CACurrentMediaTime()
         if now - touched < 0.08 { return true }
         guard now - moved.at < 0.05 else { return false }
-        return (fingerSpeedForTests ?? abs(scroll.panGestureRecognizer.velocity(in: scroll).y)) >= 2_000
+        // Scrollbar thumb scrubbing drives contentOffset without updating panGestureRecognizer velocity.
+        let speed = fingerSpeedForTests ?? max(abs(scroll.panGestureRecognizer.velocity(in: scroll).y), observedSpeed)
+        return speed >= 2_000
     }
 
     /// Whether a scroll is in flight to a known place.
@@ -635,7 +764,7 @@ struct LongDocumentStack: Layout {
         // still far from its stop a third of a second on, unless it had no distance to go.
         let ripe = CACurrentMediaTime() - launched >= 0.35 || abs(flight.landing - flight.top) <= height * 4.5
         return layout.ahead(of: held, apart: current, zone: zone, stop: stop, blind: ripe && !visible.contains(where: shown.contains),
-                            batch: LongDocument.aheadCost) { $0 < costs.count ? costs[$0] : 1 }
+                            batch: LongDocument.aheadCost) { $0 < aheadWeights.count ? aheadWeights[$0] : 1 }
     }
 
     /// The pieces around the screen and those built `apart`, once the scroll is near where it stops.

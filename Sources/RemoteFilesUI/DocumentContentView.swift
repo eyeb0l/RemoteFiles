@@ -68,6 +68,7 @@ public struct DocumentContentView: View {
         #if os(iOS)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             position.overflowGeometry.clearLayoutCache()
+            StructuredText.clearCodeHighlightCache()
         }
         #endif
         .confirmingExternalLink($linkToConfirm)

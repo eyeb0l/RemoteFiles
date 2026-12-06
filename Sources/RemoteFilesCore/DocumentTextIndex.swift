@@ -84,14 +84,10 @@ public struct DocumentTextIndex: Sendable {
             let string = String(value.characters)
             var piece: MarkdownPart.Piece?
             if divided {
-                var blocks = 0, cost = 0, last: Int?, first = true
-                for run in value.runs {
-                    let components = run.presentationIntent?.components ?? []
-                    let leaf = components.first?.identity
-                    if first || leaf != last { blocks += 1; cost += LongDocument.cost(of: components) }
-                    first = false; last = leaf
-                }
-                piece = .init(blocks: blocks, cost: cost, length: string.utf16.count, continuesListBefore: after?.insideList ?? false,
+                let metrics = LongDocument.measure(value)
+                piece = .init(blocks: metrics.blocks, cost: metrics.cost, length: string.utf16.count,
+                              codeBlocks: metrics.codeBlocks, codeLines: metrics.codeLines, proseLength: metrics.proseLength,
+                              continuesListBefore: after?.insideList ?? false,
                               continuesListAfter: before?.insideList ?? false, stretch: stretch,
                               charactersBefore: charactersBefore, characters: string.count)
                 charactersBefore += string.count

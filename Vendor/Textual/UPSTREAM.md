@@ -185,3 +185,34 @@ upstream package when an equivalent verified fix is available.
   Together these took the main-thread time to build eight paragraphs from about 40 ms to about
   29 ms, and stopped it growing with the number of paragraphs already built (48 to 54 ms with
   twice as many, now 29 to 33 ms); figures and method in `../../docs/READER_PERFORMANCE.md`.
+- `TextBuilder.swift`, `TextFragment.swift`, `NavigationTarget.swift`: consecutive runs with no
+  attachment, link or navigation target coalesce into a single `Text(AttributedString)` instead
+  of concatenating one `Text` per run (which built a >500-deep `ConcatenatedTextStorage` chain
+  for syntax-highlighted code); multiple segments join as a balanced binary tree. Attachment, link,
+  and navigation-target presence are scanned once per builder. `NavigationTargetOverlay` attaches
+  `overlayPreferenceValue(Text.LayoutKey.self)` only on fragments carrying a navigation target
+  (matching `TextLinkInteraction`'s `hasLinks` gating). `Text.Layout.isTextFragment` inspects the first
+  non-empty line (and falls back to the line fragment's `.codeBlock` presentation intent for
+  all-blank chunks) so fragments starting on or consisting solely of blank lines are not dropped
+  from `LiveTextLayoutCollection`.
+- `CodeTokenizer.swift`, `CodeBlock.swift`, `HighlightedTextFragment.swift`, `Overflow.swift`,
+  `TextSelectionInteraction.swift`, `TextLayoutCollection.swift`, `LiveTextLayoutCollection.swift`,
+  `TextLayoutCollection+AttributedStringAccess.swift`, `TextLayoutCollection+Positioning.swift`:
+  plain fences, unknown or empty Prism grammars (`plain`, `plaintext`, `text`, `txt`), oversized
+  inputs and single lines over 4 KiB skip Prism tokenization and follow-up highlight frames (short
+  blocks render synchronously on frame 1; tall chunked blocks resolve their visible slice on initial
+  `onGeometryChange`). Supported languages drop the wasted intermediate plain-token build, highlight
+  off the main thread in one pass with pre-resolved theme containers and merged unstyled spans, and
+  keep approximate byte- and count-bounded thread-safe LRU token and highlight caches
+  (`StructuredText.prehighlightCodeBlocks` and `StructuredText.clearCodeHighlightCache`). Tall
+  code blocks (>36 lines) in horizontal-scroll viewports virtualize into ~24-line `TextFragment`
+  chunks inside the same `Overflow` container with hidden UTF-16 and display-column widest-line
+  keepers, exact newline joining and offset accounting across chunk boundaries, `CodeChunkAttribute`
+  selection reconciliation as offscreen chunks mount, and all-chunk retention scoped to that code
+  block's local `TextSelectionModel` or assistive technologies. `viewportOverflowRendering` accepts
+  `retiresOffscreenCodeBlocks: false` (scoped to `CodeBlock` via `overflowIsCodeBlock`, leaving
+  table retirement unchanged) for divided documents whose outer window already manages piece lifetime.
+- `BlockVStack.swift`: before `BlockSpacingKey` preferences arrive on frame 1, `BlockVStackLayout.makeCache`
+  returns a default 12 pt gap instead of querying `subview.spacing.distance(...)`, avoiding an extra
+  CoreText typeset pass on every block for spacing that is immediately replaced on the next update
+  (and `.onAppear` unlocks the fallback for styles that emit no `BlockSpacingKey` change).

@@ -312,6 +312,111 @@ when listings are built where a flick lands: the driver's flicks don't carry far
 the text, so only a hand shows it, and a hand is what Instruments lost. VoiceOver through a long
 document.
 
+### Follow-up: code listings as cheap as prose (6 December 2026)
+
+**What was wrong.** A 1 ms `sample` profile of a Release build (`ENABLE_TESTABILITY=YES`) on the
+iPhone 18 Pro simulator (iOS 27.2) jumping through 60- to 140-line Swift listings isolated five
+compounding causes:
+
+1. **Monolithic ARGB backing stores rasterized on the main thread (52% of baseline main-thread CPU).**
+   A 140-line `SwiftUI.Text` (~2,200 pt tall, ~6,600 px at 3×) inside `Overflow` allocates one
+   synchronous `CGDrawingLayer` backing store in `CABackingStoreUpdate_`. Plain monochrome text uses
+   an 8-bit `A8` mask (~7 MiB), while syntax-highlighted colors force 32-bit `ARGB` (~27–30 MiB per
+   listing, 4× memory and bandwidth), rasterizing all 140 lines even when only ~35 are visible.
+2. **Two to three full builds per listing (13% of baseline CPU, plus a second full rasterization).**
+   `HighlightedTextFragment` mounted plain text on frame 1, then `.task` set `tokens = [plain]`
+   before awaiting Prism (triggering a wasted second build on every fence, even unlabelled or unknown
+   ones), then published Prism tokens to run token-by-token `AttributedString.append` (`replaceSubrange`)
+   on `@MainActor`.
+3. **Deep `ConcatenatedTextStorage` recursion (~18% of baseline CPU).** `TextBuilder` mapped every
+   syntax run into a separate `Text(AttributedString(slice))` and reduced with `+`, producing a
+   >500-frame recursive `ConcatenatedTextStorage.resolve` chain (truncating `sample`'s stack walker).
+4. **Oversized code pieces, underestimated heights, and `Overflow` retirement churn.** `LongDocument.plan`
+   cut only by block count (packing up to 8 listings / ~800 lines into one piece in pure-listing
+   documents) and estimated height from character wrap without counting hard newlines. Meanwhile
+   `LongDocumentView` passed `viewportOverflowRendering`, leaving `Overflow`'s 250 ms offscreen
+   retirement active so code blocks in prebuilt `restScreens` pieces were built, retired 250 ms
+   later, and rebuilt from scratch on scroll.
+5. **Extra CoreText typeset pass on frame 1 (`BlockVStack`).** Before `BlockSpacingKey` preferences
+   arrived on frame 1, `BlockVStackLayout.makeCache` fell back to `subview.spacing.distance(...)`,
+   forcing CoreText to typeset every block (85 of 188 layout samples after fixing 1–4) for spacing
+   replaced on the next update.
+
+**What changed.**
+- **Textual `TextBuilder` / `TextFragment` / `NavigationTarget`:** coalesce runs without attachments,
+  links or navigation targets into a single `Text(AttributedString)` (balanced binary tree when
+  multiple segments exist); compute attachment, link, and navigation-target flags once per builder;
+  attach `NavigationTargetOverlay`'s `Text.LayoutKey` preference reader only on fragments that
+  carry a target (matching `TextLinkInteraction`'s `hasLinks` gating); scan the first non-empty
+  line (plus `.codeBlock` intent fallback for all-blank chunks) in `Text.Layout.isTextFragment`.
+- **Textual `CodeTokenizer` / `HighlightedTextFragment`:** skip Prism tokenization and follow-up
+  highlight frames for plain, unknown, and empty Prism grammars (`plain`, `plaintext`, `text`,
+  `txt`) and lines over 4 KiB; single off-main highlight pass with pre-resolved theme containers and
+  merged unstyled spans; approximate byte- and count-bounded thread-safe LRU token (2 MiB / 256
+  entries) and highlight (4 MiB / 128 entries) caches cleared on memory warnings; prioritized
+  off-main pre-highlighting from `LongDocumentView` during flick-landing waits and rest pauses that
+  abandons between blocks (and inside `CodeTokenizer` before invoking JS) on visible demand.
+- **Viewport-virtualized line chunks inside `Overflow`:** tall code blocks (>36 lines) in
+  horizontal-scroll viewports slice along logical `\n` boundaries into ~24-line `TextFragment`
+  chunks inside the same `Overflow` container (folding blank runs so chunks stay anchored to
+  visible text), mounting only chunks within ±0.5 screen of the viewport (resolved on initial
+  `onGeometryChange`) while keeping hidden UTF-16 and display-column widest-line keepers, exact
+  newline restoration and offset accounting across chunk boundaries (`CodeChunkAttribute`),
+  chunk-aware selection reconciliation, Find-target pinning (including boundary `\n`), and
+  all-chunk retention scoped to that code block's local `TextSelectionModel` or assistive
+  technologies. `LongDocumentView` passes `retiresOffscreenCodeBlocks: false` to stop 250 ms
+  code-block retirement churn while keeping offscreen table retirement enabled.
+- **`LongDocument` planning, estimates & reading-position compatibility:** preserve structural
+  `cost(of:)`, `dividedAbove`, and `maximumPieceCost` unchanged; add a soft 60-code-line piece cut
+  inside already-divided documents, code-line-weighted `ahead` batching, and separate unwrapped
+  code-line height estimation. Save cut-independent `"piece-v2"` anchors (stretch + character offset
+  + sub-character fraction) and `"image"` anchors going forward, while translating legacy `"piece"`
+  snapshots saved before code-line cuts onto the new pieces.
+- **Textual `BlockVStack`:** use a 12 pt gap on frame 1 until `BlockSpacingKey` preferences report
+  (or `.onAppear` unlocks the fallback for styles with default spacing).
+
+**Before and after (Release simulator, iPhone 18 Pro, iOS 27.2, main run-loop turns ≥ 8 ms).**
+Measured with a temporary Release simulator benchmark harness (not kept in the checked-in suite)
+across four cold disjoint jumps (25%, 55%, 80%, 40%), one warm return (25%), and one 4-screen
+scroll within `restScreens`, with unique listings per block. Cold-jump peaks fell 4–14× and
+rest-piece turns matched prose (8.7–12.4 ms vs 8.0–12.6 ms), while pure-Swift within-rest turns
+(41 ms vs 26 ms) and footprint (113–118 MiB vs 82–87 MiB) remained modestly above prose due to
+syntax coloring and per-listing horizontal scroll containers.
+
+| Fixture | Baseline cold jump peaks / over-16 ms | After cold jump peaks / over-16 ms | Baseline `WITHIN_REST` | After `WITHIN_REST` | Baseline mem | After mem (standalone run) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `prose-900k` | 32–519 ms / 77–1,049 ms | 25–131 ms / 25–162 ms | 339 ms / 793 ms | 26 ms / 26 ms | 85–90 MiB | 82–87 MiB |
+| `plain-mixed-1200b` | 47–138 ms / 144–335 ms | 16–31 ms / 0–41 ms | 107 ms / 290 ms | 33 ms / 33 ms | 77–79 MiB | 80–82 MiB |
+| `unknown-mixed-1200b` | 64–223 ms / 143–413 ms | 17–73 ms / 17–166 ms | 234 ms / 340 ms | 30 ms / 30 ms | 77–79 MiB | 85–86 MiB |
+| `swift-mixed-1200b` | 85–371 ms / 360–1,275 ms | 33–81 ms / 74–205 ms | 384 ms / 944 ms | 43 ms / 43 ms | 116–164 MiB | 95–100 MiB |
+| `swift-pure-1050b` | 290–1,131 ms / 1,006–2,062 ms | 42–80 ms / 82–179 ms | — | 41 ms / 41 ms | 349–438 MiB | 113–118 MiB |
+
+In the 1 ms `sample` profile of `swift-mixed-1200b`, `ConcatenatedTextStorage` dropped from >500-frame
+recursion to 0 samples, `AsyncHighlightedCodeFragment` from 62 to 3 samples, `ripc_DrawGlyphs` from
+80 to 44 samples, peak process footprint from 229.6 MiB to 117.7 MiB, and rest-piece turns fell to
+8.7–12.4 ms (matching prose's 8.0–12.6 ms).
+
+**On the phone (iPhone 17 Pro, Release, hand-flung, 6 December 2026).** Measured in a Release trial
+build of `RemoteFiles` flung by hand across three built-in fixtures, logging main run-loop turns
+(≥ 10 ms), per-frame scroll deltas, screen coverage (text + sketch lines), and `phys_footprint` to
+an in-memory buffer flushed only at rest:
+
+| Fixture (iPhone 17 Pro, Release, hand-flung) | Flicks | Landing turns (`0.25–1.2 s`) median / max | Max coasting turn (≥ 40 ms) | Coasting frame `dt` (p50 / p95 / p99 / max) | Min coverage | `phys_footprint` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous build (listings, 5 December) | — | 41 + 71 ms (successive frames) | 71 ms | — | — | — |
+| `swift-mixed-1200b` (40,825 Swift lines, 0–48 s flinging) | 63 | 12.2 / 31.0 ms | 35.0 ms (0) | 12.4 / 13.0 / 16.9 / 32.7 ms | 96.6% (0 < 90%) | 45–123 MiB |
+| `swift-pure-1050b` (107,389 Swift lines) | 24 | 11.7 / 36.5 ms | 36.5 ms (0) | 12.4 / 13.0 / 16.7 / 20.8 ms | 97.4% (0 < 90%) | 79–151 MiB |
+| `prose` (~1.8 MiB, same build and hand) | 20 | 26.6 / 32.5 ms | 32.5 ms (0) | 12.5 / 13.1 / 16.7 / 26.2 ms | 93.3% (0 < 90%) | 95–138 MiB |
+
+The double-frame 40–70 ms landings did not recur: across 87 code-listing flicks, zero coasting turns
+reached 40 ms, the largest consecutive coasting turn pair was 27.5 ms + 10.6 ms (54 ms apart), and
+scrolling felt smooth with horizontal scroll and selection working as expected. The trace also
+surfaced a separate stall during fast scrollbar-thumb scrubbing (40–193 ms turns when dragging the
+scrubber across 500k pt, because UIKit's scrubber leaves `panGestureRecognizer.velocity == 0` and
+bypassed `fingerMayFlickOn`); `LongDocumentKeeper` now checks `max(panVelocity, observedOffsetSpeed)`
+so fast scrubbing holds off text builds like a fast flick until the thumb slows or pauses. Physical
+iPad Pro flinging and VoiceOver through chunked listings remain to be checked on hardware.
+
 ## Markdown preparation: one parse (14 November 2026)
 
 Measured on a MacBook Air (M3, 8 cores, 16 GB) with macOS 27.2.1 and Xcode 27.2, in a release

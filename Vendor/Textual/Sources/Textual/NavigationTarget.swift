@@ -56,32 +56,37 @@ struct NavigationTargetAttribute: TextAttribute {
 }
 
 struct NavigationTargetOverlay: ViewModifier {
+  let hasNavigationTarget: Bool
   @Environment(\.navigationRevealID) private var id
   @Environment(\.navigationRevealCoordinator) private var coordinator
   @Environment(\.navigationRevealGeometryReady) private var ready
   @Environment(\.overflowViewport) private var viewport
   func body(content: Content) -> some View {
     #if os(iOS)
-    content.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
-      if let id, let coordinator, ready, coordinator.isPending(id) {
-        GeometryReader { geometry in
-          if let target = layouts.compactMap({ anchored -> CGRect? in
-            for line in anchored.layout {
-              if let run = line.first(where: { $0[NavigationTargetAttribute.self]?.id == id }) {
-                let origin = geometry[anchored.origin]
-                var rect = run.typographicBounds.rect.offsetBy(dx: origin.x, dy: origin.y)
-                // A newline/caret run can have real line geometry but no width.
-                rect.size.width = max(1, rect.width)
-                return rect
+    if hasNavigationTarget {
+      content.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
+        if let id, let coordinator, ready, coordinator.isPending(id) {
+          GeometryReader { geometry in
+            if let target = layouts.compactMap({ anchored -> CGRect? in
+              for line in anchored.layout {
+                if let run = line.first(where: { $0[NavigationTargetAttribute.self]?.id == id }) {
+                  let origin = geometry[anchored.origin]
+                  var rect = run.typographicBounds.rect.offsetBy(dx: origin.x, dy: origin.y)
+                  // A newline/caret run can have real line geometry but no width.
+                  rect.size.width = max(1, rect.width)
+                  return rect
+                }
               }
+              return nil
+            }).first {
+              NavigationRevealBridge(id: id, rect: target, coordinator: coordinator,
+                                     geometryCache: viewport?.cache, stageOnly: false)
             }
-            return nil
-          }).first {
-            NavigationRevealBridge(id: id, rect: target, coordinator: coordinator,
-                                   geometryCache: viewport?.cache, stageOnly: false)
-          }
-        }.allowsHitTesting(false)
+          }.allowsHitTesting(false)
+        }
       }
+    } else {
+      content
     }
     #else
     content

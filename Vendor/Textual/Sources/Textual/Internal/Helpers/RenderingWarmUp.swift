@@ -67,6 +67,7 @@ enum RenderingWarmUp {
       StructuredText.Table.self,
       StructuredText.TableCell.self,
       TextFragment<AttributedString>.self,
+      TextFragment<AttributedSubstring>.self,
       WithInlineStyle<TextFragment<AttributedString>>.self,
       HighlightedTextFragment.self,
       AttachmentView.self,

@@ -263,6 +263,11 @@ public struct MarkdownPart: Identifiable, Sendable {
         public let cost: Int
         /// UTF-16 units of rendered text, for estimating the piece's height.
         public let length: Int
+        /// Fenced code blocks in this piece, their displayed lines, and the UTF-16 length of
+        /// non-code text, so height estimates do not treat unwrapped short lines of code as prose.
+        public let codeBlocks: Int
+        public let codeLines: Int
+        public let proseLength: Int
         /// The piece begins, or ends, between two items of one list.
         public let continuesListBefore: Bool
         public var continuesListAfter: Bool
