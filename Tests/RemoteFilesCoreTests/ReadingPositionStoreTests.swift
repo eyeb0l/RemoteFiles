@@ -66,6 +66,21 @@ final class ReadingPositionStoreTests: XCTestCase {
         XCTAssertNil(invalid)
     }
 
+    func testAPlaceInALongDocumentRoundTrips() async throws {
+        // The store keeps only the kinds of anchor it knows; one it didn't know lost the whole place.
+        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let id = UUID(), store = ReadingPositionStore(fileURL: url)
+        var value = position("long", y: 300_000)
+        value.renderedAnchor = .init(kind: LongDocument.placeKind, ordinal: 311, fraction: 0.4)
+        try await store.save(value, connectionID: id, path: "/long.md")
+        let restored = await ReadingPositionStore(fileURL: url).restore(connectionID: id, path: "/long.md", revision: value.revision)
+        XCTAssertEqual(restored, value)
+        value.renderedAnchor?.fraction = 1.5
+        try await store.save(value, connectionID: id, path: "/invalid.md")
+        let invalid = await store.restore(connectionID: id, path: "/invalid.md", revision: value.revision)
+        XCTAssertNil(invalid)
+    }
+
     func testHTMLAnchorsRoundTripWithoutDocumentContents() async throws {
         let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let id = UUID(), store = ReadingPositionStore(fileURL: url)

@@ -1905,6 +1905,302 @@ final class RemoteFilesUITests: XCTestCase {
 }
 
 // Explicitly opted-in hardware acceptance; never changes saved connections in ordinary runs.
+/// Renaming, moving, deleting and editing in Demo, whose sample server keeps changes for one run of the app.
+@MainActor
+final class FileManagementUITests: XCTestCase {
+    private func launch(_ arguments: [String] = ["--demo"]) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication.underTest(); app.launchArguments = arguments; app.launch()
+        let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
+        XCTAssertTrue(projects.waitForExistence(timeout: 20), app.debugDescription); projects.tap()
+        XCTAssertTrue(row("Example.swift", in: app).waitForExistence(timeout: 15), app.debugDescription)
+        return app
+    }
+    private func row(_ name: String, in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name + ",")).firstMatch
+    }
+    /// Opens the sample source file's editor. Unsaved changes an earlier run left on the device are
+    /// discarded unless `restoring`, so that each journey starts from the file itself.
+    @discardableResult private func edit(in app: XCUIApplication, restoring: Bool = false) -> XCUIElement {
+        let edit = app.buttons["reader-edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 15), app.debugDescription); edit.tap()
+        let text = app.textViews["document-editor-text"]
+        let restore = app.alerts["Restore unsaved changes?"]
+        if restoring {
+            XCTAssertTrue(restore.waitForExistence(timeout: 10), app.debugDescription)
+            restore.buttons["Restore"].firstMatch.tap()
+        } else if !text.waitForExistence(timeout: 3), restore.exists {
+            restore.buttons["Discard"].firstMatch.tap()
+        }
+        XCTAssertTrue(text.waitForExistence(timeout: 10), app.debugDescription)
+        return text
+    }
+    /// A row's menu, opened where the row is on screen. Rows used here are in the folder's first screenful.
+    private func choose(_ action: String, for name: String, in app: XCUIApplication) {
+        let target = row(name, in: app)
+        XCTAssertTrue(target.waitForExistence(timeout: 10), app.debugDescription)
+        target.press(forDuration: 1.0)
+        let item = app.buttons[action]
+        XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription); item.tap()
+    }
+
+    func testEditingATextFileSavesItAndTheReaderShowsWhatWasSaved() throws {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        let text = edit(in: app)
+        let save = app.buttons["editor-save"]
+        XCTAssertFalse(save.isEnabled, "nothing to save before anything is typed")
+        text.tap()
+        text.typeText("// edited in the app ")
+        XCTAssertTrue(save.isEnabled)
+        XCTAssertTrue(app.staticTexts["Edited"].waitForExistence(timeout: 5), app.debugDescription)
+
+        // Leaving with unsaved changes asks first, and turning the question away changes nothing.
+        app.buttons["editor-close"].tap()
+        XCTAssertTrue(app.buttons["Discard Changes"].waitForExistence(timeout: 5), app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).tap()
+        XCTAssertTrue(app.buttons["Discard Changes"].waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue((text.value as? String)?.contains("// edited in the app") == true)
+
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Saved"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(save.isEnabled)
+        // Nothing unsaved now, so Close closes.
+        app.buttons["editor-close"].tap()
+        XCTAssertTrue(text.waitForNonExistence(timeout: 10), app.debugDescription)
+        let source = app.textViews["Bounded source text"].firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 10), app.debugDescription)
+        let shown = expectation(for: NSPredicate(format: "value CONTAINS %@", "// edited in the app"), evaluatedWith: source)
+        wait(for: [shown], timeout: 10)
+        // And the folder shows the file as it is now.
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(row("Example.swift", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(row("Example.swift", in: app).label.contains("473 bytes"), row("Example.swift", in: app).label)
+    }
+
+    /// ⇧⌘E opens the editor from the reader, and ⌘S saves whether the text has the keyboard or not.
+    /// ⇧⌘E is the first chord after launch, and SpringBoard registers neither, so both reach the app.
+    /// Plain ⌘E is the system's Use Selection for Find, which UIKit keeps from the app's own commands.
+    func testAHardwareKeyboardOpensTheEditorAndSavesWithAndWithoutTheTextHavingTheKeyboard() throws {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        XCTAssertTrue(app.buttons["reader-edit"].waitForExistence(timeout: 15), app.debugDescription)
+        app.typeKey("e", modifierFlags: [.command, .shift])
+        let text = app.textViews["document-editor-text"], restore = app.alerts["Restore unsaved changes?"]
+        if !text.waitForExistence(timeout: 5), restore.exists { restore.buttons["Discard"].firstMatch.tap() }
+        XCTAssertTrue(text.waitForExistence(timeout: 10), "⇧⌘E opens the editor: " + app.debugDescription)
+
+        let save = app.buttons["editor-save"]
+        text.tap()
+        text.typeText("// one ")
+        XCTAssertTrue(app.staticTexts["Edited"].waitForExistence(timeout: 5), app.debugDescription)
+        app.typeKey("s", modifierFlags: .command)
+        XCTAssertTrue(app.staticTexts["Saved"].waitForExistence(timeout: 10), "⌘S saves while typing: " + app.debugDescription)
+        XCTAssertFalse(save.isEnabled)
+
+        text.typeText("// two ")
+        XCTAssertTrue(app.staticTexts["Edited"].waitForExistence(timeout: 5), app.debugDescription)
+        let hide = app.buttons["Hide Keyboard"]
+        XCTAssertTrue(hide.waitForExistence(timeout: 5), app.debugDescription); hide.tap()
+        app.typeKey("s", modifierFlags: .command)
+        XCTAssertTrue(app.staticTexts["Saved"].waitForExistence(timeout: 10), "⌘S saves with the keyboard put away: " + app.debugDescription)
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertTrue((text.value as? String)?.contains("// one // two") == true, text.value as? String ?? "no text")
+    }
+
+    func testDiscardingLeavesTheFileAsItWas() throws {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        let text = edit(in: app)
+        text.tap()
+        text.typeText("DISCARDED ")
+        app.buttons["editor-close"].tap()
+        let discard = app.buttons["Discard Changes"]
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), app.debugDescription); discard.tap()
+        XCTAssertTrue(text.waitForNonExistence(timeout: 10), app.debugDescription)
+        let source = app.textViews["Bounded source text"].firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse((source.value as? String)?.contains("DISCARDED") == true)
+        // Nothing was kept to restore either: Edit opens straight into the file.
+        app.buttons["reader-edit"].tap()
+        XCTAssertTrue(text.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.alerts["Restore unsaved changes?"].exists)
+        XCTAssertFalse((text.value as? String)?.contains("DISCARDED") == true)
+    }
+
+    func testUnsavedChangesSurviveTheAppBeingEnded() throws {
+        var app = launch()
+        row("Example.swift", in: app).tap()
+        var text = edit(in: app)
+        text.tap()
+        text.typeText("KEPT-DRAFT ")
+        // Kept a moment after typing pauses; then the app is ended without warning.
+        sleep(4)
+        app.terminate()
+
+        app = launch()
+        row("Example.swift", in: app).tap()
+        text = edit(in: app, restoring: true)
+        XCTAssertTrue((text.value as? String)?.contains("KEPT-DRAFT") == true, app.debugDescription)
+        XCTAssertTrue(app.buttons["editor-save"].isEnabled, "restored changes are still unsaved")
+        // Discarding them now removes what was kept.
+        app.buttons["editor-close"].tap()
+        XCTAssertTrue(app.buttons["Discard Changes"].waitForExistence(timeout: 5), app.debugDescription); app.buttons["Discard Changes"].tap()
+        XCTAssertTrue(text.waitForNonExistence(timeout: 10), app.debugDescription)
+        app.buttons["reader-edit"].tap()
+        XCTAssertTrue(text.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.alerts["Restore unsaved changes?"].exists)
+    }
+
+    func testRenamingAFileShowsItUnderItsNewName() throws {
+        let app = launch()
+        choose("Rename…", for: "Example.swift", in: app)
+        let field = app.textFields["rename-field"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+        let rename = app.alerts.buttons["Rename"].firstMatch
+        XCTAssertFalse(rename.isEnabled, "the name it already has is not a rename")
+        // The name without its extension is selected, so typing replaces it and keeps ".swift".
+        field.typeText("Example renamed")
+        XCTAssertEqual(field.value as? String, "Example renamed.swift")
+        rename.tap()
+        XCTAssertTrue(row("Example renamed.swift", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(row("Example.swift", in: app).exists)
+        XCTAssertTrue(app.staticTexts["Renamed to “Example renamed.swift”"].waitForExistence(timeout: 5), app.debugDescription)
+    }
+
+    func testTheEditorsKeyRowTypesAndFindIsReachableWithTheKeyboardAway() throws {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        let text = edit(in: app)
+        // Find is in the bar at the top, so it can be reached before the keyboard is ever up.
+        let find = app.buttons["editor-find"]
+        XCTAssertTrue(find.waitForExistence(timeout: 5), app.debugDescription)
+        text.tap()
+        // The row above the keyboard types the punctuation the keyboard keeps two pages away.
+        let hash = app.buttons["#"]
+        XCTAssertTrue(hash.waitForExistence(timeout: 10), app.debugDescription); hash.tap()
+        XCTAssertTrue((text.value as? String)?.contains("#") == true, app.debugDescription)
+        XCTAssertTrue(app.buttons["editor-save"].isEnabled, "a key on the row is an edit like any other")
+        app.buttons["Undo"].firstMatch.tap()
+        XCTAssertFalse((text.value as? String)?.contains("#") == true)
+        app.buttons["Hide Keyboard"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), app.debugDescription)
+        find.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), "Find opens its own field: \(app.debugDescription)")
+        app.typeText("Workspace")
+        // The system's own Find: the name is in the file four times, in either case.
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "of 4", "of 4"))
+            .firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    func testSelectingSeveralItemsDeletesThemTogetherAfterAsking() throws {
+        let app = launch()
+        choose("Select", for: "Empty", in: app)
+        XCTAssertTrue(app.buttons["selection-done"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(row("Empty", in: app).isSelected)
+        row("Thousand files", in: app).tap()
+        XCTAssertTrue(app.staticTexts["2 Selected"].waitForExistence(timeout: 5), app.debugDescription)
+        // Tapping a marked row again unmarks it; marking doesn't open anything.
+        row("Thousand files", in: app).tap()
+        XCTAssertTrue(app.staticTexts["1 Selected"].waitForExistence(timeout: 5))
+        row("Thousand files", in: app).tap()
+        app.buttons["selection-delete"].tap()
+        let alert = app.alerts["Delete 2 Items?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5), app.debugDescription)
+        // Cancel deletes nothing.
+        alert.buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(row("Thousand files", in: app).waitForExistence(timeout: 5))
+        app.buttons["selection-delete"].tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 5)); alert.buttons["Delete 2 Items"].firstMatch.tap()
+        // Said once it is done; a thousand files and two folders go in one count.
+        XCTAssertTrue(app.staticTexts["Deleted 1,002 items"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(row("Thousand files", in: app).waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(row("Empty", in: app).exists)
+        XCTAssertFalse(app.buttons["selection-done"].exists, "marking ends once its items are being deleted")
+        XCTAssertTrue(row("Reports", in: app).exists, "what wasn't marked stays")
+    }
+
+    func testMovingAFileIntoAnotherFolder() throws {
+        let app = launch()
+        choose("Move…", for: "Example.swift", in: app)
+        let moveHere = app.buttons["move-here"]
+        XCTAssertTrue(moveHere.waitForExistence(timeout: 10), app.debugDescription)
+        // It opens on the folder the file is in, where there is nowhere to move it to.
+        XCTAssertFalse(moveHere.isEnabled)
+        let empty = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Empty,")).firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 10), app.debugDescription); empty.tap()
+        let enabled = expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: moveHere)
+        wait(for: [enabled], timeout: 10)
+        moveHere.tap()
+        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: row("Example.swift", in: app))
+        wait(for: [gone], timeout: 10)
+        XCTAssertTrue(app.staticTexts["Moved “Example.swift” to Empty"].waitForExistence(timeout: 5), app.debugDescription)
+        row("Empty", in: app).tap()
+        XCTAssertTrue(row("Example.swift", in: app).waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    /// Marking rows and moving them together leaves nothing marked, so the folder stops marking.
+    func testMovingSeveralMarkedItemsEndsTheSelection() throws {
+        let app = launch()
+        choose("Select", for: "Example.swift", in: app)
+        XCTAssertTrue(app.buttons["selection-done"].waitForExistence(timeout: 5), app.debugDescription)
+        row("Icon.svg", in: app).tap()
+        XCTAssertTrue(app.staticTexts["2 Selected"].waitForExistence(timeout: 5), app.debugDescription)
+        app.buttons["selection-move"].tap()
+        let moveHere = app.buttons["move-here"]
+        XCTAssertTrue(moveHere.waitForExistence(timeout: 10), app.debugDescription)
+        let empty = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Empty,")).firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 10), app.debugDescription); empty.tap()
+        wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: moveHere)], timeout: 10)
+        moveHere.tap()
+        XCTAssertTrue(app.staticTexts["Moved 2 items to Empty"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(row("Example.swift", in: app).waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["selection-done"].waitForNonExistence(timeout: 5), "with nothing left marked the folder stops marking")
+    }
+
+    func testANameAlreadyAtTheDestinationIsAskedAboutBeforeAnythingMoves() throws {
+        let app = launch()
+        @discardableResult func moveIntoEmpty(_ name: String) -> XCUIElement {
+            choose("Move…", for: name, in: app)
+            let moveHere = app.buttons["move-here"]
+            XCTAssertTrue(moveHere.waitForExistence(timeout: 10), app.debugDescription)
+            let empty = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Empty,")).firstMatch
+            XCTAssertTrue(empty.waitForExistence(timeout: 10), app.debugDescription); empty.tap()
+            wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: moveHere)], timeout: 10)
+            moveHere.tap()
+            return moveHere
+        }
+        moveIntoEmpty("Reports")
+        XCTAssertTrue(row("Reports", in: app).waitForNonExistence(timeout: 10), app.debugDescription)
+        // Another folder takes the name the first one had, and is sent after it.
+        choose("Rename…", for: "Thousand files", in: app)
+        let field = app.textFields["rename-field"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+        field.typeText("Reports")
+        XCTAssertEqual(field.value as? String, "Reports", "a folder's whole name is selected, so typing replaces it")
+        app.alerts.buttons["Rename"].firstMatch.tap()
+        XCTAssertTrue(row("Reports", in: app).waitForExistence(timeout: 10), app.debugDescription)
+
+        let moveHere = moveIntoEmpty("Reports")
+        let keepBoth = app.buttons["Keep Both"]
+        XCTAssertTrue(keepBoth.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["“Reports” is already in this folder"].exists, app.debugDescription)
+        XCTAssertFalse(app.buttons["Replace"].exists, "a folder is never replaced, so it isn't offered")
+        // Turned away, nothing has moved and the sheet is still there to choose again.
+        if app.buttons["Cancel"].firstMatch.isHittable, app.sheets.buttons["Cancel"].exists { app.sheets.buttons["Cancel"].firstMatch.tap() }
+        else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap() }
+        XCTAssertTrue(keepBoth.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(moveHere.exists, "turning the question away leaves the move still to be made")
+        moveHere.tap()
+        XCTAssertTrue(keepBoth.waitForExistence(timeout: 10), app.debugDescription); keepBoth.tap()
+        XCTAssertTrue(moveHere.waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(row("Reports", in: app).waitForNonExistence(timeout: 10), app.debugDescription)
+        row("Empty", in: app).tap()
+        XCTAssertTrue(row("Reports 2", in: app).waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(row("Reports", in: app).exists, "both are there, the second under a numbered name")
+    }
+}
+
 @MainActor
 final class RealServerUITests: XCTestCase {
     private let keyName = "RemoteFiles iPhone - MacBook"

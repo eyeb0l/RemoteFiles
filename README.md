@@ -2,9 +2,9 @@
 
 RemoteFiles is an iPhone and iPad app for browsing and reading files on a Mac or Unix server over SFTP. It is useful when you want to check a report, look through a project, or read a file away from your computer without copying an entire directory to your device.
 
-Connect to a server you already control, choose a folder, and open files in a reader or preview. You can also save selected files or complete folders on the device for reading without a connection, upload files, and copy a file from one server to another.
+Connect to a server you already control, choose a folder, and open files in a reader or preview. You can also save selected files or complete folders on the device for reading without a connection, upload files, copy a file from one server to another, rename, move and delete files and folders, and edit text files.
 
-> **Read-only browsing:** browsing, reading, searching and downloading never write to a server, and RemoteFiles does not edit or delete remote files. It writes only when you ask: an [upload or a copy between servers](docs/TRANSFERS.md), which never replaces a file without asking, and the optional public-key installer. See [connections and security](docs/CONNECTIONS.md).
+> **Read-only browsing:** browsing, reading, searching and downloading never write to a server. RemoteFiles writes only when you ask: an [upload or a copy between servers](docs/TRANSFERS.md), which never replaces a file without asking; a [rename, move, deletion or saved edit](docs/FILE_MANAGEMENT.md), where a deletion always asks first and an edit never replaces a file that changed since you opened it without asking; and the optional public-key installer. See [connections and security](docs/CONNECTIONS.md).
 
 ## A look inside
 

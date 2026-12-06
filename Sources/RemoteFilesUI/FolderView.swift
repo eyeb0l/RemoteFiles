@@ -196,6 +196,16 @@ struct FolderView: View {
     @State private var dropTargeted = false
     /// What uploads and copies had added to this folder when it was last listed.
     @State private var lastChangeCount = 0
+    /// Marking several rows, to move or delete them together.
+    @State private var selecting = false
+    /// By their bytes, as a server tells names apart: marking one never marks another that differs from it
+    /// only in how an accent is written.
+    @State private var marked: Set<RemotePathKey> = []
+    /// Changes with `selecting` and `marked`, so that the rows are drawn again.
+    @State private var markRevision = 0
+    @State private var deleteRequest: DeleteRequest?
+    @State private var renaming: RemoteEntry?
+    @ScaledMetric(relativeTo: .body) private var iconColumn = RemoteFilesStyle.iconColumn
     init(model: AppModel, profile: ConnectionProfile, requestedPath: String) {
         self.model = model
         self.profile = profile
@@ -229,13 +239,13 @@ struct FolderView: View {
                 subfolderResults
             } else {
                 FolderRowList(rows: visible, revision: visibleRevision, selection: keyboardSelection, resolving: resolving,
-                              empty: visible.isEmpty ? folderEmpty : nil, drop: fileDrop, refresh: {
+                              marks: markRevision, empty: visible.isEmpty ? folderEmpty : nil, drop: fileDrop, refresh: {
                     pullRefreshing = true
                     await reload()
                     pullRefreshing = false
                 }) { row in
                     let subtitle = row.subtitle
-                    link(for: row, subtitle: subtitle, visibleSubtitle: .some(subtitle == "Folder" ? nil : subtitle))
+                    link(for: row, subtitle: subtitle, visibleSubtitle: .some(subtitle == "Folder" ? nil : subtitle), manageable: true)
                 }
                 .equatable()
             }
@@ -273,6 +283,22 @@ struct FolderView: View {
         .toolbar {
             // Beside the folder an upload was started from, so its progress shows without leaving it.
             TransferStatus(model: model)
+            if selecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(allMarked ? "Deselect All" : "Select All") { markAll(!allMarked) }
+                        .accessibilityIdentifier("selection-all")
+                }
+                // Pinned: in an iPad's folder column there is not room for everything beside the title, and
+                // the way out of marking must never be the item that goes into the overflow menu.
+                ToolbarItem(placement: .topBarPinnedTrailing) {
+                    Button("Done") { stopSelecting() }.fontWeight(.semibold).accessibilityIdentifier("selection-done")
+                }
+                FolderSelectionBar(count: marked.count, canAct: canManage && model.files.deletion == nil,
+                                   move: { if let listing { model.sheet = .move(profile, listing.path, markedEntries, showHidden) } },
+                                   delete: { askToDelete(markedEntries) })
+            }
+            // Done takes this menu's place while rows are being marked.
+            if !selecting {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Section {
@@ -281,6 +307,10 @@ struct FolderView: View {
                             Task { await model.favourite(profile: profile, path: path) }
                         }.disabled(listing == nil)
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
+                        if model.fileManager != nil {
+                            Button("Select", systemImage: "checkmark.circle") { startSelecting() }
+                                .disabled(listing == nil || visible.isEmpty || searchingSubfolders)
+                        }
                     }
                     if model.supportsTransfers {
                         Section {
@@ -314,7 +344,16 @@ struct FolderView: View {
                     }
                 } label: { Label("Folder actions", systemImage: "ellipsis") }
             }
+            }
         }
+        .navigationBarBackButtonHidden(selecting)
+        .preference(key: SelectingRowsKey.self, value: selecting)
+        .deleteConfirmation($deleteRequest) { delete($0) }
+        .renamePrompt($renaming, taken: { name in listing?.rows.contains { $0.entry.name.utf8.elementsEqual(name.utf8) } ?? false },
+                      rename: { rename($0, to: $1) })
+        .onChange(of: visibleRevision) { pruneMarks() }
+        .onChange(of: model.folderChangeCount(profile.id, path: path)) { showMoved() }
+        .onChange(of: searchingSubfolders) { _, searching in if searching, selecting { stopSelecting() } }
         .task(id: ReloadWork(foreground: model.isForeground, session: model.sessionRevision, refresh: refreshID,
                              changes: model.folderChangeCount(profile.id, path: path))) { await reloadIfNeeded() }
         .sheet(isPresented: $showingConnectionDetails) {
@@ -496,16 +535,28 @@ struct FolderView: View {
     /// a view such as a navigation link that picks its form from the environment, makes SwiftUI build
     /// every row up front to count them: 530 ms of main-thread stall per 20,000 rows on iPhone 17 Pro,
     /// against 25 ms with one shape. See docs/PERFORMANCE.md.
-    private func link(for row: FolderRow, subtitle: String, visibleSubtitle: String?? = nil, snippet: String? = nil, page: Int? = nil) -> some View {
+    ///
+    /// `manageable` rows are this folder's own, which can be marked, renamed, moved and deleted. A search
+    /// result is somewhere below, and is managed from the folder it is in.
+    private func link(for row: FolderRow, subtitle: String, visibleSubtitle: String?? = nil, snippet: String? = nil, page: Int? = nil,
+                      manageable: Bool = false) -> some View {
         let entry = row.entry, selected = keyboardSelection == row.id
         let destination = destination(of: entry, page: page)
-        return Button { open(entry, page: page) } label: {
+        let marking = selecting && manageable, isMarked = marking && marked.contains(RemotePathKey(row.id))
+        return Button { if marking { toggleMark(row.id) } else { open(entry, page: page) } } label: {
             HStack(spacing: 8) {
+                // Always there, and given no width until rows are being marked: one shape, as above.
+                Image(systemName: isMarked ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isMarked ? AnyShapeStyle(RemoteFilesStyle.accent) : AnyShapeStyle(.tertiary))
+                    .frame(width: marking ? 26 : 0).opacity(marking ? 1 : 0)
+                    .padding(.trailing, marking ? 2 : -8)
+                    .accessibilityHidden(true)
                 entryRow(row, subtitle: subtitle, visibleSubtitle: visibleSubtitle, snippet: snippet)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if resolving == entry.path {
                     ProgressView()
-                } else if destination?.kind == .directory, workspaceNavigate == nil {
+                } else if destination?.kind == .directory, workspaceNavigate == nil, !marking {
                     Image(systemName: "chevron.forward")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.tertiary)
@@ -513,17 +564,140 @@ struct FolderView: View {
                 }
             }
             .contentShape(Rectangle())
+            // Said outright: left to itself the separator kept where the name was before the marks slid in.
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] + iconColumn + 12 + (marking ? 36 : 0) }
         }
         .disabled(destination == nil && resolving != nil)
         // On iPad the folder column's cells run on under the floating library, so the system's
         // preview of the whole cell, used without this shape, spread across both columns.
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12))
         .contextMenu {
-            if let destination { OfflinePinActions(model: model, profile: profile, entry: destination, includeHidden: showHidden) }
+            if !marking {
+                if let destination { OfflinePinActions(model: model, profile: profile, entry: destination, includeHidden: showHidden) }
+                if manageable { manageActions(for: entry) }
+            }
         }
-        .listRowBackground(selected ? Color.accentColor.opacity(0.18) : nil)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            // Not a destructive role: that takes the row away before the question has been answered.
+            if manageable, !selecting, canManage, model.files.deletion == nil {
+                Button("Delete", systemImage: "trash") { askToDelete([entry]) }.tint(.red)
+            }
+        }
+        .listRowBackground(selected || isMarked ? Color.accentColor.opacity(isMarked ? 0.12 : 0.18) : nil)
+        .accessibilityAddTraits(selected || isMarked ? .isSelected : [])
         .accessibilityAddTraits(workspaceNavigate != nil ? .isLink : [])
+    }
+    private var canManage: Bool { model.canManageFiles && listing != nil }
+    /// Rename, Move, Select and Delete for one of this folder's own rows. They act on the name listed here:
+    /// for a link that is the link, and never what it leads to.
+    @ViewBuilder private func manageActions(for entry: RemoteEntry) -> some View {
+        if model.fileManager != nil {
+            Section {
+                Button("Rename…", systemImage: "pencil") { renaming = entry }
+                Button("Move…", systemImage: "folder") { if let listing { model.sheet = .move(profile, listing.path, [entry], showHidden) } }
+                Button("Select", systemImage: "checkmark.circle") { startSelecting(with: entry.id) }
+            }
+            .disabled(!canManage)
+            Section {
+                Button("Delete…", systemImage: "trash", role: .destructive) { askToDelete([entry]) }
+                    .disabled(!canManage || model.files.deletion != nil)
+            }
+        }
+    }
+    private var markedEntries: [RemoteEntry] { listing?.rows.filter { marked.contains(RemotePathKey($0.id)) }.map(\.entry) ?? [] }
+    private var allMarked: Bool { !visible.isEmpty && marked.count >= visible.count && visible.allSatisfy { marked.contains(RemotePathKey($0.id)) } }
+    private func startSelecting(with id: String? = nil) {
+        keyboardSelection = nil
+        withAnimation(RemoteFilesStyle.statusSpring) {
+            selecting = true; marked = id.map { [RemotePathKey($0)] } ?? []; markRevision &+= 1
+        }
+    }
+    private func stopSelecting() {
+        withAnimation(RemoteFilesStyle.statusSpring) { selecting = false; marked = []; markRevision &+= 1 }
+    }
+    private func toggleMark(_ id: String) {
+        if marked.remove(RemotePathKey(id)) == nil { marked.insert(RemotePathKey(id)) }
+        markRevision &+= 1
+    }
+    /// Marks the rows on screen, which a filter may have narrowed, or clears every mark.
+    private func markAll(_ all: Bool) {
+        marked = all ? Set(visible.map { RemotePathKey($0.id) }) : []
+        markRevision &+= 1
+    }
+    /// A row that has gone from the folder is no longer marked.
+    private func pruneMarks() {
+        guard selecting, !marked.isEmpty, let listing else { return }
+        let kept = marked.intersection(listing.rows.map { RemotePathKey($0.id) })
+        guard kept.count != marked.count else { return }
+        // With every marked row gone, moved away or deleted, there is nothing left to act on.
+        if kept.isEmpty { stopSelecting() } else { marked = kept; markRevision &+= 1 }
+    }
+    /// Starts the deletion and takes its rows off the screen at once. What the server refuses comes back
+    /// when the folder is listed again at the end, with an explanation.
+    /// One deletion runs at a time, and a second is turned away before it is confirmed, not after.
+    private func askToDelete(_ entries: [RemoteEntry]) {
+        guard !entries.isEmpty else { return }
+        guard model.files.deletion == nil else {
+            model.files.failure = .init(title: "Still deleting", message: "Wait for the deletion under way to finish, or cancel it, then delete \(entries.count == 1 ? "this" : "these").")
+            return
+        }
+        deleteRequest = DeleteRequest(entries: entries)
+    }
+    private func delete(_ entries: [RemoteEntry]) {
+        guard let listing, canManage, model.files.deletion == nil, !entries.isEmpty else { return }
+        model.deleteItems(entries, in: listing.path, profile: profile)
+        guard let pending = model.files.deletion, pending.connectionID == profile.id else { return }
+        let remaining = listing.removing(pending.paths)
+        self.listing = remaining
+        sortID = UUID() // Supersede a filter task based on the previous rows.
+        withAnimation(RemoteFilesStyle.contentFade) { setVisible(visible.filter { !pending.paths.contains(RemotePathKey($0.id)) }) }
+        model.cache(remaining, id: profile.id, requestedPath: requestedPath)
+        if selecting { stopSelecting() }
+    }
+    /// Shows what a move or a rename has just done to this folder, without waiting for it to be listed
+    /// again: in a folder of many thousands that takes long enough to look as if nothing had happened.
+    private func showMoved() {
+        guard let listing else { return }
+        let moves = model.files.takeMoved(profile.id, path: listing.path)
+        guard !moves.isEmpty else { return }
+        // A rename stays in this folder under its new name; anything else has left it.
+        let renamed = moves.count == 1 && RemotePath.parent(of: moves[0].to).utf8.elementsEqual(listing.path.utf8) ? moves[0] : nil
+        let query = filter, hidden = showHidden, order = sortOrder, options = searchOptions
+        let token = UUID(); sortID = token
+        Task {
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (FolderListing, [FolderRow]) in
+                let value = renamed.map { listing.renaming($0.from, to: $0.to) } ?? listing.removing(Set(moves.map { RemotePathKey($0.from) }))
+                return (value, value.visible(query: query, showHidden: hidden, order: order, options: options))
+            }.value
+            // A listing that arrived meanwhile is the server's own word, and newer.
+            guard sortID == token, self.listing?.rows.count == listing.rows.count, self.listing?.path == listing.path,
+                  query == filter, hidden == showHidden, order == sortOrder, options == searchOptions else { return }
+            self.listing = prepared.0
+            withAnimation(RemoteFilesStyle.contentFade) { setVisible(prepared.1) }
+            model.cache(prepared.0, id: profile.id, requestedPath: requestedPath)
+        }
+    }
+    /// A listing without the rows a deletion still under way is removing, so that a check made meanwhile
+    /// doesn't bring back what is about to go.
+    private var pendingDeletion: Set<RemotePathKey> {
+        guard let deletion = model.files.deletion, deletion.connectionID == profile.id else { return [] }
+        return deletion.paths
+    }
+    private func rename(_ entry: RemoteEntry, to name: String) {
+        guard let listing, canManage else { return }
+        let folder = listing.path, profile = profile, model = model
+        Task {
+            let outcome = await model.moveItems([entry], from: folder, to: folder, profile: profile, named: name)
+            let title = "Couldn’t rename “\(RemotePath.displayName(entry.name))”"
+            if !outcome.moved.isEmpty { model.files.say("Renamed to “\(RemotePath.displayName(name))”") }
+            if let stopped = outcome.stopped, outcome.moved.isEmpty {
+                if model.sheet == nil, !outcome.said { model.files.failure = .init(title: title, message: stopped) }
+            } else if !outcome.taken.isEmpty {
+                model.files.failure = .init(title: title, message: "“\(RemotePath.displayName(name))” is already in this folder. Choose another name.")
+            } else if let failure = AppModel.moveFailure(outcome.failures, renaming: true) {
+                model.files.failure = failure
+            }
+        }
     }
     /// What a row opens, or nil for a link that must be resolved first.
     private func destination(of entry: RemoteEntry, page: Int?) -> RemoteEntry? {
@@ -621,9 +795,9 @@ struct FolderView: View {
         guard !Task.isCancelled, token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
         // No session to check it over yet, so this is the moment to connect.
         guard let found else { await reload(); return }
-        let current = listing
+        let current = listing, pending = pendingDeletion
         let prepared = await Task.detached(priority: .utility) { () -> FolderListing? in
-            let value = FolderListing(found)
+            let value = FolderListing(found).removing(pending)
             return value.path == current?.path && value.rows.map(\.entry) == current?.rows.map(\.entry) ? nil : value
         }.value
         guard !Task.isCancelled, token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
@@ -662,7 +836,8 @@ struct FolderView: View {
         if model.connectionStates[profile.id] != "Connected" { model.connectionStates[profile.id] = "Connecting…" }
         do {
             let value = try await listShowingPartialRows(token: token)
-            let prepared = await Task.detached(priority: .userInitiated) { FolderListing(value) }.value
+            let pending = pendingDeletion
+            let prepared = await Task.detached(priority: .userInitiated) { FolderListing(value).removing(pending) }.value
             let query = filter, hidden = showHidden, order = sort.orderForListing(at: prepared.path), options = searchOptions
             let rows = await Task.detached(priority: .userInitiated) {
                 prepared.visible(query: query, showHidden: hidden, order: order, options: options)
@@ -706,8 +881,9 @@ struct FolderView: View {
     private func showPartialRows(_ snapshot: DirectorySnapshot, token: UUID) async {
         let query = filter, hidden = showHidden, options = searchOptions
         let order = sort.orderForListing(at: snapshot.path)
+        let pending = pendingDeletion
         let (prepared, rows) = await Task.detached(priority: .userInitiated) { () -> (FolderListing, [FolderRow]) in
-            let value = FolderListing(snapshot)
+            let value = FolderListing(snapshot).removing(pending)
             return (value, value.visible(query: query, showHidden: hidden, order: order, options: options))
         }.value
         guard !Task.isCancelled, token == requestID, loading, !model.isDisconnecting, query == filter, hidden == showHidden,
@@ -785,13 +961,15 @@ private struct FolderRowList<Row: View>: View, Equatable {
     let revision: Int
     let selection: String?
     let resolving: String?
+    /// Changes when rows are marked or unmarked.
+    var marks = 0
     let empty: (title: String, symbol: String, detail: String)?
     var drop: FileDrop? = nil
     let refresh: () async -> Void
     @ViewBuilder let row: (FolderRow) -> Row
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.revision == rhs.revision && lhs.selection == rhs.selection && lhs.resolving == rhs.resolving
-            && lhs.empty?.title == rhs.empty?.title
+            && lhs.marks == rhs.marks && lhs.empty?.title == rhs.empty?.title
     }
     var body: some View {
         followingKeyboardSelection(selection) {

@@ -20,7 +20,7 @@ You'll need:
 
 RemoteFiles cannot turn on SSH or make the server reachable for you.
 
-Browsing is read only. The optional [public-key installer](PUBLIC_KEY_INSTALLATION.md) is a separate operation that can add a key to the selected account's `~/.ssh/authorized_keys` after your confirmation.
+Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.md) write only what you ask for. The optional [public-key installer](PUBLIC_KEY_INSTALLATION.md) is a separate operation that can add a key to the selected account's `~/.ssh/authorized_keys` after your confirmation.
 
 <a id="connect-a-unix-system"></a>
 ## Set up a connection

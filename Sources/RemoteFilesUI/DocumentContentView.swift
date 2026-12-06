@@ -2,7 +2,8 @@ import SwiftUI
 import Textual
 import RemoteFilesCore
 
-/// The sole integration boundary for the Markdown renderer. Source is never editable.
+/// The sole integration boundary for the Markdown renderer. Source is never editable here: editing is
+/// `DocumentEditorView`'s, which the reader presents over this.
 public struct DocumentContentView: View {
     public let text: String
     public let markdown: Bool
@@ -21,6 +22,10 @@ public struct DocumentContentView: View {
     @State private var preparationFailed = false
     @State private var enhancedRendering = false
     @State private var deferInitialOverflow = false
+    /// The prepared parts are the pieces of a long document, laid out a few at a time.
+    @State private var divided = false
+    /// Counts the documents prepared, so a long document's view starts again with each.
+    @State private var preparedRevision = 0
     /// Links in the prepared Markdown whose text shows a different address from where they lead.
     @State private var linksToConfirm: Set<URL> = []
     @State private var linkToConfirm: URL?
@@ -70,7 +75,8 @@ public struct DocumentContentView: View {
             await prepareMarkdownIfNeeded()
         }
         .onChange(of: dynamicTypeSize) { _, _ in
-            guard !source, navigation?.pendingRevealID == nil else { return }
+            // A long document holds its own place as its pieces take their new heights.
+            guard !source, !divided, navigation?.pendingRevealID == nil else { return }
             let position = readingPosition ?? localReadingPosition
             position.overflowGeometry.restoreReadingAnchor { position.rendered = $0 }
         }
@@ -93,86 +99,23 @@ public struct DocumentContentView: View {
             } else {
                 GeometryReader { viewport in
                 let _ = position.noteRenderedContentBuild()
-                ScrollView {
-                    // Textual installs prepared content after its first layout. A lazy stack
-                    // can retain that initial zero-height row for image-free documents.
-                    // Mount text eagerly; RemoteInlineImage still gates I/O by viewport geometry.
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let prepared {
-                            if preparationFailed {
-                                Label("The updated document could not be rendered. Showing the previous rendering.", systemImage: "exclamationmark.triangle")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                            } else if preparedSource != text {
-                                ProgressView("Preparing updated document…")
-                                    .font(.callout)
-                            }
-                            ForEach(prepared) { part in
-                                switch part.content {
-                                case .text(let attributed):
-                                    let decorated = navigation?.decorated(attributed, partID: part.id) ?? attributed
-                                    StructuredText(decorated)
-                                        .id(part.id)
-                                        .textual.revealNavigationTarget(navigation?.reveal?.inSource == false ? navigation?.pendingRevealID : nil,
-                                            onReveal: { navigation?.didReveal($0) })
-                                        .textual.textSelection(.enabled)
-                                        .textual.tableStyle(.overflow(relativeWidth: 3))
-                                        .textual.overflowMode(.scroll)
-                                        .textual.imageAttachmentLoader(NoImageLoader())
-                                        .textual.emojiAttachmentLoader(NoImageLoader())
-                                        .environment(\.openURL, OpenURLAction { url in
-                                            if DocumentPolicy.allowsExternalLink(url) {
-                                                guard linksToConfirm.contains(url) else { return .systemAction }
-                                                linkToConfirm = url
-                                                return .handled
-                                            }
-                                            if DocumentPolicy.isRelativeDocumentLink(url), let openDocumentLink {
-                                                openDocumentLink(url)
-                                                return .handled
-                                            }
-                                            return .discarded
-                                        })
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                case .image(let reference, let alt):
-                                    #if os(iOS)
-                                    if let location, let resolver {
-                                        RemoteInlineImage(reference: reference, alt: alt, location: location,
-                                                          resolver: resolver, viewportHeight: viewport.size.height,
-                                                          readingAnchorID: "image-\(part.id)", readingGeometry: position.overflowGeometry)
-                                    } else { Text(alt.isEmpty ? reference : alt).foregroundStyle(.secondary) }
-                                    #else
-                                    Text(alt.isEmpty ? reference : alt).foregroundStyle(.secondary)
-                                    #endif
-                                }
-                            }
-
-                        } else if preparationFailed {
-                            ContentUnavailableView("Rendered Preview Unavailable", systemImage: "doc.text",
-                                                   description: Text("Use Source to read or copy this document."))
-                        } else {
-                            #if os(iOS)
-                            LoadingPlaceholder(label: "Preparing document…", shape: .document)
-                                .padding(-20)
-                                .frame(minHeight: 280, alignment: .top)
-                            #else
-                            ProgressView("Preparing document…")
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 32)
-                            #endif
-                        }
-                    }
+                Group {
                     #if os(iOS)
-                    .textual.viewportOverflowRendering(in: "readerViewport", viewportHeight: viewport.size.height,
-                        deferInitialOffscreenContent: deferInitialOverflow, geometryCache: position.overflowGeometry)
+                    if divided, let prepared {
+                        LongDocumentView(parts: prepared, viewportHeight: viewport.size.height, position: position,
+                                         navigation: navigation) {
+                            preparationNotice
+                        } piece: { part in
+                            partView(part, viewportHeight: viewport.size.height, position: position, readingGeometry: nil)
+                        }
+                        .id(preparedRevision)
+                    } else {
+                        wholeDocument(viewport: viewport.size, position: position)
+                    }
+                    #else
+                    wholeDocument(viewport: viewport.size, position: position)
                     #endif
-                    .padding(20)
-                    // A wide iPad window keeps lines at a comfortable length.
-                    .frame(maxWidth: 760, alignment: .leading)
-                    .frame(maxWidth: .infinity)
                 }
-                .modifier(DocumentScrollPreservation(saved: $position.rendered, ready: prepared != nil,
-                                                     overflowGeometry: position.overflowGeometry,
-                                                     navigationID: navigation?.pendingRevealID))
                 .coordinateSpace(name: "readerViewport")
                 .accessibilityLabel("Rendered Markdown document")
                 .onAppear {
@@ -180,6 +123,100 @@ public struct DocumentContentView: View {
                 }
                 }
             }
+        }
+    }
+
+    /// The document laid out at once: every block has its views from the start.
+    private func wholeDocument(viewport: CGSize, position: DocumentReadingPosition) -> some View {
+        @Bindable var position = position
+        return ScrollView {
+            // Textual installs prepared content after its first layout. A lazy stack
+            // can retain that initial zero-height row for image-free documents.
+            // Mount text eagerly; RemoteInlineImage still gates I/O by viewport geometry.
+            VStack(alignment: .leading, spacing: 12) {
+                if let prepared {
+                    preparationNotice
+                    ForEach(prepared) { part in
+                        partView(part, viewportHeight: viewport.height, position: position, readingGeometry: position.overflowGeometry)
+                    }
+                } else if preparationFailed {
+                    ContentUnavailableView("Rendered Preview Unavailable", systemImage: "doc.text",
+                                           description: Text("Use Source to read or copy this document."))
+                } else {
+                    #if os(iOS)
+                    LoadingPlaceholder(label: "Preparing document…", shape: .document)
+                        .padding(-20)
+                        .frame(minHeight: 280, alignment: .top)
+                    #else
+                    ProgressView("Preparing document…")
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 32)
+                    #endif
+                }
+            }
+            #if os(iOS)
+            .textual.viewportOverflowRendering(in: "readerViewport", viewportHeight: viewport.height,
+                deferInitialOffscreenContent: deferInitialOverflow, geometryCache: position.overflowGeometry)
+            #endif
+            .padding(20)
+            // A wide iPad window keeps lines at a comfortable length.
+            .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .modifier(DocumentScrollPreservation(saved: $position.rendered, ready: prepared != nil,
+                                             overflowGeometry: position.overflowGeometry,
+                                             navigationID: navigation?.pendingRevealID))
+    }
+
+    /// Shown above a rendering that an updated document has yet to replace, or couldn't.
+    @ViewBuilder private var preparationNotice: some View {
+        if preparationFailed {
+            Label("The updated document could not be rendered. Showing the previous rendering.", systemImage: "exclamationmark.triangle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        } else if preparedSource != text {
+            ProgressView("Preparing updated document…")
+                .font(.callout)
+        }
+    }
+
+    @ViewBuilder private func partView(_ part: MarkdownPart, viewportHeight: CGFloat, position: DocumentReadingPosition,
+                                       readingGeometry: OverflowGeometryCache?) -> some View {
+        switch part.content {
+        case .text(let attributed):
+            let decorated = navigation?.decorated(attributed, partID: part.id) ?? attributed
+            StructuredText(decorated)
+                .id(part.id)
+                .textual.revealNavigationTarget(navigation?.reveal?.inSource == false ? navigation?.pendingRevealID : nil,
+                    onReveal: { navigation?.didReveal($0) })
+                .textual.textSelection(.enabled)
+                .textual.tableStyle(.overflow(relativeWidth: 3))
+                .textual.overflowMode(.scroll)
+                .textual.imageAttachmentLoader(NoImageLoader())
+                .textual.emojiAttachmentLoader(NoImageLoader())
+                .environment(\.openURL, OpenURLAction { url in
+                    if DocumentPolicy.allowsExternalLink(url) {
+                        guard linksToConfirm.contains(url) else { return .systemAction }
+                        linkToConfirm = url
+                        return .handled
+                    }
+                    if DocumentPolicy.isRelativeDocumentLink(url), let openDocumentLink {
+                        openDocumentLink(url)
+                        return .handled
+                    }
+                    return .discarded
+                })
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .image(let reference, let alt):
+            #if os(iOS)
+            if let location, let resolver {
+                RemoteInlineImage(reference: reference, alt: alt, location: location,
+                                  resolver: resolver, viewportHeight: viewportHeight,
+                                  readingAnchorID: "image-\(part.id)", readingGeometry: readingGeometry)
+            } else { Text(alt.isEmpty ? reference : alt).foregroundStyle(.secondary) }
+            #else
+            Text(alt.isEmpty ? reference : alt).foregroundStyle(.secondary)
+            #endif
         }
     }
 
@@ -202,6 +239,8 @@ public struct DocumentContentView: View {
             guard !Task.isCancelled else { return }
             enhancedRendering = index.requiresEnhancedRendering
             linksToConfirm = index.linksNeedingConfirmation
+            divided = index.isDivided
+            preparedRevision += 1
             prepared = result
             preparedSource = input
             preparationFailed = false

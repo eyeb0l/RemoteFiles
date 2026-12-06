@@ -88,6 +88,10 @@ also relies on these changes, or verified replacements with equivalent behavior:
   `sendReadSymbolicLink`, which queues it without waiting.
 - An optional `onOutput` on `executeBoundedCommand` that streams stdout within
   the same combined limit.
+- An `LSTAT` request, and `send…` forms of `REMOVE`, `RMDIR`, `RENAME`,
+  `posix-rename@openssh.com`, `OPENDIR`, `READDIR` and `CLOSE` that queue a
+  request without waiting, used to delete, move and save in few round trips;
+  creation attributes on `sendOpenFile`; and `rmdir` requiring an `ok` status.
 
 Citadel's manifest also uses the local `../swift-nio-ssh` package for its distinct
 authentication and public-key encoding identifiers. That dependency has its own

@@ -312,6 +312,14 @@ public enum RemotePath {
         "/" + components(of: path).dropLast().joined(separator: "/")
     }
     public static func name(of path: String) -> String { components(of: path).last.map(String.init) ?? "/" }
+    /// `path`, then each folder above it, nearest first and the root last. Asking a set of paths after each
+    /// of these finds whether `path` is under any of them at the cost of its depth, not of their number.
+    public static func selfAndAncestors(of path: String) -> UnfoldFirstSequence<String> {
+        sequence(first: path) { current in
+            let above = parent(of: current)
+            return above.utf8.count < current.utf8.count ? above : nil
+        }
+    }
 
     // SFTP names are bytes, and only the byte 0x2F separates them. Swift compares Strings by Character,
     // and a slash next to a combining or prepended mark is part of a longer Character: split that way,

@@ -7,6 +7,311 @@ Measured 22 September 2026 with Xcode 27.0 (27A266a), Swift 6.4 and macOS
 thread and reduces the observed simulator reader stall. It does **not** establish
 that all reader hitches or the preview's performance acceptance criteria are resolved.
 
+## Long documents: views for the parts near the screen (5 December 2026)
+
+**What was wrong.** On an iPhone 17 Pro a 2 MiB Markdown file of about 7,700 blocks took a very long
+time to open and then the app was ended. The renderer builds a view for every block it is given, and
+the reader gave it the whole document. In a debug build on the iPhone 18 Pro simulator (iOS 27.2) on
+a MacBook Air (M3, 16 GB) each block cost about 1.2 ms and 0.45 MiB, so 2 MiB of prose in about
+9,500 blocks took 10 to 12 seconds and about 4.4 GiB before anything was shown. No crash report was
+found on the phone; memory is the inference from these figures.
+
+**What the reader does now.** `DocumentTextIndex` divides a document that costs more than 4,000 to
+lay out, where a table cell costs 1 and any other leaf block 4: a thousand paragraphs, or 4,000
+cells. It is divided into pieces at block boundaries (`LongDocument.plan`): about 8 blocks each,
+ending after 4 before a heading so that most pieces begin where a section does, between two items
+of one list only after 12, and between two blocks of one quotation only after 24, because the rule
+down a quotation's side breaks where two pieces meet. A table and everything within one list item
+stay whole. Headings, Find results and links point into the piece that holds them.
+`LongDocumentView` gives each piece a slot in a layout of its own (`LongDocumentStack`). A piece
+with views is measured in the same layout pass; every other slot is empty, with the height it had
+when last shown or an estimate from its characters and blocks, corrected by the pieces measured so
+far. Views for pieces out of sight are also held to a cost of 8,000 between them, which only a run
+of very wide tables reaches.
+
+**Which pieces have views, and when they get them.** Giving a piece its views stops the main
+thread while the renderer builds it, and a scroll in flight shows every such stop. The first
+version gave views to the pieces within three screens while the document was at rest and within
+one screen while it scrolled, one piece at a time. On an iPhone 17 Pro, flinging hard back and
+forth, that showed "a little bit of stutter and blanking". On the simulator the cause was plain:
+every piece the screen passed was built as it came, one stop of two to three frames for each
+two-thirds of a screen, and a scroll fast enough leaves that behind. Three changes followed,
+measured with the 2 MiB document in a release build on the simulator.
+
+*Only the pieces with views are in the view tree.* A slot for each of 3,000 pieces, most of them
+empty, made each change of which pieces had views cost time in proportion to the document: the
+work for one jump in a 560-piece document went from 203 ms to 90 ms. The stack lays out the pieces
+without views by arithmetic. A layout value set inside a view wrapped in `.equatable()` doesn't
+reach the layout, so the piece's index is set outside the wrapper.
+
+*A paragraph costs less to build.* The renderer laid each paragraph out three times, the first two
+with no text in it, and gave every paragraph a link overlay and an attachment overlay whether or
+not it held either (see `Vendor/Textual/UPSTREAM.md`). Moving a screen at a time through the
+document with nothing else on the main thread, a piece of eight paragraphs took 39 to 42 ms of it
+before and 25 to 32 ms after. With twelve screens of pieces kept instead of four it took 48 to
+54 ms before, because those overlays were laid out again in every piece each time one was added,
+and 29 to 33 ms after. A piece now has its full height at its first layout.
+
+*Text is built where a scroll will stop, not where it passes.* While the document is at rest, or
+within 16 points of where it will stop, the pieces within eight screens of the screen are given
+views, with 30 ms between one and the next once the screen itself is full so that a finger arriving
+isn't kept waiting; a piece once given views keeps them within ten screens. A hard flick carried
+five to six screens in these tests, so it stops among text that is there and a flick back finds
+the text it left. When the finger leaves a scroll, SwiftUI says where it will stop
+(`ScrollTargetBehavior`, which here changes nothing). If that is beyond the pieces with views, the
+ones it will stop among are built in one go (the screenful it stops at and the two screens before
+it, where a scroll is slow enough for text to be made out: it moves each second twice what it has
+left to go) and nothing it passes on the way is. They are built once no text is on screen, so the
+stop can't be seen; when they adjoin the pieces already there, there is no such moment and they are
+built as the finger leaves. Five or six pieces built together took 46 to 85 ms, little more than
+one, so a zone comes in batches of about eight pieces of prose and a costly piece comes alone. Under a finger the pieces within one screen are built as before, except in the first 150 ms,
+when the finger may be flicking on.
+
+| Fifteen hard flicks by touch (680 points in 70 ms, about 4,900 points of travel each) | Before | After |
+| --- | ---: | ---: |
+| Pieces built while the text was moving | 85 | 0 |
+| Frames longer than 25 ms with a piece built in them and text moving | 40 | 0 |
+| Frames with less than half the screen covered by text | 0 | 0 |
+| Pieces with views at most | 12 | 30 |
+
+Release build of the test host, iPhone 18 Pro simulator (iOS 27.2), MacBook Air (M3, 16 GB),
+5 December 2026. "Before" is the first version's rule with the renderer changes in; "after" builds
+its 42 to 44 pieces once each flick has all but stopped, moving a point a frame or less. The flicks are
+not the same in the two columns: six left to stop and three pairs back and forth before, four left
+to stop and four pairs after, since the first version's run was made before the pause between
+flicks was lengthened to let each one come to rest. Flicks sent before the one before had stopped,
+which carry past everything built, were also run: each crossed 3 to 9 frames of empty space at
+5,000 points a second or more, built its five or six pieces in one frame of 46 to 85 ms as the
+last text left the screen, and stopped among text; no frame at a readable speed (under 1,500
+points a second) had less than half the screen covered.
+
+*Where no text is built, lines are drawn.* A third build was flung by hand on the phone "as fast
+as possible", flick after flick, and showed "quite a lot of blanking": each flick sent before the
+last had stopped carries past everything built, and what isn't built was bare screen. Text can't
+be built at that pace, a piece taking a frame or more on the phone for less than half a screen of
+text. So the pieces a scroll crosses that have no views are drawn as grey bars, one for each line
+the piece is expected to have (`LongDocumentEstimate.lines`): ragged on the right, short at the end
+of each block, the same each time a piece is passed. A piece much taller than its text was
+expected to be, as one of wide characters or of short lines of code is, has blocks like its own
+again down to its foot: until the seventh review the lines stopped at one and a half times the
+height expected, 597 points short of the foot of a piece twice as tall, which no test or log here
+would have shown, each counting a piece with lines as covered over its whole height. They are shape layers behind the stack, one a
+piece and no taller than 800 points, placed as the scroll position changes (key-value observing,
+in the same frame) and after each layout; nothing is laid out or drawn on the main thread for
+them. They are begun only while a finger is down or a scroll under way, never with the document
+still, when the text itself is a moment off; one drawn stays until its piece has views or has left
+the screen. Flick after flick sent by the driver before the last had stopped, in the same release
+build on the simulator: 233 of 2,351 frames in motion had less than half the screen covered by
+text; with the lines none of 2,329 had less than 90% covered by text or lines
+(`testAScrollTooFastForItsTextShowsLinesWhereTheTextWillBe` for the rule). The flicks are the
+driver's, slower than a hand's, and its reads make the frame times of those runs worthless.
+Placing the lines was timed by itself in the hosted tests' process instead, a release build on the
+simulator, the position moved 600 times by 120 and by 250 points and 473 times by 900 with no
+frame between: 0.02 to 0.07 ms a move with four to six layers drawn, against 0.03 to 0.04 ms with
+none, the difference within the spread between runs, and 2.5 ms the slowest single move. It has
+not been timed on a device.
+
+With lines on screen the stop that builds the pieces a flick will land among is no longer out of
+sight. A finger flicking on says somewhere new a moment later, and those pieces would be a long
+frame for nothing each time; so when the screen is already past everything built, they wait until
+the scroll has been left alone for a third of a second, unless it has under four and a half
+screens to go. A scroll from among built text is not past it that soon unless it is going more
+than 16 screens.
+
+*Under a hand.* Instruments could not be made to record a hand flinging (below), so a trial build
+noted, in the app, the time, the position and how much of the screen had text, lines or pictures
+at each change of the scroll position, and the notes were read off the phone afterwards. This
+sees a frame the app was late for and not one the render server was. An iPhone 17 Pro, release
+build, `largest.md`, flung "as fast as possible" for 82 seconds: 184 flicks, the finger noted as
+down for 49 ms from its first move (32 to 71; it rests some tens of milliseconds before that, which
+the log has no note of) and away for 0.22 seconds (0.17 to 0.30), the scroll at up to 250,000
+points a second, drawn 80 times a second at that speed. Of 5,481 moving frames 3,117 had text over less
+than half the screen and none had text, lines and pictures over less than 92% of it: no bare
+screen, and "I didn't really notice any blanking" (`largest.md` is prose in Latin script, whose
+pieces are near the height expected). Of 4,498 frames with the scroll coasting 233 came later than
+the pace of those before them, none by two frames. 169 of them were more than half a second after
+the finger left and under 300 points a second, where the display slows its own pace and the app is
+not late. 57 were between 0.2 and 0.25 seconds after the finger left, which is the wait above as it
+then was, a fifth of a second, running out just before the next flick. It is a third of a second for that. What was seen was "a little bit of text flickering in
+and out": 106 times the text under a finger just come down was built, a frame of 16 to 18 ms as
+the finger began to move, and gone as it flicked on. A finger that comes down where no text is
+built now gets none for 80 ms, nor while it moves at 2,000 points a second or more
+(`fingerMayFlickOn`, `testAFingerComeDownOnLinesGetsNoTextWhileItMayFlickOn`); one that stays, or
+slows, gets it then, about 60 ms later than before, and one that stays without moving at all now
+gets it without waiting to be lifted. A finger that stops dead after moving fast is told of by
+nothing, and the gesture goes on giving the speed of its last move: with nothing moved for 50 ms
+it is taken to have stopped (asked in the seventh review, not tried by hand). Flung by hand again with both changes, 44 flicks with the
+finger away for 0.27 seconds (0.21 to 0.35): text came and went under the finger twice, two frames
+were late within 0.3 seconds of the finger leaving and six between 0.35 and 0.4, where a flick left
+alone for a third of a second has its landing place built (19 to 37 ms against 12.5, once by two
+frames), and none of 1,949 moving frames had less than 94% of the screen covered: "that feels
+much better now". The build before these two changes, flicked by the driver, one flick at a time
+left to stop: 135 MB at the peak, and never less than 94% of the screen with text. XCTest's
+scrolling measurement gave no hitch time in three runs, and 3.2 ms a second on the build before
+(one run of three), but a frame count of zero each time, so neither figure is relied on.
+
+The build with the seventh review's fixes was then flung by hand through three documents, 180
+flicks in all: `largest.md`, a document of Japanese and Chinese text and one of listings of 60 to
+140 short lines, the last two for the lines of a piece taller than expected. No moving frame had
+less than 91% of the screen covered, no bare band was seen in either new document, and a finger
+that stopped dead on lines, or came down and stayed, had its text at once; the lines were looked
+at in the light appearance too. Text came and went under the finger six times. In the document of
+listings the landing place of a flick left alone took 41 and then 71 ms in successive frames,
+three times, with the scroll at 25,000 points a second and lines on screen; prose takes 19 to 37
+ms in one. Counting a piece there for its text as well as its blocks, so that fewer went in one
+batch, was tried and flung by hand again: 43 and 57, 39 and 66, and 50 ms. It changed nothing and
+was taken out. The screens a flick lands among are one or two such pieces whatever a batch
+allows, and a listing is one block and one view, so a piece is never smaller than its longest
+listing. Why a screen of listings costs more than a screen of prose is not established. On the
+simulator a jump far into the listings held the main thread for 400 to 700 ms where one into
+prose took about 80, and ending a piece after one long listing and not two did not change that:
+it was tried and taken out too.
+
+The measuring went wrong once and is worth recording. The touches came from the simulator driver,
+which reads the app's whole accessibility tree before and after each gesture, on the main thread
+and for longer the more text has views. Those reads were a quarter of the main thread's time in
+the first runs and were counted as the reader's own stalls; a wider kept region and building ahead
+of a flick both measured worse than they are, and were rejected. A profile (`sample`) showed the
+reads, and counters in the layout separated frames with no layout in them from frames that built
+a piece. The cost of a piece is measured with no driver at all, by moving the scroll position from
+the test and timing the main run loop's turns.
+
+**Keeping the screen still.** When a piece above the screen takes its real height, everything under
+it moves. The stack tells `LongDocumentKeeper` each layout it makes; the keeper finds the first
+piece in view whose height is unchanged, one with views before an empty one, and moves the scroll
+position so that piece stays where it was. The move is made in a UIKit view's `layoutSubviews` in
+the same frame, by setting `contentOffset`, which leaves a scroll in flight to carry on. A place
+being restored, a turned device or a new text size is held as a piece and a fraction of it until
+the pieces around it settle, for at most five seconds or until the reader scrolls. A heading or
+Find result asked for in that time ends the hold: the pieces are built around a place held, so
+without that the screen at the heading stayed blank until it was touched
+(`testAHeadingAskedForWhileAPlaceIsBeingRestoredIsWhereTheScreenStays`).
+
+At rest the pieces further out are built with a pause of 25 ms or more between them, those above
+the screen included, which the keeping-still move would otherwise ask for one a frame. The pause
+runs from when the last piece had its views, since building one takes as long as the pause, and a
+look that finds it not yet over asks again when it is: counted from the asking and not asked
+again, a scroll that ended with no finger on it a moment after a piece was built left the text
+further out unbuilt until the screen was touched, in 7 of 16 such scrolls
+(`testTextFurtherOutIsBuiltWhereverAScrollWithNoFingerEnds`). After a heading jump the eight
+pieces above the screen came 44 to 51 ms apart, in a debug build on the simulator. The pieces a
+flick stops among pass to the ones kept around the screen in the same update, with their views;
+that has no test of its own.
+
+A piece with views is preferred to an empty one because, until the renderer was changed, a piece
+newly given views was briefly a tenth of its height. When the piece under the top of the screen
+was given its views and the empty piece above it was the one kept in place, the piece shrank
+towards the text below and then grew away from the piece above, and the screen ended a piece
+higher. The next piece up then did the same: a heading shown in a piece without views drifted six
+pieces up the document and went on drifting. Kept by the text below, the piece shrinks and grows on
+the same side and nothing on screen moves. The rule stays for any piece whose height changes after
+its first layout.
+
+| | Laid out at once | In pieces |
+| --- | ---: | ---: |
+| 2 MiB of prose in 1,457 pieces: shown after | 10 to 12 s | 0.4 to 0.5 s |
+| Memory added once it has come to rest, with eight screens built below the first | about 4,400 MiB | 55 MiB |
+| 900 KB: a heading half-way through, shown after | at once | 0.11 s |
+| Scrolling up 9,000 points from that heading, through pieces not yet measured | | 0 of 212 frames with text out of place |
+| 700 KB with images in 526 pieces, read to the end: most memory added on the way | | 34 MiB |
+| Pieces with views at once | all | 6 on opening (8.5 screens of them), 24 at most (20 screens) |
+
+Debug build, iPhone 18 Pro simulator (iOS 27.2), MacBook Air (M3, 16 GB), 5 December 2026, from
+`LongDocumentViewTests`; the footprint is the process's `phys_footprint`. The 0.3 s runs from
+handing the parsed document to the view, and parsing, which is the same either way, comes before
+it. A frame counts as out of place when text that kept its height moved by other than what was
+scrolled since the frame before, sampled from a display link.
+
+**Flung by a real touch, first version.** A test held the 900 KB document half-way through in a release build on
+the same simulator while touches were injected: five flings up and three down, 1,000 to 1,360
+points each over about 160 frames. Every fling ran its deceleration out. Text was never out of
+place by more than 0.3 points, no frame was without text, and none moved backwards. Each fling had
+two to four frames of double length. With counters in the layout, most frames of that length had no
+layout call and no piece built in them, so at this size a piece given its views can't be told from
+the simulator's own jitter; a 50 ms frame with one piece built in it was the longest seen. Before
+the pieces built at rest were spaced out, three were built in one 166 ms gap as a fling ended.
+These flings were gentle, and the frames with no layout in them were the driver's reads described
+above, not jitter.
+
+**Where the line is.** A document below it is laid out at once, with everything that brings: one
+selection across the whole text, reading positions exact to the character after a change of width,
+and the deferred code and table regions that `OverflowViewportTests` covers. At the line that costs
+about 1.2 seconds and 450 MiB for prose in this build, and 3 seconds and 420 MiB for one table of
+4,000 cells. A first version divided at 400 blocks and counted a cell as a block, which put a
+24-section document with small tables on the new path and took those properties from documents that
+had never been slow. Cells measured about a quarter of a paragraph's memory, hence the weight.
+
+**What was tried first.** Each was built and measured with the same 2 MiB document.
+
+| Approach | Result |
+| --- | --- |
+| `LazyVStack` of pieces | No frame out of place and exact jumps, but it keeps every row it has shown: 580 MiB after reading to the end |
+| `LazyVStack` whose rows drop their content when they leave | Flat memory, but it loses its place scrolling back: blank frames, and a content size that shrinks under the reader |
+| `List` | Row estimates far from the heights; hundreds of frames out of place, and jumps that don't land |
+| `VStack` with `scrollPosition(id:)` | SwiftUI doesn't keep the place when a row above changes height |
+| `VStack`, moving the scroll view from a row's geometry change | The move arrives a frame late |
+
+**Limits, and what was given up.** Selection doesn't cross pieces. The scroll indicator moves as
+estimates become measurements. After a change of width or text size the place is a proportion of
+the piece, not a character, so it can be a few lines out where a piece mixes prose with a table or
+code (in prose it moved 18 characters for a larger text size and 30 for a narrower column, under a
+line); the same width and text size restore exactly. A numbered list divided between pieces sizes
+its marker column in each, which shows where the numbers gain a digit; a quotation's rule breaks
+between pieces. A table or code block scrolled sideways starts again once its piece has
+lost its views. One table of more than 4,000 cells, or one list item of more than 1,000 blocks, is
+refused, as [structure limits](MARKDOWN_RENDERING.md#structure-limits) describes: one piece measured
+150 MiB and 1.1 s as a table of 1,500 cells, 420 MiB and 3.0 s as one of 4,000, and 280 MiB and
+1.7 s as a list item of 1,500 blocks. Documents the rich renderer takes are not divided.
+
+**Regression checks.** `LongDocumentTests` covers the division (nothing lost or reordered, headings
+and Find results in the right piece, lists divided only between top-level items with their numbers
+kept, tables and list items whole, a piece ended before a large table, the weight of a cell, the refusal)
+and the geometry (which pieces are near at rest and in flight, one piece a step with those on
+screen first, the pieces a scroll in flight will stop among and when they are built, how they join
+those around the screen, the bound on what the pieces with views cost, the piece that stays put, text kept in
+place while the piece above it is given its views, estimates). `DocumentTextIndexTests` compares a
+divided index with the undivided one for every document in its corpus, this repository's
+documentation included. `LongDocumentViewTests` hosts the reader: the 2 MiB document shown within
+five seconds with no more than eleven screens of text views and under 200 MiB added; reading 700 KB
+with images to the end with no more than twenty-three screens of them; a heading in a piece without views shown, then 9,000 points
+scrolled up, down and up again with no frame out of place and no gap in the middle of the screen;
+a place saved through `ReadingPositionStore` on disk shown on opening (the store refused the
+anchor kind at first, and a document opened again began at its top: `ReadingPositionStoreTests`
+now round-trips the kind); the place kept through a larger text size and a narrower column; a
+selected piece keeping its views far from the screen and letting them go once deselected. With the
+scroll move taken out, the scrolling, restoring and resizing tests fail.
+
+**Found on the way.** A numbered list's hundredth marker wrapped to "10" over "0." in any document,
+divided or not: the marker was offered less than its width and reported the narrower one. Markers
+now take the width they need ([Textual patches](../Vendor/Textual/UPSTREAM.md)).
+
+**On the phone.** The second version was tried by hand on the iPhone 17 Pro, in a Release build:
+flinging hard back and forth, which had shown the stutter and blanking, behaved as expected. An
+XCTest scrolling measurement (`scrollingAndDecelerationMetric`, eighteen hard flicks) reported no
+hitches and 95 frames a second, but also a frame count of zero, so its zeros are not relied on; the
+first version was never measured this way. On an iPad Pro 11-inch (M5) the same build passed the
+same hand checks, the hard flinging among them.
+
+Instruments (Animation Hitches) then recorded the third build on the same phone while a UI test
+flicked the 2 MiB document thirteen times, half a screen at 9,000 points a second. With the text
+moving faster than a line or so a frame, one frame was late by 8 ms for the app's own work in the
+whole recording. Each flick ended with two to five frames late by 17 ms: the pieces further out
+being built, 19 to 22 ms each, once the scroll had under 16 points left to go, as intended. Seven
+more frames, late by 8 to 33 ms, were charged to rendering or to nothing and not to the app's
+updates: five on a five-second beat that nothing in the app keeps, and two straight after another.
+One of 1.43 s fell where the recording's own profile ends, 68 seconds in, with nothing to say what
+it was. The driver's reads of the accessibility tree, seven of 40 to 85 ms before each flick, stall
+the main thread while nothing moves and are not hitches. The same test with XCTest's memory
+measure: 133 MB at most, and 129 MB after each round of six flicks.
+
+**Not measured.** The render server's share of a frame under a hand: Instruments recorded the
+phone only over a cable, and of five recordings made over one the two with flinging in them lost
+their data as they were stopped, the rest having none in them; two before those were lost to the
+link over Wi-Fi. The second hand run was 44 flicks, a quarter of the first. Where the time goes
+when listings are built where a flick lands: the driver's flicks don't carry far enough to leave
+the text, so only a hand shows it, and a hand is what Instruments lost. VoiceOver through a long
+document.
+
 ## Markdown preparation: one parse (14 November 2026)
 
 Measured on a MacBook Air (M3, 8 cores, 16 GB) with macOS 27.2.1 and Xcode 27.2, in a release

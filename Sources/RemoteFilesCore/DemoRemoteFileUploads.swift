@@ -1,23 +1,86 @@
 import Foundation
 
-/// What Demo's sample server has been sent: kept in memory for this run of the app, so an upload or copy
-/// tried in Demo appears in its folder and opens, and nothing is written anywhere.
+/// What has been done to Demo's sample server: kept in memory for this run of the app, so an upload, a
+/// copy, an edit, a move or a deletion tried in Demo shows in its folder, and nothing is written anywhere.
 actor DemoUploads {
     static let shared = DemoUploads()
     /// Bytes kept for one uploaded file. A larger one is listed with its size and opens as too large.
     static let keptBytes = 8 * 1024 * 1024
     private var files: [RemotePathKey: (entry: RemoteEntry, bytes: Data?)] = [:]
+    /// Names taken away, by deleting them or moving them elsewhere.
+    private var removed: Set<RemotePathKey> = []
+    /// Folders given a new place or name, and the sample folder each still shows.
+    private var folders: [RemotePathKey: String] = [:]
 
-    func store(_ entry: RemoteEntry, bytes: Data?) { files[RemotePathKey(entry.path)] = (entry, bytes) }
+    /// Puts the sample server back as it started. For tests, which share this one server.
+    func reset() { files = [:]; removed = []; folders = [:] }
+
+    func store(_ entry: RemoteEntry, bytes: Data?) {
+        let key = RemotePathKey(entry.path)
+        files[key] = (entry, bytes); removed.remove(key)
+    }
     func entry(at path: String) -> RemoteEntry? { files[RemotePathKey(path)]?.entry }
     /// Nil when nothing was uploaded there; `.some(nil)` when it was, and was too large to keep.
     func bytes(at path: String) -> Data?? { files[RemotePathKey(path)].map(\.bytes) }
-    /// The sample folder with what was uploaded into it, an upload taking the place of a sample of its name.
+    /// The sample folder with what was uploaded into it, an upload taking the place of a sample of its name,
+    /// and without what was deleted or moved out of it.
     func merged(into snapshot: DirectorySnapshot) -> DirectorySnapshot {
-        let added = files.values.map(\.entry).filter { RemotePath.parent(of: $0.path).utf8.elementsEqual(snapshot.path.utf8) }
-        guard !added.isEmpty else { return snapshot }
-        let replaced = Set(added.map { RemotePathKey($0.path) })
+        let here: (String) -> Bool = { RemotePath.parent(of: $0).utf8.elementsEqual(snapshot.path.utf8) }
+        let added = files.values.map(\.entry).filter { here($0.path) }
+            + folders.keys.filter { here($0.path) }.map { RemoteEntry(name: RemotePath.name(of: $0.path), path: $0.path, kind: .directory) }
+        guard !added.isEmpty || !removed.isEmpty else { return snapshot }
+        let replaced = Set(added.map { RemotePathKey($0.path) }).union(removed)
         return DirectorySnapshot(path: snapshot.path, entries: snapshot.entries.filter { !replaced.contains(RemotePathKey($0.path)) } + added)
+    }
+
+    /// Whether this path, or a folder it is in, was deleted or moved away.
+    func isRemoved(_ path: String) -> Bool {
+        var path = path
+        while true {
+            let key = RemotePathKey(path)
+            if folders[key] != nil || files[key] != nil { return false }
+            if removed.contains(key) { return true }
+            guard path != "/" else { return false }
+            path = RemotePath.parent(of: path)
+        }
+    }
+    /// The sample path whose contents `path` shows: itself, unless it is or lies in a folder that was moved.
+    func sample(for path: String) -> String {
+        var folder = path, below: [Substring] = []
+        while folder != "/" {
+            if let original = folders[RemotePathKey(folder)] { return below.reversed().reduce(original) { RemotePath.appending(String($1), to: $0) } }
+            below.append(Substring(RemotePath.name(of: folder)))
+            folder = RemotePath.parent(of: folder)
+        }
+        return path
+    }
+    func isMovedFolder(_ path: String) -> Bool { folders[RemotePathKey(path)] != nil }
+
+    func remove(_ path: String) {
+        let prefix = RemotePath.childPrefix(of: path).utf8
+        let inside: (RemotePathKey) -> Bool = { $0.path.utf8.elementsEqual(path.utf8) || $0.path.utf8.starts(with: prefix) }
+        for key in files.keys where inside(key) { files[key] = nil }
+        for key in folders.keys where inside(key) { folders[key] = nil }
+        removed = removed.filter { !inside($0) }
+        removed.insert(RemotePathKey(path))
+    }
+    /// Gives a folder a new path. What was uploaded, deleted or moved inside it goes with it.
+    func moveFolder(_ source: String, to destination: String) {
+        let original = sample(for: source)
+        let prefix = RemotePath.childPrefix(of: source), target = RemotePath.childPrefix(of: destination)
+        let rebased: (String) -> String? = { $0.utf8.starts(with: prefix.utf8) ? target + String($0.utf8.dropFirst(prefix.utf8.count))! : nil }
+        let kept = files.compactMap { key, value in rebased(key.path).map { (key, $0, value) } }
+        let gone = removed.compactMap { key in rebased(key.path).map { (key, $0) } }
+        let nested = folders.compactMap { key, value in rebased(key.path).map { (key, $0, value) } }
+        remove(source)
+        for (_, path, value) in kept {
+            let entry = RemoteEntry(name: value.entry.name, path: path, kind: value.entry.kind, size: value.entry.size, modifiedAt: value.entry.modifiedAt)
+            files[RemotePathKey(path)] = (entry, value.bytes)
+        }
+        for (_, path) in gone { removed.insert(RemotePathKey(path)) }
+        for (_, path, value) in nested { folders[RemotePathKey(path)] = value }
+        folders[RemotePathKey(destination)] = original
+        removed.remove(RemotePathKey(destination))
     }
 }
 

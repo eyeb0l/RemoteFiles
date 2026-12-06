@@ -1,6 +1,6 @@
 # RemoteFiles roadmap
 
-RemoteFiles is an SFTP browser: browsing is read-only, and uploads and copies between servers are explicit. This page separates work that remains to be done from features already available. It is a list of possibilities and outstanding checks, not a release schedule.
+RemoteFiles is an SFTP browser: browsing is read-only, and uploads, copies between servers, renames, moves, deletions and edits are explicit. This page separates work that remains to be done from features already available. It is a list of possibilities and outstanding checks, not a release schedule.
 
 <a id="after-the-first-real-usage-session"></a>
 ## Acceptance still needed
@@ -18,6 +18,7 @@ does not block RemoteFiles; see [dependency maintenance](docs/CITADEL_UPSTREAM.m
 
 - More verified private-key protection formats, post-quantum identities, and security keys such as a YubiKey (`sk-` identities). OpenSSH's only post-quantum identity, `ssh-mldsa44-ed25519`, is enabled from 10.6 (October 2026), whose keys replace those of the experimental `@openssh.com` version in 10.4 and 10.5. Importing it waits for wider server support and a settled specification (its draft was replaced in 2026), and needs an ML-DSA-44 implementation, which neither CryptoKit nor swift-crypto has. OpenSSH RSA/ECDSA imports, optional biometric unlock and [Secure Enclave keys](docs/KEY_SUPPORT.md#secure-enclave-keys) are already available; see [key support](docs/KEY_SUPPORT.md).
 - Physical-device layout and memory acceptance of reading history. Layout-independent text/block anchors cover Markdown, Source (including plain text) and static HTML; remote and offline PDFs save their page position; offline copies share the connected reader's history; inactive reader-content eviction is implemented. Standalone images fit their view and have no position to save. See [reader behavior](docs/READER.md).
+- Building a long Markdown document of code listings as cheaply as one of prose. Where a hard flick lands in a document of 60- to 140-line listings, an iPhone 17 Pro spends two successive frames of 40 to 70 ms building the text, against one of 19 to 37 ms for prose; grey lines stand in for the text at that moment and nothing was noticed by hand. Two changes to how much is built at once made no difference and were withdrawn, and the cause is not established: it needs a profile from a device flung by hand, which no Instruments recording survived. See [long documents](docs/READER_PERFORMANCE.md#long-documents-views-for-the-parts-near-the-screen-5-december-2026).
 - Updating saved search indexes while the app is closed. Indexes set to **Update Automatically** update only while the app is open and connected; see [folder search](docs/FOLDER_BROWSING.md#updating-automatically).
 - Offline synchronization, File Provider, multiple jump hops, other protocols such as FTP/FTPS, optional terminal handoff, deeper Tailscale onboarding and additional iPad multiwindow workflows. Keyboard shortcuts, arrow-key selection in folder lists and Escape to close Find are available; see [iPad workspace](docs/IPAD.md#keyboard-shortcuts).
 - Physical-device acceptance of multi-gigabyte downloads and of resuming after iOS ends a background transfer. Managed downloads continue interrupted files from their received bytes while the remote file is unchanged; on the iPhone this [passed](docs/REAL_SERVER_ACCEPTANCE.md#2-november-2026-download-resume) after Airplane Mode and a force quit. See [downloads](docs/DOWNLOADS.md#resuming-interrupted-downloads).
@@ -46,8 +47,8 @@ These features still need physical-device acceptance; see [the dated status reco
 
 ## Remote editing
 
-[Uploads and copies between servers](docs/TRANSFERS.md) are available: each is asked for, written under a partial name until complete, and never replaces a file without an answer. Uploading or copying a whole folder, choosing several files to copy at once, new folders, renaming and deleting are not.
+[Uploads and copies between servers](docs/TRANSFERS.md) are available: each is asked for, written under a partial name until complete, and never replaces a file without an answer. So are [renaming, moving and deleting files and folders, and editing text files in place](docs/FILE_MANAGEMENT.md): a deletion asks first, and a saved edit checks that the server's copy is still the one that was opened. Uploading or copying a whole folder, choosing several files to copy at once and new folders are not.
 
-Editing a remote file in place would need its own iteration: detecting that the server's copy changed since it was read, and saving through the same safe replacement. Remote browsing does not write files. The separately confirmed [public-key installation](docs/PUBLIC_KEY_INSTALLATION.md) feature can update `authorized_keys` on a compatible server.
+The editor always wraps lines and has no line numbers; renaming or moving from the reader, a trash or undo for deletions, and moves between file systems on one server are not included. Remote browsing does not write files. The separately confirmed [public-key installation](docs/PUBLIC_KEY_INSTALLATION.md) feature can update `authorized_keys` on a compatible server.
 
 A VPN, companion Mac service, accounts, analytics, monetisation, backend and App Store release preparation are outside this preview.

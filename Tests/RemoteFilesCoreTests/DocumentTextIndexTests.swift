@@ -161,8 +161,11 @@ final class DocumentTextIndexTests: XCTestCase {
     func testOneParseGivesThePartsHeadingsFindResultsAndRendererOfSeparateParses() throws {
         let corpus = Self.equivalenceCorpus
         var refused = 0, enhanced = 0
+        var divided = 0
         for (name, text) in corpus {
-            let index = try DocumentTextIndex(text: text, markdown: true)
+            // The separate parses describe the document laid out at once; a long one divided is
+            // compared with that below.
+            let index = try DocumentTextIndex(text: text, markdown: true, dividedAbove: .max)
             let reference = try ReferenceMarkdownIndex(text)
             XCTAssertEqual(index.isSourceOnly, reference.parts == nil, name)
             if index.isSourceOnly { refused += 1 }
@@ -179,7 +182,13 @@ final class DocumentTextIndexTests: XCTestCase {
                 XCTAssertEqual(try index.matches(query, inSource: false).targets, reference.matches(query), "\(name): \(query)")
                 XCTAssertEqual(try index.matches(query, inSource: true).targets.count, reference.sourceMatches(query, in: text), "\(name): \(query)")
             }
+            let pieces = try DocumentTextIndex(text: text, markdown: true)
+            XCTAssertFalse(pieces.isSourceOnly, name)
+            guard pieces.isDivided else { Self.assertSameParts(pieces.parts, expected, name); continue }
+            divided += 1
+            try Self.assertPieces(pieces, of: index, name)
         }
+        XCTAssertGreaterThanOrEqual(divided, 1, "A long document is covered")
         if FileManager.default.fileExists(atPath: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs").path) {
             XCTAssertGreaterThan(corpus.count, 40, "The repository's documentation is part of the corpus")
         }
@@ -200,6 +209,49 @@ final class DocumentTextIndexTests: XCTestCase {
                                                                   checkingEnhancedRendering: true).document {
                 XCTAssertFalse(prepared.runs.contains { $0.markdownSourcePosition != nil }, name)
                 XCTAssertEqual(prepared, try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true), name)
+            }
+        }
+    }
+
+    /// A long document's pieces are the same text in the same order, with the same headings and
+    /// Find results, each pointing into the piece that holds it.
+    private static func assertPieces(_ divided: DocumentTextIndex, of whole: DocumentTextIndex, _ name: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(divided.parts.map(\.id), Array(divided.parts.indices), name, file: file, line: line)
+        var joined: [MarkdownPart] = [], text = AttributedString(), stretch: Int?
+        func end() { if stretch != nil { joined.append(.init(id: joined.count, content: .text(text))); text = AttributedString(); stretch = nil } }
+        for part in divided.parts {
+            switch part.content {
+            case .text(let value):
+                let piece = try XCTUnwrap(part.piece, name, file: file, line: line)
+                XCTAssertLessThanOrEqual(piece.cost, LongDocument.maximumPieceCost, name, file: file, line: line)
+                if stretch != piece.stretch { end() }
+                XCTAssertEqual(piece.charactersBefore, text.characters.count, name, file: file, line: line)
+                XCTAssertEqual(piece.characters, value.characters.count, name, file: file, line: line)
+                text += value; stretch = piece.stretch
+            case .image:
+                XCTAssertNil(part.piece, name, file: file, line: line)
+                end(); joined.append(.init(id: joined.count, content: part.content))
+            }
+        }
+        end()
+        assertSameParts(joined, whole.parts, name, file: file, line: line)
+        XCTAssertEqual(divided.headings.map(\.id), whole.headings.map(\.id), name, file: file, line: line)
+        XCTAssertEqual(divided.headings.map(\.title), whole.headings.map(\.title), name, file: file, line: line)
+        XCTAssertEqual(divided.linksNeedingConfirmation, whole.linksNeedingConfirmation, name, file: file, line: line)
+        XCTAssertEqual(divided.requiresEnhancedRendering, whole.requiresEnhancedRendering, name, file: file, line: line)
+        let strings = Dictionary(uniqueKeysWithValues: divided.parts.compactMap { part -> (Int, NSString)? in
+            if case .text(let value) = part.content { return (part.id, String(value.characters) as NSString) }; return nil
+        })
+        for heading in divided.headings {
+            let piece = try XCTUnwrap(heading.target.partID.flatMap { strings[$0] }, name, file: file, line: line)
+            XCTAssertEqual(piece.substring(with: heading.target.range), heading.title, name, file: file, line: line)
+        }
+        for query in ["the", "Image", "☐", "é", " "] {
+            let found = try divided.matches(query, inSource: false, limit: 100_000).targets
+            XCTAssertEqual(found.count, try whole.matches(query, inSource: false, limit: 100_000).targets.count, "\(name): \(query)", file: file, line: line)
+            for target in found.prefix(200) {
+                let piece = try XCTUnwrap(target.partID.flatMap { strings[$0] }, name, file: file, line: line)
+                XCTAssertEqual(piece.substring(with: target.range).compare(query, options: [.caseInsensitive, .diacriticInsensitive]), .orderedSame, "\(name): \(query)", file: file, line: line)
             }
         }
     }

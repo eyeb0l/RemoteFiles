@@ -37,40 +37,81 @@ public struct DocumentTextIndex: Sendable {
     /// The parts' links that `ExternalLinkPolicy` confirms before opening. Found here, away from the
     /// UI actor, because a document can hold a hundred thousand of them.
     public let linksNeedingConfirmation: Set<URL>
+    /// The document is long enough that its text parts are pieces laid out a few at a time
+    /// (`LongDocument`), rather than everything between two images.
+    public let isDivided: Bool
     private let rendered: [(Int, String)]
 
     /// Parses Markdown once. Throws only `CancellationError`, between its phases; the parse itself
     /// can't be interrupted.
-    public init(text: String, markdown: Bool) throws {
+    ///
+    /// `dividedAbove` is the cost of laying the text out past which it is divided into pieces.
+    public init(text: String, markdown: Bool, dividedAbove: Int = LongDocument.dividedAbove) throws {
         source = text
         guard markdown else {
             self.parts = []; self.headings = []; self.rendered = []; self.isSourceOnly = false; self.requiresEnhancedRendering = false
-            self.linksNeedingConfirmation = []
+            self.linksNeedingConfirmation = []; self.isDivided = false
             return
         }
         // Index the original structure before splitting images into their own views.
         // An inline image can divide one heading across several rendering parts.
         let document: AttributedString
+        let plan: LongDocument.Plan
         do {
-            (document, requiresEnhancedRendering) = try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true,
-                                                                                        checkingEnhancedRendering: true)
+            let enhanced: Bool
+            (document, enhanced) = try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true,
+                                                                      checkingEnhancedRendering: true)
+            // The rich renderer lays its page out itself: it has no pieces, and what one may cost is no
+            // bound on it.
+            plan = enhanced ? LongDocument.Plan() : try LongDocument.plan(document, dividedAbove: dividedAbove)
+            requiresEnhancedRendering = enhanced
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             // Source is then the only way to read the document, so Find must still work there.
             self.parts = []; self.headings = []; self.rendered = []; self.isSourceOnly = true; self.requiresEnhancedRendering = false
-            self.linksNeedingConfirmation = []
+            self.linksNeedingConfirmation = []; self.isDivided = false
             return
         }
+        let divided = plan.isDivided
         var preparedParts: [MarkdownPart] = []
         var textSlices: [(id: Int, range: Range<AttributedString.Index>)] = []
         var rendered: [(Int, String)] = []
-        func appendText(_ range: Range<AttributedString.Index>) {
+        var cuts = plan.cuts[...], stretch = 0
+        func appendPiece(_ range: Range<AttributedString.Index>, after: LongDocument.Cut?, before: LongDocument.Cut?, charactersBefore: inout Int) {
             guard !range.isEmpty else { return }
             let value = AttributedString(document[range]), id = preparedParts.count
-            preparedParts.append(.init(id: id, content: .text(value)))
+            let string = String(value.characters)
+            var piece: MarkdownPart.Piece?
+            if divided {
+                var blocks = 0, cost = 0, last: Int?, first = true
+                for run in value.runs {
+                    let components = run.presentationIntent?.components ?? []
+                    let leaf = components.first?.identity
+                    if first || leaf != last { blocks += 1; cost += LongDocument.cost(of: components) }
+                    first = false; last = leaf
+                }
+                piece = .init(blocks: blocks, cost: cost, length: string.utf16.count, continuesListBefore: after?.insideList ?? false,
+                              continuesListAfter: before?.insideList ?? false, stretch: stretch,
+                              charactersBefore: charactersBefore, characters: string.count)
+                charactersBefore += string.count
+            }
+            preparedParts.append(.init(id: id, content: .text(value), piece: piece))
             textSlices.append((id, range))
-            rendered.append((id, String(value.characters)))
+            rendered.append((id, string))
+        }
+        /// The text between two images: one part, or for a long document its pieces.
+        func appendText(_ range: Range<AttributedString.Index>) {
+            guard !range.isEmpty else { return }
+            var start = range.lowerBound, after: LongDocument.Cut?, charactersBefore = 0
+            while let cut = cuts.first, cut.index < range.upperBound {
+                cuts.removeFirst()
+                guard cut.index > start else { continue }
+                appendPiece(start..<cut.index, after: after, before: cut, charactersBefore: &charactersBefore)
+                start = cut.index; after = cut
+            }
+            appendPiece(start..<range.upperBound, after: after, before: nil, charactersBefore: &charactersBefore)
+            stretch += 1
         }
         var start = document.startIndex
         for run in document.runs where run.imageURL != nil {
@@ -140,6 +181,7 @@ public struct DocumentTextIndex: Sendable {
         try Task.checkCancellation()
         linksNeedingConfirmation = ExternalLinkPolicy.linksNeedingConfirmation(in: preparedParts)
         parts = preparedParts; self.rendered = rendered; self.headings = headings; isSourceOnly = false
+        isDivided = divided
     }
 
     public func matches(_ query: String, inSource: Bool, limit: Int = 1_000) throws -> DocumentTextMatches {

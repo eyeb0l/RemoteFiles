@@ -15,7 +15,8 @@ public protocol HostSessionClosing: Sendable {
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
     ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, ResumableManagedDownloading, HostKeyAttesting,
-    SnapshotBatchDownloading, BatchedUploading, BatchedStreaming, KeyExchangeReporting, @unchecked Sendable {
+    SnapshotBatchDownloading, BatchedUploading, BatchedStreaming, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
+    @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
     private let lock = NSLock()
     private var hosts: [UUID: SFTPRemoteFileService] = [:]
@@ -174,6 +175,20 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
                                              progress: @escaping DownloadProgressHandler) async throws -> AttestedDownload {
         try await host(profile).attestedDownloadSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot, destination: destination,
                                                              limit: limit, progress: progress)
+    }
+
+    // MARK: Deleting, moving and saving
+
+    public func deleteItems(profile: ConnectionProfile, items: [RemoteDeleteItem],
+                            progress: @escaping RemoteDeleteProgressHandler) async throws -> RemoteDeleteOutcome {
+        try await host(profile).deleteItems(profile: profile, items: items, progress: progress)
+    }
+    public func moveItems(profile: ConnectionProfile, moves: [RemoteMove]) async throws -> [RemoteMoveResult] {
+        try await host(profile).moveItems(profile: profile, moves: moves)
+    }
+    public func saveFile(profile: ConnectionProfile, path: String, contents: Data, expecting: RemoteSaveExpectation,
+                         limit: Int) async throws -> RemoteSaveResult {
+        try await host(profile).saveFile(profile: profile, path: path, contents: contents, expecting: expecting, limit: limit)
     }
 
     // MARK: Uploads and copies

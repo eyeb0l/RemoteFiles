@@ -53,6 +53,25 @@ Deferred Markdown blocks keep the visible location when their measured heights
 arrive after a busy main-thread layout. The bounded correction applies the final
 measured change before stopping; an active scroll takes priority.
 
+<a id="long-documents"></a>
+## Long documents
+
+A rendered Markdown document of more than about 1,000 blocks (paragraphs, headings and list items, with four table cells counted as one) is laid out a few screens at a time. A shorter document is laid out at once, as before. Only the part near the screen has views; the rest is empty space of the height it had when last shown, or of an estimate until it has been shown. A document of 2 MiB opens in about the time a short one does, and reading it through holds no more than the twenty screens around where you are. Find, Headings, links and the saved reading position work as in any document, and a result or heading far from the screen is laid out when you go to it.
+
+What differs from a shorter document:
+
+- **Selection** stays within one part of the document, a section or about eight blocks, as it already stops at an image. The part holding a selection keeps it while you scroll away and back, and selecting in another part or tapping the text ends it, so the document has one selection at a time. Use **Source** to select across the whole text.
+- **A hard flick** that carries further than the text already laid out, about eight screens, passes over grey lines where the text will be while it is moving too fast to read, and stops among text that is there. Laying text out stops the screen for a few frames, so it is done where a flick will stop and while the document is still, not under text that is moving. The lines have the number and the lengths the text is expected to have, not its words; a scroll caught by a finger on the way shows them until its text is laid out, once the finger has stayed for a moment (80 ms) or slowed: a finger that is off again at once, flicking on, is given none. Flicking again and again as fast as possible, there is little but the lines until the last flick is left to stop.
+- **The scroll indicator** is approximate until the parts it passes have been shown, since their heights are estimates until then. What is on screen doesn't move when a part above takes its real height.
+- **Reading position** is kept as a part of the document and how far through it. Opening the document again at the same width and text size shows exactly the same place. After rotating, resizing or changing the text size the place is the same proportion of the way through that part, which measured within a line of where it was in plain text and can be a few lines out where a part mixes text with code or a table. A place left part-way down a picture that takes more than a second or so to arrive comes back with the text under the picture where it was and the picture's foot above it, not the same way down the picture: text already on screen is not moved for a picture that comes late. A position saved by an earlier version in the text of a long document is restored to the part that holds it; one saved in a table, a code block or an image starts at the top once.
+- **A numbered list** divided between two parts sizes the space for its numbers in each part, so where the numbers gain a digit the items of one part can sit a digit's width further in than their neighbours.
+- **A quotation** of more than about twenty-five paragraphs has a small break in the rule down its side where two parts meet.
+- **A wide table or code block** scrolled sideways returns to its start once its part of the document has been more than ten screens away.
+- **VoiceOver** has the parts with views to read, so its rotor lists the headings and links near where you are; **Headings** lists every one. Reading a long document through with VoiceOver has not yet been tried on a device.
+- **A single table of more than 4,000 cells, or a single list item holding more than 1,000 blocks,** isn't rendered, because it can be neither laid out at once nor divided: the reader shows **Rendered Preview Unavailable**, and **Source** shows the text. See [structure limits](MARKDOWN_RENDERING.md#structure-limits).
+
+Documents with Mermaid, math or embedded HTML use the rich renderer, which lays its page out itself, is not divided and is not held to that last limit. The design and its measurements are in [long documents](READER_PERFORMANCE.md#long-documents-views-for-the-parts-near-the-screen-5-december-2026).
+
 ## Read source
 
 The bottom bar switches Markdown, HTML and SVG between **Rendered** and **Source**.
@@ -66,6 +85,10 @@ Use **Source** where offered to see the original text. Supported languages are h
 Lines wrap by default. Choose **Document actions → Wrap Lines** to turn wrapping off and scroll horizontally; the preference is remembered. Very long lines and large documents use a width-bounded read-only view to avoid an oversized layout surface. The actions menu explains when this limit applies. Malformed JSON remains readable as source.
 
 Source uses a selectable native text viewport for both short and long documents. Highlighting is prepared off the main actor; plain text appears first. A file over 256 KiB, or with any line over 4,096 bytes (a minified script, an embedded image), stays plain: colouring a long line takes time that grows with the square of its length. The local token cache holds at most two documents within an estimated 2 MiB, and clears on disconnect, backgrounding or memory warning. No remote scripts are loaded for highlighting.
+
+### Edit
+
+The pencil in a text file's toolbar opens it in the [editor](FILE_MANAGEMENT.md#editing-text-files), which saves back to the server and returns here showing what was saved. It is offered for whole text files on a live connection, not for offline copies.
 
 ### Hidden characters that reorder text
 
@@ -98,5 +121,7 @@ Control Centre, Notification Centre, a system prompt and Face ID make the app in
 ## Reader memory
 
 Leaving a connected reader releases its decoded preview and parsed navigation index. Backgrounding unmounts the renderer and releases its parsed index, while retaining the selected reader’s bounded original text so a failed reconnect can still show the previous copy. Returning prepares them again from the bounded raw-byte cache when available and revalidates with the server. Offline readers release their local preview and verified lease when inactive. Reading anchors remain small and contain no document text.
+
+A long rendered document holds views for the parts within eight screens of what is visible once it is at rest, keeps those within ten screens, and lets the rest go as you scroll; see [long documents](#long-documents). That is the reach of a hard flick either way. It measured 55 MiB with a long document open at its top and 34 MiB more at most on the way to its end, on the simulator. A part with a selection, or one holding a Find result or heading on its way to being shown, keeps its views wherever the screen is.
 
 Markdown overflow geometry retains at most 64 entries within an estimated 2 MiB budget. It clears on reader detachment, inactivity and memory warnings. Oversized entries are not cached; their content still renders. This is an accounting budget for cached geometry keys, not a bound on the renderer's total resident memory. The active document still needs its parsed text and native layout. Physical-device memory and layout acceptance remain separate from simulator checks.

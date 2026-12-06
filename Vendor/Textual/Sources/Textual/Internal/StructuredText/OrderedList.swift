@@ -88,6 +88,10 @@ extension StructuredText {
           )
         )
       )
+      // RemoteFiles: a marker takes the width it needs. Beside a paragraph the stack offered
+      // "100." less, it wrapped to "10" over "0.", and the width it then reported was the
+      // narrower one, so the column never grew.
+      .fixedSize()
       .background {
         // Propagate the marker width
         GeometryReader { proxy in

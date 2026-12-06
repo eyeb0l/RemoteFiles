@@ -103,6 +103,27 @@ struct FolderListing: Sendable {
         // Without hidden names the two arrays share one buffer.
         defaultRows = rows.contains { RemotePath.isHidden($0.entry.name) } ? rows.filter { !RemotePath.isHidden($0.entry.name) } : rows
     }
+    private init(path: String, rows: [FolderRow], defaultRows: [FolderRow]) {
+        self.path = path; self.rows = rows; self.defaultRows = defaultRows
+    }
+    /// This listing without the rows at `paths`, in the same order. With nothing to remove it is the same listing.
+    /// Paths are told apart by their bytes, so a name is never taken out with another that differs from it
+    /// only in how an accent is written.
+    func removing(_ paths: Set<RemotePathKey>) -> FolderListing {
+        guard !paths.isEmpty, rows.contains(where: { paths.contains(RemotePathKey($0.id)) }) else { return self }
+        let kept = rows.filter { !paths.contains(RemotePathKey($0.id)) }
+        return FolderListing(path: path, rows: kept,
+                             defaultRows: kept.contains { RemotePath.isHidden($0.entry.name) } ? kept.filter { !RemotePath.isHidden($0.entry.name) } : kept)
+    }
+    /// This listing with the row at `source` under the name it was just given, where that name sorts. The
+    /// folder is listed again after a rename, which confirms it; this is what shows meanwhile.
+    func renaming(_ source: String, to destination: String) -> FolderListing {
+        guard let old = rows.first(where: { $0.id.utf8.elementsEqual(source.utf8) })?.entry else { return self }
+        var entries = rows.map(\.entry).filter { !$0.path.utf8.elementsEqual(source.utf8) && !$0.path.utf8.elementsEqual(destination.utf8) }
+        entries.append(RemoteEntry(name: RemotePath.name(of: destination), path: destination, kind: old.kind, size: old.size,
+                                   modifiedAt: old.modifiedAt, link: old.link))
+        return FolderListing(DirectorySnapshot(path: path, entries: entries))
+    }
     func visible(query: String, showHidden: Bool, order: FolderSortOrder, options: SearchQueryOptions = .init()) -> [FolderRow] {
         if query.isEmpty && order == .name && options == SearchQueryOptions() { return showHidden ? rows : defaultRows }
         let filter = FolderFilter(query: query, options: options)

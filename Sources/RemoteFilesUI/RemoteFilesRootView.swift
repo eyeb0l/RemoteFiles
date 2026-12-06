@@ -222,11 +222,22 @@ struct AppNavigation: View {
         .disabled(model.isDisconnecting)
         // A sheet publishes its own navigation, if it has any.
         .focusedSceneValue(\.navigationCommands, model.sheet == nil && !model.isDisconnecting ? navigationCommands : nil)
-        .safeAreaInset(edge: .bottom) { if model.sheet == nil { OfflinePinProgress(model: model) } }
-        .sheet(item: $model.sheet) { sheet in
+        .safeAreaInset(edge: .bottom) {
+            if model.sheet == nil {
+                VStack(spacing: 0) {
+                    FileActivityBar(files: model.files)
+                    OfflinePinProgress(model: model)
+                }
+            }
+        }
+        // An editor in front shows a key or host prompt itself; anything else waits until it has closed.
+        .sheet(item: Binding(get: { model.editorCovers ? nil : model.sheet }, set: { if !model.editorCovers { model.sheet = $0 } })) { sheet in
             Group {
                 if case .offlineFiles = sheet { OfflineFilesView(model: model) }
-                else {
+                else if case .move(let profile, let folder, let entries, let showHidden) = sheet {
+                    // Its stack starts several folders deep, so it keeps its own path.
+                    MoveDestinationPicker(model: model, profile: profile, folder: folder, entries: entries, showHidden: showHidden)
+                } else {
                     NavigationStack {
                         switch sheet {
                         case .connection(let id): ConnectionEditor(model: model, existing: id.flatMap(model.profile))
@@ -235,6 +246,7 @@ struct AppNavigation: View {
                         case .downloads: DownloadsView(model: model)
                         case .transfers: TransfersView(model: model)
                         case .copy(let source, let entries): TransferDestinationPicker(model: model, source: source, entries: entries)
+                        case .move: EmptyView()
                         case .trust(let endpoint, let key): TrustView(model: model, endpoint: endpoint, key: key)
                         case .changed(let endpoint, let previous, let current): ChangedHostView(model: model, endpoint: endpoint, previous: previous, current: current)
                         case .unlock(let identity): UnlockKeyView(model: model, identity: identity)
@@ -242,9 +254,19 @@ struct AppNavigation: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) { OfflinePinProgress(model: model) }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 0) {
+                    FileActivityBar(files: model.files)
+                    OfflinePinProgress(model: model)
+                }
+            }
             .tint(RemoteFilesStyle.accent)
         }
+        // Said once nothing is in front of it: an editor covering the window would hide it, and it waits.
+        .alert(model.files.failure?.title ?? "", isPresented: Binding(get: { model.files.failure != nil && model.sheet == nil && !model.editorCovers },
+                                                                     set: { if !$0 { model.files.failure = nil } })) {
+            Button("OK") { model.files.failure = nil }
+        } message: { Text(model.files.failure?.message ?? "") }
         .alert("Something went wrong", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button("OK") { model.errorMessage = nil }
         } message: { Text(model.errorMessage ?? "") }
@@ -308,11 +330,19 @@ private final class WorkspaceColumnFrames {
     static func overlaps(_ a: CGRect, _ b: CGRect) -> Bool { a.intersection(b).width > 1 }
 }
 
+/// Whether a folder on screen is marking rows, for the workspace around it.
+struct SelectingRowsKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
 private struct IPadWorkspace: View {
     @Bindable var model: AppModel
     @State private var visibility: NavigationSplitViewVisibility = .all
     @State private var frames = WorkspaceColumnFrames()
     @State private var collapsedAfterSelection = false
+    /// The folder column is marking rows, and its leading edge is Select All's.
+    @State private var selectingRows = false
     @State private var libraryRevealAttempts = 0
     @State private var libraryRevealRequest = 0
     private struct LibraryReveal: Equatable { let visibility: NavigationSplitViewVisibility; let request: Int }
@@ -360,12 +390,15 @@ private struct IPadWorkspace: View {
                     RouteDestination(model: model, route: folder)
                         .id(folder)
                         .toolbar {
-                            if model.canGoBackInWorkspace {
+                            // Not while rows are being marked: Select All has that place, and leaving the
+                            // folder would drop the marks.
+                            if model.canGoBackInWorkspace, !selectingRows {
                                 ToolbarItem(placement: .topBarLeading) {
                                     Button("Previous Folder", systemImage: "chevron.left") { model.goBackInWorkspace() }
                                 }
                             }
                         }
+                        .onPreferenceChange(SelectingRowsKey.self) { [selecting = $selectingRows] in selecting.wrappedValue = $0 }
                 } else {
                     ContentUnavailableView("Choose a folder", systemImage: "folder", description: Text("Pick a connection or favourite."))
                 }

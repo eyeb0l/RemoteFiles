@@ -21,11 +21,13 @@ struct ReaderCommandActions: Equatable {
     var toggleSource: (() -> Void)?
     /// Closes an open Find bar, whether or not its field has focus.
     var closeFind: (() -> Void)?
+    /// Opens the text on screen in the editor.
+    var edit: (() -> Void)?
     var showsSource = false
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.context == rhs.context && lhs.showsSource == rhs.showsSource
-            && available([lhs.refresh, lhs.find, lhs.findNext, lhs.findPrevious, lhs.headings, lhs.toggleSource, lhs.closeFind])
-            == available([rhs.refresh, rhs.find, rhs.findNext, rhs.findPrevious, rhs.headings, rhs.toggleSource, rhs.closeFind])
+            && available([lhs.refresh, lhs.find, lhs.findNext, lhs.findPrevious, lhs.headings, lhs.toggleSource, lhs.closeFind, lhs.edit])
+            == available([rhs.refresh, rhs.find, rhs.findNext, rhs.findPrevious, rhs.headings, rhs.toggleSource, rhs.closeFind, rhs.edit])
     }
 }
 
@@ -116,6 +118,10 @@ public struct RemoteFilesCommands: Commands {
             Button("Search Folder", systemImage: "folder.badge.questionmark") { folder?.search() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(folder == nil)
+            // Not ⌘E: that key is the system's Use Selection for Find, and UIKit drops a command that asks for it.
+            Button("Edit Document", systemImage: "square.and.pencil") { reader?.edit?() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(reader?.edit == nil)
         }
         CommandGroup(after: .toolbar) {
             Button(reader?.showsSource == true ? "Show Rendered" : "Show Source", systemImage: "chevron.left.forwardslash.chevron.right") { reader?.toggleSource?() }

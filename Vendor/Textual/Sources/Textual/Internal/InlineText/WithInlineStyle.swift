@@ -13,14 +13,15 @@ import SwiftUI
 // The view reads `InlineStyle` and `TextEnvironmentValues` from the environment, then produces a
 // styled copy of the attributed string by merging attributes into each matching span.
 //
-// Styling is recomputed whenever the input, style, or environment snapshot changes.
+// Styling is recomputed whenever the input, style, or environment snapshot changes. The styled
+// copy is made while the view's body is evaluated, so the text is there for the first layout.
 
 struct WithInlineStyle<Content: View>: View {
   @Environment(\.overflowReadinessTracking) private var overflowReadinessTracking
   @Environment(\.inlineStyle) private var style
   @Environment(\.textEnvironment) private var environment
 
-  @State private var output: AttributedString?
+  @State private var resolved = Resolved()
 
   private let input: AttributedString
   private let content: (AttributedString) -> Content
@@ -35,23 +36,30 @@ struct WithInlineStyle<Content: View>: View {
 
   var body: some View {
     let readiness = overflowReadinessTracking
-      ? OverflowContentReadiness(ready: output != nil) : OverflowContentReadiness()
-    content(output ?? AttributedString())
+      ? OverflowContentReadiness(ready: true) : OverflowContentReadiness()
+    content(resolved.output(for: Tuple(input, style, environment)))
       .transformPreference(OverflowContentReadyKey.self) { $0.merge(readiness) }
-      .onChange(of: Tuple(input, style, environment), initial: true) { _, newValue in
-        resolve(
-          attributedString: newValue.values.0,
-          style: newValue.values.1,
-          in: newValue.values.2
-        )
-      }
+  }
+}
+
+/// The styled copy of the last input, kept so an unchanged input is not styled again.
+@MainActor private final class Resolved {
+  private var last: (key: Tuple<AttributedString, InlineStyle, TextEnvironmentValues>, output: AttributedString)?
+
+  func output(
+    for key: Tuple<AttributedString, InlineStyle, TextEnvironmentValues>
+  ) -> AttributedString {
+    if let last, last.key == key { return last.output }
+    let output = Self.resolve(attributedString: key.values.0, style: key.values.1, in: key.values.2)
+    last = (key, output)
+    return output
   }
 
-  private func resolve(
+  private static func resolve(
     attributedString: AttributedString,
     style: InlineStyle,
     in environment: TextEnvironmentValues
-  ) {
+  ) -> AttributedString {
     var output = attributedString
 
     for run in attributedString.runs {
@@ -83,6 +91,6 @@ struct WithInlineStyle<Content: View>: View {
       output[run.range].mergeAttributes(attributes, mergePolicy: .keepNew)
     }
 
-    self.output = output
+    return output
   }
 }

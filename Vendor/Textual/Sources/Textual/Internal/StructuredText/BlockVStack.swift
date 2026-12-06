@@ -12,22 +12,99 @@ import SwiftUI
 extension StructuredText {
   struct BlockVStack<Content: View>: View {
     @Environment(\.multilineTextAlignment) private var textAlignment
+    @Environment(\.structuredTextFragment) private var fragment
 
     private let content: Content
+    private let isRoot: Bool
 
-    init(@ViewBuilder content: () -> Content) {
+    init(isRoot: Bool = false, @ViewBuilder content: () -> Content) {
+      self.isRoot = isRoot
       self.content = content()
     }
 
     var body: some View {
       Group(subviews: content) { children in
         BlockVStackLayout(textAlignment: textAlignment) {
-          ForEach(children) {
-            BlockLayoutView($0)
+          ForEach(children) { child in
+            // RemoteFiles: only a document shown as a fragment of a longer one reports the spacing
+            // of its outer blocks; see `StructuredText.EdgeSpacingKey`.
+            BlockLayoutView(
+              child,
+              edge: isRoot
+                ? fragment.map {
+                  .init(
+                    fragment: $0, isFirst: child.id == children.first?.id,
+                    isLast: child.id == children.last?.id)
+                } : nil)
           }
         }
       }
     }
+  }
+}
+
+extension StructuredText {
+  /// One piece of a longer document that an app lays out in pieces.
+  public struct Fragment: Hashable, Sendable {
+    /// The fragment begins between two items of a list that the fragment before it also shows.
+    public var continuesListBefore: Bool
+    /// The fragment ends between two items of a list that the fragment after it also shows.
+    public var continuesListAfter: Bool
+
+    public init(continuesListBefore: Bool = false, continuesListAfter: Bool = false) {
+      self.continuesListBefore = continuesListBefore
+      self.continuesListAfter = continuesListAfter
+    }
+  }
+
+  /// The spacing a fragment's first block asks for above it and its last block below it, which
+  /// nothing inside the fragment applies. A container can collapse them between neighbouring
+  /// fragments as the spacing between two blocks of one document collapses: the larger wins.
+  ///
+  /// Reported only inside ``TextualNamespace/structuredTextFragment(_:)``.
+  public struct EdgeSpacingKey: PreferenceKey {
+    public static let defaultValue = BlockSpacing()
+
+    public static func reduce(value: inout BlockSpacing, nextValue: () -> BlockSpacing) {
+      let next = nextValue()
+      value = BlockSpacing(top: value.top ?? next.top, bottom: next.bottom ?? value.bottom)
+    }
+  }
+
+  fileprivate struct FragmentEdge {
+    let fragment: Fragment
+    let isFirst: Bool
+    let isLast: Bool
+  }
+
+  fileprivate struct EdgeSpacingReport: ViewModifier {
+    @Environment(\.listItemSpacing) private var listItemSpacing
+    @Environment(\.textEnvironment) private var textEnvironment
+
+    let edge: FragmentEdge
+    let blockSpacing: BlockSpacing
+
+    func body(content: Content) -> some View {
+      // Blocks inside this one report to their own stacks, not to the fragment's container.
+      content.transformPreference(EdgeSpacingKey.self) { value in
+        let item = listItemSpacing.resolve(in: textEnvironment)
+        value = BlockSpacing(
+          top: edge.isFirst ? (edge.fragment.continuesListBefore ? item.top ?? 0 : blockSpacing.top) : nil,
+          bottom: edge.isLast ? (edge.fragment.continuesListAfter ? item.bottom ?? 0 : blockSpacing.bottom) : nil)
+      }
+    }
+  }
+}
+
+extension EnvironmentValues {
+  @Entry var structuredTextFragment: StructuredText.Fragment? = nil
+}
+
+extension TextualNamespace where Base: View {
+  /// Marks the structured text in this view as one fragment of a longer document, so that it
+  /// reports ``StructuredText/EdgeSpacingKey`` to the container that lays the fragments out.
+  public func structuredTextFragment(_ fragment: StructuredText.Fragment?) -> some View {
+    base.environment(\.structuredTextFragment, fragment)
   }
 }
 
@@ -43,19 +120,26 @@ extension StructuredText {
     @State private var blockSpacing = BlockSpacing()
 
     private let content: Content
+    private let edge: FragmentEdge?
 
-    init(_ content: Content) {
+    init(_ content: Content, edge: FragmentEdge? = nil) {
       self.content = content
+      self.edge = edge
     }
 
     var body: some View {
       // Read the block spacing preference and apply it as a layout value
-      content
+      let block = content
         .onPreferenceChange(BlockSpacingKey.self) { @MainActor value in
           // Override with the resolved list item spacing if enabled
           blockSpacing = listItemSpacingEnabled ? resolvedListItemSpacing : value
         }
         .layoutValue(key: BlockSpacingKey.self, value: blockSpacing)
+      if let edge {
+        block.modifier(EdgeSpacingReport(edge: edge, blockSpacing: blockSpacing))
+      } else {
+        block
+      }
     }
   }
 

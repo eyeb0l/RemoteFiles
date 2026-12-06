@@ -68,6 +68,8 @@ public struct UploadRequest: Sendable {
 
     static let partialPrefix = ".rf-upload-", partialSuffix = ".part", backupSuffix = ".old"
     /// One hidden name per transfer, so a retry finds its own bytes and never another transfer's.
+    /// What the names of transfers still under way start with, which no other name may.
+    public static var reservedPrefix: String { partialPrefix }
     public static func partialName(for id: UUID) -> String { partialPrefix + id.uuidString.lowercased() + partialSuffix }
     /// Only names this app made are ever written over or removed as a partial copy.
     static func isPartialName(_ name: String) -> Bool {
