@@ -1559,16 +1559,27 @@ def configured_xctestrun(xctestrun, environment, label):
             copy.unlink()
 
 
-def test(args):
-    device = resolve_device(args.device)
+def selection(args):
+    """The tests to run, and what they need: (targets, channel, transfers, fixture)."""
     targets = [t for suite in args.suite for t in SUITES[suite]] + args.only
     if not targets:
         raise LabError("Choose --suite and/or --only TARGET/Class[/testMethod].")
     channel = "channel" in args.suite or any("DeviceChannel" in t for t in args.only)
     transfers = "transfers" in args.suite or any("RealServerUITests/testTransfer" in t or "RealServerUITests/testUpload" in t
                                                  or "RealServerUITests/testTwo" in t for t in args.only)
+    identity = SUITES["transfers"][0]
+    if transfers and identity not in targets and "RemoteFilesUITests/RealServerUITests" not in targets:
+        # The app's key reaches the fixture only by this test printing it, and `server stop` revokes it, so a journey
+        # chosen on its own needs it too. It sorts before every journey.
+        targets.insert(0, identity)
     # Anything that may use the fixture's keys, faults or files holds it for the whole run.
     fixture = channel or transfers or any("RealServerUITests" in t for t in targets)
+    return targets, channel, transfers, fixture
+
+
+def test(args):
+    device = resolve_device(args.device)
+    targets, channel, transfers, fixture = selection(args)
     with contextlib.ExitStack() as locks:
         # The build's products stay as they are for the whole run.
         locks.enter_context(exclusive("build", wait=args.wait_lock, shared=True))

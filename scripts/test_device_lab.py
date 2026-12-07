@@ -672,6 +672,18 @@ class StartAndRunTests(unittest.TestCase):
         self.assertIn("PATH", names)
         self.assertFalse(names & {"CLAUDE_CODE_SESSION_ID", "SOME_TOKEN"})
 
+    def test_a_transfer_journey_chosen_alone_still_gets_the_apps_key_authorised(self):
+        Args = type("Args", (), {})
+        journey = "RemoteFilesUITests/RealServerUITests/testUploadFilesSendsAFileChosenInTheSystemPicker"
+        alone = Args(); alone.suite, alone.only = [], [journey]
+        targets, channel, transfers, fixture = lab.selection(alone)
+        self.assertEqual(targets, [lab.SUITES["transfers"][0], journey])
+        self.assertTrue(transfers and fixture and not channel)
+        suite = Args(); suite.suite, suite.only = ["transfers"], []
+        self.assertEqual(lab.selection(suite)[0], lab.SUITES["transfers"], "no duplicate")
+        channel_only = Args(); channel_only.suite, channel_only.only = ["channel"], []
+        self.assertEqual(lab.selection(channel_only)[0], lab.SUITES["channel"])
+
     def test_a_lock_probed_for_an_instant_is_not_in_use(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):
             (Path(directory) / "locks").mkdir()

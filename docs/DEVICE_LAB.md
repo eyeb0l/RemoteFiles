@@ -99,8 +99,10 @@ SIGTERM or SIGHUP before it exits, so a proxy log without that line means the pr
 - Unlocking the device and keeping it unlocked: set Auto-Lock to Never for the session. The lab waits for an
   unlocked device instead of failing, and says so when it locks mid-run.
 - `sudo DevToolsSecurity -enable` once on the Mac, for `drive` only.
-- A first run of a new bundle ID may ask for the passcode before UI automation; the lab app keeps one bundle ID
-  and is never uninstalled, so this and its Local Network grant happen once.
+- The passcode for "Enable UI Automation" before UI tests. iOS asks on a new bundle ID and again later: on
+  7 December 2026 it asked a second time about an hour and a half after the first, with the same lab app. The lab
+  prints a `HUMAN:` line and retries once, and iOS gives up after a minute. Unit and channel suites don't ask.
+  The lab app keeps one bundle ID and is never uninstalled, so its Local Network grant is needed only once.
 - Real Airplane Mode, cellular-only routes and Wi-Fi changes (iOS gives no API); packet loss and kernel-level
   shaping (`Tests/NetworkFaultAcceptance` on a Linux host with root); Face ID; locking a device with a passcode
   and unlocking it again; anything judged by eye or feel.
