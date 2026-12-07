@@ -40,5 +40,11 @@ extension StructuredText {
     var tableCellStyle: TableCellStyle { get }
     /// The style used for thematic breaks.
     var thematicBreakStyle: ThematicBreakStyle { get }
+    /// Optional native CoreText prose typography matching this style's prose blocks.
+    var proseStyle: StructuredText.ProseStyle? { get }
   }
+}
+
+extension StructuredText.Style {
+  public var proseStyle: StructuredText.ProseStyle? { nil }
 }

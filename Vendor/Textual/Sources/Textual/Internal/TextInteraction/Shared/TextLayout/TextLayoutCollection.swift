@@ -7,6 +7,7 @@
     func isEqual(to other: any TextLayoutCollection) -> Bool
     func needsPositionReconciliation(with other: any TextLayoutCollection) -> Bool
     func index(of layout: Text.Layout) -> Int?
+    func url(for point: CGPoint) -> URL?
   }
 
   struct AnyTextLayoutCollection: TextLayoutCollection, Equatable {
@@ -30,6 +31,10 @@
 
     func index(of layout: Text.Layout) -> Int? {
       base.index(of: layout)
+    }
+
+    func url(for point: CGPoint) -> URL? {
+      base.url(for: point)
     }
 
     static func == (lhs: AnyTextLayoutCollection, rhs: AnyTextLayoutCollection) -> Bool {

@@ -26,6 +26,9 @@
     var selectedTextRange: UITextRange? {
       get { model.selectedRange.map(TextRangeBox.init) }
       set {
+        if newValue != nil {
+          installInteractionIfNeeded()
+        }
         let rangeBox = newValue as? TextRangeBox
         model.selectedRange = rangeBox?.wrappedValue
         logger.debug("selectedTextRange = \(newValue)")

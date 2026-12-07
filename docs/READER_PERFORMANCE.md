@@ -417,6 +417,93 @@ bypassed `fingerMayFlickOn`); `LongDocumentKeeper` now checks `max(panVelocity, 
 so fast scrubbing holds off text builds like a fast flick until the thumb slows or pauses. Physical
 iPad Pro flinging and VoiceOver through chunked listings remain to be checked on hardware.
 
+### Follow-up: native CoreText prose rendering (7 December 2026)
+
+**What was wrong.** A 1 ms `sample` profile of a Release build (`ENABLE_TESTABILITY=YES`) on the
+iPhone 18 Pro simulator (iOS 27.2) across plain prose (`prose-900k`, `prose-1900k`), rich prose
+(`prose-rich-900k` with headings, inline formatting, links, lists and blockquotes), long-paragraph
+prose (`prose-long-para-900k`), and undivided prose (`160 KiB`) showed the inverse of the
+code-listing profile:
+
+1. **SwiftUI `AG::Graph::update` dominated prose (80–84% of busy main-thread CPU; raster was only 6.7–10.0%).**
+   Mounting a single 8-block prose piece constructed ~50–120 SwiftUI view/preference/layout nodes
+   (`DynamicPreferenceCombiner` accounted for 1,676 of 3,006 busy plain samples and 1,272 of 3,632
+   busy rich samples; `BlockVStackLayout`/`Group(subviews:)` took 507–560 plain and 1,470 rich;
+   `TextLayoutQuery` took 572 plain and 592 rich; `GeometryReader` took 266 plain and 167 rich).
+   Piece builds scaled linearly (~8–10 ms per plain piece, ~12 ms per rich piece).
+2. **Eager `UITextInteraction` setup per mounted piece**, even for pieces nobody touches.
+3. **Undivided scrolling re-read the whole document every frame.** `recordReadingAnchor()` on every
+   scroll-geometry change reached `TextSelectionModel.hasText`, which walks every SwiftUI
+   `Text.Layout` through `Mirror`: a 400–500 ms peak per frame on 160 KiB.
+4. **Long-paragraph documents bypassed division.** An 850-paragraph, 901 KiB prose document stays
+   under `dividedAbove = 4,000` (structural cost 3,400), so it opened undivided in about 8 s and
+   allocated about 1.4 GiB.
+
+**What changed.**
+- **Textual `ProseText` (`Vendor/Textual/Sources/Textual/ProseText/`).** `StructuredText.Style` gains an
+  optional `proseStyle`, which `ReaderMarkdownStyle` fills and any downstream custom block, inline or
+  list style modifier clears. On iOS, prose-only content (paragraphs, headings, inline formatting,
+  links, Find highlights, lists, blockquotes and thematic breaks; no code blocks, tables, images or
+  attachments) is laid out with CoreText in one `UIView` per piece instead of a SwiftUI view per
+  block. It keeps bounded piece and per-block line caches (cleared on memory warnings and reader
+  detachment), draws in 768 pt strips only near the viewport, and adapts its layout to Textual's
+  `TextLayoutCollection` so selection, copy, Find, links, bidi and Indic text, VoiceOver (headings,
+  list numbers, link actions, the Links rotor) and Dynamic Type keep working. `UITextInteractionView`
+  can defer installing `UITextInteraction` until the first touch, focus or selection
+  (`deferInteractionSetup`); the prose view uses it. Because the selection model's layouts are now
+  plain values, the per-frame undivided anchor read (3) no longer shows in scroll turns (2.4 ms peak)
+  without changing `DocumentScrollPreservation`.
+- **`LongDocument` divides by prose length too.** A document with more than 250,000 UTF-16 units of
+  prose (`dividedAboveProseLength`) is divided even when its block cost is under 4,000, and a piece
+  closes once it holds 3,200 units of prose. Places saved under the previous cuts still resolve
+  through `legacyPlace`. An undivided `"prose"` place, a UTF-16 offset into the text selected
+  together (no code blocks, tables or rules; one character per `math` listing), maps to the piece
+  holding it and, within that piece, by the blocks' `LongDocumentEstimate` heights, so a place after
+  a tall listing lands below it. As [long documents](READER.md#long-documents) describes, a place
+  saved in a table or code block of a newly divided document starts at the top once.
+
+**Before and after (Release simulator, iPhone 18 Pro, iOS 27.2, `ENABLE_TESTABILITY=YES`).**
+Medians of three interleaved runs with a temporary harness (not kept in the checked-in suite): four
+cold disjoint jumps (25%, 55%, 80%, 40%), a warm return to 25%, a 4-screen scroll within
+`restScreens`, rest-piece builds, an 80-frame scroll of 160 KiB undivided prose, and isolated piece
+build and teardown. Turns are main run-loop turns; "over 16 ms" sums the turns that exceeded 16 ms.
+
+| Fixture / metric | Baseline (`b41014e`) | After | Change |
+| --- | ---: | ---: | ---: |
+| `prose-900k` cold jumps: mean peak / over 16 ms | 42.5 / 513.6 ms | 19.4 / 69.8 ms | 2.2× / 7.4× |
+| `prose-900k` warm 25% / within rest / rest-piece peak | 58.8 / 31.8 / 18.1 ms | 24.2 / 12.6 / 12.8 ms | 1.4–2.5× |
+| `prose-900k` memory delta | +39.7 MiB | +17.8 MiB | −55% |
+| `prose-1900k` cold jumps: mean peak / over 16 ms | 46.2 / 585.4 ms | 21.9 / 87.5 ms | 2.1× / 6.7× |
+| `prose-1900k` memory delta | +36.1 MiB | +13.0 MiB | −64% |
+| `prose-rich-900k` open peak / over 16 ms | 58.6 / 125.2 ms | 28.5 / 28.5 ms | 2.1× / 4.4× |
+| `prose-rich-900k` cold jumps: mean peak / over 16 ms | 74.5 / 1,517 ms | 22.8 / 84.6 ms | 3.3× / 18× |
+| `prose-rich-900k` memory delta | +93.2 MiB | +36.4 MiB | −61% |
+| `prose-long-para-900k` open / memory delta | 7,779 ms / +1,405 MiB | 22.3 ms / −3.7 MiB | 349× |
+| `prose-long-para-900k` within rest peak | 1,589 ms | 15.0 ms | 106× |
+| Undivided 160 KiB open / 80-frame scroll peak | 1,939 / 517 ms | 232 / 2.4 ms | 8.3× / 216× |
+| Piece builds, plain `n = 1, 4, 8` | 6.7 / 48.3 / 66.5 ms | 2.9 / 19.8 / 23.5 ms | 2.3–2.8× |
+| Piece builds, rich `n = 1, 4, 8` | 33.9 / 66.9 / 91.0 ms | 11.6 / 22.9 / 31.8 ms | 2.9× |
+| Teardown of 30 pieces (`drop30` / `swap30->1`) | 32.0 / 48.6 ms | 17.2 / 21.5 ms | 1.9–2.3× |
+| Turns over 16 ms, summed over every scenario above | 21,636 ms | 662 ms | 33× |
+
+The first fixture in a cold process (`prose-900k` open, 157–235 ms either way) includes app warm-up
+and varies more between runs than between builds; it is not counted as a gain.
+
+**What else was tried.** Each part of a broader first version was removed in turn and the same
+benchmark rerun. Without the CoreText renderer, divided prose kept 5% of the gain. A lean SwiftUI
+path (one `Text` per block in a `VStack`, keeping selection) kept 50% of the divided-prose gain and
+34% of the piece-build gain, and still opened undivided 160 KiB in 2.4 s. A TextKit 2 `UITextView`
+per piece kept 67% of the divided-prose gain, built pieces more slowly than the baseline, and did not
+reduce memory. Debouncing undivided anchor capture, an anchor-only recorder, the Textual fast paths
+for `TextLinkInteraction`, `WithAttachments`, `WithInlineStyle` and `TextSelectionModel.hasText`, and
+skipping no-op spacing relayouts each changed no measured group by more than 4% once the renderer
+was in place, so they are not included. Removing the renderer's two caches left medians unchanged
+but brought back 50–87 ms scroll turns and an 806 ms open in two of three undivided runs, so they
+stay.
+
+Physical iPhone and iPad flinging, real touch selection gestures and VoiceOver Links rotor traversal
+remain to be checked on hardware.
+
 ## Markdown preparation: one parse (14 November 2026)
 
 Measured on a MacBook Air (M3, 8 cores, 16 GB) with macOS 27.2.1 and Xcode 27.2, in a release
