@@ -76,6 +76,11 @@ struct ReaderView: View {
         let inSource: Bool
         let active: Bool
     }
+    private var bottomBar: ReaderBottomBar {
+        ReaderBottomBar(findTitle: findTitle, find: startFind,
+                        headings: navigation.index?.headings.isEmpty == false ? { headingsPresented = true } : nil,
+                        source: hasRenderedMode ? $source : nil)
+    }
     var body: some View {
         // One view, not a Group: a Group's lifecycle modifiers would run per branch, and leaving the
         // placeholder would count as disappearing and release what just loaded.
@@ -129,6 +134,13 @@ struct ReaderView: View {
                         .buttonStyle(.borderless)
                     }.padding(.leading, 20).padding(.trailing, 14)
                 }
+            }
+        }
+        // The native bottom toolbar spans the split view's folder and reader columns.
+        // In the workspace, keep the controls and their scroll edge inside the reader.
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            if workspaceNavigate != nil, case .text = preview {
+                bottomBar.workspaceControls
             }
         }
         .contentStatus(progress: !loadsOwnContent && preview != nil && loading && !returning ? "Updating…" : nil,
@@ -185,11 +197,7 @@ struct ReaderView: View {
                     }
                 } label: { Label("Document actions", systemImage: "ellipsis") }
             }
-            if case .text = preview {
-                ReaderBottomBar(findTitle: findTitle, find: startFind,
-                                headings: navigation.index?.headings.isEmpty == false ? { headingsPresented = true } : nil,
-                                source: hasRenderedMode ? $source : nil)
-            }
+            if workspaceNavigate == nil, case .text = preview { bottomBar }
         }
         .background {
             ReaderAppearance(appeared: {

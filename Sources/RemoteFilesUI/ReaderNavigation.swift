@@ -197,9 +197,7 @@ struct ReaderBottomBar: ToolbarContent {
     /// Nil for a document with only one way to read it.
     var source: Binding<Bool>?
     var body: some ToolbarContent {
-        ToolbarItem(placement: .bottomBar) {
-            Button(findTitle, systemImage: "magnifyingglass", action: find)
-        }
+        ToolbarItem(placement: .bottomBar) { findButton }
         ToolbarSpacer(.flexible, placement: .bottomBar)
         if let source {
             ToolbarItem(placement: .bottomBar) { ReadingModePicker(source: source).fixedSize() }
@@ -207,10 +205,36 @@ struct ReaderBottomBar: ToolbarContent {
             ToolbarSpacer(.flexible, placement: .bottomBar)
         }
         if let headings {
-            ToolbarItem(placement: .bottomBar) {
-                Button("Headings", systemImage: "list.bullet.indent", action: headings)
-            }
+            ToolbarItem(placement: .bottomBar) { headingsButton(headings) }
         }
+    }
+
+    var workspaceControls: some View {
+        GlassEffectContainer {
+            HStack {
+                findButton
+                Spacer(minLength: 0)
+                if let source {
+                    ReadingModePicker(source: source).fixedSize()
+                    Spacer(minLength: 0)
+                }
+                if let headings { headingsButton(headings) }
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .controlSize(.large)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+    }
+
+    private var findButton: some View {
+        Button(findTitle, systemImage: "magnifyingglass", action: find)
+    }
+
+    private func headingsButton(_ action: @escaping () -> Void) -> some View {
+        Button("Headings", systemImage: "list.bullet.indent", action: action)
     }
 }
 
