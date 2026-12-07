@@ -543,8 +543,20 @@ could still snap differently from frame to frame and bring the replacement back;
 it would cost time, not correctness. The same probe without the change
 on an iPad Pro 11-inch (M5) simulator (2×) and on the physical iPad Pro 11-inch (M5, iPadOS 27.2.1,
 120 Hz, Release with testability, through `scripts/device-lab.py`) had no frame over 20 ms after the
-first fling's start, and every frame at 8.3 ms on the iPad; with it, the same on the iPad. The
-iPhone 17 Pro, a 3× screen, was locked when this was measured and has not been tried.
+first fling's start, and every frame at 8.3 ms on the iPad; with it, the same on the iPad.
+
+On the physical iPhone 17 Pro (3×, iOS 27.2.1, same build settings, through the lab) the frame gaps
+hid it: an iPhone holds a display link to 60 Hz, and the main thread's work fitted in 16.7 ms just.
+The probe also timed each turn of the main run loop while the scroll moved:
+
+| iPhone 17 Pro, four flings each | Before | After |
+| --- | ---: | ---: |
+| Main thread busy per turn, median | 14.3–15.5 ms | 5.9 ms |
+| Turns over 8.3 ms, a frame at 120 Hz | 683–824 per fling | 0–3 |
+| Turns over 16.7 ms | 5–43 per fling | 0–1 |
+| Longest turn | 42–71 ms | 6.4–18.7 ms |
+
+A finger scrolls at 120 Hz on that phone, so before the change almost every frame was late.
 
 ## Markdown preparation: one parse (14 November 2026)
 
