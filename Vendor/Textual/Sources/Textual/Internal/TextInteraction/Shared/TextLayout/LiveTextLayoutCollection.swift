@@ -17,10 +17,15 @@
 
     func isEqual(to other: any TextLayoutCollection) -> Bool {
       guard let other = other as? LiveTextLayoutCollection,
-            base == other.base, layouts.count == other.layouts.count else { return false }
-      // Anchor identities can stay equal while the resolved paragraph positions move.
+            layouts.count == other.layouts.count else { return false }
+      // RemoteFiles: compare what the collection answers from, each layout and its resolved
+      // origin, not the preference's anchors. In a scroll view the anchors change on every
+      // frame although the text and its place in the container don't. A replaced collection
+      // makes the next reader of its text materialize every paragraph again, which held the
+      // main thread for most of each frame in a long document. Bounds follow from the layout.
       return zip(layouts, other.layouts).allSatisfy { lhs, rhs in
-        lhs.origin == rhs.origin && lhs.bounds == rhs.bounds
+        lhs.origin == rhs.origin
+          && (lhs as? LiveTextLayout)?.base == (rhs as? LiveTextLayout)?.base
       }
     }
 
@@ -72,8 +77,16 @@
     ) {
       self.init(
         base: anchoredLayout.layout,
-        origin: geometry[anchoredLayout.origin]
+        origin: Self.snapped(geometry[anchoredLayout.origin])
       )
+    }
+
+    /// RemoteFiles: an origin resolved from an anchor that has moved differs by rounding (about
+    /// 1e-12 pt at 3x, where positions are thirds of a point), which made an unchanged collection
+    /// compare unequal on every scroll frame. Snapped to 1/1024 pt, far below a pixel, it compares
+    /// exactly, so equality stays transitive for observers that compare successive values.
+    static func snapped(_ point: CGPoint) -> CGPoint {
+      CGPoint(x: (point.x * 1024).rounded() / 1024, y: (point.y * 1024).rounded() / 1024)
     }
 
     init(base: Text.Layout, origin: CGPoint) {

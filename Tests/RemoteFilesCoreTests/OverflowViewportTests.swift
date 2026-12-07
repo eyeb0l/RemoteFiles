@@ -291,6 +291,36 @@ private struct OverflowFixtureView: View {
         XCTAssertNotNil(cache.snapshot)
     }
 
+    /// Each scroll frame records a reading anchor, which reads the selection model's text. Scrolling
+    /// moves the anchors in `Text.LayoutKey` without changing any layout, and a collection replaced
+    /// on that account had every paragraph materialized again on each frame: in a 110 KB document
+    /// with a table, most of each frame went there and a fling ran at about half the frame rate.
+    /// It needs a 3× screen, as CI's iPhone has: at 2× the positions are halves of a point, which
+    /// resolve exactly, and the collection was kept before the fix too.
+    func testScrollingKeepsTheSelectionModelsLayoutCollection() async throws {
+        // A table keeps the document on SwiftUI's text, whose selection model this concerns.
+        let table = "| Name | Value |\n| --- | --- |\n| first | 1 |\n\n"
+        let text = table + (0..<120).map {
+            "Paragraph \($0) \(String(repeating: "has enough words to wrap across several lines of the reader. ", count: 4))\n\n"
+        }.joined()
+        let (window, previous, _) = try host(text: text)
+        defer { cleanup(window, previous: previous) }
+        try await wait { self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 119") } == true }
+        let scroll = try XCTUnwrap(outer(window))
+        try await Task.sleep(for: .seconds(1))
+        let settled = try XCTUnwrap(prose(window)?.model.layoutCollection as? LiveTextLayoutCollection,
+                                    "The fixture must use SwiftUI's text")
+        for step in 1...40 {
+            scroll.setContentOffset(CGPoint(x: 0, y: CGFloat(step) * 60), animated: false)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThan(scroll.contentOffset.y, 2_000)
+        let current = try XCTUnwrap(prose(window)?.model.layoutCollection as? LiveTextLayoutCollection)
+        XCTAssertTrue(current === settled,
+                      "Scrolling replaced the selection model's layout collection, which had its text materialized again")
+    }
+
     func testProseBoundaryAnchorRestoresTheSameViewport() async throws {
         // `outer` needs content four viewports tall. Forty sections made 4,005 points in an
         // iPad Pro 11-inch's 1,210-point window, so a hundred leave room for taller iPads.
