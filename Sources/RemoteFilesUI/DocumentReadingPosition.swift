@@ -18,6 +18,9 @@ import UIKit
     public var pdfAnchor: SavedReadingPosition.Anchor? { didSet { if pdfAnchor != oldValue { scheduleSave() } } }
     /// Set by a live PDF view so a lifecycle flush records its latest scroll position.
     @ObservationIgnored var capturePDFPosition: (() -> Void)?
+    /// Set by an undivided rendered view so a lifecycle flush records its latest semantic anchor.
+    @ObservationIgnored var captureRenderedAnchor: (() -> Void)?
+    @ObservationIgnored var captureRenderedAnchorOwner: UUID?
     /// Set by a live source view: where VoiceOver should start when the document appears.
     @ObservationIgnored var sourceVoiceOverStart: (() -> Any?)?
     /// Set by a live source view: the line VoiceOver is on, counted from 0, if it is on one.
@@ -108,6 +111,7 @@ import UIKit
         pendingSave?.cancel(); pendingSave = nil
         await captureHTMLPosition?()
         capturePDFPosition?()
+        captureRenderedAnchor?()
         // Capturing can schedule another debounced save; this flush already writes it.
         pendingSave?.cancel(); pendingSave = nil
         guard let store, let connectionID, let path, let revision else { return }
@@ -143,6 +147,7 @@ struct DocumentScrollPreservation: ViewModifier {
     let ready: Bool
     var overflowGeometry: OverflowGeometryCache? = nil
     var navigationID: UUID? = nil
+    var readingPosition: DocumentReadingPosition? = nil
     @State private var position = ScrollPosition(point: .zero)
     @State private var target = CGPoint.zero
     @State private var phase = Phase.tracking
@@ -153,9 +158,97 @@ struct DocumentScrollPreservation: ViewModifier {
     @State private var restorationID = UUID()
     @State private var lastRestorationGeometry: ScrollGeometry?
     @State private var userInteracting = false
+    @State private var anchorRecorder = AnchorRecorder()
 
-    init(saved: Binding<CGPoint>, ready: Bool, overflowGeometry: OverflowGeometryCache? = nil, navigationID: UUID? = nil) {
-        _saved = saved; self.ready = ready; self.overflowGeometry = overflowGeometry; self.navigationID = navigationID
+    /// Avoids O(view-tree + lines) semantic anchor capture on every frame of an undivided scroll.
+    /// Captures on idle, on disappear, on explicit flush, and immediately on an isolated programmatic
+    /// jump while debouncing rapid programmatic scroll loops.
+    @MainActor private final class AnchorRecorder {
+        let token = UUID()
+        private var lastAttempt: CFTimeInterval = 0
+        private var dirty = false
+        private var dirtyAtRevision: UInt64 = 0
+        private var debounceTask: Task<Void, Never>?
+
+        func noteScrolled(offset: CGPoint, insetsChanged: Bool, interacting: Bool, cache: OverflowGeometryCache?) {
+            guard let cache else { return }
+            if offset.y <= 1 {
+                debounceTask?.cancel()
+                debounceTask = nil
+                dirty = false
+                cache.needsPreReflowAnchorCapture = false
+                lastAttempt = 0
+                if cache.snapshot != nil {
+                    cache.recordReadingAnchor()
+                }
+                return
+            }
+            dirty = true
+            dirtyAtRevision = cache.anchorCaptureRevision
+            if interacting {
+                cache.needsPreReflowAnchorCapture = true
+                debounceTask?.cancel()
+                debounceTask = nil
+                return
+            }
+            let now = CACurrentMediaTime()
+            if insetsChanged || now - lastAttempt >= 0.25 {
+                captureNow(cache)
+            } else {
+                cache.needsPreReflowAnchorCapture = true
+                scheduleDebounced(cache)
+            }
+        }
+
+        func captureIfDirty(_ cache: OverflowGeometryCache?) {
+            guard dirty, let cache else { return }
+            if cache.anchorCaptureRevision != dirtyAtRevision {
+                // Anchor was already captured freshly against the outgoing layout before reflow.
+                debounceTask?.cancel()
+                debounceTask = nil
+                dirty = false
+                cache.needsPreReflowAnchorCapture = false
+                return
+            }
+            if cache.hasAttachedViewport {
+                captureNow(cache)
+            } else {
+                // Viewport detached before we could capture the newest scrolled position; drop any
+                // older snapshot so restoration falls back to the latest saved coordinate.
+                debounceTask?.cancel()
+                debounceTask = nil
+                dirty = false
+                cache.needsPreReflowAnchorCapture = false
+                cache.snapshot = nil
+            }
+        }
+
+        func captureNow(_ cache: OverflowGeometryCache?) {
+            debounceTask?.cancel()
+            debounceTask = nil
+            dirty = false
+            cache?.needsPreReflowAnchorCapture = false
+            lastAttempt = CACurrentMediaTime()
+            cache?.recordReadingAnchor()
+        }
+
+        func cancel() {
+            debounceTask?.cancel()
+            debounceTask = nil
+        }
+
+        private func scheduleDebounced(_ cache: OverflowGeometryCache) {
+            debounceTask?.cancel()
+            debounceTask = Task { @MainActor [weak self, weak cache] in
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                guard let self, let cache, !Task.isCancelled else { return }
+                self.captureIfDirty(cache)
+            }
+        }
+    }
+
+    init(saved: Binding<CGPoint>, ready: Bool, overflowGeometry: OverflowGeometryCache? = nil, navigationID: UUID? = nil, readingPosition: DocumentReadingPosition? = nil) {
+        _saved = saved; self.ready = ready; self.overflowGeometry = overflowGeometry; self.navigationID = navigationID; self.readingPosition = readingPosition
         // Seed SwiftUI with the saved coordinate while its viewport attaches.
         _position = State(initialValue: ScrollPosition(point: navigationID == nil ? saved.wrappedValue : .zero))
     }
@@ -167,11 +260,14 @@ struct DocumentScrollPreservation: ViewModifier {
                 // Offset tracking must not feed a new geometry state back into every
                 // scroll frame. Restoration only needs changes to the viewport's layout.
                 let resized = geometry.map { $0.containerSize.width != value.containerSize.width } ?? false
+                let insetsChanged = geometry.map { abs($0.contentInsets.top - value.contentInsets.top) >= 0.5 } ?? false
                 if geometry.map({ !sameLayout($0, value) }) ?? true { geometry = value }
-                if resized, appeared, ready, navigationID == nil, !userInteracting,
-                   overflowGeometry?.hasReadingAnchor == true {
-                    overflowGeometry?.restoreReadingAnchor { saved = $0 }
-                    return
+                if resized, appeared, ready, navigationID == nil, !userInteracting {
+                    anchorRecorder.captureIfDirty(overflowGeometry)
+                    if overflowGeometry?.hasReadingAnchor == true {
+                        overflowGeometry?.restoreReadingAnchor { saved = $0 }
+                        return
+                    }
                 }
                 guard appeared, ready else { return }
                 let offset = CGPoint(x: max(0, value.contentOffset.x + value.contentInsets.leading),
@@ -194,11 +290,21 @@ struct DocumentScrollPreservation: ViewModifier {
                     }
                 }
                 guard overflowGeometry?.isRestoringReadingAnchor != true else { return }
-                if !near(saved, offset) { saved = offset }
-                overflowGeometry?.recordReadingAnchor()
+                let offsetChanged = !near(saved, offset)
+                if offsetChanged { saved = offset }
+                if offsetChanged || insetsChanged {
+                    anchorRecorder.noteScrolled(offset: offset, insetsChanged: insetsChanged, interacting: userInteracting, cache: overflowGeometry)
+                }
             }
             .onAppear {
                 appeared = true
+                if let readingPosition, let overflowGeometry {
+                    let recorder = anchorRecorder
+                    readingPosition.captureRenderedAnchorOwner = recorder.token
+                    readingPosition.captureRenderedAnchor = { [weak recorder, weak overflowGeometry] in
+                        recorder?.captureIfDirty(overflowGeometry)
+                    }
+                }
                 beginRestoration()
             }
             .onChange(of: ready) { _, value in
@@ -217,12 +323,23 @@ struct DocumentScrollPreservation: ViewModifier {
                 // safe-area attachment. Only an actual interaction takes over restoration.
                 userInteracting = newPhase == .tracking || newPhase == .interacting || newPhase == .decelerating
                 if userInteracting, phase != .tracking { phase = .tracking; command = nil }
+                if newPhase == .idle, appeared, ready, overflowGeometry?.isRestoringReadingAnchor != true {
+                    anchorRecorder.captureIfDirty(overflowGeometry)
+                }
             }
             .onChange(of: navigationID) { _, value in
                 guard value != nil else { return }
                 phase = .tracking; command = nil
             }
-            .onDisappear { appeared = false; command = nil; userInteracting = false }
+            .onDisappear {
+                anchorRecorder.captureIfDirty(overflowGeometry)
+                anchorRecorder.cancel()
+                if readingPosition?.captureRenderedAnchorOwner == anchorRecorder.token {
+                    readingPosition?.captureRenderedAnchor = nil
+                    readingPosition?.captureRenderedAnchorOwner = nil
+                }
+                appeared = false; command = nil; userInteracting = false
+            }
             .background {
                 #if os(iOS)
                 NativeReadingRestorationProbe(commandID: restorationID,

@@ -102,6 +102,7 @@ import SwiftUI
 /// When you need to parse something other than Markdown, use ``init(_:parser:)`` with a custom
 /// ``MarkupParser`` implementation.
 public struct StructuredText: View {
+  @Environment(\.proseStyle) private var proseStyle
   @State private var attributedString = AttributedString()
 
   private let markup: String
@@ -128,6 +129,19 @@ public struct StructuredText: View {
   }
 
   public var body: some View {
+    #if os(iOS)
+      if let preparedDocument, let proseStyle, ProseEligibility.canRender(preparedDocument) {
+        ProseText(preparedDocument, style: proseStyle)
+          .coordinateSpace(.textContainer)
+      } else {
+        swiftUIBody
+      }
+    #else
+      swiftUIBody
+    #endif
+  }
+
+  private var swiftUIBody: some View {
     WithAttachments(preparedDocument ?? attributedString) {
       BlockContent(content: $0)
         .modifier(TextSelectionInteraction())

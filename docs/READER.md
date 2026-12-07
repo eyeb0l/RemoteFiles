@@ -56,7 +56,7 @@ measured change before stopping; an active scroll takes priority.
 <a id="long-documents"></a>
 ## Long documents
 
-A rendered Markdown document of more than about 1,000 blocks (paragraphs, headings and list items, with four table cells counted as one) is laid out a few screens at a time. A shorter document is laid out at once, as before. Only the part near the screen has views; the rest is empty space of the height it had when last shown, or of an estimate until it has been shown. A document of 2 MiB opens in about the time a short one does, and reading it through holds no more than the twenty screens around where you are. Find, Headings, links and the saved reading position work as in any document, and a result or heading far from the screen is laid out when you go to it.
+A rendered Markdown document of more than about 1,000 blocks (paragraphs, headings and list items, with four table cells counted as one) or more than 250,000 characters of prose is laid out a few screens at a time. A shorter document is laid out at once, as before. Only the part near the screen has views; the rest is empty space of the height it had when last shown, or of an estimate until it has been shown. A document of 2 MiB opens in about the time a short one does, and reading it through holds no more than the twenty screens around where you are. Find, Headings, links and the saved reading position work as in any document, and a result or heading far from the screen is laid out when you go to it.
 
 What differs from a shorter document:
 

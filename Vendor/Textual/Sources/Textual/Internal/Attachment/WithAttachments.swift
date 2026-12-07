@@ -31,21 +31,35 @@ struct WithAttachments<Content: View>: View {
   }
 
   var body: some View {
-    content(model.resolvedAttributedString ?? attributedString)
-      .task(id: attributedString) {
-        await model.resolveAttachments(
-          in: attributedString,
-          imageAttachmentLoader: imageAttachmentLoader,
-          emojiAttachmentLoader: emojiAttachmentLoader,
-          environment: colorEnvironment
-        )
-      }
+    let needsResolution = attributedString.runs.contains {
+      $0.imageURL != nil || $0.textual.emojiURL != nil
+    }
+    if needsResolution {
+      content(model.resolved(for: attributedString) ?? attributedString)
+        .task(id: attributedString) {
+          await model.resolveAttachments(
+            in: attributedString,
+            imageAttachmentLoader: imageAttachmentLoader,
+            emojiAttachmentLoader: emojiAttachmentLoader,
+            environment: colorEnvironment
+          )
+        }
+    } else {
+      content(attributedString)
+    }
   }
 }
 
 extension WithAttachments {
   @MainActor @Observable final class Model {
-    var resolvedAttributedString: AttributedString?
+    private var resolvedSource: AttributedString?
+    private var resolvedOutput: AttributedString?
+    @ObservationIgnored private var requestToken = 0
+
+    func resolved(for source: AttributedString) -> AttributedString? {
+      guard let resolvedSource, resolvedSource == source else { return nil }
+      return resolvedOutput
+    }
 
     func resolveAttachments(
       in attributedString: AttributedString,
@@ -56,6 +70,8 @@ extension WithAttachments {
       guard attributedString.containsValues(for: [\.imageURL, \.textual.emojiURL]) else {
         return
       }
+      requestToken &+= 1
+      let token = requestToken
 
       var attachments: [AnyAttachment] = []
       var ranges: [Range<AttributedString.Index>] = []
@@ -93,23 +109,26 @@ extension WithAttachments {
         }
       }
 
+      guard !Task.isCancelled, token == requestToken else { return }
+
       resolveAttachmentsFinished(
-        attributedString: attributedString,
+        source: attributedString,
         attachments: Array(zip(ranges, attachments))
       )
     }
 
     private func resolveAttachmentsFinished(
-      attributedString: AttributedString,
+      source: AttributedString,
       attachments: [(Range<AttributedString.Index>, AnyAttachment)]
     ) {
-      var attributedString = attributedString
+      var resolved = source
 
       for (range, attachment) in attachments {
-        attributedString[range].textual.attachment = attachment
+        resolved[range].textual.attachment = attachment
       }
 
-      self.resolvedAttributedString = attributedString
+      self.resolvedSource = source
+      self.resolvedOutput = resolved
     }
   }
 }

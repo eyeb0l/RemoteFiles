@@ -11,13 +11,30 @@ import SwiftUI
 
 struct TextLinkInteraction: ViewModifier {
   @Environment(\.openURL) private var openURL
+  #if TEXTUAL_ENABLE_TEXT_SELECTION && canImport(UIKit)
+    @Environment(\.textSelection) private var textSelection
+  #endif
 
   /// Whether the fragment holds a link. One without has nothing to tap, and gets no overlay.
   let hasLinks: Bool
 
+  private var needsLinkOverlay: Bool {
+    #if TEXTUAL_ENABLE_LINKS
+      #if TEXTUAL_ENABLE_TEXT_SELECTION && canImport(UIKit)
+        // On UIKit when text selection is enabled, UITextInteractionView sits over the content
+        // (and inside every Overflow container) and already handles link taps via model.url(for:).
+        return hasLinks && !textSelection.allowsSelection
+      #else
+        return hasLinks
+      #endif
+    #else
+      return false
+    #endif
+  }
+
   func body(content: Content) -> some View {
     #if TEXTUAL_ENABLE_LINKS
-      if hasLinks {
+      if needsLinkOverlay {
         content
           .overlayPreferenceValue(Text.LayoutKey.self) { value in
             if let anchoredLayout = value.first {

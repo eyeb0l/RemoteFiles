@@ -40,26 +40,43 @@
     let logger = Logger(category: .textInteraction)
 
     private(set) lazy var _tokenizer = UITextInputStringTokenizer(textInput: self)
-    private let selectionInteraction: UITextInteraction
+    private var selectionInteraction: UITextInteraction?
+    private var interactionInstalled = false
 
     init(
       model: TextSelectionModel,
       exclusionRects: [CGRect],
-      openURL: OpenURLAction
+      openURL: OpenURLAction,
+      deferInteractionSetup: Bool = false
     ) {
       self.model = model
       self.exclusionRects = exclusionRects
       self.openURL = openURL
-      self.selectionInteraction = UITextInteraction(for: .nonEditable)
 
       super.init(frame: .zero)
       self.backgroundColor = .clear
 
-      setUp()
+      wireModelCallbacks()
+      if !deferInteractionSetup {
+        installInteractionIfNeeded()
+      }
     }
 
     required init?(coder: NSCoder) {
       fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+      let hit = super.hitTest(point, with: event)
+      if hit === self {
+        installInteractionIfNeeded()
+      }
+      return hit
+    }
+
+    override func becomeFirstResponder() -> Bool {
+      installInteractionIfNeeded()
+      return super.becomeFirstResponder()
     }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -98,27 +115,38 @@
       )
     }
 
-    private func setUp() {
+    private func wireModelCallbacks() {
       model.selectionWillChange = { [weak self] in
         guard let self else { return }
         self.inputDelegate?.selectionWillChange(self)
       }
       model.selectionDidChange = { [weak self] in
         guard let self else { return }
+        if self.model.selectedRange != nil, !self.interactionInstalled {
+          self.installInteractionIfNeeded()
+        }
         self.inputDelegate?.selectionDidChange(self)
       }
+    }
+
+    func installInteractionIfNeeded() {
+      guard !interactionInstalled else { return }
+      interactionInstalled = true
+
+      let interaction = UITextInteraction(for: .nonEditable)
+      self.selectionInteraction = interaction
 
       let tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
       addGestureRecognizer(tapGesture)
 
-      selectionInteraction.textInput = self
-      selectionInteraction.delegate = self
+      interaction.textInput = self
+      interaction.delegate = self
 
-      for gesture in selectionInteraction.gesturesForFailureRequirements {
+      for gesture in interaction.gesturesForFailureRequirements {
         tapGesture.require(toFail: gesture)
       }
 
-      addInteraction(selectionInteraction)
+      addInteraction(interaction)
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {

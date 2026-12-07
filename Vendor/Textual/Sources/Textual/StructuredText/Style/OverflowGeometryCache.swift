@@ -89,6 +89,7 @@ import UIKit
     guard document != digest else { return }
     // The first attachment may already have a snapshot loaded from disk.
     if document != nil { snapshot = nil }
+    needsPreReflowAnchorCapture = false
     cancelAnchor(); readingAnchor = nil; clearLayoutCache(); document = digest
   }
 
@@ -102,6 +103,7 @@ import UIKit
   }
 
   public func releaseInactiveContent() {
+    needsPreReflowAnchorCapture = false
     cancelAnchor(); readingAnchor = nil; clearLayoutCache(); regions.removeAll()
     reader = nil; scroll = nil
   }
@@ -111,6 +113,7 @@ import UIKit
     // Teardown may already have removed the visible regions; keep the last live snapshot.
     // A replacement subtree may begin restoration before the old bridge detaches.
     // Keep that bounded request alive until the replacement attaches.
+    needsPreReflowAnchorCapture = false
     if !restoring { cancelAnchor() }
     readingAnchor = nil; clearLayoutCache(); reader = nil; scroll = nil
   }
@@ -179,16 +182,33 @@ import UIKit
     return nil
   }
 
+  public var hasAttachedViewport: Bool {
+    scroll?.window != nil
+  }
+
+  /// Incremented each time `recordReadingAnchor()` actually captures against an attached viewport
+  /// so callers can tell when a pre-reflow layout already captured the outgoing reading anchor.
+  public private(set) var anchorCaptureRevision: UInt64 = 0
+
+  /// Set by deferred scroll-anchor recorders when a scroll offset has not yet been captured.
+  /// The first `ProsePieceView` to reflow at a new width consumes this flag once against all
+  /// stretches' outgoing layouts so neither idle anchors nor earlier stretches' pre-reflow
+  /// captures are overwritten during multi-stretch width changes.
+  public var needsPreReflowAnchorCapture = false
+
   public func recordReadingAnchor() {
     guard !restoring, let scroll, scroll.window != nil else { return }
     // A gap or an unavailable block must invalidate an earlier prose anchor.
     // The caller can then use its saved native coordinate instead of stale content.
+    needsPreReflowAnchorCapture = false
     readingAnchor = scroll.contentOffset.y + scroll.adjustedContentInset.top > 1 ? visibleAnchor() : nil
     snapshot = readingAnchor.flatMap { persistent($0, in: scroll) }
+    anchorCaptureRevision &+= 1
   }
 
   public func restoreReadingAnchor(completion: @escaping (CGPoint) -> Void) {
     guard readingAnchor != nil || snapshot != nil else { return }
+    needsPreReflowAnchorCapture = false
     cancelAnchor(); restoring = true; restorationCompletion = completion
     // SwiftUI can announce appearance before the replacement selection model
     // attaches. Do not spend its geometry-correction budget waiting for a view.
@@ -346,6 +366,10 @@ import UIKit
   var isCorrectingGeometry: Bool { false }
   var geometryCorrectionCount: Int { 0 }
   public func documentDidChange(_ text: String) {}
+  public var hasAttachedViewport: Bool { false }
+  public private(set) var anchorCaptureRevision: UInt64 = 0
+  public var needsPreReflowAnchorCapture = false
+
   public func recordReadingAnchor() {}
   public func restoreReadingAnchor(completion: @escaping (CGPoint) -> Void) {}
   #endif

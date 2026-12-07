@@ -2,6 +2,10 @@
   import SwiftUI
 
   extension TextLayoutCollection {
+    var hasText: Bool {
+      layouts.contains { $0.attributedString.length > 0 }
+    }
+
     var stringLength: Int {
       var total = 0
       for index in layouts.indices {

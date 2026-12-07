@@ -69,6 +69,7 @@ public struct DocumentContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             position.overflowGeometry.clearLayoutCache()
             StructuredText.clearCodeHighlightCache()
+            StructuredText.clearProseLayoutCache()
         }
         #endif
         .confirmingExternalLink($linkToConfirm)
@@ -166,7 +167,8 @@ public struct DocumentContentView: View {
         }
         .modifier(DocumentScrollPreservation(saved: $position.rendered, ready: prepared != nil,
                                              overflowGeometry: position.overflowGeometry,
-                                             navigationID: navigation?.pendingRevealID))
+                                             navigationID: navigation?.pendingRevealID,
+                                             readingPosition: position))
     }
 
     /// Shown above a rendering that an updated document has yet to replace, or couldn't.

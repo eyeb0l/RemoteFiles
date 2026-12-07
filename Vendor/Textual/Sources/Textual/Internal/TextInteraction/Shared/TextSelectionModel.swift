@@ -104,7 +104,7 @@
 
   extension TextSelectionModel {
     var hasText: Bool {
-      layoutCollection.stringLength > 0
+      layoutCollection.hasText
     }
 
     var startPosition: TextPosition {

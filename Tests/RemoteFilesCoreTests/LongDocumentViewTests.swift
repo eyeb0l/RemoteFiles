@@ -733,6 +733,770 @@ private struct LongDocumentFixture: View {
         XCTAssertNil(weakPrehighlighter, "LongDocumentPrehighlighter must deallocate cleanly")
     }
 
+    /// Native CoreText `ProseText` matches SwiftUI `StructuredText` copy output (plain text + HTML),
+    /// link hit-testing, lazy `UITextInteraction` installation, VoiceOver accessibility elements,
+    /// Find reveal across tiled strips, Dynamic Type reflow, and fallback for non-prose blocks.
+    func testProseTextCopySelectionLinksAccessibilityFindAndDynamicTypeParity() async throws {
+        StructuredText.clearProseLayoutCache()
+        let richMarkdown = """
+        # Native Prose Parity
+
+        A paragraph with **bold**, *italic*, `inlineCode()`, ~~struck~~, and a [Guide Link](https://example.com/guide) plus unicode 日本語 🚀 and مرحبا.
+
+        ## Lists and Quotations
+
+        - First bullet with *emphasis*
+        - Second bullet with `code`
+
+        99. Ninety-ninth item
+        100. Hundredth item verifying three-digit marker alignment
+
+        > Quoted passage with **strong** styling and a [Quote Link](https://example.com/quote).
+
+        ---
+
+        """ + (0..<24).map { idx in
+            "Filler paragraph \(idx) pushes the document past the vertical tiling threshold so multiple strips mount around the viewport."
+        }.joined(separator: "\n\n") + "\n\nFinal target paragraph containing unique_prose_find_needle_42 for reveal testing.\n"
+
+        // 1. Mount under `.reader` style (routes prose-only document to ProseText).
+        let state = LongDocumentFixtureState()
+        let (window, scroll) = try await openUndivided(richMarkdown, state)
+        try await waitUntil(4, {
+            self.allViews(window).contains { $0 is ProsePieceView } &&
+            self.textViews(window).contains { $0.model.hasText }
+        }, "ProsePieceView and its UITextInteractionView must mount for prose-only Markdown")
+
+        let proseView = try XCTUnwrap(allViews(window).compactMap { $0 as? ProsePieceView }.first)
+        let proseOverlay = try XCTUnwrap(textViews(window).first { $0.model.hasText })
+        let fullProseRange = TextRange(start: proseOverlay.model.startPosition, end: proseOverlay.model.endPosition)
+        let proseAttributed = proseOverlay.model.attributedText(in: fullProseRange)
+        let proseFormatter = Formatter(proseAttributed)
+        let prosePlain = proseFormatter.plainText()
+        let proseHTML = proseFormatter.html()
+
+        // 2. Compare against SwiftUI fallback StructuredText (no proseStyle) for exact copy parity.
+        let prepared = try DocumentPolicy.prepareMarkdown(richMarkdown, preserveImages: true, preserveDocumentLinks: true)
+        let fallbackWindow = UIWindow(windowScene: try XCTUnwrap(window.windowScene))
+        fallbackWindow.rootViewController = UIHostingController(
+            rootView: ScrollView {
+                StructuredText(prepared)
+                    .padding(20)
+                    .frame(maxWidth: 760, alignment: .leading)
+            }
+            .textual.textSelection(.enabled)
+        )
+        fallbackWindow.makeKeyAndVisible()
+        defer { fallbackWindow.isHidden = true; fallbackWindow.rootViewController = nil }
+        try await waitUntil(4, {
+            self.textViews(fallbackWindow).contains { $0.model.hasText }
+        }, "Fallback StructuredText must mount for copy parity comparison")
+        XCTAssertFalse(allViews(fallbackWindow).contains { $0 is ProsePieceView }, "Default style without proseStyle must stay on fallback")
+        let fallbackOverlay = try XCTUnwrap(textViews(fallbackWindow).first { $0.model.hasText })
+        let fullFallbackRange = TextRange(start: fallbackOverlay.model.startPosition, end: fallbackOverlay.model.endPosition)
+        let fallbackFormatter = Formatter(fallbackOverlay.model.attributedText(in: fullFallbackRange))
+        let expectedPlain = fallbackFormatter.plainText()
+        let canonicalHTML = Formatter(prepared).html().replacingOccurrences(of: "\n<hr />\n", with: "\n")
+        XCTAssertEqual(prosePlain, expectedPlain, "ProseText plain-text copy must match StructuredText byte-for-byte")
+        XCTAssertEqual(proseHTML, canonicalHTML, "ProseText HTML copy must match canonical Formatter(prepared).html() byte-for-byte")
+        fallbackWindow.isHidden = true
+        fallbackWindow.rootViewController = nil
+        window.makeKeyAndVisible()
+
+        // 3. Verify link hit-testing and lazy UITextInteraction installation on hitTest.
+        var guideLinkPoint: CGPoint?
+        for y in stride(from: CGFloat(4), to: min(proseOverlay.bounds.height, 420), by: 4) {
+            for x in stride(from: CGFloat(4), to: proseOverlay.bounds.width, by: 8) {
+                let p = CGPoint(x: x, y: y)
+                if proseOverlay.model.url(for: p)?.absoluteString == "https://example.com/guide" {
+                    guideLinkPoint = p
+                    break
+                }
+            }
+            if guideLinkPoint != nil { break }
+        }
+        let linkPoint = try XCTUnwrap(guideLinkPoint, "Guide link must be hit-testable in ProseText")
+        XCTAssertTrue(proseOverlay.gestureRecognizers?.isEmpty ?? true, "UITextInteraction should stay deferred until touch/selection")
+        _ = proseOverlay.hitTest(linkPoint, with: nil)
+        XCTAssertFalse(proseOverlay.gestureRecognizers?.isEmpty ?? true, "hitTest must install UITextInteraction synchronously before touch delivery")
+
+        // 4. Verify VoiceOver accessibility elements (headings, ordered markers, merged links, rotor, hidden overlay).
+        XCTAssertFalse(proseOverlay.isAccessibilityElement)
+        XCTAssertTrue(proseOverlay.accessibilityElementsHidden)
+        let axElements = try XCTUnwrap(proseView.accessibilityElements as? [UIAccessibilityElement])
+        XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "Native Prose Parity" && $0.accessibilityTraits.contains(.header) })
+        XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "Lists and Quotations" && $0.accessibilityTraits.contains(.header) })
+        XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "99." }, "Ordered list markers must stay readable to VoiceOver")
+        XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "100." }, "Three-digit ordered list markers must stay readable to VoiceOver")
+        XCTAssertTrue(axElements.contains { element in
+            (element.accessibilityCustomActions ?? []).contains { $0.name == "Open Guide Link" }
+        })
+        let rotors = try XCTUnwrap(proseView.accessibilityCustomRotors)
+        let linkRotor = try XCTUnwrap(rotors.first { $0.systemRotorType == .link })
+        let nextPredicate = UIAccessibilityCustomRotorSearchPredicate()
+        nextPredicate.searchDirection = .next
+        let firstRotorHit = try XCTUnwrap(linkRotor.itemSearchBlock(nextPredicate))
+        let firstRotorElem = try XCTUnwrap(firstRotorHit.targetElement as? UIAccessibilityElement)
+        XCTAssertEqual(firstRotorElem.accessibilityLabel, "Guide Link")
+        XCTAssertTrue(axElements.contains { $0 === firstRotorElem }, "Rotor targets must be in-tree accessibility elements")
+        // Starting from an ordinary paragraph between the two links must advance forward to Quote Link (not jump back to Guide Link).
+        let midParagraph = try XCTUnwrap(axElements.first { $0.accessibilityLabel == "Lists and Quotations" })
+        nextPredicate.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: midParagraph, targetRange: nil)
+        let nextFromParagraph = try XCTUnwrap(linkRotor.itemSearchBlock(nextPredicate))
+        let nextFromParagraphElem = try XCTUnwrap(nextFromParagraph.targetElement as? UIAccessibilityElement)
+        XCTAssertEqual(nextFromParagraphElem.accessibilityLabel, "Quote Link")
+        XCTAssertTrue(axElements.contains { $0 === nextFromParagraphElem })
+        let prevPredicate = UIAccessibilityCustomRotorSearchPredicate()
+        prevPredicate.searchDirection = .previous
+        prevPredicate.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: midParagraph, targetRange: nil)
+        let prevFromParagraph = try XCTUnwrap(linkRotor.itemSearchBlock(prevPredicate))
+        XCTAssertEqual((prevFromParagraph.targetElement as? UIAccessibilityElement)?.accessibilityLabel, "Guide Link")
+
+        // 5. Verify Find reveal scrolls into a tall tiled ProsePieceView to the distant needle,
+        //    and closing Find disarms/removes the reveal probe.
+        XCTAssertGreaterThan(proseView.bounds.height, 960, "Fixture must exceed strip height to exercise vertical tiling")
+        state.navigation.isFinding = true
+        state.navigation.query = "unique_prose_find_needle_42"
+        await state.navigation.search(inSource: false)
+        XCTAssertEqual(state.navigation.matches.count, 1, "Find must match unique needle")
+        try await waitUntil(4, { state.navigation.pendingRevealID == nil && scroll.contentOffset.y > 400 }, "Find reveal must scroll to distant needle inside ProsePieceView")
+        state.navigation.isFinding = false
+        state.navigation.query = ""
+        try await waitUntil(4, { !self.allViews(proseView).contains { $0 is NavigationRevealBridge.Probe } }, "Clearing Find must disarm and remove reveal probe")
+
+        // 6. Verify Dynamic Type reflow updates laid-out height and retains link hit-testing.
+        let heightAtLarge = proseView.bounds.height
+        state.typeSize = .accessibility2
+        try await waitUntil(4, { proseView.bounds.height > heightAtLarge * 1.25 }, "Dynamic Type increase must reflow ProsePieceView taller")
+        var linkFoundAfterReflow = false
+        for y in stride(from: CGFloat(4), to: min(proseOverlay.bounds.height, 700), by: 6) {
+            for x in stride(from: CGFloat(4), to: proseOverlay.bounds.width, by: 10) {
+                if proseOverlay.model.url(for: CGPoint(x: x, y: y))?.absoluteString == "https://example.com/guide" {
+                    linkFoundAfterReflow = true
+                    break
+                }
+            }
+            if linkFoundAfterReflow { break }
+        }
+        XCTAssertTrue(linkFoundAfterReflow, "Link hit-testing must stay accurate after Dynamic Type reflow")
+
+        // 7. Verify non-prose Markdown (fenced code block) falls back cleanly off ProsePieceView.
+        let codeMarkdown = "# Code Fallback\n\n```swift\nlet answer = 42\n```\n"
+        let codeState = LongDocumentFixtureState()
+        let (codeWindow, _) = try await openUndivided(codeMarkdown, codeState)
+        try await waitUntil(4, { self.textViews(codeWindow).contains { $0.model.hasText } }, "Code document must render")
+        XCTAssertFalse(allViews(codeWindow).contains { $0 is ProsePieceView }, "Code block document must fall back to SwiftUI BlockContent")
+        StructuredText.clearProseLayoutCache()
+    }
+
+    /// Covers the adversarial review invariants: RTL & Indic selection/copy/Find highlight geometry,
+    /// layout position parity vs SwiftUI ReaderMarkdownStyle, VoiceOver link activation & merged
+    /// styled links, selection-disabled link tapping + enable toggle, cache normalization/width
+    /// guards, and UTF-16 `"prose"` / `"overflow"` upgrade migration.
+    func testProseTextBidiLayoutParityVoiceOverSelectionToggleAndUpgradeMigration() async throws {
+        StructuredText.clearProseLayoutCache()
+        let traits = ProseTraits(dynamicTypeSize: .large, colorScheme: .light, layoutDirection: .leftToRight, displayScale: 3)
+        let style = ReaderMarkdownStyle.proseMetrics
+
+        // 1. Width guard rejects non-finite / negative / oversized widths without trapping.
+        XCTAssertNil(ProseLayoutEngine.normalizedWidth(.infinity, displayScale: 3))
+        XCTAssertNil(ProseLayoutEngine.normalizedWidth(-.infinity, displayScale: 3))
+        XCTAssertNil(ProseLayoutEngine.normalizedWidth(.nan, displayScale: 3))
+        XCTAssertNil(ProseLayoutEngine.normalizedWidth(0, displayScale: 3))
+        XCTAssertNil(ProseLayoutEngine.normalizedWidth(1_000_000, displayScale: 3))
+
+        // 2. Pure RTL (`אבג`), mixed bidi (`abc אבג def`), Indic (`किं`), decomposed (`e\u{0301}`),
+        //    and ZWJ emoji (`👨‍👩‍👧‍👦`) keep logical order, exact copy, and full-width RTL highlights.
+        let rtlDoc = try DocumentPolicy.prepareMarkdown("אבג", preserveImages: false, preserveDocumentLinks: false)
+        let rtlLayout = ProseLayoutEngine.layout(rtlDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let rtlCollection = ProseLayoutCollection(proseLayout: rtlLayout)
+        let rtlModel = TextSelectionModel(layoutCollection: rtlCollection)
+        let rtlAll = TextRange(start: rtlModel.startPosition, end: rtlModel.endPosition)
+        XCTAssertEqual(rtlModel.text(in: rtlAll), "אבג", "Pure RTL full-range selection must copy exact Hebrew text")
+        if let p1 = rtlModel.position(from: rtlModel.startPosition, offset: 1),
+           let p2 = rtlModel.position(from: rtlModel.startPosition, offset: 2) {
+            XCTAssertEqual(rtlModel.text(in: TextRange(start: p1, end: p2)), "ב", "Partial RTL selection must copy middle character")
+        } else {
+            XCTFail("Expected valid RTL interior positions")
+        }
+
+        var mixedDoc = try DocumentPolicy.prepareMarkdown("abc אבג def", preserveImages: false, preserveDocumentLinks: false)
+        if let rtlRange = mixedDoc.range(of: "אבג") {
+            mixedDoc[rtlRange].backgroundColor = .yellow
+            mixedDoc[rtlRange][TextualNavigationTarget.self] = UUID()
+        }
+        let mixedLayout = ProseLayoutEngine.layout(mixedDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let rtlHighlight = try XCTUnwrap(mixedLayout.blocks.first?.highlightRects.first)
+        XCTAssertGreaterThan(rtlHighlight.rect.width, 12, "Find highlight for RTL word inside LTR text must span the full RTL run, not 1pt")
+
+        let indicDoc = try DocumentPolicy.prepareMarkdown("किं fi 👨‍👩‍👧‍👦", preserveImages: false, preserveDocumentLinks: false)
+        let indicLayout = ProseLayoutEngine.layout(indicDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let indicCollection = ProseLayoutCollection(proseLayout: indicLayout)
+        let indicSlices = indicCollection.layouts[0].lines.flatMap(\.runs).flatMap(\.slices)
+        var expectedLower = 0
+        for slice in indicSlices {
+            XCTAssertEqual(slice.characterRange.lowerBound, expectedLower, "Slices must partition logical UTF-16 offsets without overlap or gaps")
+            XCTAssertGreaterThan(slice.characterRange.upperBound, slice.characterRange.lowerBound)
+            expectedLower = slice.characterRange.upperBound
+        }
+        XCTAssertEqual(expectedLower, indicCollection.layouts[0].attributedString.length)
+
+        // Cross-run grapheme cluster: bold `e` + plain combining acute stays ONE atomic slice (0..<2).
+        let splitAccent = try DocumentPolicy.prepareMarkdown("**e**\u{0301}", preserveImages: false, preserveDocumentLinks: false)
+        let splitAccentLayout = ProseLayoutEngine.layout(splitAccent, width: 320, style: style, traits: traits, fragment: nil)
+        let splitAccentSlices = ProseLayoutCollection(proseLayout: splitAccentLayout).layouts[0].lines.flatMap(\.runs).flatMap(\.slices)
+        XCTAssertEqual(splitAccentSlices.count, 1, "A composed grapheme spanning two styled CTRuns must not split into two slices")
+        XCTAssertEqual(splitAccentSlices.first?.characterRange, 0..<2)
+
+        // 3. Cache key distinguishes canonically equal composed `é` vs decomposed `e\u{0301}`.
+        let composed = try DocumentPolicy.prepareMarkdown("\u{00E9}", preserveImages: false, preserveDocumentLinks: false)
+        let decomposed = try DocumentPolicy.prepareMarkdown("e\u{0301}", preserveImages: false, preserveDocumentLinks: false)
+        let composedLayout = ProseLayoutCache.shared.layout(for: composed, width: 320, style: style, traits: traits, fragment: nil)
+        let decomposedLayout = ProseLayoutCache.shared.layout(for: decomposed, width: 320, style: style, traits: traits, fragment: nil)
+        XCTAssertFalse(composedLayout === decomposedLayout)
+        XCTAssertEqual(composedLayout.blocks[0].attributedString.length, 1)
+        XCTAssertEqual(decomposedLayout.blocks[0].attributedString.length, 2)
+
+        // 4. Layout geometry parity against SwiftUI ReaderMarkdownStyle (H1, H2, wrapped para, lists, blockquote).
+        let parityMarkdown = """
+        # Heading One
+
+        Opening paragraph introducing the section with enough words to wrap cleanly across at least two lines on a phone column width.
+
+        ## Heading Two
+
+        - Bullet item one
+        - Bullet item two
+
+        1. Ordered item one
+        2. Ordered item two
+
+        > Quoted paragraph inside a quotation block.
+
+        Closing paragraph after the quotation.
+        """
+        let preparedParity = try DocumentPolicy.prepareMarkdown(parityMarkdown, preserveImages: true, preserveDocumentLinks: true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+
+        let nativeWindow = UIWindow(windowScene: scene)
+        nativeWindow.rootViewController = UIHostingController(
+            rootView: ScrollView {
+                StructuredText(preparedParity)
+                    .textual.structuredTextStyle(.reader)
+                    .textual.textSelection(.enabled)
+                    .frame(width: 350, alignment: .leading)
+            }
+            .environment(\.dynamicTypeSize, .large)
+        )
+        nativeWindow.makeKeyAndVisible()
+        defer { nativeWindow.isHidden = true; nativeWindow.rootViewController = nil; previous?.makeKey() }
+        try await waitUntil(4, {
+            self.allViews(nativeWindow).contains { $0 is ProsePieceView } &&
+            self.textViews(nativeWindow).contains { $0.model.hasText }
+        }, "Native ProseText parity window must mount")
+        let nativeView = try XCTUnwrap(allViews(nativeWindow).compactMap { $0 as? ProsePieceView }.first)
+        let nativeBlocks = try XCTUnwrap(nativeView.layout?.blocks)
+
+        let swiftUIWindow = UIWindow(windowScene: scene)
+        swiftUIWindow.rootViewController = UIHostingController(
+            rootView: ScrollView {
+                StructuredText(preparedParity)
+                    .environment(\.proseStyle, nil)
+                    .textual.structuredTextStyle(.reader)
+                    .textual.textSelection(.enabled)
+                    .frame(width: 350, alignment: .leading)
+            }
+            .environment(\.dynamicTypeSize, .large)
+        )
+        swiftUIWindow.makeKeyAndVisible()
+        defer { swiftUIWindow.isHidden = true; swiftUIWindow.rootViewController = nil }
+        try await waitUntil(4, {
+            self.textViews(swiftUIWindow).contains { $0.model.hasText }
+        }, "SwiftUI ReaderMarkdownStyle fallback window must mount")
+        XCTAssertFalse(allViews(swiftUIWindow).contains { $0 is ProsePieceView })
+        let swiftUIOverlay = try XCTUnwrap(textViews(swiftUIWindow).first { $0.model.hasText })
+        let swiftUIRects: [(text: String, minY: CGFloat, maxY: CGFloat)] = (0..<nativeBlocks.count).compactMap { idx in
+            let text = nativeBlocks[idx].attributedString.string
+            // Find matching block origin in SwiftUI overlay via character offset.
+            let full = swiftUIOverlay.model.attributedText(in: TextRange(start: swiftUIOverlay.model.startPosition, end: swiftUIOverlay.model.endPosition)).string as NSString
+            let range = full.range(of: text)
+            guard range.location != NSNotFound,
+                  let startPos = swiftUIOverlay.model.position(from: swiftUIOverlay.model.startPosition, offset: range.location),
+                  let endPos = swiftUIOverlay.model.position(from: swiftUIOverlay.model.startPosition, offset: NSMaxRange(range)) else { return nil }
+            let rects = swiftUIOverlay.model.selectionRects(for: TextRange(start: startPos, end: endPos)).map(\.rect)
+            let union = rects.reduce(CGRect.null, CGRectUnion)
+            return union.isNull ? nil : (text, union.minY, union.maxY)
+        }
+        XCTAssertEqual(swiftUIRects.count, nativeBlocks.count, "All parity blocks must resolve in SwiftUI fallback")
+        // Verify inter-block gaps (H1->para, para->H2, H2->list, list->ordered, ordered->quote, quote->closing)
+        // match SwiftUI ReaderMarkdownStyle within 3pt (catching bodySize heading spacing and list top spacing!).
+        for i in 1..<nativeBlocks.count {
+            let nativeGap = nativeBlocks[i].frame.minY - nativeBlocks[i - 1].frame.maxY
+            let swiftUIGap = swiftUIRects[i].minY - swiftUIRects[i - 1].maxY
+            XCTAssertEqual(nativeGap, swiftUIGap, accuracy: 3.5, "Gap before block \(i) (\(nativeBlocks[i].attributedString.string.prefix(20))) must match SwiftUI")
+        }
+        swiftUIWindow.isHidden = true; swiftUIWindow.rootViewController = nil
+        nativeWindow.isHidden = true; nativeWindow.rootViewController = nil
+
+        // 5. VoiceOver merged styled link, link-only activation, live openURL, and selection toggle.
+        let linkOnlyDoc = try DocumentPolicy.prepareMarkdown(
+            "[**Bold** Link](https://example.com/boldlink)\n\nInline [**Merged** *Link*](https://example.com/merged) text.",
+            preserveImages: false,
+            preserveDocumentLinks: true
+        )
+        let linkLayout = ProseLayoutEngine.layout(linkOnlyDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let pieceView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: linkLayout.size.height))
+        var openedURLs: [URL] = []
+        pieceView.apply(
+            layout: linkLayout,
+            traits: traits,
+            openURL: OpenURLAction { url in openedURLs.append(url); return .handled },
+            selectionEnabled: false,
+            selectionGroup: nil,
+            revealID: nil,
+            revealCoordinator: nil,
+            geometryCache: nil,
+            onSelectionChanged: nil
+        )
+        // Selection disabled: no UITextInteractionView, but fallback tap recognizer is installed.
+        XCTAssertFalse(allViews(pieceView).contains { $0 is UITextInteractionView })
+        XCTAssertFalse(pieceView.gestureRecognizers?.isEmpty ?? true, "Links must keep a tap handler when selection is disabled")
+        // VoiceOver: merged bold+plain link produces ONE custom action, link-only + inline link elements are in-tree and activate live openURL.
+        let linkAX = try XCTUnwrap(pieceView.accessibilityElements as? [UIAccessibilityElement])
+        XCTAssertEqual(linkAX.count, 3)
+        XCTAssertTrue(linkAX[0].accessibilityTraits.contains(.link))
+        XCTAssertEqual(linkAX[1].accessibilityCustomActions?.count, 1, "Contiguous styled runs of one URL must merge into one action")
+        XCTAssertEqual(linkAX[1].accessibilityCustomActions?.first?.name, "Open Merged Link")
+        XCTAssertEqual(linkAX[2].accessibilityLabel, "Merged Link")
+        XCTAssertTrue(linkAX[2].accessibilityTraits.contains(.link))
+        // Replace openURL and verify cached accessibility elements route to the NEW closure.
+        var secondOpened: [URL] = []
+        pieceView.apply(
+            layout: linkLayout,
+            traits: traits,
+            openURL: OpenURLAction { url in secondOpened.append(url); return .handled },
+            selectionEnabled: true,
+            selectionGroup: nil,
+            revealID: nil,
+            revealCoordinator: nil,
+            geometryCache: nil,
+            onSelectionChanged: nil
+        )
+        XCTAssertTrue(linkAX[0].accessibilityActivate())
+        XCTAssertTrue(linkAX[2].accessibilityActivate())
+        XCTAssertTrue(openedURLs.isEmpty)
+        XCTAssertEqual(secondOpened.map(\.absoluteString), ["https://example.com/boldlink", "https://example.com/merged"])
+        // Enabling selection after first layout must populate selectionModel immediately.
+        let enabledOverlay = try XCTUnwrap(allViews(pieceView).compactMap { $0 as? UITextInteractionView }.first)
+        XCTAssertTrue(enabledOverlay.model.hasText, "Enabling selection on an existing layout must populate selectionModel")
+
+        // 5b. Links rotor with two links on one line must advance cleanly across a layout/cache refresh.
+        let sameLineLinksDoc = try DocumentPolicy.prepareMarkdown(
+            "Visit [First](https://example.com/1) and [Second](https://example.com/2) today.",
+            preserveImages: false,
+            preserveDocumentLinks: true
+        )
+        let sameLineLayout1 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let sameLineView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: sameLineLayout1.size.height))
+        sameLineView.apply(
+            layout: sameLineLayout1,
+            traits: traits,
+            openURL: OpenURLAction { _ in .handled },
+            selectionEnabled: true,
+            selectionGroup: nil,
+            revealID: nil,
+            revealCoordinator: nil,
+            geometryCache: nil,
+            onSelectionChanged: nil
+        )
+        let axBeforeRefresh = try XCTUnwrap(sameLineView.accessibilityElements as? [UIAccessibilityElement])
+        let staleFirst = try XCTUnwrap(axBeforeRefresh.first { $0.accessibilityLabel == "First" })
+        let staleSecond = try XCTUnwrap(axBeforeRefresh.first { $0.accessibilityLabel == "Second" })
+        XCTAssertEqual(staleFirst.accessibilityFrameInContainerSpace.midY, staleSecond.accessibilityFrameInContainerSpace.midY, accuracy: 2,
+                       "Both links must lie on the same line to exercise same-Y rotor resolution")
+        // Trigger a layout refresh that rebuilds cached accessibilityElements with new object identities.
+        let sameLineLayout2 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 360, style: style, traits: traits, fragment: nil)
+        sameLineView.frame = CGRect(x: 0, y: 0, width: 360, height: sameLineLayout2.size.height)
+        sameLineView.apply(
+            layout: sameLineLayout2,
+            traits: traits,
+            openURL: OpenURLAction { _ in .handled },
+            selectionEnabled: true,
+            selectionGroup: nil,
+            revealID: nil,
+            revealCoordinator: nil,
+            geometryCache: nil,
+            onSelectionChanged: nil
+        )
+        let refreshedRotor = try XCTUnwrap(sameLineView.accessibilityCustomRotors?.first { $0.systemRotorType == .link })
+        let refreshedAX = try XCTUnwrap(sameLineView.accessibilityElements as? [UIAccessibilityElement])
+        let nextFromStaleFirst = UIAccessibilityCustomRotorSearchPredicate()
+        nextFromStaleFirst.searchDirection = .next
+        nextFromStaleFirst.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: staleFirst, targetRange: nil)
+        let rotorToSecond = try XCTUnwrap(refreshedRotor.itemSearchBlock(nextFromStaleFirst))
+        XCTAssertEqual((rotorToSecond.targetElement as? UIAccessibilityElement)?.accessibilityLabel, "Second",
+                       "Links rotor .next from stale pre-refresh First must advance to Second without repeating First")
+        XCTAssertTrue(refreshedAX.contains { $0 === (rotorToSecond.targetElement as AnyObject) })
+
+        let nextFromStaleSecond = UIAccessibilityCustomRotorSearchPredicate()
+        nextFromStaleSecond.searchDirection = .next
+        nextFromStaleSecond.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: staleSecond, targetRange: nil)
+        XCTAssertNil(refreshedRotor.itemSearchBlock(nextFromStaleSecond),
+                     "Links rotor .next from stale pre-refresh Second must not move backwards to First or repeat Second")
+
+        let prevFromStaleSecond = UIAccessibilityCustomRotorSearchPredicate()
+        prevFromStaleSecond.searchDirection = .previous
+        prevFromStaleSecond.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: staleSecond, targetRange: nil)
+        let rotorBackToFirst = try XCTUnwrap(refreshedRotor.itemSearchBlock(prevFromStaleSecond))
+        XCTAssertEqual((rotorBackToFirst.targetElement as? UIAccessibilityElement)?.accessibilityLabel, "First",
+                       "Links rotor .previous from stale pre-refresh Second must resolve to First")
+
+        // 5c. Two ordered lists restarting at "1." in one piece must keep distinct marker keys across a refresh.
+        let twoListsDoc = try DocumentPolicy.prepareMarkdown(
+            "1. First list item with [Early](https://example.com/early)\n\nInterlude paragraph.\n\n1. Second list item with [Late](https://example.com/late)",
+            preserveImages: false,
+            preserveDocumentLinks: true
+        )
+        let twoListsLayout1 = ProseLayoutEngine.layout(twoListsDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let twoListsView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: twoListsLayout1.size.height))
+        twoListsView.apply(
+            layout: twoListsLayout1,
+            traits: traits,
+            openURL: OpenURLAction { _ in .handled },
+            selectionEnabled: true,
+            selectionGroup: nil,
+            revealID: nil,
+            revealCoordinator: nil,
+            geometryCache: nil,
+            onSelectionChanged: nil
+        )
+        let twoListsAXBefore = try XCTUnwrap(twoListsView.accessibilityElements as? [UIAccessibilityElement])
+        let firstMarkers = twoListsAXBefore.filter { $0.accessibilityLabel == "1." }
+        XCTAssertEqual(firstMarkers.count, 2, "Expected two distinct '1.' ordered list markers in the piece")
+        let staleSecondListMarker = firstMarkers[1]
+
+        let twoListsLayout2 = ProseLayoutEngine.layout(twoListsDoc, width: 360, style: style, traits: traits, fragment: nil)
+        twoListsView.frame = CGRect(x: 0, y: 0, width: 360, height: twoListsLayout2.size.height)
+        twoListsView.apply(
+            layout: twoListsLayout2,
+            traits: traits,
+            openURL: OpenURLAction { _ in .handled },
+            selectionEnabled: true,
+            selectionGroup: nil,
+            revealID: nil,
+            revealCoordinator: nil,
+            geometryCache: nil,
+            onSelectionChanged: nil
+        )
+        let twoListsRotor = try XCTUnwrap(twoListsView.accessibilityCustomRotors?.first { $0.systemRotorType == .link })
+        let nextFromSecondListMarker = UIAccessibilityCustomRotorSearchPredicate()
+        nextFromSecondListMarker.searchDirection = .next
+        nextFromSecondListMarker.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: staleSecondListMarker, targetRange: nil)
+        let rotorToLate = try XCTUnwrap(twoListsRotor.itemSearchBlock(nextFromSecondListMarker))
+        XCTAssertEqual((rotorToLate.targetElement as? UIAccessibilityElement)?.accessibilityLabel, "Late",
+                       "Links rotor .next from stale second list's '1.' marker must advance to Late, not jump backwards to Early")
+
+        // 6. Upgrading undivided UTF-16 `"prose"` (emoji-heavy) and `"overflow"` anchors into divided parts.
+        let emojiPara = String(repeating: "🚀🎉🧪 Emoji heavy prose paragraph testing UTF-16 vs grapheme offsets. ", count: 14)
+        let emojiDoc = (0..<350).map { "Section \($0): \(emojiPara)\n\n" }.joined()
+        let emojiIndex = try DocumentTextIndex(text: emojiDoc, markdown: true)
+        XCTAssertTrue(emojiIndex.isDivided)
+        let targetPart = emojiIndex.parts[emojiIndex.parts.count / 2]
+        var utf16BeforeTarget = 0
+        for part in emojiIndex.parts[..<targetPart.id] {
+            if case .text(let attr) = part.content {
+                for s in attr.unicodeScalars { utf16BeforeTarget += s.utf16.count }
+            }
+        }
+        let migratedProse = try XCTUnwrap(
+            LongDocumentPlace.saved(
+                .init(kind: "prose", ordinal: 0, character: utf16BeforeTarget + 20, fraction: 0, viewportY: 0),
+                in: emojiIndex.parts
+            )
+        )
+        XCTAssertEqual(migratedProse.piece, targetPart.id, "Emoji-heavy undivided prose snapshot must migrate using UTF-16 offsets")
+
+        let overflowDoc = (0..<120).map { i in
+            "## Block \(i)\n\n" + String(repeating: "Prose filler text between listings. ", count: 60) + "\n\n```swift\n" + String(repeating: "let n_\(i) = \(i)\n", count: 25) + "```\n\n"
+        }.joined()
+        let overflowIndex = try DocumentTextIndex(text: overflowDoc, markdown: true)
+        XCTAssertTrue(overflowIndex.isDivided)
+        let migratedOverflow = try XCTUnwrap(
+            LongDocumentPlace.saved(.init(kind: "overflow", ordinal: 5, character: 0, fraction: 0.5, viewportY: 0), in: overflowIndex.parts)
+        )
+        if case .text(let attr) = overflowIndex.parts[migratedOverflow.piece].content {
+            XCTAssertTrue(String(attr.characters).contains("let n_5 = 5"), "Overflow snapshot must migrate to the piece holding that listing")
+            XCTAssertGreaterThan(migratedOverflow.fraction, 0.5, "Listing sits at the tail of its piece, so block-relative 0.5 maps past piece midpoint")
+        } else {
+            XCTFail("Expected text part for migrated overflow snapshot")
+        }
+        // Mixed prose+code `"prose"` migration excludes code block UTF-16 length (matching outer selection model).
+        let mixedTargetPart = overflowIndex.parts[overflowIndex.parts.count / 2]
+        var proseOnlyUTF16Before = 0
+        for part in overflowIndex.parts[..<mixedTargetPart.id] {
+            if case .text(let attr) = part.content {
+                for run in attr.runs {
+                    let isOverflow = run.presentationIntent?.components.contains {
+                        switch $0.kind {
+                        case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
+                        default: false
+                        }
+                    } ?? false
+                    if !isOverflow {
+                        for s in attr[run.range].unicodeScalars { proseOnlyUTF16Before += s.utf16.count }
+                    }
+                }
+            }
+        }
+        let migratedMixedProse = try XCTUnwrap(
+            LongDocumentPlace.saved(.init(kind: "prose", ordinal: 0, character: proseOnlyUTF16Before + 10, fraction: 0, viewportY: 0), in: overflowIndex.parts)
+        )
+        XCTAssertEqual(migratedMixedProse.piece, mixedTargetPart.id, "Mixed Markdown prose migration must skip code-block UTF-16 units")
+
+        // Mixed piece with a LEADING 55-line short-line code listing followed by ~3,100 UTF-16 units
+        // of prose: height-weighted migration must land the real rendered viewport near the measured
+        // prose position rather than inside the top of the short-line listing.
+        let shortLineListing = String(repeating: "x = 1\n", count: 55)
+        let leadingCodeDoc = (0..<200).map { i in
+            let proseBlocks = (0..<5).map { p in
+                "Target prose S\(i)P\(p): " + String(repeating: "ordinary wrapped paragraph words for mixed layout ", count: 12)
+            }.joined(separator: "\n\n")
+            return "```swift\n\(shortLineListing)```\n\n\(proseBlocks)\n\n"
+        }.joined()
+        let leadingCodeIndex = try DocumentTextIndex(text: leadingCodeDoc, markdown: true)
+        XCTAssertTrue(leadingCodeIndex.isDivided)
+        let leadingCodePart = try XCTUnwrap(leadingCodeIndex.parts.first { part in
+            guard part.id > leadingCodeIndex.parts.count / 4,
+                  case .text(let attr) = part.content else { return false }
+            let firstIsCode = attr.runs.first?.presentationIntent?.components.contains {
+                if case .codeBlock = $0.kind { return true }
+                return false
+            } ?? false
+            var proseUTF16 = 0
+            for run in attr.runs {
+                let isOverflow = run.presentationIntent?.components.contains {
+                    switch $0.kind {
+                    case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
+                    default: false
+                    }
+                } ?? false
+                if !isOverflow {
+                    for s in attr[run.range].unicodeScalars { proseUTF16 += s.utf16.count }
+                }
+            }
+            return firstIsCode && proseUTF16 >= 2_400
+        })
+        var proseBeforeLeadingPart = 0
+        for part in leadingCodeIndex.parts[..<leadingCodePart.id] {
+            if case .text(let attr) = part.content {
+                for run in attr.runs {
+                    let isOverflow = run.presentationIntent?.components.contains {
+                        switch $0.kind {
+                        case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
+                        default: false
+                        }
+                    } ?? false
+                    if !isOverflow {
+                        for s in attr[run.range].unicodeScalars { proseBeforeLeadingPart += s.utf16.count }
+                    }
+                }
+            }
+        }
+        let leadingSnapshot = OverflowGeometryCache.Snapshot(
+            kind: "prose", ordinal: 0, character: proseBeforeLeadingPart, fraction: 0, viewportY: 0
+        )
+        let migratedAfterLeadingCode = try XCTUnwrap(LongDocumentPlace.saved(leadingSnapshot, in: leadingCodeIndex.parts))
+        XCTAssertEqual(migratedAfterLeadingCode.piece, leadingCodePart.id)
+        XCTAssertGreaterThan(migratedAfterLeadingCode.fraction, 0.25,
+                             "Height-weighted migration past a 55-line short-line code listing must not collapse to a tiny UTF-16 fraction")
+
+        // Verify the real hosted LongDocumentView lands near the actual measured rendered prose.
+        let expectedMarker: String
+        if case .text(let attr) = leadingCodePart.content,
+           let firstProseRun = attr.runs.first(where: { run in
+               !(run.presentationIntent?.components.contains {
+                   switch $0.kind {
+                   case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
+                   default: false
+                   }
+               } ?? false)
+           }) {
+            expectedMarker = String(String(attr[firstProseRun.range].characters).prefix(18))
+        } else {
+            XCTFail("Expected prose run after leading code block"); return
+        }
+        let mixedHostState = LongDocumentFixtureState()
+        mixedHostState.position.overflowGeometry.snapshot = leadingSnapshot
+        let (mixedWindow, mixedScroll, _) = try await open(leadingCodeDoc, mixedHostState)
+        try await settle(mixedScroll)
+        let mixedKeeper = try XCTUnwrap(keeper(mixedWindow))
+        let targetTextView = try XCTUnwrap(textViews(mixedWindow).first { view in
+            // Outer prose UITextInteractionView (not inside a code-block Overflow horizontal scroll view)
+            var ancestor = view.superview
+            while let a = ancestor, a !== mixedScroll {
+                if a is UIScrollView { return false }
+                ancestor = a.superview
+            }
+            let text = view.model.text(in: TextRange(start: view.model.startPosition, end: view.model.endPosition))
+            return text.contains(expectedMarker)
+        }, "Restored piece's prose text view must mount")
+        let firstProseCaret = targetTextView.model.caretRect(for: targetTextView.model.startPosition)
+        let measuredProseTopY = targetTextView.convert(firstProseCaret, to: mixedScroll).minY
+        let pieceTopY = try XCTUnwrap(mixedKeeper.layout.y(of: .init(piece: leadingCodePart.id, fraction: 0)))
+        let landedY = mixedScroll.contentOffset.y + mixedScroll.adjustedContentInset.top
+        XCTAssertGreaterThan(measuredProseTopY - pieceTopY, 600,
+                             "The 55-line short-line code listing must push rendered prose >600 pt below the top of the piece")
+        XCTAssertGreaterThan(landedY, pieceTopY + 500,
+                             "Restored viewport must land past the leading 55-line listing (landed=\(landedY), pieceTop=\(pieceTopY), proseTop=\(measuredProseTopY))")
+        XCTAssertLessThan(abs(landedY - measuredProseTopY), 350,
+                          "Restored viewport must land near the measured rendered prose position (landed=\(landedY), proseTop=\(measuredProseTopY))")
+
+        // A `math` fence without `$`/`\` stays on the native renderer as MathCodeBlock (not Overflow),
+        // so it must not shift legacy `"overflow"` ordinals for a later ordinary listing in another piece.
+        let fillerProse = (0..<260).map { i in
+            "Filler paragraph \(i): " + String(repeating: "plain prose separating math fence from swift listing ", count: 20)
+        }.joined(separator: "\n\n")
+        let mathThenListingDoc = "Intro paragraph.\n\n```math\nx^2 + y^2 = z^2\n```\n\n\(fillerProse)\n\n```swift\nlet firstOrdinaryOverflow = 42\n```\n\nClosing paragraph."
+        let mathThenListingIndex = try DocumentTextIndex(text: mathThenListingDoc, markdown: true)
+        XCTAssertFalse(mathThenListingIndex.requiresEnhancedRendering, "Plain `math` fence with `x^2` stays on the native renderer")
+        XCTAssertTrue(mathThenListingIndex.isDivided)
+        let mathPart = try XCTUnwrap(mathThenListingIndex.parts.first { part in
+            if case .text(let attr) = part.content { return String(attr.characters).contains("x^2 + y^2 = z^2") }
+            return false
+        })
+        let listingPart = try XCTUnwrap(mathThenListingIndex.parts.first { part in
+            if case .text(let attr) = part.content { return String(attr.characters).contains("let firstOrdinaryOverflow = 42") }
+            return false
+        })
+        XCTAssertLessThan(mathPart.id, listingPart.id, "The `math` fence and the ordinary listing must be in separate pieces")
+        let migratedFirstOverflow = try XCTUnwrap(
+            LongDocumentPlace.saved(.init(kind: "overflow", ordinal: 0, character: 0, fraction: 0.5, viewportY: 0), in: mathThenListingIndex.parts)
+        )
+        XCTAssertEqual(migratedFirstOverflow.piece, listingPart.id,
+                       "A `math` fence (MathCodeBlock, outside Overflow) must not consume overflow ordinal 0")
+        StructuredText.clearProseLayoutCache()
+    }
+
+    func testUndividedMultiStretchProseWidthResizePreservesReadingAnchor() async throws {
+        // Two prose stretches separated by an image, mounted undivided in DocumentContentView.
+        // Changing width must neither overwrite an idle anchor nor let the second stretch's reflow
+        // overwrite the first stretch's outgoing pre-reflow capture.
+        let stretch0 = (0..<40).map { i in
+            "StretchZero paragraph \(String(format: "%02d", i)): " + String(repeating: "alpha beta gamma delta epsilon zeta ", count: 6)
+        }.joined(separator: "\n\n")
+        let stretch1 = (0..<25).map { i in
+            "StretchOne paragraph \(String(format: "%02d", i)): " + String(repeating: "lambda mu nu xi omicron pi ", count: 6)
+        }.joined(separator: "\n\n")
+        let doc = "\(stretch0)\n\n![Middle diagram](diagram.png)\n\n\(stretch1)"
+
+        let state = LongDocumentFixtureState()
+        state.width = 380
+        let (window, scroll) = try await openUndivided(doc, state)
+        try await waitUntil(10, {
+            self.allViews(window).compactMap { $0 as? ProsePieceView }.count >= 2 && scroll.contentSize.height > 1800
+        }, "Both prose stretches around the image must mount as ProsePieceView")
+
+        let cache = state.position.overflowGeometry
+        let stretches = allViews(window).compactMap { $0 as? ProsePieceView }.sorted {
+            $0.convert($0.bounds, to: window).minY < $1.convert($1.bounds, to: window).minY
+        }
+        XCTAssertEqual(stretches.count, 2, "Expected two ProsePieceView stretches around the middle image")
+        let stretch0HeightBefore = stretches[0].bounds.height
+        XCTAssertGreaterThan(stretch0HeightBefore, 1200)
+
+        // Sub-test A: Scroll into Stretch 0, capture an idle anchor, then narrow width (380 -> 220).
+        let targetY1 = min(stretch0HeightBefore * 0.45, max(500, scroll.contentSize.height - scroll.bounds.height - 200))
+        scroll.setContentOffset(CGPoint(x: 0, y: targetY1 - scroll.adjustedContentInset.top), animated: false)
+        try await Task.sleep(for: .milliseconds(250))
+        state.position.captureRenderedAnchor?()
+        try await waitUntil(5, { cache.snapshot?.kind == "prose" && (cache.snapshot?.character ?? 0) > 200 },
+                            "Idle scroll into Stretch 0 must capture a prose anchor")
+        let idleSnapshot = try XCTUnwrap(cache.snapshot)
+        XCTAssertEqual(idleSnapshot.ordinal, 0)
+        XCTAssertFalse(cache.needsPreReflowAnchorCapture)
+
+        state.width = 220
+        try await waitUntil(10, {
+            let views = self.allViews(window).compactMap { $0 as? ProsePieceView }
+            return views.count == 2 && views.allSatisfy { ($0.layout?.width ?? 999) <= 200 }
+        }, "Both stretches must reflow to narrower width")
+        try await Task.sleep(for: .milliseconds(250))
+        try await waitUntil(10, { !cache.isRestoringReadingAnchor && !cache.isCorrectingGeometry },
+                            "Anchor restoration after narrow reflow must settle")
+        cache.recordReadingAnchor()
+        let restoredAfterIdleNarrow = try XCTUnwrap(cache.snapshot)
+        XCTAssertEqual(restoredAfterIdleNarrow.ordinal, 0, "Width change must remain in Stretch 0")
+        XCTAssertLessThan(abs(restoredAfterIdleNarrow.character - idleSnapshot.character), 120,
+                          "Idle anchor must not be overwritten by the second stretch's width reflow")
+
+        // Sub-test B: Deferred/dirty scroll interrupted by widening width (220 -> 380) BEFORE idle flush.
+        // Issue two back-to-back scrolls within < 0.25 s so AnchorRecorder defers capture and sets
+        // needsPreReflowAnchorCapture = true; then resize immediately so Stretch 0 captures once
+        // against outgoing layouts and Stretch 1 skips without overwriting it.
+        let stretch0At220 = try XCTUnwrap(allViews(window).compactMap { $0 as? ProsePieceView }.sorted {
+            $0.convert($0.bounds, to: window).minY < $1.convert($1.bounds, to: window).minY
+        }.first)
+        let yFirst = min(stretch0At220.bounds.height * 0.25, 600)
+        let ySecond = min(stretch0At220.bounds.height * 0.55, max(yFirst + 500, 1200))
+        let revBeforeFirstScroll = cache.anchorCaptureRevision
+        scroll.setContentOffset(CGPoint(x: 0, y: yFirst - scroll.adjustedContentInset.top), animated: false)
+        try await waitUntil(3, { cache.anchorCaptureRevision > revBeforeFirstScroll },
+                            "First scroll must complete its immediate anchor capture")
+        scroll.setContentOffset(CGPoint(x: 0, y: ySecond - scroll.adjustedContentInset.top), animated: false)
+        try await waitUntil(3, { cache.needsPreReflowAnchorCapture },
+                            "Rapid second scroll must defer anchor capture and arm needsPreReflowAnchorCapture")
+
+        // Compute the true outgoing character at ySecond on Stretch 0 BEFORE resizing.
+        let stretch0Interaction = try XCTUnwrap(allViews(stretch0At220).compactMap { $0 as? UITextInteractionView }.first)
+        let viewportInWindow = scroll.convert(scroll.bounds, to: window)
+        let sampleInWindow = CGPoint(x: viewportInWindow.minX + 40, y: viewportInWindow.minY + min(60, viewportInWindow.height / 4))
+        let outgoingPos = try XCTUnwrap(stretch0Interaction.model.closestPosition(to: stretch0Interaction.convert(sampleInWindow, from: window)))
+        let expectedOutgoingChar = stretch0Interaction.model.offset(from: stretch0Interaction.model.startPosition, to: outgoingPos)
+        XCTAssertGreaterThan(expectedOutgoingChar, 400)
+        let revisionBeforeResize = cache.anchorCaptureRevision
+
+        // Widen immediately while needsPreReflowAnchorCapture is armed.
+        state.width = 380
+        try await waitUntil(10, {
+            let views = self.allViews(window).compactMap { $0 as? ProsePieceView }
+            return views.count == 2 && views.allSatisfy { ($0.layout?.width ?? 0) >= 320 }
+        }, "Both stretches must reflow to wider width")
+        try await Task.sleep(for: .milliseconds(250))
+        try await waitUntil(10, { !cache.isRestoringReadingAnchor && !cache.isCorrectingGeometry },
+                            "Anchor restoration after deferred widen must settle")
+        XCTAssertFalse(cache.needsPreReflowAnchorCapture)
+        XCTAssertGreaterThan(cache.anchorCaptureRevision, revisionBeforeResize)
+        cache.recordReadingAnchor()
+        let restoredAfterDeferredWiden = try XCTUnwrap(cache.snapshot)
+        XCTAssertEqual(restoredAfterDeferredWiden.ordinal, 0, "Deferred pre-reflow anchor must remain in Stretch 0")
+        XCTAssertLessThan(abs(restoredAfterDeferredWiden.character - expectedOutgoingChar), 120,
+                          "Pre-reflow capture must preserve the outgoing character across both stretches' reflows (expected ~\(expectedOutgoingChar), got \(restoredAfterDeferredWiden.character))")
+    }
+
+    private func openUndivided(_ text: String, _ state: LongDocumentFixtureState) async throws -> (window: UIWindow, scroll: UIScrollView) {
+        await state.navigation.prepare(text: text, markdown: true)
+        XCTAssertEqual(state.navigation.index?.isDivided, false)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        addTeardownBlock { @MainActor in window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        window.rootViewController = UIHostingController(rootView: LongDocumentFixture(text: text, state: state))
+        window.makeKeyAndVisible()
+        try await waitUntil(10, { self.allViews(window).contains { $0 is UIScrollView } }, "The undivided document scroll view must mount")
+        return (window, try XCTUnwrap(allViews(window).compactMap { $0 as? UIScrollView }.first))
+    }
+
+    private func allViews(_ root: UIView) -> [UIView] {
+        var out: [UIView] = []
+        func walk(_ view: UIView) {
+            out.append(view)
+            for child in view.subviews { walk(child) }
+        }
+        walk(root)
+        return out
+    }
+
     private static func codeListingsSource(blocks targetBlocks: Int, language: String?, withProse: Bool, lineRange: ClosedRange<Int> = 60...140) -> String {
         var generator = Seeded(state: 0xC0DE_1234)
         let linesPool = [

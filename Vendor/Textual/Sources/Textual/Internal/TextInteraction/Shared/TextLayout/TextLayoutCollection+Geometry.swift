@@ -12,11 +12,13 @@
         y: point.y - layout.origin.y
       )
 
-      let url = layout.runs.first {
-        $0.typographicBounds.contains(localPoint)
-      }?.url
+      for line in layout.lines where line.typographicBounds.contains(localPoint) {
+        if let url = line.runs.first(where: { $0.typographicBounds.contains(localPoint) })?.url {
+          return url
+        }
+      }
 
-      return url
+      return nil
     }
 
     func firstRect(for range: TextRange) -> CGRect {

@@ -268,6 +268,8 @@ public struct MarkdownPart: Identifiable, Sendable {
         public let codeBlocks: Int
         public let codeLines: Int
         public let proseLength: Int
+        /// True when the piece holds only prose blocks (no fenced code, tables, or inline images).
+        public let isProseOnly: Bool
         /// The piece begins, or ends, between two items of one list.
         public let continuesListBefore: Bool
         public var continuesListAfter: Bool

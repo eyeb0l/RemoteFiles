@@ -87,6 +87,7 @@ public struct DocumentTextIndex: Sendable {
                 let metrics = LongDocument.measure(value)
                 piece = .init(blocks: metrics.blocks, cost: metrics.cost, length: string.utf16.count,
                               codeBlocks: metrics.codeBlocks, codeLines: metrics.codeLines, proseLength: metrics.proseLength,
+                              isProseOnly: metrics.isProseOnly,
                               continuesListBefore: after?.insideList ?? false,
                               continuesListAfter: before?.insideList ?? false, stretch: stretch,
                               charactersBefore: charactersBefore, characters: string.count)

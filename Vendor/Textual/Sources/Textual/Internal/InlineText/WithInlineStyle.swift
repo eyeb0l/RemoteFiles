@@ -64,31 +64,39 @@ struct WithInlineStyle<Content: View>: View {
 
     for run in attributedString.runs {
       var attributes = AttributeContainer()
+      var hasStyle = false
 
       if let intent = run.inlinePresentationIntent {
         if intent.contains(.code) {
           style.code.apply(in: &attributes, environment: environment)
+          hasStyle = true
         }
 
         if intent.contains(.emphasized) {
           style.emphasis.apply(in: &attributes, environment: environment)
+          hasStyle = true
         }
 
         if intent.contains(.stronglyEmphasized) {
           style.strong.apply(in: &attributes, environment: environment)
+          hasStyle = true
         }
 
         if intent.contains(.strikethrough) {
           style.strikethrough.apply(in: &attributes, environment: environment)
+          hasStyle = true
         }
       }
 
       // A revealed match keeps its own colours, so it stays readable over its highlight.
       if run.link != nil, run.attributes[TextualNavigationTarget.self] == nil {
         style.link.apply(in: &attributes, environment: environment)
+        hasStyle = true
       }
 
-      output[run.range].mergeAttributes(attributes, mergePolicy: .keepNew)
+      if hasStyle {
+        output[run.range].mergeAttributes(attributes, mergePolicy: .keepNew)
+      }
     }
 
     return output

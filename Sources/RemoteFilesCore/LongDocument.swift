@@ -34,6 +34,13 @@ public enum LongDocument {
     /// listing stays whole (and with its introducing heading), then ends the piece rather than
     /// packing several multi-screen listings into one frame.
     static let pieceCodeLines = 60
+    /// Documents whose prose exceeds this UTF-16 length are divided even when their block count
+    /// stays under `dividedAbove` (e.g., ~850 long 200-word paragraphs totaling ~900 KiB).
+    /// Structural refusal (`maximumPieceCost`) remains strictly block-cost based.
+    public static let dividedAboveProseLength = 250_000
+    /// Soft limit on prose UTF-16 units in one piece of an already-divided document, preventing
+    /// eight multi-paragraph walls of text from packing into one frame.
+    static let pieceProseLength = 3_200
     /// The most one piece may cost: as much as a document laid out at once. A table, or everything
     /// within one item of a list, can't be divided; past this the renderer isn't given the document
     /// at all. A table of 4,000 cells measured 420 MiB and three seconds to lay out.
@@ -76,6 +83,14 @@ public enum LongDocument {
         return false
     }
 
+    private static func utf16Length(_ slice: some AttributedStringProtocol) -> Int {
+        var total = 0
+        for scalar in slice.unicodeScalars {
+            total += scalar.utf16.count
+        }
+        return total
+    }
+
     /// Accumulates displayed line counts across runs of a single code-block leaf, matching
     /// `CodeBlock`'s trimming of one trailing LF.
     private struct CodeLineCounter {
@@ -107,10 +122,11 @@ public enum LongDocument {
         }
     }
 
-    /// Measures the blocks, structural cost, code blocks, displayed code lines, and non-code
-    /// UTF-16 length of a slice of Markdown `AttributedString`.
-    static func measure(_ slice: some AttributedStringProtocol) -> (blocks: Int, cost: Int, codeBlocks: Int, codeLines: Int, proseLength: Int) {
+    /// Measures the blocks, structural cost, code blocks, displayed code lines, non-code
+    /// UTF-16 length, and whether the slice contains only prose blocks (no code, tables, or attachments).
+    static func measure(_ slice: some AttributedStringProtocol) -> (blocks: Int, cost: Int, codeBlocks: Int, codeLines: Int, proseLength: Int, isProseOnly: Bool) {
         var blocks = 0, totalCost = 0, codeBlocks = 0, codeLines = 0, proseLength = 0
+        var hasTableOrAttachment = false
         var lastLeaf: Int?, first = true
         var codeCounter = CodeLineCounter()
 
@@ -118,6 +134,16 @@ public enum LongDocument {
             let components = run.presentationIntent?.components ?? []
             let leaf = components.first?.identity
             let runIsCode = isCodeBlock(components)
+            if run.imageURL != nil { hasTableOrAttachment = true }
+            if !hasTableOrAttachment {
+                for component in components {
+                    switch component.kind {
+                    case .table, .tableHeaderRow, .tableRow, .tableCell:
+                        hasTableOrAttachment = true
+                    default: break
+                    }
+                }
+            }
             if first || leaf != lastLeaf {
                 codeLines += codeCounter.finish()
                 blocks += 1
@@ -127,16 +153,16 @@ public enum LongDocument {
                     codeCounter.active = true
                 }
             }
-            let text = String(slice[run.range].characters)
             if codeCounter.active {
+                let text = String(slice[run.range].characters)
                 codeCounter.feed(text.utf8)
             } else {
-                proseLength += text.utf16.count
+                proseLength += Self.utf16Length(slice[run.range])
             }
             first = false; lastLeaf = leaf
         }
         codeLines += codeCounter.finish()
-        return (blocks, totalCost, codeBlocks, codeLines, proseLength)
+        return (blocks, totalCost, codeBlocks, codeLines, proseLength, codeBlocks == 0 && !hasTableOrAttachment)
     }
 
     struct Cut: Equatable {
@@ -157,29 +183,36 @@ public enum LongDocument {
     /// Finds where `document` divides. Its images become views of their own and divide the text
     /// already. Throws `MarkdownLimitError.blockTooLarge` for a block that costs too much to be one piece.
     static func plan(_ document: AttributedString, dividedAbove: Int = dividedAbove,
-                     useCodeLineBudget: Bool = true) throws -> Plan {
+                     dividedAboveProseLength: Int = dividedAboveProseLength,
+                     useCodeLineBudget: Bool = true,
+                     useProseLengthBudget: Bool = true) throws -> Plan {
         var plan = Plan()
+        var totalProseLength = 0
         var previous: [PresentationIntent.IntentType]?, previousLeaf: Int?, started = false
         for run in document.runs {
             let components = run.presentationIntent?.components ?? []
             let leaf = components.first?.identity
             if !started || leaf != previousLeaf { plan.blocks += 1; plan.cost += cost(of: components) }
+            if run.imageURL == nil, !isCodeBlock(components) {
+                totalProseLength += Self.utf16Length(document[run.range])
+            }
             started = true; previousLeaf = leaf
         }
-        guard plan.cost > dividedAbove else { return plan }
+        let exceedsProse = dividedAbove < .max && totalProseLength > dividedAboveProseLength
+        guard plan.cost > dividedAbove || exceedsProse else { return plan }
         plan.isDivided = true
         try Task.checkCancellation()
 
-        var count = 0, pieceCost = 0, pieceCodeLines = 0, afterHeading = false
+        var count = 0, pieceCost = 0, pieceCodeLines = 0, pieceProseChars = 0, afterHeading = false
         var codeCounter = CodeLineCounter()
         // The last place the piece could have ended and didn't, and what it held by then.
-        var passed: (cut: Cut, count: Int, cost: Int, codeLines: Int)?
+        var passed: (cut: Cut, count: Int, cost: Int, codeLines: Int, proseChars: Int)?
         started = false; previousLeaf = nil
         for run in document.runs {
             if run.imageURL != nil {
                 // An image ends the text before it, whatever block it is in.
                 pieceCodeLines += codeCounter.finish()
-                started = false; count = 0; pieceCost = 0; pieceCodeLines = 0; afterHeading = false; passed = nil
+                started = false; count = 0; pieceCost = 0; pieceCodeLines = 0; pieceProseChars = 0; afterHeading = false; passed = nil
                 continue
             }
             let components = run.presentationIntent?.components ?? []
@@ -188,16 +221,22 @@ public enum LongDocument {
             let runIsCode = isCodeBlock(components)
             defer { previous = components; previousLeaf = leaf; started = true; afterHeading = heading }
             if !started {
-                count = 1; pieceCost = cost(of: components); pieceCodeLines = 0
+                count = 1; pieceCost = cost(of: components); pieceCodeLines = 0; pieceProseChars = 0
+                let text = String(document[run.range].characters)
                 if runIsCode {
                     codeCounter.active = true
-                    codeCounter.feed(String(document[run.range].characters).utf8)
+                    codeCounter.feed(text.utf8)
+                } else {
+                    pieceProseChars += text.utf16.count
                 }
                 continue
             }
             if leaf == previousLeaf {
+                let text = String(document[run.range].characters)
                 if codeCounter.active {
-                    codeCounter.feed(String(document[run.range].characters).utf8)
+                    codeCounter.feed(text.utf8)
+                } else {
+                    pieceProseChars += text.utf16.count
                 }
                 continue
             }
@@ -208,24 +247,28 @@ public enum LongDocument {
                     : insideList ? pieceBlocksInsideContainer : pieceBlocksInsideQuotation
                 let cut = Cut(index: run.range.lowerBound, insideList: insideList)
                 let codeBudgetReached = useCodeLineBudget && shared.isEmpty && pieceCodeLines >= Self.pieceCodeLines
+                let proseBudgetReached = useProseLengthBudget && shared.isEmpty && pieceProseChars >= Self.pieceProseLength
                 // A heading stays with what it introduces.
-                if (count >= limit || codeBudgetReached), !afterHeading || count >= pieceBlocksInsideContainer * 2 {
+                if (count >= limit || codeBudgetReached || proseBudgetReached), !afterHeading || count >= pieceBlocksInsideContainer * 2 {
                     plan.cuts.append(cut)
-                    count = 0; pieceCost = 0; pieceCodeLines = 0; passed = nil
+                    count = 0; pieceCost = 0; pieceCodeLines = 0; pieceProseChars = 0; passed = nil
                 } else {
-                    passed = (cut, count, pieceCost, pieceCodeLines)
+                    passed = (cut, count, pieceCost, pieceCodeLines, pieceProseChars)
                 }
             }
             count += 1; pieceCost += cost(of: components)
             if runIsCode {
                 codeCounter.active = true
-                codeCounter.feed(String(document[run.range].characters).utf8)
+                let text = String(document[run.range].characters)
+                codeCounter.feed(text.utf8)
+            } else {
+                pieceProseChars += Self.utf16Length(document[run.range])
             }
             guard pieceCost > maximumPieceCost else { continue }
             // A large table after a few paragraphs: the piece ends before it after all.
             if let earlier = passed {
                 plan.cuts.append(earlier.cut)
-                count -= earlier.count; pieceCost -= earlier.cost; pieceCodeLines -= earlier.codeLines; passed = nil
+                count -= earlier.count; pieceCost -= earlier.cost; pieceCodeLines -= earlier.codeLines; pieceProseChars -= earlier.proseChars; passed = nil
             }
             if pieceCost > maximumPieceCost { throw MarkdownLimitError.blockTooLarge }
         }
@@ -255,13 +298,13 @@ public enum LongDocument {
         }
     }
 
-    /// Translates a legacy `"piece"` reading-position snapshot (saved before soft code-line piece
-    /// cuts were introduced) onto the current `parts` of the same document revision.
+    /// Translates a legacy `"piece"` reading-position snapshot (saved before soft code-line and
+    /// prose-length piece cuts were introduced) onto the current `parts` of the same document revision.
     public static func legacyPlace(forLegacyPart ordinal: Int, fraction: Double, in parts: [MarkdownPart]) -> LongDocumentLayout.Place? {
         guard ordinal >= 0 else { return nil }
         let clamped = min(1, max(0, fraction))
-        // Without code blocks the legacy block-count-only plan produces identical part ordinals.
-        if !parts.contains(where: { ($0.piece?.codeBlocks ?? 0) > 0 }) {
+        // Without code blocks or soft prose-length cuts, legacy block-count-only ordinals match directly.
+        if !parts.contains(where: { ($0.piece?.codeBlocks ?? 0) > 0 || ($0.piece?.proseLength ?? 0) >= Self.pieceProseLength }) {
             guard parts.indices.contains(ordinal) else { return nil }
             return .init(piece: ordinal, fraction: CGFloat(clamped))
         }

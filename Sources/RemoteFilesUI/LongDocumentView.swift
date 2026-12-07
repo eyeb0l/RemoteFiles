@@ -61,7 +61,7 @@ struct LongDocumentView<Header: View, Piece: View>: View {
                             guard has != selected.contains(part.id) else { return }
                             if has { selected.insert(part.id) } else { selected.remove(part.id) }
                         } spacing: { asked in
-                            if keeper.note(asked, for: part.id) { spacingRevision &+= 1 }
+                            if keeper.note(asked, for: part.id, fontSize: fontSize) { spacingRevision &+= 1 }
                         }
                         // Scrolling changes which pieces have views many times a second. Only one
                         // that gains them is built, not the content of every other.
@@ -215,10 +215,28 @@ struct LongDocumentView<Header: View, Piece: View>: View {
     }
 
     private func restore() {
-        guard !keeper.isHolding, navigation?.pendingRevealID == nil,
-              let place = LongDocumentPlace.saved(position.overflowGeometry.snapshot, in: parts) else { return }
-        mounted = place.piece..<place.piece + 1
-        keeper.hold(place)
+        guard !keeper.isHolding, navigation?.pendingRevealID == nil else { return }
+        let width = keeper.layout.width > 0 ? keeper.layout.width : 350
+        if let place = LongDocumentPlace.saved(position.overflowGeometry.snapshot, in: parts, width: width, fontSize: fontSize) {
+            mounted = place.piece..<place.piece + 1
+            keeper.hold(place)
+        } else if position.rendered.y > 1, !pieces.isEmpty {
+            // Bounded fallback when an upgraded or unmappable anchor cannot be resolved to a piece:
+            // estimate the piece corresponding to the saved vertical coordinate instead of snapping to top.
+            let estimate = LongDocumentEstimate(width: 390, fontSize: fontSize)
+            let heights = pieces.map {
+                estimate.height(blocks: $0.blocks, characters: $0.length,
+                                codeBlocks: $0.codeBlocks, codeLines: $0.codeLines,
+                                proseCharacters: $0.proseLength)
+            }
+            let gaps = pieces.indices.map { $0 == 0 ? CGFloat(0) : fontSize * 0.8 }
+            let estimatedLayout = LongDocumentLayout(heights: heights, gaps: gaps, width: 390)
+            let clampedY = min(position.rendered.y, max(0, estimatedLayout.height - max(viewportHeight, 400)))
+            if let place = estimatedLayout.place(at: clampedY) {
+                mounted = place.piece..<place.piece + 1
+                keeper.hold(place)
+            }
+        }
     }
 
     private func record() {
@@ -243,10 +261,10 @@ struct LongDocumentView<Header: View, Piece: View>: View {
     }
 
     func prehighlight(indices: [Int], in parts: [MarkdownPart], pieces: [LongDocumentStack.Piece]) {
-        // Always cancel stale prefetch work even when the new target is prose-only or empty.
+        // Always cancel stale prefetch work even when the new target is empty.
         task?.cancel()
         task = nil
-        let documents: [AttributedString] = indices.compactMap { index in
+        let documents = indices.compactMap { index -> AttributedString? in
             guard parts.indices.contains(index), pieces.indices.contains(index),
                   pieces[index].codeBlocks > 0,
                   case .text(let attributed) = parts[index].content else { return nil }
@@ -288,7 +306,137 @@ enum LongDocumentPlace {
         return .init(kind: LongDocument.legacyPlaceKind, ordinal: place.piece, character: 0, fraction: clamped, viewportY: 0)
     }
 
-    static func saved(_ snapshot: OverflowGeometryCache.Snapshot?, in parts: [MarkdownPart]) -> LongDocumentLayout.Place? {
+    private enum EstimatedBlockKind { case prose, mathCodeBlock, codeBlock, table }
+    private struct EstimatedBlock {
+        var kind: EstimatedBlockKind
+        var utf16Length: Int
+        var heightWeight: Double
+    }
+
+    /// Estimates relative rendered vertical heights for the ordered blocks of a text part using
+    /// the same line/block proportions as `LongDocumentEstimate`, so legacy `"prose"` and
+    /// `"overflow"` fractions land near the real visual position even when a piece mixes tall
+    /// short-line code listings or tables with long prose paragraphs. Matches `BlockContent` by
+    /// treating `math`-fenced code blocks as non-overflow `MathCodeBlock` attachments (1 UTF-16 unit).
+    private static func estimatedBlocks(
+        in attributed: AttributedString,
+        width: CGFloat,
+        fontSize: CGFloat
+    ) -> [EstimatedBlock] {
+        let safeFont = max(8, Double(fontSize))
+        let perLine = max(8.0, Double(width) / (safeFont * 0.5))
+        var result: [EstimatedBlock] = []
+
+        var currentKind: EstimatedBlockKind?
+        var currentID: Int?
+        var currentUTF16 = 0
+        var codeNewlines = 0
+        var codeNonEmpty = false
+        var codeLastScalarIsLF = false
+        var tableRowIDs: Set<Int> = []
+
+        func flush() {
+            guard let kind = currentKind else { return }
+            let weight: Double
+            let effectiveUTF16: Int
+            switch kind {
+            case .codeBlock:
+                let lines: Int
+                if codeNonEmpty {
+                    let effectiveNewlines = codeLastScalarIsLF ? codeNewlines - 1 : codeNewlines
+                    lines = max(1, effectiveNewlines + 1)
+                } else {
+                    lines = 1
+                }
+                weight = Double(lines) * safeFont * 1.33 + (24.0 + safeFont * 0.9)
+                effectiveUTF16 = currentUTF16
+            case .mathCodeBlock:
+                // Rendered by Textual's MathCodeBlock as a single "\u{FFFC}" attachment paragraph
+                // outside Overflow.
+                weight = safeFont * 2.5 + safeFont * 0.8
+                effectiveUTF16 = 1
+            case .table:
+                weight = Double(max(1, tableRowIDs.count)) * safeFont * 2.2 + (16.0 + safeFont * 0.9)
+                effectiveUTF16 = currentUTF16
+            case .prose:
+                let lines = Double(currentUTF16) / perLine + 0.5
+                weight = lines * safeFont * 1.5 + safeFont * 0.8
+                effectiveUTF16 = currentUTF16
+            }
+            result.append(EstimatedBlock(kind: kind, utf16Length: effectiveUTF16, heightWeight: max(1, weight)))
+            currentKind = nil
+            currentID = nil
+            currentUTF16 = 0
+            codeNewlines = 0
+            codeNonEmpty = false
+            codeLastScalarIsLF = false
+            tableRowIDs.removeAll(keepingCapacity: true)
+        }
+
+        for run in attributed.runs {
+            let components = run.presentationIntent?.components ?? []
+            let blockComponent = components.first {
+                switch $0.kind {
+                case .codeBlock, .table: true
+                default: false
+                }
+            }
+            let kind: EstimatedBlockKind
+            let identity: Int
+            if let blockComponent {
+                switch blockComponent.kind {
+                case .codeBlock(let languageHint) where languageHint?.lowercased() == "math":
+                    kind = .mathCodeBlock
+                case .codeBlock:
+                    kind = .codeBlock
+                default:
+                    kind = .table
+                }
+                identity = blockComponent.identity
+            } else {
+                kind = .prose
+                identity = components.first?.identity ?? -1
+            }
+
+            if currentKind != kind || currentID != identity {
+                flush()
+                currentKind = kind
+                currentID = identity
+            }
+
+            for scalar in attributed[run.range].unicodeScalars {
+                currentUTF16 += scalar.utf16.count
+                if kind == .codeBlock {
+                    codeNonEmpty = true
+                    if scalar.value == 0x0A {
+                        codeNewlines += 1
+                        codeLastScalarIsLF = true
+                    } else {
+                        codeLastScalarIsLF = false
+                    }
+                }
+            }
+            if kind == .table {
+                if let row = components.first(where: {
+                    switch $0.kind {
+                    case .tableHeaderRow, .tableRow: true
+                    default: false
+                    }
+                }) {
+                    tableRowIDs.insert(row.identity)
+                }
+            }
+        }
+        flush()
+        return result
+    }
+
+    static func saved(
+        _ snapshot: OverflowGeometryCache.Snapshot?,
+        in parts: [MarkdownPart],
+        width: CGFloat = 350,
+        fontSize: CGFloat = 17
+    ) -> LongDocumentLayout.Place? {
         guard let snapshot else { return nil }
         if snapshot.kind == kind {
             let candidates = parts.filter { $0.piece?.stretch == snapshot.ordinal }
@@ -305,14 +453,81 @@ enum LongDocumentPlace {
         if snapshot.kind == LongDocument.legacyPlaceKind {
             return LongDocument.legacyPlace(forLegacyPart: snapshot.ordinal, fraction: snapshot.fraction, in: parts)
         }
-        // A place saved when the document was laid out at once: so many characters into one of the
-        // stretches of text between its images. The piece that now holds them is near enough.
+        // A place saved on a code block or table when the document was laid out at once.
+        // Map the block-relative fraction into the block's estimated vertical span inside its piece.
+        if snapshot.kind == "overflow" {
+            guard snapshot.ordinal >= 0 else { return nil }
+            var overflowIndex = 0
+            for part in parts {
+                guard case .text(let attributed) = part.content else { continue }
+                let blocks = estimatedBlocks(in: attributed, width: width, fontSize: fontSize)
+                let totalWeight = max(1.0, blocks.reduce(0.0) { $0 + $1.heightWeight })
+                var weightBefore = 0.0
+                for block in blocks {
+                    if block.kind == .codeBlock || block.kind == .table {
+                        if overflowIndex == snapshot.ordinal {
+                            let clampedBlockFraction = min(1, max(0, snapshot.fraction))
+                            let piecePos = weightBefore + block.heightWeight * clampedBlockFraction
+                            return .init(piece: part.id, fraction: CGFloat(min(1, max(0, piecePos / totalWeight))))
+                        }
+                        overflowIndex += 1
+                    }
+                    weightBefore += block.heightWeight
+                }
+            }
+            return nil
+        }
+        // A place saved when the document was laid out at once: UTF-16 offset into the outer
+        // prose selection model of one stretch between images (which excludes code blocks and
+        // tables hosted inside their own Overflow selection models, while MathCodeBlock renders
+        // inline as a single "\u{FFFC}" attachment). Map the prose offset through height-weighted
+        // blocks so a paragraph following a tall short-line code listing lands at the rendered
+        // prose position rather than inside the listing.
         guard snapshot.kind == "prose" else { return nil }
         let candidates = parts.filter { $0.piece?.stretch == snapshot.ordinal }
-        guard let part = candidates.last(where: { ($0.piece?.charactersBefore ?? 0) <= snapshot.character }) ?? candidates.first,
-              let piece = part.piece else { return nil }
-        let within = CGFloat(snapshot.character - piece.charactersBefore) / CGFloat(max(1, piece.characters))
-        return .init(piece: part.id, fraction: min(1, max(0, within)))
+        guard !candidates.isEmpty else { return nil }
+        let targetUTF16 = max(0, snapshot.character)
+        var utf16Before = 0
+        var lastProseCandidate: (part: MarkdownPart, lastProseEndWeight: Double, totalWeight: Double)?
+        for part in candidates {
+            guard case .text(let attributed) = part.content else { continue }
+            let blocks = estimatedBlocks(in: attributed, width: width, fontSize: fontSize)
+            if blocks.allSatisfy({ $0.kind == .prose }) {
+                let partUTF16 = blocks.reduce(0) { $0 + $1.utf16Length }
+                guard partUTF16 > 0 else { continue }
+                if targetUTF16 < utf16Before + partUTF16 {
+                    let within = CGFloat(targetUTF16 - utf16Before) / CGFloat(partUTF16)
+                    return .init(piece: part.id, fraction: min(1, max(0, within)))
+                }
+                lastProseCandidate = (part, Double(partUTF16), Double(partUTF16))
+                utf16Before += partUTF16
+                continue
+            }
+            let totalWeight = max(1.0, blocks.reduce(0.0) { $0 + $1.heightWeight })
+            var weightBefore = 0.0
+            var partProseUTF16 = 0
+            var lastProseEndWeight = 0.0
+            for block in blocks {
+                if block.kind == .prose || block.kind == .mathCodeBlock {
+                    if targetUTF16 >= utf16Before + partProseUTF16,
+                       targetUTF16 < utf16Before + partProseUTF16 + block.utf16Length {
+                        let withinBlock = Double(targetUTF16 - (utf16Before + partProseUTF16)) / Double(max(1, block.utf16Length))
+                        let piecePos = weightBefore + block.heightWeight * withinBlock
+                        return .init(piece: part.id, fraction: CGFloat(min(1, max(0, piecePos / totalWeight))))
+                    }
+                    partProseUTF16 += block.utf16Length
+                    lastProseEndWeight = weightBefore + block.heightWeight
+                }
+                weightBefore += block.heightWeight
+            }
+            guard partProseUTF16 > 0 else { continue }
+            lastProseCandidate = (part, lastProseEndWeight, totalWeight)
+            utf16Before += partProseUTF16
+        }
+        if let last = lastProseCandidate {
+            return .init(piece: last.part.id, fraction: CGFloat(min(1, max(0, last.lastProseEndWeight / last.totalWeight))))
+        }
+        return nil
     }
 }
 
@@ -357,6 +572,7 @@ struct LongDocumentStack: Layout {
         var codeBlocks: Int
         var codeLines: Int
         var proseLength: Int
+        var isProseOnly: Bool
         init(_ part: MarkdownPart) {
             if case .image = part.content { isImage = true } else { isImage = false }
             blocks = part.piece?.blocks ?? 1
@@ -365,6 +581,7 @@ struct LongDocumentStack: Layout {
             codeBlocks = part.piece?.codeBlocks ?? 0
             codeLines = part.piece?.codeLines ?? 0
             proseLength = part.piece?.proseLength ?? length
+            isProseOnly = part.piece?.isProseOnly ?? false
             aheadWeight = LongDocument.aheadWeight(cost: cost, codeLines: codeLines)
         }
     }
@@ -469,7 +686,7 @@ struct LongDocumentStack: Layout {
     /// The height each piece last had with views, at `layout.width` and `fontSize`; none survive a
     /// change of either.
     private var measured: [Int: CGFloat] = [:]
-    private var edges: [Int: StructuredText.BlockSpacing] = [:]
+    private var edges: [Int: (spacing: StructuredText.BlockSpacing, fontSize: CGFloat)] = [:]
     private var generation = 0
     /// The pieces with views at the last layout, whose heights may not have settled.
     private var shown: Set<Int> = []
@@ -520,11 +737,16 @@ struct LongDocumentStack: Layout {
 
     func heights(width: CGFloat, fontSize: CGFloat) -> Heights {
         var estimate = LongDocumentEstimate(width: width, fontSize: fontSize)
+        var currentEdges: [Int: StructuredText.BlockSpacing] = [:]
+        currentEdges.reserveCapacity(edges.count)
+        for (idx, entry) in edges where abs(entry.fontSize - fontSize) < 0.01 {
+            currentEdges[idx] = entry.spacing
+        }
         guard abs(width - layout.width) < 0.5, fontSize == self.fontSize else {
-            return .init(measured: [:], edges: edges, estimate: estimate, generation: generation)
+            return .init(measured: [:], edges: currentEdges, estimate: estimate, generation: generation)
         }
         estimate.correction = correction
-        return .init(measured: measured, edges: edges, estimate: estimate, generation: generation)
+        return .init(measured: measured, edges: currentEdges, estimate: estimate, generation: generation)
     }
 
     /// The top of the screen within the stack, once the moves owed have been made.
@@ -533,11 +755,44 @@ struct LongDocumentStack: Layout {
         return scroll.contentOffset.y + scroll.adjustedContentInset.top - bridge.convert(CGPoint.zero, to: scroll).y + pending
     }
 
-    /// Keeps the spacing the outer blocks of a piece ask for; true if it has changed.
-    func note(_ asked: StructuredText.BlockSpacing, for index: Int) -> Bool {
+    /// Keeps the spacing the outer blocks of a piece ask for; true only if a collapsed seam gap
+    /// differs from what `layout` actually arranged (preventing small cumulative drift).
+    func note(_ asked: StructuredText.BlockSpacing, for index: Int, fontSize currentFont: CGFloat) -> Bool {
         // A piece losing its views reports nothing in place of what it asked: that stays known.
-        guard asked != StructuredText.BlockSpacing(), edges[index] != asked else { return false }
-        edges[index] = asked; generation += 1
+        guard asked != StructuredText.BlockSpacing() else { return false }
+        if let existing = edges[index], existing.spacing == asked, abs(existing.fontSize - currentFont) < 0.01 {
+            return false
+        }
+        edges[index] = (asked, currentFont)
+        guard !pieces.isEmpty, currentFont > 0, layout.tops.count == pieces.count, layout.heights.count == pieces.count else {
+            generation += 1
+            return true
+        }
+        func edgeFor(_ i: Int) -> StructuredText.BlockSpacing {
+            guard let entry = edges[i], abs(entry.fontSize - currentFont) < 0.01 else { return .init() }
+            return entry.spacing
+        }
+        func seamGap(upper: StructuredText.BlockSpacing, lower: StructuredText.BlockSpacing) -> CGFloat {
+            [upper.bottom, lower.top].compactMap(\.self).max() ?? currentFont * 0.8
+        }
+        func arrangedGap(before i: Int) -> CGFloat {
+            layout.tops[i] - (layout.tops[i - 1] + layout.heights[i - 1])
+        }
+        var changed = false
+        if index > 0, index < pieces.count, !pieces[index].isImage, !pieces[index - 1].isImage {
+            let wanted = seamGap(upper: edgeFor(index - 1), lower: asked)
+            if abs(arrangedGap(before: index) - wanted) >= 0.5 {
+                changed = true
+            }
+        }
+        if index + 1 < pieces.count, !pieces[index].isImage, !pieces[index + 1].isImage {
+            let wanted = seamGap(upper: asked, lower: edgeFor(index + 1))
+            if abs(arrangedGap(before: index + 1) - wanted) >= 0.5 {
+                changed = true
+            }
+        }
+        guard changed else { return false }
+        generation += 1
         return true
     }
 
@@ -546,7 +801,11 @@ struct LongDocumentStack: Layout {
         // After whatever this layout moves: a piece given its views is drawn no longer.
         defer { sketchMissing() }
         if self.pieces.count != pieces.count { self.pieces = pieces }
-        let reflowed = abs(old.width - new.width) >= 0.5 || fontSize != self.fontSize
+        let fontChanged = fontSize != self.fontSize
+        let reflowed = abs(old.width - new.width) >= 0.5 || fontChanged
+        if fontChanged {
+            edges = edges.filter { abs($0.value.fontSize - fontSize) < 0.01 }
+        }
         if reflowed { measured = [:]; correction = 1; generation += 1 }
         for (index, height) in now where measured[index] != height { measured[index] = height; generation += 1 }
         let showing = Set(now.keys), before = shown
