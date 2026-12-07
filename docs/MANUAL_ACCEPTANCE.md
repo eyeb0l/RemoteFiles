@@ -1,5 +1,7 @@
 # Physical-device acceptance still required
 
+Run what can be automated with the [device lab](DEVICE_LAB.md) first; its [automation table](DEVICE_LAB.md#manual-acceptance-automated) says which steps below still need a person.
+
 Use a dedicated authorised test directory and the normal Mac account’s Remote Login service. Never rotate the real Mac’s host keys for testing. The independent OpenSSH fixture covers changed trust without doing that.
 
 1. In Xcode choose your signing team, run on an iPhone with iOS 27, and add the dedicated app key’s public key to the Mac account.
