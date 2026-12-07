@@ -32,8 +32,9 @@
     @ObservationIgnored
     var selectionDidChange: (() -> Void)?
 
+    // RemoteFiles: readable so a test can see that scrolling keeps the collection it has.
     @ObservationIgnored
-    private var layoutCollection: any TextLayoutCollection
+    private(set) var layoutCollection: any TextLayoutCollection
 
     @ObservationIgnored
     private weak var coordinator: TextSelectionCoordinator?

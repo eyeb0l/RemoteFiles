@@ -230,3 +230,11 @@ upstream package when an equivalent verified fix is available.
   installation (`deferInteractionSetup`) with a fallback tap handler when selection is disabled,
   disarmed reveal probes, and VoiceOver headings, ordered-list markers, merged link actions,
   `accessibilityActivate()` and Links rotor.
+- `LiveTextLayoutCollection.swift`, `TextSelectionModel.swift`: `LiveTextLayoutCollection.isEqual(to:)`
+  compares each layout's `Text.Layout` and resolved origin instead of the `Text.LayoutKey` anchors,
+  and `LiveTextLayout` snaps a resolved origin to 1/1024 pt. In a scroll view the anchors change on
+  every frame while the layouts and their resolved origins don't (beyond about 1e-12 pt of rounding
+  at 3x), so the selection model was
+  handed a new collection each frame and the reader's per-frame anchor read materialized every
+  paragraph again through `Mirror`. `TextSelectionModel.layoutCollection` is readable
+  (`private(set)`) so a test can check that scrolling keeps it.

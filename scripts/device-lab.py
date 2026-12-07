@@ -1208,6 +1208,10 @@ def build(args):
         command = ["xcodebuild", "build-for-testing", "-project", "RemoteFiles.xcodeproj", "-scheme", args.scheme,
                    "-configuration", args.configuration, "-destination", destination, "-derivedDataPath", str(derived),
                    "-allowProvisioningUpdates", "-onlyUsePackageVersionsFromResolvedFile", "COMPILER_INDEX_STORE_ENABLE=NO"]
+        if args.configuration == "Release":
+            # Hosted tests import the app's modules with @testable; this is the "Release with testability" of the
+            # performance measurements in docs/PERFORMANCE.md and docs/READER_PERFORMANCE.md.
+            command.append("ENABLE_TESTABILITY=YES")
         print(f"Building {identity['branch']} @ {identity['head'][:9]}{' + uncommitted changes' if identity['dirty'] else ''} "
               f"as {bundle} ({args.configuration}); log: {out / 'build.log'}", flush=True)
         started = time.monotonic()
@@ -1820,7 +1824,7 @@ def main(argv=None):
     sub = commands.add_parser("build", help="build this worktree for the device into the lab's durable snapshot")
     sub.add_argument("--scheme", default="RemoteFiles", choices=["RemoteFiles", "RemoteFilesCoreCI", "RemoteFilesAccessibility"])
     sub.add_argument("--configuration", default="Debug", choices=["Debug", "Release"],
-                     help="Debug has testability; a Release build-for-testing cannot compile the hosted tests")
+                     help="Release is built with testability, as the performance measurements are")
     sub.add_argument("--timeout-minutes", type=int, default=90)
     sub.add_argument("--wait-lock", type=int, default=3600)
     sub.set_defaults(func=build)

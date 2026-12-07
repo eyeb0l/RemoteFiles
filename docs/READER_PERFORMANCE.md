@@ -504,6 +504,48 @@ stay.
 Physical iPhone and iPad flinging, real touch selection gestures and VoiceOver Links rotor traversal
 remain to be checked on hardware.
 
+### Follow-up: scrolling a document laid out at once (7 December 2026)
+
+**What was wrong.** `PREVIEW_STATUS.md` (110 KB, 485 lines, a table and a code block) is below both
+division thresholds and not eligible for the native prose renderer, so it is laid out at once with
+SwiftUI's text. Scrolling it stuttered in a way that read as flicker. Flung in the hosted reader on the
+iPhone 18 Pro simulator (iOS 27.2), Release build with testability, half the frames were late, and a
+1 ms `sample` put 65% of the main thread in `DocumentScrollPreservation`'s scroll-geometry action:
+`OverflowGeometryCache.recordReadingAnchor()` → `TextSelectionModel.hasText` →
+`LiveTextLayout.contents`, which materializes a paragraph's text through `Mirror`, for all 232
+paragraphs on every frame. Each layout caches that text, but the selection overlay handed the model a
+new `LiveTextLayoutCollection` every frame: its equality compared the `Text.LayoutKey` anchors, which
+change as the content scrolls, and the origins resolved from them, which differ by about 1e-12 pt of
+rounding although no paragraph moved. The per-frame anchor read was measured in the native renderer's
+work (item 3 above) only for prose that renderer takes.
+
+**What changed.** The collection is equal when each layout and its resolved origin are, and an
+origin is snapped to 1/1024 pt as it is resolved, so that rounding doesn't count and equality stays
+exact for the macOS selection path, which compares successive collections. The model keeps the
+collection, and the text it has already materialized, across a scroll
+([Textual patches](../Vendor/Textual/UPSTREAM.md)).
+`OverflowViewportTests.testScrollingKeepsTheSelectionModelsLayoutCollection` scrolls a document of this
+kind and fails without the change.
+
+| Four flings of 825 frames, two interleaved passes, frames over 20 ms | Before | After |
+| --- | ---: | ---: |
+| Pass 1 | 424–454 per fling | 0 |
+| Pass 2 | 387–406 per fling | 0 |
+| p95 frame gap | 37.0–37.7 ms | 16.7 ms |
+
+Measured with a temporary probe (not kept) that moves the scroll position by a decelerating speed on
+each display-link frame from 2,500 points a second; the simulator draws at 60 Hz.
+
+It depends on the display scale. In the documents measured, a paragraph's position at 3× was a third
+of a point, which resolving it through an anchor that has moved rounds by about 1e-12 pt; at 2× it was
+a half, which resolves exactly. A position that lay within that rounding of a 1/2048-point boundary
+could still snap differently from frame to frame and bring the replacement back; none was seen, and
+it would cost time, not correctness. The same probe without the change
+on an iPad Pro 11-inch (M5) simulator (2×) and on the physical iPad Pro 11-inch (M5, iPadOS 27.2.1,
+120 Hz, Release with testability, through `scripts/device-lab.py`) had no frame over 20 ms after the
+first fling's start, and every frame at 8.3 ms on the iPad; with it, the same on the iPad. The
+iPhone 17 Pro, a 3× screen, was locked when this was measured and has not been tried.
+
 ## Markdown preparation: one parse (14 November 2026)
 
 Measured on a MacBook Air (M3, 8 cores, 16 GB) with macOS 27.2.1 and Xcode 27.2, in a release
