@@ -1375,6 +1375,66 @@ private struct LongDocumentFixture: View {
         )
         XCTAssertEqual(migratedFirstOverflow.piece, listingPart.id,
                        "A `math` fence (MathCodeBlock, outside Overflow) must not consume overflow ordinal 0")
+
+        // 7. Strikethrough rendering: CTLineDraw ignores NSStrikethroughStyle, so ProsePieceView.draw
+        // must paint visible strikethrough ink across single-line, wrapped, and link-colored runs.
+        let plainGapDoc = try DocumentPolicy.prepareMarkdown("a\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}b", preserveImages: false, preserveDocumentLinks: true)
+        let strikeGapDoc = try DocumentPolicy.prepareMarkdown(
+            "~~a\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}b~~ and ~~wrapped deleted words that span onto a second line with a [deleted link](https://example.com/del)~~",
+            preserveImages: false,
+            preserveDocumentLinks: true
+        )
+        let plainGapLayout = ProseLayoutEngine.layout(plainGapDoc, width: 220, style: style, traits: traits, fragment: nil)
+        let strikeGapLayout = ProseLayoutEngine.layout(strikeGapDoc, width: 220, style: style, traits: traits, fragment: nil)
+        XCTAssertTrue(plainGapLayout.blocks[0].strikeSegments.isEmpty)
+        XCTAssertGreaterThanOrEqual(strikeGapLayout.blocks[0].strikeSegments.count, 3,
+                                    "Expected strike segments for single-line gap, wrapped lines, and link run")
+
+        func inkPixelCount(layout: ProseLayout, sampleRect: CGRect) -> Int {
+            let width = max(1, Int(ceil(layout.size.width)))
+            let height = max(1, Int(ceil(layout.size.height)))
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let space = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &pixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return 0 }
+            // Flip to UIKit top-left coordinates so ProsePieceView.draw paints identically to draw(_:).
+            ctx.translateBy(x: 0, y: CGFloat(height))
+            ctx.scaleBy(x: 1, y: -1)
+            let rect = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+            ProsePieceView.draw(layout: layout, traits: traits, in: ctx, dirtyRect: rect, yOffset: 0)
+            let x0 = max(0, min(width - 1, Int(floor(sampleRect.minX))))
+            let x1 = max(x0, min(width, Int(ceil(sampleRect.maxX))))
+            let y0 = max(0, min(height - 1, Int(floor(sampleRect.minY))))
+            let y1 = max(y0, min(height, Int(ceil(sampleRect.maxY))))
+            var count = 0
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    let alpha = pixels[(y * width + x) * 4 + 3]
+                    if alpha > 0 { count += 1 }
+                }
+            }
+            return count
+        }
+
+        // Sample strictly inside the whitespace gap between "a" and "b" (where glyphs have 0 ink).
+        let firstStrike = try XCTUnwrap(strikeGapLayout.blocks[0].strikeSegments.first)
+        let midGapSample = CGRect(
+            x: firstStrike.rect.minX + firstStrike.rect.width * 0.35,
+            y: firstStrike.rect.minY - 2,
+            width: max(4, firstStrike.rect.width * 0.3),
+            height: firstStrike.rect.height + 4
+        )
+        XCTAssertEqual(inkPixelCount(layout: plainGapLayout, sampleRect: midGapSample), 0,
+                       "Plain spaces between 'a' and 'b' should have no ink")
+        XCTAssertGreaterThan(inkPixelCount(layout: strikeGapLayout, sampleRect: midGapSample), 0,
+                             "Strikethrough must paint visible pixels across the struck run")
         StructuredText.clearProseLayoutCache()
     }
 

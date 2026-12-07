@@ -223,6 +223,20 @@
     }
   }
 
+  /// A strikethrough line segment inside a block (drawn over glyphs because `CTLineDraw`
+  /// ignores `NSAttributedString.Key.strikethroughStyle`).
+  struct ProseStrikeSegment: Sendable {
+    let rect: CGRect
+    let red: CGFloat
+    let green: CGFloat
+    let blue: CGFloat
+    let alpha: CGFloat
+
+    var uiColor: UIColor {
+      UIColor(red: red, green: green, blue: blue, alpha: alpha)
+    }
+  }
+
   struct ProseNavigationTarget: Sendable {
     let id: UUID
     /// Rect in piece coordinates.
@@ -249,6 +263,8 @@
     let isQuoted: Bool
     /// Highlight rects in piece coordinates (drawn behind text).
     let highlightRects: [ProseHighlightRect]
+    /// Strikethrough segments in piece coordinates (drawn over text).
+    let strikeSegments: [ProseStrikeSegment]
     let navigationTargets: [ProseNavigationTarget]
     let linkSpans: [ProseLinkSpan]
 
@@ -259,6 +275,7 @@
       headingLevel: Int?,
       isQuoted: Bool,
       highlightRects: [ProseHighlightRect],
+      strikeSegments: [ProseStrikeSegment] = [],
       navigationTargets: [ProseNavigationTarget],
       linkSpans: [ProseLinkSpan]
     ) {
@@ -268,6 +285,7 @@
       self.headingLevel = headingLevel
       self.isQuoted = isQuoted
       self.highlightRects = highlightRects
+      self.strikeSegments = strikeSegments
       self.navigationTargets = navigationTargets
       self.linkSpans = linkSpans
     }
@@ -1098,6 +1116,7 @@
       estimatedBytes: inout Int
     ) -> LayoutResult {
       var highlightRanges: [(range: NSRange, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat)] = []
+      var strikeRanges: [(range: NSRange, font: UIFont, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat)] = []
       var targetRanges: [(id: UUID, range: NSRange)] = []
       var blockLinkSpans: [ProseLinkSpan] = []
 
@@ -1116,7 +1135,7 @@
         let isCode = inlineIntent?.contains(.code) ?? false
         let isStrong = inlineIntent?.contains(.stronglyEmphasized) ?? false
         let isEmphasis = inlineIntent?.contains(.emphasized) ?? false
-        let isStrikethrough = inlineIntent?.contains(.strikethrough) ?? false
+        let isStrikethrough = (inlineIntent?.contains(.strikethrough) ?? false) || run.strikethroughStyle != nil
         let navID = run[TextualNavigationTarget.self]
 
         let font = fonts.font(
@@ -1141,6 +1160,15 @@
         ]
         if isStrikethrough {
           attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+          let strikeColor = foreground.resolvedColor(with: traits.uiTraitCollection)
+          var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+          if !strikeColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var white: CGFloat = 0
+            if strikeColor.getWhite(&white, alpha: &a) {
+              r = white; g = white; b = white
+            }
+          }
+          strikeRanges.append((nsRange, font, r, g, b, a))
         }
         if let link = run.link {
           attrs[.link] = link
@@ -1333,6 +1361,59 @@
         }
       }
 
+      // Compute piece-coordinate strikethrough segments (CTLineDraw ignores NSStrikethroughStyle).
+      var strikeSegments: [ProseStrikeSegment] = []
+      if !strikeRanges.isEmpty {
+        let minThickness = 1.0 / max(1, traits.displayScale)
+        for item in strikeRanges {
+          let ctFont = item.font as CTFont
+          let thickness = max(minThickness, CTFontGetUnderlineThickness(ctFont))
+          let xHeight = CTFontGetXHeight(ctFont)
+          let strikeOffset = xHeight > 0 ? xHeight * 0.5 : CTFontGetAscent(ctFont) * 0.35
+          let targetStart = item.range.location
+          let targetEnd = NSMaxRange(item.range)
+          for line in lines {
+            let overlapStart = max(targetStart, line.stringRange.lowerBound)
+            let overlapEnd = min(targetEnd, line.stringRange.upperBound)
+            guard overlapEnd > overlapStart else { continue }
+            let spans = visualHorizontalSpans(for: overlapStart..<overlapEnd, in: line)
+            guard !spans.isEmpty else { continue }
+            let trailingWS =
+              overlapEnd == line.stringRange.upperBound
+              ? CGFloat(CTLineGetTrailingWhitespaceWidth(line.ctLine))
+              : 0
+            let rawLineWidth = trailingWS > 0 ? CGFloat(CTLineGetTypographicBounds(line.ctLine, nil, nil, nil)) : 0
+            let strikeY = blockFrame.origin.y + line.origin.y - strikeOffset - thickness * 0.5
+            for span in spans {
+              var minX = span.minX
+              var maxX = span.maxX
+              if trailingWS > 0 {
+                if isRTL {
+                  minX = max(minX, line.origin.x + trailingWS)
+                } else {
+                  maxX = min(maxX, line.origin.x + max(0, rawLineWidth - trailingWS))
+                }
+                guard maxX > minX else { continue }
+              }
+              strikeSegments.append(
+                ProseStrikeSegment(
+                  rect: CGRect(
+                    x: blockFrame.origin.x + minX,
+                    y: strikeY,
+                    width: max(1, maxX - minX),
+                    height: thickness
+                  ),
+                  red: item.r,
+                  green: item.g,
+                  blue: item.b,
+                  alpha: item.a
+                )
+              )
+            }
+          }
+        }
+      }
+
       blocks.append(
         ProseBlockLayout(
           frame: blockFrame,
@@ -1341,6 +1422,7 @@
           headingLevel: headingLevel,
           isQuoted: isQuoted,
           highlightRects: highlightRects,
+          strikeSegments: strikeSegments,
           navigationTargets: blockNavTargets,
           linkSpans: blockLinkSpans
         )
@@ -1383,6 +1465,24 @@
       in line: ProseLine,
       blockOrigin: CGPoint
     ) -> [CGRect] {
+      let merged = visualHorizontalSpans(for: queryRange, in: line)
+      guard !merged.isEmpty else { return [] }
+      let rectY = blockOrigin.y + line.typographicBounds.minY
+      let rectH = line.typographicBounds.height
+      return merged.map { span in
+        CGRect(
+          x: blockOrigin.x + span.minX,
+          y: rectY,
+          width: max(1, span.maxX - span.minX),
+          height: rectH
+        )
+      }
+    }
+
+    private static func visualHorizontalSpans(
+      for queryRange: Range<Int>,
+      in line: ProseLine
+    ) -> [(minX: CGFloat, maxX: CGFloat)] {
       guard queryRange.lowerBound < queryRange.upperBound,
         let ctRuns = CTLineGetGlyphRuns(line.ctLine) as? [CTRun],
         !ctRuns.isEmpty
@@ -1417,17 +1517,7 @@
           merged.append(next)
         }
       }
-
-      let rectY = blockOrigin.y + line.typographicBounds.minY
-      let rectH = line.typographicBounds.height
-      return merged.map { span in
-        CGRect(
-          x: blockOrigin.x + span.minX,
-          y: rectY,
-          width: max(1, span.maxX - span.minX),
-          height: rectH
-        )
-      }
+      return merged
     }
 
     /// Pre-extracted logical-sorted glyph geometry for a single `CTRun`, enabling O(log G)

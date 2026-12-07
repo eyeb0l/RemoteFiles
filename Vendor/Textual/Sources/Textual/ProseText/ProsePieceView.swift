@@ -715,6 +715,23 @@
         }
       }
       ctx.restoreGState()
+
+      // 5. Draw strikethrough decorations over glyphs (CTLineDraw ignores NSStrikethroughStyle).
+      for idx in low..<blocks.count {
+        let block = blocks[idx]
+        if block.frame.minY > pieceDirty.maxY { break }
+        guard !block.strikeSegments.isEmpty, block.frame.intersects(pieceDirty) else { continue }
+        ctx.saveGState()
+        for strike in block.strikeSegments {
+          guard strike.rect.intersects(pieceDirty) else { continue }
+          let local = strike.rect.offsetBy(dx: 0, dy: -yOffset)
+          let snappedY = (local.minY * pixelScale).rounded() / pixelScale
+          let snappedH = max(1 / pixelScale, (local.height * pixelScale).rounded() / pixelScale)
+          ctx.setFillColor(strike.uiColor.cgColor)
+          ctx.fill(CGRect(x: local.minX, y: snappedY, width: local.width, height: snappedH))
+        }
+        ctx.restoreGState()
+      }
     }
 
     // MARK: - VoiceOver Accessibility & Links Rotor
