@@ -799,7 +799,7 @@
               accessibilityContainer: self,
               elementKey: .blockText(blockIndex)
             )
-            textElem.accessibilityTraits = block.headingLevel != nil ? .header : .staticText
+            textElem.accessibilityTraits = block.headingLevel != nil ? [.staticText, .header] : .staticText
             textElem.accessibilityLabel = text
             textElem.accessibilityFrameInContainerSpace = block.frame
 

@@ -824,8 +824,8 @@ private struct LongDocumentFixture: View {
         XCTAssertFalse(proseOverlay.isAccessibilityElement)
         XCTAssertTrue(proseOverlay.accessibilityElementsHidden)
         let axElements = try XCTUnwrap(proseView.accessibilityElements as? [UIAccessibilityElement])
-        XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "Native Prose Parity" && $0.accessibilityTraits.contains(.header) })
-        XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "Lists and Quotations" && $0.accessibilityTraits.contains(.header) })
+        XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "Native Prose Parity" && $0.accessibilityTraits.contains([.header, .staticText]) })
+        XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "Lists and Quotations" && $0.accessibilityTraits.contains([.header, .staticText]) })
         XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "99." }, "Ordered list markers must stay readable to VoiceOver")
         XCTAssertTrue(axElements.contains { $0.accessibilityLabel == "100." }, "Three-digit ordered list markers must stay readable to VoiceOver")
         XCTAssertTrue(axElements.contains { element in
