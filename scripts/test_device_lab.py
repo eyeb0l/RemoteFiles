@@ -774,6 +774,9 @@ class StartAndRunTests(unittest.TestCase):
         self.assertEqual(lab.selection(suite)[0], lab.SUITES["transfers"], "no duplicate")
         channel_only = Args(); channel_only.suite, channel_only.only = ["channel"], []
         self.assertEqual(lab.selection(channel_only)[0], lab.SUITES["channel"])
+        whole = Args(); whole.suite, whole.only = [], ["RemoteFilesUITests/RealServerUITests"]
+        with self.assertRaisesRegex(lab.LabError, "--suite transfers"):
+            lab.selection(whole)
 
     def test_a_lock_probed_for_an_instant_is_not_in_use(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):

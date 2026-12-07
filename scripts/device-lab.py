@@ -1634,11 +1634,15 @@ def selection(args):
     targets = [t for suite in args.suite for t in SUITES[suite]] + args.only
     if not targets:
         raise LabError("Choose --suite and/or --only TARGET/Class[/testMethod].")
+    if "RemoteFilesUITests/RealServerUITests" in [t.rstrip("/") for t in args.only]:
+        # The class also holds real-server checks the lab has no server or settings for; run what it supports.
+        raise LabError("RealServerUITests as a whole needs servers the lab doesn't provide. Use `--suite transfers`, or "
+                       "name journeys: --only RemoteFilesUITests/RealServerUITests/testTransfer...")
     channel = "channel" in args.suite or any("DeviceChannel" in t for t in args.only)
     transfers = "transfers" in args.suite or any("RealServerUITests/testTransfer" in t or "RealServerUITests/testUpload" in t
                                                  or "RealServerUITests/testTwo" in t for t in args.only)
     identity = SUITES["transfers"][0]
-    if transfers and identity not in targets and "RemoteFilesUITests/RealServerUITests" not in targets:
+    if transfers and identity not in targets:
         # The app's key reaches the fixture only by this test printing it, and `server stop` revokes it, so a journey
         # chosen on its own needs it too. It sorts before every journey.
         targets.insert(0, identity)
