@@ -54,7 +54,9 @@ markers the tests printed, what the lab did). Nothing goes to `/private/tmp`, wh
   The lab makes a 96 MiB file and an empty `inbox`, shapes the link to 16 Mbit/s, puts a 5 MiB file in RF Lab's
   Documents for the Files picker, authorises the key the app generates when the test prints it, cuts the network
   for 25 seconds once the partial copy on the server reaches 25 MiB, and afterwards compares every copy in
-  `inbox` with its source and fails on a leftover `.rf-upload-` file.
+  `inbox` with its source. It fails on a leftover `.rf-upload-` file, and unless each selected journey left its
+  intact copy: one `big.bin` per copy journey and one upload. A journey chosen alone with `--only` runs after
+  `testPreparePublicIdentity`, which the lab adds.
 - **ui** — `RemoteFilesUITests`, the demo-mode journeys. Long on a device; prefer `--only`.
 
 `--look NAME` (repeatable: `default`, `dark`, `large-text`, `reduce-motion`, `reduce-transparency`,

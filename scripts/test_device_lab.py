@@ -524,6 +524,25 @@ class FixtureFileTests(unittest.TestCase):
         self.assertTrue(any("partial file left" in p for p in report["problems"]))
         self.assertEqual(lab.largest_partial(), 0, "a link named like a partial is not one")
 
+    def test_a_copy_the_server_never_kept_fails_the_check(self):
+        inbox = self.transfer / "inbox"
+        inbox.mkdir(parents=True)
+        (self.transfer / "big.bin").write_bytes(b"source")
+        (self.server / lab.UPLOAD_NAME).write_bytes(b"upload")
+        (inbox / "big.bin").write_bytes(b"source")
+        (inbox / lab.UPLOAD_NAME).write_bytes(b"upload")
+        everything = lab.expected_transfers(lab.SUITES["transfers"])
+        self.assertEqual(everything, (5, 1))
+        self.assertEqual(lab.expected_transfers(["RemoteFilesUITests/RealServerUITests"]), (5, 1))
+        report = lab.verify_transfers(everything)
+        self.assertIn("copies of big.bin in the inbox: expected 5, found 1 intact", report["problems"])
+        self.assertFalse(any("uploads" in p for p in report["problems"]))
+        one = [lab.SUITES["transfers"][0], lab.SUITES["transfers"][1]]
+        self.assertEqual(lab.verify_transfers(lab.expected_transfers(one))["problems"], ["uploads in the inbox: expected 0, found 1 intact"])
+        (inbox / "big.bin").unlink()
+        (inbox / lab.UPLOAD_NAME).unlink()
+        self.assertEqual(lab.verify_transfers((0, 1))["problems"], ["uploads in the inbox: expected 1, found 0 intact"])
+
     def test_the_manifest_is_never_read_through_a_link(self):
         (self.server / "files").mkdir(parents=True)
         (self.server / "files/manifest.sha256").symlink_to(self.canary)

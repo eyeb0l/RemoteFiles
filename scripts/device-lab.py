@@ -978,9 +978,17 @@ def digest(handle):
     return value.hexdigest()
 
 
-def verify_transfers():
-    """What the inbox holds after the journeys: every copy identical to its source, and no partial file left. Anything
-    in the inbox that is not a regular file (a link, a folder) is reported, never followed."""
+def expected_transfers(targets):
+    """How many copies of big.bin and uploads the selected journeys leave in the inbox: one each."""
+    journeys = [t for t in SUITES["transfers"][1:] if any(t == target or t.startswith(target + "/") for target in targets)]
+    uploads = sum("/testUpload" in t for t in journeys)
+    return len(journeys) - uploads, uploads
+
+
+def verify_transfers(expected=None):
+    """What the inbox holds after the journeys: every copy identical to its source, as many as the journeys make
+    (`expected`: copies, uploads), and no partial file left. Anything in the inbox that is not a regular file (a
+    link, a folder) is reported, never followed."""
     with open(HOME / "server" / UPLOAD_NAME, "rb") as handle:
         upload = digest(handle)
     found, problems = [], []
@@ -999,16 +1007,25 @@ def verify_transfers():
             if name.startswith(".rf-upload-"):
                 problems.append(f"partial file left: {name} ({info.st_size} bytes)")
                 continue
-            expected = upload if name.startswith(Path(UPLOAD_NAME).stem) else big
+            is_upload = name.startswith(Path(UPLOAD_NAME).stem)
+            source = upload if is_upload else big
             try:
                 with fixture_file(inbox, name) as handle:
-                    same = expected is not None and digest(handle) == expected
+                    same = source is not None and digest(handle) == source
             except LabError as error:
                 same = False
                 problems.append(f"{name}: {error}")
-            found.append({"name": name, "bytes": info.st_size, "identical": same})
+            found.append({"name": name, "bytes": info.st_size, "identical": same, "upload": is_upload})
             if not same:
                 problems.append(f"{name} differs from its source")
+    if expected is not None:
+        # A journey can report a finished copy the server never kept: count what is there.
+        for wanted, upload_kind, label in ((expected[0], False, "copies of big.bin"), (expected[1], True, "uploads")):
+            made = sum(1 for item in found if item["upload"] == upload_kind and item["identical"])
+            if made != wanted:
+                problems.append(f"{label} in the inbox: expected {wanted}, found {made} intact")
+    for item in found:
+        del item["upload"]
     return {"inbox": found, "problems": problems}
 
 
@@ -1664,7 +1681,7 @@ def run_tests(args, device, targets, channel, transfers, fixture):
                    "markers": sorted(set(re.findall(r"^(DEVICE_[A-Z_]+ .*)$", text, re.M)))[:40]}
             if transfers:
                 proxy(f"{transfer_port} clear")
-                run["transfers"] = verify_transfers()
+                run["transfers"] = verify_transfers(expected_transfers(targets))
                 for item in run["transfers"]["inbox"]:
                     print(f"  inbox: {item['name']} {item['bytes']} bytes, {'identical to its source' if item['identical'] else 'DIFFERENT'}")
                 for problem in run["transfers"]["problems"]:
