@@ -215,8 +215,10 @@ struct LongDocumentView<Header: View, Piece: View>: View {
     }
 
     private func restore() {
+        let width = keeper.layout.width > 0 ? keeper.layout.width : 350
         guard !keeper.isHolding, navigation?.pendingRevealID == nil,
-              let place = LongDocumentPlace.saved(position.overflowGeometry.snapshot, in: parts) else { return }
+              let place = LongDocumentPlace.saved(position.overflowGeometry.snapshot, in: parts, width: width, fontSize: fontSize)
+        else { return }
         mounted = place.piece..<place.piece + 1
         keeper.hold(place)
     }
@@ -288,7 +290,10 @@ enum LongDocumentPlace {
         return .init(kind: LongDocument.legacyPlaceKind, ordinal: place.piece, character: 0, fraction: clamped, viewportY: 0)
     }
 
-    static func saved(_ snapshot: OverflowGeometryCache.Snapshot?, in parts: [MarkdownPart]) -> LongDocumentLayout.Place? {
+    /// `width` and `fontSize` estimate how tall the blocks of a piece are, to place a position saved
+    /// when the document was laid out at once.
+    static func saved(_ snapshot: OverflowGeometryCache.Snapshot?, in parts: [MarkdownPart],
+                      width: CGFloat = 350, fontSize: CGFloat = 17) -> LongDocumentLayout.Place? {
         guard let snapshot else { return nil }
         if snapshot.kind == kind {
             let candidates = parts.filter { $0.piece?.stretch == snapshot.ordinal }
@@ -305,14 +310,93 @@ enum LongDocumentPlace {
         if snapshot.kind == LongDocument.legacyPlaceKind {
             return LongDocument.legacyPlace(forLegacyPart: snapshot.ordinal, fraction: snapshot.fraction, in: parts)
         }
-        // A place saved when the document was laid out at once: so many characters into one of the
-        // stretches of text between its images. The piece that now holds them is near enough.
+        // A place saved when the document was laid out at once: so many UTF-16 units into the text a
+        // reader selects in one of the stretches between its images. Code blocks and tables select on
+        // their own, so a place after a listing is placed by the blocks' expected heights, not by how
+        // much of the piece's text comes before it. A place at the very end of a part's text stays in
+        // that part, not past a listing that follows it.
         guard snapshot.kind == "prose" else { return nil }
-        let candidates = parts.filter { $0.piece?.stretch == snapshot.ordinal }
-        guard let part = candidates.last(where: { ($0.piece?.charactersBefore ?? 0) <= snapshot.character }) ?? candidates.first,
-              let piece = part.piece else { return nil }
-        let within = CGFloat(snapshot.character - piece.charactersBefore) / CGFloat(max(1, piece.characters))
-        return .init(piece: part.id, fraction: min(1, max(0, within)))
+        let estimate = LongDocumentEstimate(width: width, fontSize: fontSize)
+        var before = 0, last: MarkdownPart?
+        for part in parts where part.piece?.stretch == snapshot.ordinal {
+            guard case .text(let text) = part.content else { continue }
+            let blocks = blocks(text), length = blocks.reduce(0) { $0 + $1.selectable }
+            if length > 0, snapshot.character <= before + length {
+                return .init(piece: part.id, fraction: fraction(of: snapshot.character - before, in: blocks, estimate))
+            }
+            before += length; last = part
+        }
+        return last.map { .init(piece: $0.id, fraction: 1) }
+    }
+
+    /// The UTF-16 length of the text selected together when a piece is laid out at once.
+    static func selectableLength(_ text: AttributedString) -> Int {
+        blocks(text).reduce(0) { $0 + $1.selectable }
+    }
+
+    /// A block of a piece as a position saved by the undivided reader sees it: the UTF-16 units of
+    /// the selected-together text it holds, and what its expected height depends on.
+    private struct Block {
+        enum Kind { case prose, rule, math, code, table }
+        var kind: Kind
+        var selectable = 0, codeLines = 0
+        var rows: Set<Int> = []
+    }
+
+    /// Code blocks and tables select on their own and a thematic break is a rule, so they hold no
+    /// selected-together text; a `math` listing is one attachment character.
+    private static func blocks(_ text: AttributedString) -> [Block] {
+        var blocks: [Block] = [], current: Int?
+        for run in text.runs {
+            let components = run.presentationIntent?.components ?? []
+            var kind = Block.Kind.prose, id = components.first?.identity ?? -1, row: Int?
+            for component in components {
+                switch component.kind {
+                case .codeBlock(let language):
+                    kind = language?.lowercased() == "math" ? .math : .code; id = component.identity
+                case .table: kind = .table; id = component.identity
+                case .tableHeaderRow, .tableRow: row = component.identity
+                case .thematicBreak: kind = .rule
+                default: break
+                }
+            }
+            if id != current || blocks.isEmpty { blocks.append(Block(kind: kind)); current = id }
+            let slice = text[run.range]
+            switch kind {
+            case .prose: blocks[blocks.count - 1].selectable += slice.unicodeScalars.reduce(0) { $0 + $1.utf16.count }
+            case .math: blocks[blocks.count - 1].selectable = 1
+            case .code: blocks[blocks.count - 1].codeLines += slice.characters.reduce(0) { $1 == "\n" ? $0 + 1 : $0 }
+            case .table: if let row { blocks[blocks.count - 1].rows.insert(row) }
+            case .rule: break
+            }
+        }
+        return blocks
+    }
+
+    /// How far down the piece `offset` units of its selected-together text are, as a fraction of the
+    /// piece's expected height. A piece of prose alone is near enough at the same fraction of its text.
+    private static func fraction(of offset: Int, in blocks: [Block], _ estimate: LongDocumentEstimate) -> CGFloat {
+        if blocks.allSatisfy({ $0.kind == .prose }) {
+            let length = blocks.reduce(0) { $0 + $1.selectable }
+            return min(1, max(0, CGFloat(offset) / CGFloat(max(1, length))))
+        }
+        let heights = blocks.map { block in
+            switch block.kind {
+            case .prose: estimate.height(blocks: 1, characters: block.selectable, proseCharacters: block.selectable)
+            case .rule, .math: estimate.height(blocks: 1, characters: 0, proseCharacters: 0)
+            case .code: estimate.height(blocks: 1, characters: 0, codeBlocks: 1, codeLines: max(1, block.codeLines))
+            case .table: estimate.height(blocks: max(1, block.rows.count), characters: 0, proseCharacters: 0)
+            }
+        }
+        var y: CGFloat = 0, units = 0
+        for (block, height) in zip(blocks, heights) {
+            if block.selectable > 0, offset <= units + block.selectable {
+                y += height * CGFloat(max(0, offset - units)) / CGFloat(block.selectable)
+                break
+            }
+            units += block.selectable; y += height
+        }
+        return min(1, max(0, y / max(1, heights.reduce(0, +))))
     }
 }
 

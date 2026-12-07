@@ -216,3 +216,17 @@ upstream package when an equivalent verified fix is available.
   returns a default 12 pt gap instead of querying `subview.spacing.distance(...)`, avoiding an extra
   CoreText typeset pass on every block for spacing that is immediately replaced on the next update
   (and `.onAppear` unlocks the fallback for styles that emit no `BlockSpacingKey` change).
+- `ProseText/` (`ProseStyle.swift`, `ProseLayoutEngine.swift`, `ProseLayoutCollection.swift`,
+  `ProsePieceView.swift`, `ProseText.swift`), `StructuredText.swift`, `Style.swift`, `View+Textual.swift`,
+  `UITextInteractionView.swift`, `UITextInteractionView+UITextInput.swift`, `TextLayoutCollection.swift`:
+  `StructuredText.Style` adds an optional `proseStyle: StructuredText.ProseStyle?` (cleared by
+  downstream custom block, inline, and `listItemSpacing` modifiers). On iOS, eligible prose-only
+  prepared documents (no code blocks, tables, images or attachments) render via a single
+  main-actor CoreText leaf view (`ProseText` / `ProsePieceView`) with bounded LRU piece and
+  per-block line caches (`StructuredText.clearProseLayoutCache()`), viewport-gated 768 pt drawing
+  strips backed by a shared per-scroll-view observer, logical grapheme-cluster `ProseLayoutCollection`
+  slices and per-`CTRun` visual span geometry for LTR/RTL/mixed bidi/Indic/ligatures/ZWJ emoji,
+  O(log B + log L) link hit-testing (`TextLayoutCollection.url(for:)`), deferred `UITextInteraction`
+  installation (`deferInteractionSetup`) with a fallback tap handler when selection is disabled,
+  disarmed reveal probes, and VoiceOver headings, ordered-list markers, merged link actions,
+  `accessibilityActivate()` and Links rotor.

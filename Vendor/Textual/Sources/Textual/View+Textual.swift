@@ -119,7 +119,9 @@ extension TextualNamespace where Base: View {
   public func listItemSpacing(
     _ listItemSpacing: FontScaled<StructuredText.BlockSpacing>
   ) -> some View {
-    base.environment(\.listItemSpacing, listItemSpacing)
+    base
+      .environment(\.listItemSpacing, listItemSpacing)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the custom emoji properties.
@@ -182,25 +184,33 @@ extension TextualNamespace where Base: View {
   /// Sets the inline style used by ``InlineText`` and ``StructuredText``.
   @inlinable
   public func inlineStyle(_ style: InlineStyle) -> some View {
-    base.environment(\.inlineStyle, style)
+    base
+      .environment(\.inlineStyle, style)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the paragraph style used by ``StructuredText``.
   @inlinable
   public func paragraphStyle(_ paragraphStyle: some StructuredText.ParagraphStyle) -> some View {
-    base.environment(\.paragraphStyle, paragraphStyle)
+    base
+      .environment(\.paragraphStyle, paragraphStyle)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the heading style used by ``StructuredText``.
   @inlinable
   public func headingStyle(_ headingStyle: some StructuredText.HeadingStyle) -> some View {
-    base.environment(\.headingStyle, headingStyle)
+    base
+      .environment(\.headingStyle, headingStyle)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the block quote style used by ``StructuredText``.
   @inlinable
   public func blockQuoteStyle(_ blockQuoteStyle: some StructuredText.BlockQuoteStyle) -> some View {
-    base.environment(\.blockQuoteStyle, blockQuoteStyle)
+    base
+      .environment(\.blockQuoteStyle, blockQuoteStyle)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the list item style used by ``StructuredText``.
@@ -208,7 +218,9 @@ extension TextualNamespace where Base: View {
   public func listItemStyle(
     _ listItemStyle: some StructuredText.ListItemStyle
   ) -> some View {
-    base.environment(\.listItemStyle, listItemStyle)
+    base
+      .environment(\.listItemStyle, listItemStyle)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the ordered list marker used by ``StructuredText``.
@@ -216,7 +228,9 @@ extension TextualNamespace where Base: View {
   public func orderedListMarker(
     _ orderedListMarker: some StructuredText.OrderedListMarker
   ) -> some View {
-    base.environment(\.orderedListMarker, orderedListMarker)
+    base
+      .environment(\.orderedListMarker, orderedListMarker)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the unordered list marker used by ``StructuredText``.
@@ -224,7 +238,9 @@ extension TextualNamespace where Base: View {
   public func unorderedListMarker(
     _ unorderedListMarker: some StructuredText.UnorderedListMarker
   ) -> some View {
-    base.environment(\.unorderedListMarker, unorderedListMarker)
+    base
+      .environment(\.unorderedListMarker, unorderedListMarker)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the thematic break style used by ``StructuredText``.
@@ -232,7 +248,9 @@ extension TextualNamespace where Base: View {
   public func thematicBreakStyle(
     _ thematicBreakStyle: some StructuredText.ThematicBreakStyle
   ) -> some View {
-    base.environment(\.thematicBreakStyle, thematicBreakStyle)
+    base
+      .environment(\.thematicBreakStyle, thematicBreakStyle)
+      .environment(\.proseStyle, nil)
   }
 
   /// Sets the syntax highlighting theme used by code blocks in ``StructuredText``.
@@ -284,5 +302,6 @@ extension TextualNamespace where Base: View {
       .environment(\.tableStyle, style.tableStyle)
       .environment(\.tableCellStyle, style.tableCellStyle)
       .environment(\.thematicBreakStyle, style.thematicBreakStyle)
+      .environment(\.proseStyle, style.proseStyle)
   }
 }

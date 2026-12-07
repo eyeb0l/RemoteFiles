@@ -34,6 +34,13 @@ public enum LongDocument {
     /// listing stays whole (and with its introducing heading), then ends the piece rather than
     /// packing several multi-screen listings into one frame.
     static let pieceCodeLines = 60
+    /// A document with more prose than this, in UTF-16 units, is divided whatever its block count:
+    /// 900 KiB of long paragraphs is fewer than 1,000 blocks but took eight seconds and 1.4 GiB to
+    /// lay out at once. Structural refusal (`maximumPieceCost`) still counts blocks only.
+    public static let dividedAboveProseLength = 250_000
+    /// Soft limit on prose in one piece of a divided document, in UTF-16 units, so that eight long
+    /// paragraphs are not packed into one frame.
+    static let pieceProseLength = 3_200
     /// The most one piece may cost: as much as a document laid out at once. A table, or everything
     /// within one item of a list, can't be divided; past this the renderer isn't given the document
     /// at all. A table of 4,000 cells measured 420 MiB and three seconds to lay out.
@@ -139,6 +146,10 @@ public enum LongDocument {
         return (blocks, totalCost, codeBlocks, codeLines, proseLength)
     }
 
+    private static func utf16Length(_ slice: AttributedSubstring) -> Int {
+        slice.unicodeScalars.reduce(0) { $0 + $1.utf16.count }
+    }
+
     struct Cut: Equatable {
         let index: AttributedString.Index
         /// The pieces on both sides belong to one list, so only the space between two of its items
@@ -157,29 +168,33 @@ public enum LongDocument {
     /// Finds where `document` divides. Its images become views of their own and divide the text
     /// already. Throws `MarkdownLimitError.blockTooLarge` for a block that costs too much to be one piece.
     static func plan(_ document: AttributedString, dividedAbove: Int = dividedAbove,
-                     useCodeLineBudget: Bool = true) throws -> Plan {
+                     useSoftCuts: Bool = true) throws -> Plan {
         var plan = Plan()
         var previous: [PresentationIntent.IntentType]?, previousLeaf: Int?, started = false
+        var proseLength = 0
         for run in document.runs {
             let components = run.presentationIntent?.components ?? []
             let leaf = components.first?.identity
             if !started || leaf != previousLeaf { plan.blocks += 1; plan.cost += cost(of: components) }
+            if run.imageURL == nil, !isCodeBlock(components) { proseLength += utf16Length(document[run.range]) }
             started = true; previousLeaf = leaf
         }
-        guard plan.cost > dividedAbove else { return plan }
+        // `dividedAbove: .max` asks for the document undivided, whatever its length.
+        let proseTooLong = dividedAbove < .max && proseLength > dividedAboveProseLength
+        guard plan.cost > dividedAbove || proseTooLong else { return plan }
         plan.isDivided = true
         try Task.checkCancellation()
 
-        var count = 0, pieceCost = 0, pieceCodeLines = 0, afterHeading = false
+        var count = 0, pieceCost = 0, pieceCodeLines = 0, pieceProse = 0, afterHeading = false
         var codeCounter = CodeLineCounter()
         // The last place the piece could have ended and didn't, and what it held by then.
-        var passed: (cut: Cut, count: Int, cost: Int, codeLines: Int)?
+        var passed: (cut: Cut, count: Int, cost: Int, codeLines: Int, prose: Int)?
         started = false; previousLeaf = nil
         for run in document.runs {
             if run.imageURL != nil {
                 // An image ends the text before it, whatever block it is in.
                 pieceCodeLines += codeCounter.finish()
-                started = false; count = 0; pieceCost = 0; pieceCodeLines = 0; afterHeading = false; passed = nil
+                started = false; count = 0; pieceCost = 0; pieceCodeLines = 0; pieceProse = 0; afterHeading = false; passed = nil
                 continue
             }
             let components = run.presentationIntent?.components ?? []
@@ -188,16 +203,20 @@ public enum LongDocument {
             let runIsCode = isCodeBlock(components)
             defer { previous = components; previousLeaf = leaf; started = true; afterHeading = heading }
             if !started {
-                count = 1; pieceCost = cost(of: components); pieceCodeLines = 0
+                count = 1; pieceCost = cost(of: components); pieceCodeLines = 0; pieceProse = 0
                 if runIsCode {
                     codeCounter.active = true
                     codeCounter.feed(String(document[run.range].characters).utf8)
+                } else {
+                    pieceProse += utf16Length(document[run.range])
                 }
                 continue
             }
             if leaf == previousLeaf {
                 if codeCounter.active {
                     codeCounter.feed(String(document[run.range].characters).utf8)
+                } else {
+                    pieceProse += utf16Length(document[run.range])
                 }
                 continue
             }
@@ -207,25 +226,30 @@ public enum LongDocument {
                 let limit = shared.isEmpty ? (heading ? pieceBlocksBeforeHeading : pieceBlocks)
                     : insideList ? pieceBlocksInsideContainer : pieceBlocksInsideQuotation
                 let cut = Cut(index: run.range.lowerBound, insideList: insideList)
-                let codeBudgetReached = useCodeLineBudget && shared.isEmpty && pieceCodeLines >= Self.pieceCodeLines
+                // `useSoftCuts: false` replays the plan from before either soft budget, for `"piece"` anchors.
+                let codeBudgetReached = useSoftCuts && shared.isEmpty && pieceCodeLines >= Self.pieceCodeLines
+                let proseBudgetReached = useSoftCuts && shared.isEmpty && pieceProse >= Self.pieceProseLength
                 // A heading stays with what it introduces.
-                if (count >= limit || codeBudgetReached), !afterHeading || count >= pieceBlocksInsideContainer * 2 {
+                if (count >= limit || codeBudgetReached || proseBudgetReached), !afterHeading || count >= pieceBlocksInsideContainer * 2 {
                     plan.cuts.append(cut)
-                    count = 0; pieceCost = 0; pieceCodeLines = 0; passed = nil
+                    count = 0; pieceCost = 0; pieceCodeLines = 0; pieceProse = 0; passed = nil
                 } else {
-                    passed = (cut, count, pieceCost, pieceCodeLines)
+                    passed = (cut, count, pieceCost, pieceCodeLines, pieceProse)
                 }
             }
             count += 1; pieceCost += cost(of: components)
             if runIsCode {
                 codeCounter.active = true
                 codeCounter.feed(String(document[run.range].characters).utf8)
+            } else {
+                pieceProse += utf16Length(document[run.range])
             }
             guard pieceCost > maximumPieceCost else { continue }
             // A large table after a few paragraphs: the piece ends before it after all.
             if let earlier = passed {
                 plan.cuts.append(earlier.cut)
-                count -= earlier.count; pieceCost -= earlier.cost; pieceCodeLines -= earlier.codeLines; passed = nil
+                count -= earlier.count; pieceCost -= earlier.cost; pieceCodeLines -= earlier.codeLines
+                pieceProse -= earlier.prose; passed = nil
             }
             if pieceCost > maximumPieceCost { throw MarkdownLimitError.blockTooLarge }
         }
@@ -255,13 +279,13 @@ public enum LongDocument {
         }
     }
 
-    /// Translates a legacy `"piece"` reading-position snapshot (saved before soft code-line piece
-    /// cuts were introduced) onto the current `parts` of the same document revision.
+    /// Translates a legacy `"piece"` reading-position snapshot (saved before soft code-line and
+    /// prose-length piece cuts were introduced) onto the current `parts` of the same document revision.
     public static func legacyPlace(forLegacyPart ordinal: Int, fraction: Double, in parts: [MarkdownPart]) -> LongDocumentLayout.Place? {
         guard ordinal >= 0 else { return nil }
         let clamped = min(1, max(0, fraction))
-        // Without code blocks the legacy block-count-only plan produces identical part ordinals.
-        if !parts.contains(where: { ($0.piece?.codeBlocks ?? 0) > 0 }) {
+        // Without either soft cut the legacy block-count-only plan produces identical part ordinals.
+        if !parts.contains(where: { ($0.piece?.codeBlocks ?? 0) > 0 || ($0.piece?.proseLength ?? 0) >= pieceProseLength }) {
             guard parts.indices.contains(ordinal) else { return nil }
             return .init(piece: ordinal, fraction: CGFloat(clamped))
         }
