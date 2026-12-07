@@ -401,9 +401,8 @@ final class RemoteFilesUITests: XCTestCase {
             closed.expectationDescription = "An overlaid library closes once it opens a folder"
             wait(for: [closed], timeout: 10)
         }
-        // Opening the first reader adds a bottom toolbar shared by the content/detail
-        // columns. Keep the tapped row away from that new bar so its hittability tests
-        // column visibility rather than whether the last row is now below the viewport.
+        // Centre the row before opening it so the hit test below checks whether the
+        // folder column is still visible alongside the reader.
         revealFolderRow(report, in: app, keepingNearCentre: usesWorkspace && isPad).tap()
         let reader = app.scrollViews["Rendered Markdown document"]
         XCTAssertTrue(reader.waitForExistence(timeout: 15))
@@ -430,6 +429,32 @@ final class RemoteFilesUITests: XCTestCase {
             app.navigationBars.buttons["Projects"].tap()
             XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 5))
         }
+    }
+
+    func testLastFolderRowCanOpenAfterOpeningAReader() {
+        continueAfterFailure = false
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        if isPad { XCUIDevice.shared.orientation = .landscapeLeft }
+        defer { if isPad { XCUIDevice.shared.orientation = .portrait } }
+        let app = launchDemoReader(filename: "Navigation guide.md")
+        XCTAssertTrue(app.buttons["Find in Document"].waitForExistence(timeout: 10))
+        // The workspace reader stays in the hierarchy even when the folder is closed on Duo.
+        let usesWorkspace = app.otherElements["workspace-reader"].firstMatch.exists
+        if isPad { XCTAssertTrue(usesWorkspace, "A landscape iPad shows the split workspace") }
+        if usesWorkspace {
+            revealWorkspaceColumn(containing: app.navigationBars["Projects"], in: app)
+        } else {
+            app.navigationBars.buttons["Projects"].tap()
+        }
+        let folder = usesWorkspace ? app.otherElements["workspace-folder"].collectionViews.firstMatch : app.collectionViews.firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 5))
+        let lastFile = folder.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Weekly review.md,")).firstMatch
+        folder.swipeUp(velocity: .fast)
+        folder.swipeUp(velocity: .fast)
+        XCTAssertTrue(lastFile.waitForExistence(timeout: 5))
+        XCTAssertTrue(lastFile.isHittable)
+        lastFile.tap()
+        XCTAssertTrue(app.navigationBars["Weekly review.md"].waitForExistence(timeout: 5))
     }
 
     func testFindAndSameDocumentHeadingLinkInReader() throws {
