@@ -1559,6 +1559,7 @@ class Hooks:
     holds the fixture acts on it. Add reactions here rather than in one-off watchers."""
 
     CUT_TEST = "RealServerUITests testTransferStopsWhenItsNetworkIsCutAndRetryContinuesIt]' "
+    JOURNEY_START = re.compile(r"Test Case '-\[RemoteFilesUITests\.RealServerUITests \w+\]' started")
     PUBLIC_KEY = re.compile(r"REMOTEFILES_PUBLIC_KEY=(\S+ \S+.*)$")
 
     def __init__(self, fixture=False, transfer_port=None):
@@ -1570,6 +1571,12 @@ class Hooks:
 
     def __call__(self, line):
         line = line.rstrip("\n")
+        if self.transfer_port and self.JOURNEY_START.search(line):
+            # Every journey starts on the shaped link, even after a channel test in the same run cleared its faults.
+            try:
+                self.record("shape", proxy(f"{self.transfer_port} shape 0ms 0ms 0% {TRANSFER_RATE}"))
+            except LabError as error:
+                self.record("shape", f"error: {error}")
         key = self.PUBLIC_KEY.search(line)
         if key and self.fixture:
             try:

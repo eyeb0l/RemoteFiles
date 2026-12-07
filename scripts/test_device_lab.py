@@ -729,6 +729,17 @@ class StartAndRunTests(unittest.TestCase):
             call.assert_called_once()
             self.assertEqual(lab.drive_command(tap), 0)
 
+    def test_every_transfer_journey_starts_on_the_shaped_link(self):
+        sent = []
+        with patch.object(lab, "proxy", side_effect=lambda line: sent.append(line) or "ok"), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            hooks = lab.Hooks(fixture=True, transfer_port=22360)
+            hooks("Test Case '-[RemoteFilesTests.DeviceChannelAcceptanceTests testOutagesOnThePhonesSocket]' started.")
+            hooks("Test Case '-[RemoteFilesUITests.RealServerUITests testUploadFilesSendsAFileChosenInTheSystemPicker]' started.")
+            hooks("Test Case '-[RemoteFilesUITests.RealServerUITests testUploadFilesSendsAFileChosenInTheSystemPicker]' passed (9.0 seconds).")
+            lab.Hooks(fixture=True)("Test Case '-[RemoteFilesUITests.RealServerUITests testPreparePublicIdentity]' started.")
+        self.assertEqual(sent, [f"22360 shape 0ms 0ms 0% {lab.TRANSFER_RATE}"])
+
     def test_evidence_folders_started_in_the_same_second_are_separate(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "LOGS", Path(directory)):
             first, second = lab.evidence_dir("test-ui"), lab.evidence_dir("test-ui")
