@@ -54,8 +54,9 @@ markers the tests printed, what the lab did). Nothing goes to `/private/tmp`, wh
   The lab makes a 96 MiB file and an empty `inbox`, shapes the link to 16 Mbit/s, puts a 5 MiB file in RF Lab's
   Documents for the Files picker, authorises the key the app generates when the test prints it, cuts the network
   for 25 seconds once the partial copy on the server reaches 25 MiB, and afterwards compares every copy in
-  `inbox` with its source. It fails on a leftover `.rf-upload-` file, and unless each selected journey left its
-  intact copy: one `big.bin` per copy journey and one upload. A journey chosen alone with `--only` runs after
+  `inbox` with its source. It fails on a leftover `.rf-upload-` file, and unless every journey that passed left
+  its file there: one intact `big.bin` per copy journey, the upload, and a photo for the optional photo journey
+  (counted only, as its source is unknown). A journey chosen alone with `--only` runs after
   `testPreparePublicIdentity`, which the lab adds.
 - **ui** — `RemoteFilesUITests`, the demo-mode journeys. Long on a device; prefer `--only`.
 
@@ -88,9 +89,11 @@ writes, deletions and reads there go through folder descriptors that never follo
 SFTP sessions still open, which sshd would otherwise keep serving. The fixture's processes start with a minimal
 environment, without the agent's session variables or tokens. Stop the fixture when the session ends.
 
-If the fixture disappears without `server stop`, `doctor` says which of its processes went. The proxy logs a
-SIGTERM or SIGHUP before it exits, so a proxy log without that line means the process was killed outright.
-`server start` brings the fixture back.
+On 7 December 2026 the fixture's processes were killed outright several times while idle, by something on the
+shared Mac that was not identified (it left the lab's own idle test processes alone). Suites that need the
+fixture therefore start it again when it has gone, and say so; app keys go with it and are authorised again.
+`doctor` says which of its processes went. The proxy logs a SIGTERM or SIGHUP before it exits, so a proxy log
+without that line means the process was killed outright.
 
 ## What still needs a person
 

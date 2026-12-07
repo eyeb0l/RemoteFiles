@@ -531,17 +531,27 @@ class FixtureFileTests(unittest.TestCase):
         (self.server / lab.UPLOAD_NAME).write_bytes(b"upload")
         (inbox / "big.bin").write_bytes(b"source")
         (inbox / lab.UPLOAD_NAME).write_bytes(b"upload")
-        everything = lab.expected_transfers(lab.SUITES["transfers"])
-        self.assertEqual(everything, (5, 1))
-        self.assertEqual(lab.expected_transfers(["RemoteFilesUITests/RealServerUITests"]), (5, 1))
-        report = lab.verify_transfers(everything)
-        self.assertIn("copies of big.bin in the inbox: expected 5, found 1 intact", report["problems"])
-        self.assertFalse(any("uploads" in p for p in report["problems"]))
-        one = [lab.SUITES["transfers"][0], lab.SUITES["transfers"][1]]
-        self.assertEqual(lab.verify_transfers(lab.expected_transfers(one))["problems"], ["uploads in the inbox: expected 0, found 1 intact"])
+        cls = "RemoteFilesUITests/RealServerUITests/"
+        passed, skipped = {"status": "passed"}, {"status": "skipped"}
+        results = {cls + name: passed for name in lab.TRANSFER_OUTPUTS if name != "testUploadPhotosSendsAnItemChosenInTheSystemPicker"}
+        results[cls + "testUploadPhotosSendsAnItemChosenInTheSystemPicker"] = skipped
+        results[cls + "testPreparePublicIdentity"] = passed
+        self.assertEqual(lab.expected_transfers(results), {"copy": 6, "upload": 1, "photo": 0})
+        report = lab.verify_transfers(lab.expected_transfers(results))
+        self.assertEqual(report["problems"], ["copies of big.bin in the inbox: expected 6, found 1 intact"])
+        locked_alone = {cls + "testTransferLeftWhileTheDeviceIsLockedGoesOnOrStopsAndCanBeFinished": passed}
+        self.assertEqual(lab.verify_transfers(lab.expected_transfers(locked_alone))["problems"],
+                         ["uploads in the inbox: expected 0, found 1 intact"])
+        (inbox / "IMG_0001.HEIC").write_bytes(b"photo")
+        photo = {cls + "testUploadPhotosSendsAnItemChosenInTheSystemPicker": passed,
+                 cls + "testUploadFilesSendsAFileChosenInTheSystemPicker": passed,
+                 cls + "testTransferStopsWhenItsNetworkIsCutAndRetryContinuesIt": passed}
+        report = lab.verify_transfers(lab.expected_transfers(photo))
+        self.assertEqual(report["problems"], [])
+        self.assertIn({"name": "IMG_0001.HEIC", "bytes": 5, "identical": None}, report["inbox"])
         (inbox / "big.bin").unlink()
-        (inbox / lab.UPLOAD_NAME).unlink()
-        self.assertEqual(lab.verify_transfers((0, 1))["problems"], ["uploads in the inbox: expected 1, found 0 intact"])
+        self.assertEqual(lab.verify_transfers(lab.expected_transfers(photo))["problems"],
+                         ["copies of big.bin in the inbox: expected 1, found 0 intact"])
 
     def test_the_manifest_is_never_read_through_a_link(self):
         (self.server / "files").mkdir(parents=True)
@@ -667,6 +677,32 @@ class StartAndRunTests(unittest.TestCase):
                     args.__dict__.update(extra)
                     with self.assertRaisesRegex(lab.LabError, "in use", msg=command.__name__):
                         command(args)
+
+    def test_a_fault_waits_for_no_run_holding_the_fixture(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "proxy", side_effect=AssertionError("changed a fault under a run")), \
+                patch.object(lab, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = iter(range(0, 10_000, 5)).__next__
+            clock.sleep = lambda seconds: None
+            args = type("Args", (), {"port": 22360, "action": ["clear"]})()
+            with lab.exclusive("fixture"), self.assertRaisesRegex(lab.LabError, "in use"):
+                lab.fault_command(args)
+
+    def test_a_run_starts_a_fixture_that_was_killed_again_where_it_was(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "start_fixture") as start, patch.object(lab, "stop_fixture"), \
+                patch.object(lab, "server_state", return_value={"port": 22370}), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            (Path(directory) / "server").mkdir()
+            (Path(directory) / "server/state.json").write_text(json.dumps(
+                {"address": "100.64.0.1", "port": 22370, "pids": {"proxy": 1}, "starts": {"proxy": "long ago"}, "started": "then"}))
+            self.assertEqual(lab.running_fixture(), {"port": 22370})
+            args = start.call_args[0][1]
+            self.assertEqual((args.address, args.port, args.fresh), ("100.64.0.1", 22370, False))
+            with patch.object(lab, "fixture_alive", return_value=True):
+                start.reset_mock()
+                self.assertEqual(lab.running_fixture()["port"], 22370)
+                start.assert_not_called()
 
     def test_evidence_folders_started_in_the_same_second_are_separate(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "LOGS", Path(directory)):

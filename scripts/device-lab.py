@@ -625,7 +625,7 @@ MaxStartups 50
 
 
 # What the fixture's long-lived processes inherit. An agent's session variables and tokens stay out: the daemons
-# outlive the agent, and agent tooling that ends its own processes by those variables would end the fixture too.
+# outlive the agent that started them and have no use for its credentials.
 DAEMON_ENVIRONMENT = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
 
 
@@ -763,7 +763,7 @@ def start_fixture(server, args):
         stop_fixture(server, quiet=True, state=state)
         raise
     print(f"Fixture on {address}: SFTP {port}, one-channel {port + 2}, fault control {port + 3}; host key {state['fingerprint']}.")
-    print(f"Logs in {server / 'logs'}. Stop with `server stop`; it survives agent turns and reboots don't restart it.")
+    print(f"Logs in {server / 'logs'}. Stop with `server stop`; suites that need it start it again if it has gone.")
     return 0
 
 
@@ -874,6 +874,23 @@ def stop_fixture(server, purge=False, quiet=False, state=None):
     return 0
 
 
+def running_fixture():
+    """The fixture's state, starting it again if it has gone. On 7 December 2026 its processes were killed outright
+    (SIGKILL, nothing logged) several times on the shared Mac by something not identified, so a run does not depend on
+    a fixture started earlier. The caller holds the fixture lock. App keys go with a restart; the transfer runs
+    authorise theirs again."""
+    server = HOME / "server"
+    state = read_json(server / "state.json")
+    if state and fixture_alive(state):
+        return state
+    print("device-lab: " + (f"the fixture started {state.get('started')} has stopped without `server stop`; starting it again."
+                            if state else "starting the fixture."), flush=True)
+    stop_fixture(server, quiet=True)
+    start_fixture(server, argparse.Namespace(address=(state or {}).get("address"), port=(state or {}).get("port", BASE_PORT),
+                                             fresh=False))
+    return server_state()
+
+
 def server_state():
     state = read_json(HOME / "server/state.json")
     if not state or not fixture_alive(state):
@@ -921,8 +938,10 @@ def proxy(line, check=True):
 
 
 def fault_command(args):
-    server_state()
-    reply = proxy(" ".join([str(args.port)] + args.action), check=False)
+    # Faults belong to whichever run holds the fixture; a second agent must not clear or add one under it.
+    with exclusive("fixture", wait=getattr(args, "wait_lock", 0)):
+        server_state()
+        reply = proxy(" ".join([str(args.port)] + args.action), check=False)
     print(reply)
     return 0 if reply.startswith("ok") else 1
 
@@ -978,17 +997,35 @@ def digest(handle):
     return value.hexdigest()
 
 
-def expected_transfers(targets):
-    """How many copies of big.bin and uploads the selected journeys leave in the inbox: one each."""
-    journeys = [t for t in SUITES["transfers"][1:] if any(t == target or t.startswith(target + "/") for target in targets)]
-    uploads = sum("/testUpload" in t for t in journeys)
-    return len(journeys) - uploads, uploads
+# What each real-server journey leaves in the transfer inbox when it passes, including those that run only when
+# their setting says it is safe (REMOTEFILES_TRANSFER_LOCK, REMOTEFILES_TRANSFER_PHOTO).
+TRANSFER_OUTPUTS = {
+    "testTransferStopsWhenItsNetworkIsCutAndRetryContinuesIt": "copy",
+    "testTransferLeftInTheBackgroundGoesOnOrStopsAndCanBeFinished": "copy",
+    "testTwoServersStayConnectedWhileAFileCopiesBetweenThem": "copy",
+    "testTransferStoppedByDisconnectKeepsItsBytesAndRetryContinuesIt": "copy",
+    "testTransferCutShortByAForceQuitIsKeptAndRetryContinuesIt": "copy",
+    "testTransferLeftWhileTheDeviceIsLockedGoesOnOrStopsAndCanBeFinished": "copy",
+    "testUploadFilesSendsAFileChosenInTheSystemPicker": "upload",
+    "testUploadPhotosSendsAnItemChosenInTheSystemPicker": "photo",
+}
+
+
+def expected_transfers(results):
+    """What the journeys that passed must have left in the inbox: a passing journey whose file the server never
+    kept is a failure. Skipped and failed journeys are not counted."""
+    counts = {"copy": 0, "upload": 0, "photo": 0}
+    for name, result in results.items():
+        kind = TRANSFER_OUTPUTS.get(name.rsplit("/", 1)[-1]) if "/RealServerUITests/" in name else None
+        if kind and result["status"] == "passed":
+            counts[kind] += 1
+    return counts
 
 
 def verify_transfers(expected=None):
-    """What the inbox holds after the journeys: every copy identical to its source, as many as the journeys make
-    (`expected`: copies, uploads), and no partial file left. Anything in the inbox that is not a regular file (a
-    link, a folder) is reported, never followed."""
+    """What the inbox holds after the journeys: every copy and upload identical to its source, exactly as many of
+    each as `expected` (from expected_transfers), and no partial file left. A photo's source is unknown, so it is
+    only counted. Anything in the inbox that is not a regular file (a link, a folder) is reported, never followed."""
     with open(HOME / "server" / UPLOAD_NAME, "rb") as handle:
         upload = digest(handle)
     found, problems = [], []
@@ -1007,25 +1044,28 @@ def verify_transfers(expected=None):
             if name.startswith(".rf-upload-"):
                 problems.append(f"partial file left: {name} ({info.st_size} bytes)")
                 continue
-            is_upload = name.startswith(Path(UPLOAD_NAME).stem)
-            source = upload if is_upload else big
+            kind = "upload" if name.startswith(Path(UPLOAD_NAME).stem) else "copy" if name.startswith("big") else "photo"
+            if kind == "photo":
+                found.append({"name": name, "bytes": info.st_size, "identical": None, "kind": kind})
+                continue
             try:
                 with fixture_file(inbox, name) as handle:
+                    source = upload if kind == "upload" else big
                     same = source is not None and digest(handle) == source
             except LabError as error:
                 same = False
                 problems.append(f"{name}: {error}")
-            found.append({"name": name, "bytes": info.st_size, "identical": same, "upload": is_upload})
+            found.append({"name": name, "bytes": info.st_size, "identical": same, "kind": kind})
             if not same:
                 problems.append(f"{name} differs from its source")
     if expected is not None:
         # A journey can report a finished copy the server never kept: count what is there.
-        for wanted, upload_kind, label in ((expected[0], False, "copies of big.bin"), (expected[1], True, "uploads")):
-            made = sum(1 for item in found if item["upload"] == upload_kind and item["identical"])
-            if made != wanted:
-                problems.append(f"{label} in the inbox: expected {wanted}, found {made} intact")
+        for kind, label in (("copy", "copies of big.bin"), ("upload", "uploads"), ("photo", "photos")):
+            made = sum(1 for item in found if item["kind"] == kind and item["identical"] is not False)
+            if made != expected[kind]:
+                problems.append(f"{label} in the inbox: expected {expected[kind]}, found {made} intact")
     for item in found:
-        del item["upload"]
+        del item["kind"]
     return {"inbox": found, "problems": problems}
 
 
@@ -1611,7 +1651,7 @@ def run_tests(args, device, targets, channel, transfers, fixture):
     xctestrun = manifest.get("xctestrun")
     if not xctestrun or not Path(xctestrun).exists():
         raise LabError("The lab build has no xctestrun; rebuild.")
-    state = server_state() if channel or transfers else None
+    state = running_fixture() if channel or transfers else None
     faulted = ([state["port"], state["one_channel_port"]] if channel else []) + ([state["port"]] if transfers and not channel else [])
     environment = {"REMOTEFILES_DEVICE_LAB": "1"}
     if channel:
@@ -1681,9 +1721,9 @@ def run_tests(args, device, targets, channel, transfers, fixture):
                    "markers": sorted(set(re.findall(r"^(DEVICE_[A-Z_]+ .*)$", text, re.M)))[:40]}
             if transfers:
                 proxy(f"{transfer_port} clear")
-                run["transfers"] = verify_transfers(expected_transfers(targets))
+                run["transfers"] = verify_transfers(expected_transfers(results))
                 for item in run["transfers"]["inbox"]:
-                    print(f"  inbox: {item['name']} {item['bytes']} bytes, {'identical to its source' if item['identical'] else 'DIFFERENT'}")
+                    print(f"  inbox: {item['name']} {item['bytes']} bytes, {'source unknown (photo)' if item['identical'] is None else 'identical to its source' if item['identical'] else 'DIFFERENT'}")
                 for problem in run["transfers"]["problems"]:
                     print("  transfer problem: " + problem)
             run["status"] = ("passed" if code == 0 and not missing and not failed and not timed_out
