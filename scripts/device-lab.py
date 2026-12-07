@@ -1046,7 +1046,10 @@ def verify_transfers(expected=None):
                 continue
             kind = "upload" if name.startswith(Path(UPLOAD_NAME).stem) else "copy" if name.startswith("big") else "photo"
             if kind == "photo":
-                found.append({"name": name, "bytes": info.st_size, "identical": None, "kind": kind})
+                regular = stat.S_ISREG(info.st_mode)
+                found.append({"name": name, "bytes": info.st_size, "identical": None if regular else False, "kind": kind})
+                if not regular:
+                    problems.append(f"{name} is not a regular file")
                 continue
             try:
                 with fixture_file(inbox, name) as handle:
@@ -1523,7 +1526,10 @@ def drive_command(args):
         words += ["--udid", device["udid"]]
     if "--session" not in words and words[0] not in ("help", "devices"):
         words += ["--session", "lab"]
-    return subprocess.call([agent_device_binary(), *words], env=env)
+    if words[0] in ("help", "devices"):
+        return subprocess.call([agent_device_binary(), *words], env=env)
+    with device_lock(args, device):  # it can tap, type and relaunch apps: never under a running test
+        return subprocess.call([agent_device_binary(), *words], env=env)
 
 
 # MARK: - Tests

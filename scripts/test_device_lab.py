@@ -552,6 +552,11 @@ class FixtureFileTests(unittest.TestCase):
         (inbox / "big.bin").unlink()
         self.assertEqual(lab.verify_transfers(lab.expected_transfers(photo))["problems"],
                          ["copies of big.bin in the inbox: expected 1, found 0 intact"])
+        (inbox / "big.bin").write_bytes(b"source")
+        (inbox / "IMG_0001.HEIC").unlink()
+        (inbox / "IMG_0002.HEIC").symlink_to(self.root / "missing")
+        self.assertEqual(lab.verify_transfers(lab.expected_transfers(photo))["problems"],
+                         ["IMG_0002.HEIC is not a regular file", "photos in the inbox: expected 1, found 0 intact"])
 
     def test_the_manifest_is_never_read_through_a_link(self):
         (self.server / "files").mkdir(parents=True)
@@ -703,6 +708,26 @@ class StartAndRunTests(unittest.TestCase):
                 start.reset_mock()
                 self.assertEqual(lab.running_fixture()["port"], 22370)
                 start.assert_not_called()
+
+    def test_driving_a_device_waits_for_no_run_using_it(self):
+        device = {"udid": "TEST", "name": "Test iPhone"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "resolve_device", return_value=device), \
+                patch.object(lab, "run", return_value=subprocess.CompletedProcess([], 0, "enabled", "")), \
+                patch.object(lab, "agent_device_binary", return_value="/usr/bin/true"), \
+                patch.object(lab.subprocess, "call", return_value=0) as call, \
+                patch.object(lab, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = iter(range(0, 10_000, 5)).__next__
+            clock.sleep = lambda seconds: None
+            Args = type("Args", (), {"device": None})
+            tap, listing = Args(), Args()
+            tap.words, listing.words = ["--", "press", "@e3"], ["devices"]
+            with lab.exclusive("device-TEST"):
+                with self.assertRaisesRegex(lab.LabError, "in use"):
+                    lab.drive_command(tap)
+                self.assertEqual(lab.drive_command(listing), 0, "listing devices changes nothing")
+            call.assert_called_once()
+            self.assertEqual(lab.drive_command(tap), 0)
 
     def test_evidence_folders_started_in_the_same_second_are_separate(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "LOGS", Path(directory)):
