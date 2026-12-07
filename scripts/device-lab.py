@@ -111,16 +111,27 @@ def run(command, timeout=120, check=True, cwd=None, env=None, capture=True, inpu
     return result
 
 
+STOP_GRACE = 30  # seconds between asking a timed-out command to stop and killing it
+
+
 def stream(command, log, timeout, on_line=None, cwd=None, env=None):
-    """Run a long command in its own process group, teeing to a log; kill the group on timeout."""
+    """Run a long command in its own process group, teeing to a log; on timeout, stop the group and kill it if it
+    has not gone STOP_GRACE seconds later, whether or not its output has closed."""
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w") as out:
         process = subprocess.Popen(command, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, start_new_session=True, bufsize=1)
-        def stop():
+        def signal_group(number):
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGTERM)
+                os.killpg(process.pid, number)
+        killer = threading.Timer(STOP_GRACE, signal_group, (signal.SIGKILL,))
+        killer.daemon = True
+
+        def stop():
+            signal_group(signal.SIGTERM)
+            killer.start()
         timer = threading.Timer(timeout, stop)
+        timer.daemon = True
         timer.start()
         try:
             for line in process.stdout:
@@ -131,6 +142,7 @@ def stream(command, log, timeout, on_line=None, cwd=None, env=None):
             return process.wait(), not timer.is_alive()
         finally:
             timer.cancel()
+            killer.cancel()
             if process.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
@@ -224,9 +236,16 @@ def readiness(device):
 
 def evidence_dir(label):
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = LOGS / f"{stamp}-{re.sub(r'[^A-Za-z0-9.-]+', '-', label)}"
-    path.mkdir(parents=True, exist_ok=False)
-    return path
+    base = LOGS / f"{stamp}-{re.sub(r'[^A-Za-z0-9.-]+', '-', label)}"
+    LOGS.mkdir(parents=True, exist_ok=True)
+    for attempt in range(1, 1000):
+        path = base if attempt == 1 else base.with_name(f"{base.name}-{attempt}")
+        try:
+            path.mkdir()  # atomic: runs starting in the same second get their own folders
+            return path
+        except FileExistsError:
+            continue
+    raise LabError(f"no free evidence folder for {base}")
 
 
 @contextlib.contextmanager
@@ -501,8 +520,8 @@ NO_FOLLOW_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 def regular_file(path, folder=None):
     try:
         return stat.S_ISREG(os.stat(path, dir_fd=folder, follow_symlinks=False).st_mode)
-    except FileNotFoundError:
-        return False
+    except (FileNotFoundError, PermissionError):
+        return False  # a folder a client made unreadable counts as missing, and is rebuilt
 
 
 @contextlib.contextmanager
@@ -605,7 +624,17 @@ MaxStartups 50
     return path
 
 
+# What the fixture's long-lived processes inherit. An agent's session variables and tokens stay out: the daemons
+# outlive the agent, and agent tooling that ends its own processes by those variables would end the fixture too.
+DAEMON_ENVIRONMENT = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE")
+
+
+def daemon_environment(**extra):
+    return {**{name: os.environ[name] for name in DAEMON_ENVIRONMENT if name in os.environ}, **extra}
+
+
 def spawn(command, log, env=None):
+    env = env if env is not None else daemon_environment()
     with open(log, "a") as out:
         process = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                    start_new_session=True, env=env, close_fds=True)
@@ -698,7 +727,7 @@ def start_fixture(server, args):
     configs = {"main": sshd_config(server, "main", port + 100, keys, only, sftp),
                "one-channel": sshd_config(server, "one-channel", port + 102, keys, only + "MaxSessions 1\n", sftp),
                "control": sshd_config(server, "control", port + 103, f"{server}/control_keys", "DisableForwarding yes\n")}
-    env = dict(os.environ, TZ="")  # UTC: macOS otherwise reloads zoneinfo for every listed entry
+    env = daemon_environment(TZ="")  # UTC: macOS otherwise reloads zoneinfo for every listed entry
     state = {"address": address, "port": port, "one_channel_port": port + 2, "control_port": port + 3, "pids": {}, "starts": {},
              "user": os.environ.get("USER"), "root": str(files / "device"), "search_root": str(files / "search"),
              "reader_root": str(files / "reader"), "host_key": (server / "host_ed25519.pub").read_text().strip(),
@@ -1203,8 +1232,21 @@ def processes_for(device, bundle):
     return [p["processIdentifier"] for p in found if (p.get("executable") or "").startswith(prefix + "/")]
 
 
+def device_lock(args, device):
+    """Held by every command that changes the device, so none of them alters a device a run is using. They refuse
+    after a moment rather than queueing behind a long run."""
+    return exclusive(f"device-{device['udid']}", wait=getattr(args, "wait_lock", 0))
+
+
 def app_command(args):
     device = resolve_device(args.device)
+    if args.action == "state":
+        return app_actions(args, device)
+    with device_lock(args, device):
+        return app_actions(args, device)
+
+
+def app_actions(args, device):
     bundle = app_bundle(args)
     if args.action == "launch":
         command = ["device", "process", "launch", "--device", device["udid"], "--terminate-existing"]
@@ -1281,11 +1323,16 @@ def restore_look(device):
 
 def look_command(args):
     device = resolve_device(args.device)
-    if args.restore:
-        print("Restored the saved settings." if restore_look(device) else "Nothing to restore: no saved settings.")
-        return 0
     if args.show:
         print(json.dumps(appearance(device), indent=2))
+        return 0
+    with device_lock(args, device):
+        return look_changes(args, device)
+
+
+def look_changes(args, device):
+    if args.restore:
+        print("Restored the saved settings." if restore_look(device) else "Nothing to restore: no saved settings.")
         return 0
     settings = {}
     for preset in args.preset:
@@ -1303,14 +1350,16 @@ def look_command(args):
 
 def voiceover_command(args):
     device = resolve_device(args.device)
-    apply_look(device, {"voiceover": args.state})
+    with device_lock(args, device):
+        apply_look(device, {"voiceover": args.state})
     print(f"VoiceOver {args.state}. Restore with `look --restore`.")
     return 0
 
 
 def rotate_command(args):
     device = resolve_device(args.device)
-    devicectl("device", "orientation", "set", "--device", device["udid"], args.orientation)
+    with device_lock(args, device):
+        devicectl("device", "orientation", "set", "--device", device["udid"], args.orientation)
     print(f"Orientation {args.orientation}.")
     return 0
 
@@ -1347,8 +1396,9 @@ def pull_command(args):
 
 def push_command(args):
     device = resolve_device(args.device)
-    devicectl("device", "copy", "to", "--device", device["udid"], "--domain-type", "appDataContainer",
-              "--domain-identifier", app_bundle(args), "--source", args.source, "--destination", args.path, timeout=600)
+    with device_lock(args, device):
+        devicectl("device", "copy", "to", "--device", device["udid"], "--domain-type", "appDataContainer",
+                  "--domain-identifier", app_bundle(args), "--source", args.source, "--destination", args.path, timeout=600)
     print(f"Copied {args.source} to {app_bundle(args)}:{args.path}")
     return 0
 

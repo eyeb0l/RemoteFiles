@@ -611,6 +611,67 @@ class StartAndRunTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in server.iterdir() if p.name.startswith("files")), ["files"])
             self.assertEqual(outside.stat().st_mode & 0o777, 0o500, "a link's target is never opened up")
 
+    def test_an_unreadable_fixture_is_rebuilt_on_an_ordinary_start(self):
+        def write(root, seed=2026):
+            root.mkdir(parents=True)
+            (root / "manifest.sha256").write_text("new\n")
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "write_fixture", write), patch.object(lab, "spawn", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            server = Path(directory) / "server"
+            (server / "files").mkdir(parents=True)
+            (server / "files/manifest.sha256").write_text("old\n")
+            (server / "files").chmod(0)
+            args = type("Args", (), {"address": "127.0.0.1", "port": 22360, "fresh": False})()
+            with self.assertRaises(KeyboardInterrupt, msg="reached the daemons"):
+                lab.start_fixture(server, args)
+            self.assertEqual((server / "files/manifest.sha256").read_text(), "new\n")
+
+    def test_device_changes_refuse_while_a_run_holds_the_device(self):
+        device = {"udid": "TEST", "name": "Test iPhone"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "resolve_device", return_value=device), \
+                patch.object(lab, "devicectl", side_effect=AssertionError("changed a device in use")), \
+                patch.object(lab, "apply_look", side_effect=AssertionError("changed a device in use")), \
+                patch.object(lab, "restore_look", side_effect=AssertionError("changed a device in use")), \
+                patch.object(lab, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = iter(range(0, 10_000, 5)).__next__  # the 3-second grace passes at once
+            clock.sleep = lambda seconds: None
+            Args = type("Args", (), {"device": None, "production": False, "demo": False})
+            with lab.exclusive("device-TEST"):
+                for command, extra in [(lab.look_command, {"restore": True, "show": False}),
+                                       (lab.voiceover_command, {"state": "on"}),
+                                       (lab.rotate_command, {"orientation": "landscapeLeft"}),
+                                       (lab.push_command, {"source": "a", "path": "b"}),
+                                       (lab.app_command, {"action": "terminate"})]:
+                    args = Args()
+                    args.__dict__.update(extra)
+                    with self.assertRaisesRegex(lab.LabError, "in use", msg=command.__name__):
+                        command(args)
+
+    def test_evidence_folders_started_in_the_same_second_are_separate(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "LOGS", Path(directory)):
+            first, second = lab.evidence_dir("test-ui"), lab.evidence_dir("test-ui")
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.is_dir() and second.is_dir())
+
+    def test_a_command_ignoring_sigterm_is_killed_after_its_timeout(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "STOP_GRACE", 0.5):
+            begun = time.monotonic()
+            code, timed_out = lab.stream(["/bin/sh", "-c", "trap '' TERM; echo ready; sleep 30"], Path(directory) / "log", 0.5)
+            self.assertTrue(timed_out)
+            self.assertNotEqual(code, 0)
+            self.assertLess(time.monotonic() - begun, 10)
+
+    def test_fixture_daemons_do_not_inherit_an_agents_session(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "agent", "SOME_TOKEN": "secret", "PATH": "/usr/bin:/bin"}):
+            log = Path(directory) / "env.log"
+            lab.spawn(["/usr/bin/env"], log).wait()
+            names = {line.split("=", 1)[0] for line in log.read_text().splitlines()}
+        self.assertIn("PATH", names)
+        self.assertFalse(names & {"CLAUDE_CODE_SESSION_ID", "SOME_TOKEN"})
+
     def test_a_lock_probed_for_an_instant_is_not_in_use(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):
             (Path(directory) / "locks").mkdir()

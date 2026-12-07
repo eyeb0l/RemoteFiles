@@ -83,7 +83,12 @@ under `sandbox-exec` with a profile that denies reading file contents and writin
 account; sshd itself cannot run inside the sandbox. File names and sizes elsewhere can still be looked up one
 known path at a time, but not listed or read. A client can make links inside the fixture, so the lab's own
 writes, deletions and reads there go through folder descriptors that never follow one. `server stop` also ends
-SFTP sessions still open, which sshd would otherwise keep serving. Stop the fixture when the session ends.
+SFTP sessions still open, which sshd would otherwise keep serving. The fixture's processes start with a minimal
+environment, without the agent's session variables or tokens. Stop the fixture when the session ends.
+
+If the fixture disappears without `server stop`, `doctor` says which of its processes went. The proxy logs a
+SIGTERM or SIGHUP before it exits, so a proxy log without that line means the process was killed outright.
+`server start` brings the fixture back.
 
 ## What still needs a person
 
