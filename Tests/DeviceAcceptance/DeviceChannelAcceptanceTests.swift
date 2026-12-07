@@ -13,13 +13,16 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
     private struct Environment {
         let host: String, port: Int, oneChannelPort: Int, controlPort: Int, user: String
         let root: String, searchRoot: String, clientKey: String, controlKey: String, hostKey: String, manifest: String
+        /// The server search helper needs Linux procfs. A macOS fixture (scripts/device-lab.py) sets DEVICE_SERVER_HELPER=0,
+        /// and the search is then expected to run, and be cancelled, over plain SFTP.
+        let serverHelper: Bool
         static func load() throws -> Environment {
             let env = ProcessInfo.processInfo.environment
             func value(_ name: String) throws -> String { try XCTUnwrap(env["DEVICE_" + name], "Set TEST_RUNNER_DEVICE_\(name)") }
             return try Environment(host: value("HOST"), port: XCTUnwrap(Int(value("PORT"))), oneChannelPort: XCTUnwrap(Int(value("ONE_CHANNEL_PORT"))),
                                    controlPort: XCTUnwrap(Int(value("CONTROL_PORT"))), user: value("USER"), root: value("ROOT"),
                                    searchRoot: value("SEARCH_ROOT"), clientKey: value("CLIENT_KEY"), controlKey: value("CONTROL_KEY"),
-                                   hostKey: value("HOST_KEY"), manifest: value("MANIFEST"))
+                                   hostKey: value("HOST_KEY"), manifest: value("MANIFEST"), serverHelper: env["DEVICE_SERVER_HELPER"] != "0")
         }
     }
 
@@ -79,13 +82,19 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
         XCTAssertTrue(pins.isEmpty, "A cancelled save publishes no partial copy")
 
         try await fault(environment.port, "clear")
+        let readsBefore = await service.metrics().readRequests
         let search = Task { [environment] in
             for try await _ in RemoteFolderSearch.contents(matching: "needle", below: environment!.searchRoot + "/large", profile: profile,
                                                             service: service, includeHidden: false) { }
             try Task.checkCancellation()
         }
         while await service.metrics().serverSearchAttempts == 0 { try await Task.sleep(for: .milliseconds(5)) }
-        try await Task.sleep(for: .milliseconds(150))
+        if environment.serverHelper {
+            try await Task.sleep(for: .milliseconds(150))
+        } else {
+            // No helper: cancel once the SFTP content walk is reading files, not while it is still deciding.
+            try await waitUntilAsync { await service.metrics().readRequests > readsBefore }
+        }
         cancelled = .now
         search.cancel()
         let searchResult = await search.result
@@ -102,7 +111,11 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
         let metrics = await service.metrics()
         print("DEVICE_CANCEL download=\(downloadEnded) save=\(saveEnded) search=\(searchEnded) helper=\(metrics.serverSearchOperations) connections=\(metrics.connections)")
         for ended in [downloadEnded, saveEnded, searchEnded] { XCTAssertLessThan(ended, .seconds(3)) }
-        XCTAssertGreaterThanOrEqual(metrics.serverSearchOperations, 1, "The helper still runs after a cancelled search")
+        if environment.serverHelper {
+            XCTAssertGreaterThanOrEqual(metrics.serverSearchOperations, 1, "The helper still runs after a cancelled search")
+        } else {
+            XCTAssertEqual(metrics.serverSearchOperations, 0, "This fixture was declared to have no search helper")
+        }
         XCTAssertEqual(metrics.connections, 1)
     }
 

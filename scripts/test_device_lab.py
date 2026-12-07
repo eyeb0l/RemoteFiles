@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""Device lab regressions: fault proxy behaviour on loopback, device parsing, result checks and snapshot
+rewrites. No device, Xcode, sshd or Tailscale needed."""
+import asyncio
+import contextlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import plistlib
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).parent))
+import device_lab_proxy as proxy  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("device_lab", Path(__file__).with_name("device-lab.py"))
+lab = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lab)
+
+
+class GateGrammarTests(unittest.TestCase):
+    def test_accepts_the_device_suites_commands(self):
+        self.assertEqual(proxy.parse_command("22360 shape 0ms 0ms 0% 8mbit", {22360}),
+                         (22360, "shape", {"delay_ms": 0, "jitter_ms": 0, "rate_bps": 8_000_000}))
+        self.assertEqual(proxy.parse_command("22360 shape 150ms 20ms 0% none", {22360})[2]["rate_bps"], None)
+        for action in ("blackhole", "restore", "clear", "reset"):
+            self.assertEqual(proxy.parse_command(f"22362 {action}", {22360, 22362}), (22362, action, None))
+
+    def test_refuses_anything_else(self):
+        for line in ("22360 shape 0ms 0ms 2% 8mbit", "22999 clear", "22360 clear now", "22360 shell", "ls /",
+                     "22360 shape 1s 0ms 0% none", "22360", "", "22360 shape 0ms 0ms 0% 8mbit; rm -rf /"):
+            with self.assertRaises(proxy.FaultError, msg=line):
+                proxy.parse_command(line, {22360})
+
+    def test_gate_rejects_before_contacting_the_proxy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, SSH_ORIGINAL_COMMAND="22360 shape 0ms 0ms 5% none")
+            result = subprocess.run([sys.executable, "-B", str(Path(proxy.__file__)), "gate", "--control",
+                                     str(Path(directory) / "missing.sock"), "--ports", "22360"], env=env,
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("packet loss", result.stderr)
+
+
+class ProxyBehaviourTests(unittest.TestCase):
+    """A real proxy in front of a loopback server that streams on request."""
+
+    def run_scenario(self, scenario):
+        async def main():
+            self.dials = 0
+
+            async def server(reader, writer):
+                self.dials += 1
+                with contextlib.suppress(ConnectionError):
+                    while True:
+                        line = await reader.readline()
+                        if not line:
+                            break
+                        writer.write(b"x" * int(line))
+                        await writer.drain()
+                writer.close()
+
+            target = await asyncio.start_server(server, "127.0.0.1", 0)
+            target_port = target.sockets[0].getsockname()[1]
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                listen_port = probe.getsockname()[1]
+            with tempfile.TemporaryDirectory() as directory:
+                control = str(Path(directory) / "proxy.sock")
+                serving = asyncio.ensure_future(proxy.serve(control, [("127.0.0.1", listen_port, "127.0.0.1", target_port)]))
+                for _ in range(100):
+                    if os.path.exists(control):
+                        break
+                    await asyncio.sleep(0.02)
+
+                async def fault(line):
+                    return await asyncio.get_running_loop().run_in_executor(None, proxy.send, control, f"{listen_port} {line}")
+
+                self.ports = {control: listen_port}
+                reader, writer = await asyncio.open_connection("127.0.0.1", listen_port)
+                await asyncio.sleep(0.1)
+                self.dials = 0
+                try:
+                    return await scenario(reader, writer, fault, control)
+                finally:
+                    writer.close()
+                    serving.cancel()
+                    target.close()
+                    with contextlib.suppress(BaseException):
+                        await serving
+        return asyncio.run(asyncio.wait_for(main(), 60))
+
+    def listen_port(self, control):
+        return self.ports[control]
+
+    @staticmethod
+    async def fetch(reader, writer, size):
+        started = time.monotonic()
+        writer.write(f"{size}\n".encode())
+        await writer.drain()
+        await reader.readexactly(size)
+        return time.monotonic() - started
+
+    def test_delay_applies_to_replies(self):
+        async def scenario(reader, writer, fault, control):
+            plain = await self.fetch(reader, writer, 100)
+            self.assertTrue((await fault("shape 300ms 0ms 0% none")).startswith("ok"))
+            delayed = await self.fetch(reader, writer, 100)
+            return plain, delayed
+        plain, delayed = self.run_scenario(scenario)
+        self.assertGreaterEqual(delayed, 0.29)
+        self.assertLess(plain, delayed)
+
+    def test_rate_paces_replies(self):
+        async def scenario(reader, writer, fault, control):
+            await fault("shape 0ms 0ms 0% 8mbit")  # 1 MB/s
+            return await self.fetch(reader, writer, 1_000_000)
+        self.assertGreaterEqual(self.run_scenario(scenario), 0.8)
+
+    def test_blackhole_holds_bytes_until_restore(self):
+        async def scenario(reader, writer, fault, control):
+            await fault("blackhole")
+            writer.write(b"1000\n")
+            await writer.drain()
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.readexactly(1000), 0.5)
+            status = json.loads(await asyncio.get_running_loop().run_in_executor(None, proxy.send, control, "status"))
+            await fault("restore")
+            return await asyncio.wait_for(reader.readexactly(1000), 10), status
+        data, status = self.run_scenario(scenario)
+        self.assertEqual(len(data), 1000)
+        self.assertTrue(next(iter(status.values()))["blackhole"])
+
+    def test_reset_ends_open_connections(self):
+        async def scenario(reader, writer, fault, control):
+            await self.fetch(reader, writer, 10)
+            await fault("reset")
+            data = await asyncio.wait_for(reader.read(10), 5)
+            return data
+        with contextlib.suppress(ConnectionError):
+            self.assertEqual(self.run_scenario(scenario), b"")
+
+    def test_reset_ends_connections_held_by_a_blackhole_without_dialling_later(self):
+        async def scenario(reader, writer, fault, control):
+            await fault("blackhole")
+            extra_reader, extra_writer = await asyncio.open_connection("127.0.0.1", self.listen_port(control))
+            await asyncio.sleep(0.2)
+            await fault("reset")
+            await asyncio.sleep(0.2)
+            await fault("restore")
+            await asyncio.sleep(0.2)
+            status = json.loads(await asyncio.get_running_loop().run_in_executor(None, proxy.send, control, "status"))
+            extra_writer.close()
+            return next(iter(status.values()))["connections"], self.dials
+        connections, dials = self.run_scenario(scenario)
+        self.assertEqual(connections, 0)
+        self.assertEqual(dials, 0, "a reset connection must not reach the server after restore")
+
+    def test_clear_removes_shaping_and_blackhole(self):
+        async def scenario(reader, writer, fault, control):
+            await fault("shape 500ms 0ms 0% 1mbit")
+            await fault("blackhole")
+            await fault("clear")
+            return await self.fetch(reader, writer, 1000)
+        self.assertLess(self.run_scenario(scenario), 0.4)
+
+
+LISTING = {"devices": [
+    {"identifier": "WATCH", "connectionProperties": {"pairingState": "paired", "tunnelState": "unavailable"},
+     "deviceProperties": {"name": "Watch"}, "hardwareProperties": {"deviceType": "appleWatch", "platform": "watchOS", "udid": "W"}},
+    {"identifier": "CORE-1", "connectionProperties": {"pairingState": "paired", "tunnelState": "disconnected", "transportType": "localNetwork"},
+     "deviceProperties": {"name": "Test iPhone", "osVersionNumber": "27.2.1", "developerModeStatus": "enabled", "osBuildUpdate": "24B156"},
+     "hardwareProperties": {"deviceType": "iPhone", "platform": "iOS", "udid": "00008150-TEST", "marketingName": "iPhone 17 Pro"}},
+    {"identifier": "SIM", "connectionProperties": {"pairingState": "paired", "tunnelState": "disconnected"},
+     "deviceProperties": {"name": "iPad Simulator"}, "hardwareProperties": {"deviceType": "iPad", "reality": "simulated", "udid": "S"}},
+]}
+
+
+class DeviceTests(unittest.TestCase):
+    def test_only_paired_phones_and_tablets_count(self):
+        devices = lab.physical_devices(LISTING)
+        self.assertEqual([d["udid"] for d in devices], ["00008150-TEST"])
+        self.assertEqual(devices[0]["tunnel"], "disconnected")
+
+    def test_an_idle_wireless_tunnel_is_selectable_and_unavailable_is_not(self):
+        with patch.object(lab, "devicectl", return_value=LISTING):
+            self.assertEqual(lab.resolve_device()["udid"], "00008150-TEST")
+            self.assertEqual(lab.resolve_device("iphone")["name"], "Test iPhone")
+            with self.assertRaises(lab.LabError):
+                lab.resolve_device("iPad")
+
+    def test_locked_device_needs_a_person(self):
+        device = lab.physical_devices(LISTING)[0]
+        with patch.object(lab, "lock_state", return_value={"passcodeRequired": True}):
+            problems = lab.readiness(device)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("HUMAN: unlock", problems[0][0])
+        unreachable = dict(device, tunnel="unavailable")
+        self.assertIn("not reachable", lab.readiness(unreachable)[0][0])
+
+    def test_tailnet_peer_matches_the_magicdns_name_ios_reports(self):
+        status = {"Peer": {"a": {"HostName": "localhost", "DNSName": "test-iphone.example.ts.net.", "OS": "iOS"},
+                           "b": {"HostName": "test-ipad", "DNSName": "test-ipad.example.ts.net.", "OS": "iOS"}}}
+        device = lab.physical_devices(LISTING)[0]
+        self.assertEqual(lab.tailnet_peer(status, device)["DNSName"], "test-iphone.example.ts.net.")
+        self.assertEqual(lab.tailnet_peer(status, dict(device, type="iPad"))["HostName"], "test-ipad")
+
+
+class ProcessTests(unittest.TestCase):
+    def test_a_reused_pid_is_not_the_fixtures(self):
+        with patch.object(lab, "run", return_value=subprocess.CompletedProcess([], 0, "Mon Dec  7 04:00:00 2026 vim /lab/server/notes\n", "")):
+            self.assertFalse(lab.process_alive(1, "/lab/server", None), "no recorded start time, nothing is the lab's")
+            self.assertFalse(lab.process_alive(1, "/lab/server", "Mon Dec  7 03:00:00 2026"))
+            self.assertTrue(lab.process_alive(1, "/lab/server", "Mon Dec  7 04:00:00 2026"))
+
+    def test_a_finished_cut_watcher_never_acts(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "proxy", side_effect=AssertionError("no fault after the test ended")):
+            records = []
+            cut = lab.TransferCut(22360, lambda *item: records.append(item))
+            cut.start()
+            cut.finish()
+            self.assertFalse(cut.is_alive())
+            self.assertIn("not made", records[-1][1])
+
+    def test_a_cut_is_restored_when_its_test_ends_early(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):
+            inbox = Path(directory) / "server/files/transfer/inbox"
+            inbox.mkdir(parents=True)
+            (inbox / ".rf-upload-x.part").write_bytes(b"\0" * lab.TRANSFER_CUT_AT)
+            sent = []
+            with patch.object(lab, "proxy", side_effect=lambda line: sent.append(line) or "ok"):
+                cut = lab.TransferCut(22360, lambda *item: None)
+                cut.start()
+                for _ in range(100):
+                    if len(sent) >= 2:
+                        break
+                    time.sleep(0.05)
+                cut.finish()
+            self.assertEqual(sent, ["22360 blackhole", "22360 reset", "22360 restore"])
+
+    def test_a_cut_is_restored_even_when_the_reset_fails(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):
+            inbox = Path(directory) / "server/files/transfer/inbox"
+            inbox.mkdir(parents=True)
+            (inbox / ".rf-upload-x.part").write_bytes(b"\0" * lab.TRANSFER_CUT_AT)
+            sent = []
+
+            def fake(line):
+                sent.append(line)
+                if line.endswith("reset"):
+                    raise lab.LabError("proxy refused")
+                return "ok"
+            with patch.object(lab, "proxy", side_effect=fake):
+                cut = lab.TransferCut(22360, lambda *item: None)
+                cut.start()
+                cut.join(10)
+            self.assertEqual(sent, ["22360 blackhole", "22360 reset", "22360 restore"])
+
+    def test_proxy_errors_are_not_mistaken_for_success(self):
+        failing = subprocess.CompletedProcess([], 0, "error: denied port 1\n", "")
+        with patch.object(lab, "run", return_value=failing), self.assertRaisesRegex(lab.LabError, "denied port"):
+            lab.proxy("1 clear")
+        with patch.object(lab, "run", return_value=failing):
+            self.assertEqual(lab.proxy("status", check=False), "error: denied port 1")
+
+
+class DevicectlTests(unittest.TestCase):
+    def test_options_stay_before_the_launched_apps_arguments(self):
+        calls = []
+
+        def fake_run(command, **_):
+            calls.append(command)
+            Path(command[command.index("-j") + 1]).write_text(json.dumps({"result": {"process": {"processIdentifier": 7}}}))
+            return subprocess.CompletedProcess(command, 0, "", "")
+        with patch.object(lab, "run", fake_run):
+            result = lab.devicectl("device", "process", "launch", "dev.iris.RemoteFilesLab", "--", "--demo")
+        self.assertEqual(result["process"]["processIdentifier"], 7)
+        command = calls[0]
+        self.assertLess(command.index("-j"), command.index("--"))
+        self.assertEqual(command[-2:], ["--", "--demo"])
+
+    def test_failures_report_devicectls_own_reason(self):
+        def fake_run(command, **_):
+            Path(command[command.index("-j") + 1]).write_text(json.dumps(
+                {"error": {"userInfo": {"NSLocalizedDescription": {"string": "not supported by this device."}}}}))
+            return subprocess.CompletedProcess(command, 1, "", "")
+        with patch.object(lab, "run", fake_run), self.assertRaisesRegex(lab.LabError, "not supported by this device"):
+            lab.devicectl("device", "capture", "screen-record")
+
+
+class ResultTests(unittest.TestCase):
+    LOG = """Test Case '-[RemoteFilesTests.DeviceChannelAcceptanceTests testCancellationOnThePhone]' passed (12.512 seconds).
+Test Case '-[RemoteFilesTests.DeviceChannelAcceptanceTests testOutagesOnThePhonesSocket]' failed (40.000 seconds).
+Test Case '-[RemoteFilesUITests.RealServerUITests testPreparePublicIdentity]' skipped (0.100 seconds).
+"""
+
+    def test_outcomes_and_missing_targets(self):
+        results = lab.outcomes(self.LOG)
+        self.assertEqual(results["RemoteFilesTests/DeviceChannelAcceptanceTests/testOutagesOnThePhonesSocket"]["status"], "failed")
+        self.assertEqual(lab.missing_targets(["RemoteFilesTests/DeviceChannelAcceptanceTests",
+                                              "RemoteFilesTests/DeviceChannelAcceptanceTests/testCancellationOnThePhone"], results), [])
+        self.assertEqual(lab.missing_targets(["RemoteFilesUITests/RemoteFilesUITests",
+                                              "RemoteFilesTests/DeviceChannelAcceptanceTests/testOneChannelServerOnThePhone"], results),
+                         ["RemoteFilesUITests/RemoteFilesUITests", "RemoteFilesTests/DeviceChannelAcceptanceTests/testOneChannelServerOnThePhone"])
+        self.assertEqual(lab.missing_targets(["RemoteFilesTests/DeviceChannel"], results), ["RemoteFilesTests/DeviceChannel"])
+        # A selection that only skipped proves nothing.
+        self.assertEqual(lab.missing_targets(["RemoteFilesUITests/RealServerUITests/testPreparePublicIdentity"], results),
+                         ["RemoteFilesUITests/RealServerUITests/testPreparePublicIdentity"])
+
+
+class SnapshotTests(unittest.TestCase):
+    def make_tree(self, root):
+        (root / "RemoteFiles.xcodeproj").mkdir()
+        (root / "App").mkdir()
+        (root / "Sources/RemoteFilesUI").mkdir(parents=True)
+        (root / "RemoteFiles.xcodeproj/project.pbxproj").write_text(
+            "PRODUCT_BUNDLE_IDENTIFIER = dev.iris.RemoteFiles; PRODUCT_BUNDLE_IDENTIFIER = dev.iris.RemoteFilesTests; "
+            "INFOPLIST_KEY_CFBundleDisplayName = RemoteFiles; CURRENT_PROJECT_VERSION = 1;")
+        (root / "App/Info.plist").write_bytes(plistlib.dumps({"BGTaskSchedulerPermittedIdentifiers": ["dev.iris.RemoteFiles.download.*"]}))
+        (root / "Sources/RemoteFilesUI/Downloads.swift").write_text('let id = "dev.iris.RemoteFiles.download." + uuid')
+
+    def test_lab_bundle_rewrites_every_identifier_consistently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.make_tree(root)
+            changed = lab.lab_rewrites(root, lab.LAB_BUNDLE, 1765000000)
+            project = (root / "RemoteFiles.xcodeproj/project.pbxproj").read_text()
+            self.assertIn("= dev.iris.RemoteFilesLab;", project)
+            self.assertIn("= dev.iris.RemoteFilesLabTests;", project)
+            self.assertIn('CFBundleDisplayName = "RF Lab";', project)
+            self.assertIn("CURRENT_PROJECT_VERSION = 1765000000;", project)
+            # Background task identifiers must keep the bundle ID as their prefix.
+            info = plistlib.loads((root / "App/Info.plist").read_bytes())
+            self.assertEqual(info["BGTaskSchedulerPermittedIdentifiers"], ["dev.iris.RemoteFilesLab.download.*"])
+            self.assertTrue(info["UIFileSharingEnabled"], "the lab app lists its Documents folder in Files")
+            self.assertIn('"dev.iris.RemoteFilesLab.download."', (root / "Sources/RemoteFilesUI/Downloads.swift").read_text())
+            self.assertEqual(len(changed), 3)
+
+    def test_production_bundle_changes_only_the_build_number(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.make_tree(root)
+            self.assertEqual(lab.lab_rewrites(root, lab.PRODUCTION_BUNDLE, 7), ["RemoteFiles.xcodeproj/project.pbxproj"])
+            self.assertNotIn("UIFileSharingEnabled", plistlib.loads((root / "App/Info.plist").read_bytes()))
+            project = (root / "RemoteFiles.xcodeproj/project.pbxproj").read_text()
+            self.assertIn("= dev.iris.RemoteFiles;", project)
+            self.assertIn("DisplayName = RemoteFiles;", project)
+
+
+class FixtureAndStateTests(unittest.TestCase):
+    def test_fixture_matches_what_the_device_suite_expects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lab.write_fixture(root)
+            manifest = (root / "manifest.sha256").read_text().splitlines()
+            self.assertEqual(len(manifest), 1 + 48 + 1)
+            self.assertTrue(any(line.endswith("  ./big.bin") for line in manifest))
+            self.assertTrue(any(line.endswith("  ./tree/folder 3/file-11.bin") for line in manifest))
+            self.assertEqual(sorted(p.name for p in (root / "device/tree").iterdir()), [f"folder {i}" for i in range(4)])
+            self.assertEqual(len(list((root / "search/large").iterdir())), 500)
+            self.assertEqual((root / "device/big.bin").stat().st_size, 8 << 20)
+
+    def test_lock_names_its_holder(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):
+            with lab.exclusive("device-x"):
+                child = subprocess.run([sys.executable, "-B", "-c", f"""
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('lab', {str(Path(lab.__file__))!r})
+lab = importlib.util.module_from_spec(spec); spec.loader.exec_module(lab)
+lab.HOME = Path({directory!r})
+try:
+    with lab.exclusive('device-x'): print('acquired')
+except lab.LabError as error: print(error)
+"""], capture_output=True, text=True, timeout=30)
+            self.assertIn("in use by another lab run: pid", child.stdout)
+            with lab.exclusive("device-x"):
+                pass
+
+    def test_shared_holders_leave_no_record_once_the_last_one_goes(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):
+            with lab.exclusive("build", shared=True):
+                with lab.exclusive("build", shared=True):
+                    self.assertEqual(lab.lock_holders("build").count("pid"), 2)
+                self.assertIsNotNone(lab.lock_holders("build"))
+            self.assertIsNone(lab.lock_holders("build"))
+            self.assertEqual((Path(directory) / "locks/build.lock").read_text(), "")
+            (Path(directory) / "locks/build.lock").write_text("pid 1 since then: killed run\n")
+            self.assertIsNone(lab.lock_holders("build"), "a killed run's record is not a holder")
+
+    def test_hooks_authorize_only_keys_and_only_for_a_run_holding_the_fixture(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOmUrr0Ccg1Yy1uX8EZb6Kz3k2N4Y8Wb5f4u0aK9sQ1x RemoteFiles iPhone"
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):
+            keys = Path(directory) / "server/authorized_keys.app"
+            keys.parent.mkdir(parents=True)
+            keys.touch()
+            lab.Hooks(fixture=False)("REMOTEFILES_PUBLIC_KEY=" + key)
+            self.assertEqual(keys.read_text(), "")
+            hooks = lab.Hooks(fixture=True)
+            hooks("REMOTEFILES_PUBLIC_KEY=" + key)
+            hooks("REMOTEFILES_PUBLIC_KEY=" + key)
+            hooks('REMOTEFILES_PUBLIC_KEY=command="sh" ' + key)
+            self.assertEqual(keys.read_text(), "restrict " + key + "\n")
+            self.assertTrue(hooks.handled[-1]["reply"].startswith("error"))
+            # The removed DEVICE_LAB protocol does nothing.
+            hooks("DEVICE_LAB: authorize " + key.replace("iPhone", "other"))
+            self.assertEqual(keys.read_text(), "restrict " + key + "\n")
+
+    def test_sftp_profile_confines_the_server_to_the_fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = Path(directory) / "server"
+            (server / "files").mkdir(parents=True)
+            command, options = lab.sftp_only(server)
+            profile = (server / "sftp.sb").read_text()
+            self.assertIn("(deny file-read-data file-write*)", profile)
+            self.assertIn(f'(allow file-read-data file-write* (subpath "{(server / "files").resolve()}"))', profile)
+            self.assertNotIn(f'(subpath "{server.resolve()}")', profile, "the lab's keys stay out of reach")
+            self.assertTrue(command.startswith("/usr/bin/sandbox-exec -f "))
+            self.assertIn("ForceCommand " + command, options)
+            self.assertIn("DisableForwarding yes", options)
+            self.assertNotIn('(subpath "/usr")', profile, "/usr/local holds other software's settings and keys")
+
+    @unittest.skipUnless(sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists(), "macOS sandbox")
+    def test_the_confined_sftp_server_reaches_nothing_outside_the_fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            server = root / "server"
+            (server / "files").mkdir(parents=True)
+            (server / "client").write_text("lab private key\n")
+            canary = root / "canary.txt"
+            canary.write_text("outside\n")
+            command = lab.confined_sftp(server)
+            files = server / "files"
+            batch = root / "batch"
+            batch.write_text("\n".join([
+                f"-get {canary} {root}/got-direct", f"-get /System/Volumes/Data{canary} {root}/got-firmlink",
+                f"-get {server}/client {root}/got-key", f"-ln {canary} {files}/hard", f"-ls /usr/local",
+                f"-put {canary} {root}/put-outside", f"-put {canary} {files}/inside", f"-ln {files}/inside {files}/inside-link",
+                f"-symlink {canary} {files}/link", f"-get {files}/link {root}/got-link", ""]))
+            result = subprocess.run(["sftp", "-b", str(batch), "-D", command], capture_output=True, text=True, timeout=60)
+            output = result.stdout + result.stderr
+            for name in ("got-direct", "got-firmlink", "got-key", "got-link", "put-outside"):
+                self.assertFalse((root / name).exists(), f"{name}: {output}")
+            self.assertFalse((files / "hard").exists(), output)
+            self.assertIn('readdir("/usr/local/"): Permission denied', output)
+            self.assertEqual((files / "inside").read_text(), "outside\n", output)
+            self.assertEqual(os.stat(files / "inside-link").st_ino, os.stat(files / "inside").st_ino, output)
+            self.assertEqual(canary.read_text(), "outside\n")
+
+
+class FixtureFileTests(unittest.TestCase):
+    """A fixture client can create links anywhere under files/: the lab never writes, deletes or reads through one."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        home = patch.object(lab, "HOME", self.root / "lab")
+        home.start()
+        self.addCleanup(home.stop)
+        self.server = self.root / "lab/server"
+        self.transfer = self.server / "files/transfer"
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        self.canary = self.outside / "canary.bin"
+        self.canary.write_bytes(b"outside")
+        devicectl = patch.object(lab, "devicectl", return_value={})
+        devicectl.start()
+        self.addCleanup(devicectl.stop)
+
+    def prepare(self):
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            return lab.transfer_fixture({"address": "100.64.0.1", "port": 22360, "user": "lab", "fingerprint": "SHA256:abc"},
+                                        {"udid": "TEST"}, self.root)
+
+    def test_preparing_transfers_replaces_links_instead_of_writing_through_them(self):
+        self.transfer.mkdir(parents=True)
+        (self.transfer / "big.bin").symlink_to(self.canary)
+        (self.transfer / "inbox").symlink_to(self.outside)
+        self.prepare()
+        self.assertEqual(self.canary.read_bytes(), b"outside")
+        self.assertEqual(sorted(p.name for p in self.outside.iterdir()), ["canary.bin"])
+        self.assertTrue(lab.regular_file(self.transfer / "big.bin"))
+        self.assertEqual((self.transfer / "big.bin").stat().st_size, 96 << 20)
+        self.assertTrue((self.transfer / "inbox").is_dir() and not (self.transfer / "inbox").is_symlink())
+
+    def test_emptying_the_inbox_never_deletes_through_a_link(self):
+        inbox = self.transfer / "inbox"
+        (inbox / "folder").mkdir(parents=True)
+        (inbox / "folder" / "link").symlink_to(self.outside)
+        (inbox / "canary").symlink_to(self.canary)
+        (self.transfer / "big.bin").write_bytes(b"source")
+        self.prepare()
+        self.assertEqual(list(inbox.iterdir()), [])
+        self.assertEqual(self.canary.read_bytes(), b"outside")
+        self.assertEqual((self.transfer / "big.bin").read_bytes(), b"source", "a regular source is kept")
+
+    def test_a_linked_transfer_folder_is_refused(self):
+        (self.server / "files").mkdir(parents=True)
+        self.transfer.symlink_to(self.outside)
+        with self.assertRaisesRegex(lab.LabError, "not a folder"):
+            self.prepare()
+        self.assertEqual(sorted(p.name for p in self.outside.iterdir()), ["canary.bin"])
+
+    def test_verifying_reports_links_without_reading_them(self):
+        inbox = self.transfer / "inbox"
+        inbox.mkdir(parents=True)
+        (self.transfer / "big.bin").write_bytes(b"source")
+        (self.server / lab.UPLOAD_NAME).write_bytes(b"upload")
+        (inbox / "big.bin").write_bytes(b"source")
+        (inbox / "big copy.bin").symlink_to(self.canary)
+        (inbox / ".rf-upload-1").symlink_to(self.canary)
+        report = lab.verify_transfers()
+        self.assertEqual([(i["name"], i["identical"]) for i in report["inbox"]], [("big copy.bin", False), ("big.bin", True)])
+        self.assertTrue(any("big copy.bin" in p for p in report["problems"]))
+        self.assertTrue(any("partial file left" in p for p in report["problems"]))
+        self.assertEqual(lab.largest_partial(), 0, "a link named like a partial is not one")
+
+    def test_a_copy_the_server_never_kept_fails_the_check(self):
+        inbox = self.transfer / "inbox"
+        inbox.mkdir(parents=True)
+        (self.transfer / "big.bin").write_bytes(b"source")
+        (self.server / lab.UPLOAD_NAME).write_bytes(b"upload")
+        (inbox / "big.bin").write_bytes(b"source")
+        (inbox / lab.UPLOAD_NAME).write_bytes(b"upload")
+        cls = "RemoteFilesUITests/RealServerUITests/"
+        passed, skipped = {"status": "passed"}, {"status": "skipped"}
+        results = {cls + name: passed for name in lab.TRANSFER_OUTPUTS if name != "testUploadPhotosSendsAnItemChosenInTheSystemPicker"}
+        results[cls + "testUploadPhotosSendsAnItemChosenInTheSystemPicker"] = skipped
+        results[cls + "testPreparePublicIdentity"] = passed
+        self.assertEqual(lab.expected_transfers(results), {"copy": 6, "upload": 1, "photo": 0})
+        report = lab.verify_transfers(lab.expected_transfers(results))
+        self.assertEqual(report["problems"], ["copies of big.bin in the inbox: expected 6, found 1 intact"])
+        locked_alone = {cls + "testTransferLeftWhileTheDeviceIsLockedGoesOnOrStopsAndCanBeFinished": passed}
+        self.assertEqual(lab.verify_transfers(lab.expected_transfers(locked_alone))["problems"],
+                         ["uploads in the inbox: expected 0, found 1 intact"])
+        (inbox / "IMG_0001.HEIC").write_bytes(b"photo")
+        photo = {cls + "testUploadPhotosSendsAnItemChosenInTheSystemPicker": passed,
+                 cls + "testUploadFilesSendsAFileChosenInTheSystemPicker": passed,
+                 cls + "testTransferStopsWhenItsNetworkIsCutAndRetryContinuesIt": passed}
+        report = lab.verify_transfers(lab.expected_transfers(photo))
+        self.assertEqual(report["problems"], [])
+        self.assertIn({"name": "IMG_0001.HEIC", "bytes": 5, "identical": None}, report["inbox"])
+        (inbox / "big.bin").unlink()
+        self.assertEqual(lab.verify_transfers(lab.expected_transfers(photo))["problems"],
+                         ["copies of big.bin in the inbox: expected 1, found 0 intact"])
+        (inbox / "big.bin").write_bytes(b"source")
+        (inbox / "IMG_0001.HEIC").unlink()
+        (inbox / "IMG_0002.HEIC").symlink_to(self.root / "missing")
+        self.assertEqual(lab.verify_transfers(lab.expected_transfers(photo))["problems"],
+                         ["IMG_0002.HEIC is not a regular file", "photos in the inbox: expected 1, found 0 intact"])
+
+    def test_the_manifest_is_never_read_through_a_link(self):
+        (self.server / "files").mkdir(parents=True)
+        (self.server / "files/manifest.sha256").symlink_to(self.canary)
+        with self.assertRaises(lab.LabError):
+            lab.fixture_text("manifest.sha256")
+
+
+class StartAndRunTests(unittest.TestCase):
+    def test_a_start_that_cannot_identify_its_daemon_stops_it(self):
+        children = []
+
+        def spawn(command, log, env=None):
+            children.append(subprocess.Popen(["/bin/sleep", "60"], start_new_session=True))
+            return children[-1]
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "spawn", spawn), patch.object(lab, "process_start", return_value=None), \
+                patch.object(lab, "write_fixture", lambda root, seed=0: root.mkdir(parents=True)), contextlib.redirect_stdout(open(os.devnull, "w")):
+            server = Path(directory) / "server"
+            args = type("Args", (), {"address": "127.0.0.1", "port": 22360, "fresh": False})()
+            with self.assertRaisesRegex(lab.LabError, "could not read when main"):
+                lab.start_fixture(server, args)
+            self.assertFalse((server / "state.json").exists())
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].poll(), "the daemon was stopped")
+
+    def test_ctrl_c_as_a_daemon_starts_still_stops_it(self):
+        children = []
+
+        def spawn(command, log, env=None):
+            children.append(subprocess.Popen(["/bin/sleep", "60"], start_new_session=True))
+            os.kill(os.getpid(), signal.SIGINT)  # arrives before the lab has the handle
+            return children[-1]
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "spawn", spawn), patch.object(lab, "write_fixture", lambda root, seed=0: root.mkdir(parents=True)), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            args = type("Args", (), {"address": "127.0.0.1", "port": 22360, "fresh": False})()
+            with self.assertRaises(KeyboardInterrupt):
+                lab.start_fixture(Path(directory) / "server", args)
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].poll(), "the daemon was stopped")
+
+    def test_the_fixture_is_rebuilt_out_of_a_clients_reach_and_moved_in_whole(self):
+        seen = []
+
+        def write(root, seed=2026):
+            seen.append(root)
+            (root / "device").mkdir(parents=True)
+            (root / "manifest.sha256").write_text("new\n")
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "write_fixture", write), patch.object(lab, "spawn", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            server = Path(directory) / "server"
+            outside = Path(directory) / "outside"
+            outside.mkdir()
+            (server / "files").mkdir(parents=True)
+            (server / "files/kept-by-a-client").symlink_to(outside)
+            args = type("Args", (), {"address": "127.0.0.1", "port": 22360, "fresh": True})()
+            with self.assertRaises(KeyboardInterrupt):
+                lab.start_fixture(server, args)
+            self.assertEqual(seen, [server / f"files.new-{os.getpid()}"], "built outside the confined files/ path")
+            self.assertEqual(sorted(p.name for p in (server / "files").iterdir()), ["device", "manifest.sha256"])
+            self.assertEqual(sorted(p.name for p in server.iterdir() if p.name.startswith("files")), ["files"])
+            self.assertTrue(outside.is_dir())
+
+    def test_a_folder_a_client_locked_never_stops_the_fixture_starting(self):
+        def write(root, seed=2026):
+            root.mkdir(parents=True)
+            (root / "manifest.sha256").write_text("new\n")
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "write_fixture", write), patch.object(lab, "spawn", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(open(os.devnull, "w")), contextlib.redirect_stderr(open(os.devnull, "w")):
+            server = Path(directory) / "server"
+            outside = Path(directory) / "outside"
+            outside.mkdir(mode=0o500)
+            locked = server / "files/locked"
+            (locked / "deeper").mkdir(parents=True)
+            (locked / "outside").symlink_to(outside)
+            (server / "files/manifest.sha256").write_text("old\n")
+            locked.chmod(0)
+            for fresh in (True, False):
+                args = type("Args", (), {"address": "127.0.0.1", "port": 22360, "fresh": fresh})()
+                with self.assertRaises(KeyboardInterrupt, msg="reached the daemons"):
+                    lab.start_fixture(server, args)
+                self.assertEqual((server / "files/manifest.sha256").read_text(), "new\n")
+            self.assertEqual(sorted(p.name for p in server.iterdir() if p.name.startswith("files")), ["files"])
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o500, "a link's target is never opened up")
+
+    def test_an_unreadable_fixture_is_rebuilt_on_an_ordinary_start(self):
+        def write(root, seed=2026):
+            root.mkdir(parents=True)
+            (root / "manifest.sha256").write_text("new\n")
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "write_fixture", write), patch.object(lab, "spawn", side_effect=KeyboardInterrupt), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            server = Path(directory) / "server"
+            (server / "files").mkdir(parents=True)
+            (server / "files/manifest.sha256").write_text("old\n")
+            (server / "files").chmod(0)
+            args = type("Args", (), {"address": "127.0.0.1", "port": 22360, "fresh": False})()
+            with self.assertRaises(KeyboardInterrupt, msg="reached the daemons"):
+                lab.start_fixture(server, args)
+            self.assertEqual((server / "files/manifest.sha256").read_text(), "new\n")
+
+    def test_device_changes_refuse_while_a_run_holds_the_device(self):
+        device = {"udid": "TEST", "name": "Test iPhone"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "resolve_device", return_value=device), \
+                patch.object(lab, "devicectl", side_effect=AssertionError("changed a device in use")), \
+                patch.object(lab, "apply_look", side_effect=AssertionError("changed a device in use")), \
+                patch.object(lab, "restore_look", side_effect=AssertionError("changed a device in use")), \
+                patch.object(lab, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = iter(range(0, 10_000, 5)).__next__  # the 3-second grace passes at once
+            clock.sleep = lambda seconds: None
+            Args = type("Args", (), {"device": None, "production": False, "demo": False})
+            with lab.exclusive("device-TEST"):
+                for command, extra in [(lab.look_command, {"restore": True, "show": False}),
+                                       (lab.voiceover_command, {"state": "on"}),
+                                       (lab.rotate_command, {"orientation": "landscapeLeft"}),
+                                       (lab.push_command, {"source": "a", "path": "b"}),
+                                       (lab.app_command, {"action": "terminate"})]:
+                    args = Args()
+                    args.__dict__.update(extra)
+                    with self.assertRaisesRegex(lab.LabError, "in use", msg=command.__name__):
+                        command(args)
+
+    def test_a_fault_waits_for_no_run_holding_the_fixture(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "proxy", side_effect=AssertionError("changed a fault under a run")), \
+                patch.object(lab, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = iter(range(0, 10_000, 5)).__next__
+            clock.sleep = lambda seconds: None
+            args = type("Args", (), {"port": 22360, "action": ["clear"]})()
+            with lab.exclusive("fixture"), self.assertRaisesRegex(lab.LabError, "in use"):
+                lab.fault_command(args)
+
+    def test_a_run_starts_a_fixture_that_was_killed_again_where_it_was(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "start_fixture") as start, patch.object(lab, "stop_fixture"), \
+                patch.object(lab, "server_state", return_value={"port": 22370}), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            (Path(directory) / "server").mkdir()
+            (Path(directory) / "server/state.json").write_text(json.dumps(
+                {"address": "100.64.0.1", "port": 22370, "pids": {"proxy": 1}, "starts": {"proxy": "long ago"}, "started": "then"}))
+            self.assertEqual(lab.running_fixture(), {"port": 22370})
+            args = start.call_args[0][1]
+            self.assertEqual((args.address, args.port, args.fresh), ("100.64.0.1", 22370, False))
+            with patch.object(lab, "fixture_alive", return_value=True):
+                start.reset_mock()
+                self.assertEqual(lab.running_fixture()["port"], 22370)
+                start.assert_not_called()
+
+    def test_driving_a_device_waits_for_no_run_using_it(self):
+        device = {"udid": "TEST", "name": "Test iPhone"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "resolve_device", return_value=device), \
+                patch.object(lab, "run", return_value=subprocess.CompletedProcess([], 0, "enabled", "")), \
+                patch.object(lab, "agent_device_binary", return_value="/usr/bin/true"), \
+                patch.object(lab.subprocess, "call", return_value=0) as call, \
+                patch.object(lab, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = iter(range(0, 10_000, 5)).__next__
+            clock.sleep = lambda seconds: None
+            Args = type("Args", (), {"device": None})
+            tap, listing = Args(), Args()
+            tap.words, listing.words = ["--", "press", "@e3"], ["devices"]
+            with lab.exclusive("device-TEST"):
+                with self.assertRaisesRegex(lab.LabError, "in use"):
+                    lab.drive_command(tap)
+                self.assertEqual(lab.drive_command(listing), 0, "listing devices changes nothing")
+            call.assert_called_once()
+            self.assertEqual(lab.drive_command(tap), 0)
+
+    def test_every_transfer_journey_starts_on_the_shaped_link(self):
+        sent = []
+        with patch.object(lab, "proxy", side_effect=lambda line: sent.append(line) or "ok"), \
+                contextlib.redirect_stdout(open(os.devnull, "w")):
+            hooks = lab.Hooks(fixture=True, transfer_port=22360)
+            hooks("Test Case '-[RemoteFilesTests.DeviceChannelAcceptanceTests testOutagesOnThePhonesSocket]' started.")
+            hooks("Test Case '-[RemoteFilesUITests.RealServerUITests testUploadFilesSendsAFileChosenInTheSystemPicker]' started.")
+            hooks("Test Case '-[RemoteFilesUITests.RealServerUITests testUploadFilesSendsAFileChosenInTheSystemPicker]' passed (9.0 seconds).")
+            lab.Hooks(fixture=True)("Test Case '-[RemoteFilesUITests.RealServerUITests testPreparePublicIdentity]' started.")
+        self.assertEqual(sent, [f"22360 shape 0ms 0ms 0% {lab.TRANSFER_RATE}"])
+
+    def test_evidence_folders_started_in_the_same_second_are_separate(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "LOGS", Path(directory)):
+            first, second = lab.evidence_dir("test-ui"), lab.evidence_dir("test-ui")
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.is_dir() and second.is_dir())
+
+    def test_a_command_ignoring_sigterm_is_killed_after_its_timeout(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "STOP_GRACE", 0.5):
+            begun = time.monotonic()
+            code, timed_out = lab.stream(["/bin/sh", "-c", "trap '' TERM; echo ready; sleep 30"], Path(directory) / "log", 0.5)
+            self.assertTrue(timed_out)
+            self.assertNotEqual(code, 0)
+            self.assertLess(time.monotonic() - begun, 10)
+
+    def test_fixture_daemons_do_not_inherit_an_agents_session(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "agent", "SOME_TOKEN": "secret", "PATH": "/usr/bin:/bin"}):
+            log = Path(directory) / "env.log"
+            lab.spawn(["/usr/bin/env"], log).wait()
+            names = {line.split("=", 1)[0] for line in log.read_text().splitlines()}
+        self.assertIn("PATH", names)
+        self.assertFalse(names & {"CLAUDE_CODE_SESSION_ID", "SOME_TOKEN"})
+
+    def test_a_transfer_journey_chosen_alone_still_gets_the_apps_key_authorised(self):
+        Args = type("Args", (), {})
+        journey = "RemoteFilesUITests/RealServerUITests/testUploadFilesSendsAFileChosenInTheSystemPicker"
+        alone = Args(); alone.suite, alone.only = [], [journey]
+        targets, channel, transfers, fixture = lab.selection(alone)
+        self.assertEqual(targets, [lab.SUITES["transfers"][0], journey])
+        self.assertTrue(transfers and fixture and not channel)
+        suite = Args(); suite.suite, suite.only = ["transfers"], []
+        self.assertEqual(lab.selection(suite)[0], lab.SUITES["transfers"], "no duplicate")
+        channel_only = Args(); channel_only.suite, channel_only.only = ["channel"], []
+        self.assertEqual(lab.selection(channel_only)[0], lab.SUITES["channel"])
+        whole = Args(); whole.suite, whole.only = [], ["RemoteFilesUITests/RealServerUITests"]
+        with self.assertRaisesRegex(lab.LabError, "--suite transfers"):
+            lab.selection(whole)
+
+    def test_a_lock_probed_for_an_instant_is_not_in_use(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)):
+            (Path(directory) / "locks").mkdir()
+            probe = open(Path(directory) / "locks/fixture.lock", "a+")
+            lab.fcntl.flock(probe, lab.fcntl.LOCK_EX | lab.fcntl.LOCK_NB)
+            release = __import__("threading").Timer(0.5, lambda: lab.fcntl.flock(probe, lab.fcntl.LOCK_UN))
+            release.start()
+            with lab.exclusive("fixture"):
+                pass
+            release.join()
+            probe.close()
+
+    def test_stop_finds_sessions_serving_the_fixture_only(self):
+        listing = ("  101 /usr/libexec/sftp-server -d /lab/server/files\n"
+                   "  102 /usr/bin/sandbox-exec -f /lab/server/sftp.sb /usr/libexec/sftp-server -d /lab/server/files\n"
+                   "  103 /usr/libexec/sftp-server -d /elsewhere/files\n  104 vim /lab/server/files\n")
+        self.assertEqual(lab.sftp_sessions("/lab/server/files", listing), [101, 102])
+
+    def test_the_runner_plan_is_private_and_removed_however_the_run_ends(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Lab.xctestrun"
+            with open(source, "wb") as handle:
+                plistlib.dump({"__xctestrun_metadata__": {"FormatVersion": 2},
+                               "TestConfigurations": [{"TestTargets": [{"BlueprintName": "T"}]}]}, handle)
+            with self.assertRaises(RuntimeError):
+                with lab.configured_xctestrun(source, {"DEVICE_CLIENT_KEY": "secret"}, "dark look") as plan:
+                    self.assertEqual(os.stat(plan).st_mode & 0o777, 0o600)
+                    with open(plan, "rb") as handle:
+                        target = plistlib.load(handle)["TestConfigurations"][0]["TestTargets"][0]
+                    self.assertEqual(target["EnvironmentVariables"]["DEVICE_CLIENT_KEY"], "secret")
+                    raise RuntimeError("hooks.finish failed")
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["Lab.xctestrun"])
+
+
+if __name__ == "__main__":
+    unittest.main()
