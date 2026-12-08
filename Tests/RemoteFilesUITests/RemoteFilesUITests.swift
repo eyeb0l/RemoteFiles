@@ -2259,29 +2259,45 @@ final class FileManagementUITests: XCTestCase {
     }
 
     /// In the iPad workspace, full screen closes the library and folder columns and brings them back.
+    /// In the workspace (a landscape iPad) full screen closes the library and folder columns and leaving
+    /// brings both back. Where the reader is pushed over its folder (an iPhone) leaving keeps the way back.
     func testFullScreenGivesTheReaderTheWholeWorkspace() throws {
-        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "The three-column workspace is the iPad's")
-        XCUIDevice.shared.orientation = .landscapeLeft
-        defer { XCUIDevice.shared.orientation = .portrait }
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        if isPad { XCUIDevice.shared.orientation = .landscapeLeft }
+        defer { if isPad { XCUIDevice.shared.orientation = .portrait } }
         let app = launch()
         let file = row("Example.swift", in: app)
         let library = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         file.tap()
         XCTAssertTrue(app.buttons["reader-edit"].waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertTrue(file.isHittable, "the folder is beside the reader: " + app.debugDescription)
-        XCTAssertTrue(library.isHittable, "and so is the library: " + app.debugDescription)
+        let usesWorkspace = app.otherElements["workspace-reader"].firstMatch.exists
+        if isPad { XCTAssertTrue(usesWorkspace, "A landscape iPad shows the split workspace") }
+        if usesWorkspace {
+            XCTAssertTrue(file.isHittable, "the folder is beside the reader: " + app.debugDescription)
+            XCTAssertTrue(library.isHittable, "and so is the library: " + app.debugDescription)
+        }
         app.buttons["Document actions"].tap()
         let enter = app.buttons["reader-full-screen"]
         XCTAssertTrue(enter.waitForExistence(timeout: 5), app.debugDescription); enter.tap()
+        XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
         let gone = expectation(for: NSPredicate(format: "exists == false OR hittable == false"), evaluatedWith: file)
         wait(for: [gone], timeout: 5)
         XCTAssertFalse(library.exists && library.isHittable, app.debugDescription)
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Full-screen reader on iPad"; capture.lifetime = .keepAlways; add(capture)
+        if !usesWorkspace {
+            XCTAssertFalse(app.navigationBars.buttons["Projects"].exists, "no way back shows in full screen: " + app.debugDescription)
+        }
+        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Full-screen reader"; capture.lifetime = .keepAlways; add(capture)
         app.buttons["reader-exit-full-screen"].tap()
-        let back = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
-        let libraryBack = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: library)
-        wait(for: [back, libraryBack], timeout: 5)
-        XCTAssertTrue(app.buttons["reader-edit"].exists, app.debugDescription)
+        XCTAssertTrue(app.buttons["reader-edit"].waitForExistence(timeout: 5), app.debugDescription)
+        if usesWorkspace {
+            let back = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
+            let libraryBack = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: library)
+            wait(for: [back, libraryBack], timeout: 5)
+        } else {
+            app.navigationBars.buttons["Projects"].tap()
+            let folder = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
+            wait(for: [folder], timeout: 5)
+        }
     }
 
     func testSelectingSeveralItemsDeletesThemTogetherAfterAsking() throws {
