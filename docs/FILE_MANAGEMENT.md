@@ -76,6 +76,9 @@ The editor covers the window, so nothing else in the app can take the place of u
 
 Lines always wrap, and there is no line-number gutter.
 
+<a id="full-screen-editing"></a>
+**Full screen** (the arrows beside Find, or ⌃⌘F) hides the editor's bar and the status bar, leaving the text, the keyboard and two buttons at the top: **Save** (⌘S), greyed out while there is nothing to save, and **Exit Full Screen**. Cancel and Close are in the bar, so leave full screen to close. The editor opens full screen when its reader was, and they leave it together; see [full screen in the reader](READER.md#full-screen).
+
 ### What saving keeps
 
 - **Bytes you didn't change.** A UTF-8 byte order mark is put back. A file whose every line ends in CR LF is edited with plain line feeds and saved with CR LF; one that mixes endings is edited exactly as it is. Saving without typing gives the server the same bytes.

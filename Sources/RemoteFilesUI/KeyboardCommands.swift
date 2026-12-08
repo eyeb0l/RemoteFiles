@@ -23,11 +23,16 @@ struct ReaderCommandActions: Equatable {
     var closeFind: (() -> Void)?
     /// Opens the text on screen in the editor.
     var edit: (() -> Void)?
+    /// Shows only the text, or brings the bars back.
+    var toggleFullScreen: (() -> Void)?
     var showsSource = false
+    var isFullScreen = false
+    /// What Escape does: closes Find if it is open, and otherwise leaves full screen.
+    var escape: (() -> Void)? { closeFind ?? (isFullScreen ? toggleFullScreen : nil) }
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.context == rhs.context && lhs.showsSource == rhs.showsSource
-            && available([lhs.refresh, lhs.find, lhs.findNext, lhs.findPrevious, lhs.headings, lhs.toggleSource, lhs.closeFind, lhs.edit])
-            == available([rhs.refresh, rhs.find, rhs.findNext, rhs.findPrevious, rhs.headings, rhs.toggleSource, rhs.closeFind, rhs.edit])
+        lhs.context == rhs.context && lhs.showsSource == rhs.showsSource && lhs.isFullScreen == rhs.isFullScreen
+            && available([lhs.refresh, lhs.find, lhs.findNext, lhs.findPrevious, lhs.headings, lhs.toggleSource, lhs.closeFind, lhs.edit, lhs.toggleFullScreen])
+            == available([rhs.refresh, rhs.find, rhs.findNext, rhs.findPrevious, rhs.headings, rhs.toggleSource, rhs.closeFind, rhs.edit, rhs.toggleFullScreen])
     }
 }
 
@@ -75,6 +80,8 @@ extension FocusedValues {
 extension FocusedValues {
     /// Set by sheets and full-screen covers a reader or folder presents itself.
     @Entry var keyboardCommandsCovered: Bool?
+    /// Published by the editor, which covers the reader and its commands.
+    @Entry var editorFullScreen: FullScreenCommand?
     @Entry var keyboardWindow: KeyboardWindowReference?
 }
 
@@ -91,9 +98,15 @@ public struct RemoteFilesCommands: Commands {
     @FocusedValue(\.navigationCommands) private var publishedNavigation
     @FocusedValue(\.keyboardCommandsCovered) private var covered
     @FocusedValue(\.keyboardWindow) private var window
+    @FocusedValue(\.editorFullScreen) private var editorFullScreen
     @ObservedObject private var keys = PlainKeyCommands.shared
     private var reader: ReaderCommandActions? {
         covered == true ? nil : keys.offlineFilesShows ? keys.frontmostOfflineReader : publishedReader
+    }
+    /// The reader's full screen, or the editor's in front of it.
+    private var fullScreen: FullScreenCommand? {
+        if let reader, let toggle = reader.toggleFullScreen { return FullScreenCommand(isOn: reader.isFullScreen, toggle: toggle) }
+        return editorFullScreen
     }
     private var folder: FolderCommandActions? { covered == true || keys.offlineFilesShows ? nil : publishedFolder }
     private var navigation: NavigationCommandActions? {
@@ -113,7 +126,8 @@ public struct RemoteFilesCommands: Commands {
         let _ = SystemFindRouter.shared.reader = reader
         // Escape, Up, Down and Return are UIKit key commands instead; see PlainKeyCommands.
         let _ = PlainKeyCommands.shared.folder = folder
-        let _ = PlainKeyCommands.shared.closeFind = reader?.closeFind
+        let _ = PlainKeyCommands.shared.closeFind = reader?.escape
+        let _ = PlainKeyCommands.shared.escape.title = reader?.closeFind == nil && reader?.isFullScreen == true ? "Exit Full Screen" : "Close Find"
         CommandGroup(after: .textEditing) {
             Button("Search Folder", systemImage: "folder.badge.questionmark") { folder?.search() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
@@ -127,6 +141,10 @@ public struct RemoteFilesCommands: Commands {
             Button(reader?.showsSource == true ? "Show Rendered" : "Show Source", systemImage: "chevron.left.forwardslash.chevron.right") { reader?.toggleSource?() }
                 .keyboardShortcut("u", modifiers: [.command, .option])
                 .disabled(reader?.toggleSource == nil)
+            Button(fullScreen?.isOn == true ? "Exit Full Screen" : "Enter Full Screen",
+                   systemImage: fullScreen?.isOn == true ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") { fullScreen?.toggle() }
+                .keyboardShortcut("f", modifiers: [.command, .control])
+                .disabled(fullScreen == nil)
             Button(folder?.showsHidden == true ? "Hide Hidden Files" : "Show Hidden Files", systemImage: "eye") { folder?.toggleHidden() }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
                 .disabled(folder == nil)

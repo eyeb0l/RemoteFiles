@@ -86,6 +86,20 @@ Lines wrap by default. Choose **Document actions → Wrap Lines** to turn wrappi
 
 Source uses a selectable native text viewport for both short and long documents. Highlighting is prepared off the main actor; plain text appears first. A file over 256 KiB, or with any line over 4,096 bytes (a minified script, an embedded image), stays plain: colouring a long line takes time that grows with the square of its length. The local token cache holds at most two documents within an estimated 2 MiB, and clears on disconnect, backgrounding or memory warning. No remote scripts are loaded for highlighting.
 
+### Full screen
+
+Choose **Document actions → Full Screen** (⌃⌘F) in a text file's reader to see only its text. The navigation and bottom bars, the status bar and the home indicator go, and on an iPad the library and folder columns close, so the reader has the whole window. Two small buttons stay at the top: **Edit**, where the file can be edited, and **Exit Full Screen**. On an iPhone they sit beside the camera housing, in the band the status bar used; in landscape and on an iPad they have a row of their own above the text. Neither covers the text. An iPad window keeps its status bar.
+
+Full screen ends with **Exit Full Screen**, ⌃⌘F or Escape (Escape closes an open Find first). The reader's keyboard shortcuts still work: ⌘F opens Find above the text, below the two buttons. Opening another file, or a file that turns out not to be text, brings the bars back; on an iPad the columns that were showing come back too.
+
+Editing from full screen opens the [editor](FILE_MANAGEMENT.md#full-screen-editing) full screen as well. The reader and its editor share the setting, so leaving full screen in one leaves it in both.
+
+| iPhone reader | iPhone editor | iPad reader |
+| --- | --- | --- |
+| <img src="screenshots/full-screen/iphone-reader.png" width="200" alt="Swift source filling an iPhone screen, with Edit and Exit Full Screen beside the camera housing"> | <img src="screenshots/full-screen/iphone-editor.png" width="200" alt="The editor full screen above the keyboard, with Save and Exit Full Screen beside the camera housing"> | <img src="screenshots/full-screen/ipad-reader.png" width="380" alt="Swift source across a landscape iPad window with no library or folder column, Edit and Exit Full Screen at the top right"> |
+
+*Bundled demo source on iPhone 18 Pro and iPad Pro 11-inch (M5) simulators, iOS 27.2.*
+
 ### Edit
 
 The pencil in a text file's toolbar opens it in the [editor](FILE_MANAGEMENT.md#editing-text-files), which saves back to the server and returns here showing what was saved. It is offered for whole text files on a live connection, not for offline copies.
