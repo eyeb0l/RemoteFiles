@@ -21,6 +21,21 @@ import SwiftUI
         XCTAssertNil(FolderKeyboardSelection.moved("a", by: 1, in: []))
     }
 
+    func testEscapeClosesFindFirstAndThenLeavesFullScreen() {
+        var did: [String] = []
+        var reader = ReaderCommandActions(context: "reader", closeFind: { did.append("find") },
+                                          toggleFullScreen: { did.append("full screen") })
+        reader.isFullScreen = true
+        reader.escape?()
+        reader.closeFind = nil
+        reader.escape?()
+        XCTAssertEqual(did, ["find", "full screen"])
+        reader.isFullScreen = false
+        XCTAssertNil(reader.escape, "with the bars showing and Find closed, Escape is left to the system")
+        XCTAssertNotEqual(reader, ReaderCommandActions(context: "reader", toggleFullScreen: {}, isFullScreen: true),
+                          "the menu's Enter and Exit Full Screen follow the reader")
+    }
+
     func testCommandsAreInstalledOnceWithPriority() {
         let keys = PlainKeyCommands(), root = UIViewController()
         keys.attach(root)

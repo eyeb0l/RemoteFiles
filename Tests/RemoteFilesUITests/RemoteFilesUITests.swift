@@ -2118,6 +2118,188 @@ final class FileManagementUITests: XCTestCase {
             .firstMatch.waitForExistence(timeout: 10), app.debugDescription)
     }
 
+    /// Opens the editor with whatever opens it, discarding unsaved changes an earlier run left.
+    private func waitForEditor(in app: XCUIApplication) -> XCUIElement {
+        let text = app.textViews["document-editor-text"], restore = app.alerts["Restore unsaved changes?"]
+        if !text.waitForExistence(timeout: 5), restore.exists { restore.buttons["Discard"].firstMatch.tap() }
+        XCTAssertTrue(text.waitForExistence(timeout: 10), app.debugDescription)
+        return text
+    }
+
+    /// Full Screen leaves only the text, in the reader and in the editor opened from it: the editor
+    /// keeps Save, and leaving full screen in one leaves it in both.
+    func testFullScreenShowsOnlyTheTextWhileReadingAndEditing() throws {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        let edit = app.buttons["reader-edit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 15), app.debugDescription)
+        app.buttons["Document actions"].tap()
+        let enter = app.buttons["reader-full-screen"]
+        XCTAssertTrue(enter.waitForExistence(timeout: 5), app.debugDescription); enter.tap()
+        let exit = app.buttons["reader-exit-full-screen"]
+        XCTAssertTrue(exit.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(edit.waitForNonExistence(timeout: 5), "the navigation bar goes: " + app.debugDescription)
+        XCTAssertFalse(app.buttons["Document actions"].exists)
+        XCTAssertFalse(app.buttons["Find in Document"].exists, "and so does the bottom bar")
+        XCTAssertTrue(app.textViews["Bounded source text"].firstMatch.exists, app.debugDescription)
+        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Full-screen reader"; capture.lifetime = .keepAlways; add(capture)
+
+        // Edit from full screen opens the editor full screen too, with Save beside Exit.
+        app.buttons["full-screen-edit"].tap()
+        let text = waitForEditor(in: app)
+        XCTAssertFalse(app.buttons["editor-close"].exists, app.debugDescription)
+        let save = app.buttons["full-screen-save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(save.isEnabled, "nothing to save before anything is typed")
+        text.tap()
+        text.typeText("// full screen ")
+        XCTAssertTrue(save.isEnabled)
+        let editing = XCTAttachment(screenshot: app.screenshot()); editing.name = "Full-screen editor"; editing.lifetime = .keepAlways; add(editing)
+        save.tap()
+        let saved = expectation(for: NSPredicate(format: "exists == true AND enabled == false"), evaluatedWith: save)
+        wait(for: [saved], timeout: 10)
+
+        let editorExit = app.buttons["editor-exit-full-screen"]
+        editorExit.tap()
+        XCTAssertTrue(app.buttons["editor-close"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Saved"].exists, app.debugDescription)
+        XCTAssertFalse(editorExit.exists)
+        app.buttons["editor-close"].tap()
+        XCTAssertTrue(text.waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(edit.waitForExistence(timeout: 5), "the reader left full screen with the editor: " + app.debugDescription)
+        XCTAssertFalse(exit.exists)
+        let source = app.textViews["Bounded source text"].firstMatch
+        let shown = expectation(for: NSPredicate(format: "value CONTAINS %@", "// full screen"), evaluatedWith: source)
+        wait(for: [shown], timeout: 10)
+    }
+
+    /// ⌃⌘F goes into and out of full screen in the reader and in the editor, and ⌘S still saves there.
+    func testControlCommandFTogglesFullScreenInTheReaderAndTheEditor() throws {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        let edit = app.buttons["reader-edit"], exit = app.buttons["reader-exit-full-screen"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 15), app.debugDescription)
+        // The first chord after launch can reach SpringBoard before the app has registered its own;
+        // ⌘R only refreshes the document.
+        app.typeKey("r", modifierFlags: .command)
+        app.typeKey("f", modifierFlags: [.command, .control])
+        XCTAssertTrue(exit.waitForExistence(timeout: 5), "⌃⌘F enters full screen: " + app.debugDescription)
+        XCTAssertTrue(edit.waitForNonExistence(timeout: 5), app.debugDescription)
+        // Find still opens, above the text, and leaves the full-screen controls reachable.
+        app.typeKey("f", modifierFlags: .command)
+        let query = app.descendants(matching: .any).matching(identifier: "reader-find-query").firstMatch
+        XCTAssertTrue(query.waitForExistence(timeout: 10), "⌘F opens Find in full screen: " + app.debugDescription)
+        XCTAssertTrue(exit.isHittable, app.debugDescription)
+        let finding = XCTAttachment(screenshot: app.screenshot()); finding.name = "Find in a full-screen reader"; finding.lifetime = .keepAlways; add(finding)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(query.waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(exit.exists, "closing Find stays in full screen")
+        app.typeKey("f", modifierFlags: [.command, .control])
+        XCTAssertTrue(edit.waitForExistence(timeout: 5), "⌃⌘F leaves it: " + app.debugDescription)
+        XCTAssertFalse(exit.exists)
+
+        app.typeKey("f", modifierFlags: [.command, .control])
+        XCTAssertTrue(exit.waitForExistence(timeout: 5), app.debugDescription)
+        app.typeKey("e", modifierFlags: [.command, .shift])
+        let text = waitForEditor(in: app)
+        let save = app.buttons["full-screen-save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5), "the editor opens full screen: " + app.debugDescription)
+        text.tap()
+        text.typeText("// keys ")
+        XCTAssertTrue(save.isEnabled)
+        app.typeKey("s", modifierFlags: .command)
+        let saved = expectation(for: NSPredicate(format: "exists == true AND enabled == false"), evaluatedWith: save)
+        wait(for: [saved], timeout: 10)
+        app.typeKey("f", modifierFlags: [.command, .control])
+        let editorExit = app.buttons["editor-exit-full-screen"]
+        XCTAssertTrue(app.buttons["editor-close"].waitForExistence(timeout: 5), "⌃⌘F leaves it in the editor: " + app.debugDescription)
+        XCTAssertFalse(editorExit.exists)
+        app.typeKey("f", modifierFlags: [.command, .control])
+        XCTAssertTrue(editorExit.waitForExistence(timeout: 5), "and goes back in: " + app.debugDescription)
+        XCTAssertFalse(app.buttons["editor-close"].exists)
+
+        // ⌘S saves in full screen with the keyboard put away, too.
+        text.tap()
+        text.typeText("// away ")
+        XCTAssertTrue(save.isEnabled)
+        let hide = app.buttons["Hide Keyboard"]
+        XCTAssertTrue(hide.waitForExistence(timeout: 5), app.debugDescription); hide.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), app.debugDescription)
+        app.typeKey("s", modifierFlags: .command)
+        wait(for: [expectation(for: NSPredicate(format: "exists == true AND enabled == false"), evaluatedWith: save)], timeout: 10)
+    }
+
+    /// Saving a text file empty keeps the editor full screen: the reader beneath shows an empty file,
+    /// which is still text.
+    func testSavingAFileEmptyInFullScreenStaysFullScreen() throws {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        let text = edit(in: app)
+        app.buttons["editor-full-screen"].tap()
+        let exit = app.buttons["editor-exit-full-screen"], save = app.buttons["full-screen-save"]
+        XCTAssertTrue(exit.waitForExistence(timeout: 5), app.debugDescription)
+        // Below the last line, so the caret is at the end; then delete every character.
+        text.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9)).tap()
+        let length = ((text.value as? String) ?? "").count
+        XCTAssertGreaterThan(length, 0)
+        text.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: length + 20))
+        XCTAssertTrue(save.isEnabled, app.debugDescription)
+        save.tap()
+        wait(for: [expectation(for: NSPredicate(format: "exists == true AND enabled == false"), evaluatedWith: save)], timeout: 10)
+        XCTAssertEqual((text.value as? String) ?? "", "", "the file was emptied")
+        // Give the reader beneath time to show what was saved.
+        XCTAssertFalse(app.buttons["editor-close"].waitForExistence(timeout: 3), "still full screen: " + app.debugDescription)
+        XCTAssertTrue(exit.exists, app.debugDescription)
+        exit.tap()
+        app.buttons["editor-close"].tap()
+        XCTAssertTrue(app.staticTexts["This file is empty"].waitForExistence(timeout: 10), app.debugDescription)
+        // The empty file is still text, so it can be read and edited full screen.
+        app.buttons["Document actions"].tap()
+        XCTAssertTrue(app.buttons["reader-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
+    }
+
+    /// In the iPad workspace, full screen closes the library and folder columns and brings them back.
+    /// In the workspace (a landscape iPad) full screen closes the library and folder columns and leaving
+    /// brings both back. Where the reader is pushed over its folder (an iPhone) leaving keeps the way back.
+    func testFullScreenGivesTheReaderTheWholeWorkspace() throws {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        if isPad { XCUIDevice.shared.orientation = .landscapeLeft }
+        defer { if isPad { XCUIDevice.shared.orientation = .portrait } }
+        let app = launch()
+        let file = row("Example.swift", in: app)
+        let library = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
+        file.tap()
+        XCTAssertTrue(app.buttons["reader-edit"].waitForExistence(timeout: 15), app.debugDescription)
+        let usesWorkspace = app.otherElements["workspace-reader"].firstMatch.exists
+        if isPad { XCTAssertTrue(usesWorkspace, "A landscape iPad shows the split workspace") }
+        if usesWorkspace {
+            XCTAssertTrue(file.isHittable, "the folder is beside the reader: " + app.debugDescription)
+            XCTAssertTrue(library.isHittable, "and so is the library: " + app.debugDescription)
+        }
+        app.buttons["Document actions"].tap()
+        let enter = app.buttons["reader-full-screen"]
+        XCTAssertTrue(enter.waitForExistence(timeout: 5), app.debugDescription); enter.tap()
+        XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
+        let gone = expectation(for: NSPredicate(format: "exists == false OR hittable == false"), evaluatedWith: file)
+        wait(for: [gone], timeout: 5)
+        XCTAssertFalse(library.exists && library.isHittable, app.debugDescription)
+        if !usesWorkspace {
+            XCTAssertFalse(app.navigationBars.buttons["Projects"].exists, "no way back shows in full screen: " + app.debugDescription)
+        }
+        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Full-screen reader"; capture.lifetime = .keepAlways; add(capture)
+        app.buttons["reader-exit-full-screen"].tap()
+        XCTAssertTrue(app.buttons["reader-edit"].waitForExistence(timeout: 5), app.debugDescription)
+        if usesWorkspace {
+            let back = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
+            let libraryBack = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: library)
+            wait(for: [back, libraryBack], timeout: 5)
+        } else {
+            app.navigationBars.buttons["Projects"].tap()
+            let folder = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
+            wait(for: [folder], timeout: 5)
+        }
+    }
+
     func testSelectingSeveralItemsDeletesThemTogetherAfterAsking() throws {
         let app = launch()
         choose("Select", for: "Empty", in: app)

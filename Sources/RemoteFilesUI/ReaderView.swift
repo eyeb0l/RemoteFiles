@@ -48,6 +48,8 @@ struct ReaderView: View {
     @State private var preparingEdit = false
     /// Changes typed earlier and never saved, waiting to be restored or discarded.
     @State private var recovery: EditRecovery?
+    /// Only the text shows, in the reader and in the editor opened from it.
+    @State private var fullScreen = false
     private struct EditRecovery: Identifiable {
         let id = UUID()
         let draft: EditorDraft
@@ -139,13 +141,21 @@ struct ReaderView: View {
         // The native bottom toolbar spans the split view's folder and reader columns.
         // In the workspace, keep the controls and their scroll edge inside the reader.
         .safeAreaBar(edge: .bottom, spacing: 0) {
-            if workspaceNavigate != nil, case .text = preview {
+            if workspaceNavigate != nil, !fullScreen, case .text = preview {
                 bottomBar.workspaceControls
             }
         }
         .contentStatus(progress: !loadsOwnContent && preview != nil && loading && !returning ? "Updating…" : nil,
                        failure: !loadsOwnContent && preview != nil ? error.map { "Previously loaded copy · \($0)" } : nil,
                        retry: { refreshID += 1 })
+        // Outside the Find and status bars, so that its controls stay above them.
+        .textFullScreen($fullScreen, identifier: "reader-exit-full-screen") {
+            if canEdit {
+                Button("Edit", systemImage: "square.and.pencil") { beginEditing() }
+                    .disabled(!model.canEditFiles || preparingEdit)
+                    .accessibilityIdentifier("full-screen-edit")
+            }
+        }
         .background(Color(uiColor: .systemBackground))
         .navigationTitle(RemotePath.displayName(entry.name))
         .navigationBarTitleDisplayMode(.inline)
@@ -162,6 +172,9 @@ struct ReaderView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
+                    if showsText {
+                        EnterFullScreenButton(isOn: $fullScreen).accessibilityIdentifier("reader-full-screen")
+                    }
                     Section {
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                         OfflinePinActions(model: model, profile: profile, entry: entry)
@@ -217,7 +230,7 @@ struct ReaderView: View {
             Button("OK", role: .cancel) { linkError = nil }
         } message: { Text(linkError ?? "") }
         .fullScreenCover(item: $editing) { document in
-            DocumentEditorView(model: model, profile: profile, entry: entry, document: document) { bytes, version in
+            DocumentEditorView(model: model, profile: profile, entry: entry, document: document, fullScreen: $fullScreen) { bytes, version in
                 Task { await showSaved(bytes, version: version) }
             }
         }
@@ -270,6 +283,9 @@ struct ReaderView: View {
             if !active { releaseInactiveContent(keepPreview: true); Task { await readingPosition.flush() } }
         }
         .onChange(of: model.sessionRevision) { _, _ in cancelLink() }
+        // Full screen is for reading text; anything else the file turns out to be gets the bars back.
+        .onChange(of: showsText) { _, text in if !text { fullScreen = false } }
+        .preference(key: ReaderFullScreenKey.self, value: fullScreen)
         .focusedSceneValue(\.readerCommands, isFrontmost ? commands : nil)
     }
     /// The workspace shows one reader; a stack has only its top route on screen. A library sheet
@@ -277,6 +293,13 @@ struct ReaderView: View {
     private var isFrontmost: Bool {
         guard model.sheet == nil else { return false }
         return workspaceNavigate != nil || model.routes.last == .file(profile.id, entry)
+    }
+    /// Text, or a text file saved empty: only text files reach the preview as empty.
+    private var showsText: Bool {
+        switch preview {
+        case .text, .empty: return true
+        default: return false
+        }
     }
     private var hasRenderedMode: Bool { [.markdown, .html, .svg].contains(DocumentPolicy.kind(filename: entry.name)) }
     private var findTitle: String { [.html, .svg].contains(DocumentPolicy.kind(filename: entry.name)) ? "Find in Source" : "Find in Document" }
@@ -297,6 +320,8 @@ struct ReaderView: View {
             if navigation.index?.headings.isEmpty == false { actions.headings = { headingsPresented = true } }
         }
         if hasRenderedMode { actions.toggleSource = { source.toggle() } }
+        if showsText || fullScreen { actions.toggleFullScreen = { withAnimation { fullScreen.toggle() } } }
+        actions.isFullScreen = fullScreen
         if canEdit, model.canEditFiles, !preparingEdit { actions.edit = { beginEditing() } }
         return actions
     }

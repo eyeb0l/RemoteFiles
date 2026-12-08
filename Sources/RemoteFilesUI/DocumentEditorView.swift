@@ -30,6 +30,8 @@ struct DocumentEditorView: View {
     let profile: ConnectionProfile
     let entry: RemoteEntry
     let document: EditorDocument
+    /// Only the text shows. Shared with the reader beneath, so that the two go in and out of it together.
+    @Binding var fullScreen: Bool
     /// Called after each save with the bytes now on the server, for the reader beneath to show.
     let onSaved: (Data, RemoteFileVersion?) -> Void
 
@@ -53,8 +55,9 @@ struct DocumentEditorView: View {
     }
 
     init(model: AppModel, profile: ConnectionProfile, entry: RemoteEntry, document: EditorDocument,
-         onSaved: @escaping (Data, RemoteFileVersion?) -> Void) {
+         fullScreen: Binding<Bool>, onSaved: @escaping (Data, RemoteFileVersion?) -> Void) {
         self.model = model; self.profile = profile; self.entry = entry; self.document = document; self.onSaved = onSaved
+        _fullScreen = fullScreen
         let session = DocumentEditorSession(filename: entry.name, text: document.recovered ?? document.text,
                                             saved: document.recovered == nil ? nil : document.text)
         session.opening = document.opening
@@ -67,6 +70,18 @@ struct DocumentEditorView: View {
             EditorTextArea(session: session)
                 .ignoresSafeArea(.container, edges: .bottom)
                 .contentStatus(progress: saving ? "Saving…" : nil, failure: failure.map { "Not saved · \($0)" }, retry: { save() })
+                .textFullScreen($fullScreen, identifier: "editor-exit-full-screen") {
+                    // The bar's Save and its Edited and Saved go with it, so Save stays here, greyed
+                    // out while there is nothing to save. Close is in the bar, after leaving full screen.
+                    if saving {
+                        ProgressView().accessibilityLabel("Saving").frame(width: 38, height: 38)
+                    } else {
+                        Button("Save", systemImage: "square.and.arrow.down") { save() }
+                            .keyboardShortcut("s", modifiers: .command)
+                            .disabled(!session.isDirty || !model.canEditFiles)
+                            .accessibilityIdentifier("full-screen-save")
+                    }
+                }
                 .background(Color(uiColor: .systemBackground))
                 .navigationTitle(RemotePath.displayName(entry.name))
                 .navigationSubtitle(subtitle)
@@ -84,6 +99,10 @@ struct DocumentEditorView: View {
                     }
                     // Find is here as well as on the keyboard's own bar and ⌘F, so that it can be reached
                     // with the keyboard put away.
+                    ToolbarItem(placement: .topBarTrailing) {
+                        EnterFullScreenButton(isOn: $fullScreen)
+                            .accessibilityIdentifier("editor-full-screen")
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Find", systemImage: "magnifyingglass") { session.view?.showFind() }
                             .accessibilityIdentifier("editor-find")
@@ -105,6 +124,9 @@ struct DocumentEditorView: View {
         .tint(RemoteFilesStyle.accent)
         .interactiveDismissDisabled()
         .coversKeyboardCommands()
+        .focusedSceneValue(\.editorFullScreen, FullScreenCommand(isOn: fullScreen) { [fullScreen = $fullScreen] in
+            withAnimation { fullScreen.wrappedValue.toggle() }
+        })
         .sensoryFeedback(.success, trigger: saves)
         // The alert leaving says nothing about which answer was given, and it may be told before the
         // button is: only Keep Editing gives up closing after the save.

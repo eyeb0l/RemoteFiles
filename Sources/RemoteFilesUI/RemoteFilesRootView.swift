@@ -343,6 +343,15 @@ private struct IPadWorkspace: View {
     @State private var collapsedAfterSelection = false
     /// The folder column is marking rows, and its leading edge is Select All's.
     @State private var selectingRows = false
+    /// The reader has its text full screen, so it has the window to itself.
+    @State private var readerFullScreen = false
+    /// The columns to show again when the reader leaves full screen.
+    @State private var columnsBeforeFullScreen: NavigationSplitViewVisibility?
+    /// Those columns, asked for again until the split view shows them: from the reader alone, the
+    /// first request can bring back only the folder.
+    @State private var restoringColumns: ColumnRestore?
+    private struct ColumnRestore: Equatable { let columns: NavigationSplitViewVisibility; let attempts: Int }
+    private struct ColumnRequest: Equatable { let visibility: NavigationSplitViewVisibility; let restore: ColumnRestore? }
     @State private var libraryRevealAttempts = 0
     @State private var libraryRevealRequest = 0
     private struct LibraryReveal: Equatable { let visibility: NavigationSplitViewVisibility; let request: Int }
@@ -365,6 +374,8 @@ private struct IPadWorkspace: View {
         if case .file = route, WorkspaceColumnFrames.overlaps(frames.folder, frames.reader) { collapse(to: .detailOnly) }
     }
     private func collapse(to columns: NavigationSplitViewVisibility) {
+        // A later choice than the columns full screen is still bringing back.
+        restoringColumns = nil
         collapsedAfterSelection = true
         visibility = columns
     }
@@ -409,18 +420,45 @@ private struct IPadWorkspace: View {
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames.folder = $0 }
         } detail: {
             NavigationStack {
-                if let file = model.workspaceFile {
-                    RouteDestination(model: model, route: file).id(file)
-                } else {
-                    ContentUnavailableView("Choose a file", systemImage: "doc.text", description: Text("It opens here, beside its folder."))
-                        .navigationTitle("")
+                // On the column's content rather than the reader, so that a reader going away reports it too.
+                Group {
+                    if let file = model.workspaceFile {
+                        RouteDestination(model: model, route: file).id(file)
+                    } else {
+                        ContentUnavailableView("Choose a file", systemImage: "doc.text", description: Text("It opens here, beside its folder."))
+                            .navigationTitle("")
+                    }
                 }
+                .onPreferenceChange(ReaderFullScreenKey.self) { [fullScreen = $readerFullScreen] in fullScreen.wrappedValue = $0 }
             }
             .environment(\.workspaceNavigation, { model.openInWorkspace($0) })
             .accessibilityElement(children: .contain).accessibilityIdentifier("workspace-reader")
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames.reader = $0 }
         }
         .navigationSplitViewStyle(.balanced)
+        // A reader that leaves, or a file that is no longer text, ends full screen through the same preference.
+        .onChange(of: readerFullScreen) { _, fullScreen in
+            if fullScreen {
+                restoringColumns = nil
+                columnsBeforeFullScreen = visibility
+                visibility = .detailOnly
+            } else if let columns = columnsBeforeFullScreen {
+                columnsBeforeFullScreen = nil
+                visibility = columns
+                restoringColumns = ColumnRestore(columns: columns, attempts: 2)
+            }
+        }
+        .task(id: ColumnRequest(visibility: visibility, restore: restoringColumns)) {
+            guard let restore = restoringColumns else { return }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, restoringColumns == restore else { return }
+            if visibility == restore.columns || restore.attempts == 0 {
+                restoringColumns = nil
+            } else {
+                restoringColumns = ColumnRestore(columns: restore.columns, attempts: restore.attempts - 1)
+                visibility = restore.columns
+            }
+        }
         // A narrow window collapses the library at launch, leaving only empty placeholders.
         // While there's no folder, open it once the system has settled on its columns; that
         // can take two requests, since a reader-only window first opens just the folder.
@@ -433,7 +471,7 @@ private struct IPadWorkspace: View {
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { old, width in
             // Narrowing already collapses columns; a wider window may now fit what we closed.
-            if collapsedAfterSelection, width > old { collapsedAfterSelection = false; visibility = .all }
+            if collapsedAfterSelection, width > old, !readerFullScreen { collapsedAfterSelection = false; visibility = .all }
             revealLibrary()
         }
         .onChange(of: model.workspaceFolder == nil) { _, noFolder in if noFolder { revealLibrary() } }
