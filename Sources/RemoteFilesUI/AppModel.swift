@@ -161,7 +161,18 @@ final class AppModel {
         return value
     }
     var metadata = AppMetadata()
-    var routes: [Route] = []
+    var routes: [Route] = [] {
+        // Full screen belongs to the file in front: opening another one brings the bars back.
+        didSet { if let fullScreenFile, fullScreenFile != frontFile { self.fullScreenFile = nil } }
+    }
+    struct FullScreenFile: Hashable { var connectionID: UUID; var path: String }
+    /// The file whose reader shows only its text. It is kept here rather than in the reader, because
+    /// a window resized across the workspace boundary builds the reader again.
+    var fullScreenFile: FullScreenFile?
+    private var frontFile: FullScreenFile? {
+        if case .file(let id, let entry) = routes.last { return FullScreenFile(connectionID: id, path: entry.path) }
+        return nil
+    }
     var sheet: Sheet?
     var errorMessage: String?
     var sessionRevision = 0

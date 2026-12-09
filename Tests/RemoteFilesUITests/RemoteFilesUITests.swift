@@ -1968,6 +1968,19 @@ final class FileManagementUITests: XCTestCase {
             XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription); item.tap()
         }
     }
+    /// Drags a windowed iPad app's resize handle, at the window's bottom trailing corner, until the
+    /// window takes `fraction` of the screen's width.
+    private func resizeWindow(of app: XCUIApplication, toWidthFraction fraction: CGFloat) {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        // SpringBoard reports its frame upright even in landscape, while the window's is in landscape points.
+        let sides = springboard.frame.size, window = app.windows.firstMatch.frame
+        let screenWidth = XCUIDevice.shared.orientation.isLandscape ? max(sides.width, sides.height) : min(sides.width, sides.height)
+        let width = min(screenWidth * fraction, screenWidth - window.minX)
+        guard abs(window.width - width) > 20 else { return }
+        let origin = springboard.coordinate(withNormalizedOffset: .zero)
+        let handle = origin.withOffset(CGVector(dx: window.maxX - 6, dy: window.maxY - 6))
+        handle.press(forDuration: 0.5, thenDragTo: origin.withOffset(CGVector(dx: window.minX + width - 6, dy: window.maxY - 6)))
+    }
     private func row(_ name: String, in app: XCUIApplication) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name + ",")).firstMatch
     }
@@ -2291,8 +2304,16 @@ final class FileManagementUITests: XCTestCase {
     func testFullScreenGivesTheReaderTheWholeWorkspace() throws {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         if isPad { XCUIDevice.shared.orientation = .landscapeLeft }
-        defer { if isPad { XCUIDevice.shared.orientation = .portrait } }
         let app = launch()
+        if isPad {
+            // The simulator keeps a window's size between launches, so start from, and leave, a full
+            // width window, widening it before the device turns back to portrait.
+            resizeWindow(of: app, toWidthFraction: 1)
+            addTeardownBlock { @MainActor in
+                self.resizeWindow(of: app, toWidthFraction: 1)
+                XCUIDevice.shared.orientation = .portrait
+            }
+        }
         let file = row("Example.swift", in: app)
         let library = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         file.tap()
@@ -2312,6 +2333,20 @@ final class FileManagementUITests: XCTestCase {
             XCTAssertFalse(app.navigationBars.buttons["Projects"].exists, "no way back shows in full screen: " + app.debugDescription)
         }
         let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Full-screen reader"; capture.lifetime = .keepAlways; add(capture)
+        if usesWorkspace {
+            // Narrowing the window past the workspace builds the reader again in a stack, and widening
+            // it builds the workspace again; full screen holds through both.
+            resizeWindow(of: app, toWidthFraction: 0.35)
+            let reader = app.otherElements["workspace-reader"].firstMatch
+            XCTAssertTrue(reader.waitForNonExistence(timeout: 10), "the narrow window uses the stack: " + app.debugDescription)
+            XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 10), "and stays full screen: " + app.debugDescription)
+            XCTAssertFalse(app.buttons["reader-edit"].exists, app.debugDescription)
+            resizeWindow(of: app, toWidthFraction: 1)
+            XCTAssertTrue(reader.waitForExistence(timeout: 10), "the wide window uses the workspace again: " + app.debugDescription)
+            XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 10), "still full screen: " + app.debugDescription)
+            wait(for: [expectation(for: NSPredicate(format: "exists == false OR hittable == false"), evaluatedWith: file)], timeout: 5)
+            XCTAssertFalse(library.exists && library.isHittable, "with its columns closed: " + app.debugDescription)
+        }
         app.buttons["reader-exit-full-screen"].tap()
         XCTAssertTrue(app.buttons["reader-edit"].waitForExistence(timeout: 5), app.debugDescription)
         if usesWorkspace {
