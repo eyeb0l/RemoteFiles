@@ -2268,10 +2268,13 @@ final class FileManagementUITests: XCTestCase {
         let length = ((text.value as? String) ?? "").count
         XCTAssertGreaterThan(length, 0)
         text.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: length + 20))
+        // A starved runner can still be applying the deletions: saving then saves part of the text,
+        // and the rest leaves the file unsaved again (CI, 9 December 2026).
+        let emptied = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in ((text.value as? String) ?? "").isEmpty }, object: nil)
+        wait(for: [emptied], timeout: 10)
         XCTAssertTrue(save.isEnabled, app.debugDescription)
         save.tap()
         wait(for: [expectation(for: NSPredicate(format: "exists == true AND enabled == false"), evaluatedWith: save)], timeout: 10)
-        XCTAssertEqual((text.value as? String) ?? "", "", "the file was emptied")
         // Give the reader beneath time to show what was saved.
         XCTAssertFalse(app.buttons["editor-close"].waitForExistence(timeout: 3), "still full screen: " + app.debugDescription)
         XCTAssertTrue(exit.exists, app.debugDescription)
