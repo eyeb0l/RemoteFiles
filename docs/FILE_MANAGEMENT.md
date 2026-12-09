@@ -64,7 +64,7 @@ The document actions menu says which applies.
 
 ### The editor
 
-The editor covers the window, so nothing else in the app can take the place of unsaved text. It uses the reader's source font, margins and syntax colours, so pressing Edit doesn't move the text.
+The editor covers the window, so nothing else in the app can take the place of unsaved text. It stays open, with what you have typed, when an iPad window is resized, even when the window changes between columns and a single stack. It uses the reader's source font, margins and syntax colours, so pressing Edit doesn't move the text.
 
 - **Colours** follow typing after a short pause and are worked out away from the keyboard's thread; only the characters whose colour changed are touched. Files over the reader's highlighting limit are edited uncoloured.
 - **Typing is taken as typed** in everything but prose: no autocorrection, capitalisation, smart quotes or smart dashes. Markdown and plain-text files (`md`, `markdown`, `mdown`, `mkd`, `txt`, `text`) get autocorrection and sentence capitals, and still no smart punctuation.

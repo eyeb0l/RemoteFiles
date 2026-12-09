@@ -1941,6 +1941,20 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(row("Example.swift", in: app).waitForExistence(timeout: 15), app.debugDescription)
         return app
     }
+    /// On an iPad, a landscape window as wide as the screen, so that it shows the workspace. The
+    /// simulator keeps a window's size between launches, so the window is widened at the start and
+    /// again at the end, before the device turns back to portrait.
+    private func launchInAWideWindow() -> XCUIApplication {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return launch() }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let app = launch()
+        resizeWindow(of: app, toWidthFraction: 1)
+        addTeardownBlock { @MainActor in
+            self.resizeWindow(of: app, toWidthFraction: 1)
+            XCUIDevice.shared.orientation = .portrait
+        }
+        return app
+    }
     /// Full Screen is a button at the leading end of a regular-width reader bar, and in Document
     /// actions where the bar is compact. In these journeys the workspace stands for regular width:
     /// both need it, and none of them rotates a phone (a landscape Pro Max is regular-width without
@@ -2301,19 +2315,43 @@ final class FileManagementUITests: XCTestCase {
 
     /// In the workspace (a landscape iPad) full screen closes the library and folder columns and leaving
     /// brings both back. Where the reader is pushed over its folder (an iPhone) leaving keeps the way back.
-    func testFullScreenGivesTheReaderTheWholeWorkspace() throws {
+    func testTheEditorKeepsWhatWasTypedWhileTheWindowIsResized() throws {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        if isPad { XCUIDevice.shared.orientation = .landscapeLeft }
-        let app = launch()
+        let app = launchInAWideWindow()
+        row("Example.swift", in: app).tap()
+        if isPad { XCTAssertTrue(app.otherElements["workspace-reader"].firstMatch.waitForExistence(timeout: 15), app.debugDescription) }
+        let text = edit(in: app)
+        text.tap()
+        text.typeText("// typed before a resize ")
+        let save = app.buttons["editor-save"]
+        XCTAssertTrue(save.isEnabled, app.debugDescription)
         if isPad {
-            // The simulator keeps a window's size between launches, so start from, and leave, a full
-            // width window, widening it before the device turns back to portrait.
-            resizeWindow(of: app, toWidthFraction: 1)
-            addTeardownBlock { @MainActor in
-                self.resizeWindow(of: app, toWidthFraction: 1)
-                XCUIDevice.shared.orientation = .portrait
+            // Narrowing the window past the workspace builds the reader again in a stack, and widening
+            // it builds the workspace again; the editor stays open over both, with what was typed. The
+            // keyboard spans the screen, over a narrow window's resize handle, so it is put away first.
+            app.buttons["Hide Keyboard"].tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), app.debugDescription)
+            for fraction: CGFloat in [0.35, 1] {
+                resizeWindow(of: app, toWidthFraction: fraction)
+                let width = app.windows.firstMatch.frame.width
+                XCTAssertTrue(fraction < 1 ? width < 500 : width > 900, "the window was resized: \(width)")
+                XCTAssertTrue(text.waitForExistence(timeout: 10), "the editor is still open: " + app.debugDescription)
+                XCTAssertTrue((text.value as? String)?.contains("// typed before a resize") == true, "with what was typed: " + app.debugDescription)
+                XCTAssertTrue(save.isEnabled, "and still to save: " + app.debugDescription)
             }
         }
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Saved"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["editor-close"].tap()
+        XCTAssertTrue(text.waitForNonExistence(timeout: 10), app.debugDescription)
+        // The reader in front, built again by the resizes, shows what was saved.
+        let source = app.textViews["Bounded source text"].firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 10), app.debugDescription)
+        wait(for: [expectation(for: NSPredicate(format: "value CONTAINS %@", "// typed before a resize"), evaluatedWith: source)], timeout: 10)
+    }
+    func testFullScreenGivesTheReaderTheWholeWorkspace() throws {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let app = launchInAWideWindow()
         let file = row("Example.swift", in: app)
         let library = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         file.tap()

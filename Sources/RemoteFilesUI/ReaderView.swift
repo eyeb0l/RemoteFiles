@@ -48,20 +48,22 @@ struct ReaderView: View {
     @State private var textFormat = TextFileFormat()
     /// Why the document on screen can't be edited here, or nil if it can.
     @State private var editRefusal: DocumentEditing.Refusal?
-    @State private var editing: EditorDocument?
     @State private var preparingEdit = false
     /// Changes typed earlier and never saved, waiting to be restored or discarded.
     @State private var recovery: EditRecovery?
     /// Only the text shows, in the reader and in the editor opened from it. The model keeps it, so
     /// that the reader built when a window crosses the workspace boundary carries on full screen.
     private var fullScreen: Bool {
-        get { model.fullScreenFile == fullScreenFile }
-        nonmutating set {
-            if newValue { model.fullScreenFile = fullScreenFile } else if fullScreen { model.fullScreenFile = nil }
-        }
+        get { fullScreenBinding.wrappedValue }
+        nonmutating set { fullScreenBinding.wrappedValue = newValue }
     }
-    private var fullScreenFile: AppModel.FullScreenFile { .init(connectionID: profile.id, path: entry.path) }
-    private var fullScreenBinding: Binding<Bool> { Binding(get: { fullScreen }, set: { fullScreen = $0 }) }
+    private var file: AppModel.FullScreenFile { .init(connectionID: profile.id, path: entry.path) }
+    private var fullScreenBinding: Binding<Bool> { model.fullScreen(file) }
+    /// The editor is presented above both layouts, so it is the model's rather than this reader's.
+    private var editing: EditorDocument? {
+        get { model.editor.flatMap { $0.file == file ? $0.document : nil } }
+        nonmutating set { model.editor = newValue.map { .init(profile: profile, entry: entry, document: $0) } }
+    }
     private struct EditRecovery: Identifiable {
         let id = UUID()
         let draft: EditorDraft
@@ -246,10 +248,9 @@ struct ReaderView: View {
         .alert("Couldn’t open link", isPresented: Binding(get: { linkError != nil }, set: { if !$0 { linkError = nil } })) {
             Button("OK", role: .cancel) { linkError = nil }
         } message: { Text(linkError ?? "") }
-        .fullScreenCover(item: $editing) { document in
-            DocumentEditorView(model: model, profile: profile, entry: entry, document: document, fullScreen: fullScreenBinding) { bytes, version in
-                Task { await showSaved(bytes, version: version) }
-            }
+        .onChange(of: model.lastSave?.id) { _, _ in
+            guard let save = model.lastSave, save.file == file else { return }
+            Task { await showSaved(save.bytes, version: save.version) }
         }
         .alert("Restore unsaved changes?", isPresented: Binding(get: { recovery != nil }, set: { if !$0 { recovery = nil } }), presenting: recovery) { found in
             Button("Restore") {
@@ -368,7 +369,7 @@ struct ReaderView: View {
         return nil
     }
     private func beginEditing() {
-        guard canEdit, !preparingEdit, editing == nil, let preview else { return }
+        guard canEdit, !preparingEdit, model.editor == nil, let preview else { return }
         let format = textFormat, version = displayedVersion
         // The source view's own place: its text is the editor's, in the same font and measure.
         let anchor = showsSource ? readingPosition.sourceAnchor : nil
@@ -394,7 +395,7 @@ struct ReaderView: View {
                     model.afterEarlierDraftWork { await drafts.remove(connectionID: id, path: path) }
                 } else { recovery = EditRecovery(draft: draft, document: document); return }
             }
-            guard canEdit, editing == nil else { return }
+            guard canEdit, model.editor == nil else { return }
             editing = document
         }
     }

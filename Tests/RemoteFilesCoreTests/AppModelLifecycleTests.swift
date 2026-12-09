@@ -617,6 +617,27 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertNil(model.fullScreenFile, "and disconnecting")
     }
 
+    func testTheEditorStaysOpenUntilItsFileLeavesTheFront() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let profile = ConnectionProfile(name: "Docs", host: "docs.invalid", username: "writer", identityID: UUID())
+        let first = RemoteEntry(name: "one.md", path: "/docs/one.md", kind: .file)
+        let second = RemoteEntry(name: "two.md", path: "/docs/two.md", kind: .file)
+        func open() { model.editor = .init(profile: profile, entry: first, document: EditorDocument(text: "# One", format: TextFileFormat(), version: nil)) }
+        model.routes = [.folder(profile.id, "/docs"), .file(profile.id, first)]
+        open()
+        // A resize changes no route; the same file's route given again keeps it, as a refresh might.
+        model.routes[1] = .file(profile.id, RemoteEntry(name: "one.md", path: first.path, kind: .file, size: 12))
+        XCTAssertNotNil(model.editor)
+        model.routes.append(.file(profile.id, second))
+        XCTAssertNil(model.editor, "Another file in front closes it")
+        model.routes.removeLast()
+        open()
+        await model.disconnectAndGoHome()
+        XCTAssertNil(model.editor, "and so does disconnecting")
+    }
+
     func testWorkspaceLayoutFollowsSizeClassesRatherThanDevice() {
         XCTAssertTrue(AppNavigation.usesWorkspace(horizontal: .regular, vertical: .regular), "A regular iPad window or unfolded iPhone Duo")
         XCTAssertFalse(AppNavigation.usesWorkspace(horizontal: .regular, vertical: .compact), "A landscape phone keeps stack navigation")
