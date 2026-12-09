@@ -355,6 +355,15 @@ private struct IPadWorkspace: View {
     @State private var libraryRevealAttempts = 0
     @State private var libraryRevealRequest = 0
     private struct LibraryReveal: Equatable { let visibility: NavigationSplitViewVisibility; let request: Int }
+    init(model: AppModel) {
+        self.model = model
+        // A window widened into the workspace builds it again around a reader that may already be full
+        // screen. Start with that reader alone: closing columns as the split view first lays out is lost.
+        let fullScreen = model.fullScreenFile != nil
+        _visibility = State(initialValue: fullScreen ? .detailOnly : .all)
+        _readerFullScreen = State(initialValue: fullScreen)
+        _columnsBeforeFullScreen = State(initialValue: fullScreen ? .all : nil)
+    }
     /// A window too narrow for three columns, such as an unfolded iPhone Duo, slides the library
     /// and folder over the reader. Close those overlays once they've done their job. A hidden
     /// library or folder keeps its last frame, so each check reads only columns on screen: the

@@ -52,8 +52,16 @@ struct ReaderView: View {
     @State private var preparingEdit = false
     /// Changes typed earlier and never saved, waiting to be restored or discarded.
     @State private var recovery: EditRecovery?
-    /// Only the text shows, in the reader and in the editor opened from it.
-    @State private var fullScreen = false
+    /// Only the text shows, in the reader and in the editor opened from it. The model keeps it, so
+    /// that the reader built when a window crosses the workspace boundary carries on full screen.
+    private var fullScreen: Bool {
+        get { model.fullScreenFile == fullScreenFile }
+        nonmutating set {
+            if newValue { model.fullScreenFile = fullScreenFile } else if fullScreen { model.fullScreenFile = nil }
+        }
+    }
+    private var fullScreenFile: AppModel.FullScreenFile { .init(connectionID: profile.id, path: entry.path) }
+    private var fullScreenBinding: Binding<Bool> { Binding(get: { fullScreen }, set: { fullScreen = $0 }) }
     private struct EditRecovery: Identifiable {
         let id = UUID()
         let draft: EditorDraft
@@ -153,7 +161,7 @@ struct ReaderView: View {
                        failure: !loadsOwnContent && preview != nil ? error.map { "Previously loaded copy · \($0)" } : nil,
                        retry: { refreshID += 1 })
         // Outside the Find and status bars, so that its controls stay above them.
-        .textFullScreen($fullScreen, identifier: "reader-exit-full-screen") {
+        .textFullScreen(fullScreenBinding, identifier: "reader-exit-full-screen") {
             if canEdit {
                 Button("Edit", systemImage: "square.and.pencil") { beginEditing() }
                     .disabled(!model.canEditFiles || preparingEdit)
@@ -169,7 +177,7 @@ struct ReaderView: View {
             }
             if showsText, horizontalSizeClass == .regular {
                 ToolbarItem(placement: .topBarLeading) {
-                    EnterFullScreenButton(isOn: $fullScreen).accessibilityIdentifier("reader-full-screen")
+                    EnterFullScreenButton(isOn: fullScreenBinding).accessibilityIdentifier("reader-full-screen")
                 }
             }
             if canEdit {
@@ -182,7 +190,7 @@ struct ReaderView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     if showsText, horizontalSizeClass != .regular {
-                        EnterFullScreenButton(isOn: $fullScreen).accessibilityIdentifier("reader-full-screen")
+                        EnterFullScreenButton(isOn: fullScreenBinding).accessibilityIdentifier("reader-full-screen")
                     }
                     Section {
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
@@ -239,7 +247,7 @@ struct ReaderView: View {
             Button("OK", role: .cancel) { linkError = nil }
         } message: { Text(linkError ?? "") }
         .fullScreenCover(item: $editing) { document in
-            DocumentEditorView(model: model, profile: profile, entry: entry, document: document, fullScreen: $fullScreen) { bytes, version in
+            DocumentEditorView(model: model, profile: profile, entry: entry, document: document, fullScreen: fullScreenBinding) { bytes, version in
                 Task { await showSaved(bytes, version: version) }
             }
         }

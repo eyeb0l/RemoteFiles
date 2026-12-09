@@ -589,6 +589,34 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         await model.disconnectAndGoHome(); XCTAssertNil(model.workspaceFile); XCTAssertNil(model.workspaceFolder)
     }
 
+    /// Full screen is kept by the model for the file in front, so a reader rebuilt by a resize keeps
+    /// it, and opening another file, going back or disconnecting ends it.
+    func testFullScreenBelongsToTheFileInFront() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let id = UUID()
+        let first = RemoteEntry(name: "one.md", path: "/docs/one.md", kind: .file)
+        let second = RemoteEntry(name: "two.md", path: "/docs/two.md", kind: .file)
+        model.routes = [.folder(id, "/docs"), .file(id, first)]
+        let one = AppModel.FullScreenFile(connectionID: id, path: first.path)
+        model.fullScreenFile = one
+        // A resize changes no route; the same file's route given again keeps it, as a refresh might.
+        model.routes[1] = .file(id, RemoteEntry(name: "one.md", path: first.path, kind: .file, size: 12))
+        XCTAssertEqual(model.fullScreenFile, one)
+        model.openInWorkspace(.file(id, second))
+        XCTAssertNil(model.fullScreenFile, "Opening another file brings the bars back")
+        model.fullScreenFile = AppModel.FullScreenFile(connectionID: id, path: second.path)
+        model.routes.append(.file(id, first))
+        XCTAssertNil(model.fullScreenFile, "So does following a link to another file")
+        model.fullScreenFile = one
+        model.routes.removeLast()
+        XCTAssertNil(model.fullScreenFile, "and going back from it")
+        model.fullScreenFile = AppModel.FullScreenFile(connectionID: id, path: second.path)
+        await model.disconnectAndGoHome()
+        XCTAssertNil(model.fullScreenFile, "and disconnecting")
+    }
+
     func testWorkspaceLayoutFollowsSizeClassesRatherThanDevice() {
         XCTAssertTrue(AppNavigation.usesWorkspace(horizontal: .regular, vertical: .regular), "A regular iPad window or unfolded iPhone Duo")
         XCTAssertFalse(AppNavigation.usesWorkspace(horizontal: .regular, vertical: .compact), "A landscape phone keeps stack navigation")
