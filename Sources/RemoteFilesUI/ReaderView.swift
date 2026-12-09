@@ -19,6 +19,10 @@ struct ReaderView: View {
     /// Coming back to this reader checks it quietly, as coming back to a folder does.
     @State private var returning = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    /// Full Screen has a button of its own at the leading end of a wide reader bar. On an iPhone
+    /// that end already holds Back, and a second button there would crowd the title, so it is in
+    /// Document actions instead.
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var titleLanding = ReaderTitleLanding()
     @State private var error: String?
     @State private var refreshID = 0
@@ -163,6 +167,11 @@ struct ReaderView: View {
             ToolbarItem(placement: .principal) {
                 ReaderTitle(text: entry.name, landing: titleLanding, isActive: isFrontmost && model.isForeground)
             }
+            if showsText, horizontalSizeClass == .regular {
+                ToolbarItem(placement: .topBarLeading) {
+                    EnterFullScreenButton(isOn: $fullScreen).accessibilityIdentifier("reader-full-screen")
+                }
+            }
             if canEdit {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Edit", systemImage: "square.and.pencil") { beginEditing() }
@@ -172,7 +181,7 @@ struct ReaderView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    if showsText {
+                    if showsText, horizontalSizeClass != .regular {
                         EnterFullScreenButton(isOn: $fullScreen).accessibilityIdentifier("reader-full-screen")
                     }
                     Section {
