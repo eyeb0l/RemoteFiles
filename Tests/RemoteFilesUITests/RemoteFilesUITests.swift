@@ -1941,12 +1941,32 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(row("Example.swift", in: app).waitForExistence(timeout: 15), app.debugDescription)
         return app
     }
-    /// Full Screen is in the reader's bar where it is wide, and in Document actions on an iPhone.
-    private func enterReaderFullScreen(in app: XCUIApplication) {
+    /// Full Screen is a button at the leading end of a regular-width reader bar, and in Document
+    /// actions where the bar is compact. In these journeys the workspace stands for regular width:
+    /// both need it, and none of them rotates a phone (a landscape Pro Max is regular-width without
+    /// the workspace).
+    private func enterReaderFullScreen(in app: XCUIApplication, checkingPlacement: Bool = false) {
         let inBar = app.navigationBars.buttons["reader-full-screen"]
-        if !inBar.waitForExistence(timeout: 2) { app.buttons["Document actions"].tap() }
-        let enter = app.buttons["reader-full-screen"]
-        XCTAssertTrue(enter.waitForExistence(timeout: 5), app.debugDescription); enter.tap()
+        if app.otherElements["workspace-reader"].firstMatch.exists {
+            XCTAssertTrue(inBar.waitForExistence(timeout: 5), "a wide reader bar has its own Full Screen: " + app.debugDescription)
+            if checkingPlacement {
+                let bar = app.navigationBars.containing(.button, identifier: "reader-full-screen").firstMatch
+                XCTAssertLessThan(inBar.frame.midX, bar.frame.midX, "at the leading end: " + app.debugDescription)
+                app.buttons["Document actions"].tap()
+                let refresh = app.buttons["Refresh"]
+                XCTAssertTrue(refresh.waitForExistence(timeout: 5), app.debugDescription)
+                XCTAssertEqual(app.buttons.matching(identifier: "reader-full-screen").count, 1,
+                               "and not in Document actions as well: " + app.debugDescription)
+                refresh.tap()
+                XCTAssertTrue(inBar.waitForExistence(timeout: 10), app.debugDescription)
+            }
+            inBar.tap()
+        } else {
+            XCTAssertFalse(inBar.exists, "a compact bar keeps Full Screen in Document actions: " + app.debugDescription)
+            app.buttons["Document actions"].tap()
+            let item = app.buttons["reader-full-screen"]
+            XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription); item.tap()
+        }
     }
     private func row(_ name: String, in app: XCUIApplication) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name + ",")).firstMatch
@@ -2140,13 +2160,7 @@ final class FileManagementUITests: XCTestCase {
         row("Example.swift", in: app).tap()
         let edit = app.buttons["reader-edit"]
         XCTAssertTrue(edit.waitForExistence(timeout: 15), app.debugDescription)
-        // A wide reader bar has a Full Screen button of its own; an iPhone's keeps it in Document actions.
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            XCTAssertTrue(app.navigationBars.buttons["reader-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
-        } else {
-            XCTAssertFalse(app.navigationBars.buttons["reader-full-screen"].exists, app.debugDescription)
-        }
-        enterReaderFullScreen(in: app)
+        enterReaderFullScreen(in: app, checkingPlacement: true)
         let exit = app.buttons["reader-exit-full-screen"]
         XCTAssertTrue(exit.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(edit.waitForNonExistence(timeout: 5), "the navigation bar goes: " + app.debugDescription)
