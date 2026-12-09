@@ -230,6 +230,13 @@ struct AppNavigation: View {
                 }
             }
         }
+        // Above both layouts, so that a window resized across the workspace boundary keeps it open.
+        .fullScreenCover(item: $model.editor) { editor in
+            DocumentEditorView(model: model, profile: editor.profile, entry: editor.entry, document: editor.document,
+                               fullScreen: model.fullScreen(editor.file)) { bytes, version in
+                model.lastSave = AppModel.EditorSave(file: editor.file, bytes: bytes, version: version)
+            }
+        }
         // An editor in front shows a key or host prompt itself; anything else waits until it has closed.
         .sheet(item: Binding(get: { model.editorCovers ? nil : model.sheet }, set: { if !model.editorCovers { model.sheet = $0 } })) { sheet in
             Group {

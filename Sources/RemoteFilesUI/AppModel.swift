@@ -162,13 +162,40 @@ final class AppModel {
     }
     var metadata = AppMetadata()
     var routes: [Route] = [] {
-        // Full screen belongs to the file in front: opening another one brings the bars back.
-        didSet { if let fullScreenFile, fullScreenFile != frontFile { self.fullScreenFile = nil } }
+        didSet {
+            // Full screen belongs to the file in front: opening another one brings the bars back.
+            if let fullScreenFile, fullScreenFile != frontFile { self.fullScreenFile = nil }
+            // And so does an editor, which closes when its file goes, as on disconnecting.
+            if let editor, editor.file != frontFile { self.editor = nil }
+        }
     }
     struct FullScreenFile: Hashable { var connectionID: UUID; var path: String }
     /// The file whose reader shows only its text. It is kept here rather than in the reader, because
     /// a window resized across the workspace boundary builds the reader again.
     var fullScreenFile: FullScreenFile?
+    /// Whether `file` shows only its text, for its reader and the editor opened from it to share.
+    func fullScreen(_ file: FullScreenFile) -> Binding<Bool> {
+        Binding(get: { self.fullScreenFile == file },
+                set: { on in if on { self.fullScreenFile = file } else if self.fullScreenFile == file { self.fullScreenFile = nil } })
+    }
+    /// The file being edited, which the reader opens. It is presented above both layouts, so that a
+    /// window resized across the workspace boundary keeps the editor and what has been typed in it.
+    struct EditorPresentation: Identifiable {
+        let profile: ConnectionProfile
+        let entry: RemoteEntry
+        let document: EditorDocument
+        var id: UUID { document.id }
+        var file: FullScreenFile { FullScreenFile(connectionID: profile.id, path: entry.path) }
+    }
+    var editor: EditorPresentation?
+    /// What a save has just put on the server, for the reader of that file to show without reading it back.
+    struct EditorSave: Identifiable {
+        let id = UUID()
+        let file: FullScreenFile
+        let bytes: Data
+        let version: RemoteFileVersion?
+    }
+    var lastSave: EditorSave?
     private var frontFile: FullScreenFile? {
         if case .file(let id, let entry) = routes.last { return FullScreenFile(connectionID: id, path: entry.path) }
         return nil
