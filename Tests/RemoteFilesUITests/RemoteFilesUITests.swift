@@ -1941,6 +1941,13 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(row("Example.swift", in: app).waitForExistence(timeout: 15), app.debugDescription)
         return app
     }
+    /// Full Screen is in the reader's bar where it is wide, and in Document actions on an iPhone.
+    private func enterReaderFullScreen(in app: XCUIApplication) {
+        let inBar = app.navigationBars.buttons["reader-full-screen"]
+        if !inBar.waitForExistence(timeout: 2) { app.buttons["Document actions"].tap() }
+        let enter = app.buttons["reader-full-screen"]
+        XCTAssertTrue(enter.waitForExistence(timeout: 5), app.debugDescription); enter.tap()
+    }
     private func row(_ name: String, in app: XCUIApplication) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name + ",")).firstMatch
     }
@@ -2133,9 +2140,13 @@ final class FileManagementUITests: XCTestCase {
         row("Example.swift", in: app).tap()
         let edit = app.buttons["reader-edit"]
         XCTAssertTrue(edit.waitForExistence(timeout: 15), app.debugDescription)
-        app.buttons["Document actions"].tap()
-        let enter = app.buttons["reader-full-screen"]
-        XCTAssertTrue(enter.waitForExistence(timeout: 5), app.debugDescription); enter.tap()
+        // A wide reader bar has a Full Screen button of its own; an iPhone's keeps it in Document actions.
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCTAssertTrue(app.navigationBars.buttons["reader-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
+        } else {
+            XCTAssertFalse(app.navigationBars.buttons["reader-full-screen"].exists, app.debugDescription)
+        }
+        enterReaderFullScreen(in: app)
         let exit = app.buttons["reader-exit-full-screen"]
         XCTAssertTrue(exit.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(edit.waitForNonExistence(timeout: 5), "the navigation bar goes: " + app.debugDescription)
@@ -2254,11 +2265,10 @@ final class FileManagementUITests: XCTestCase {
         app.buttons["editor-close"].tap()
         XCTAssertTrue(app.staticTexts["This file is empty"].waitForExistence(timeout: 10), app.debugDescription)
         // The empty file is still text, so it can be read and edited full screen.
-        app.buttons["Document actions"].tap()
-        XCTAssertTrue(app.buttons["reader-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
+        enterReaderFullScreen(in: app)
+        XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
     }
 
-    /// In the iPad workspace, full screen closes the library and folder columns and brings them back.
     /// In the workspace (a landscape iPad) full screen closes the library and folder columns and leaving
     /// brings both back. Where the reader is pushed over its folder (an iPhone) leaving keeps the way back.
     func testFullScreenGivesTheReaderTheWholeWorkspace() throws {
@@ -2276,9 +2286,7 @@ final class FileManagementUITests: XCTestCase {
             XCTAssertTrue(file.isHittable, "the folder is beside the reader: " + app.debugDescription)
             XCTAssertTrue(library.isHittable, "and so is the library: " + app.debugDescription)
         }
-        app.buttons["Document actions"].tap()
-        let enter = app.buttons["reader-full-screen"]
-        XCTAssertTrue(enter.waitForExistence(timeout: 5), app.debugDescription); enter.tap()
+        enterReaderFullScreen(in: app)
         XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
         let gone = expectation(for: NSPredicate(format: "exists == false OR hittable == false"), evaluatedWith: file)
         wait(for: [gone], timeout: 5)
