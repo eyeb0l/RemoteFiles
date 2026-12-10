@@ -238,50 +238,97 @@ import UIKit
         XCTAssertLessThan(perKey, .milliseconds(16), "a keystroke took \(perKey) in a \(large.utf8.count)-byte document")
     }
 
-    /// Typing a character and deleting it, or typing over a selection, leaves the text as long as the
-    /// saved one, which is when the two are compared: where they are, without copying either.
-    /// Edits at both ends of a long file leave everything between them to be compared. The comparison
-    /// stops at the first difference and starts there the next time, and a save that lands looks only at
-    /// what was typed while it was on its way.
-    func testEditsFarApartAndASaveLandingAreNotSlowedByTheDocumentsSize() throws {
-        let line = String(repeating: "x", count: 63) + "\n", text = String(repeating: line, count: 32 * 1_024)
-        let (session, view, _) = try editor(text, filename: "large.txt")
-        let length = (text as NSString).length
+    /// A long file of 64-character lines in an editor, with what one keystroke at a time costs it.
+    @MainActor private final class LongFile {
+        let session: DocumentEditorSession, view: EditorTextView, length: Int
+        /// Characters compared with the saved text, and the main thread's time on the CPU, per keystroke.
+        private(set) var compared: [Int] = [], onCPU: [Duration] = [], byTheClock: [Duration] = []
+        init(session: DocumentEditorSession, view: EditorTextView, length: Int) { (self.session, self.view, self.length) = (session, view, length) }
         func replace(_ location: Int, with character: String) {
             view.selectedRange = NSRange(location: location, length: 1)
             view.insertText(character)
         }
-        replace(0, with: "A"); replace(length - 2, with: "Z")
-        XCTAssertTrue(session.isDirty)
-        replace(0, with: "x")
-        XCTAssertTrue(session.isDirty, "the end still differs")
-        let clock = ContinuousClock()
-        var slowest: Duration = .zero
-        for round in 0..<40 {
-            let took = clock.measure { replace(length - 2, with: round % 2 == 0 ? "Y" : "Z") }
-            slowest = max(slowest, took)
-            XCTAssertTrue(session.isDirty)
+        /// How many characters `work` read to compare the text with the saved one.
+        func comparing(_ work: () -> Void) -> Int {
+            let before = session.charactersCompared
+            work()
+            return session.charactersCompared - before
         }
-        replace(length - 2, with: "x")
-        XCTAssertFalse(session.isDirty, "every character is the saved one again")
-        print("EDITOR-BENCH far-apart type over in 2 MiB: slowest \(slowest)")
-        XCTAssertLessThan(slowest, .milliseconds(8), "typing over the end with an edit at the start behind it took \(slowest)")
+        func timed(_ location: Int, with character: String) {
+            let clock = ContinuousClock.now, cpu = threadTime()
+            compared.append(comparing { replace(location, with: character) })
+            onCPU.append(threadTime() - cpu); byTheClock.append(clock.duration(to: .now))
+        }
+    }
+
+    private func longFile(lines: Int) throws -> LongFile {
+        let text = String(repeating: String(repeating: "x", count: 63) + "\n", count: lines)
+        let (session, view, _) = try editor(text, filename: "large.txt")
+        return LongFile(session: session, view: view, length: (text as NSString).length)
+    }
+
+    /// Edits at both ends of a long file leave everything between them to be compared. The comparison
+    /// stops at the first difference and starts there the next time, and a save that lands looks only at
+    /// what was typed while it was on its way.
+    ///
+    /// Both are held to the characters they read, which must be the same in 2 MiB as in 256 KiB: a count
+    /// of work that no runner's load can change. Time is measured too, but as the main thread's time on
+    /// the CPU and the median of 40 keystrokes taken in turn with the smaller file's. A runner with a load
+    /// of several hundred keeps the thread waiting for whole scheduler slices, which the clock counts: the
+    /// slowest of 40 keystrokes by the clock failed in CI with nothing wrong, and passed a full read of the
+    /// file on every keystroke on a Mac.
+    func testEditsFarApartAndASaveLandingAreNotSlowedByTheDocumentsSize() throws {
+        let small = try longFile(lines: 4 * 1_024), large = try longFile(lines: 32 * 1_024)
+        for file in [small, large] {
+            file.replace(0, with: "A"); file.replace(file.length - 2, with: "Z")
+            XCTAssertTrue(file.session.isDirty)
+            // Putting the start back leaves the end to be found, which reads the file once.
+            let found = file.comparing { file.replace(0, with: "x") }
+            XCTAssertTrue(file.session.isDirty, "the end still differs")
+            XCTAssertLessThanOrEqual(found, file.length, "no character is read twice to find the difference at the end")
+        }
+        for round in 0..<40 {
+            for file in [small, large] {
+                file.timed(file.length - 2, with: round % 2 == 0 ? "Y" : "Z")
+                XCTAssertTrue(file.session.isDirty)
+            }
+        }
+        for file in [small, large] {
+            file.replace(file.length - 2, with: "x")
+            XCTAssertFalse(file.session.isDirty, "every character is the saved one again")
+        }
+        // From the difference it found to the end of the file is two characters; a line is plenty.
+        XCTAssertEqual(large.compared, small.compared, "what a keystroke compares must not grow with the file")
+        XCTAssertLessThanOrEqual(large.compared.max() ?? .max, 64, "a keystroke compared \(large.compared.max() ?? 0) characters")
+        let typical = (small: median(small.onCPU), large: median(large.onCPU))
+        print("EDITOR-BENCH far-apart type over, median on the CPU: 256 KiB \(typical.small), 2 MiB \(typical.large); "
+              + "2 MiB by the clock, median \(median(large.byTheClock)) and slowest \(large.byTheClock.max() ?? .zero)")
+        XCTAssertLessThan(typical.large, .milliseconds(8), "typing over the end with an edit at the start behind it took \(typical.large)")
+        XCTAssertLessThan(typical.large, typical.small * 2 + .microseconds(500),
+                          "a keystroke took \(typical.large) in 2 MiB against \(typical.small) in 256 KiB")
 
         // A save lands with nothing typed meanwhile, and then with something.
-        replace(length - 2, with: "Q")
-        var sent = session.textForSaving()
-        let quiet = clock.measure { session.markSaved(sent) }
-        XCTAssertFalse(session.isDirty)
-        replace(1_000, with: "R")
-        sent = session.textForSaving()
-        replace(length - 2, with: "S")
-        let busy = clock.measure { session.markSaved(sent) }
-        XCTAssertTrue(session.isDirty, "what was typed while the save was sent is not on the server")
-        replace(length - 2, with: "Q")
-        XCTAssertFalse(session.isDirty, "and with it put back, the text is what was sent")
-        XCTAssertEqual(session.text, sent.text)
-        print("EDITOR-BENCH save lands in 2 MiB: untouched \(quiet), typed meanwhile \(busy)")
-        XCTAssertLessThan(max(quiet, busy), .milliseconds(4), "a save landing took \(max(quiet, busy))")
+        var landed: [[Int]] = []
+        for file in [small, large] {
+            let session = file.session, end = file.length - 2
+            file.replace(end, with: "Q")
+            var sent = session.textForSaving()
+            let quiet = file.comparing { session.markSaved(sent) }
+            XCTAssertFalse(session.isDirty)
+            file.replace(1_000, with: "R")
+            sent = session.textForSaving()
+            file.replace(end, with: "S")
+            let busy = file.comparing { session.markSaved(sent) }
+            XCTAssertTrue(session.isDirty, "what was typed while the save was sent is not on the server")
+            file.replace(end, with: "Q")
+            XCTAssertFalse(session.isDirty, "and with it put back, the text is what was sent")
+            XCTAssertEqual(session.text, sent.text)
+            XCTAssertEqual(quiet, 0, "nothing was typed while the save was on its way, so nothing is read")
+            XCTAssertLessThanOrEqual(busy, 64, "a save landing read \(busy) characters")
+            landed.append([quiet, busy])
+        }
+        print("EDITOR-BENCH save lands, characters compared: 256 KiB \(landed[0]), 2 MiB \(landed[1])")
+        XCTAssertEqual(landed[1], landed[0], "what a save landing reads must not grow with the file")
     }
 
     func testEditsThatKeepTheLengthAreNotSlowedByTheDocumentsSize() throws {
@@ -291,7 +338,8 @@ import UIKit
         let end = (large as NSString).length
         view.selectedRange = NSRange(location: end, length: 0)
         let clock = ContinuousClock(), rounds = 100
-        // The worst case: back to exactly the saved text, so the comparison reads all of it.
+        // Back to exactly the saved text, which nothing an edit touched is left to differ from.
+        var compared = session.charactersCompared
         let undone = clock.measure {
             for _ in 0..<rounds {
                 view.insertText("x")
@@ -299,6 +347,8 @@ import UIKit
             }
         }
         XCTAssertFalse(session.isDirty, "typed and deleted again, the text is the saved one")
+        XCTAssertEqual(session.charactersCompared, compared, "typing a character and deleting it compares nothing")
+        compared = session.charactersCompared
         view.selectedRange = NSRange(location: end - 2, length: 1)
         let over = clock.measure {
             for index in 0..<rounds {
@@ -307,6 +357,8 @@ import UIKit
             }
         }
         XCTAssertTrue(session.isDirty)
+        compared = session.charactersCompared - compared
+        XCTAssertLessThanOrEqual(compared, rounds * 64, "typing over the end \(rounds) times compared \(compared) characters")
         let perPair = undone / rounds, perReplacement = over / rounds
         print("EDITOR-BENCH same length in 2 MiB: type and delete \(perPair), type over \(perReplacement)")
         XCTAssertLessThan(perPair, .milliseconds(16), "typing a character and deleting it took \(perPair)")
@@ -408,6 +460,10 @@ import UIKit
         }
     }
 }
+
+/// The calling thread's own time on a CPU. Time spent waiting for one, as on a busy runner, isn't counted.
+private func threadTime() -> Duration { .nanoseconds(Int64(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID))) }
+private func median(_ durations: [Duration]) -> Duration { durations.sorted()[durations.count / 2] }
 
 @MainActor final class AppModelFileManagementTests: XCTestCase {
     private var directory: URL!

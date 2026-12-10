@@ -44,6 +44,9 @@ enum EditorTextKind {
     @ObservationIgnored private var unsentStart = 0
     @ObservationIgnored private var unsentEnd = 0
     @ObservationIgnored private var sendings = 0
+    /// How many characters of the text have been read to compare it with the saved one, which tests hold
+    /// to what the edits call for: it counts the work, so it doesn't depend on how busy the device is.
+    @ObservationIgnored private(set) var charactersCompared = 0
 
     /// The text as it was read for one save.
     struct Sent {
@@ -93,7 +96,7 @@ enum EditorTextKind {
 
     /// Where in `range` the text first differs from the saved one. Read a piece at a time into a buffer
     /// on the stack: neither text is copied whole, and the reading stops at the first difference.
-    private static func firstDifference(between text: NSString, and saved: NSString, in range: NSRange) -> Int? {
+    private static func firstDifference(between text: NSString, and saved: NSString, in range: NSRange, read: inout Int) -> Int? {
         let piece = 4_096
         return withUnsafeTemporaryAllocation(of: unichar.self, capacity: piece * 2) { buffer -> Int? in
             guard let ours = buffer.baseAddress else { return nil }
@@ -102,6 +105,7 @@ enum EditorTextKind {
             while location < end {
                 let count = min(piece, end - location), part = NSRange(location: location, length: count)
                 text.getCharacters(ours, range: part); saved.getCharacters(theirs, range: part)
+                read += count
                 if memcmp(ours, theirs, count * MemoryLayout<unichar>.size) != 0 {
                     var index = 0
                     while ours[index] == theirs[index] { index += 1 }
@@ -133,7 +137,7 @@ enum EditorTextKind {
             if touched.length == 0 {
                 // Nothing lies between what was never touched, so the text is the saved one again.
                 untouchedStart = length; untouchedEnd = length
-            } else if let first = Self.firstDifference(between: storage.mutableString, and: saved, in: touched) {
+            } else if let first = Self.firstDifference(between: storage.mutableString, and: saved, in: touched, read: &charactersCompared) {
                 // Nothing before it differs, so nothing before it is read again: with edits at both ends
                 // of a long file, the next keystroke starts at the difference and stops there.
                 dirty = true
@@ -156,8 +160,10 @@ enum EditorTextKind {
     func markSaved(_ text: String) {
         saved = NSString(string: text)
         // Read once, where the two part company: typing may have gone on while the save was sent.
-        if let view { (untouchedStart, untouchedEnd) = Self.agreement(of: saved, with: view.textStorage.mutableString) }
-        else { untouchedStart = saved.length; untouchedEnd = saved.length }
+        if let view {
+            (untouchedStart, untouchedEnd) = Self.agreement(of: saved, with: view.textStorage.mutableString)
+            charactersCompared += untouchedStart + untouchedEnd
+        } else { untouchedStart = saved.length; untouchedEnd = saved.length }
         updateDirty()
     }
 }
