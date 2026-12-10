@@ -2538,3 +2538,38 @@ SVG document gets a screen change with no target, and was not measured for this.
 sample was tested. Reopening at a saved position has only the unit test: demo mode does not persist
 positions. No physical device or real server was tested. This section's local runs predate the fix's
 own CI job, which is the first iOS 27.0 evidence for it.
+
+## Editor keystroke timing
+
+`DocumentEditorTests.testEditsFarApartAndASaveLandingAreNotSlowedByTheDocumentsSize` failed in
+simulator-core on #197 when its slowest of 40 keystrokes took 9.8 ms against 8 ms, with no editor
+change. The test exists to show that, with edits at both ends of a 2 MiB file, the check for unsaved
+changes starts at the difference it found last time rather than reading the file again.
+
+**Why the clock was wrong for it.** A keystroke there takes about 0.2 ms on a Mac's simulator.
+Pausing the test host for 6 ms in every 10 with `SIGSTOP`, as a starved runner's scheduler does,
+failed the old assertion in 3 of 3 runs (9.1 to 9.3 ms). The limit didn't catch the regression it
+was there for, either: with the remembered difference removed, so that every keystroke compares all
+2,097,151 characters, the slowest keystroke took 4.4 ms and the old test passed.
+
+**Fix.** `DocumentEditorSession.charactersCompared` counts the characters the check reads. The test
+runs the same edits in a 256 KiB and a 2 MiB file and requires each keystroke, and each save that
+lands, to read the same number in both, at most a line (64); it reads 1. Time is the main thread's
+`CLOCK_THREAD_CPUTIME_ID`, the median of 40 keystrokes taken in turn in the two files: under 8 ms, and
+the larger file's under twice the smaller's plus 0.5 ms. With the 6-in-10 ms pauses the new test passed
+3 of 3, its median on the CPU 0.26 ms while the slowest by the clock was 8.1 to 9.6 ms.
+
+| Change to the editor | Old test | New test |
+|---|---|---|
+| None | passes; fails under pauses | passes, also under pauses |
+| Every keystroke compares the whole file | passes (4.4 ms) | fails: 2,097,151 against 262,143 characters, and 3.19 against 0.92 ms on the CPU |
+| A save landing compares the whole file | not measured | fails: 2,097,152 characters with nothing typed |
+
+`testEditsThatKeepTheLengthAreNotSlowedByTheDocumentsSize` also counts now: typing a character and
+deleting it compares nothing.
+
+**Limits.** Time on the CPU doesn't include time the main thread spends blocked, on a lock or I/O,
+so the test prints the clock's median and slowest without asserting them. The other editor timing
+tests still use the clock: three average 100 or 200 keystrokes against 16 ms, opening 2 MiB is held to
+2 s, and the recolouring test holds a single pass to 16 ms. Measured on an iOS 27.2 simulator; the first iOS 27.0 evidence is this
+change's own CI run.
