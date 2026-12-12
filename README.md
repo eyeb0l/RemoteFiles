@@ -36,6 +36,8 @@ For command-line builds, signing and tests, see [build and test](docs/DEVELOPMEN
 
 ## Using RemoteFiles
 
+Press **⌘P** or choose **Quick Open** in the library to find a recent file, favourite, cached name or offline copy. In a folder, **Select** and **Review & Transfer** let you download or copy multiple files.
+
 - **Find a file:** search names or file contents, with case, whole-word and file-type filters. Enable PDF text or on-device OCR in **Folder actions → Search Options**. Build a **Saved Search Index** to search a persistent local text snapshot without rereading remote files. [Folder browsing](docs/FOLDER_BROWSING.md) explains scopes, index freshness and limits.
 - **Read and preview:** open Markdown, text and source code, images, PDFs, audio, video, static HTML/SVG, or a summary of a certificate file. Markdown supports Mermaid diagrams, mathematical notation and static embedded HTML, with rendered and source views; text readers provide Find and reading-position history. Format support and size limits are in [reader and previews](docs/READER.md).
 - **Save an original:** use **Save Original to Files** to export a copy without changing the server file. [Original-file export](docs/ORIGINAL_EXPORT.md) covers its limits and lifecycle.

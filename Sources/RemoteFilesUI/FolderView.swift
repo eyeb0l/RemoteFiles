@@ -5,6 +5,41 @@ import RemoteFilesCore
 
 enum FolderSearchScope: Hashable { case folder, subfolders, contents }
 
+/// A query waits for the local lookup. Only a confirmed absence can default
+/// to Live. Once Saved is selected, a missing or unreadable index stays local.
+struct FolderContentIndex {
+    struct Key: Equatable {
+        let root: RemotePathKey
+        let revision: Int, session: Int
+    }
+    enum Source: Hashable { case live, saved }
+    private(set) var checked: Key?
+    private(set) var snapshot: SearchIndexSnapshot?
+    private(set) var generation = 0
+    var choice: Source?
+
+    func source(for current: Key?) -> Source? {
+        guard let current, current == checked else { return nil }
+        return choice ?? .live
+    }
+    mutating func receive(_ value: SearchIndexSnapshot?, for key: Key, failed: Bool = false) {
+        if choice == nil, value != nil || failed { choice = .saved }
+        snapshot = value; checked = key
+    }
+    mutating func clear(keepingChoice: Bool) {
+        checked = nil; snapshot = nil
+        if !keepingChoice { choice = nil }
+    }
+    mutating func invalidate(search: inout FolderSearchState) {
+        snapshot = nil
+        if choice == .saved {
+            if checked != nil { generation &+= 1 }
+            checked = nil
+            search = FolderSearchState()
+        }
+    }
+}
+
 /// A name found by searching subfolders, described with the folder it was found in.
 struct FolderSearchRow: Identifiable, Sendable {
     let row: FolderRow
@@ -31,6 +66,9 @@ struct FolderSearchState {
         var scope: FolderSearchScope = .subfolders
         var options = SearchQueryOptions()
         var extraction = SearchExtractionOptions()
+        var saved = false
+        var savedAt: Date?
+        var savedGeneration = 0
     }
     var key: Key?
     var rows: [FolderSearchRow] = []
@@ -45,6 +83,7 @@ struct FolderSearchState {
         let limits = RemoteFolderSearch.Limits()
         let searched = progress.foldersSearched
         var parts = ["Searched \(searched.formatted()) \(searched == 1 ? "folder" : "folders")."]
+        if key?.saved == true { parts = [] }
         if key?.scope == .contents {
             parts.append("Checked \(progress.filesSearched.formatted()) files.")
             if progress.skippedFiles > 0 { parts.append("Skipped \(progress.skippedFiles.formatted()) unsupported, oversized or linked files.") }
@@ -69,7 +108,7 @@ struct FolderSearchState {
     mutating func apply(_ update: RemoteFolderSearch.Update, for key: Key) {
         guard self.key == key else { return }
         rows += update.matches.map { FolderSearchRow($0, root: key.root) }
-        rows += update.contentMatches.map { FolderSearchRow($0.entry, root: key.root, snippet: ($0.page.map { "Page \($0)" } ?? "Line \($0.line)") + " · " + $0.snippet, page: $0.page) }
+        rows += update.contentMatches.map { FolderSearchRow($0.destination(query: key.query, options: key.options, savedRoot: key.saved ? key.root : nil), root: key.root, snippet: ($0.page.map { "Page \($0)" } ?? "Line \($0.line)") + " · " + $0.snippet, page: $0.page) }
         progress = update
     }
 }
@@ -99,17 +138,6 @@ private final class PartialRowsUpdate: @unchecked Sendable {
         waiting = nil
         if value == nil { running = false }
         return value
-    }
-}
-
-/// Where Up and Down move a folder's keyboard selection.
-enum FolderKeyboardSelection {
-    /// Moves `delta` rows, stopping at either end. With nothing selected, or a selection no longer
-    /// listed, Down starts at the top and Up at the bottom.
-    static func moved(_ current: String?, by delta: Int, in ids: [String]) -> String? {
-        guard !ids.isEmpty else { return nil }
-        guard let current, let index = ids.firstIndex(of: current) else { return delta > 0 ? ids.first : ids.last }
-        return ids[min(max(index + delta, 0), ids.count - 1)]
     }
 }
 
@@ -178,6 +206,12 @@ struct FolderView: View {
     @State private var resolving: String?
     @State private var resolveTask: Task<Void, Never>?
     @State private var searchScope = FolderSearchScope.folder
+    @State private var contentIndex = FolderContentIndex()
+    @State private var pendingSearchSelection: RemotePathKey?
+    @State private var pendingFolderSelection: RemotePathKey?
+    @State private var editingTypes = false
+    @State private var newFolder = false
+    @State private var types = ""
     @State private var search = FolderSearchState()
     @State private var searchOptions = SearchQueryOptions()
     @State private var extraction = SearchExtractionOptions()
@@ -186,7 +220,8 @@ struct FolderView: View {
     @State private var searchPresented = false
     @FocusState private var searchFocused: Bool
     /// The row a hardware keyboard's arrow keys have selected; Return opens it.
-    @State private var keyboardSelection: String?
+    @State private var cursor = FolderCursor()
+    private var keyboardSelection: RemotePathKey? { cursor.key }
     @State private var choosingUploads = false
     @State private var choosingPhotos = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
@@ -200,7 +235,16 @@ struct FolderView: View {
     @State private var selecting = false
     /// By their bytes, as a server tells names apart: marking one never marks another that differs from it
     /// only in how an accent is written.
-    @State private var marked: Set<RemotePathKey> = []
+    @State private var marked = FolderMarks()
+    @State private var marksRevision = 0
+    @State private var review: SelectionReview?
+    @State private var reviewedAction: (SelectionReview, SelectionAction)?
+    @State private var preparingSelection = false
+    @State private var deleteRevision: Int?
+    private var ready: Bool {
+        marksRevision == visibleRevision && !preparingSelection && appliedFilter == filter
+            && appliedShowHidden == showHidden && appliedSearchOptions == searchOptions && !searchingSubfolders
+    }
     /// Changes with `selecting` and `marked`, so that the rows are drawn again.
     @State private var markRevision = 0
     @State private var deleteRequest: DeleteRequest?
@@ -225,7 +269,7 @@ struct FolderView: View {
         filter.isEmpty ? ("This folder is empty", "folder", "Pull down to check for new files.")
             : ("No matching names", "magnifyingglass", "Filtering names in this folder only.")
     }
-    var body: some View {
+    private var folderContent: some View {
         // One view, not a Group: a Group's lifecycle modifiers would run per branch.
         VStack(spacing: 0) {
             if loading && listing == nil {
@@ -253,7 +297,25 @@ struct FolderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(RemoteFilesStyle.contentFade, value: listing == nil)
         .safeAreaBar(edge: .top, spacing: 0) {
-            if searchPresented, searchScope == .contents, searchQuery.isEmpty {
+            if searchScope == .contents, let contentSource, contentIndex.snapshot != nil || contentSource == .saved {
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("Search in", selection: Binding(get: { contentSource }, set: { contentIndex.choice = $0 })) {
+                        Text("Live").tag(FolderContentIndex.Source.live)
+                        Text("Saved").tag(FolderContentIndex.Source.saved)
+                    }.pickerStyle(.segmented)
+                    if contentSource == .saved, let savedIndex {
+                        Text("Saved \(savedIndex.createdAt.formatted()) · \(savedIndex.documents.count) files"
+                             + (savedIndex.isPartial || (showHidden && !savedIndex.includeHidden) ? " · Partial coverage" : ""))
+                    }
+                    let filters = [searchOptions.caseSensitive ? "Match Case" : "", searchOptions.wholeWord ? "Whole Words" : "",
+                                   searchOptions.fileExtension].filter { !$0.isEmpty }
+                    if !filters.isEmpty { Text(filters.joined(separator: " · ")) }
+                }.font(.caption).padding(.horizontal).padding(.vertical, 5)
+                // Cancel removes these controls as the keyboard hides. As with
+                // ReaderFindBar, keep their removal out of the keyboard animation.
+                .transition(.identity)
+                .transaction { $0.animation = nil }
+            } else if searchPresented, searchScope == .contents, searchQuery.isEmpty {
                 Text(extraction.includePDF || extraction.includeOCR
                      ? "Searches text files, PDFs and images in this folder and its subfolders."
                      : "Searches text files in this folder and its subfolders.")
@@ -273,7 +335,7 @@ struct FolderView: View {
         .toolbarTitleMenu { ancestorsMenu }
         // iOS 27.2's floating search bar can intercept visible result rows after
         // keyboard dismissal. Keep search in the navigation bar.
-        .searchable(text: $filter, isPresented: $searchPresented, placement: .navigationBarDrawer(displayMode: .always), prompt: searchPrompt)
+        .searchable(text: searchText, isPresented: $searchPresented, placement: .navigationBarDrawer(displayMode: .always), prompt: searchPrompt)
         .searchFocused($searchFocused)
         .searchScopes($searchScope) {
             Text("This Folder").tag(FolderSearchScope.folder)
@@ -285,7 +347,7 @@ struct FolderView: View {
             TransferStatus(model: model)
             if selecting {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button(allMarked ? "Deselect All" : "Select All") { markAll(!allMarked) }
+                    Button(allMarked ? "Deselect All" : "Select All") { markAll(!allMarked) }.disabled(!ready)
                         .accessibilityIdentifier("selection-all")
                 }
                 // Pinned: in an iPad's folder column there is not room for everything beside the title, and
@@ -293,9 +355,10 @@ struct FolderView: View {
                 ToolbarItem(placement: .topBarPinnedTrailing) {
                     Button("Done") { stopSelecting() }.fontWeight(.semibold).accessibilityIdentifier("selection-done")
                 }
-                FolderSelectionBar(count: marked.count, canAct: canManage && model.files.deletion == nil,
-                                   move: { if let listing { model.sheet = .move(profile, listing.path, markedEntries, showHidden) } },
-                                   delete: { askToDelete(markedEntries) })
+                FolderSelectionBar(count: marked.count, hidden: marked.hidden,
+                                   canAct: ready && canManage && model.files.deletion == nil,
+                                   move: { prepareSelection(.move) }, delete: { prepareSelection(.delete) },
+                                   review: { prepareSelection(.review) })
             }
             // Done takes this menu's place while rows are being marked.
             if !selecting {
@@ -308,6 +371,7 @@ struct FolderView: View {
                         }.disabled(listing == nil)
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                         if model.fileManager != nil {
+                            Button("New Folder", systemImage: "folder.badge.plus") { newFolder = true }.disabled(!canManage)
                             Button("Select", systemImage: "checkmark.circle") { startSelecting() }
                                 .disabled(listing == nil || visible.isEmpty || searchingSubfolders)
                         }
@@ -318,6 +382,7 @@ struct FolderView: View {
                                 .disabled(listing == nil || !model.canTransfer)
                             Button("Upload Photos…", systemImage: "photo.on.rectangle") { choosingPhotos = true }
                                 .disabled(listing == nil || !model.canTransfer || preparingPhotos)
+                            Button("Downloads", systemImage: "arrow.down.circle") { model.sheet = .downloads }
                         }
                     }
                     Section {
@@ -329,6 +394,7 @@ struct FolderView: View {
                     Section {
                         Menu("Search Options", systemImage: "line.3.horizontal.decrease") {
                             SearchOptionsControls(options: $searchOptions)
+                            Button("Custom Extensions…") { types = searchOptions.fileExtension; editingTypes = true }
                             Toggle("Include PDF Text", isOn: $extraction.includePDF)
                             Toggle("Recognize Text in Images and Scans", isOn: $extraction.includeOCR)
                         }
@@ -348,10 +414,23 @@ struct FolderView: View {
         }
         .navigationBarBackButtonHidden(selecting)
         .preference(key: SelectingRowsKey.self, value: selecting)
+        .modifier(NewFolderPrompt(model: model, profile: profile, listing: listing, presented: $newFolder))
         .deleteConfirmation($deleteRequest) { delete($0) }
         .renamePrompt($renaming, taken: { name in listing?.rows.contains { $0.entry.name.utf8.elementsEqual(name.utf8) } ?? false },
                       rename: { rename($0, to: $1) })
-        .onChange(of: visibleRevision) { pruneMarks() }
+    }
+
+    var body: some View {
+        folderContent
+        .task(id: visibleRevision) { await reconcileMarks(); revealRequestedFile() }
+        .onChange(of: isFrontmost ? model.revealRequest?.id : nil, initial: true) { revealRequestedFile() }
+        .onChange(of: loading) { revealRequestedFile() }
+        .sheet(item: $review, onDismiss: {
+            if let (value, action) = reviewedAction { reviewedAction = nil; finishReview(value, action: action) }
+        }) { value in
+            SelectionReviewView(value: value, downloadSlots: model.downloadSlots, copySlots: model.copySlots,
+                                perform: { reviewedAction = (value, $0); review = nil }).coversKeyboardCommands()
+        }
         .onChange(of: model.folderChangeCount(profile.id, path: path)) { showMoved() }
         .onChange(of: searchingSubfolders) { _, searching in if searching, selecting { stopSelecting() } }
         .task(id: ReloadWork(foreground: model.isForeground, session: model.sessionRevision, refresh: refreshID,
@@ -401,9 +480,26 @@ struct FolderView: View {
             await model.indexUpdates.updateIfDue(profile, root: listing.path, model: model)
         }
         .sheet(isPresented: $showingSearchIndex) {
-            SearchIndexView(model: model, profile: profile, root: path, includeHidden: showHidden).coversKeyboardCommands()
+            SearchIndexView(model: model, profile: profile, root: path, includeHidden: showHidden) { snapshot, query, options, selected in
+                contentIndex.choice = .saved
+                contentIndex.receive(snapshot, for: indexKey(path))
+                searchOptions = options
+                filter = query; searchScope = .contents; searchPresented = true
+                // Restore the manager's results inside the folder on Back, at the opened file.
+                pendingSearchSelection = selected
+            }.coversKeyboardCommands()
         }
-        .task(id: SearchWork(options: searchOptions, extraction: extraction, scope: searchScope, filter: filter, showHidden: showHidden, path: listing?.path, foreground: model.isForeground, session: model.sessionRevision, refresh: lastRefreshID)) {
+        .alert("File Extensions", isPresented: $editingTypes) {
+            TextField("md, txt, swift", text: $types).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Apply") { searchOptions.fileExtension = types }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Separate extensions with commas. Leave blank for all types.") }
+        .task(id: indexWork) { await observeIndex() }
+        .task(id: SearchWork(source: contentSource, savedAt: savedIndex?.createdAt,
+                             savedGeneration: contentSource == .saved ? contentIndex.generation : 0,
+                             options: searchOptions, extraction: extraction, scope: searchScope, filter: filter,
+                             showHidden: showHidden, path: listing?.path, foreground: model.isForeground,
+                             session: model.sessionRevision, refresh: lastRefreshID)) {
             await searchSubfolders()
         }
         .task {
@@ -449,7 +545,48 @@ struct FolderView: View {
     }
     private struct VisibleWork: Equatable { let filter: String, showHidden: Bool, order: FolderSortOrder, options: SearchQueryOptions }
     private struct SettledWork: Equatable { let path: String?, loading: Bool, failed: Bool, foreground: Bool, session: Int }
+    private func observeIndex() async {
+        guard let work = indexWork else {
+            contentIndex.clear(keepingChoice: searchScope == .contents)
+            return
+        }
+        let store = await model.searchIndexStore()
+        do {
+            var first = true
+            for await _ in try await store.changes(profile: profile, root: work.root.path) {
+                guard !Task.isCancelled, work == indexWork else { return }
+                if !first { contentIndex.invalidate(search: &search) }
+                first = false
+                do {
+                    let value = try await store.load(profile: profile, root: work.root.path)
+                    guard !Task.isCancelled, work == indexWork else { return }
+                    if value == nil { contentIndex.invalidate(search: &search) }
+                    contentIndex.receive(value, for: work)
+                } catch {
+                    guard !Task.isCancelled, work == indexWork else { return }
+                    contentIndex.invalidate(search: &search)
+                    contentIndex.receive(nil, for: work, failed: true)
+                }
+            }
+        } catch {
+            guard !Task.isCancelled, work == indexWork else { return }
+            contentIndex.invalidate(search: &search)
+            contentIndex.receive(nil, for: work, failed: true)
+        }
+    }
+    private func indexKey(_ root: String) -> FolderContentIndex.Key {
+        .init(root: RemotePathKey(root), revision: model.listingGeneration(profile.id), session: model.sessionRevision)
+    }
+    private var indexWork: FolderContentIndex.Key? {
+        guard searchScope == .contents, model.isForeground, !showingSearchIndex, let root = listing?.path else { return nil }
+        return indexKey(root)
+    }
+    private var contentSource: FolderContentIndex.Source? {
+        searchScope == .contents ? contentIndex.source(for: indexWork) : .live
+    }
+    private var savedIndex: SearchIndexSnapshot? { contentSource == .saved ? contentIndex.snapshot : nil }
     private struct SearchWork: Equatable {
+        let source: FolderContentIndex.Source?, savedAt: Date?, savedGeneration: Int
         let options: SearchQueryOptions, extraction: SearchExtractionOptions, scope: FolderSearchScope, filter: String
         let showHidden: Bool, path: String?, foreground: Bool, session: Int, refresh: Int
     }
@@ -488,6 +625,14 @@ struct FolderView: View {
             sort.choose(order, canonicalPath: listing?.path)
         })
     }
+    private var searchText: Binding<String> {
+        Binding(get: { filter }, set: { value in
+            // Observe the edit itself. Typing and clearing can happen before
+            // the listing arrives or before SwiftUI delivers another update.
+            if value != filter { pendingFolderSelection = nil }
+            filter = value
+        })
+    }
     private var searchQuery: String { filter.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var searchPrompt: String {
         switch searchScope {
@@ -521,7 +666,7 @@ struct FolderView: View {
                     }
                 }
                 .font(.footnote).foregroundStyle(.secondary).listRowSeparator(.hidden)
-                ForEach(search.rows) { result in
+                ForEach(search.rows, id: \.row.pathKey) { result in
                     link(for: result.row, subtitle: result.subtitle, snippet: result.snippet, page: result.page).listRowInsets(.vertical, 7)
                 }
             }
@@ -540,10 +685,10 @@ struct FolderView: View {
     /// result is somewhere below, and is managed from the folder it is in.
     private func link(for row: FolderRow, subtitle: String, visibleSubtitle: String?? = nil, snippet: String? = nil, page: Int? = nil,
                       manageable: Bool = false) -> some View {
-        let entry = row.entry, selected = keyboardSelection == row.id
+        let entry = row.entry, selected = keyboardSelection == row.pathKey
         let destination = destination(of: entry, page: page)
-        let marking = selecting && manageable, isMarked = marking && marked.contains(RemotePathKey(row.id))
-        return Button { if marking { toggleMark(row.id) } else { open(entry, page: page) } } label: {
+        let marking = selecting && manageable, isMarked = marking && marksRevision == visibleRevision && marked.contains(row.pathKey)
+        return Button { if marking { if ready { toggleMark(row.id) } } else { open(entry, page: page) } } label: {
             HStack(spacing: 8) {
                 // Always there, and given no width until rows are being marked: one shape, as above.
                 Image(systemName: isMarked ? "checkmark.circle.fill" : "circle")
@@ -604,33 +749,64 @@ struct FolderView: View {
             }
         }
     }
-    private var markedEntries: [RemoteEntry] { listing?.rows.filter { marked.contains(RemotePathKey($0.id)) }.map(\.entry) ?? [] }
-    private var allMarked: Bool { !visible.isEmpty && marked.count >= visible.count && visible.allSatisfy { marked.contains(RemotePathKey($0.id)) } }
+    private var allMarked: Bool { !visible.isEmpty && marked.count - marked.hidden == visible.count }
     private func startSelecting(with id: String? = nil) {
-        keyboardSelection = nil
+        cursor = FolderCursor()
         withAnimation(RemoteFilesStyle.statusSpring) {
-            selecting = true; marked = id.map { [RemotePathKey($0)] } ?? []; markRevision &+= 1
+            selecting = true; marked = FolderMarks(); marksRevision = visibleRevision
+            if let id { marked.toggle(RemotePathKey(id)) }
+            markRevision &+= 1
         }
     }
     private func stopSelecting() {
-        withAnimation(RemoteFilesStyle.statusSpring) { selecting = false; marked = []; markRevision &+= 1 }
+        withAnimation(RemoteFilesStyle.statusSpring) { selecting = false; marked = FolderMarks(); markRevision &+= 1 }
     }
     private func toggleMark(_ id: String) {
-        if marked.remove(RemotePathKey(id)) == nil { marked.insert(RemotePathKey(id)) }
-        markRevision &+= 1
+        marked.toggle(RemotePathKey(id)); markRevision &+= 1
     }
-    /// Marks the rows on screen, which a filter may have narrowed, or clears every mark.
     private func markAll(_ all: Bool) {
-        marked = all ? Set(visible.map { RemotePathKey($0.id) }) : []
-        markRevision &+= 1
+        marked = FolderMarks(all: all ? visible : nil); markRevision &+= 1
     }
-    /// A row that has gone from the folder is no longer marked.
-    private func pruneMarks() {
-        guard selecting, !marked.isEmpty, let listing else { return }
-        let kept = marked.intersection(listing.rows.map { RemotePathKey($0.id) })
-        guard kept.count != marked.count else { return }
-        // With every marked row gone, moved away or deleted, there is nothing left to act on.
-        if kept.isEmpty { stopSelecting() } else { marked = kept; markRevision &+= 1 }
+    private func reconcileMarks() async {
+        guard selecting, marksRevision != visibleRevision else { return }
+        let old = marked, revision = visibleRevision, generation = markRevision
+        let rows = listing?.rows ?? [], displayed = visible
+        let kept = await Task.detached { old.reconciled(listing: rows, visible: displayed) }.value
+        guard !Task.isCancelled, generation == markRevision, revision == visibleRevision else { return }
+        marksRevision = revision
+        if old.count > 0 && kept.count == 0 { stopSelecting() }
+        else { marked = kept; markRevision &+= 1 }
+    }
+    private func prepareSelection(_ action: SelectionAction) {
+        guard ready, let listing, canManage else { return }
+        preparingSelection = true
+        let snapshot = marked, displayed = visible, revision = visibleRevision, generation = markRevision
+        Task {
+            defer { preparingSelection = false }
+            let value = await Task.detached {
+                SelectionReview(marks: snapshot, rows: listing.rows, visible: displayed,
+                                revision: revision, generation: generation)
+            }.value
+            guard selecting, generation == markRevision, revision == visibleRevision, canManage else { return }
+            if action == .review || snapshot.hidden > 0 { review = value }
+            else { finishReview(value, action: action) }
+        }
+    }
+    private func finishReview(_ value: SelectionReview, action: SelectionAction) {
+        review = nil
+        guard selecting, value.generation == markRevision, value.revision == visibleRevision,
+              appliedFilter == filter, appliedShowHidden == showHidden, appliedSearchOptions == searchOptions,
+              let listing, canManage, model.files.deletion == nil else { return }
+        switch action {
+        case .visible: marked = value.visibleMarks; markRevision &+= 1
+        case .move: model.sheet = .move(profile, listing.path, value.entries, showHidden)
+        case .delete: askToDelete(value.entries)
+        case .download:
+            guard value.downloads.count <= model.downloadSlots else { model.errorMessage = "The download queue changed. Review your selection."; return }
+            model.enqueueDownloads(profile: profile, entries: value.downloads); stopSelecting()
+        case .copy: model.sheet = .copy(profile, value.copies)
+        case .review: break
+        }
     }
     /// Starts the deletion and takes its rows off the screen at once. What the server refuses comes back
     /// when the folder is listed again at the end, with an explanation.
@@ -641,10 +817,17 @@ struct FolderView: View {
             model.files.failure = .init(title: "Still deleting", message: "Wait for the deletion under way to finish, or cancel it, then delete \(entries.count == 1 ? "this" : "these").")
             return
         }
+        deleteRevision = selecting ? visibleRevision : nil
         deleteRequest = DeleteRequest(entries: entries)
     }
     private func delete(_ entries: [RemoteEntry]) {
         guard let listing, canManage, model.files.deletion == nil, !entries.isEmpty else { return }
+        if let deleteRevision {
+            guard selecting, ready, deleteRevision == visibleRevision else {
+                model.files.failure = .init(title: "Selection changed", message: "Review the current selection and try again.")
+                return
+            }
+        }
         model.deleteItems(entries, in: listing.path, profile: profile)
         guard let pending = model.files.deletion, pending.connectionID == profile.id else { return }
         let remaining = listing.removing(pending.paths)
@@ -705,27 +888,23 @@ struct FolderView: View {
         if let target = entry.followingLink() { return target.openingPage(page) }
         return entry.kind == .symlink ? nil : entry.openingPage(page)
     }
-    /// Asked on every update, so it costs nothing until a keyboard has selected a row.
+    private var keyboardCount: Int { listing == nil ? 0 : searchingSubfolders ? search.rows.count : visible.count }
+    private var hasKeyboardRows: Bool { keyboardCount > 0 }
+    private func key(at index: Int) -> RemotePathKey {
+        searchingSubfolders ? search.rows[index].row.pathKey : visible[index].pathKey
+    }
     private var keyboardSelectionIsListed: Bool {
-        guard let keyboardSelection, listing != nil else { return false }
-        return searchingSubfolders ? search.rows.contains { $0.row.id == keyboardSelection } : visible.contains { $0.id == keyboardSelection }
-    }
-    /// Whether the arrow keys have anything to move through, without building the rows.
-    private var hasKeyboardRows: Bool {
-        guard listing != nil else { return false }
-        return searchingSubfolders ? !search.rows.isEmpty : !visible.isEmpty
-    }
-    /// The rows on screen, in order, with the PDF page a content match opens.
-    private var keyboardRows: [(row: FolderRow, page: Int?)] {
-        guard listing != nil else { return [] }
-        return searchingSubfolders ? search.rows.map { ($0.row, $0.page) } : visible.map { ($0, nil) }
+        cursor.key != nil && cursor.offset < keyboardCount && key(at: cursor.offset) == cursor.key
     }
     private func moveKeyboardSelection(_ delta: Int) {
-        keyboardSelection = FolderKeyboardSelection.moved(keyboardSelection, by: delta, in: keyboardRows.map(\.row.id))
+        cursor.move(delta, count: keyboardCount, keyAt: key)
     }
     private func openKeyboardSelection() {
-        guard let selected = keyboardRows.first(where: { $0.row.id == keyboardSelection }) else { return }
-        open(selected.row.entry, page: selected.page)
+        guard keyboardSelectionIsListed else { return }
+        if searchingSubfolders {
+            let hit = search.rows[cursor.offset]
+            open(hit.row.entry, page: hit.page)
+        } else { open(visible[cursor.offset].entry, page: nil) }
     }
     private func open(_ entry: RemoteEntry, page: Int?) {
         if let destination = destination(of: entry, page: page) {
@@ -901,10 +1080,35 @@ struct FolderView: View {
         guard searchScope != .folder, !query.isEmpty, let root = listing?.path,
               model.isForeground, !model.isDisconnecting else { search = FolderSearchState(); return }
         let revision = model.sessionRevision
-        let key = FolderSearchState.Key(query: query, root: root, includeHidden: showHidden,
+        var key = FolderSearchState.Key(query: query, root: root, includeHidden: showHidden,
                                         sessionRevision: revision, refresh: lastRefreshID, scope: searchScope, options: searchOptions, extraction: extraction)
+        guard let contentSource else { search = FolderSearchState(); return }
+        let saved = contentSource == .saved
+        key.saved = saved
+        key.savedAt = saved ? savedIndex?.createdAt : nil
+        key.savedGeneration = saved ? contentIndex.generation : 0
         guard !search.isFinished(for: key) else { return }
+        cursor = FolderCursor()
         search = FolderSearchState(key: key)
+        if saved {
+            guard let savedIndex else { search.error = "Saved text is unavailable. Choose Live to search the server."; return }
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+                for try await batch in RemoteFolderSearch.savedResults(matching: query, snapshot: savedIndex,
+                        includeHidden: showHidden, options: searchOptions, root: root) {
+                    try Task.checkCancellation()
+                    guard revision == model.sessionRevision else { return }
+                    search.apply(batch, for: key)
+                    if let pendingSearchSelection, batch.isFinished {
+                        if let i = search.rows.firstIndex(where: { $0.row.pathKey == pendingSearchSelection }) {
+                            cursor.select(search.rows[i].row, at: i)
+                        }
+                        self.pendingSearchSelection = nil
+                    }
+                }
+            } catch { if !Task.isCancelled { search.error = error.localizedDescription } }
+            return
+        }
         do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
         do {
             let updates = searchScope == .contents
@@ -931,8 +1135,26 @@ struct FolderView: View {
             model.handle(error, profile: profile)
         }
     }
+    private func revealRequestedFile() {
+        guard isFrontmost else { return }
+        // Consume on entry, before an uncached listing returns. A newer filter
+        // must take precedence over a request to reveal a row.
+        if let target = model.takeRevealRequest(on: profile.id, directory: path) {
+            pendingFolderSelection = target
+            filter = ""; searchScope = .folder; searchOptions = .init(); searchPresented = false
+            if RemotePath.isHidden(RemotePath.name(of: target.path)) { showHidden = true }
+        }
+        guard let target = pendingFolderSelection else { return }
+        // A subsequent search supersedes this reveal, including during a slow listing.
+        guard filter.isEmpty, searchOptions == .init(), searchScope == .folder else { pendingFolderSelection = nil; return }
+        guard listing != nil, !loading, appliedFilter.isEmpty, appliedSearchOptions == .init(), appliedShowHidden == showHidden else { return }
+        pendingFolderSelection = nil
+        if let index = visible.firstIndex(where: { $0.pathKey == target }) { cursor.select(visible[index], at: index) }
+    }
     private func setVisible(_ rows: [FolderRow]) {
         visible = rows; visibleRevision &+= 1
+        if !searchingSubfolders { cursor.reconcile(rows) }
+        review = nil
     }
     private func updateVisible() async {
         guard let listing else { return }
@@ -959,7 +1181,7 @@ struct FolderView: View {
 private struct FolderRowList<Row: View>: View, Equatable {
     let rows: [FolderRow]
     let revision: Int
-    let selection: String?
+    let selection: RemotePathKey?
     let resolving: String?
     /// Changes when rows are marked or unmarked.
     var marks = 0
@@ -982,7 +1204,7 @@ private struct FolderRowList<Row: View>: View, Equatable {
                 // gives the sections new identities.
                 ForEach(0..<FolderRowSections.count(for: rows.count), id: \.self) { section in
                     Section {
-                        ForEach(rows[FolderRowSections.rows(in: section, of: rows.count)]) { row($0).listRowInsets(.vertical, 7) }
+                        ForEach(rows[FolderRowSections.rows(in: section, of: rows.count)], id: \.pathKey) { row($0).listRowInsets(.vertical, 7) }
                     }
                     .id(FolderRowSections.Identity(revision: revision, section: section))
                 }
@@ -1222,7 +1444,7 @@ enum FolderRowSections {
 /// Scrolls `list` to keep the keyboard selection in view. The ScrollViewReader is added only once
 /// a row is selected, so folders browsed by touch keep their list unchanged. Down and Up start at
 /// the first and last row, so the scroll offset this resets doesn't matter.
-@MainActor @ViewBuilder private func followingKeyboardSelection(_ selection: String?, @ViewBuilder _ list: () -> some View) -> some View {
+@MainActor @ViewBuilder private func followingKeyboardSelection(_ selection: RemotePathKey?, @ViewBuilder _ list: () -> some View) -> some View {
     let list = list()
     if selection == nil { list } else {
         ScrollViewReader { proxy in

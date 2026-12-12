@@ -2,6 +2,18 @@
 import SwiftUI
 import RemoteFilesCore
 
+extension RemoteFolderSearch.ContentMatch {
+    var pathKey: RemotePathKey { RemotePathKey(entry.path) }
+    func destination(query: String, options: SearchQueryOptions, savedRoot: String?) -> RemoteEntry {
+        let file = savedRoot.map { root in
+            RemoteEntry(name: entry.name, path: entry.path, kind: .file, size: entry.size,
+                        modifiedAt: entry.modifiedAt, canonicalRoot: root)
+        } ?? entry
+        if let page { return file.openingPage(page) }
+        return file.openingPassage(passage(query: query, options: options))
+    }
+}
+
 struct SearchOptionsControls: View {
     @Binding var options: SearchQueryOptions
     var body: some View {
@@ -14,6 +26,9 @@ struct SearchOptionsControls: View {
             Text("PDF (.pdf)").tag("pdf")
             Text("PNG (.png)").tag("png")
             Text("JPEG (.jpg)").tag("jpg")
+            if !["", "md", "txt", "pdf", "png", "jpg"].contains(options.fileExtension) {
+                Text(options.fileExtension).tag(options.fileExtension)
+            }
         }
     }
 }
@@ -24,9 +39,11 @@ struct SearchIndexView: View {
     let profile: ConnectionProfile
     let root: String
     let includeHidden: Bool
+    var onOpen: ((SearchIndexSnapshot, String, SearchQueryOptions, RemotePathKey) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var snapshot: SearchIndexSnapshot?
     @State private var query = ""
+    @State private var pending = false
     @State private var options = SearchQueryOptions()
     @State private var extraction = SearchExtractionOptions(includePDF: true)
     @State private var results: [RemoteFolderSearch.ContentMatch] = []
@@ -99,6 +116,8 @@ struct SearchIndexView: View {
                         Toggle("Include PDF Text", isOn: $extraction.includePDF)
                         Toggle("Recognize Text in Images and Scans", isOn: $extraction.includeOCR)
                         SearchOptionsControls(options: $options)
+                        TextField("Extensions, e.g. md, swift", text: $options.fileExtension)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                 } footer: {
                     if optionsExpanded {
@@ -107,13 +126,14 @@ struct SearchIndexView: View {
                 }
                 if let error { Section { Text(error).foregroundStyle(.red) } }
                 Section("Matches in Saved Text") {
-                    if !query.isEmpty && results.isEmpty { Text("No matches in this index.").foregroundStyle(.secondary) }
-                    ForEach(results, id: \.entry.path) { match in
+                    if pending { ProgressView("Searching…") }
+                    else if !query.isEmpty && results.isEmpty { Text("No matches in this index.").foregroundStyle(.secondary) }
+                    ForEach(results, id: \.pathKey) { match in
                         Button {
+                            if let snapshot { onOpen?(snapshot, query, options, match.pathKey) }
                             dismiss()
                             // The reader rechecks the canonical search root when fetching current bytes.
-                            let entry = RemoteEntry(name: match.entry.name, path: match.entry.path, kind: .file,
-                                size: match.entry.size, modifiedAt: match.entry.modifiedAt, canonicalRoot: root).openingPage(match.page)
+                            let entry = match.destination(query: query, options: options, savedRoot: root)
                             model.openInWorkspace(.file(profile.id, entry))
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
@@ -134,12 +154,10 @@ struct SearchIndexView: View {
             .onChange(of: model.sessionRevision) { _, _ in
                 building = false; results = []; snapshot = nil; dismiss()
             }
-            .task(id: "\(model.isForeground)-\(model.indexUpdates.savedRevision)") {
-                if model.isForeground { await loadIndex() }
-                else { snapshot = nil; results = [] }
-            }
+            .task(id: model.isForeground) { await observeIndex() }
             .task(id: "\(buildRevision)-\(model.isForeground)-\(model.sessionRevision)") { await buildIndex() }
-            .task(id: "\(query)-\(options)-\(indexRevision)-\(model.isForeground)") { await searchIndex() }
+            .task(id: QueryWork(query: query, options: options, revision: indexRevision,
+                                hidden: includeHidden, active: model.isForeground)) { await searchIndex() }
         }
     }
 
@@ -171,9 +189,20 @@ struct SearchIndexView: View {
         buildSession = model.sessionRevision; building = true; buildRevision += 1
     }
 
-    private func loadIndex() async {
+    private func observeIndex() async {
+        guard model.isForeground else { snapshot = nil; results = []; return }
+        let store = await model.searchIndexStore()
         do {
-            let store = await model.searchIndexStore()
+            for await _ in try await store.changes(profile: profile, root: root) {
+                guard !Task.isCancelled, model.isForeground else { return }
+                results = []; snapshot = nil; indexRevision += 1
+                await loadIndex(store)
+            }
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+
+    private func loadIndex(_ store: SearchIndexStore) async {
+        do {
             let saved = try await store.load(profile: profile, root: root)
             try Task.checkCancellation()
             let automatic = saved == nil ? false : try await store.updatesAutomatically(profile: profile, root: root)
@@ -214,7 +243,7 @@ struct SearchIndexView: View {
             try await store.save(snapshot, profile: profile, root: root, generation: generation)
             reservation = nil
             try Task.checkCancellation()
-            self.snapshot = snapshot; indexRevision += 1
+            // The shared store publishes the committed snapshot to every window.
             let read = final.filesSearched - final.reusedFiles
             buildSummary = previous == nil ? nil
                 : "Read \(read) new or changed \(read == 1 ? "file" : "files") and kept \(final.reusedFiles) unchanged."
@@ -235,17 +264,23 @@ struct SearchIndexView: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    private struct QueryWork: Equatable {
+        let query: String, options: SearchQueryOptions, revision: Int, hidden: Bool, active: Bool
+    }
     private func searchIndex() async {
-        guard model.isForeground, let snapshot else { results = []; return }
-        let query = query, options = options
+        results = []; pending = false
+        guard model.isForeground, let snapshot, !query.isEmpty else { return }
+        let query = query, options = options, revision = indexRevision
+        pending = true
+        defer { if !Task.isCancelled { pending = false } }
         do {
-            try await Task.sleep(for: .milliseconds(150))
-            let worker = Task.detached {
-                try RemoteFolderSearch.indexedContents(matching: query, snapshot: snapshot, includeHidden: includeHidden, options: options, root: root)
+            try await Task.sleep(for: .milliseconds(100))
+            for try await batch in RemoteFolderSearch.savedResults(matching: query, snapshot: snapshot,
+                    includeHidden: includeHidden, options: options, root: root) {
+                try Task.checkCancellation()
+                guard self.query == query, self.options == options, revision == indexRevision else { return }
+                results += batch.contentMatches
             }
-            let update = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
-            try Task.checkCancellation()
-            results = update.contentMatches
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 }

@@ -162,20 +162,26 @@ public actor DemoRemoteFileService: RemoteFileService {
         return data
     }
     public func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
-        try await pause()
-        if let uploaded = await DemoUploads.shared.entry(at: path) { return uploaded }
-        guard !(await DemoUploads.shared.isRemoved(path)) else { throw RemoteFileError.notFound }
-        if await DemoUploads.shared.isMovedFolder(path) { return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .directory) }
-        if path == "." || path == "/Projects" || path == Self.searchSampleFolder || path == Self.thousandFilesFolder || path == DemoCertificates.folder ||
-            path.hasSuffix("/Reports") || path.hasSuffix("/Reports/2026") || path.hasSuffix("/Empty") {
-            let canonical = path == "." ? "/Projects" : path
-            return RemoteEntry(name: RemotePath.name(of: canonical), path: canonical, kind: .directory)
+        let root = "/Projects"
+        var item = RemoteEntry(name: "Projects", path: root, kind: .directory)
+        if path == "." || path == root { try await pause(); return item }
+        guard path.utf8.starts(with: "/Projects/".utf8) else { throw RemoteFileError.notFound }
+        // Walk actual listings, including edits and moves. In particular, a pasted
+        // file path is not necessarily the sample link to Weekly review.md.
+        for component in RemotePath.components(of: path, under: root) {
+            guard item.kind == .directory else { throw RemoteFileError.notFound }
+            let folder = try await listDirectory(profile: profile, path: item.path)
+            guard let child = folder.entries.first(where: { $0.name.utf8.elementsEqual(component.utf8) }) else {
+                throw RemoteFileError.notFound
+            }
+            if child.kind == .symlink {
+                guard let target = child.linkTarget, !(await DemoUploads.shared.isRemoved(target.path)) else {
+                    throw RemoteFileError.notFound
+                }
+                item = target
+            } else { item = child }
         }
-        if let entry = Self.searchSampleEntry(path) { return entry }
-        if RemotePath.parent(of: path) == DemoCertificates.folder { return DemoCertificates.entry(named: RemotePath.name(of: path)) }
-        if path.hasSuffix("/Old notes") { throw RemoteFileError.notFound }
-        if path.hasSuffix("/Current reports") { return RemoteEntry(name: "Reports", path: RemotePath.parent(of: path) + "/Reports", kind: .directory) }
-        return RemoteEntry(name: "Weekly review.md", path: RemotePath.parent(of: path) + "/Weekly review.md", kind: .file)
+        return item
     }
     public func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,
                                      limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
@@ -201,6 +207,14 @@ public actor DemoRemoteFileService: RemoteFileService {
         let canonical = path.hasSuffix("/Latest report") ? try await resolveEntry(profile: profile, path: path).path : path
         guard RemoteResourcePath.contains(canonical, in: root) else { throw RemoteDocumentLinkError.outsideConnection }
         return try await readFile(profile: profile, path: canonical, limit: limit)
+    }
+    public func readVersionedSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> (data: Data, version: RemoteFileVersion?) {
+        try await pause()
+        guard RemoteResourcePath.contains(path, in: canonicalRoot) else { throw RemoteDocumentLinkError.outsideConnection }
+        // Edited and uploaded demo files keep their bytes and metadata in the same actor entry.
+        guard let file = await DemoUploads.shared.snapshot(at: path) else { throw RemoteFileError.notFound }
+        guard let data = file.bytes, data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
+        return (data, RemoteFileVersion(size: file.entry.size, modifiedAt: file.entry.modifiedAt))
     }
     public func readSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> Data {
         try await readDocumentFile(profile: profile, path: path, allowedRoot: canonicalRoot, limit: limit)

@@ -74,6 +74,16 @@ public struct ConnectionIdentityUnlockRequired: LocalizedError, Sendable {
     public init(identity: IdentityMetadata) { self.identity = identity }
 }
 
+public struct Passage: Hashable, Sendable {
+    public let query: String, options: SearchQueryOptions, line: Int
+    /// Bounded, display-safe context shown when the result was selected.
+    public let snippet: String?
+    var anchor: PassageAnchor?
+    public init(query: String, options: SearchQueryOptions, line: Int, snippet: String? = nil) {
+        self.query = query; self.options = options; self.line = line; self.snippet = snippet
+    }
+}
+
 public struct RemoteEntry: Identifiable, Hashable, Sendable {
     public enum Kind: String, Sendable { case directory, file, symlink, other }
     public var id: String { path }
@@ -94,6 +104,11 @@ public struct RemoteEntry: Identifiable, Hashable, Sendable {
     public var exportFilename: String? { rare?.exportFilename }
     /// A user-tapped heading link; never part of the remote filesystem path.
     public var headingFragment: String? { rare?.headingFragment }
+    /// The display-safe text hit to reveal when opening a search result.
+    public var passage: Passage? { rare?.passage }
+    public func openingPassage(_ passage: Passage) -> RemoteEntry {
+        RemoteEntry(copying: self, headingFragment: nil, openingPage: nil, canonicalRoot: canonicalRoot, passage: passage)
+    }
     /// One-based PDF page from a search result, opened once instead of the saved reading position.
     public var openingPage: Int? { rare?.openingPage }
     /// For a symbolic link resolved while listing; nil when it was not resolved.
@@ -112,30 +127,30 @@ public struct RemoteEntry: Identifiable, Hashable, Sendable {
         RemoteEntry(copying: self, headingFragment: headingFragment,
                     openingPage: page.flatMap { (1...Int(Int32.max)).contains($0) ? $0 : nil }, canonicalRoot: canonicalRoot)
     }
-    private init(copying entry: RemoteEntry, headingFragment: String?, openingPage: Int?, canonicalRoot: String?) {
+    private init(copying entry: RemoteEntry, headingFragment: String?, openingPage: Int?, canonicalRoot: String?, passage: Passage? = nil) {
         name = entry.name; path = entry.path; kind = entry.kind; size = entry.size; modifiedAt = entry.modifiedAt
         rare = Rare(navigationRoot: entry.navigationRoot, canonicalRoot: canonicalRoot, exportFilename: entry.exportFilename,
-                    headingFragment: headingFragment, openingPage: openingPage, link: entry.link)
+                    headingFragment: headingFragment, openingPage: openingPage, link: entry.link, passage: passage ?? entry.passage)
     }
     /// One immutable box, shared between copies and absent when every field is nil, so that an
     /// entry with and without an empty box still compare equal.
     private final class Rare: Hashable, Sendable {
         let navigationRoot: String?, canonicalRoot: String?, exportFilename: String?, headingFragment: String?
-        let openingPage: Int?, link: LinkResolution?
+        let openingPage: Int?, link: LinkResolution?, passage: Passage?
         init?(navigationRoot: String?, canonicalRoot: String?, exportFilename: String?, headingFragment: String?,
-              openingPage: Int?, link: LinkResolution?) {
+              openingPage: Int?, link: LinkResolution?, passage: Passage? = nil) {
             guard navigationRoot != nil || canonicalRoot != nil || exportFilename != nil || headingFragment != nil
-                    || openingPage != nil || link != nil else { return nil }
+                    || openingPage != nil || link != nil || passage != nil else { return nil }
             self.navigationRoot = navigationRoot; self.canonicalRoot = canonicalRoot; self.exportFilename = exportFilename
-            self.headingFragment = headingFragment; self.openingPage = openingPage; self.link = link
+            self.headingFragment = headingFragment; self.openingPage = openingPage; self.link = link; self.passage = passage
         }
         static func == (lhs: Rare, rhs: Rare) -> Bool {
             lhs.navigationRoot == rhs.navigationRoot && lhs.canonicalRoot == rhs.canonicalRoot && lhs.exportFilename == rhs.exportFilename
-                && lhs.headingFragment == rhs.headingFragment && lhs.openingPage == rhs.openingPage && lhs.link == rhs.link
+                && lhs.headingFragment == rhs.headingFragment && lhs.openingPage == rhs.openingPage && lhs.link == rhs.link && lhs.passage == rhs.passage
         }
         func hash(into hasher: inout Hasher) {
             hasher.combine(navigationRoot); hasher.combine(canonicalRoot); hasher.combine(exportFilename)
-            hasher.combine(headingFragment); hasher.combine(openingPage); hasher.combine(link)
+            hasher.combine(headingFragment); hasher.combine(openingPage); hasher.combine(link); hasher.combine(passage)
         }
     }
     /// The boundary for a file the user explicitly chose to download, keep offline or save:
@@ -218,6 +233,8 @@ public protocol RemoteFileService: Sendable {
     func readDocumentFile(profile: ConnectionProfile, path: String, allowedRoot: String, limit: Int) async throws -> Data
     /// Search roots are already canonical: reject a root redirected since the listing was read.
     func readSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> Data
+    /// A bounded canonical read. Only metadata taken from the opened file can vouch for the returned bytes.
+    func readVersionedSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> (data: Data, version: RemoteFileVersion?)
     /// Returns `.unchanged` without transferring bytes when `since` still matches the file.
     /// A non-nil `allowedRoot` applies the same canonical confinement as `readDocumentFile`.
     func readFileIfChanged(profile: ConnectionProfile, path: String, allowedRoot: String?, limit: Int, since: RemoteFileVersion?) async throws -> RemoteFileRead
@@ -262,6 +279,37 @@ public extension RemoteFileService {
         // Adapters must opt in to preserving the original canonical boundary, not just a root alias.
         throw RemoteFileError.unsupportedFile
     }
+    func readVersionedSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> (data: Data, version: RemoteFileVersion?) {
+        // A path stat cannot establish what an intervening OPEN actually read.
+        throw RemoteFileError.unsupportedFile
+    }
+
+    /// Comparison and log snapshots require the same regular file before, during and after OPEN.
+    func readVerifiedSnapshot(profile: ConnectionProfile, entry: RemoteEntry,
+                              limit: Int) async throws -> (data: Data, version: RemoteFileVersion) {
+        func version(at path: String) async throws -> RemoteFileVersion {
+            let target = try await resolveEntry(profile: profile, path: path)
+            guard target.kind == .file, target.path.utf8.elementsEqual(path.utf8),
+                  let version = RemoteFileVersion(size: target.size, modifiedAt: target.modifiedAt) else {
+                throw RemoteFileError.unavailable("The file moved or its version can’t be verified.")
+            }
+            return version
+        }
+        try Task.checkCancellation()
+        let before = try await version(at: entry.path)
+        guard limit >= 0, before.size <= UInt64(limit) else { throw RemoteFileError.tooLarge(max(0, limit)) }
+        try Task.checkCancellation()
+        let opened = try await readVersionedSearchFile(profile: profile, path: entry.path,
+                                                       canonicalRoot: entry.selectionRoot, limit: limit)
+        try Task.checkCancellation()
+        let after = try await version(at: entry.path)
+        try Task.checkCancellation()
+        guard let actual = opened.version, actual == before, actual == after, actual.size == UInt64(opened.data.count) else {
+            throw RemoteFileError.unavailable("The file changed or its version couldn’t be verified. Try again.")
+        }
+        return (opened.data, actual)
+    }
+
     /// Adapters without file versions always transfer the bytes.
     func readFileIfChanged(profile: ConnectionProfile, path: String, allowedRoot: String?, limit: Int, since: RemoteFileVersion?) async throws -> RemoteFileRead {
         if let allowedRoot {

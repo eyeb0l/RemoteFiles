@@ -95,7 +95,8 @@ extension DemoRemoteFileService: RemoteFileManaging, RemoteFileEditing {
         let folder = try await listDirectory(profile: profile, path: target.directory)
         let existing = folder.entries.first { $0.path.utf8.elementsEqual(path.utf8) }
         if let existing, existing.kind != .file { throw RemoteSaveError.notRegularFile }
-        if existing == nil, expecting != .anything { throw RemoteSaveError.missing }
+        if existing == nil, case .version = expecting { throw RemoteSaveError.missing }
+        if existing != nil, expecting == .absent { throw RemoteSaveError.changed(nil) }
         if existing != nil, case .version(let expected) = expecting {
             let current = await demoVersion(of: path, bytes: try await readFile(profile: profile, path: path, limit: .max))
             if current != expected { throw RemoteSaveError.changed(current) }
@@ -103,8 +104,19 @@ extension DemoRemoteFileService: RemoteFileManaging, RemoteFileEditing {
         try Task.checkCancellation()
         // Whole seconds, as a server keeps them.
         let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
-        await DemoUploads.shared.store(RemoteEntry(name: target.name, path: path, kind: .file, size: UInt64(contents.count), modifiedAt: now),
-                                       bytes: contents)
+        let entry = RemoteEntry(name: target.name, path: path, kind: .file, size: UInt64(contents.count), modifiedAt: now)
+        if expecting == .absent { try await DemoUploads.shared.createFile(entry, bytes: contents) }
+        else { await DemoUploads.shared.store(entry, bytes: contents) }
         return RemoteSaveResult(version: RemoteFileVersion(size: UInt64(contents.count), modifiedAt: now), replacedAtomically: true)
+    }
+}
+
+extension DemoRemoteFileService: RemoteFolderCreating {
+    public func createFolder(profile: ConnectionProfile, directory: String, name: String) async throws {
+        let path = try ManagedPath.newFolder(in: directory, name: name)
+        let parent = try await listDirectory(profile: profile, path: directory)
+        guard !parent.entries.contains(where: { $0.path.utf8.elementsEqual(path.utf8) }) else { throw RemoteMoveError.refused }
+        try Task.checkCancellation()
+        try await DemoUploads.shared.createFolder(path)
     }
 }

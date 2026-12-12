@@ -213,7 +213,9 @@ struct AppNavigation: View {
                     HomeView(model: model)
                         .listStyle(.plain)
                         .navigationDestination(for: AppModel.Route.self) { route in
-                            RouteDestination(model: model, route: route)
+                            // Quick Open can replace a destination at the same stack depth.
+                            // Its document, draft eligibility and listing belong to that route alone.
+                            RouteDestination(model: model, route: route).id(route)
                         }
                 }
             }
@@ -241,6 +243,7 @@ struct AppNavigation: View {
         .sheet(item: Binding(get: { model.editorCovers ? nil : model.sheet }, set: { if !model.editorCovers { model.sheet = $0 } })) { sheet in
             Group {
                 if case .offlineFiles = sheet { OfflineFilesView(model: model) }
+                else if case .offlineDocument(let pin) = sheet { OfflineFilesView(model: model, initial: pin) }
                 else if case .move(let profile, let folder, let entries, let showHidden) = sheet {
                     // Its stack starts several folders deep, so it keeps its own path.
                     MoveDestinationPicker(model: model, profile: profile, folder: folder, entries: entries, showHidden: showHidden)
@@ -249,9 +252,10 @@ struct AppNavigation: View {
                         switch sheet {
                         case .connection(let id): ConnectionEditor(model: model, existing: id.flatMap(model.profile))
                         case .settings: SettingsView(model: model)
-                        case .offlineFiles: EmptyView()
-                        case .downloads: DownloadsView(model: model)
-                        case .transfers: TransfersView(model: model)
+                        case .quickOpen: QuickOpenView(model: model)
+                        case .offlineDocument, .offlineFiles: EmptyView()
+                        case .downloads: TransferActivityView(model: model, downloads: true)
+                        case .transfers: TransferActivityView(model: model, downloads: false)
                         case .copy(let source, let entries): TransferDestinationPicker(model: model, source: source, entries: entries)
                         case .move: EmptyView()
                         case .trust(let endpoint, let key): TrustView(model: model, endpoint: endpoint, key: key)
@@ -287,7 +291,7 @@ struct AppNavigation: View {
         } else {
             back = model.routes.isEmpty ? nil : { model.routes.removeLast() }
         }
-        return NavigationCommandActions(context: workspace ? "workspace" : "stack", back: back, downloads: { model.sheet = .downloads }, offlineFiles: { model.sheet = .offlineFiles })
+        return NavigationCommandActions(context: workspace ? "workspace" : "stack", back: back, downloads: { model.sheet = .downloads }, offlineFiles: { model.sheet = .offlineFiles }, quickOpen: { model.sheet = .quickOpen })
     }
 }
 
@@ -527,6 +531,10 @@ struct HomeView: View {
     }
     var body: some View {
         List {
+            if !model.metadata.connections.isEmpty || !model.offlinePins.isEmpty {
+                Button("Quick Open…", systemImage: "magnifyingglass") { model.sheet = .quickOpen }
+                    .accessibilityHint("Search recent files, favourites, cached folders and offline copies")
+            }
             if model.metadata.connections.isEmpty {
                 Section {
                     VStack(spacing: 14) {
@@ -542,6 +550,9 @@ struct HomeView: View {
                             .buttonStyle(.borderedProminent)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 4)
+                        Button("Explore Demo", systemImage: "sparkles") {
+                            Task { await model.setDemo(true) }
+                        }.buttonStyle(.bordered)
                     }
                     .multilineTextAlignment(.center)
                     .padding(.vertical, 40)

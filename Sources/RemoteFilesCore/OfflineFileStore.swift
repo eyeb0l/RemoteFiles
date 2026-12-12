@@ -15,6 +15,7 @@ public struct OfflinePin: Identifiable, Codable, Hashable, Sendable {
     public let savedAt: Date
     let blobID: UUID
     let digest: String
+    var remoteModifiedAt: Date? = nil
 
     public func matches(_ profile: ConnectionProfile, path: String) -> Bool {
         connectionID == profile.id && routeKey == Self.routeKey(profile) && self.path.utf8.elementsEqual(path.utf8)
@@ -426,7 +427,37 @@ extension OfflineFileStore {
         OfflineLibrarySnapshot(files: snapshot(), folders: folderSnapshot())
     }
 
+    /// List only. Saving always walks again, so this estimate cannot authorise a stale path.
+    public func estimateUpdate(profile: ConnectionProfile, folder: OfflineFolderPin, service: any RemoteFileService) async throws -> OfflineUpdateEstimate {
+        try Task.checkCancellation()
+        guard operation == nil else { throw OfflineFileError.busy }
+        guard folder.matches(profile, path: folder.path), folders.contains(folder) else { throw RemoteFileError.invalidPath }
+        let ids = Set(folder.fileIDs), token = UUID()
+        // The estimate never writes files. Give it its own unused staging path
+        // so a shared cancellation drain can never clean the live library.
+        let staging = directory.appendingPathComponent(".folder-staging").appendingPathComponent(token.uuidString)
+        let worker = OfflineFolderDownload(directory: staging, profile: profile, path: folder.path,
+            includeHidden: folder.includeHidden, service: (service as? CoalescingFileService)?.base ?? service,
+            oldFiles: pins.filter { ids.contains($0.id) },
+            fileLimit: fileLimit, byteLimit: storageLimit, countLimit: countLimit,
+            limits: .init(), progress: { _ in })
+        operation = token; folderWorker = worker; cancelled = false; refreshingID = folder.id
+        do {
+            let estimate = try await worker.estimate()
+            try Task.checkCancellation()
+            guard operation == token, !cancelled, folders.contains(folder) else { throw CancellationError() }
+            finish(token)
+            return estimate
+        } catch {
+            await worker.cancel()
+            let drain = Task { await worker.cancelAndDrain(); self.finish(token) }
+            if operation == token { draining = drain }
+            throw error
+        }
+    }
+
     public func pinFolder(profile: ConnectionProfile, path: String, includeHidden: Bool = false,
+                          incremental: Bool = false,
                           service: any RemoteFileService, operationID: UUID = UUID(),
                           limits: OfflineFolderLimits = .init(),
                           progress: @escaping OfflineFolderProgressHandler = { _ in }) async throws -> OfflineFolderPin {
@@ -443,7 +474,7 @@ extension OfflineFileStore {
         let staging = stagingRoot.appendingPathComponent(operationID.uuidString)
         let worker = OfflineFolderDownload(directory: staging, profile: profile, path: path, includeHidden: includeHidden,
             service: (service as? CoalescingFileService)?.base ?? service, oldFiles: pins.filter { replaced.contains($0.id) },
-            fileLimit: fileLimit, byteLimit: storageLimit - used, countLimit: countLimit - remaining.count,
+            reuseFrom: incremental ? directory : nil, fileLimit: fileLimit, byteLimit: storageLimit - used, countLimit: countLimit - remaining.count,
             limits: limits, progress: progress)
         operation = operationID; folderWorker = worker; cancelled = false; refreshingID = previous?.id
         var moved: [URL] = []
@@ -451,7 +482,15 @@ extension OfflineFileStore {
             let prepared = try await worker.prepare()
             try Task.checkCancellation()
             guard operation == operationID, !cancelled else { throw CancellationError() }
+            let retained = Set(pins.filter { replaced.contains($0.id) }.map(\.blobID))
+            let live = Set(prepared.files.map(\.blobID))
             for pin in prepared.files {
+                if retained.contains(pin.blobID) {
+                    guard incremental, pins.contains(pin),
+                          FileManager.default.fileExists(atPath: directory.appendingPathComponent(pin.blobID.uuidString)
+                            .appendingPathComponent("original").path) else { throw OfflineFileError.damaged }
+                    continue
+                }
                 let destination = directory.appendingPathComponent(pin.blobID.uuidString)
                 try FileManager.default.moveItem(at: staging.appendingPathComponent(pin.blobID.uuidString), to: destination)
                 moved.append(destination)
@@ -472,7 +511,7 @@ extension OfflineFileStore {
             let retired = pins.filter { replaced.contains($0.id) }
             pins = candidate; folders = newFolders; moved = []
             publishChange()
-            for pin in retired { try? FileManager.default.removeItem(at: directory.appendingPathComponent(pin.blobID.uuidString)) }
+            for pin in retired where !live.contains(pin.blobID) { try? FileManager.default.removeItem(at: directory.appendingPathComponent(pin.blobID.uuidString)) }
             await worker.cleanup()
             finish(operationID)
             return folder

@@ -47,16 +47,25 @@ private final class DownloadSceneRegistration {
 final class AppModel {
     enum Route: Hashable {
         case folder(UUID, String), file(UUID, RemoteEntry)
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            switch (lhs, rhs) {
+            case let (.folder(a, p), .folder(b, q)): a == b && p.utf8.elementsEqual(q.utf8)
+            case let (.file(a, p), .file(b, q)): a == b && p.path.utf8.elementsEqual(q.path.utf8) && p == q
+            default: false
+            }
+        }
         var connectionID: UUID {
             switch self { case .folder(let id, _), .file(let id, _): return id }
         }
     }
     enum Sheet: Identifiable {
-        case connection(UUID?), settings, offlineFiles, downloads, transfers, copy(ConnectionProfile, [RemoteEntry]), move(ConnectionProfile, String, [RemoteEntry], Bool), trust(HostEndpoint, HostKeyDetails), changed(HostEndpoint, HostKeyDetails, HostKeyDetails), unlock(IdentityMetadata)
+        case connection(UUID?), settings, quickOpen, offlineDocument(OfflinePin), offlineFiles, downloads, transfers, copy(ConnectionProfile, [RemoteEntry]), move(ConnectionProfile, String, [RemoteEntry], Bool), trust(HostEndpoint, HostKeyDetails), changed(HostEndpoint, HostKeyDetails, HostKeyDetails), unlock(IdentityMetadata)
         var id: String {
             switch self {
             case .connection: return "connection"
             case .settings: return "settings"
+            case .quickOpen: return "quickOpen"
+            case .offlineDocument: return "offlineDocument"
             case .offlineFiles: return "offlineFiles"
             case .downloads: return "downloads"
             case .transfers: return "transfers"
@@ -131,6 +140,8 @@ final class AppModel {
         return offlinePins.filter { !members.contains($0.id) }
     }
     private(set) var offlineError: String?
+    var offlineReview: OfflineFolderPin?
+    var offlineSummary: String?
     private(set) var pinningName: String?
     private(set) var pinProgress = DownloadProgress()
     private(set) var folderPinProgress: OfflineFolderProgress?
@@ -437,6 +448,25 @@ final class AppModel {
         }
         catch { errorMessage = error.localizedDescription }
     }
+    var downloadSlots: Int { downloads.map { max(0, DownloadManager.maximumItems - $0.items.count) } ?? 0 }
+    var copySlots: Int {
+        guard canTransfer, let transfers else { return 0 }
+        return TransferManager.maximumItems - transfers.items.filter {
+            $0.id == transfers.activeID || ($0.state != .completed && $0.state != .cancelled)
+        }.count
+    }
+    func enqueueDownloads(profile: ConnectionProfile, entries: [RemoteEntry]) {
+        guard isForeground, !isDisconnecting, disconnectWork == nil, let downloads else { return }
+        var failures = [String]()
+        for entry in entries where entry.kind == .file {
+            do {
+                try downloads.enqueue(profile: profile, entry: entry.selectedForTransfer,
+                                      service: demo ? demoDownloadTransport : downloadTransport,
+                                      onFailure: downloadFailureHandler())
+            } catch { failures.append("\(RemotePath.displayName(entry.name)) — \(error.localizedDescription)") }
+        }
+        if !failures.isEmpty { errorMessage = "\(failures.count) couldn’t be queued.\n" + failures.prefix(3).joined(separator: "\n") }
+    }
     func retryDownload(_ item: ManagedDownload) {
         guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id) else { return }
         do {
@@ -501,17 +531,18 @@ final class AppModel {
     }
     /// Queues copies of files on one server into a folder on another, or elsewhere on the same one.
     func enqueueCopies(_ entries: [RemoteEntry], from source: ConnectionProfile, to profile: ConnectionProfile, directory: String,
-                       taken: Set<String> = [], answer: UploadConflictPolicy? = nil) {
+                       taken: Set<RemotePathKey> = [], answer: UploadConflictPolicy? = nil) {
         guard canTransfer, let transfers, let transport = uploadTransport else { return }
-        var used = Set<String>()
+        var used = Set<RemotePathKey>()
         for entry in entries {
             let name = entry.exportFilename ?? entry.name
+            let key = RemotePathKey(name)
             let conflict: UploadConflictPolicy
-            if taken.contains(name) {
+            if taken.contains(key) {
                 guard let answer else { continue }
                 conflict = answer
-            } else { conflict = used.contains(name) ? .keepBoth : .fail }
-            used.insert(name)
+            } else { conflict = used.contains(key) ? .keepBoth : .fail }
+            used.insert(key)
             do {
                 try transfers.enqueueCopy(of: entry.selectedForTransfer, from: source, to: profile, directory: directory, conflict: conflict,
                                           service: transport, onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
@@ -675,7 +706,7 @@ final class AppModel {
     private func loadOfflineLibrary() async {
         offlineObservation = nil
         let token = UUID(); offlineLibraryToken = token
-        offlineStore = nil; offlinePins = []; offlineFolders = []; offlineError = nil
+        offlineStore = nil; offlinePins = []; offlineFolders = []; offlineError = nil; offlineReview = nil; offlineSummary = nil
         do {
             let directory = demo ? offlineDirectory.appendingPathComponent("Demo", isDirectory: true) : offlineDirectory
             let store = try await OfflineFileStore.shared(directory: directory)
@@ -691,27 +722,51 @@ final class AppModel {
             })
         } catch { if offlineLibraryToken == token { offlineError = error.localizedDescription } }
     }
+    /// A live failure can offer a standalone pin or a folder member. Only a
+    /// copy from this exact server route and byte path is a candidate.
+    func offlineCopy(profile: ConnectionProfile, path: String) -> OfflinePin? {
+        offlinePins.lazy.filter { $0.path.utf8.elementsEqual(path.utf8) && $0.matches(profile, path: path) }
+            .max { $0.savedAt < $1.savedAt }
+    }
+    func openOfflineCopy(_ pin: OfflinePin) {
+        guard isForeground, !isDisconnecting, offlinePins.contains(pin) else { return }
+        switch sheet {
+        case nil, .quickOpen: sheet = .offlineDocument(pin)
+        default: break
+        }
+    }
     func offlinePin(profile: ConnectionProfile, path: String) -> OfflinePin? {
         standaloneOfflinePins.first { $0.matches(profile, path: path) }
     }
     func offlineFolder(profile: ConnectionProfile, path: String) -> OfflineFolderPin? {
         offlineFolders.first { $0.matches(profile, path: path) }
     }
-    func pinOffline(profile: ConnectionProfile, entry: RemoteEntry, includeHidden: Bool = false) {
+    func pinOffline(profile: ConnectionProfile, entry: RemoteEntry, includeHidden: Bool = false, incremental: Bool = false) {
         guard pinTask == nil, isForeground, !isDisconnecting, disconnectWork == nil,
               let store = offlineStore else { return }
         let token = UUID(), revision = sessionRevision
         let transport = entry.kind == .directory ? searchService : service
+        offlineSummary = nil
         pinToken = token; pinningName = entry.exportFilename ?? entry.name; pinConnectionID = profile.id
         pinProgress = .init(); cancellingPin = false
         folderPinProgress = entry.kind == .directory ? .init() : nil
-        pinTask = Task {
+        pinTask = Task { [self] in
             do {
                 if entry.kind == .directory {
-                    _ = try await store.pinFolder(profile: profile, path: entry.path, includeHidden: includeHidden,
-                        service: transport, operationID: token) { [weak self] progress in
+                    let previous = incremental ? await store.librarySnapshot() : nil
+                    let folder = try await store.pinFolder(profile: profile, path: entry.path, includeHidden: includeHidden,
+                        incremental: incremental, service: transport, operationID: token) { [weak self] progress in
                             await self?.updateFolderPinProgress(progress, token: token)
                         }
+                    if let previous, let old = previous.folders.first(where: { $0.id == folder.id }) {
+                        let before = Set(old.fileIDs), after = Set(folder.fileIDs)
+                        let originals = Set(previous.files)
+                        let files = await store.snapshot().filter { after.contains($0.id) && !originals.contains($0) }
+                        let bytes = files.reduce(0) { $0 + $1.byteCount }
+                        if revision == sessionRevision, pinToken == token {
+                            offlineSummary = "\(after.subtracting(before).count) added · \(before.subtracting(after).count) removed · \(files.count) downloaded (\(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)))"
+                        }
+                    }
                 } else {
                     _ = try await store.pin(profile: profile, entry: entry.selectedForTransfer, allowedRoot: entry.selectionRoot,
                                             service: transport, operationID: token) { [weak self] progress in
@@ -776,12 +831,12 @@ final class AppModel {
         do { try await store.removeFolder(folder.id); await refreshOfflineSnapshot(store) }
         catch { errorMessage = error.localizedDescription }
     }
-    func refreshOfflineFolder(_ folder: OfflineFolderPin) {
+    func refreshOfflineFolder(_ folder: OfflineFolderPin, incremental: Bool = false) {
         guard let profile = profile(folder.connectionID), folder.matches(profile, path: folder.path) else {
             errorMessage = "This connection has changed or was removed. The saved folder is still available. Save a new copy from the current connection to update it."
             return
         }
-        pinOffline(profile: profile, entry: .init(name: folder.name, path: folder.path, kind: .directory), includeHidden: folder.includeHidden)
+        pinOffline(profile: profile, entry: .init(name: folder.name, path: folder.path, kind: .directory), includeHidden: folder.includeHidden, incremental: incremental)
     }
     func prepareReadingPosition(_ position: DocumentReadingPosition, text: String, profile: ConnectionProfile, path: String, discardingCurrent: Bool = false) async {
         await position.prepare(text: text, store: demo ? nil : readingPositions, connectionID: profile.id, path: path, discardingCurrent: discardingCurrent)
@@ -1177,14 +1232,24 @@ final class AppModel {
     private func closeHostSession(_ id: UUID) async {
         await (service as? any HostSessionClosing)?.closeSession(of: id)
     }
+    /// Quick Open names an exact destination, even if the server was parked
+    /// elsewhere. Keep the current folder on Back when drilling into a folder.
+    func quickOpen(_ route: Route) {
+        if routes.last?.connectionID == route.connectionID, case .folder(let id, let path) = route {
+            showFolder(id, path: path)
+        } else {
+            openFromLibrary(route, restoreParked: false)
+        }
+    }
+
     /// Opens a library row in the workspace. Leaving one server for another keeps the first one's place, and
     /// its connection: choosing that server again returns to the folder and file it was showing. Choosing the
     /// server already on screen, or a favourite or recent file, goes where the row says.
-    func openFromLibrary(_ route: Route) {
+    func openFromLibrary(_ route: Route, restoreParked: Bool = true) {
         let id = route.connectionID, current = routes.last?.connectionID
         if let current, current != id { parkedRoutes[current] = routes }
-        if current != id, let parked = parkedRoutes[id], !parked.isEmpty, case .folder(_, let path) = route,
-           path == profile(id)?.startingDirectory {
+        if restoreParked, current != id, let parked = parkedRoutes[id], !parked.isEmpty, case .folder(_, let path) = route,
+           profile(id)?.startingDirectory.utf8.elementsEqual(path.utf8) == true {
             routes = parked
         } else { routes = [route] }
         parkedRoutes[id] = nil
@@ -1227,7 +1292,10 @@ final class AppModel {
     func background() async {
         // Offline navigation owns no connection or credentials. Keep its stack while the reader
         // releases protected local resources; transient trust/key/edit sheets still disappear.
-        if case .offlineFiles = sheet { } else if case .downloads = sheet { } else if case .transfers = sheet { } else { sheet = nil }
+        switch sheet {
+        case .offlineFiles, .offlineDocument, .downloads, .transfers: break
+        default: sheet = nil
+        }
         // A deletion or a save that is nearly done finishes over the connection it is using.
         await files.settle()
         downloads?.setForeground(false, sceneID: downloadSceneRegistration?.id)
@@ -1238,10 +1306,23 @@ final class AppModel {
     /// Breadcrumb navigation: pop back to a folder already in the stack instead of pushing a
     /// duplicate. A route may hold a non-canonical request such as ".", so its cached listing's
     /// canonical path also counts as a match.
+    var revealRequest: (id: UUID, connection: UUID, path: RemotePathKey)?
+    /// Consume the navigation request once, independently of whether the file still exists.
+    /// Subsequent filter changes belong to the person browsing the folder.
+    func takeRevealRequest(on connection: UUID, directory: String) -> RemotePathKey? {
+        guard let request = revealRequest, request.connection == connection,
+              directory.utf8.elementsEqual(RemotePath.parent(of: request.path.path).utf8) else { return nil }
+        revealRequest = nil
+        return request.path
+    }
+    func reveal(_ profile: ConnectionProfile, entry: RemoteEntry) {
+        revealRequest = (UUID(), profile.id, RemotePathKey(entry.path))
+        showFolder(profile.id, path: RemotePath.parent(of: entry.path))
+    }
     func showFolder(_ id: UUID, path: String) {
         let existing = routes.lastIndex { route in
             guard case .folder(let routeID, let requested) = route, routeID == id else { return false }
-            return requested == path || cachedListing(id, path: requested)?.path == path
+            return requested.utf8.elementsEqual(path.utf8) || cachedListing(id, path: requested)?.path.utf8.elementsEqual(path.utf8) == true
         }
         if let existing { routes.removeSubrange((existing + 1)...) }
         else {
@@ -1294,6 +1375,13 @@ final class AppModel {
         cancelPrefetch()
     }
     /// By the path's bytes: two names that differ only in Unicode normalisation are two files.
+    func quickOpenSources() -> QuickOpenSources {
+        QuickOpenSources(locations: metadata.recents.map { ($0.connectionID, RemoteEntry(name: $0.name, path: $0.path, kind: .file)) }
+            + metadata.favourites.map { ($0.connectionID, RemoteEntry(name: $0.name, path: $0.path, kind: .directory)) },
+            folders: directoryOrder.reversed().compactMap { key in
+                directories[key].map { (key.id, $0.listing) }
+            }, pins: offlinePins)
+    }
     private struct CacheKey: Hashable { let id: UUID; let path: RemotePathKey }
     private func key(_ id: UUID, _ path: String) -> CacheKey { CacheKey(id: id, path: RemotePathKey(path)) }
     func cachedListing(_ id: UUID, path: String) -> FolderListing? { directories[key(id, path)]?.listing }

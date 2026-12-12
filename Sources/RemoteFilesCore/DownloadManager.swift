@@ -64,8 +64,8 @@ public final class DownloadManager {
     }
     /// A transfer streams to disk and continues after an interruption, so neither memory nor one sitting
     /// bounds a file. These bound what the app will hold; `reservedDeviceBytes` guards the device itself.
-    public static let maximumFileBytes = 16 * 1024 * 1024 * 1024
-    public static let maximumStoredBytes = 64 * 1024 * 1024 * 1024
+    nonisolated public static let maximumFileBytes = 16 * 1024 * 1024 * 1024
+    nonisolated public static let maximumStoredBytes = 64 * 1024 * 1024 * 1024
     /// Device storage a download never consumes, so a large transfer cannot fill the volume.
     public static let reservedDeviceBytes = 1024 * 1024 * 1024
     public static let maximumItems = 100
@@ -329,9 +329,9 @@ public final class DownloadManager {
         items[index].partialVersion = nil; items[index].receivedBytes = 0
         try removeDirectory(jobDirectory(items[index].id))
     }
-    private func startNext() {
-        guard worker == nil, isForeground, !stopped, cleanupBlockedIDs.isEmpty,
-              let item = items.first(where: { $0.state == .queued }), let index = index(item.id) else { return }
+    private func startNext(continuing nextID: UUID? = nil) {
+        guard worker == nil || nextID != nil, isForeground, !stopped, cleanupBlockedIDs.isEmpty,
+              let item = items.first(where: { $0.state == .queued }), nextID == nil || nextID == item.id, let index = index(item.id) else { return }
         let retained = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes }
         func available() -> Int {
             let used = retained + partialBytes(excluding: item.id)
@@ -354,7 +354,9 @@ public final class DownloadManager {
             let error: DownloadManagerError = budgetExceeded ? .storageFull : .deviceStorageFull
             items[index].state = .failed; items[index].message = error.localizedDescription
             contexts.removeValue(forKey: item.id)
-            publish(); startNext(); return
+            publish()
+            if nextID == nil { startNext() }
+            return
         }
         guard let context = contexts[item.id] else { return }
         let service = context.service
@@ -449,6 +451,20 @@ public final class DownloadManager {
                     if let index = self.index(item.id) {
                         self.items[index].message = "Partial download could not be removed. Remove this item before continuing. " + error.localizedDescription
                     }
+                }
+            }
+            // Hand the slot directly to the adjacent job. A refused storage check must
+            // still close this session before the queue advances to a different host.
+            if !Task.isCancelled, self.isForeground, !self.stopped, !self.removeActiveWhenFinished,
+               self.items.first(where: { $0.id == item.id })?.state == .completed,
+               let next = self.items.first(where: { $0.state == .queued }), next.profile == item.profile,
+               OfflinePin.routeKey(next.profile) == OfflinePin.routeKey(item.profile),
+               let nextService = self.contexts[next.id]?.service, nextService as AnyObject === service as AnyObject,
+               service is any RemoteFileSessionClosing {
+                self.startNext(continuing: next.id)
+                if self.activeID == next.id {
+                    self.contexts.removeValue(forKey: item.id)
+                    return
                 }
             }
             // Release the socket without locking another foreground operation's keys.
@@ -549,7 +565,11 @@ public final class DownloadManager {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try removeItem(url)
     }
-    private static func validFilename(_ name: String) -> Bool {
+    public nonisolated static func acceptsSelection(_ entry: RemoteEntry) -> Bool {
+        entry.kind == .file && validFilename(entry.exportFilename ?? entry.name)
+            && (entry.size ?? 0) <= UInt64(maximumFileBytes)
+    }
+    private nonisolated static func validFilename(_ name: String) -> Bool {
         !name.isEmpty && !RemotePath.isDotName(name) && !RemotePath.hasSeparator(name) &&
         !name.unicodeScalars.contains { $0.value < 32 || $0.value == 127 || RemotePath.isDirectionControl($0) }
     }

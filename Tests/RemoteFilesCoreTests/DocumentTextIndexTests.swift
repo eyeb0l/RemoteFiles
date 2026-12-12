@@ -3,6 +3,110 @@ import XCTest
 @testable import RemoteFilesCore
 
 final class DocumentTextIndexTests: XCTestCase {
+    func testEqualMatchCountsCannotSubstituteAnUnrelatedRenderedPhrase() throws {
+        let source = "[label](needle.md)\n\nnee**dle**"
+        let index = try DocumentTextIndex(text: source, markdown: true, mappingSource: true)
+        let target = Passage(query: "needle", options: .init(), line: 1, snippet: "[label](needle.md)")
+        let result = try index.locate(target, preferRendered: true)
+        XCTAssertTrue(result.source)
+        XCTAssertEqual(result.matches.targets, [.init(partID: nil, range: NSRange(location: 8, length: 6))])
+    }
+
+    func testRenderedPassagesUseParserPositionsAndPreserveUTF16Offsets() throws {
+        let text = "# 🐱\n\nFirst **needle** here.\n\nSecond needle."
+        let index = try DocumentTextIndex(text: text, markdown: true, mappingSource: true)
+        let target = Passage(query: "needle", options: .init(), line: 1, snippet: "Second needle.")
+        let result = try index.locate(target, preferRendered: true)
+        XCTAssertFalse(result.source)
+        XCTAssertEqual(result.selected, 1)
+        XCTAssertEqual(result.matches.targets, try index.matches("needle", inSource: false).targets)
+        for part in index.parts {
+            if case .text(let text) = part.content { XCTAssertTrue(text.runs.allSatisfy { $0.markdownSourcePosition == nil }) }
+        }
+    }
+
+    func testAResultFollowsItsOriginalContextAndNeverJumpsToASurvivingMatch() throws {
+        let entry = RemoteEntry(name: "log.txt", path: "/log.txt", kind: .file)
+        let hit = try XCTUnwrap(RemoteFolderSearch.firstMatch(in: "alpha needle\nbeta needle", query: "needle", entry: entry))
+        let target = Passage(query: "needle", options: .init(), line: hit.line, snippet: hit.snippet)
+        let stale = try DocumentTextIndex(text: "alpha\nbeta needle", markdown: false)
+        XCTAssertTrue(try stale.locate(target, preferRendered: false).matches.targets.isEmpty)
+        let moved = try DocumentTextIndex(text: "new needle\nheading\nalpha needle\nbeta needle", markdown: false)
+        let current = try moved.locate(target, preferRendered: false)
+        XCTAssertEqual(current.selected, 1)
+        XCTAssertEqual(current.matches.targets.count, 3)
+    }
+
+    func testFindLimitDistinguishesCompleteLinesFromLongerLookalikes() throws {
+        let entry = RemoteEntry(name: "log.txt", path: "/log.txt", kind: .file)
+        func locate(_ original: String, in current: String, query: String = "needle", clipped: Bool = false) throws -> DocumentTextMatches {
+            let hit = try XCTUnwrap(RemoteFolderSearch.firstMatch(in: original, query: query, entry: entry, truncated: clipped))
+            let target = hit.passage(query: query, options: .init())
+            let index = try DocumentTextIndex(text: current, markdown: false)
+            let result = try index.locate(target, preferRendered: false)
+            XCTAssertEqual(result.selected, 0)
+            return result.matches
+        }
+        let lines = "needle\n" + String(repeating: "unrelated needle\n", count: 1_000)
+        let found = try locate(lines, in: lines)
+        XCTAssertTrue(found.truncated)
+        XCTAssertEqual(found.targets.count, 1_000)
+        XCTAssertEqual(found.targets.first?.range, NSRange(location: 0, length: 6))
+        // Two verified lines within the displayed page are ambiguous even when
+        // the remaining hits beyond Find's limit are all longer lookalikes.
+        XCTAssertTrue(try locate(lines, in: "needle\n" + lines).targets.isEmpty)
+        XCTAssertTrue(try locate(lines, in: lines + "needle").targets.isEmpty)
+        XCTAssertTrue(try locate(lines, in: lines + "needle continued").truncated)
+        // A clipped line identifies a prefix. The same prefix at the start of a later
+        // line is ambiguous, but an occurrence in the middle of a line is not.
+        let extended = "needle continued\r\n" + String(repeating: "unrelated needle\r\n", count: 1_000)
+        XCTAssertTrue(try locate("needle", in: extended, clipped: true).truncated)
+        XCTAssertTrue(try locate("needle", in: "needle again\r\n" + extended, clipped: true).targets.isEmpty)
+        XCTAssertTrue(try locate("needle", in: extended + "needle again", clipped: true).targets.isEmpty)
+        let phrase = "needle\nsecond"
+        let multiple = phrase + "\n" + String(repeating: "unrelated " + phrase + "\n", count: 1_000)
+        XCTAssertTrue(try locate(phrase, in: multiple, query: phrase).truncated)
+        XCTAssertTrue(try locate(phrase, in: multiple + phrase, query: phrase).targets.isEmpty)
+    }
+
+    func testMultilinePassageRejectsOverlapsEvenWhenFindSkipsThem() throws {
+        let entry = RemoteEntry(name: "log.txt", path: "/log.txt", kind: .file)
+        for newline in ["\n", "\r\n", "\u{2028}"] {
+            let phrase = "needle" + newline + "needle"
+            let hit = try XCTUnwrap(RemoteFolderSearch.firstMatch(in: phrase, query: phrase, entry: entry))
+            let passage = hit.passage(query: phrase, options: .init())
+            func locate(_ source: String) throws -> DocumentTextMatches {
+                let index = try DocumentTextIndex(text: source, markdown: false)
+                return try index.locate(passage, preferRendered: false).matches
+            }
+            XCTAssertEqual(try locate(phrase).targets, [.init(partID: nil, range: NSRange(location: 0, length: phrase.utf16.count))])
+            let three = "needle" + newline + phrase
+            let find = try DocumentTextIndex(text: three, markdown: false).matches(phrase, inSource: true, options: .init())
+            XCTAssertEqual(find.targets.count, 1)
+            XCTAssertFalse(find.truncated)
+            XCTAssertTrue(try locate(three).targets.isEmpty)
+            // The first Find hit can also hide an earlier copy of the context.
+            // Its own first line differs, leaving only the last hit verified.
+            XCTAssertTrue(try locate("other needle" + newline + three).targets.isEmpty)
+            let moved = "🐈" + newline + phrase
+            XCTAssertEqual(try locate(moved).targets.first?.range.location, ("🐈" + newline).utf16.count)
+        }
+    }
+
+    func testPassageMatchingKeepsTheSearchOptionsAndUTF16Offsets() throws {
+        let text = "🐱 cat Cat cats Cat\n[link](needle.md)"
+        let index = try DocumentTextIndex(text: text, markdown: true)
+        let options = SearchQueryOptions(caseSensitive: true, wholeWord: true)
+        let result = try index.matches("Cat", inSource: true, options: options)
+        XCTAssertEqual(result.targets.map(\.range.location), [7, 16])
+        XCTAssertTrue(try index.matches("needle", inSource: false, options: options).targets.isEmpty)
+        XCTAssertEqual(try index.matches("needle", inSource: true, options: options).targets.count, 1)
+        let changed = try DocumentTextIndex(text: "[other](needle.md)\n\nneedle", markdown: true)
+        let target = try changed.locate(.init(query: "needle", options: options, line: 3), preferRendered: true)
+        XCTAssertTrue(target.source)
+        XCTAssertEqual(target.selected, 1)
+    }
+
     func testHeadingsUseParsedStructureAndUniqueUnicodeSlugs() throws {
         let index = try DocumentTextIndex(text: "# **Hello** *world*!\n\n## Hello world!\n\nHello world!\n---\n\n### 東京 résumé\n\n```md\n# not a heading\n```\n", markdown: true)
         XCTAssertEqual(index.headings.map(\.title), ["Hello world!", "Hello world!", "Hello world!", "東京 résumé"])

@@ -41,12 +41,16 @@ public struct DocumentTextIndex: Sendable {
     /// (`LongDocument`), rather than everything between two images.
     public let isDivided: Bool
     private let rendered: [(Int, String)]
+    private struct Span: Sendable {
+        let source: NSRange, part: Int, offset: Int
+    }
+    private var spans: [Span] = []
 
     /// Parses Markdown once. Throws only `CancellationError`, between its phases; the parse itself
     /// can't be interrupted.
     ///
     /// `dividedAbove` is the cost of laying the text out past which it is divided into pieces.
-    public init(text: String, markdown: Bool, dividedAbove: Int = LongDocument.dividedAbove) throws {
+    public init(text: String, markdown: Bool, dividedAbove: Int = LongDocument.dividedAbove, mappingSource: Bool = false) throws {
         source = text
         guard markdown else {
             self.parts = []; self.headings = []; self.rendered = []; self.isSourceOnly = false; self.requiresEnhancedRendering = false
@@ -60,7 +64,7 @@ public struct DocumentTextIndex: Sendable {
         do {
             let enhanced: Bool
             (document, enhanced) = try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true,
-                                                                      checkingEnhancedRendering: true)
+                                                                      checkingEnhancedRendering: true, keepingSourcePositions: mappingSource)
             // The rich renderer lays its page out itself: it has no pieces, and what one may cost is no
             // bound on it.
             plan = enhanced ? LongDocument.Plan() : try LongDocument.plan(document, dividedAbove: dividedAbove)
@@ -77,10 +81,28 @@ public struct DocumentTextIndex: Sendable {
         var preparedParts: [MarkdownPart] = []
         var textSlices: [(id: Int, range: Range<AttributedString.Index>)] = []
         var rendered: [(Int, String)] = []
+        var mapped: [Span] = []
+        let original = mappingSource ? text as NSString : nil
         var cuts = plan.cuts[...], stretch = 0
         func appendPiece(_ range: Range<AttributedString.Index>, after: LongDocument.Cut?, before: LongDocument.Cut?, charactersBefore: inout Int) {
             guard !range.isEmpty else { return }
-            let value = AttributedString(document[range]), id = preparedParts.count
+            var value = AttributedString(document[range])
+            let id = preparedParts.count
+            if let original {
+                var offset = 0
+                for run in value.runs {
+                    let literal = String(value[run.range].characters)
+                    defer { offset += literal.utf16.count }
+                    guard let position = run.markdownSourcePosition, let indices = Range(position, in: text) else { continue }
+                    let range = NSRange(indices, in: text)
+                    // Escapes, replacements and synthetic newlines can make a run's
+                    // offsets differ. Only an exact copy has a one-to-one mapping.
+                    guard range.length == literal.utf16.count, NSMaxRange(range) <= original.length,
+                          original.substring(with: range).utf8.elementsEqual(literal.utf8) else { continue }
+                    mapped.append(Span(source: range, part: id, offset: offset))
+                }
+                value.markdownSourcePosition = nil
+            }
             let string = String(value.characters)
             var piece: MarkdownPart.Piece?
             if divided {
@@ -177,14 +199,26 @@ public struct DocumentTextIndex: Sendable {
         try Task.checkCancellation()
         linksNeedingConfirmation = ExternalLinkPolicy.linksNeedingConfirmation(in: preparedParts)
         parts = preparedParts; self.rendered = rendered; self.headings = headings; isSourceOnly = false
+        spans = mapped
         isDivided = divided
     }
 
-    public func matches(_ query: String, inSource: Bool, limit: Int = 1_000) throws -> DocumentTextMatches {
+    public func matches(_ query: String, inSource: Bool, limit: Int = 1_000, options: SearchQueryOptions? = nil) throws -> DocumentTextMatches {
         guard !query.isEmpty, limit > 0 else { return .init(targets: [], truncated: false) }
         var targets: [DocumentTextTarget] = []
         let texts: [(Int?, String)] = inSource ? [(nil, source)] : rendered.map { ($0.0, $0.1) }
         for (part, text) in texts {
+            if let options {
+                var start = text.startIndex
+                while let range = options.range(in: text, query: query, from: start) {
+                    try Task.checkCancellation()
+                    guard targets.count < limit else { return .init(targets: targets, truncated: true) }
+                    targets.append(.init(partID: part, range: NSRange(range, in: text)))
+                    guard range.upperBound > start else { break }
+                    start = range.upperBound
+                }
+                continue
+            }
             let string = text as NSString
             var start = 0
             while start < string.length {
@@ -198,6 +232,59 @@ public struct DocumentTextIndex: Sendable {
             }
         }
         return .init(targets: targets, truncated: false)
+    }
+
+    /// Prefer the exact display-safe context, even if earlier lines were inserted.
+    /// If that passage is gone, another occurrence of the query is not its replacement.
+    public func locate(_ passage: Passage, preferRendered: Bool) throws -> (matches: DocumentTextMatches, selected: Int, source: Bool) {
+        let raw = try matches(passage.query, inSource: true, options: passage.options)
+        var selected = 0
+        if let snippet = passage.snippet {
+            let changed = (DocumentTextMatches(targets: [], truncated: false), 0, true)
+            var found: Int?
+            var context: Range<String.Index>?
+            for (index, target) in raw.targets.enumerated() {
+                try Task.checkCancellation()
+                let start = String.Index(utf16Offset: target.range.location, in: source)
+                if let anchor = passage.anchor {
+                    guard let verified = anchor.verifiedContext(in: source, at: start) else { continue }
+                    context = verified
+                } else if !RemoteFolderSearch.snippet(in: source, at: start).utf8.elementsEqual(snippet.utf8) {
+                    continue
+                }
+                guard found == nil else { return changed }
+                found = index
+            }
+            guard let found else { return changed }
+            // Find stops at its limit and skips overlaps. A multiline context
+            // can overlap another on either side of the sole verified hit.
+            let multiline = passage.query.contains(where: \.isNewline)
+            if raw.truncated || multiline, let anchor = passage.anchor, let context,
+               anchor.hasDuplicate(of: context, in: source, includingEarlier: multiline) { return changed }
+            selected = found
+        } else if raw.targets.count > 1, passage.line > 1 {
+            var line = 1, offset = 0
+            for character in source {
+                if character.isNewline { line += 1 }
+                offset += character.utf16.count
+                if line >= passage.line { break }
+            }
+            if let target = raw.targets.firstIndex(where: { $0.range.location >= offset }) { selected = target }
+        }
+        guard preferRendered, !raw.targets.isEmpty else { return (raw, selected, true) }
+        // Project the source occurrences themselves. An unrelated rendered phrase
+        // may have the same spelling and count as a hidden link destination.
+        var visible: [DocumentTextTarget] = []
+        var span = spans.startIndex
+        for target in raw.targets {
+            try Task.checkCancellation()
+            while span < spans.endIndex, NSMaxRange(spans[span].source) <= target.range.location { span += 1 }
+            guard span < spans.endIndex, spans[span].source.location <= target.range.location,
+                  NSMaxRange(spans[span].source) >= NSMaxRange(target.range) else { return (raw, selected, true) }
+            let location = spans[span].offset + target.range.location - spans[span].source.location
+            visible.append(.init(partID: spans[span].part, range: NSRange(location: location, length: target.range.length)))
+        }
+        return (.init(targets: visible, truncated: raw.truncated), selected, false)
     }
 
     public func heading(fragment: String) -> DocumentHeading? {

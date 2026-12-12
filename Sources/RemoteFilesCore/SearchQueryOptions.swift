@@ -2,7 +2,7 @@ import Foundation
 
 /// Literal search controls shared by live searches and saved indexes. No regular expressions
 /// or shell syntax are interpreted.
-public struct SearchQueryOptions: Sendable, Equatable {
+public struct SearchQueryOptions: Sendable, Hashable {
     public var caseSensitive: Bool
     public var wholeWord: Bool
     public var fileExtension: String
@@ -19,17 +19,25 @@ public struct SearchQueryOptions: Sendable, Equatable {
             .trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
     }
 
-    public func accepts(_ entry: RemoteEntry) -> Bool {
-        let suffix = normalizedFileExtension
-        guard !suffix.isEmpty else { return true }
-        guard entry.kind == .file else { return false }
-        return (entry.name as NSString).pathExtension.lowercased() == suffix
+    public var extensions: Set<String> {
+        Set(fileExtension.split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        }.filter { !$0.isEmpty })
     }
 
-    public func range(in text: String, query: String) -> Range<String.Index>? {
+    public func accepts(_ entry: RemoteEntry) -> Bool {
+        if fileExtension.isEmpty { return true }
+        let suffix = extensions
+        guard !suffix.isEmpty else { return true }
+        guard entry.kind == .file else { return false }
+        return suffix.contains((entry.name as NSString).pathExtension.lowercased())
+    }
+
+    public func range(in text: String, query: String, from lower: String.Index? = nil) -> Range<String.Index>? {
         guard !query.isEmpty else { return nil }
         let options: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
-        var start = text.startIndex
+        var start = lower ?? text.startIndex
         while start < text.endIndex, let found = text.range(of: query, options: options, range: start..<text.endIndex) {
             if !wholeWord || (Self.boundary(before: found.lowerBound, in: text) && Self.boundary(after: found.upperBound, in: text)) {
                 return found

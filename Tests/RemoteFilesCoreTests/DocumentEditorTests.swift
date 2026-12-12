@@ -4,7 +4,88 @@ import UIKit
 @testable import RemoteFilesCore
 @testable import RemoteFilesUI
 
+/// Path lookups always see A. The opened handle can have different metadata.
+private struct SnapshotReadFixture: RemoteFileService {
+    let file: RemoteEntry
+    let opened: RemoteFileVersion?
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.invalidPath }
+    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { file }
+    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.invalidPath }
+    func readSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> Data {
+        Data("other".utf8)
+    }
+    func readVersionedSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int)
+        async throws -> (data: Data, version: RemoteFileVersion?) {
+        guard canonicalRoot == "/docs" else { throw RemoteDocumentLinkError.outsideConnection }
+        return (Data("other".utf8), opened)
+    }
+    func disconnect() async {}
+}
+
 @MainActor final class DocumentEditorTests: XCTestCase {
+    func testComparisonAndLogRequireTheVersionOfTheOpenedFile() async throws {
+        let profile = ConnectionProfile(name: "Demo", host: "demo.invalid", username: "demo", identityID: UUID(), startingDirectory: "/")
+        let file = RemoteEntry(name: "app.log", path: "/docs/app.log", kind: .file, size: 5, modifiedAt: Date(timeIntervalSince1970: 120))
+        for version in [RemoteFileVersion(size: 5, modifiedAt: Date(timeIntervalSince1970: 121)), nil] {
+            let service = CoalescingFileService(base: SnapshotReadFixture(file: file, opened: version))
+            do {
+                _ = try await EditorLines.comparison(service: service, profile: profile, entry: file, draft: "draft")
+                XCTFail("Replacement must not be offered for an unverified comparison")
+            } catch RemoteFileError.unavailable {}
+            do {
+                _ = try await LogWindow.read(service: service, profile: profile, entry: file)
+                XCTFail("A snapshot from a different handle must not be displayed")
+            } catch RemoteFileError.unavailable {}
+        }
+        let expected = try XCTUnwrap(RemoteFileVersion(size: file.size, modifiedAt: file.modifiedAt))
+        let service = CoalescingFileService(base: SnapshotReadFixture(file: file, opened: expected))
+        let (lines, actual) = try await EditorLines.comparison(service: service, profile: profile, entry: file, draft: "draft")
+        XCTAssertEqual(actual, expected)
+        XCTAssertEqual(lines, ["− 1  other", "+ 1  draft"])
+        let log = try await LogWindow.read(service: service, profile: profile, entry: file)
+        XCTAssertEqual(log.tail(200).text, "other")
+    }
+
+    func testLogsChooseLinesOnlyAfterCheckingTheWholeSnapshot() throws {
+        let lines = (1...400).map(String.init).joined(separator: "\r\n") + "\r\n"
+        let window = try LogWindow(Data(lines.utf8))
+        XCTAssertTrue(window.tail(200).text.hasPrefix("201\r\n"))
+        XCTAssertTrue(window.tail(200).earlier)
+        XCTAssertEqual(window.tail(400).text, lines)
+        let fragment = String(repeating: "A", count: 64) + "\n" + SyntheticKey.end("RSA") + "\n"
+        XCTAssertThrowsError(try LogWindow(Data((fragment + lines).utf8)))
+        let rotated = String(repeating: "\n", count: 300) + String(repeating: "A", count: 64) + "\n"
+        XCTAssertThrowsError(try LogWindow(Data((rotated + lines).utf8)))
+        let partialLine = "aQ=\r\n" + String(repeating: "A", count: 64) + "\n"
+        XCTAssertThrowsError(try LogWindow(Data((partialLine + lines).utf8)))
+        for indentation in [" \t ", String(repeating: " ", count: 300), "\u{00a0}"] {
+            let continuation = "aQ=\r\n" + indentation + String(repeating: "A", count: 64) + "\n"
+            XCTAssertThrowsError(try LogWindow(Data((continuation + lines).utf8)))
+        }
+        for group in ["AQID", "AQIDBAUGBwgJ"] {
+            let wrapped = String(repeating: "  \(group)\n", count: 8)
+            XCTAssertThrowsError(try LogWindow(Data((wrapped + lines).utf8)))
+        }
+        let ordinary = "start\r\n\t  worker 3: sent 64 bytes\n  job complete\n"
+        XCTAssertEqual(try LogWindow(Data(ordinary.utf8)).tail(200).text, ordinary)
+        XCTAssertThrowsError(try LogWindow(Data((SyntheticKey.begin("RSA") + "\n" + fragment).utf8)))
+        XCTAssertThrowsError(try LogWindow(Data(repeating: 65, count: LogWindow.limit + 1)))
+    }
+
+    func testEditorNavigationComparisonAndDisplaySafety() throws {
+        XCTAssertEqual(EditorLines.starts(in: "🦊\r\none\n"), [0, 4, 8])
+        let (_, view, _) = try editor("one\ntwo\nthree")
+        view.configure(numbers: true, wrap: false)
+        view.go(to: 3)
+        XCTAssertEqual(view.selectedRange.location, 8)
+        XCTAssertEqual(EditorLines.changes(server: "a\nold\nz", draft: "a\nnew\nz"), ["− 2  old", "+ 2  new"])
+        let large = EditorLines.changes(server: "start", draft: String(repeating: "changed\n", count: 1_001))
+        XCTAssertEqual(large.count, 501)
+        XCTAssertEqual(large.last, "Showing only the first 500 changed lines.")
+        let secret = SyntheticKey.begin("RSA") + "\n" + String(repeating: "A", count: 96) + "\n" + SyntheticKey.end("RSA")
+        XCTAssertThrowsError(try EditorLines.safeText(Data(SyntheticKey.pem().utf8), filename: "draft.txt"))
+        XCTAssertThrowsError(try EditorLines.safeText(Data(("a\n" + secret).utf8), filename: "draft.txt"))
+    }
     private var windows: [UIWindow] = []
     /// A text view holds its delegate weakly, as the editor's representable holds its coordinator.
     private var coordinators: [EditorTextArea.Coordinator] = []

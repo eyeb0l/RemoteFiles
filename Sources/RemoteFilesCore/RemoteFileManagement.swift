@@ -217,6 +217,8 @@ public enum RemoteSaveExpectation: Equatable, Sendable {
     case version(RemoteFileVersion)
     /// Save over whatever regular file is there, or create the file if it is gone.
     case anything
+    /// Create only under an unused name.
+    case absent
 }
 
 public protocol RemoteFileEditing: Sendable {
@@ -226,4 +228,18 @@ public protocol RemoteFileEditing: Sendable {
     /// one case that rewrites in place.
     func saveFile(profile: ConnectionProfile, path: String, contents: Data, expecting: RemoteSaveExpectation,
                   limit: Int) async throws -> RemoteSaveResult
+}
+
+public protocol RemoteFolderCreating: Sendable {
+    func createFolder(profile: ConnectionProfile, directory: String, name: String) async throws
+}
+
+extension ManagedPath {
+    static func newFolder(in directory: String, name: String) throws -> String {
+        guard UploadRequest.isValidName(name) else { throw RemoteMoveError.invalidName }
+        let destination = RemotePath.appending(name, to: directory)
+        guard let target = ManagedPath(destination), target.directory.utf8.elementsEqual(directory.utf8),
+              target.name.utf8.elementsEqual(name.utf8) else { throw RemoteMoveError.locationMoved }
+        return destination
+    }
 }

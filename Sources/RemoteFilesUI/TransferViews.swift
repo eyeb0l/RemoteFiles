@@ -7,12 +7,33 @@ import RemoteFilesCore
 
 // MARK: - The Transfers list
 
+struct TransferActivityView: View {
+    let model: AppModel
+    @State var downloads: Bool
+    var body: some View {
+        Group {
+            if downloads { DownloadsView(model: model) }
+            else { TransfersView(model: model) }
+        }
+        .safeAreaInset(edge: .top) {
+            Picker("Activity", selection: $downloads) {
+                Text("Downloads").tag(true)
+                Text("Uploads & Copies").tag(false)
+            }.pickerStyle(.segmented).padding(.horizontal).padding(.vertical, 6).background(.bar)
+        }
+    }
+}
+
 struct TransfersView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         List {
             if let queue = model.transfers {
+                let failed = queue.items.filter { $0.state == .failed && !$0.nameTaken && $0.id != queue.activeID }
+                if failed.count > 1 {
+                    Button("Retry Failed Transfers") { for item in failed { model.retryTransfer(item) } }.disabled(!model.canTransfer)
+                }
                 if let error = queue.persistenceError { Text(error).foregroundStyle(.red) }
                 if queue.items.isEmpty {
                     ContentUnavailableView("No Transfers", systemImage: "arrow.up.arrow.down.circle",
@@ -174,6 +195,7 @@ struct TransferStatus: ToolbarContent {
 struct TransferStatusButton: View {
     let model: AppModel
     static func isShown(_ model: AppModel, whenListed: Bool) -> Bool {
+        if model.downloads?.items.contains(where: { $0.state == .queued || $0.state == .downloading }) == true { return true }
         guard let queue = model.transfers else { return false }
         return queue.items.contains(where: \.isPending) || model.unseenTransferProblems(in: queue.items) > 0
             || model.transferNotice != nil || (whenListed && !queue.items.isEmpty)
@@ -182,16 +204,20 @@ struct TransferStatusButton: View {
         let pending = model.transfers?.items.filter(\.isPending) ?? []
         let problems = model.unseenTransferProblems(in: model.transfers?.items ?? [])
         let finished = model.transferNotice
-        Button { model.sheet = .transfers } label: {
+        let downloads = model.downloads?.items.filter { $0.state == .queued || $0.state == .downloading } ?? []
+        Button { model.sheet = pending.isEmpty && !downloads.isEmpty ? .downloads : .transfers } label: {
             Group {
                 if !pending.isEmpty { TransferRing(fraction: Self.fraction(of: pending)) }
+                else if let first = downloads.first {
+                    TransferRing(fraction: first.expectedBytes.flatMap { $0 == 0 ? nil : min(1, Double(first.receivedBytes) / Double($0)) })
+                }
                 else if problems > 0 { Image(systemName: "exclamationmark.circle").foregroundStyle(.orange) }
                 else if finished != nil { Image(systemName: "checkmark.circle").foregroundStyle(.green) }
                 else { Image(systemName: "arrow.up.arrow.down.circle") }
             }
             .contentTransition(.symbolEffect(.replace))
         }
-        .accessibilityLabel(Self.label(pending: pending, problems: problems, finished: finished))
+        .accessibilityLabel(!downloads.isEmpty && pending.isEmpty ? "Downloads, \(downloads.count) in progress" : Self.label(pending: pending, problems: problems, finished: finished))
         .accessibilityIdentifier("transfer-manager")
         .sensoryFeedback(.success, trigger: finished) { _, new in new != nil }
     }
@@ -471,13 +497,30 @@ extension View {
 
 // MARK: - Choosing where a copy goes
 
+extension FolderListing {
+    /// Only retain the requested names while checking a potentially large destination.
+    func copyConflicts(for entries: [RemoteEntry]) -> [String] {
+        let requested = entries.map { $0.exportFilename ?? $0.name }
+        var free = Set(requested.map(RemotePathKey.init))
+        for row in rows {
+            free.remove(RemotePathKey(row.entry.name))
+            if free.isEmpty { break }
+        }
+        return requested.filter { !free.contains(RemotePathKey($0)) }
+    }
+}
+
 /// Picks a folder on any connection, including the one the file is on, to copy files into.
 struct TransferDestinationPicker: View {
     let model: AppModel
     let source: ConnectionProfile
     let entries: [RemoteEntry]
     @Environment(\.dismiss) private var dismiss
-    struct Place: Hashable { let connectionID: UUID; let path: String }
+    struct Place: Hashable {
+        let connectionID: UUID
+        let folder: RemotePathKey
+        init(connectionID: UUID, path: String) { self.connectionID = connectionID; folder = RemotePathKey(path) }
+    }
     private var title: String {
         entries.count == 1 ? "Copy “\(RemotePath.displayName(entries[0].exportFilename ?? entries[0].name))”" : "Copy \(entries.count) Files"
     }
@@ -501,7 +544,7 @@ struct TransferDestinationPicker: View {
         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         .navigationDestination(for: Place.self) { place in
             if let profile = model.profile(place.connectionID) {
-                TransferDestinationFolder(model: model, source: source, entries: entries, profile: profile, requestedPath: place.path)
+                TransferDestinationFolder(model: model, source: source, entries: entries, profile: profile, requestedPath: place.folder.path)
             }
         }
     }
@@ -515,8 +558,10 @@ private struct TransferDestinationFolder: View {
     let requestedPath: String
     @State private var listing: FolderListing?
     @State private var folders: [FolderRow] = []
+    @State private var takenNames: [String] = []
     @State private var error: String?
     @State private var attempt = 0
+    @State private var newFolder = false
     @State private var conflict: TransferConflictPrompt?
     private var path: String { listing?.path ?? requestedPath }
     /// Copying a file onto itself would replace it with a file that is being read.
@@ -532,7 +577,7 @@ private struct TransferDestinationFolder: View {
                         ContentUnavailableView("No folders here", systemImage: "folder", description: Text("Copy Here puts the file in this folder."))
                             .listRowSeparator(.hidden)
                     }
-                    ForEach(folders) { row in
+                    ForEach(folders, id: \.pathKey) { row in
                         NavigationLink(value: TransferDestinationPicker.Place(connectionID: profile.id, path: row.entry.followingLink()?.path ?? row.entry.path)) {
                             LocationRow(name: row.entry.name, subtitle: "Folder", symbol: "folder.fill", color: RemoteFilesStyle.accent, visibleSubtitle: .some(nil))
                         }
@@ -567,6 +612,13 @@ private struct TransferDestinationFolder: View {
         .navigationTitle(RemotePath.displayName(RemotePath.name(of: path)))
         .navigationSubtitle(profile.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("New Folder", systemImage: "folder.badge.plus") { newFolder = true }
+                    .disabled(!model.canManageFiles || listing == nil)
+            }
+        }
+        .modifier(NewFolderPrompt(model: model, profile: profile, listing: listing, presented: $newFolder) { attempt += 1 })
         .task(id: attempt) { await load() }
         .transferConflictDialog($conflict)
     }
@@ -574,12 +626,14 @@ private struct TransferDestinationFolder: View {
         error = nil
         do {
             let snapshot = try await model.service.listDirectory(profile: profile, path: requestedPath)
-            let prepared = await Task.detached(priority: .userInitiated) { () -> (FolderListing, [FolderRow]) in
+            let prepared = await Task.detached(priority: .userInitiated) { [entries] in
                 let value = FolderListing(snapshot)
-                return (value, value.visible(query: "", showHidden: false, order: .name, options: .init()).filter { $0.entry.effectiveKind == .directory })
+                let folders = value.visible(query: "", showHidden: false, order: .name, options: .init())
+                    .filter { $0.entry.effectiveKind == .directory }
+                return (value, folders, value.copyConflicts(for: entries))
             }.value
             guard !Task.isCancelled else { return }
-            listing = prepared.0; folders = prepared.1
+            listing = prepared.0; folders = prepared.1; takenNames = prepared.2
             model.noteConnected(profile.id)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
@@ -590,11 +644,14 @@ private struct TransferDestinationFolder: View {
         }
     }
     private func copyHere(_ listing: FolderListing) {
-        let names = Set(listing.rows.map(\.entry.name))
-        let taken = entries.map { $0.exportFilename ?? $0.name }.filter(names.contains)
+        let taken = takenNames
         let directory = listing.path
         let send: (UploadConflictPolicy?) -> Void = { answer in
-            model.enqueueCopies(entries, from: source, to: profile, directory: directory, taken: Set(taken), answer: answer)
+            guard entries.count <= model.copySlots else {
+                model.sheet = nil; model.errorMessage = "There isn’t enough space in Transfers. Clear finished items or select fewer files."
+                return
+            }
+            model.enqueueCopies(entries, from: source, to: profile, directory: directory, taken: Set(taken.map(RemotePathKey.init)), answer: answer)
             model.sheet = nil
         }
         if taken.isEmpty { send(nil) } else { conflict = .init(names: taken, total: entries.count, resolve: send, cancel: {}) }

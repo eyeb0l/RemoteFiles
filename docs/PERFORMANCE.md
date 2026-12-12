@@ -563,7 +563,7 @@ Four read-only audits of the transport, storage, search and interface code, each
 
 `windowcarry` gives each arm a connection, downloads 64 MiB twice on it, and lists a ten-entry folder every 100 ms from 500 ms into the second download until it ends. The arms rotate within a process, and a second process runs them in reverse order: growing (shipped), carry, held, a fixed 64 and, on a capped link, *stale*, whose second transfer is made to start at 64 as if the link had been free before. Figures are the second transfer's, as median and range.
 
-**Where it could apply.** Read from the code, not measured. The Downloads queue never has an earlier transfer on its connection: it has a transport of its own and closes the session after every job, so each file opens a connection, about nine round trips, which is more than the climb costs. An offline folder overlaps files up to 1 MiB at a fixed window; only its larger files, saved one at a time, grow. That leaves those, exports and previews on the browsing connection.
+**Where it could apply.** At the time of the experiment, each download opened its own connection, costing about nine round trips. [Adjacent downloads](#adjacent-downloads-11-december) now share a connection. Each still starts with a fresh read window. An offline folder overlaps files up to 1 MiB at a fixed window; only its larger files, saved one at a time, grow. That leaves those, exports and previews on the browsing connection.
 
 **Through the proxy.** `latency_proxy.py` adds its delay above TCP, on the server's host. The phone reached OpenSSH 9.6 in a container on a wired Linux host (Ubuntu 26.04, kernel 7.0) over the home Wi-Fi, and read 50 to 88 MiB/s from it with nothing added. The Mac mini of the earlier runs came first, and through its `nc` relay the phone read 62 to 95 MiB/s with nothing added ([raw](performance/2026-11-11-window-carry/phone-path-nothing-added.jsonl)), but another job's simulators took its load average from 3 to 83 during the first process. Its first two passes agree with what follows (growing 13.41 and 13.25 MiB/s, carry 15.52 and 15.42); the later ones are in [the raw file](performance/2026-11-11-window-carry/phone-proxy-150ms-mini-loaded.jsonl) and aren't used.
 
@@ -617,8 +617,29 @@ Theoretical until measured, most promising first.
 
 1. **Repeated server searches of one folder.** About six of nine round trips, but see the risks above before keeping anything open.
 2. **The first requests with `INIT`.** One round trip per channel, measured on seven implementations; see [why it was left out](#connection-setup-nothing-to-adopt).
-3. **A connection for every queued download.** Read from the code, not measured: the Downloads queue closes its session after each file, so the next pays about nine round trips of setup, 1.4 s at 150 ms. Keeping the connection between files that are already queued would save them, and is what a [carried read window](#starting-at-the-last-transfers-window-measured-not-adopted) would need before it had anything to carry. The queue closes the session to release the socket, so what holds it open, and for how long, needs deciding first.
-4. **A transfer's own `CLOSE`, a walk's sorting and the rich renderer's second parse.** Each is described, with why it was left, under [the audit of 11 November](#an-audit-of-what-was-left-11-november).
+3. **A transfer's own `CLOSE`, a walk's sorting and the rich renderer's second parse.** Each is described, with why it was left, under [the audit of 11 November](#an-audit-of-what-was-left-11-november).
+
+## Adjacent downloads, 11 December
+
+A successful foreground download can pass its session to the next queued file on the same transport and connection profile. Each file still gets its own path, version, storage and resume checks. An empty queue, a different transport or route, a failure or cancellation ends reuse. There is no idle timer holding the session open.
+
+Two paired runs per condition on a Mac using the loopback OpenSSH fixture and the Swift debug build. Each run queued 20 distinct files of 8,192 to 8,211 bytes and verified each result byte for byte. Alternating two transports for the same profile forced the queue to reconnect for every file. Both runs with a single transport used one SSH connection. The second pair reversed the order. A separate warm browsing connection listed the same folder repeatedly during each queue.
+
+| Added round-trip delay | Reconnect, queue time | Reuse, queue time | Reconnect, listing p95 | Reuse, listing p95 |
+|---|---:|---:|---:|---:|
+| 40 ms | 11.93–12.55 s | 8.39–8.49 s | 104–116 ms | 102–103 ms |
+| 150 ms | 41.08–41.22 s | 29.01–29.24 s | 327–332 ms | 326–331 ms |
+| 40 ms, 0.5 Mbit/s | 16.92–17.04 s | 12.07–12.11 s | 158–160 ms | 157–161 ms |
+
+Each range covers the two runs. The listing percentiles use 80–129 complete listings per run. They exclude touches, layout and rendering. The proxy adds a fixed delay, without packet loss or jitter. Only the last row caps bandwidth, independently in each direction on each connection. The sample is too small to infer a change in browsing latency. These measurements describe small files on this fixture. They do not predict a phone's frame times or sustained throughput.
+
+To reproduce, run the following at the repository root.
+
+```sh
+REMOTEFILES_BENCHMARK_DOWNLOADS=1 scripts/benchmark-latency.sh 40 0 2
+REMOTEFILES_BENCHMARK_DOWNLOADS=1 scripts/benchmark-latency.sh 150 0 2
+REMOTEFILES_BENCHMARK_DOWNLOADS=1 scripts/benchmark-latency.sh 40 0.5 2
+```
 
 ## Uploads and copies, 21 November
 
@@ -642,7 +663,7 @@ Uploads, and copies from one server to another, are new ([what they do](TRANSFER
 - *A queue shares one SFTP channel on each server*, as an offline folder's files do (`SnapshotTransferBatch`): the open, subsystem, version and close of a channel are four of a small file's round trips. A copy shares one on the server it reads from as well. A file that is refused closes only its own handle; a deadline or cancellation closes the channel, and the next file opens another.
 - *The write window starts at 32 requests*, 1 MiB, where a download's read window starts at 16. A transfer's connection carries no browsing to hold up, and a file of a few mebibytes goes in a round trip or two fewer. It still grows to 128 and shrinks back, by `TransferPacing`.
 
-The queue keeps each server's connection open until it has nothing left for it, so only the first file pays for the handshake. The download queue still closes its connection after every file (see "A connection for every queued download" above); that was not changed here.
+The queue keeps each server's connection open until it has nothing left for it, so only the first file pays for the handshake. Downloads gained [their own reuse policy](#adjacent-downloads-11-december) on 11 December.
 
 **On a phone.** An iPhone 17 Pro (Debug build, separate bundle ID) ran the `upload`, `copy` and `download` scenarios against the fixture on this Mac over Tailscale, three runs each ([samples](performance/2026-11-21-transfers/iphone-17-pro-tailscale.jsonl)). Each upload and copy was read back over SFTP and compared.
 

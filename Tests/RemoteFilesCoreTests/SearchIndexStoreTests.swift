@@ -3,6 +3,30 @@ import Foundation
 @testable import RemoteFilesCore
 
 final class SearchIndexStoreTests: XCTestCase {
+    func testSavedBatchesRespectLiteralMatchingAcrossScriptsAndByteNames() async throws {
+        let texts = ["cat", "CAT!", "cats", "one\r\nCat", "Kelvin", "ﬁsh", "dotted İ", "Straße", "全文—Cats", "µ cat", "cat\u{301}",
+                     "Straße/\u{212a}elvin.txt", "🌿\tCats\r\nitem-123", "🦉\u{00a0}ﬁsh", "cat\0fish", "a cat on a mat",
+                     String(repeating: "é ", count: 130) + "ﬁsh", String(repeating: "é", count: 1_025) + "Kelvin"]
+        let entries = (0..<(texts.count * 5)).map { document("/r/\($0).md", text: texts[$0 % texts.count]) }
+            + [document("/r/café.txt", text: "cat"), document("/r/cafe\u{301}.txt", text: "cat"), document("/r/x.csv", text: "cat")]
+        let saved = snapshot(entries)
+        for query in ["cat", "Cat", "kelvin", "fish", "ss", "i", "文", "missing", "strasse/kelvin.txt", "item-123", "a cat"] {
+            for options in [SearchQueryOptions(), .init(wholeWord: true), .init(caseSensitive: true, fileExtension: ".MD, txt")] {
+                let expected = entries.compactMap { doc -> RemotePathKey? in
+                    guard options.accepts(doc.entry), options.range(in: doc.segments[0].text, query: query) != nil else { return nil }
+                    return RemotePathKey(doc.entry.path)
+                }
+                var actual = [RemotePathKey](), ended = 0
+                for try await batch in RemoteFolderSearch.savedResults(matching: query, snapshot: saved, includeHidden: false, options: options, root: "/r") {
+                    actual += batch.contentMatches.map { RemotePathKey($0.entry.path) }
+                    if batch.isFinished { ended += 1 }
+                }
+                XCTAssertEqual(ended, 1)
+                XCTAssertEqual(actual, expected)
+            }
+        }
+    }
+
     private var directory: URL!
     private let profile = ConnectionProfile(name: "Search", host: "example.invalid", username: "reader", identityID: UUID())
 

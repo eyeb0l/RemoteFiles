@@ -151,6 +151,21 @@ final class FileContentSearchTests: XCTestCase {
         let parallel = await service.mostAtOnce; XCTAssertEqual(parallel, 1)
     }
 
+    func testLiveAndSavedMultilineResultsRejectAnInsertedOverlap() async throws {
+        let phrase = "needle\nneedle"
+        let service = ContentTreeService(["/r": [file("/r/log.txt")]], contents: ["/r/log.txt": bytes(phrase)])
+        let live = try await search(service, query: phrase)
+        let snapshot = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: service, includeHidden: false)
+        let saved = try RemoteFolderSearch.indexedContents(matching: phrase, snapshot: snapshot, includeHidden: false, root: "/r")
+        let original = try DocumentTextIndex(text: phrase, markdown: false)
+        let ambiguous = try DocumentTextIndex(text: "needle\n" + phrase, markdown: false)
+        for hit in [try XCTUnwrap(live.matches.first), try XCTUnwrap(saved.contentMatches.first)] {
+            let passage = hit.passage(query: phrase, options: .init())
+            XCTAssertEqual(try original.locate(passage, preferRendered: false).matches.targets.first?.range.location, 0)
+            XCTAssertTrue(try ambiguous.locate(passage, preferRendered: false).matches.targets.isEmpty)
+        }
+    }
+
     /// A character can carry any number of combining marks, so characters don't bound a row's text.
     func testSnippetIsBoundedInBytesAndKeepsTheMatch() throws {
         let heavy = "x" + String(repeating: "\u{301}", count: 3_000)

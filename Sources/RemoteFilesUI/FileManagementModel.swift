@@ -239,6 +239,25 @@ extension AppModel {
         return .init(title: title, message: parts.joined(separator: " "))
     }
 
+    func createFolder(profile: ConnectionProfile, directory: String, name: String, completion: @escaping (String?) -> Void) {
+        guard canManageFiles, let manager = fileManager as? any RemoteFolderCreating,
+              self.profile(profile.id) == profile else { completion("Open this connection again and retry."); return }
+        let revision = sessionRevision
+        files.run(on: profile.id) { [weak self] in
+            do {
+                try Task.checkCancellation()
+                try await manager.createFolder(profile: profile, directory: directory, name: name)
+                guard let self, self.sessionRevision == revision else { return }
+                self.itemsChanged(on: profile.id, in: [directory])
+                completion(nil)
+            } catch {
+                guard let self, self.sessionRevision == revision else { return }
+                if self.isSecurityError(error) { self.handle(error, profile: profile) }
+                completion(error.localizedDescription)
+            }
+        }
+    }
+
     // MARK: Moving and renaming
 
     /// Moves what was chosen in `folder` into `directory`, or with `name` renames the one item chosen. The

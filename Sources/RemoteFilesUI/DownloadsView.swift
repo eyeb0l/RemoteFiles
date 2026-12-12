@@ -10,6 +10,10 @@ struct DownloadsView: View {
     var body: some View {
         List {
             if let manager = model.downloads {
+                let failed = manager.items.filter { $0.state == .failed && $0.id != manager.activeID }
+                if failed.count > 1 {
+                    Button("Retry Failed Downloads") { for item in failed { model.retryDownload(item) } }.disabled(!model.isForeground)
+                }
                 if let error = manager.persistenceError { Text(error).foregroundStyle(.red) }
                 if manager.items.isEmpty {
                     ContentUnavailableView("No Downloads", systemImage: "arrow.down.circle", description: Text("Touch and hold a file in a remote folder, then choose Download."))
@@ -37,6 +41,7 @@ struct DownloadsView: View {
             } else if let error = model.downloadError { Text(error).foregroundStyle(.red) }
         }
         .listStyle(.plain)
+        .accessibilityIdentifier("download-items")
         .scrollContentBackground(.hidden)
         .background(Color(uiColor: .systemBackground))
         .presentationBackground(Color(uiColor: .systemBackground))

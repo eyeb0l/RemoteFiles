@@ -74,7 +74,7 @@ public final class TransferManager {
     /// An upload is first copied into the app, so it is bounded as a download is.
     public static let maximumUploadBytes = UInt64(DownloadManager.maximumFileBytes)
     /// A copy between servers passes through memory a few mebibytes at a time and is never stored here.
-    public static let maximumCopyBytes: UInt64 = 64 * 1024 * 1024 * 1024
+    nonisolated public static let maximumCopyBytes: UInt64 = 64 * 1024 * 1024 * 1024
     public static let maximumItems = 500
     /// Where files dragged in are copied before they are queued, inside the queue's folder. Emptied at launch.
     public static let incomingFolderName = "Incoming"

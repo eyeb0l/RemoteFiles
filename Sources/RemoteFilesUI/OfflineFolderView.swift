@@ -15,6 +15,8 @@ struct OfflineFolderPinActions: View {
         }
         .disabled(model.pinningName != nil || model.offlineStore == nil || !model.isForeground)
         if let folder {
+            Button("Review Changes…", systemImage: "arrow.triangle.2.circlepath") { model.offlineReview = folder }
+                .disabled(model.pinningName != nil || !model.isForeground)
             Button("Remove Offline Folder", systemImage: "pin.slash", role: .destructive) {
                 Task { await model.removeOfflineFolder(folder) }
             }
@@ -27,6 +29,8 @@ struct OfflineFolderLibraryActions: View {
     let folder: OfflineFolderPin
     var body: some View {
         Button("Update Offline Folder", systemImage: "arrow.clockwise") { model.refreshOfflineFolder(folder) }
+            .disabled(model.pinningName != nil || !model.isForeground)
+        Button("Review Changes…", systemImage: "arrow.triangle.2.circlepath") { model.offlineReview = folder }
             .disabled(model.pinningName != nil || !model.isForeground)
         Button("Remove Offline Folder", systemImage: "trash", role: .destructive) {
             Task { await model.removeOfflineFolder(folder) }

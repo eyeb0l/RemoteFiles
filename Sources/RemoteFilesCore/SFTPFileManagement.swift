@@ -851,6 +851,7 @@ extension SFTPRemoteFileService: RemoteFileEditing {
         catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { original = nil }
         progress.record()
         if let original {
+            if expecting == .absent { throw RemoteSaveError.changed(RemoteFileVersion(attributes: original)) }
             guard entry(name: "", path: path, attributes: original).kind == .file else { throw RemoteSaveError.notRegularFile }
             if case .version(let expected) = expecting, RemoteFileVersion(attributes: original) != expected {
                 throw RemoteSaveError.changed(RemoteFileVersion(attributes: original))
@@ -942,6 +943,11 @@ extension SFTPRemoteFileService: RemoteFileEditing {
                 return try await rewriteInPlace(contents, in: directory, path: path, original: original, sftp: sftp, progress: progress)
             }
             try Task.checkCancellation()
+            if expecting == .absent {
+                // Standard SFTP rename refuses an occupied destination. POSIX rename replaces it.
+                try await sftp.sendRename(at: partialPath, to: path).get()
+                return RemoteSaveResult(version: RemoteFileVersion(attributes: copy), replacedAtomically: true)
+            }
             let inOneStep = try await replace(path, with: partialPath, partialName: partialName, target: target,
                                               atomicReplace: atomicReplace, sftp: sftp)
             progress.record()
@@ -1042,5 +1048,18 @@ extension SFTPRemoteFileService: RemoteFileEditing {
         guard let first, let second else { return first == nil && second == nil }
         return first.size == second.size && first.permissions == second.permissions && first.uidgid == second.uidgid
             && first.accessModificationTime?.modificationTime == second.accessModificationTime?.modificationTime
+    }
+}
+
+extension SFTPRemoteFileService: RemoteFolderCreating {
+    public func createFolder(profile: ConnectionProfile, directory: String, name: String) async throws {
+        let path = try ManagedPath.newFolder(in: directory, name: name)
+        try await manage(profile: profile) { sftp in
+            let actual = try await sftp.sendRealPath(atPath: directory).get()
+            guard actual.utf8.elementsEqual(directory.utf8) else { throw RemoteMoveError.locationMoved }
+            try Task.checkCancellation()
+            // MKDIR is exclusive. Never remove, reuse or replace a conflicting item.
+            try await sftp.createDirectory(atPath: path)
+        }
     }
 }

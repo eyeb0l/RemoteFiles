@@ -316,6 +316,35 @@ final class DownloadManagerTests: XCTestCase {
         try manager.remove(first)
         XCTAssertFalse(manager.items.contains { $0.id == first })
     }
+    func testAdjacentDownloadsShareOnlyTheSameForegroundRoute() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = DownloadFixture(bytes: Data([1]))
+        let manager = try DownloadManager(service: service, directory: directory)
+        for i in 0..<20 { _ = try manager.enqueue(profile: profile, entry: entry("\(i).txt", size: 1)) }
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "other", identityID: UUID())
+        _ = try manager.enqueue(profile: other, entry: entry("last.txt", size: 1))
+        try await wait { manager.activeID == nil }
+        let closes = await service.sessionCloses
+        XCTAssertEqual(closes, 2)
+        XCTAssertEqual(manager.items.filter { $0.state == .completed }.count, 21)
+    }
+
+    func testStorageRefusalDuringHandoffClosesTheSessionAndLetsLaterJobsRun() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = DownloadFixture(bytes: Data([7]))
+        let manager = try DownloadManager(service: service, directory: directory, totalLimit: 2)
+        let first = try manager.enqueue(profile: profile, entry: entry("first.txt", size: 1))
+        let oversized = try manager.enqueue(profile: profile, entry: entry("large.txt", size: 2))
+        let last = try manager.enqueue(profile: profile, entry: entry("last.txt", size: 1))
+        try await wait { manager.activeID == nil }
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(first)), Data([7]))
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(last)), Data([7]))
+        XCTAssertEqual(manager.items.first { $0.id == oversized }?.state, .failed)
+        let requests = await service.requests, closes = await service.sessionCloses
+        XCTAssertEqual(requests.count, 2, "The refused file must not read any remote bytes")
+        XCTAssertEqual(closes, 2, "A refused handoff ends the first job’s session")
+    }
+
     func testForegroundJobClosesSessionWithoutClearingIdentityCache() async throws {
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let service = DownloadFixture(bytes: Data([1]))

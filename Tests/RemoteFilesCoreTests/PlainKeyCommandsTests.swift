@@ -2,6 +2,7 @@
 import XCTest
 import UIKit
 import SwiftUI
+import RemoteFilesCore
 @testable import RemoteFilesUI
 
 @MainActor final class PlainKeyCommandsTests: XCTestCase {
@@ -10,15 +11,24 @@ import SwiftUI
     private let focusTimeout: TimeInterval = 30
 
     func testArrowsMoveSelectionAndStopAtEitherEnd() {
-        let ids = ["a", "b", "c"]
-        XCTAssertEqual(FolderKeyboardSelection.moved(nil, by: 1, in: ids), "a", "Down starts at the top")
-        XCTAssertEqual(FolderKeyboardSelection.moved(nil, by: -1, in: ids), "c", "Up starts at the bottom")
-        XCTAssertEqual(FolderKeyboardSelection.moved("a", by: 1, in: ids), "b")
-        XCTAssertEqual(FolderKeyboardSelection.moved("b", by: -1, in: ids), "a")
-        XCTAssertEqual(FolderKeyboardSelection.moved("c", by: 1, in: ids), "c")
-        XCTAssertEqual(FolderKeyboardSelection.moved("a", by: -1, in: ids), "a")
-        XCTAssertEqual(FolderKeyboardSelection.moved("gone", by: 1, in: ids), "a", "A filtered-out selection starts again")
-        XCTAssertNil(FolderKeyboardSelection.moved("a", by: 1, in: []))
+        let rows = ["a", "b", "c"].map { FolderRow(.init(name: $0, path: $0, kind: .file)) }
+        var cursor = FolderCursor()
+        func move(_ delta: Int) -> String? {
+            cursor.move(delta, count: rows.count) { rows[$0].pathKey }
+            return cursor.key?.path
+        }
+        XCTAssertEqual(move(1), "a", "Down starts at the top")
+        XCTAssertEqual(move(-1), "a", "Up stops at the top")
+        XCTAssertEqual(move(1), "b")
+        XCTAssertEqual(move(-1), "a")
+        cursor = FolderCursor()
+        XCTAssertEqual(move(-1), "c", "Up starts at the bottom")
+        XCTAssertEqual(move(1), "c", "Down stops at the bottom")
+        cursor.reconcile(Array(rows.prefix(2)))
+        XCTAssertNil(cursor.key)
+        XCTAssertEqual(move(1), "a", "A filtered-out selection starts again")
+        cursor.move(1, count: 0) { _ in XCTFail("An empty list has no key"); return RemotePathKey("") }
+        XCTAssertNil(cursor.key)
     }
 
     func testEscapeClosesFindFirstAndThenLeavesFullScreen() {

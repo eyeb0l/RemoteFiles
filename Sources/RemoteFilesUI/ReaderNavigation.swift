@@ -11,7 +11,31 @@ struct ReaderTextReveal: Equatable {
 @MainActor @Observable public final class ReaderNavigationState {
     private(set) var index: DocumentTextIndex?
     private(set) var revision = UUID()
-    var query = ""
+    private(set) var passage: Passage?
+    var query = "" {
+        didSet { if query != passage?.query { passage = nil; passageMatch = nil } }
+    }
+    /// A repeated task for the same display should keep the selected occurrence.
+    /// A new document or display mode must verify the original context again.
+    private var passageMatch: (revision: UUID, source: Bool, needsSource: Bool, original: Int)?
+    var passageRequiresSource: Bool { passageMatch?.needsSource == true }
+    /// Expose only the verified excerpt while its own occurrence is selected.
+    var passageExcerpt: String? {
+        guard let passageMatch, passageMatch.revision == revision,
+              matches.indices.contains(selected), selected == passageMatch.original else { return nil }
+        return passage?.snippet
+    }
+    func locate(_ target: Passage, result: (matches: DocumentTextMatches, selected: Int, source: Bool),
+                inSource: Bool? = nil) {
+        let display = inSource ?? result.source
+        let needsSource = !display && result.source && !result.matches.targets.isEmpty
+        passage = target; query = target.query; isFinding = true
+        matches = needsSource ? [] : result.matches.targets
+        selected = needsSource ? 0 : result.selected
+        truncated = result.matches.truncated
+        searching = false; passageMatch = (revision, display, needsSource, selected)
+        reveal = matches.isEmpty ? nil : .init(target: matches[selected], inSource: display)
+    }
     var isFinding = false
     /// Bumped by each Find request, so an open Find field takes focus again.
     private(set) var findFocusRequest = 0
@@ -25,27 +49,32 @@ struct ReaderTextReveal: Equatable {
     var pendingRevealID: UUID? { reveal?.id == completedReveal ? nil : reveal?.id }
     @ObservationIgnored private var preparationID = UUID()
 
-    func prepare(text: String, markdown: Bool) async {
+    func prepare(text: String, markdown: Bool, mappingSource: Bool = false) async {
         if let index, index.source.utf8.elementsEqual(text.utf8) { return }
         let token = UUID(); preparationID = token
-        let task = Task.detached(priority: .userInitiated) { try DocumentTextIndex(text: text, markdown: markdown) }
+        let task = Task.detached(priority: .userInitiated) { try DocumentTextIndex(text: text, markdown: markdown, mappingSource: mappingSource) }
         let result = await withTaskCancellationHandler(operation: { try? await task.value }, onCancel: { task.cancel() })
         guard !Task.isCancelled, preparationID == token else { return }
         index = result; revision = UUID(); matches = []; reveal = nil; selected = 0
     }
 
     func search(inSource: Bool) async {
-        let query = query
+        let query = query, revision = revision, target = passage
         guard isFinding else { searching = false; return }
+        if target != nil, passageMatch?.revision == revision, passageMatch?.source == inSource { return }
         guard !query.isEmpty, let index else { matches = []; reveal = nil; searching = false; return }
-        searching = true; matches = []; reveal = nil
+        searching = true; matches = []; reveal = nil; passageMatch = nil
         do {
             try await Task.sleep(for: .milliseconds(150))
-            let task = Task.detached(priority: .userInitiated) { try index.matches(query, inSource: inSource) }
+            let task = Task.detached(priority: .userInitiated) {
+                if let target { return try index.locate(target, preferRendered: !inSource) }
+                return (matches: try index.matches(query, inSource: inSource), selected: 0, source: inSource)
+            }
             let result = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
             try Task.checkCancellation()
-            guard self.query == query, isFinding else { return }
-            matches = result.targets; truncated = result.truncated; selected = 0; searching = false
+            guard self.query == query, self.revision == revision, passage == target, isFinding else { return }
+            if let target { locate(target, result: result, inSource: inSource); return }
+            matches = result.matches.targets; truncated = result.matches.truncated; selected = 0; searching = false
             if let first = matches.first { reveal = .init(target: first, inSource: inSource) }
         } catch { if !Task.isCancelled { searching = false } }
     }
@@ -129,7 +158,7 @@ struct ReaderFindBar: View {
                 navigation.closeFind()
             }
         }
-        .onAppear { focused = !isCovered }
+        .onAppear { focused = !isCovered && navigation.passage == nil }
         .onChange(of: navigation.findFocusRequest) { _, _ in focused = !isCovered }
         // iPad apps on Mac can leave this hidden field first responder under Headings.
         // Its responder chain then bypasses the covering sheet and takes Escape underneath it.
@@ -147,12 +176,14 @@ struct ReaderFindBar: View {
             .lineLimit(1).fixedSize()
             .contentTransition(.numericText())
             .accessibilityIdentifier("reader-find-status")
+            .accessibilityValue(Text(verbatim: navigation.passageExcerpt ?? ""))
             .accessibilityAddTraits(.updatesFrequently)
     }
     private var status: String {
         if navigation.query.isEmpty { return " " }
         if navigation.searching { return "Searching…" }
-        if navigation.matches.isEmpty { return "No results" }
+        if navigation.passageRequiresSource { return "Match in Source" }
+        if navigation.matches.isEmpty { return navigation.passage == nil ? "No results" : "Passage changed" }
         return "\(navigation.selected + 1) of \(navigation.matches.count)\(navigation.truncated ? "+" : "")"
     }
 }

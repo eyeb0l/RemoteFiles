@@ -175,6 +175,69 @@ final class EditorTextView: UITextView {
     weak var session: DocumentEditorSession?
     private let edits = EditObserver()
     private var lastWidth: CGFloat = -1
+    private var showLines = false
+    private var wraps = true
+    private var starts = [Int]()
+    private var indexTask: Task<Void, Never>?
+    private var labels = [UILabel]()
+
+    func configure(numbers: Bool, wrap: Bool) {
+        guard numbers != showLines || wrap != wraps else { return }
+        showLines = numbers; wraps = wrap; lastWidth = -1
+        textContainer.widthTracksTextView = wrap
+        textContainer.size = CGSize(width: wrap ? max(1, bounds.width) : 1_000_000, height: CGFloat.greatestFiniteMagnitude)
+        alwaysBounceHorizontal = !wrap
+        if wrap { contentOffset.x = -adjustedContentInset.left }
+        indexLines()
+        setNeedsLayout()
+    }
+    func indexLines() {
+        guard showLines || !labels.isEmpty || indexTask != nil else { return }
+        indexTask?.cancel(); starts = []
+        guard showLines else { labels.forEach { $0.removeFromSuperview() }; labels = []; indexTask = nil; return }
+        indexTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard let text = self?.text else { return }
+            let offsets = await Task.detached { EditorLines.starts(in: text) }.value
+            guard !Task.isCancelled else { return }
+            self?.starts = offsets; self?.setNeedsLayout()
+        }
+    }
+    func go(to line: Int) {
+        let offsets = starts.isEmpty ? EditorLines.starts(in: text) : starts
+        let start = offsets[min(max(line - 1, 0), offsets.count - 1)]
+        opening = nil
+        selectedRange = .init(location: start, length: 0)
+        becomeFirstResponder(); scrollRangeToVisible(selectedRange)
+    }
+    private func positionNumbers() {
+        labels.forEach { $0.isHidden = true }
+        guard showLines, !starts.isEmpty, let top = closestPosition(to: bounds.origin) else { return }
+        let first = offset(from: beginningOfDocument, to: top)
+        var lo = 0, hi = starts.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if starts[mid] < first { lo = mid + 1 } else { hi = mid }
+        }
+        var used = 0
+        for i in max(0, lo - 1)..<starts.count {
+            guard let pos = position(from: beginningOfDocument, offset: starts[i]) else { break }
+            let rect = caretRect(for: pos)
+            if rect.minY > bounds.maxY || used >= 180 { break }
+            if rect.maxY < bounds.minY { continue }
+            if used == labels.count {
+                let label = UILabel()
+                label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+                label.textColor = .secondaryLabel; label.textAlignment = .right
+                label.isAccessibilityElement = false
+                addSubview(label); labels.append(label)
+            }
+            let label = labels[used]
+            label.text = String(i + 1); label.isHidden = false
+            label.frame = CGRect(x: textContainerInset.left - 65, y: rect.minY, width: 56, height: rect.height)
+            used += 1
+        }
+    }
     /// Where to open, until the view has settled there or the reader has taken over.
     private var opening: EditorOpeningPosition?
     private var openingAttempts = 0, openingScheduled = false
@@ -227,11 +290,12 @@ final class EditorTextView: UITextView {
         if bounds.width != lastWidth {
             lastWidth = bounds.width
             let side = max(20, (bounds.width - Self.readableWidth) / 2)
-            let insets = UIEdgeInsets(top: 16, left: side, bottom: 120, right: side)
+            let insets = UIEdgeInsets(top: 16, left: showLines ? max(70, side) : side, bottom: 120, right: side)
             if textContainerInset != insets { textContainerInset = insets }
         }
         super.layoutSubviews()
         if opening != nil { scheduleOpeningPosition() }
+        if showLines { positionNumbers() }
     }
 
     /// Scrolls to where the reader was. Heights above a place far down a long file are estimates until
@@ -449,6 +513,8 @@ final class EditorAccessoryBar: UIInputView, UIInputViewAudioFeedback {
 /// reads from it, so an update of the screen around it never touches the text.
 struct EditorTextArea: UIViewRepresentable {
     let session: DocumentEditorSession
+    var numbers = false
+    var wrap = true
     func makeCoordinator() -> Coordinator { Coordinator(session: session) }
     func makeUIView(context: Context) -> EditorTextView {
         let view = EditorTextView(session: session)
@@ -457,7 +523,7 @@ struct EditorTextArea: UIViewRepresentable {
         context.coordinator.attach(view)
         return view
     }
-    func updateUIView(_ view: EditorTextView, context: Context) {}
+    func updateUIView(_ view: EditorTextView, context: Context) { view.configure(numbers: numbers, wrap: wrap) }
     static func dismantleUIView(_ view: EditorTextView, coordinator: Coordinator) { coordinator.detach() }
 
     @MainActor final class Coordinator: NSObject, UITextViewDelegate {
@@ -479,6 +545,7 @@ struct EditorTextArea: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             session.textChanged()
+            (textView as? EditorTextView)?.indexLines()
             (textView as? EditorTextView)?.updateUndoItems()
             highlighter?.schedule(after: EditorHighlighter.typingPause)
         }
