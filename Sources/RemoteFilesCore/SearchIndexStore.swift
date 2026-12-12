@@ -64,6 +64,25 @@ public actor SearchIndexStore {
     private let directory: URL
     private struct Build { let generation: UUID; let connectionID: UUID; let automatic: Bool; let startedAt: Date }
     private var builds: [String: Build] = [:]
+    private var observers: [UUID: (key: String, continuation: AsyncStream<Void>.Continuation)] = [:]
+
+    /// Register before the first load, so a concurrent save or removal cannot
+    /// fall between that load and observation. Only the latest state matters.
+    public func changes(profile: ConnectionProfile, root: String) throws -> AsyncStream<Void> {
+        try Task.checkCancellation()
+        guard Self.validPath(root) else { throw SearchIndexError.invalidSnapshot }
+        let key = try Self.key(profile: profile, root: root), id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        observers[id] = (key, continuation)
+        continuation.onTermination = { [weak self] _ in Task { await self?.stopObserving(id) } }
+        continuation.yield(())
+        return stream
+    }
+    private func stopObserving(_ id: UUID) { observers.removeValue(forKey: id) }
+    private func changed(_ key: String) {
+        for observer in observers.values where observer.key == key { observer.continuation.yield(()) }
+    }
+
     /// How long a manual build's reservation holds automatic updates off if it was never ended.
     /// A build ends its reservation by saving, failing or being cancelled; this covers one that couldn't.
     static let manualBuildAllowance: TimeInterval = 10 * 60
@@ -147,6 +166,7 @@ public actor SearchIndexStore {
             total -= oldest.size
             let evicted = oldest.url.deletingPathExtension().lastPathComponent
             freshness.removeValue(forKey: evicted)
+            changed(evicted)
             try forgetAutomatic { $0.key == evicted }
         }
         try Task.checkCancellation()
@@ -155,6 +175,7 @@ public actor SearchIndexStore {
         }
         builds.removeValue(forKey: key)
         remember(createdAt: snapshot.createdAt, key: key, stamp: try? Self.stamp(of: destination))
+        changed(key)
     }
 
     private static let pendingPrefix = ".pending-"
@@ -273,9 +294,10 @@ public actor SearchIndexStore {
         let key = try Self.key(profile: profile, root: root)
         builds.removeValue(forKey: key)
         freshness.removeValue(forKey: key)
-        guard try existingDirectory() else { return }
+        guard try existingDirectory() else { changed(key); return }
         let file = directory.appendingPathComponent(key + ".json")
         if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        changed(key)
         try forgetAutomatic { $0.key == key }
     }
 
@@ -325,6 +347,7 @@ public actor SearchIndexStore {
             catch { header = nil }
             if header == nil || header?.connectionID == connectionID {
                 try FileManager.default.removeItem(at: file.url)
+                changed(file.url.deletingPathExtension().lastPathComponent)
             }
         }
         try forgetAutomatic { $0.value == connectionID }

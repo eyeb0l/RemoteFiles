@@ -87,3 +87,8 @@ extension OfflineFolderPin {
         !path.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
     }
 }
+
+public struct OfflineUpdateEstimate: Sendable {
+    public let added: Int, removed: Int, downloads: Int
+    public let bytes: UInt64?
+}

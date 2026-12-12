@@ -16,6 +16,8 @@ private actor FolderFixture: RemoteFileService {
         "/root/Docs/Empty": []
     ]
     var bytes = Data("old\r\n".utf8)
+    var downloadedAt: Date?
+    func setDownloadDate(_ value: Date?) { downloadedAt = value }
     var failure: String?
     var redirect: String?
     var holdFile = false
@@ -54,12 +56,64 @@ private actor FolderFixture: RemoteFileService {
         if path == redirect { throw RemoteDocumentLinkError.outsideConnection }
         try bytes.write(to: destination) // Deliberately ignore limit; the exporter must check disk bytes.
         await progress(.init(receivedBytes: UInt64(bytes.count), isComplete: true))
-        return .init(name: RemotePath.name(of: path), path: path, kind: .file)
+        return .init(name: RemotePath.name(of: path), path: path, kind: .file,
+                     size: UInt64(bytes.count), modifiedAt: downloadedAt)
     }
     func disconnect() { release() }
 }
 
 final class OfflineFolderTests: XCTestCase {
+    func testIncrementalRefreshUsesTheDownloadedVersionEvenWhenTheListingChanges() async throws {
+        for downloadedAt in [Date(timeIntervalSince1970: 121), nil] {
+            let (dir, store, service) = try setup()
+            let file = RemoteEntry(name: "one.txt", path: path + "/one.txt", kind: .file,
+                                   size: 5, modifiedAt: Date(timeIntervalSince1970: 120))
+            await service.set(path, entries: [file])
+            // The listing sees A. By OPEN, B has taken its place with a different or unknown timestamp.
+            await service.setDownloadDate(downloadedAt)
+            await service.configure(bytes: Data("BBBBB".utf8))
+            let folder = try await store.pinFolder(profile: profile, path: path, service: service)
+            let previous = await store.snapshot()
+            XCTAssertEqual(previous.first?.remoteModifiedAt, downloadedAt)
+            // Restoring A must not make the cached B reusable.
+            await service.setDownloadDate(file.modifiedAt)
+            await service.configure(bytes: Data("AAAAA".utf8))
+            let plan = try await store.estimateUpdate(profile: profile, folder: folder, service: service)
+            XCTAssertEqual(plan.downloads, 1)
+            _ = try await store.pinFolder(profile: profile, path: path, incremental: true, service: service)
+            let downloads = await service.downloads
+            XCTAssertEqual(downloads.count, 2)
+            let pins = await store.snapshot()
+            let saved = try XCTUnwrap(pins.first)
+            let original = dir.appendingPathComponent(saved.blobID.uuidString).appendingPathComponent("original")
+            XCTAssertEqual(try Data(contentsOf: original), Data("AAAAA".utf8))
+        }
+    }
+
+    func testIncrementalPlanAndRefreshReuseOnlyVerifiedVersionedMembers() async throws {
+        let (dir, store, service) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = RemoteEntry(name: "one.txt", path: path + "/one.txt", kind: .file, size: 5, modifiedAt: Date(timeIntervalSince1970: 120))
+        await service.setDownloadDate(first.modifiedAt)
+        await service.set(path, entries: [first, .init(name: "gone", path: path + "/gone", kind: .file)])
+        let old = try await store.pinFolder(profile: profile, path: path, service: service)
+        await service.set(path, entries: [first, .init(name: "added", path: path + "/added", kind: .file, size: 5)])
+        let plan = try await store.estimateUpdate(profile: profile, folder: old, service: service)
+        XCTAssertEqual(plan.added, 1); XCTAssertEqual(plan.removed, 1); XCTAssertEqual(plan.bytes, 5)
+        let new = try await store.pinFolder(profile: profile, path: path, incremental: true, service: service)
+        let requests = await service.downloads
+        XCTAssertEqual(requests.count, 3)
+        let pins = await store.snapshot()
+        let kept = try XCTUnwrap(pins.first { $0.path == first.path })
+        XCTAssertTrue(new.fileIDs.contains(kept.id))
+        let blob = dir.appendingPathComponent(kept.blobID.uuidString).appendingPathComponent("original")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blob.path))
+        try Data("wrong".utf8).write(to: blob)
+        _ = try await store.pinFolder(profile: profile, path: path, incremental: true, service: service)
+        let second = await service.downloads
+        XCTAssertEqual(second.count, 5)
+    }
+
     func testDocumentLinksStayInTheirSnapshotAndPreserveByteNames() async throws {
         let (dir, store, service) = try setup()
         let names = ["guide.md", "caf\u{e9}.txt", "cafe\u{301}.txt", "literal%20name.txt"]
@@ -112,6 +166,29 @@ final class OfflineFolderTests: XCTestCase {
         }
         do { _ = try await task.value; XCTFail("Cancelled link must not publish") }
         catch is CancellationError { }
+    }
+
+    func testCancellingAnEstimateStopsWaitingAndPreservesThePublishedFolder() async throws {
+        let (directory, store, service) = try setup()
+        let folder = try await store.pinFolder(profile: profile, path: path, service: service)
+        let before = await store.snapshot()
+        await service.configure(holdListing: true)
+        let returned = expectation(description: "Cancelled estimate returns before a blocked listing")
+        let estimate = Task {
+            defer { returned.fulfill() }
+            return try await store.estimateUpdate(profile: self.profile, folder: folder, service: service)
+        }
+        try await waitFor { await service.waiting() }
+        await store.cancelAll()
+        await fulfillment(of: [returned], timeout: 3)
+        await service.release()
+        do { _ = try await estimate.value; XCTFail("Cancelled estimate must not publish") }
+        catch is CancellationError { }
+        await store.cancelAndDrain()
+        let reopened = try OfflineFileStore(directory: directory)
+        let saved = await reopened.librarySnapshot()
+        XCTAssertEqual(saved.folders, [folder])
+        XCTAssertEqual(saved.files, before)
     }
 
     func testStoreCancellationAndRemovalReturnWhileListingIgnoresCancellation() async throws {

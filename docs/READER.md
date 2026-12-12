@@ -54,6 +54,10 @@ arrive after a busy main-thread layout. The bounded correction applies the final
 measured change before stopping; an active scroll takes priority.
 
 <a id="long-documents"></a>
+## Large logs
+
+For a larger **.log**, **.ndjson** or **.jsonl** file, **Last 200 Lines** reads a complete snapshot of up to 8 MiB. The viewer verifies its version and screens the whole file for private keys before selecting the last lines. It refuses unverifiable or changed snapshots. A leading block of encoded lines can be part of a private key carried over during log rotation. The viewer withholds these logs, including indented continuations. This can also prevent a log that starts with ordinary encoded data from opening. **Load Earlier Lines** reveals 200 more lines from that snapshot. **Refresh** checks a new snapshot and **Follow** requests one every ten seconds while active. This can use up to 8 MiB per refresh. The viewer is read-only and the editor retains its 2 MiB limit.
+
 ## Long documents
 
 A rendered Markdown document of more than about 1,000 blocks (paragraphs, headings and list items, with four table cells counted as one) or more than 250,000 characters of prose is laid out a few screens at a time. A shorter document is laid out at once, as before. Only the part near the screen has views; the rest is empty space of the height it had when last shown, or of an estimate until it has been shown. A document of 2 MiB opens in about the time a short one does, and reading it through holds no more than the twenty screens around where you are. Find, Headings, links and the saved reading position work as in any document, and a result or heading far from the screen is laid out when you go to it.

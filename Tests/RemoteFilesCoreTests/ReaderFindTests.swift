@@ -116,6 +116,72 @@ private struct FindFixture: View {
     }
 
     /// A document the renderer refuses can only be read as source, so Find has to work there.
+    func testSwitchingModesDoesNotSelectAnUnrelatedRenderedOccurrence() async throws {
+        let navigation = ReaderNavigationState()
+        let target = Passage(query: "needle", options: .init(), line: 1, snippet: "[label](needle.md)")
+        await navigation.prepare(text: "[label](needle.md)\n\nnee**dle**", markdown: true, mappingSource: true)
+        let index = try XCTUnwrap(navigation.index)
+        navigation.locate(target, result: try index.locate(target, preferRendered: true))
+        await navigation.search(inSource: true)
+        XCTAssertEqual(navigation.matches.count, 1)
+        await navigation.search(inSource: false)
+        XCTAssertTrue(navigation.matches.isEmpty)
+        XCTAssertTrue(navigation.passageRequiresSource)
+        XCTAssertNil(navigation.reveal)
+        await navigation.search(inSource: true)
+        XCTAssertFalse(navigation.passageRequiresSource)
+        XCTAssertEqual(navigation.reveal?.target.range, NSRange(location: 8, length: 6))
+    }
+
+    func testRefreshClearsARevealedPassageWhenAnOverlappingCopyAppears() async throws {
+        let phrase = "needle\nneedle"
+        let document = SearchIndexDocument(entry: .init(name: "log.txt", path: "/log.txt", kind: .file),
+                                           segments: [.init(text: phrase)], isTruncated: false)
+        let snapshot = SearchIndexSnapshot(documents: [document], includeHidden: false, extraction: .init(), isPartial: false)
+        let saved = try RemoteFolderSearch.indexedContents(matching: phrase, snapshot: snapshot, includeHidden: false)
+        let hit = try XCTUnwrap(saved.contentMatches.first)
+        let passage = try XCTUnwrap(hit.destination(query: phrase, options: .init(), savedRoot: "/").passage)
+        let navigation = ReaderNavigationState()
+        await navigation.prepare(text: phrase, markdown: false)
+        let index = try XCTUnwrap(navigation.index)
+        navigation.locate(passage, result: try index.locate(passage, preferRendered: false))
+        XCTAssertEqual(navigation.reveal?.target.range, NSRange(location: 0, length: phrase.utf16.count))
+        await navigation.prepare(text: "needle\n" + phrase, markdown: false)
+        await navigation.search(inSource: true)
+        XCTAssertEqual(navigation.passage, passage)
+        XCTAssertTrue(navigation.matches.isEmpty)
+        XCTAssertNil(navigation.reveal)
+        XCTAssertNil(navigation.passageExcerpt)
+    }
+
+    func testPassageStaysAnchoredThroughRepeatedFindTasksAndDocumentRefresh() async throws {
+        let navigation = ReaderNavigationState()
+        let target = Passage(query: "needle", options: .init(), line: 1, snippet: "alpha needle")
+        await navigation.prepare(text: "new needle\nalpha needle", markdown: false)
+        let index = try XCTUnwrap(navigation.index)
+        navigation.locate(target, result: try index.locate(target, preferRendered: false))
+        await navigation.search(inSource: true)
+        await navigation.search(inSource: true)
+        XCTAssertEqual(navigation.selected, 1)
+        XCTAssertEqual(navigation.passageExcerpt, "alpha needle")
+        navigation.move(-1, inSource: true)
+        XCTAssertNil(navigation.passageExcerpt)
+        await navigation.search(inSource: true)
+        XCTAssertEqual(navigation.selected, 0, "Reappearing should keep an explicit Previous command")
+        await navigation.prepare(text: "new needle\nalpha", markdown: false)
+        await navigation.search(inSource: true)
+        XCTAssertTrue(navigation.matches.isEmpty)
+        XCTAssertNil(navigation.reveal)
+        await navigation.prepare(text: "first needle\nsecond needle\nalpha needle", markdown: false)
+        await navigation.search(inSource: true)
+        XCTAssertEqual(navigation.selected, 2)
+        XCTAssertEqual(navigation.passageExcerpt, "alpha needle")
+        navigation.query = "first"
+        await navigation.search(inSource: true)
+        XCTAssertNil(navigation.passage)
+        XCTAssertEqual(navigation.matches.count, 1)
+    }
+
     func testFindWorksInSourceForADocumentThatIsNotRendered() async throws {
         let refused = "# Title\n\n" + String(repeating: ">", count: MarkdownLimits.maximumDepth) + " quoted needle\n\nAnother needle\n"
         let state = FindFixtureState(text: refused)

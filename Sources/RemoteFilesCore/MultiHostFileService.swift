@@ -104,6 +104,12 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     public func readDocumentFile(profile: ConnectionProfile, path: String, allowedRoot: String, limit: Int) async throws -> Data {
         try await host(profile).readDocumentFile(profile: profile, path: path, allowedRoot: allowedRoot, limit: limit)
     }
+    public func readVersionedSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> (data: Data, version: RemoteFileVersion?) {
+        try Task.checkCancellation()
+        let result = try await host(profile).readVersionedSearchFile(profile: profile, path: path, canonicalRoot: canonicalRoot, limit: limit)
+        try Task.checkCancellation()
+        return result
+    }
     public func readSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> Data {
         try await host(profile).readSearchFile(profile: profile, path: path, canonicalRoot: canonicalRoot, limit: limit)
     }
@@ -225,5 +231,11 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
         if let batch { lock.withLock { batches[ObjectIdentifier(batch)] = service } }
         try await service.streamFile(profile: profile, path: path, canonicalRoot: canonicalRoot, from: offset,
                                      expecting: version, batch: batch, consume: consume)
+    }
+}
+
+extension MultiHostFileService: RemoteFolderCreating {
+    public func createFolder(profile: ConnectionProfile, directory: String, name: String) async throws {
+        try await host(profile).createFolder(profile: profile, directory: directory, name: name)
     }
 }

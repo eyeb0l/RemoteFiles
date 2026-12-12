@@ -18,6 +18,108 @@ final class FolderBrowsingTests: XCTestCase {
     }
     private func names(_ rows: [FolderRow]) -> [String] { rows.map(\.entry.name) }
 
+    func testOpeningAPassageChecksMoreThanItsDisplayedExcerptAndRespectsExtractionLimits() async throws {
+        func passage(_ source: String, limit: Int = 262_144) async throws -> Passage {
+            let entry = file("log.txt")
+            let options = SearchExtractionOptions(maxTextBytes: limit)
+            let extracted = try await SearchDocumentExtractor.extract(Data(source.utf8), filename: entry.name,
+                options: options, deadline: .now + .seconds(10))
+            let document = SearchIndexDocument(entry: entry, segments: extracted.segments, isTruncated: extracted.isTruncated)
+            let snapshot = SearchIndexSnapshot(documents: [document], includeHidden: false, extraction: options,
+                                               isPartial: extracted.isTruncated)
+            let results = try RemoteFolderSearch.indexedContents(matching: "needle", snapshot: snapshot,
+                                                                 includeHidden: false, root: "/p")
+            let hit = try XCTUnwrap(results.contentMatches.first)
+            return try XCTUnwrap(hit.destination(query: "needle", options: .init(), savedRoot: "/p").passage)
+        }
+        let shared = String(repeating: "x", count: 80) + " needle " + String(repeating: "y", count: 180)
+        let first = "A " + shared, other = "B " + shared
+        let original = first + "\n" + other
+        let hit = try await passage(original)
+        let changed = try DocumentTextIndex(text: other, markdown: false)
+        XCTAssertTrue(try changed.locate(hit, preferRendered: false).matches.targets.isEmpty)
+        let moved = try DocumentTextIndex(text: other + "\n" + first, markdown: false)
+        XCTAssertEqual(try moved.locate(hit, preferRendered: false).selected, 1)
+
+        let similar = try await passage("needle\nlonger needle")
+        let inserted = try DocumentTextIndex(text: "preamble\nneedle\nlonger needle", markdown: false)
+        XCTAssertEqual(try inserted.locate(similar, preferRendered: false).matches.targets.count, 2)
+        let duplicate = try await passage(other + "\n" + other)
+        XCTAssertTrue(try changed.locate(duplicate, preferRendered: false).matches.targets.isEmpty)
+        let unique = try await passage(first)
+        let pastLimit = first + "\n" + String(repeating: "unrelated needle\n", count: 1_000) + first
+        let many = try DocumentTextIndex(text: pastLimit, markdown: false)
+        XCTAssertTrue(try many.locate(unique, preferRendered: false).matches.targets.isEmpty)
+        let prefix = "🐈 first line\nlog needle"
+        let full = prefix + " trailing context"
+        let clipped = try await passage(full, limit: prefix.utf8.count)
+        let reader = try DocumentTextIndex(text: full, markdown: false)
+        XCTAssertEqual(try reader.locate(clipped, preferRendered: false).matches.targets.count, 1)
+        let different = try DocumentTextIndex(text: "🐈 first line\nnew needle trailing context", markdown: false)
+        XCTAssertTrue(try different.locate(clipped, preferRendered: false).matches.targets.isEmpty)
+    }
+
+    func testContentsWaitsForTheMatchingLocalIndexBeforeChoosingAnyLiveSearch() {
+        let first = FolderContentIndex.Key(root: RemotePathKey("/café"), revision: 1, session: 2)
+        let updated = FolderContentIndex.Key(root: first.root, revision: 2, session: 2)
+        let other = FolderContentIndex.Key(root: RemotePathKey("/cafe\u{301}"), revision: 1, session: 2)
+        var index = FolderContentIndex()
+        XCTAssertNil(index.source(for: first))
+        index.receive(.init(documents: [], includeHidden: false, extraction: .init(), isPartial: false), for: first)
+        XCTAssertEqual(index.source(for: first), .saved)
+        XCTAssertNil(index.source(for: other))
+        XCTAssertNil(index.source(for: updated))
+        index.receive(nil, for: updated)
+        XCTAssertEqual(index.source(for: updated), .saved, "Losing a saved index cannot start a server search")
+        index.choice = .live
+        XCTAssertEqual(index.source(for: updated), .live)
+        index.clear(keepingChoice: false)
+        index.receive(nil, for: first, failed: true)
+        XCTAssertEqual(index.source(for: first), .saved, "A protected or unreadable index needs an explicit choice")
+        index.clear(keepingChoice: false)
+        index.receive(nil, for: first)
+        XCTAssertEqual(index.source(for: first), .live, "Contents retains live search in folders without an index")
+    }
+
+    func testQuickOpenFiltersHiddenAndKeepsByteDistinctRowsAndServers() throws {
+        let server = UUID(), second = UUID()
+        let sources = QuickOpenSources(locations: [(server, .init(name: "café.md", path: "/A/café.md", kind: .file)),
+            (server, .init(name: "cafe\u{301}.md", path: "/A/cafe\u{301}.md", kind: .file)),
+            (second, .init(name: "café.md", path: "/A/café.md", kind: .file)),
+            (server, .init(name: "café.md", path: "/.B/café.md", kind: .file))], folders: [], pins: [])
+        XCTAssertEqual(try sources.matches("caf md", hidden: false).count, 3)
+        XCTAssertEqual(try sources.matches("cfm", hidden: false).count, 3)
+        XCTAssertEqual(try sources.matches("caf", hidden: true).count, 4)
+        XCTAssertEqual(try sources.matches("CAFE", hidden: false).count, 3)
+        let many = QuickOpenSources(locations: (0..<150).map { (server, RemoteEntry(name: "report", path: "/\($0)/report", kind: .file)) },
+                                    folders: [], pins: [])
+        XCTAssertEqual(try many.matches("REPORT", hidden: false).count, 100)
+    }
+
+    func testQuickOpenKeepsLiteralResultsAheadOfFuzzyNamesAcrossScripts() throws {
+        let server = UUID()
+        let entries = ["report-0021.md", "REPORT-21.md", "résumé.md", "re\u{301}sume\u{301}.md",
+                       "one two.txt", "📄list.txt", "東京2026.csv", "项目-2.txt", "R_E_P_O_R_T.pdf",
+                       "Report 21.md", "report+21.md", "report(21).md", "story.txt"].map {
+            RemoteEntry(name: $0, path: "/files/" + $0, kind: .file)
+        }
+        let source = QuickOpenSources(locations: entries.map { (server, $0) }, folders: [], pins: [])
+        for query in ["report-21.md", "RPT", "report+21", "rt2", "(21)", "rés", "resume", "京26", "项目", "📄t", "txt", "21.md"] {
+            let exact = entries.filter { $0.path.localizedStandardContains(query) }
+            let fuzzy = entries.filter { entry in
+                guard !entry.path.localizedStandardContains(query) else { return false }
+                var remaining = entry.name.lowercased()[...]
+                for character in query.lowercased() {
+                    guard let index = remaining.firstIndex(of: character) else { return false }
+                    remaining = remaining[remaining.index(after: index)...]
+                }
+                return true
+            }
+            XCTAssertEqual(try source.matches(query, hidden: false).map(\.id.path),
+                           (exact + fuzzy).map { RemotePathKey($0.path) }, query)
+        }
+    }
+
     func testRowsDescribeWhatAResolvedLinkOpens() {
         let folderLink = FolderRow(link("Current", to: RemoteEntry(name: "Reports", path: "/r/Reports", kind: .directory)))
         XCTAssertEqual(folderLink.symbol, "folder.fill")
@@ -139,6 +241,8 @@ final class FolderBrowsingTests: XCTestCase {
         key = original; key.options.fileExtension = "pdf"; variants.append(key)
         key = original; key.extraction.includePDF = true; variants.append(key)
         key = original; key.extraction.includeOCR = true; variants.append(key)
+        key = original; key.saved = true; variants.append(key) // Still loading the local snapshot.
+        key.savedAt = Date(); variants.append(key)
         for changed in variants {
             XCTAssertFalse(finished.isFinished(for: changed))
             var current = FolderSearchState(key: changed)

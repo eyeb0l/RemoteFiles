@@ -63,9 +63,10 @@ struct NavigationCommandActions: Equatable {
     var back: (() -> Void)?
     var downloads: (() -> Void)?
     var offlineFiles: (() -> Void)?
+    var quickOpen: (() -> Void)?
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.context == rhs.context
-            && available([lhs.back, lhs.downloads, lhs.offlineFiles]) == available([rhs.back, rhs.downloads, rhs.offlineFiles])
+            && available([lhs.back, lhs.downloads, lhs.offlineFiles, lhs.quickOpen]) == available([rhs.back, rhs.downloads, rhs.offlineFiles, rhs.quickOpen])
     }
 }
 
@@ -157,6 +158,8 @@ public struct RemoteFilesCommands: Commands {
                 .disabled(folder == nil)
         }
         CommandMenu("Go") {
+            Button("Quick Open…", systemImage: "magnifyingglass") { navigation?.quickOpen?() }
+                .keyboardShortcut("p").disabled(navigation?.quickOpen == nil)
             Button("Back", systemImage: "chevron.left") { navigation?.back?() }
                 .keyboardShortcut("[")
                 .disabled(navigation?.back == nil)

@@ -1120,6 +1120,40 @@ final class SFTPIntegrationTests: XCTestCase {
 
     #if os(macOS)
     @MainActor
+    func testTwentyAdjacentManagedDownloadsShareOneConnectionAndCloseItWhenIdle() async throws {
+        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let identity = try await stores.identity.generate(name: "Managed queue")
+        try fixture.authorize(identity.publicKey)
+        let profile = try await stores.profile(identity: identity)
+        try await stores.trustFixtureHost()
+        let service = stores.service()
+        addTeardownBlock { await service.disconnect() }
+
+        let fm = FileManager.default
+        let tree = fixture.files + "/managed-queue-" + UUID().uuidString
+        let local = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(atPath: tree, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: tree); try? fm.removeItem(at: local) }
+        let manager = try DownloadManager(service: service, directory: local)
+        var jobs = [(UUID, Data)]()
+        for i in 0..<20 {
+            let data = Data(repeating: UInt8(i), count: 8192 + i)
+            let entry = RemoteEntry(name: "\(i).bin", path: tree + "/\(i).bin", kind: .file)
+            try data.write(to: URL(fileURLWithPath: entry.path))
+            jobs.append((try manager.enqueue(profile: profile, entry: entry), data))
+        }
+        let deadline = ContinuousClock.now + .seconds(30)
+        while manager.activeID != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(manager.activeID)
+        for (id, data) in jobs { XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), data) }
+        let queued = await service.metrics()
+        XCTAssertEqual(queued.connections, 1)
+        _ = try await service.listDirectory(profile: profile, path: tree)
+        let later = await service.metrics()
+        XCTAssertEqual(later.connections, 2, "A new request after the queue drains must start a fresh connection")
+    }
+
+    @MainActor
     func testIndexedManagedDownloadsRejectFileAndRootRedirectsWithinConnection() async throws {
         let fixture = try Fixture(), stores = try Stores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Indexed managed redirects")
@@ -1462,6 +1496,16 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(listing.path, root)
         let before = try await service.readSearchFile(profile: profile, path: root + "/source.md", canonicalRoot: root, limit: 1024)
         XCTAssertEqual(String(decoding: before, as: UTF8.self), "needle in the selected folder")
+        let source = try XCTUnwrap(listing.entries.first { $0.name == "source.md" })
+        let verified = try await service.readVerifiedSnapshot(profile: profile, entry: source, limit: 1024)
+        XCTAssertEqual(verified.data, before)
+        XCTAssertEqual(verified.version, RemoteFileVersion(size: source.size, modifiedAt: source.modifiedAt))
+        let alias = root + "/alias.md"
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: source.path)
+        do {
+            _ = try await service.readVersionedSearchFile(profile: profile, path: alias, canonicalRoot: root, limit: 1024)
+            XCTFail("A verified read must reject a changed target even inside its root")
+        } catch RemoteDocumentLinkError.outsideConnection { }
         try FileManager.default.moveItem(atPath: root, toPath: original)
         try FileManager.default.createSymbolicLink(atPath: root, withDestinationPath: fixture.files + "/docs")
         do {

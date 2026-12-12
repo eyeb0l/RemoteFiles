@@ -16,6 +16,7 @@ private actor BackgroundExportService: RemoteFileService {
     private var bytes = Data("old server bytes".utf8)
     private var downloadFailure: Error?
     func failDownloads(_ error: Error) { downloadFailure = error }
+    func setBytes(_ data: Data) { bytes = data }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         .init(path: path, entries: [])
     }
@@ -522,6 +523,33 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertFalse(try Data(contentsOf: lease.url).isEmpty)
         await owner.removeOfflineFolder(folder)
         try await waitForOfflineState { second.offlineFolders.isEmpty && second.offlinePins.isEmpty }
+    }
+
+    func testIncrementalRefreshReportsOnlyFilesActuallyDownloaded() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        await model.load(); await model.setDemo(true)
+        let service = try XCTUnwrap(model.searchService as? DemoRemoteFileService)
+        await service.configure(delayNanoseconds: 0, failure: nil)
+        let profile = try XCTUnwrap(model.metadata.connections.first)
+        model.pinOffline(profile: profile, entry: .init(name: "Reports", path: "/Projects/Reports", kind: .directory))
+        try await waitForOfflineState { model.pinningName == nil }
+        let folder = try XCTUnwrap(model.offlineFolders.first)
+        XCTAssertNil(model.offlineSummary)
+        let before = model.offlinePins
+        XCTAssertEqual(before.count, 5)
+        let store = try XCTUnwrap(model.offlineStore)
+        let estimate = try await store.estimateUpdate(profile: profile, folder: folder, service: service)
+        XCTAssertEqual(estimate.added, 0)
+        XCTAssertEqual(estimate.removed, 0)
+        model.refreshOfflineFolder(folder, incremental: true)
+        try await waitForOfflineState { model.pinningName == nil }
+        let downloaded = model.offlinePins.filter { !before.contains($0) }
+        XCTAssertEqual(downloaded.count, estimate.downloads)
+        let bytes = downloaded.reduce(0) { $0 + $1.byteCount }
+        let amount = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        XCTAssertEqual(model.offlineSummary, "0 added · 0 removed · \(downloaded.count) downloaded (\(amount))")
     }
 
     func testBackgroundCancelsFolderTraversalAndDemoSwitchDoesNotMixLibraries() async throws {
@@ -1096,6 +1124,50 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(condition(), "Offline state did not propagate within five seconds")
     }
+
+    func testFailedLivePDFOpensMatchingCopyAndQuickOpenSurvivesBackground() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+        await service.disconnect() // Subsequent downloads complete without suspension.
+        let pdf = UIGraphicsPDFRenderer(bounds: .init(x: 0, y: 0, width: 240, height: 300))
+            .pdfData { $0.beginPage() }
+        await service.setBytes(pdf)
+        await model.load()
+        let profile = ConnectionProfile(name: "Reports", host: "fixture.invalid", username: "reader",
+                                        identityID: UUID(), startingDirectory: "/fixture")
+        let entry = RemoteEntry(name: "report.pdf", path: "/fixture/report.pdf", kind: .file)
+        model.metadata.connections = [profile]
+        model.pinOffline(profile: profile, entry: entry)
+        try await waitForOfflineState { model.pinningName == nil && !model.offlinePins.isEmpty }
+        await service.failDownloads(RemoteFileError.connectionEnded)
+        do {
+            _ = try await model.loadMediaResource(for: entry.name, in: .init(profile: profile, path: entry.path))
+            XCTFail("The live preview must not silently use offline bytes")
+        } catch RemoteFileError.connectionEnded {}
+        var other = profile
+        other.host = "another.invalid"
+        XCTAssertNil(model.offlineCopy(profile: other, path: entry.path))
+        XCTAssertNil(model.offlineCopy(profile: profile, path: "/elsewhere/report.pdf"))
+        let pin = try XCTUnwrap(model.offlineCopy(profile: profile, path: entry.path))
+        model.openOfflineCopy(pin)
+        guard case .offlineDocument(let selected) = model.sheet else { return XCTFail("Expected the saved PDF") }
+        XCTAssertEqual(selected.id, pin.id)
+        let store = try XCTUnwrap(model.offlineStore), lease = try await store.lease(selected.id)
+        XCTAssertEqual(CGPDFDocument(lease.url as CFURL)?.numberOfPages, 1)
+
+        model.sheet = .quickOpen
+        let result = try XCTUnwrap(try model.quickOpenSources().matches("report", hidden: false).first?.pin)
+        model.openOfflineCopy(result)
+        model.isForeground = false
+        await model.background()
+        model.isForeground = true
+        guard case .offlineDocument(let restored) = model.sheet else { return XCTFail("Lost the offline reader") }
+        XCTAssertEqual(restored.id, selected.id)
+        let downloads = await service.downloads
+        XCTAssertEqual(downloads, 2, "One pin, one failed live open, no network for either local open")
+    }
+
     func testBackgroundPreservesOfflinePresentationButDismissesCredentialSheets() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

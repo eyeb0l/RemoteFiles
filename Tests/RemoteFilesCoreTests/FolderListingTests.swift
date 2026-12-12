@@ -5,6 +5,27 @@ import Foundation
 
 /// The fast paths must agree with the slower definitions they replace, on every kind of name.
 final class FolderListingTests: XCTestCase {
+    func testFrozenSelectionAndByteDistinctCursor() {
+        let rows = ["café", "cafe\u{301}", "d"].map { FolderRow(.init(name: $0, path: "/" + $0, kind: .file)) }
+        var cursor = FolderCursor()
+        var reads = 0
+        for expected in rows {
+            cursor.move(1, count: 250_000) { reads += 1; return rows[$0].pathKey }
+            XCTAssertEqual(cursor.key, expected.pathKey)
+        }
+        XCTAssertLessThanOrEqual(reads, 6)
+        cursor.reconcile(rows.reversed())
+        XCTAssertEqual(cursor.offset, 0)
+        var marks = FolderMarks(all: Array(rows.prefix(2)))
+        XCTAssertEqual(marks.entries(in: rows).map { RemotePathKey($0.path) }, Array(rows.prefix(2)).map(\.pathKey))
+        marks = marks.reconciled(listing: rows, visible: [rows[1], rows[2]])
+        XCTAssertEqual(marks.hidden, 1)
+        XCTAssertEqual(marks.count, 2)
+        XCTAssertFalse(marks.contains(rows[2].pathKey))
+        marks.toggle(rows[1].pathKey)
+        XCTAssertEqual(marks.entries(in: rows).map { RemotePathKey($0.path) }, [rows[0].pathKey])
+    }
+
     private static let awkwardNames = [
         "a", "A", "b", "file2", "file10", "File2", "file02", "file 2", "file-2", "file_2", "file.2", "résumé", "resume", "RÉSUMÉ",
         "re\u{301}sume\u{301}", "caf\u{E9}", "cafe\u{301}", "東京", "東京タワー", "ｆｕｌｌ", "full", "Ⅷ", "VIII", "😀", "😀😀", "🇬🇧", "ß", "ss", "SS",

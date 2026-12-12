@@ -42,6 +42,16 @@ struct DocumentEditorView: View {
     @State private var saving = false
     @State private var failure: String?
     @State private var conflict: Conflict?
+    @State private var reviewedVersion: RemoteFileVersion?
+    @State private var compare = false
+    @State private var preview = false
+    @State private var copyName = ""
+    @State private var copying = false
+    @State private var copyNotice: String?
+    @State private var line = ""
+    @State private var jumping = false
+    @State private var numbers = false
+    @State private var wrap = true
     @State private var confirmingClose = false
     @State private var closeAfterSave = false
     @State private var saves = 0
@@ -67,7 +77,7 @@ struct DocumentEditorView: View {
 
     var body: some View {
         NavigationStack {
-            EditorTextArea(session: session)
+            EditorTextArea(session: session, numbers: numbers, wrap: wrap)
                 .ignoresSafeArea(.container, edges: .bottom)
                 .contentStatus(progress: saving ? "Saving…" : nil, failure: failure.map { "Not saved · \($0)" }, retry: { save() })
                 .textFullScreen($fullScreen, identifier: "editor-exit-full-screen") {
@@ -87,6 +97,19 @@ struct DocumentEditorView: View {
                 .navigationSubtitle(subtitle)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    ToolbarItem(placement: .bottomBar) {
+                        Menu("Editor Options", systemImage: "textformat") {
+                            Toggle("Line Numbers", isOn: $numbers)
+                            Toggle("Wrap Lines", isOn: $wrap)
+                            Button("Go to Line…") { line = ""; jumping = true }
+                            if DocumentPolicy.kind(filename: entry.name) == .markdown {
+                                Button("Preview Markdown") { preview = true }
+                            }
+                            Button("Save a Copy…") { copying = true }.disabled(saving)
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .accessibilityIdentifier("editor-options")
+                    }
                     ToolbarItem(placement: .cancellationAction) {
                         Button(session.isDirty ? "Cancel" : "Close") { close() }
                             .disabled(saving)
@@ -131,12 +154,37 @@ struct DocumentEditorView: View {
         // The alert leaving says nothing about which answer was given, and it may be told before the
         // button is: only Keep Editing gives up closing after the save.
         .alert(conflictTitle, isPresented: Binding(get: { conflict != nil }, set: { if !$0 { conflict = nil } })) {
-            Button(conflict == .missing ? "Save Anyway" : "Replace Server Copy", role: .destructive) {
-                conflict = nil
-                save(over: true)
+            if conflict == .changed { Button("Compare Changes") { compare = true; closeAfterSave = false } }
+            Button("Save a Copy…") { copying = true; closeAfterSave = false }
+            if conflict == .missing || reviewedVersion != nil {
+                Button(conflict == .missing ? "Save Anyway" : "Replace Server Copy", role: .destructive) {
+                    save(checking: reviewedVersion.map(RemoteSaveExpectation.version) ?? .absent)
+                }
             }
             Button("Keep Editing", role: .cancel) { conflict = nil; closeAfterSave = false }
         } message: { Text(conflictMessage) }
+        .alert("Go to Line", isPresented: $jumping) {
+            TextField("Line number", text: $line).keyboardType(.numberPad)
+            Button("Go") { session.view?.go(to: Int(line) ?? 1) }.disabled((Int(line) ?? 0) < 1)
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Save a Copy", isPresented: $copying) {
+            TextField("New file name", text: $copyName).autocorrectionDisabled().textInputAutocapitalization(.never)
+            Button("Save Copy") { saveCopy() }.disabled(!UploadRequest.isValidName(copyName) || saving)
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("The original and its draft will stay unchanged. Choose an unused name in this folder.") }
+        .alert("Save a Copy", isPresented: Binding(get: { copyNotice != nil }, set: { if !$0 { copyNotice = nil } })) {
+            Button("OK") { copyNotice = nil }
+        } message: { Text(copyNotice ?? "") }
+        .sheet(isPresented: $compare) {
+            EditorReview(model: model, profile: profile, entry: entry, draft: session.view?.text ?? session.initialText) { version in
+                compare = false
+                save(checking: .version(version))
+            }
+        }
+        .sheet(isPresented: $preview) {
+            EditorPreview(text: session.view?.text ?? session.initialText, filename: entry.name)
+        }
         // A key to unlock or a host to verify is asked for here: nothing beneath this cover can show it.
         .sheet(item: Binding(get: { model.sheet.flatMap { $0.isSecurityPrompt ? $0 : nil } }, set: { if $0 == nil { model.sheet = nil } })) { sheet in
             NavigationStack {
@@ -191,14 +239,34 @@ struct DocumentEditorView: View {
         confirmingClose = true
     }
 
-    /// Writes the text to the server. `over` saves whatever the server now holds, once that has been agreed to.
-    private func save(over: Bool = false) {
+    private func saveCopy() {
+        guard !saving, UploadRequest.isValidName(copyName) else { return }
+        let name = copyName, text = session.view?.text ?? session.initialText, format = document.format
+        let path = RemotePath.appending(name, to: RemotePath.parent(of: entry.path))
+        saving = true; closeAfterSave = false
+        Task {
+            defer { saving = false }
+            let bytes = await Task.detached { format.data(for: text) }.value
+            if let refusal = DocumentEditing.saveRefusal(for: bytes) { copyNotice = refusal.explanation; return }
+            do {
+                _ = try await model.saveFile(profile: profile, path: path, contents: bytes, expecting: .absent)
+                copyName = ""
+                copyNotice = "Saved “\(RemotePath.displayName(name))”. You’re still editing the original."
+            } catch RemoteSaveError.changed { copyNotice = "That name is already in use." }
+            catch {
+                copyNotice = error.localizedDescription
+                if model.isSecurityError(error) { model.handle(error, profile: profile) }
+            }
+        }
+    }
+
+    private func save(checking checked: RemoteSaveExpectation? = nil) {
         guard !saving else { return }
-        guard session.isDirty || over else {
+        guard session.isDirty || checked != nil else {
             if closeAfterSave { dismiss() }
             return
         }
-        let sent = session.textForSaving(), text = sent.text, format = document.format, expecting = over ? .anything : expectation
+        let sent = session.textForSaving(), text = sent.text, format = document.format, expecting = checked ?? expectation
         saving = true; failure = nil
         Task {
             defer { saving = false }
@@ -230,10 +298,10 @@ struct DocumentEditorView: View {
                     discardDraft()
                     if closeAfterSave { dismiss() }
                 }
-            } catch RemoteSaveError.changed {
-                conflict = .changed
+            } catch RemoteSaveError.changed(let version) {
+                reviewedVersion = version; conflict = .changed
             } catch RemoteSaveError.missing {
-                conflict = .missing
+                reviewedVersion = nil; conflict = .missing
             } catch let error as RemoteSaveError {
                 closeAfterSave = false
                 if error == .interrupted { uncertain = true }

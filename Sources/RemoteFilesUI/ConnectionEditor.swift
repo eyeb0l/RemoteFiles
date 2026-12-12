@@ -113,7 +113,7 @@ struct ConnectionEditor: View {
             Section {
                 DisclosureGroup("Before you connect") {
                     Group {
-                        Text("The account needs SSH access with SFTP. RemoteFiles signs in with a key and only reads files.")
+                        Text("The account needs SSH access with SFTP. Browsing and searching are read-only. RemoteFiles changes files only when you ask.")
                         Text(useJumpHost
                              ? "Add the key to each server from SSH Keys → Install Public Key on Server."
                              : "To set up the key, turn on Install Public Key When Saving, or add the public key to the account’s ~/.ssh/authorized_keys yourself.")

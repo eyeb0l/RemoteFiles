@@ -12,6 +12,37 @@ final class RemoteFileManagementTests: XCTestCase {
         Set(try await service.listDirectory(profile: profile, path: path).entries.map(\.name))
     }
 
+    func testSaveCopyAndSecondServerChangeNeverOverwriteAnotherVersion() async throws {
+        let path = "/Projects/copy.txt"
+        let created = try await service.saveFile(profile: profile, path: path, contents: Data("draft".utf8), expecting: .absent, limit: 256)
+        let reviewed = try XCTUnwrap(created.version)
+        let file = RemoteEntry(name: "copy.txt", path: path, kind: .file)
+        let compared = try await service.readVerifiedSnapshot(profile: profile, entry: file, limit: 256)
+        XCTAssertEqual(compared.data, Data("draft".utf8))
+        XCTAssertEqual(compared.version, reviewed)
+        _ = try await service.saveFile(profile: profile, path: path, contents: Data("updated".utf8), expecting: .version(reviewed), limit: 256)
+        for check in [RemoteSaveExpectation.absent, .version(reviewed)] {
+            do {
+                _ = try await service.saveFile(profile: profile, path: path, contents: Data(), expecting: check, limit: 256)
+                XCTFail("Expected a conflict")
+            } catch RemoteSaveError.changed {}
+        }
+        let actual = try await service.readFile(profile: profile, path: path, limit: 256)
+        XCTAssertEqual(actual, Data("updated".utf8))
+    }
+
+    func testCreateFolderIsExclusiveAndStartsEmpty() async throws {
+        try await service.createFolder(profile: profile, directory: "/Projects", name: "New")
+        let items = try await names("/Projects/New")
+        XCTAssertTrue(items.isEmpty)
+        for invalid in ["New", ".", "..", "bad/path", ""] {
+            do {
+                try await service.createFolder(profile: profile, directory: "/Projects", name: invalid)
+                XCTFail("Unexpected creation")
+            } catch {}
+        }
+    }
+
     func testOnlyAbsolutePathsOfWholeNamesCanBeManaged() {
         XCTAssertEqual(ManagedPath("/srv/www/index.html")?.directory, "/srv/www")
         XCTAssertEqual(ManagedPath("/srv/www/index.html")?.name, "index.html")
@@ -309,6 +340,22 @@ final class RemoteFileManagementTests: XCTestCase {
         XCTAssertEqual(outcome.failures, [.init(path: "/Projects/Thousand files", reason: .changed), .init(path: "/Projects/Example.swift", reason: .changed)])
         let after = try await names("/Projects")
         XCTAssertTrue(after.isSuperset(of: ["Thousand files", "Example.swift"]))
+    }
+
+    func testDemoQuickOpenResolvesThePastedPathOrReportsItMissing() async throws {
+        for path in ["/Projects/Example.swift", "/Projects/Reports/2026/Roadmap notes.md", "/Projects/Notes — 東京.txt"] {
+            let resolved = try await service.resolveEntry(profile: profile, path: path)
+            XCTAssertEqual(resolved.path, path)
+            XCTAssertEqual(resolved.kind, .file)
+        }
+        let alias = try await service.resolveEntry(profile: profile, path: "/Projects/Latest report")
+        XCTAssertEqual(alias.path, "/Projects/Weekly review.md")
+        for path in ["/Projects/nothing.txt", "/Projects/absent/Example.swift", "/Projects/Old notes"] {
+            do {
+                _ = try await service.resolveEntry(profile: profile, path: path)
+                XCTFail("An unknown path should not open a different sample")
+            } catch RemoteFileError.notFound {}
+        }
     }
 
     func testDemoReadsGiveTheVersionASaveIsCheckedAgainst() async throws {

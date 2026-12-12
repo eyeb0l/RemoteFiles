@@ -19,6 +19,7 @@ actor DemoUploads {
         let key = RemotePathKey(entry.path)
         files[key] = (entry, bytes); removed.remove(key)
     }
+    func snapshot(at path: String) -> (entry: RemoteEntry, bytes: Data?)? { files[RemotePathKey(path)] }
     func entry(at path: String) -> RemoteEntry? { files[RemotePathKey(path)]?.entry }
     /// Nil when nothing was uploaded there; `.some(nil)` when it was, and was too large to keep.
     func bytes(at path: String) -> Data?? { files[RemotePathKey(path)].map(\.bytes) }
@@ -54,7 +55,17 @@ actor DemoUploads {
         }
         return path
     }
-    func isMovedFolder(_ path: String) -> Bool { folders[RemotePathKey(path)] != nil }
+    func createFile(_ entry: RemoteEntry, bytes: Data) throws {
+        let key = RemotePathKey(entry.path)
+        guard folders[key] == nil, files[key] == nil else { throw RemoteSaveError.changed(nil) }
+        store(entry, bytes: bytes)
+    }
+    func createFolder(_ path: String) throws {
+        let key = RemotePathKey(path)
+        guard folders[key] == nil, files[key] == nil else { throw RemoteMoveError.refused }
+        folders[key] = "/Projects/Empty"
+        removed.remove(key)
+    }
 
     func remove(_ path: String) {
         let prefix = RemotePath.childPrefix(of: path).utf8

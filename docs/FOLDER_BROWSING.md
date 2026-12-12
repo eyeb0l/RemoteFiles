@@ -2,6 +2,8 @@
 
 [Documentation](README.md) · [RemoteFiles](../README.md)
 
+Open **Quick Open** from the library or press **⌘P**. Space-separated fragments match a name or its parent folders in recent files, favourites, remembered listings and offline copies. These suggestions use local data. Enable **Show Hidden Files** to include hidden paths. Pasting an absolute path requires choosing a server and pressing **Open Path** before connecting.
+
 Folders list their contents with folders first. Use **Folder actions** to refresh, show hidden files, add a favourite, or choose how the folder is sorted. The title menu lists the folder's ancestors and copies its path. The search field filters this folder, searches names in its subfolders, or searches file contents. **Search Options** adds matching filters, PDF text and on-device OCR; **Saved Search Index** builds a local text snapshot for repeated searches.
 
 A name is shown with its letters in the order they are stored. Characters that silently reverse or reorder text, with which `invoice…fdp.html` can be made to read as `invoicelmth.pdf`, appear as a replacement mark (`�`), so the real ending is at the end. A file with such a character in its name opens and previews as usual, but can't be downloaded, kept offline or saved to Files, because the copy would carry the misleading name; a folder kept offline leaves it out and counts it.
@@ -56,7 +58,11 @@ Type in the search field below the navigation title, then choose a scope:
 - **Subfolders:** searches names in this folder and every folder below it.
 - **Contents:** searches source text in this folder and its subfolders, optionally including PDF text and OCR. Results show the first matching line or PDF page and a short snippet.
 
-Matching is literal and ignores case by default. In **Folder actions → Search Options**, enable **Match Case** or **Whole Words**, or choose a **File Type** extension filter. Whole-word matching treats Unicode letters, numbers, combining marks and underscores as word characters: `report` does not match `report_2026`. These controls apply to all three scopes; a file-type filter excludes folder and link rows from matches while subfolder traversal continues. The picker offers `.md`, `.txt`, `.pdf`, `.png` and `.jpg`; each choice matches that extension, ignoring its case. There is no regular-expression syntax.
+When the folder has a saved index, **Contents** starts with **Saved**. Choose **Live** to search the server instead. An unreadable index does not switch the query to the server. Saved shows the snapshot date and document count. It searches local text, even when the remote file has since changed. Opening a result reads the current file and checks the saved folder boundary. Use **Show in Folder** before editing a saved result. Text results start Find with the search options intact. If a match occurs only in Markdown syntax, the reader shows Source. The reader checks the source line and the position of the match, so an inserted line above it need not break the jump. When extraction stopped mid-line, the check covers only the available prefix. If the original passage is missing or ambiguous, Find says **Passage changed**.
+
+Removing or replacing a saved index updates other open windows for the same server and folder. If the saved text disappears, **Saved** stays selected. Choose **Live** to run the query on the server.
+
+Matching is literal and ignores case by default. Use **Custom Extensions** for a comma-separated list such as **md, txt, swift**. In **Folder actions → Search Options**, enable **Match Case** or **Whole Words**, or choose a **File Type** extension filter. Whole-word matching treats Unicode letters, numbers, combining marks and underscores as word characters: `report` does not match `report_2026`. These controls apply to all three scopes; a file-type filter excludes folder and link rows from matches while subfolder traversal continues. The picker offers `.md`, `.txt`, `.pdf`, `.png` and `.jpg`; each choice matches that extension, ignoring its case. There is no regular-expression syntax.
 
 Search stays in the navigation bar so result rows remain tappable after the keyboard closes.
 

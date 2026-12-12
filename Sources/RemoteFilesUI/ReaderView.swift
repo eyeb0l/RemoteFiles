@@ -11,6 +11,7 @@ struct ReaderView: View {
     let entry: RemoteEntry
     @State private var preview: DocumentPreview?
     @State private var source = false
+    @State private var viewingLog = false
     @AppStorage("readerWrapLines") private var wrapLines = true
     @State private var imageVersion = 0
     @State private var lastImageRefresh = 0
@@ -122,7 +123,16 @@ struct ReaderView: View {
                 case .empty: ContentUnavailableView("This file is empty", systemImage: "doc", description: Text("Refresh after it has been updated on the server."))
                 case .unsupportedFileType: infoView("Preview not available", detail: "This file type is not supported for preview.")
                 case .unsupportedEncodingOrBinary: infoView("Can’t display this file", detail: "This file contains binary data or text that is not UTF-8.")
-                case .tooLarge: infoView("Too Large to Preview", detail: "The document exceeds the 2 MiB preview limit.")
+                case .tooLarge:
+                    if LogWindow.supports(entry.name), entry.navigationRoot == nil {
+                        ContentUnavailableView {
+                            Label("Large Log", systemImage: "text.alignleft")
+                        } description: {
+                            Text("Read up to 8 MiB to check for private keys before showing the last 200 lines.")
+                        } actions: {
+                            Button("Last 200 Lines") { viewingLog = true }.buttonStyle(.borderedProminent)
+                        }
+                    } else { infoView("Too Large to Preview", detail: "The document exceeds the 2 MiB preview limit.") }
                 }
             } else if loading || preview != nil {
                 // A kept document isn't shown only while the app is returning from the background.
@@ -131,7 +141,10 @@ struct ReaderView: View {
                 ContentUnavailableView {
                     Label("Couldn’t read document", systemImage: "doc.badge.ellipsis")
                 } description: { Text(error ?? "You can return to the folder or try again.") }
-                actions: { Button("Try Again") { refreshID += 1 }.buttonStyle(.bordered) }
+                actions: {
+                    Button("Try Again") { refreshID += 1 }.buttonStyle(.bordered)
+                    OpenOfflineCopyButton(model: model, profile: profile, entry: entry)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -171,6 +184,9 @@ struct ReaderView: View {
             }
         }
         .background(Color(uiColor: .systemBackground))
+        .sheet(isPresented: $viewingLog) {
+            LogViewer(model: model, profile: profile, entry: entry).coversKeyboardCommands()
+        }
         .navigationTitle(RemotePath.displayName(entry.name))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -196,6 +212,9 @@ struct ReaderView: View {
                     }
                     Section {
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
+                        if entry.canonicalRoot != nil {
+                            Button("Show in Folder", systemImage: "folder") { model.reveal(profile, entry: entry) }
+                        }
                         OfflinePinActions(model: model, profile: profile, entry: entry)
                     }
                     if let editObstacle {
@@ -525,15 +544,28 @@ struct ReaderView: View {
         }
         source = false; navigation.show(heading)
     }
-    private func applyInitialFragment() {
+    private func applyInitialFragment() async {
+        if !appliedInitialFragment, let passage = entry.passage, let index = navigation.index {
+            let rendered = kind == .markdown && !source
+            let worker = Task.detached(priority: .userInitiated) { try index.locate(passage, preferRendered: rendered) }
+            let result = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
+            guard let result, !Task.isCancelled else { return }
+            appliedInitialFragment = true
+            if result.source { source = true }
+            navigation.locate(passage, result: result)
+            return
+        }
         guard !appliedInitialFragment, let fragment = entry.headingFragment else { return }
         appliedInitialFragment = true
         revealHeading(fragment)
     }
-    private func prepareReading(_ decoded: DocumentPreview) async {
+    private func prepareReading(_ decoded: DocumentPreview, discardingCurrent: Bool = false) async {
         guard case .text(let text, let markdown, _) = decoded else { return }
-        await model.prepareReadingPosition(readingPosition, text: text, profile: profile, path: entry.path)
-        await navigation.prepare(text: text, markdown: markdown)
+        if entry.passage == nil {
+            await model.prepareReadingPosition(readingPosition, text: text, profile: profile, path: entry.path,
+                                               discardingCurrent: discardingCurrent)
+        }
+        await navigation.prepare(text: text, markdown: markdown, mappingSource: entry.passage != nil)
     }
     private func reloadIfNeeded() async {
         guard !model.isForeground || preview == nil || lastSessionRevision != model.sessionRevision || lastRefreshID != refreshID else { return }
@@ -593,7 +625,7 @@ struct ReaderView: View {
                 loadedAt = .now
                 model.connectionStates[profile.id] = "Connected"
                 await model.recordRecent(profile: profile, entry: entry)
-                applyInitialFragment()
+                await applyInitialFragment()
                 if token == requestID { loading = false }
                 return
             }
@@ -608,9 +640,8 @@ struct ReaderView: View {
             // and Headings go back to matching the document still on screen.
             func restoreDiscardedPreparation() async {
                 guard token == requestID, model.listingGeneration(profile.id) != generation else { return }
-                guard case .text(let text, let markdown, _) = preview else { navigation.clear(); return }
-                await model.prepareReadingPosition(readingPosition, text: text, profile: profile, path: entry.path, discardingCurrent: true)
-                await navigation.prepare(text: text, markdown: markdown)
+                guard let preview, case .text = preview else { navigation.clear(); return }
+                await prepareReading(preview, discardingCurrent: true)
             }
             guard isCurrent() else { await restoreDiscardedPreparation(); return }
             let refreshImages = refreshID != lastImageRefresh
@@ -634,9 +665,13 @@ struct ReaderView: View {
                     await model.recordRecent(profile: profile, entry: entry)
                 })
             guard published else { await restoreDiscardedPreparation(); return }
-            applyInitialFragment()
+            await applyInitialFragment()
         } catch {
             guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
+            if !Task.isCancelled, case RemoteFileError.tooLarge = error, LogWindow.supports(entry.name), entry.navigationRoot == nil {
+                preview = .tooLarge; navigation.clear(); displayedVersion = nil; loading = false
+                return
+            }
             if !Task.isCancelled && !(error is CancellationError) {
                 self.error = error.localizedDescription
                 if model.isSecurityError(error) { preview = nil; displayedVersion = nil; navigation.clear() }

@@ -6,6 +6,10 @@ RemoteFiles can rename, move and delete files and folders on a server, and edit 
 
 ## Rename, move and delete
 
+Use **New Folder** in a folder or in either destination picker. The server must still resolve the parent to the same path and the name must be free. The app creates just one directory.
+
+**Select All** marks only the rows visible at that moment. A filter can hide a mark. The selection bar shows how many are hidden and requires a review before moving or deleting them. **Keep Only Visible Items** drops the hidden marks. **Review & Transfer** lists eligible files for download or copying to another server. Folders and links stay out of these batches.
+
 Touch and hold a row in a folder for **Rename…**, **Move…**, **Select** and **Delete…**. Swiping a row left offers **Delete**. **Select**, also in the folder's actions menu, marks several rows; the bar at the bottom then moves or deletes them together, and **Select All** marks every row the folder is showing, so a filter narrows it. **Done** ends marking and stays on the bar however narrow the folder's column is; on an iPad it is the other items that go into the bar's **More** menu.
 
 - **Rename** asks for the new name with the part before the extension selected. A name the folder already shows, or one the server could not take, is refused as you type, with the rule it breaks. The row shows its new name at once.
@@ -64,6 +68,8 @@ The document actions menu says which applies.
 
 ### The editor
 
+**Editor Options** in the bottom bar offers line numbers, wrapping, **Go to Line**, a Markdown preview and **Save a Copy**. A copy needs a free name in the same directory. The draft and its original stay open. A copy uses a private staging file and an exclusive rename.
+
 The editor covers the window, so nothing else in the app can take the place of unsaved text. It stays open, with what you have typed, when an iPad window is resized, even when the window changes between columns and a single stack. It uses the reader's source font, margins and syntax colours, so pressing Edit doesn't move the text.
 
 - **Colours** follow typing after a short pause and are worked out away from the keyboard's thread; only the characters whose colour changed are touched. Files over the reader's highlighting limit are edited uncoloured.
@@ -74,7 +80,7 @@ The editor covers the window, so nothing else in the app can take the place of u
 - **Save** (⌘S, whether or not the text has the keyboard) writes to the server and stays in the editor. **Cancel** asks whether to save or discard when there are unsaved changes; with none it is **Close**. If you type more while a save you asked to close after is being sent, the editor stays open with what you typed.
 - **Whether there are unsaved changes** is worked out from the stretch of text that edits have touched, never by reading the whole file, so a keystroke costs the same in a 2 MiB file as in a short one.
 
-Lines always wrap, and there is no line-number gutter.
+Lines wrap by default. Turn on **Line Numbers** to show the gutter or turn off **Wrap Lines** to scroll horizontally.
 
 <a id="full-screen-editing"></a>
 **Full screen** (the arrows beside Find, or ⌃⌘F) hides the editor's bar and the status bar, leaving the text, the keyboard and two buttons at the top: **Save** (⌘S), greyed out while there is nothing to save, and **Exit Full Screen**. Cancel and Close are in the bar, so leave full screen to close. The editor opens full screen when its reader was, and they leave it together; see [full screen in the reader](READER.md#full-screen).
@@ -89,7 +95,7 @@ Lines always wrap, and there is no line-number gutter.
 
 ### If the server's copy changed
 
-The file is looked at before a byte is sent and again when every byte is there. If its size or modification time is no longer what you opened, the editor says **This file changed on the server** and nothing is written until you choose **Replace Server Copy** or keep editing. A file that has gone asks **Save Anyway**.
+The file is looked at before a byte is sent and again when every byte is there. If its size or modification time is no longer what you opened, the editor says **This file changed on the server** and you can **Compare Changes**, **Save a Copy**, replace the version reported by the server or keep editing. Comparison reads the server again and shows changed lines beside their numbers. Large changes are shown as replacement blocks, limited to 500 displayed changes. Replacement checks the version again. A file that has gone asks **Save Anyway**, which requires the name to remain unused.
 
 The version the editor then holds is the one read from its own copy as the last byte went in, whether that copy was renamed into place or the file was rewritten where it is, not from a look at the name afterwards, so a file someone else puts there a moment later is not mistaken for yours. If the server did not report that version, or a save was cut off, the editor keeps the version it had. The next save then asks before replacing if the file is no longer that version, saying that it may be your own earlier save that changed it; if the file still has the size and modification time the editor holds, the earlier save is taken not to have reached it and nothing is asked. Those two are all a server reports of a file, and most give the time to the second, so a change of the same size within the same second is not seen, here or at any other save.
 
@@ -108,5 +114,5 @@ Two seconds after typing pauses, and whenever the app leaves the foreground, uns
 - On a server without `posix-rename@openssh.com`, a save moves the old file aside, names the new one and then removes the old one. A connection lost between the first two steps leaves the original under a hidden `.rf-upload-….old` name beside it and the file's own name empty. The editor still holds your text, reports that the file is no longer on the server, and **Save Anyway** puts it back as a new file: mode 0600, owned by your account. The hidden `.old` file keeps the previous contents, mode and owner, and is left for you to remove or restore.
 - Set-user-ID and set-group-ID bits are kept where the server lets your account set them; where it does not, the file is rewritten in place, and the server decides what a write does to them.
 - There is no undo for a rename, a move or a deletion, and no trash.
-- New folders, and renaming or moving from the reader, are not included.
+- To rename or move a file, return to its folder.
 - Verified against OpenSSH in the repository's fixture. Other servers are untested for these operations; see [server compatibility](SERVER_COMPATIBILITY.md).

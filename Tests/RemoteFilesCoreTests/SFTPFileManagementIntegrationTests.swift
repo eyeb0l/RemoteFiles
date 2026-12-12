@@ -7,6 +7,26 @@ import NIOSSH
 final class SFTPFileManagementIntegrationTests: XCTestCase {
     private let files = FileManager.default
 
+    func testExclusiveFolderAndCopyCreationRespectNamesAndParent() async throws {
+        let server = try await connected(name: "Create")
+        let parent = server.folder + "/New"
+        try await server.service.createFolder(profile: server.profile, directory: server.folder, name: "New")
+        let copy = parent + "/copy.txt", original = Data("initial".utf8)
+        _ = try await server.service.saveFile(profile: server.profile, path: copy, contents: original, expecting: .absent, limit: 128)
+        do {
+            _ = try await server.service.saveFile(profile: server.profile, path: copy, contents: Data(), expecting: .absent, limit: 128)
+            XCTFail("Replaced an occupied name")
+        } catch RemoteSaveError.changed {}
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: copy)), original)
+        let alias = server.folder + "/alias"
+        try files.createSymbolicLink(atPath: alias, withDestinationPath: parent)
+        do {
+            try await server.service.createFolder(profile: server.profile, directory: alias, name: "outside")
+            XCTFail("Followed a redirected parent")
+        } catch RemoteMoveError.locationMoved {}
+        XCTAssertFalse(files.fileExists(atPath: parent + "/outside"))
+    }
+
     // MARK: Deleting
 
     func testDeletingAFolderRemovesEverythingInItAndNothingOutsideIt() async throws {

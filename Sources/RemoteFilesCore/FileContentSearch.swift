@@ -1,4 +1,73 @@
 import Foundation
+import Crypto
+
+/// An in-memory fingerprint of the original, display-safe line and the match's
+/// position in it. A clipped final line can grow past the extracted prefix.
+/// No extra document text travels to history, search results or the reader.
+struct PassageAnchor: Hashable, Sendable {
+    private let column: Int, length: Int, digest: Data
+    private let wholeDocument: Bool, clipped: Bool
+
+    init(text: String, match: Range<String.Index>, truncated: Bool) {
+        let start = text[..<match.lowerBound].lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
+        let end = text[match.upperBound...].firstIndex(where: \.isNewline) ?? text.endIndex
+        let line = Data(text[start..<end].utf8)
+        // The search returns the first hit. If its line could recur later,
+        // only an unchanged snapshot can distinguish the original occurrence.
+        wholeDocument = Self.repeats(line, in: text, excluding: start, clipped: false, includingEarlier: false)
+        let context = wholeDocument ? Data(text.utf8) : line
+        column = text[(wholeDocument ? text.startIndex : start)..<match.lowerBound].utf8.count
+        length = context.count
+        clipped = truncated && (wholeDocument || end == text.endIndex)
+        digest = Data(SHA256.hash(data: context))
+    }
+
+    private static func endsLine(_ end: String.Index, in text: String) -> Bool {
+        end == text.endIndex || (end.samePosition(in: text) != nil && text[end].isNewline)
+    }
+
+    /// Only another line start can duplicate this context. It can span several
+    /// lines, and only a clipped final line is allowed to continue after it.
+    private static func repeats(_ context: Data, in text: String, excluding start: String.Index,
+                                clipped: Bool, includingEarlier: Bool) -> Bool {
+        let bytes = text.utf8
+        var cursor = includingEarlier ? text.startIndex : start
+        // For the first hit, reject absent contexts before walking the remaining lines.
+        if cursor == start {
+            guard bytes[start...].count > context.count,
+                  Data(bytes[bytes.index(after: start)...]).range(of: context) != nil else { return false }
+        }
+        while cursor < text.endIndex {
+            if cursor != start {
+                guard let end = bytes.index(cursor, offsetBy: context.count, limitedBy: bytes.endIndex) else { return false }
+                if (clipped || endsLine(end, in: text)), bytes[cursor..<end].elementsEqual(context) { return true }
+            }
+            guard let newline = text[cursor...].firstIndex(where: \.isNewline) else { break }
+            cursor = text.index(after: newline)
+        }
+        return false
+    }
+
+    func verifiedContext(in text: String, at match: String.Index) -> Range<String.Index>? {
+        let utf8 = text.utf8
+        guard let start = utf8.index(match, offsetBy: -column, limitedBy: utf8.startIndex),
+              let end = utf8.index(start, offsetBy: length, limitedBy: utf8.endIndex) else { return nil }
+        if wholeDocument {
+            guard start == text.startIndex, clipped || end == text.endIndex else { return nil }
+        } else {
+            guard start == text.startIndex || (start.samePosition(in: text) != nil && text[text.index(before: start)].isNewline),
+                  clipped || Self.endsLine(end, in: text) else { return nil }
+        }
+        guard SHA256.hash(data: Data(utf8[start..<end])).elementsEqual(digest) else { return nil }
+        return start..<end
+    }
+
+    func hasDuplicate(of context: Range<String.Index>, in text: String, includingEarlier: Bool) -> Bool {
+        guard !wholeDocument else { return false }
+        return Self.repeats(Data(text.utf8[context]), in: text, excluding: context.lowerBound,
+                            clipped: clipped, includingEarlier: includingEarlier)
+    }
+}
 
 public extension RemoteFolderSearch {
     struct ContentLimits: Sendable {
@@ -18,6 +87,12 @@ public extension RemoteFolderSearch {
         public let line: Int
         public let snippet: String
         public let page: Int?
+        var anchor: PassageAnchor?
+        public func passage(query: String, options: SearchQueryOptions) -> Passage {
+            var passage = Passage(query: query, options: options, line: line, snippet: snippet)
+            passage.anchor = anchor
+            return passage
+        }
         public init(entry: RemoteEntry, line: Int, snippet: String, page: Int? = nil) {
             self.entry = entry; self.line = line; self.snippet = snippet; self.page = page
         }
@@ -338,7 +413,8 @@ extension RemoteFolderSearch {
                     if extracted.isTruncated { progress.truncatedFiles += 1 }
                     collect?(SearchIndexDocument(entry: entry, segments: extracted.segments, isTruncated: extracted.isTruncated))
                     for segment in extracted.segments {
-                        if let match = firstMatch(in: segment.text, query: query, entry: entry, options: options, page: segment.page) {
+                        if let match = firstMatch(in: segment.text, query: query, entry: entry, options: options,
+                                                  page: segment.page, truncated: extracted.isTruncated) {
                             matched += 1; update.contentMatches = [match]; break
                         }
                     }
@@ -362,18 +438,35 @@ extension RemoteFolderSearch {
     }
 
     static func firstMatch(in text: String, query: String, entry: RemoteEntry,
-                           options: SearchQueryOptions = .init(), page: Int? = nil) -> ContentMatch? {
+                           options: SearchQueryOptions = .init(), page: Int? = nil, truncated: Bool = false) -> ContentMatch? {
         guard let range = options.range(in: text, query: query) else { return nil }
         let before = text[..<range.lowerBound]
         let line = before.reduce(1) { $1.isNewline ? $0 + 1 : $0 }
-        let lineStart = before.lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
-        let lineEnd = text[range.lowerBound...].firstIndex(where: \.isNewline) ?? text.endIndex
-        // A bounded context around the first match also handles huge single-line files safely.
-        let start = text.index(range.lowerBound, offsetBy: -50, limitedBy: lineStart) ?? lineStart
-        let end = text.index(range.lowerBound, offsetBy: 150, limitedBy: lineEnd) ?? lineEnd
+        var hit = ContentMatch(entry: entry, line: line, snippet: snippet(in: text, at: range.lowerBound), page: page)
+        if page == nil { hit.anchor = PassageAnchor(text: text, match: range, truncated: truncated) }
+        return hit
+    }
+
+    /// A short excerpt for the result row and its accessibility label.
+    static func snippet(in text: String, at lower: String.Index) -> String {
+        // Look one character beyond the displayed context to decide on ellipses.
+        // Stop at a newline immediately, even for very short matching lines.
+        var start = lower, end = lower, cutLineBefore = false, cutLineAfter = false
+        for distance in 0...50 {
+            guard start > text.startIndex else { break }
+            let previous = text.index(before: start)
+            if text[previous].isNewline { break }
+            if distance == 50 { cutLineBefore = true; break }
+            start = previous
+        }
+        for distance in 0...150 {
+            guard end < text.endIndex, !text[end].isNewline else { break }
+            if distance == 150 { cutLineAfter = true; break }
+            text.formIndex(after: &end)
+        }
         // Characters don't bound bytes: one can carry any number of combining marks. Keep the
         // bytes nearest the match on each side.
-        let head = text[start..<range.lowerBound].unicodeScalars, tail = text[range.lowerBound..<end].unicodeScalars
+        let head = text[start..<lower].unicodeScalars, tail = text[lower..<end].unicodeScalars
         var leading = head.endIndex, leadingBytes = 0
         while leading > head.startIndex {
             let previous = head.index(before: leading), size = UTF8.width(head[previous])
@@ -395,8 +488,8 @@ extension RemoteFolderSearch {
         let context = (String(head[leading...]) + String(tail[..<trailing])).replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\t", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        let cutBefore = start > lineStart || leading > head.startIndex, cutAfter = end < lineEnd || trailing < tail.endIndex
-        return ContentMatch(entry: entry, line: line, snippet: (cutBefore ? "…" : "") + context + (cutAfter ? "…" : ""), page: page)
+        let cutBefore = cutLineBefore || leading > head.startIndex, cutAfter = cutLineAfter || trailing < tail.endIndex
+        return (cutBefore ? "…" : "") + context + (cutAfter ? "…" : "")
     }
     /// The most bytes of a line a result row shows on each side of where its match starts.
     static let snippetLeadingBytes = 100, snippetTrailingBytes = 300

@@ -109,6 +109,16 @@ private struct OfflineSharePresenter: UIViewRepresentable {
     var value: OfflineFileLease?
 }
 
+struct OpenOfflineCopyButton: View {
+    let model: AppModel, profile: ConnectionProfile, entry: RemoteEntry
+    var body: some View {
+        if let pin = model.offlineCopy(profile: profile, path: entry.path) {
+            Button("Open Offline Copy · \(pin.savedAt.formatted())") { model.openOfflineCopy(pin) }
+                .accessibilityIdentifier("open-offline-copy")
+        }
+    }
+}
+
 struct OfflinePinActions: View {
     let model: AppModel
     let profile: ConnectionProfile
@@ -142,7 +152,9 @@ struct OfflinePinProgress: View {
     let model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
-        if let name = model.pinningName {
+        if let folder = model.offlineReview {
+            OfflineUpdateReview(model: model, folder: folder).id(folder.id)
+        } else if let name = model.pinningName {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
                     Text(model.cancellingPin ? "Cancelling save…" : "Saving \(name) offline…")
@@ -174,18 +186,70 @@ struct OfflinePinProgress: View {
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("offline-save-progress")
+        } else if let summary = model.offlineSummary {
+            HStack {
+                Text(summary).font(.footnote)
+                Button("Done") { model.offlineSummary = nil }
+            }.padding().background(.bar)
         }
+    }
+}
+
+private struct OfflineUpdateReview: View {
+    let model: AppModel, folder: OfflineFolderPin
+    @State private var estimate: OfflineUpdateEstimate?
+    @State private var failure: String?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(folder.name).font(.headline)
+            if let estimate {
+                let size = estimate.bytes.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file) } ?? "size unknown"
+                Text("\(estimate.added) added · \(estimate.removed) removed · \(estimate.downloads) downloads (about \(size))")
+                Text("Matching sizes and modification dates can miss rewrites. Full Update reads every file.").foregroundStyle(.secondary)
+                Button("Update Changed Files") { update(true) }
+                Button("Full Update") { update(false) }
+            } else if let failure { Text(failure) }
+            else { ProgressView("Checking folders…") }
+            Button("Cancel") { model.offlineReview = nil }
+        }.font(.footnote).padding().frame(maxWidth: .infinity, alignment: .leading).background(.bar)
+        .task(id: "\(model.sessionRevision)-\(model.isForeground)") {
+            estimate = nil; failure = nil
+            guard let store = model.offlineStore, model.isForeground, let profile = model.profile(folder.connectionID),
+                  folder.matches(profile, path: folder.path) else { model.offlineReview = nil; return }
+            do {
+                let result = try await store.estimateUpdate(profile: profile, folder: folder, service: model.searchService)
+                try Task.checkCancellation()
+                estimate = result
+            } catch {
+                guard !Task.isCancelled else { return }
+                failure = error.localizedDescription
+                if model.isSecurityError(error) { model.offlineReview = nil; model.handle(error, profile: profile) }
+            }
+        }
+    }
+    private func update(_ incremental: Bool) {
+        model.offlineReview = nil
+        guard model.offlineFolders.contains(folder) else { return }
+        model.refreshOfflineFolder(folder, incremental: incremental)
     }
 }
 
 struct OfflineFilesView: View {
     let model: AppModel
     @State private var path = NavigationPath()
+    @State private var query = ""
+    init(model: AppModel, initial: OfflinePin? = nil) {
+        self.model = model
+        var value = NavigationPath()
+        if let initial { value.append(OfflineDocumentRoute(pin: initial)) }
+        _path = State(initialValue: value)
+    }
     @State private var keyboardScope = UUID()
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack(path: $path) {
             library
+                .searchable(text: $query, prompt: "Search offline files and folders")
                 .navigationTitle("Offline Files")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
@@ -237,7 +301,15 @@ struct OfflineFilesView: View {
                     .listRowSeparator(.hidden)
             }
             Section {
-                ForEach(model.offlineFolders) { folder in
+                if !query.isEmpty {
+                    ForEach(model.offlinePins.filter { $0.path.localizedStandardContains(query) || $0.connectionName.localizedStandardContains(query) }) { pin in
+                        NavigationLink(value: OfflineDocumentRoute(pin: pin)) {
+                            LocationRow(name: pin.filename, subtitle: "\(pin.connectionName) · \(pin.path) · \(QuietDate.saved(pin.savedAt))",
+                                        symbol: FileSymbol.name(forFilename: pin.documentFilename))
+                        }
+                    }
+                }
+                ForEach(model.offlineFolders.filter { query.isEmpty || $0.path.localizedStandardContains(query) || $0.connectionName.localizedStandardContains(query) }) { folder in
                     NavigationLink(value: OfflineFolderRoute(folderID: folder.id, path: folder.path)) {
                         LocationRow(name: folder.name,
                                     subtitle: "\(folder.connectionName) · \(folder.path). \(folder.fileIDs.count) files, saved \(folder.savedAt.formatted(date: .abbreviated, time: .shortened))",
@@ -255,7 +327,7 @@ struct OfflineFilesView: View {
                             .disabled(model.pinningName != nil || !model.isForeground)
                     }
                 }
-                ForEach(model.standaloneOfflinePins) { pin in
+                ForEach(query.isEmpty ? model.standaloneOfflinePins : []) { pin in
                     let size = ByteCountFormatter.string(fromByteCount: Int64(pin.byteCount), countStyle: .file)
                     NavigationLink(value: OfflineDocumentRoute(pin: pin)) {
                         LocationRow(name: pin.filename,

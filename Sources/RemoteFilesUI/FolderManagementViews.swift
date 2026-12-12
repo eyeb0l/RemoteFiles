@@ -232,7 +232,11 @@ struct MoveDestinationPicker: View {
     }
 }
 
-struct MovePlace: Hashable { let path: String }
+struct MovePlace: Hashable {
+    private let key: RemotePathKey
+    var path: String { key.path }
+    init(path: String) { key = RemotePathKey(path) }
+}
 
 private struct MoveDestinationFolder: View {
     let model: AppModel
@@ -247,6 +251,7 @@ private struct MoveDestinationFolder: View {
     @State private var folders: [FolderRow] = []
     @State private var error: String?
     @State private var attempt = 0
+    @State private var newFolder = false
     @State private var conflict: TransferConflictPrompt?
     @State private var failure: FileActivity.Failure?
     /// Whether the sheet closes once `failure` has been read: something did move, so what was chosen is
@@ -278,7 +283,7 @@ private struct MoveDestinationFolder: View {
                                                                  : "Go back to choose another folder."))
                             .listRowSeparator(.hidden)
                     }
-                    ForEach(folders) { row in
+                    ForEach(folders, id: \.pathKey) { row in
                         let target = row.entry.followingLink()?.path ?? row.entry.path
                         // A link to a folder says so, as it does in the folder itself: it leads somewhere else.
                         let linked = row.entry.kind == .symlink
@@ -331,6 +336,13 @@ private struct MoveDestinationFolder: View {
         .navigationBarBackButtonHidden(working)
         // Beside the way back up a folder, Cancel would crowd it; on the far side it reads as the sheet's.
         .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Cancel") { model.sheet = nil }.disabled(working) } }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("New Folder", systemImage: "folder.badge.plus") { newFolder = true }
+                    .disabled(!model.canManageFiles || listing == nil || working)
+            }
+        }
+        .modifier(NewFolderPrompt(model: model, profile: profile, listing: listing, presented: $newFolder) { attempt += 1 })
         .task(id: attempt) { await load() }
         .transferConflictDialog($conflict)
         .alert(failure?.title ?? "", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
@@ -408,11 +420,117 @@ private struct MoveDestinationFolder: View {
 }
 
 /// What a folder offers for the items marked in it, in place of its usual bottom edge.
+struct NewFolderPrompt: ViewModifier {
+    let model: AppModel, profile: ConnectionProfile
+    let listing: FolderListing?
+    @Binding var presented: Bool
+    var created: () -> Void = {}
+    @State private var name = ""
+    @State private var failure: String?
+    @State private var working = false
+    func body(content: Content) -> some View {
+        content.alert("New Folder", isPresented: $presented) {
+            TextField("Folder name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Create") {
+                guard let listing else { return }
+                if listing.rows.contains(where: { $0.entry.name.utf8.elementsEqual(name.utf8) }) {
+                    failure = "That name is already in use."; return
+                }
+                working = true
+                model.createFolder(profile: profile, directory: listing.path, name: name) { error in
+                    working = false; failure = error
+                    if error == nil { name = ""; created() }
+                }
+            }.disabled(working || !model.canManageFiles || listing == nil || !UploadRequest.isValidName(name))
+            Button("Cancel", role: .cancel) { name = "" }
+        }.alert("Couldn’t create folder", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK") { failure = nil }
+        } message: { Text(failure ?? "") }
+    }
+}
+
+enum SelectionAction: Sendable { case review, visible, move, delete, download, copy }
+
+struct SelectionReview: Identifiable, Sendable {
+    let id = UUID()
+    let entries: [RemoteEntry], downloads: [RemoteEntry], copies: [RemoteEntry], visibleMarks: FolderMarks
+    let hidden: Set<RemotePathKey>
+    let revision: Int, generation: Int
+    init(marks: FolderMarks, rows: [FolderRow], visible: [FolderRow], revision: Int, generation: Int) {
+        self.revision = revision; self.generation = generation
+        entries = marks.entries(in: marks.hidden == 0 ? visible : rows)
+        downloads = entries.filter(DownloadManager.acceptsSelection)
+        copies = entries.filter(\.canCopySelection)
+        var kept = FolderMarks()
+        for row in visible where marks.contains(row.pathKey) { kept.toggle(row.pathKey) }
+        visibleMarks = kept
+        hidden = Set(entries.lazy.map { RemotePathKey($0.path) }.filter { !kept.contains($0) })
+    }
+}
+
+struct SelectionReviewView: View {
+    let value: SelectionReview
+    let downloadSlots: Int, copySlots: Int
+    let perform: (SelectionAction) -> Void
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                if !value.hidden.isEmpty {
+                    Section("\(value.hidden.count) hidden by the filter") {
+                        Button("Keep Only Visible Items") { perform(.visible) }
+                    }
+                }
+                Section {
+                    Button("Download Selected (\(value.downloads.count))") { perform(.download) }
+                        .disabled(value.downloads.isEmpty || value.downloads.count > downloadSlots)
+                    Button("Copy Selected to Server… (\(value.copies.count))") { perform(.copy) }
+                        .disabled(value.copies.isEmpty || value.copies.count > copySlots)
+                } footer: {
+                    if value.downloads.count > downloadSlots { Text("Space for \(downloadSlots) more downloads. Select fewer files or clear downloads.") }
+                    if value.copies.count > copySlots { Text("Space for \(copySlots) more copies. Select fewer files or clear transfers.") }
+                    if value.downloads.count < value.entries.count || value.copies.count < value.entries.count {
+                        Text("Only eligible regular files are queued. Check the list below for exclusions.")
+                    }
+                }
+                Section {
+                    Button("Move All \(value.entries.count)…") { perform(.move) }
+                    Button("Delete All \(value.entries.count)…", role: .destructive) { perform(.delete) }
+                }
+                Section("Selected Items") {
+                    ForEach(value.entries, id: \.selectionID) { entry in
+                        VStack(alignment: .leading) {
+                            Text(RemotePath.displayName(entry.name))
+                            if value.hidden.contains(entry.selectionID) { Text("Hidden by filter").foregroundStyle(.secondary) }
+                            if entry.kind != .file { Text("Move or delete only").font(.caption) }
+                            else {
+                                if !DownloadManager.acceptsSelection(entry) { Text("Not eligible for download").font(.caption) }
+                                if !entry.canCopySelection { Text("Not eligible for copy").font(.caption) }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Review Selection").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+    }
+}
+
+private extension RemoteEntry {
+    var selectionID: RemotePathKey { RemotePathKey(path) }
+    var canCopySelection: Bool {
+        kind == .file && UploadRequest.isValidName(exportFilename ?? name) && (size ?? 0) <= TransferManager.maximumCopyBytes
+    }
+}
+
 struct FolderSelectionBar: ToolbarContent {
     let count: Int
+    let hidden: Int
     let canAct: Bool
     let move: () -> Void
     let delete: () -> Void
+    let review: () -> Void
     var body: some ToolbarContent {
         ToolbarItem(placement: .bottomBar) {
             Button("Move", systemImage: "folder", action: move)
@@ -421,10 +539,14 @@ struct FolderSelectionBar: ToolbarContent {
         }
         ToolbarSpacer(.flexible, placement: .bottomBar)
         ToolbarItem(placement: .bottomBar) {
-            Text(count == 0 ? "Select Items" : count == 1 ? "1 Selected" : "\(count.formatted()) Selected")
-                .font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
-                .contentTransition(.numericText())
-                .accessibilityIdentifier("selection-count")
+            VStack(spacing: 1) {
+                Text(count == 0 ? "Select Items" : count == 1 ? "1 Selected" : "\(count.formatted()) Selected")
+                    .monospacedDigit().contentTransition(.numericText()).accessibilityIdentifier("selection-count")
+                if count > 0 {
+                    Button(hidden > 0 ? "\(hidden) hidden · Review" : "Review & Transfer", action: review)
+                        .disabled(!canAct).font(.caption).accessibilityIdentifier("review-selection")
+                }
+            }.font(.subheadline)
         }
         .sharedBackgroundVisibility(.hidden)
         ToolbarSpacer(.flexible, placement: .bottomBar)

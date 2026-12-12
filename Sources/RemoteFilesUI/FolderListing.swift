@@ -31,6 +31,7 @@ enum FileSymbol {
 struct FolderRow: Identifiable, Sendable {
     let entry: RemoteEntry
     var id: String { entry.path }
+    var pathKey: RemotePathKey { RemotePathKey(id) }
     /// A plain folder's icon already says "Folder", so its row shows only the name.
     var visibleSubtitle: String? { entry.kind == .directory && entry.link == nil ? nil : subtitle }
 
@@ -210,13 +211,13 @@ struct FolderListing: Sendable {
 struct FolderFilter {
     private let query: String
     private let options: SearchQueryOptions
-    private let suffix: String
+    private let suffix: Set<String>
     /// Lowercase unless the search is case-sensitive. Nil unless the query is printable ASCII.
     private let needle: [UInt8]?
 
     init(query: String, options: SearchQueryOptions) {
         self.query = query; self.options = options
-        suffix = options.normalizedFileExtension
+        suffix = options.extensions
         let bytes = Array(query.utf8)
         needle = !bytes.isEmpty && bytes.allSatisfy(Self.isPrintableASCII)
             ? (options.caseSensitive ? bytes : bytes.map(Self.lowercased)) : nil
@@ -226,7 +227,7 @@ struct FolderFilter {
 
     func accepts(_ entry: RemoteEntry) -> Bool {
         if !suffix.isEmpty {
-            guard entry.kind == .file, (entry.name as NSString).pathExtension.lowercased() == suffix else { return false }
+            guard entry.kind == .file, suffix.contains((entry.name as NSString).pathExtension.lowercased()) else { return false }
         }
         guard !query.isEmpty else { return true }
         if let needle, Self.cannotContain(needle, in: entry.name, caseSensitive: options.caseSensitive) { return false }
@@ -356,5 +357,50 @@ final class LatestProgressRelay<Value: Sendable>: @unchecked Sendable {
         anyMatches = anyMatches || !(pending.matches.isEmpty && pending.contentMatches.isEmpty)
         lastApplied = .now
         apply(pending)
+    }
+}
+
+/// In the common case Select All just retains the displayed array. Before changing
+/// revisions we materialise its keys off the main actor. New arrivals never join.
+struct FolderMarks: Sendable {
+    private var frozen: [FolderRow]?
+    private var keys: Set<RemotePathKey> = []
+    private(set) var hidden = 0
+    var count: Int { frozen.map { $0.count - keys.count } ?? keys.count }
+    func contains(_ key: RemotePathKey) -> Bool { (frozen != nil) != keys.contains(key) }
+    mutating func toggle(_ key: RemotePathKey) {
+        if !keys.insert(key).inserted { keys.remove(key) }
+    }
+    init(all rows: [FolderRow]? = nil) { frozen = rows }
+    func reconciled(listing: [FolderRow], visible: [FolderRow]) -> Self {
+        var result = Self()
+        let selected = frozen.map { Set($0.lazy.map(\.pathKey).filter { !keys.contains($0) }) } ?? keys
+        result.keys = selected.intersection(listing.lazy.map(\.pathKey))
+        result.hidden = result.keys.subtracting(visible.lazy.map(\.pathKey)).count
+        return result
+    }
+    func entries(in rows: [FolderRow]) -> [RemoteEntry] {
+        // A frozen Select All can only export names present at the time of the tap.
+        (frozen ?? rows).compactMap { contains($0.pathKey) ? $0.entry : nil }
+    }
+}
+
+struct FolderCursor: Sendable {
+    private(set) var key: RemotePathKey?
+    private(set) var offset = 0
+    mutating func move(_ delta: Int, count: Int, keyAt: (Int) -> RemotePathKey) {
+        guard count > 0 else { key = nil; return }
+        if key != nil, offset < count, keyAt(offset) == key {
+            offset = min(max(offset + delta, 0), count - 1)
+        } else { offset = delta > 0 ? 0 : count - 1 }
+        key = keyAt(offset)
+    }
+    mutating func select(_ row: FolderRow, at index: Int) {
+        key = row.pathKey; offset = index
+    }
+    mutating func reconcile(_ rows: [FolderRow]) {
+        guard let key else { return }
+        if let index = rows.firstIndex(where: { $0.pathKey == key }) { offset = index }
+        else { self.key = nil }
     }
 }

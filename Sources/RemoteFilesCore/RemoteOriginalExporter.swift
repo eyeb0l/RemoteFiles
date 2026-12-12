@@ -8,6 +8,8 @@ public struct PreparedOriginalFile: Identifiable, Sendable {
     public let filename: String
     /// Canonical source name for preview format; export keeps the selected alias.
     public let sourceFilename: String
+    /// The opened file's version, only when it accounts for every byte on disk.
+    let version: RemoteFileVersion?
     public let expiresAt: Date
 }
 
@@ -245,8 +247,9 @@ public actor RemoteOriginalExporter {
         #if os(iOS)
         try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: file.path)
         #endif
+        let version = RemoteFileVersion(size: remote.size, modifiedAt: remote.modifiedAt)
         return PreparedOriginalFile(id: id, url: file, filename: entry.exportFilename ?? entry.name, sourceFilename: remote.name,
-                                    expiresAt: Date().addingTimeInterval(retentionSeconds))
+                                    version: version?.size == count.uint64Value ? version : nil, expiresAt: Date().addingTimeInterval(retentionSeconds))
     }
 
     /// Every exporter in this process shares the directory, one per window and a new one after each

@@ -131,19 +131,20 @@ public enum DocumentPolicy {
     /// The prepared document and, from the same parse, whether it needs the rich renderer, so the
     /// reader parses a document once however much it derives from it.
     static func prepareMarkdown(_ source: String, preserveImages: Bool, preserveDocumentLinks: Bool,
-                                checkingEnhancedRendering: Bool) throws -> (document: AttributedString, requiresEnhancedRendering: Bool) {
+                                checkingEnhancedRendering: Bool, keepingSourcePositions: Bool = false) throws -> (document: AttributedString, requiresEnhancedRendering: Bool) {
         try Task.checkCancellation()
         try MarkdownLimits.checkSource(source)
-        // Source positions are only for the renderer check, and only a document it might select needs them.
-        let positions = checkingEnhancedRendering && EnhancedMarkdownPolicy.mayRequireEnhancedRendering(source)
+        // A passage needs source positions to map the actual hit to visible text.
+        // Ordinary readers only pay for positions for a potential rich document.
+        let checkRenderer = checkingEnhancedRendering && EnhancedMarkdownPolicy.mayRequireEnhancedRendering(source)
+        let positions = keepingSourcePositions || checkRenderer
         var document = try AttributedString(markdown: source, options: .init(appliesSourcePositionAttributes: positions))
         // The parse can take seconds. A reader that has gone since needs nothing more.
         try Task.checkCancellation()
         var requiresEnhancedRendering = false
-        if positions {
+        if checkRenderer {
             requiresEnhancedRendering = EnhancedMarkdownPolicy.requiresEnhancedRendering(parsed: document, source: source)
-            // Without them the document is the one an ordinary parse gives: the runs they split join again.
-            document.markdownSourcePosition = nil
+            if !keepingSourcePositions { document.markdownSourcePosition = nil }
         }
         try Task.checkCancellation()
         let runs = Array(document.runs)

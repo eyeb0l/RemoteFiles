@@ -317,6 +317,34 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(file.waitForNonExistence(timeout: 5))
     }
 
+    func testQuickOpenOfflineResultKeepsItsReaderAfterBackgrounding() throws {
+        let app = openDemoOfflineNavigationGuide()
+        let file = app.buttons["offline-file-Navigation guide.md"]
+        app.navigationBars.buttons["Offline Files"].tap()
+        XCTAssertTrue(file.waitForExistence(timeout: 5))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["offline-library"].waitForExistence(timeout: 5))
+        app.typeKey("p", modifierFlags: .command)
+        let field = app.textFields["File name or absolute path"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap(); field.typeText("guide")
+        let hit = app.buttons.matching(identifier: "quick-open-result")
+            .matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Navigation guide.md", "Offline")).firstMatch
+        XCTAssertTrue(hit.waitForExistence(timeout: 5), app.debugDescription)
+        hit.tap()
+        XCTAssertTrue(app.staticTexts["offline-copy-date"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.scrollViews["Rendered Markdown document"].firstMatch.waitForExistence(timeout: 15))
+        XCUIDevice.shared.press(.home)
+        waitForBackground(app)
+        app.activate()
+        XCTAssertTrue(app.staticTexts["offline-copy-date"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.scrollViews["Rendered Markdown document"].firstMatch.waitForExistence(timeout: 15))
+        app.navigationBars.buttons["Offline Files"].tap()
+        XCTAssertTrue(file.waitForExistence(timeout: 5)); file.press(forDuration: 1)
+        app.buttons["Remove Offline Copy"].tap()
+        XCTAssertTrue(file.waitForNonExistence(timeout: 5))
+    }
+
     func testOfflineCopyOpensAfterDisconnectAndRelaunchAndCanBeRemoved() throws {
         let app = openDemoOfflineNavigationGuide()
         let library = app.buttons["offline-library"]
@@ -987,6 +1015,11 @@ final class RemoteFilesUITests: XCTestCase {
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 10)); search.tap(); search.typeText("distance disappear")
         app.buttons["Contents"].tap()
+        // Demo indexes survive other journeys. Choose the live walk explicitly when one exists.
+        if app.buttons["Live"].waitForExistence(timeout: 3) {
+            XCTAssertTrue(app.buttons["Saved"].isSelected)
+            app.buttons["Live"].tap()
+        }
         let nested = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Quarterly review.md,")).firstMatch
         XCTAssertTrue(nested.waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertTrue(nested.label.contains("In 2026")); XCTAssertTrue(nested.label.contains("Line 13"))
@@ -997,6 +1030,12 @@ final class RemoteFilesUITests: XCTestCase {
         attachScreenshot("File contents search results")
         nested.tap()
         XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 15))
+        let status = app.staticTexts["reader-find-status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 10))
+        expectation(for: NSPredicate(format: "label BEGINSWITH '1 of '"), evaluatedWith: status)
+        waitForExpectations(timeout: 10)
+        XCTAssertTrue((status.value as? String)?.contains("Good tools make the distance disappear.") == true,
+                      "The verified passage is available to VoiceOver at the Find status")
         if !usesWorkspace { app.navigationBars.buttons["Reports"].tap() }
         // A portrait iPhone Duo closes its folder overlay over the reader; bring it back.
         if usesWorkspace { revealWorkspaceColumn(containing: nested, in: app) }
@@ -1012,6 +1051,44 @@ final class RemoteFilesUITests: XCTestCase {
 
     func testSavedSearchIndexReopenedResultExportsOriginal() throws {
         exerciseSavedSearchIndex(exportOriginal: true)
+    }
+
+    /// In the split view the search field and Folder actions stay in the folder
+    /// column. It has a clear button instead of the compact search's Cancel.
+    private func clearWorkspaceSearch(in app: XCUIApplication, folder: String) {
+        let bar = app.navigationBars[folder]
+        let field = bar.searchFields.firstMatch
+        let clear = field.buttons["Clear text"]
+        if !clear.exists { field.tap() }
+        XCTAssertTrue(clear.waitForExistence(timeout: 5)); clear.tap()
+        XCTAssertTrue(clear.waitForNonExistence(timeout: 5))
+        waitUntilHittable(bar.buttons["Folder actions"])
+    }
+
+    /// A compact reader navigates back. A workspace keeps the folder and
+    /// reader side by side, with the same result selected in Contents.
+    private func closeRestoredSavedSearch(in app: XCUIApplication, folder: String, query: String,
+                                          filename: String, location: String) {
+        let result = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", filename + ",")).firstMatch
+        let workspace = app.otherElements["workspace-reader"].firstMatch.exists
+        if workspace {
+            revealWorkspaceColumn(containing: result, in: app)
+        } else {
+            let back = app.navigationBars.buttons[folder]
+            XCTAssertTrue(back.waitForExistence(timeout: 5)); back.tap()
+        }
+        XCTAssertTrue(result.waitForSelection(timeout: 10), app.debugDescription)
+        XCTAssertTrue(result.label.contains(location), result.label)
+        XCTAssertEqual(app.searchFields.firstMatch.value as? String, query)
+        XCTAssertTrue(app.buttons["Saved"].isSelected)
+        if workspace {
+            attachScreenshot("Saved result selected beside its reader")
+            clearWorkspaceSearch(in: app, folder: folder)
+            return
+        }
+        let close = app.navigationBars[folder].buttons.matching(
+            NSPredicate(format: "label IN %@", ["Close", "Cancel"])).firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5)); close.tap()
     }
 
     // Each journey creates and reopens its own snapshot. Keep the native Files picker
@@ -1087,6 +1164,19 @@ final class RemoteFilesUITests: XCTestCase {
 
         app.terminate(); app.launch()
         openReports()
+        if !exportOriginal {
+            let field = app.searchFields.firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 10))
+            field.tap(); field.typeText("distance disappear")
+            app.buttons["Contents"].tap()
+            XCTAssertTrue(app.buttons["Saved"].waitForSelection(timeout: 10), app.debugDescription)
+            XCTAssertTrue(app.staticTexts["Checked 5 files."].waitForExistence(timeout: 10), app.debugDescription)
+            if app.otherElements["workspace-folder"].firstMatch.exists {
+                clearWorkspaceSearch(in: app, folder: "Reports")
+            } else {
+                app.buttons["Cancel"].tap()
+            }
+        }
         openIndex()
         XCTAssertTrue(date.waitForExistence(timeout: 10))
         XCTAssertEqual(date.label, savedDate, "Relaunching loads the saved snapshot without rebuilding it")
@@ -1107,8 +1197,8 @@ final class RemoteFilesUITests: XCTestCase {
             wait(for: [ready], timeout: 5)
             return
         }
-        let back = app.navigationBars.buttons["Reports"]
-        XCTAssertTrue(back.waitForExistence(timeout: 5)); back.tap()
+        closeRestoredSavedSearch(in: app, folder: "Reports", query: "distance disappear",
+                                 filename: "Quarterly review.md", location: "Line 13")
         openIndex()
         // Two demo reports list a size and modification date, so Update keeps them; three have no date.
         let update = app.buttons["Update Index"]
@@ -1259,6 +1349,7 @@ final class RemoteFilesUITests: XCTestCase {
             XCTAssertTrue(search.waitForExistence(timeout: 10)); search.tap(); search.typeText("INVOICE")
             let contents = app.buttons["Contents"]
             XCTAssertTrue(contents.waitForExistence(timeout: 5)); contents.tap()
+            if app.buttons["Live"].waitForExistence(timeout: 3) { app.buttons["Live"].tap() }
             search.typeText("\n")
         }
         func closeLiveSearch() {
@@ -1346,6 +1437,10 @@ final class RemoteFilesUITests: XCTestCase {
         reveal(options); options.tap()
         let ocr = app.switches["Recognize Text in Images and Scans"]
         reveal(ocr)
+        // Deleting a previous index keeps its extraction settings in this sheet.
+        // Always exercise the off-to-on transition, even after an interrupted run.
+        if ocr.value as? String == "1" { pressSwitch(ocr, name: "Reset OCR") }
+        XCTAssertEqual(ocr.value as? String, "0")
         pressSwitch(ocr, name: "OCR")
         // SwiftUI's labelled row can publish the new value after the tap returns.
         let ocrEnabled = expectation(for: NSPredicate(format: "value == %@", "1"), evaluatedWith: ocr)
@@ -1354,14 +1449,17 @@ final class RemoteFilesUITests: XCTestCase {
         reveal(build); build.tap()
         XCTAssertTrue(app.buttons["Rebuild Index"].waitForExistence(timeout: 45), "The OCR index must finish within its bounded search")
         reveal(date, down: false)
-        XCTAssertTrue(date.label.hasSuffix("3 files"), date.label)
-        XCTAssertTrue(search.waitForExistence(timeout: 5)); search.tap(); search.typeText("INVOICE\n")
-        for (filename, location) in expected.reversed() {
-            let result = app.buttons["saved-search-result-/Projects/Search samples/" + filename]
-            reveal(result)
-            XCTAssertTrue(result.label.contains(location), result.label)
-            XCTAssertTrue(result.label.localizedCaseInsensitiveContains("SEARCHABLE INVOICE"), result.label)
+        func checkSavedMatches() {
+            XCTAssertTrue(date.waitForExistence(timeout: 5) && date.label.hasSuffix("3 files"), app.debugDescription)
+            XCTAssertTrue(search.waitForExistence(timeout: 5)); search.tap(); search.typeText("INVOICE\n")
+            for (filename, location) in expected.reversed() {
+                let result = app.buttons["saved-search-result-/Projects/Search samples/" + filename]
+                reveal(result)
+                XCTAssertTrue(result.label.contains(location), result.label)
+                XCTAssertTrue(result.label.localizedCaseInsensitiveContains("SEARCHABLE INVOICE"), result.label)
+            }
         }
+        checkSavedMatches()
         attachScreenshot("Saved PDF and OCR search results")
         let pdfResult = app.buttons["saved-search-result-/Projects/Search samples/Text sample.pdf"]
         reveal(pdfResult); pdfResult.tap()
@@ -1369,14 +1467,19 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(indicator.waitForExistence(timeout: 15), "A saved PDF result opens its current remote preview")
         let onMatchPage = expectation(for: NSPredicate(format: "label == %@", "Page 2 of 2"), evaluatedWith: indicator)
         wait(for: [onMatchPage], timeout: 10)
-        let back = app.navigationBars.buttons["Search samples"]
-        XCTAssertTrue(back.waitForExistence(timeout: 5)); back.tap()
-        app.buttons["Folder actions"].tap()
+        closeRestoredSavedSearch(in: app, folder: "Search samples", query: "INVOICE",
+                                 filename: "Text sample.pdf", location: "Page 2")
+        let actions = app.buttons["Folder actions"]
+        waitUntilHittable(actions)
+        // Prove all three matches survive a fresh process, independent of the
+        // in-memory snapshot that restored the query on Back.
+        app.terminate(); app.launch()
+        openSearchSamples(in: app)
+        waitUntilHittable(actions); actions.tap()
         XCTAssertTrue(saved.waitForExistence(timeout: 5)); saved.tap()
         XCTAssertTrue(list.waitForExistence(timeout: 5))
-        XCTAssertTrue(search.waitForExistence(timeout: 5)); search.tap(); search.typeText("INVOICE\n")
-        // The reopened sheet starts at the top; Delete sits below the build controls.
-        reveal(delete); delete.tap()
+        checkSavedMatches()
+        reveal(delete, down: false); delete.tap()
         XCTAssertTrue(build.waitForExistence(timeout: 5))
         for (filename, _) in expected {
             XCTAssertFalse(app.buttons["saved-search-result-/Projects/Search samples/" + filename].exists)
@@ -1763,12 +1866,16 @@ final class RemoteFilesUITests: XCTestCase {
 
     private func launchDemoSearchSamples() -> XCUIApplication {
         let app = XCUIApplication.underTest(); app.launchArguments = ["--demo"]; app.launch()
+        openSearchSamples(in: app)
+        return app
+    }
+
+    private func openSearchSamples(in app: XCUIApplication) {
         let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         waitUntilHittable(projects); projects.tap()
         let samples = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Search samples, Folder")).firstMatch
         revealFolderRow(samples, in: app).tap()
         XCTAssertTrue(app.navigationBars["Search samples"].waitForExistence(timeout: 10))
-        return app
     }
 
     private func launchDemoReader(filename: String, markdown: Bool = true) -> XCUIApplication {
@@ -2021,6 +2128,31 @@ final class FileManagementUITests: XCTestCase {
         target.press(forDuration: 1.0)
         let item = app.buttons[action]
         XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription); item.tap()
+    }
+
+    func testEditorOptionsSaveACopyAndKeepTheOriginalOpen() throws {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        let text = edit(in: app)
+        let options = app.buttons["editor-options"]
+        XCTAssertTrue(options.waitForExistence(timeout: 5), app.debugDescription)
+        options.tap()
+        let copy = app.buttons["Save a Copy…"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription)
+        copy.tap()
+        let prompt = app.alerts["Save a Copy"]
+        XCTAssertTrue(prompt.textFields.firstMatch.waitForExistence(timeout: 5))
+        prompt.textFields.firstMatch.typeText("Example copy.swift")
+        prompt.buttons["Save Copy"].tap()
+        XCTAssertTrue(prompt.buttons["OK"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(prompt.staticTexts.matching(NSPredicate(format: "label CONTAINS 'still editing the original'")).firstMatch.exists,
+                      app.debugDescription)
+        prompt.buttons["OK"].tap()
+        XCTAssertTrue(text.exists)
+        app.buttons["editor-close"].tap()
+        XCTAssertTrue(app.navigationBars["Example.swift"].waitForExistence(timeout: 10))
+        app.navigationBars.buttons["Projects"].tap()
+        XCTAssertTrue(row("Example copy.swift", in: app).waitForExistence(timeout: 10), app.debugDescription)
     }
 
     func testEditingATextFileSavesItAndTheReaderShowsWhatWasSaved() throws {
@@ -2396,6 +2528,156 @@ final class FileManagementUITests: XCTestCase {
             let folder = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
             wait(for: [folder], timeout: 5)
         }
+    }
+
+    func testFilteredDeletionRequiresReviewAndCanKeepVisibleItems() throws {
+        let app = launch()
+        choose("Select", for: "Empty", in: app)
+        row("Example.swift", in: app).tap()
+        let search = app.searchFields.firstMatch
+        search.tap(); search.typeText("Example.swift\n")
+        let review = app.buttons["review-selection"]
+        expectation(for: NSPredicate(format: "label CONTAINS '1 hidden'"), evaluatedWith: review)
+        waitForExpectations(timeout: 10)
+        app.buttons["selection-delete"].tap()
+        let keep = app.buttons["Keep Only Visible Items"]
+        XCTAssertTrue(keep.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.alerts["Delete 2 Items?"].exists)
+        keep.tap()
+        XCTAssertTrue(app.staticTexts["1 Selected"].waitForExistence(timeout: 5))
+        app.buttons["selection-delete"].tap()
+        XCTAssertTrue(app.alerts["Delete “Example.swift”?"].waitForExistence(timeout: 5))
+        app.alerts.buttons["Cancel"].firstMatch.tap()
+    }
+
+    func testBatchCopyReviewsBothConflictsAndKeepsBothOriginals() throws {
+        let app = launch()
+        row("Reports", in: app).tap()
+        choose("Select", for: "Linked notes.md", in: app)
+        row("Weekly review.md", in: app).tap()
+        app.buttons["review-selection"].tap()
+        let copy = app.buttons["Copy Selected to Server… (2)"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription); copy.tap()
+        let server = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Studio Server · Demo, demo.invalid")).firstMatch
+        XCTAssertTrue(server.waitForExistence(timeout: 10), app.debugDescription); server.tap()
+        let here = app.buttons["copy-here"]
+        XCTAssertTrue(here.waitForExistence(timeout: 15), app.debugDescription); here.tap()
+        let both = app.buttons["Keep Both"]
+        XCTAssertTrue(both.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["2 of these files are already in this folder"].exists, app.debugDescription)
+        both.tap()
+        XCTAssertTrue(app.navigationBars["Reports"].waitForExistence(timeout: 10))
+        if app.buttons["selection-done"].exists { app.buttons["selection-done"].tap() }
+        app.buttons["Folder actions"].tap()
+        app.buttons["Downloads"].tap()
+        app.buttons["Uploads & Copies"].tap()
+        for name in ["Linked notes 2.md", "Weekly review 2.md"] {
+            let file = app.staticTexts[name].firstMatch
+            XCTAssertTrue(file.waitForExistence(timeout: 20), app.debugDescription)
+            file.press(forDuration: 1)
+            app.buttons["Remove"].firstMatch.tap()
+        }
+    }
+
+    func testBatchDownloadsKeepTheFolderAndExcludeDirectories() throws {
+        let app = launch()
+        let list = app.collectionViews["download-items"]
+        let names = ["Example.swift", "Binary.txt"]
+        func showDownloads() {
+            app.buttons["Folder actions"].tap()
+            app.buttons["Downloads"].tap()
+            XCTAssertTrue(list.waitForExistence(timeout: 10), app.debugDescription)
+        }
+        // The demo queue persists across launches. Count only new rows in the
+        // sheet. The underlying Projects folder also contains all three names.
+        showDownloads()
+        let counts = names.map { list.staticTexts.matching(identifier: $0).count }
+        let saves = list.buttons.matching(identifier: "Save to Files")
+        let existing = saves.count
+        app.navigationBars["Downloads"].buttons["Done"].tap()
+        XCTAssertTrue(list.waitForNonExistence(timeout: 5))
+        choose("Select", for: "Empty", in: app)
+        row("Binary.txt", in: app).tap()
+        row("Example.swift", in: app).tap()
+        XCTAssertTrue(app.staticTexts["3 Selected"].waitForExistence(timeout: 5))
+        app.buttons["review-selection"].tap()
+        let download = app.buttons["Download Selected (2)"]
+        XCTAssertTrue(download.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["Copy Selected to Server… (2)"].exists)
+        XCTAssertTrue(app.staticTexts["Move or delete only"].exists)
+        download.tap()
+        XCTAssertTrue(app.buttons["selection-done"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(row("Example.swift", in: app).isHittable)
+        showDownloads()
+        XCTAssertTrue(saves.element(boundBy: existing + 1).waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertEqual(saves.count, existing + 2)
+        XCTAssertFalse(list.staticTexts["Empty"].exists, list.debugDescription)
+        app.buttons["Uploads & Copies"].tap()
+        XCTAssertTrue(app.navigationBars["Transfers"].waitForExistence(timeout: 5))
+        app.buttons["Downloads"].tap()
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        for (name, count) in zip(names, counts) {
+            let files = list.staticTexts.matching(identifier: name)
+            XCTAssertEqual(files.count, count + 1, list.debugDescription)
+            let file = files.element(boundBy: count)
+            file.press(forDuration: 1)
+            app.buttons["Remove"].firstMatch.tap()
+            XCTAssertTrue(file.waitForNonExistence(timeout: 5))
+        }
+    }
+
+    func testQuickOpenReturnFindsACachedFileAndPathsRequireAServer() throws {
+        let app = launch()
+        let field = app.textFields["File name or absolute path"]
+        app.typeKey("p", modifierFlags: .command)
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap(); field.typeText("Example.swi\n")
+        XCTAssertTrue(app.navigationBars["Example.swift"].waitForExistence(timeout: 10), app.debugDescription)
+        let source = app.textViews["Bounded source text"]
+        XCTAssertTrue(source.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue((source.value as? String ?? "").contains("let fileLimit = 2_097_152"))
+
+        app.typeKey("p", modifierFlags: .command)
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap(); field.typeText("/Projects/Reports/2026/Quarterly review.md\n")
+        let open = app.buttons["Open Path"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCTAssertFalse(open.isEnabled, "An absolute path has no implicit server")
+        XCTAssertFalse(app.buttons["quick-open-result"].exists)
+        let server = app.buttons.matching(NSPredicate(format: "label == %@ OR (label == %@ AND value == %@)",
+            "Server, Choose a server", "Server", "Choose a server")).firstMatch
+        XCTAssertTrue(server.waitForExistence(timeout: 5), app.debugDescription); server.tap()
+        let demo = app.buttons["Studio Server · Demo"]
+        XCTAssertTrue(demo.waitForExistence(timeout: 5), app.debugDescription); demo.tap()
+        XCTAssertTrue(open.isEnabled); open.tap()
+        XCTAssertTrue(app.navigationBars["Quarterly review.md"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(source.exists, "The new title must not retain the previous document")
+        app.buttons["Source"].tap()
+        XCTAssertTrue(source.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue((source.value as? String ?? "").hasPrefix("# A little closer to home"))
+    }
+
+    func testNewFolderIsAvailableToQuickOpen() throws {
+        let app = launch()
+        app.buttons["Folder actions"].tap()
+        app.buttons["New Folder"].tap()
+        let alert = app.alerts["New Folder"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        alert.textFields.firstMatch.typeText("Demo Archive")
+        alert.buttons["Create"].tap()
+        XCTAssertTrue(row("Demo Archive", in: app).waitForExistence(timeout: 10))
+        app.typeKey("p", modifierFlags: .command)
+        let field = app.textFields["File name or absolute path"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap(); field.typeText("Demo Arch")
+        let found = app.buttons.matching(identifier: "quick-open-result")
+            .matching(NSPredicate(format: "label BEGINSWITH 'Demo Archive'")).firstMatch
+        XCTAssertTrue(found.waitForExistence(timeout: 5))
+        found.tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.navigationBars["Demo Archive"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["This folder is empty"].waitForExistence(timeout: 5), app.debugDescription)
     }
 
     func testSelectingSeveralItemsDeletesThemTogetherAfterAsking() throws {

@@ -2,6 +2,8 @@
 
 Touch and hold a regular file in a remote folder and choose **Download**. Open **Downloads** on Home to see the queue, byte progress and results. **Save to Files** copies a completed download to the location you choose. **Cancel** stops queued or active work; **Retry** continues an interrupted or failed download from the bytes already received, or starts a cancelled one again ([resuming](#resuming-interrupted-downloads)); **Remove** deletes the app's copy and history entry.
 
+**Review & Transfer** in a folder selection queues several regular files while you keep browsing. Open **Folder actions → Downloads** to see progress or finished files. The activity picker switches between **Downloads** and **Uploads & Copies**, each with its own storage and retry actions. Adjacent successful foreground downloads can share a session when both the profile and the transport match. Each job checks its own root, version and storage budget. Cancellation, failure or the end of the queue releases the session.
+
 Confirm **Delete All** in Downloads to cancel transfers and remove every download and history entry from the app. Copies exported with Save to Files stay in their chosen locations.
 
 Downloads preserve the original bytes of every supported regular file, including formats without a preview. Symbolic links resolved by the folder listing retain their selected filename. Files outside the connection's starting folder can be downloaded too. The SFTP transport rechecks regular-file status, and the file and its folder must still resolve to exactly the canonical paths you chose, so a file or folder replaced by a symbolic link leading elsewhere is rejected. Downloads never upload or modify remote files; [uploads and copies](TRANSFERS.md) are a separate queue.

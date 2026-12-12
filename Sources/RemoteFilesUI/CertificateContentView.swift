@@ -30,7 +30,10 @@ struct RemoteCertificateView: View {
                 ContentUnavailableView {
                     Label("Couldn’t read certificate", systemImage: "doc.badge.ellipsis")
                 } description: { Text(failure ?? "You can return to the folder or try again.") }
-                actions: { Button("Try Again") { retryID += 1 }.buttonStyle(.bordered) }
+                actions: {
+                    Button("Try Again") { retryID += 1 }.buttonStyle(.bordered)
+                    OpenOfflineCopyButton(model: model, profile: profile, entry: entry)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

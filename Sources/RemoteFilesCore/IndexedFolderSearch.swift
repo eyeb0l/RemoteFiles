@@ -45,9 +45,12 @@ public extension RemoteFolderSearch {
 
     /// Searches saved text only. It intentionally makes no freshness claim and performs no remote IO.
     static func indexedContents(matching query: String, snapshot: SearchIndexSnapshot, includeHidden: Bool,
-                                options: SearchQueryOptions = .init(), maxMatches: Int = 500, root: String = "/") throws -> Update {
+                                options: SearchQueryOptions = .init(), maxMatches: Int = 500, root: String = "/",
+                                report: ((Update) -> Void)? = nil) throws -> Update {
         var update = Update()
         guard !query.isEmpty else { update.isFinished = true; return update }
+        let needle = ASCIIRejection(query, sensitive: options.caseSensitive)
+        var reported = 0
         for document in snapshot.documents {
             try Task.checkCancellation()
             let entry = document.entry
@@ -58,15 +61,89 @@ public extension RemoteFolderSearch {
                   includeHidden || !RemotePath.components(of: entry.path, under: root).contains(where: RemotePath.isHidden) else { continue }
             update.filesSearched += 1
             for segment in document.segments {
-                if let match = firstMatch(in: segment.text, query: query, entry: entry, options: options, page: segment.page) {
+                if needle?.excludes(segment.text) == true { continue }
+                if let match = firstMatch(in: segment.text, query: query, entry: entry, options: options,
+                                          page: segment.page, truncated: document.isTruncated ?? snapshot.isPartial) {
                     guard update.contentMatches.count < max(0, maxMatches) else {
                         update.stop = .matchLimit; update.isFinished = true; return update
                     }
-                    update.contentMatches.append(match); break
+                    update.contentMatches.append(match)
+                    if let report, reported == 0 || update.contentMatches.count - reported >= 24 {
+                        var part = update
+                        part.contentMatches = Array(update.contentMatches.dropFirst(reported))
+                        reported = update.contentMatches.count
+                        report(part)
+                    }
+                    break
                 }
             }
         }
         update.isFinished = true
         return update
+    }
+}
+
+public extension RemoteFolderSearch {
+    /// Only deltas are delivered to the view. The synchronous API still returns every hit.
+    static func savedResults(matching query: String, snapshot: SearchIndexSnapshot, includeHidden: Bool,
+                             options: SearchQueryOptions, root: String) -> AsyncThrowingStream<Update, Error> {
+        AsyncThrowingStream { stream in
+            let worker = Task.detached(priority: .userInitiated) {
+                do {
+                    var delivered = 0
+                    var final = try indexedContents(matching: query, snapshot: snapshot, includeHidden: includeHidden,
+                                                    options: options, root: root) { batch in
+                        delivered += batch.contentMatches.count
+                        stream.yield(batch)
+                    }
+                    try Task.checkCancellation()
+                    final.contentMatches.removeFirst(delivered)
+                    stream.yield(final); stream.finish()
+                } catch { stream.finish(throwing: error) }
+            }
+            stream.onTermination = { _ in worker.cancel() }
+        }
+    }
+}
+
+/// Exact negative filter for a single printable ASCII token. ASCII whitespace
+/// cannot match any part of the query. For each word with Unicode or control
+/// bytes ask the original matcher about that word, including the delimiters.
+/// Positive candidates always go through the full search with its real options.
+private struct ASCIIRejection {
+    let query: String, bytes: [UInt8], sensitive: Bool
+    init?(_ query: String, sensitive: Bool) {
+        guard (1...64).contains(query.utf8.count), query.utf8.allSatisfy({ (33...126).contains($0) }) else { return nil }
+        self.query = query; self.sensitive = sensitive
+        bytes = sensitive ? Array(query.utf8) : query.utf8.map { $0 | 32 }
+    }
+    func excludes(_ text: String) -> Bool {
+        var text = text
+        return text.withUTF8 { buffer in
+            let mask: UInt8 = sensitive ? 0 : 32
+            let options: String.CompareOptions = sensitive ? [] : .caseInsensitive
+            var start = 0, unknown = false, checked = 0
+            for i in 0...buffer.count {
+                let b = i == buffer.count ? 32 : buffer[i]
+                if b == 32 || b == 10 || b == 13 || b == 9 {
+                    if unknown {
+                        // A dense or unbroken non-ASCII segment is better searched directly.
+                        checked += 1
+                        guard checked <= 128, i - start <= 1024 else { return false }
+                        let word = String(decoding: buffer[max(0, start - 1)..<min(buffer.count, i + 1)], as: UTF8.self)
+                        if word.range(of: query, options: options) != nil { return false }
+                        unknown = false
+                    }
+                    start = i + 1
+                } else if !(33...126).contains(b) {
+                    unknown = true
+                } else if b | mask == bytes[0], buffer.count - i >= bytes.count {
+                    var j = 1
+                    while j < bytes.count, buffer[i + j] | mask == bytes[j] { j += 1 }
+                    if j == bytes.count { return false }
+                }
+            }
+            return true
+        }
     }
 }

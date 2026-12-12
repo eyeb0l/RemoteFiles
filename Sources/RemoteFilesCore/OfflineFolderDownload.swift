@@ -23,6 +23,7 @@ final class OfflineListingMetrics: @unchecked Sendable {
 
 struct PreparedOfflineFolder: Sendable {
     var files: [OfflinePin] = []
+    var planned: [RemoteEntry] = []
     var directories: [String] = []
     var skippedLinks = 0
     var skippedOtherEntries = 0
@@ -59,7 +60,8 @@ actor OfflineFolderDownload {
     let path: String
     let includeHidden: Bool
     let service: any RemoteFileService
-    let oldFiles: [OfflinePin]
+    let oldFiles: [RemotePathKey: OfflinePin]
+    let reuseFrom: URL?
     let fileLimit: Int
     let byteLimit: Int
     let countLimit: Int
@@ -83,16 +85,22 @@ actor OfflineFolderDownload {
     private var pendingReport: Task<Void, Never>?
 
     init(directory: URL, profile: ConnectionProfile, path: String, includeHidden: Bool, service: any RemoteFileService,
-         oldFiles: [OfflinePin], fileLimit: Int, byteLimit: Int, countLimit: Int, limits: OfflineFolderLimits,
+         oldFiles: [OfflinePin], reuseFrom: URL? = nil, fileLimit: Int, byteLimit: Int, countLimit: Int, limits: OfflineFolderLimits,
          progress: @escaping OfflineFolderProgressHandler) {
         self.directory = directory; self.profile = profile; self.path = path; self.includeHidden = includeHidden
-        self.service = service; self.oldFiles = oldFiles; self.fileLimit = fileLimit; self.byteLimit = byteLimit
+        self.service = service; self.reuseFrom = reuseFrom
+        self.oldFiles = Dictionary(oldFiles.map { (RemotePathKey($0.path), $0) }, uniquingKeysWith: { first, _ in first })
+        self.fileLimit = fileLimit; self.byteLimit = byteLimit
         self.countLimit = countLimit; self.limits = limits; self.progress = progress
     }
-    func prepare() async throws -> PreparedOfflineFolder {
+    func prepare(planning: Bool = false) async throws -> PreparedOfflineFolder {
         try Task.checkCancellation()
         guard !cancelled else { throw CancellationError() }
-        let task = Task { try await walk() }; work = task
+        let task = Task {
+            if planning { return try await transfer(batch: nil, window: 1, planning: true) }
+            return try await walk()
+        }
+        work = task
         let expired = OfflineDeadlineFlag()
         let pending = Task {
             try await SFTPRemoteFileService.detachedDeadline(seconds: limits.seconds, onTimeout: {
@@ -154,7 +162,31 @@ actor OfflineFolderDownload {
     /// file runs alone, as before, with exactly the limit it would have had and the growing window. One that grew
     /// past what it was given is saved again alone when its turn comes, and everything after it is redone, so
     /// staging never holds more than the byte limit.
-    private func transfer(batch: SnapshotTransferBatch?, window: Int) async throws -> PreparedOfflineFolder {
+    private nonisolated func reusable(_ entry: RemoteEntry) -> OfflinePin? {
+        guard let pin = oldFiles[RemotePathKey(entry.path)], entry.kind == .file, entry.link == nil,
+              let date = entry.modifiedAt, pin.remoteModifiedAt == date, entry.size == UInt64(pin.byteCount),
+              pin.matches(profile, path: entry.path) else { return nil }
+        return pin
+    }
+
+    func estimate() async throws -> OfflineUpdateEstimate {
+        let plan = try await prepare(planning: true)
+        let incoming = Set(plan.planned.map { RemotePathKey($0.path) })
+        let old = Set(oldFiles.keys)
+        let needed = plan.planned.filter { reusable($0) == nil }
+        var bytes: UInt64 = 0
+        for entry in needed {
+            guard let size = entry.size, size <= UInt64(fileLimit) else {
+                return .init(added: incoming.subtracting(old).count, removed: old.subtracting(incoming).count,
+                             downloads: needed.count, bytes: nil)
+            }
+            bytes += size
+        }
+        return .init(added: incoming.subtracting(old).count, removed: old.subtracting(incoming).count,
+                     downloads: needed.count, bytes: bytes)
+    }
+
+    private func transfer(batch: SnapshotTransferBatch?, window: Int, planning: Bool = false) async throws -> PreparedOfflineFolder {
         // The chosen folder is the boundary, wherever it is. Each listing must report exactly
         // the path requested, so a folder replaced by a symbolic link is rejected, and every
         // member must stay inside the chosen folder.
@@ -245,7 +277,9 @@ actor OfflineFolderDownload {
                         guard OfflineFileStore.validFilename(entry.name) else { result.skippedNames += 1; continue }
                         guard OfflineFolderPin.validPath(entry.path) else { throw RemoteFileError.invalidPath }
                         guard found < countLimit else { throw OfflineFileError.tooManyFiles }
-                        waiting.append(FileJob(index: found, entry: entry)); found += 1
+                        if planning { result.planned.append(entry) }
+                        else { waiting.append(FileJob(index: found, entry: entry)) }
+                        found += 1
                     }
                 }
                 listAhead()
@@ -387,6 +421,15 @@ actor OfflineFolderDownload {
         let entry = job.entry
         do {
             try Task.checkCancellation()
+            if let reuseFrom, let pin = reusable(entry), pin.byteCount <= limit {
+                let file = reuseFrom.appendingPathComponent(pin.blobID.uuidString).appendingPathComponent("original")
+                if let (count, digest) = try? OfflineFileStore.fingerprint(file, limit: limit),
+                   count == pin.byteCount, digest == pin.digest {
+                    try Task.checkCancellation()
+                    return .saved(pin)
+                }
+                try Task.checkCancellation()
+            }
             let adapter = SnapshotDownloadService(base: service, root: path, batch: batch, overlapped: overlapped)
             // A directory of its own: an exporter clears abandoned output from its directory when it starts.
             // A file fails after a minute without bytes, as a managed download does, not after three minutes in all.
@@ -409,10 +452,11 @@ actor OfflineFolderDownload {
             try FileManager.default.moveItem(at: prepared.url, to: file)
             try OfflineFileStore.protectFile(file)
             let (count, digest) = try OfflineFileStore.fingerprint(file, limit: limit)
-            let old = oldFiles.first { $0.path.utf8.elementsEqual(entry.path.utf8) }
+            let old = oldFiles[RemotePathKey(entry.path)]
             let pin = OfflinePin(id: old?.id ?? UUID(), connectionID: profile.id, connectionName: profile.name,
                 routeKey: OfflinePin.routeKey(profile), path: entry.path, filename: entry.name,
-                previewFilename: entry.name, byteCount: count, savedAt: Date(), blobID: blobID, digest: digest)
+                previewFilename: entry.name, byteCount: count, savedAt: Date(), blobID: blobID, digest: digest,
+                remoteModifiedAt: prepared.version?.size == UInt64(count) ? prepared.version?.modifiedAt : nil)
             await exporter.release(prepared.id)
             await ended(job, exporter: exporter)
             return .saved(pin)

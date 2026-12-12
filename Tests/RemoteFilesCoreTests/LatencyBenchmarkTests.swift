@@ -32,6 +32,25 @@ final class LatencyBenchmarkTests: XCTestCase {
         func service() -> SFTPRemoteFileService {
             SFTPRemoteFileService(identityStore: identity, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
         }
+        if env["REMOTEFILES_BENCHMARK_DOWNLOADS"] == "1" {
+            let browser = service()
+            addTeardownBlock { await browser.disconnect() }
+            let tree = files + "/" + UUID().uuidString
+            try FileManager.default.createDirectory(atPath: tree, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(atPath: tree) }
+            for i in 0..<20 {
+                try Data(repeating: UInt8(i), count: 8_192 + i).write(to: URL(fileURLWithPath: tree + "/\(i).bin"))
+            }
+            _ = try await browser.listDirectory(profile: profile, path: tree)
+            for run in 0..<runs {
+                for reuse in run.isMultiple(of: 2) ? [false, true] : [true, false] {
+                    let first = service(), second = reuse ? first : service()
+                    try await Self.measureDownloads(tree: tree, label: label, profile: profile, browser: browser,
+                                                    first: first, second: second)
+                }
+            }
+            return
+        }
         var lines: [String] = []
         func measure(_ name: String, _ body: () async throws -> Void) async throws {
             var samples: [Double] = []
@@ -216,6 +235,53 @@ final class LatencyBenchmarkTests: XCTestCase {
             try fill(tree, depth: 0)
         }
         print(lines.joined(separator: "\n"))
+    }
+
+    /// Alternating two transports forces each adjacent job to close its connection. Using
+    /// one lets the queue reuse it. Both cases exercise the production manager and check
+    /// every byte. The independent, warm listing measures transport time, excluding UI.
+    @MainActor private static func measureDownloads(tree: String, label: String, profile: ConnectionProfile,
+                                                    browser: SFTPRemoteFileService, first: SFTPRemoteFileService,
+                                                    second: SFTPRemoteFileService) async throws {
+        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: local) }
+        let manager = try DownloadManager(directory: local)
+        let start = ContinuousClock.now
+        var ids = [UUID]()
+        for i in 0..<20 {
+            let entry = RemoteEntry(name: "\(i).bin", path: tree + "/\(i).bin", kind: .file)
+            ids.append(try manager.enqueue(profile: profile, entry: entry, service: i.isMultiple(of: 2) ? first : second))
+        }
+        let browsing = Task {
+            var samples: [Double] = []
+            while manager.activeID != nil, !Task.isCancelled {
+                let before = ContinuousClock.now
+                let folder = try await browser.listDirectory(profile: profile, path: tree)
+                samples.append((ContinuousClock.now - before) / .milliseconds(1))
+                XCTAssertEqual(folder.entries.count, 20)
+            }
+            return samples.sorted()
+        }
+        defer { browsing.cancel() }
+        while manager.activeID != nil, ContinuousClock.now - start < .seconds(240) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let elapsed = (ContinuousClock.now - start) / .milliseconds(1)
+        guard manager.activeID == nil else {
+            await manager.interrupt(reason: "Benchmark deadline")
+            return XCTFail("The queue did not drain")
+        }
+        let samples = try await browsing.value
+        for (i, id) in ids.enumerated() {
+            XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data(repeating: UInt8(i), count: 8_192 + i))
+        }
+        var connections = await first.metrics().connections
+        if second !== first { connections += await second.metrics().connections }
+        XCTAssertEqual(connections, first === second ? 1 : 20)
+        guard !samples.isEmpty else { return XCTFail("No concurrent listings") }
+        let p95 = samples[Int(ceil(Double(samples.count) * 0.95)) - 1]
+        print(String(format: "BENCH %@ | 20 downloads | %d connections | %.0f ms | %d listings | p95 %.1f ms",
+                     label, connections, elapsed, samples.count, p95))
     }
 }
 

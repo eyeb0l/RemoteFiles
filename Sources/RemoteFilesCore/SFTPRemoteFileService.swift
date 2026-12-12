@@ -488,6 +488,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                               since: nil, requiresCanonicalRoot: true, role: .walk).0 ?? Data()
     }
 
+    public func readVersionedSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> (data: Data, version: RemoteFileVersion?) {
+        let (data, version) = try await boundedRead(profile: profile, path: path, allowedRoot: canonicalRoot, limit: limit,
+                                                    since: nil, requiresCanonicalRoot: true, requiresCanonicalFile: true, role: .walk)
+        guard let data else { throw RemoteFileError.unavailable("The file could not be read.") }
+        return (data, version)
+    }
+
     public func readFileIfChanged(profile: ConnectionProfile, path: String, allowedRoot: String?, limit: Int,
                                   since: RemoteFileVersion?) async throws -> RemoteFileRead {
         let (bytes, version) = try await boundedRead(profile: profile, path: path, allowedRoot: allowedRoot, limit: limit, since: since)
@@ -497,7 +504,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// Returns nil bytes only when `since` matches the current file. Root confinement is
     /// checked before that comparison, so an unchanged answer never skips the boundary.
     private func boundedRead(profile: ConnectionProfile, path: String, allowedRoot: String?, limit: Int,
-                             since: RemoteFileVersion?, requiresCanonicalRoot: Bool = false, role: SFTPChannelRole = .foreground) async throws -> (Data?, RemoteFileVersion?) {
+                             since: RemoteFileVersion?, requiresCanonicalRoot: Bool = false, requiresCanonicalFile: Bool = false,
+                             role: SFTPChannelRole = .foreground) async throws -> (Data?, RemoteFileVersion?) {
         guard limit >= 0, limit < Int.max else { throw RemoteFileError.tooLarge(max(0, limit)) }
         let started = Date()
         let session = try await session(for: profile)
@@ -515,6 +523,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 let root = try await rootPath.get()
                 if requiresCanonicalRoot, !root.utf8.elementsEqual(allowedRoot.utf8) { throw RemoteDocumentLinkError.outsideConnection }
                 target = try await targetPath.get()
+                if requiresCanonicalFile, !target.utf8.elementsEqual(path.utf8) { throw RemoteDocumentLinkError.outsideConnection }
                 guard RemoteResourcePath.contains(target, in: root) else { throw RemoteDocumentLinkError.outsideConnection }
                 canonicalRoot = root
             } else {
@@ -556,6 +565,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     try await file.read(from: offset, length: amount)
                 }
                 attributes = try await handleAttributes.get()
+                if requiresCanonicalFile, Self.entry(name: RemotePath.name(of: target), path: target, attributes: attributes).kind != .file {
+                    throw RemoteFileError.unsupportedFile
+                }
                 if let size = attributes.size, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
                 closes.add(file.sendClose())
                 return (bytes, RemoteFileVersion(attributes: attributes), requests)

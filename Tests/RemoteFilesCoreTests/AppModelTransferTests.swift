@@ -104,6 +104,7 @@ private actor DownloadingService: RemoteFileService {
 /// A transport that keeps a session for each server and takes uploads, recording what the window asks of it.
 private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSessionClosing, RemoteFileUploading {
     private(set) var closedHosts: [UUID] = []
+    private(set) var listed: [String] = []
     private(set) var closes = 0, disconnects = 0
     private(set) var uploads: [(profile: ConnectionProfile, request: UploadRequest)] = []
     private(set) var waiting: [String] = []
@@ -115,7 +116,15 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     func closeSession(of connectionID: UUID) async { closedHosts.append(connectionID) }
     func closeSessionPreservingUnlockedIdentities() async { closes += 1 }
     func disconnect() async { disconnects += 1 }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { .init(path: path, entries: []) }
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
+        listed.append(path)
+        guard isHeld(path) else { return .init(path: path, entries: []) }
+        waiting.append(path)
+        while isHeld(path) { try await Task.sleep(for: .milliseconds(5)) }
+        return .init(path: path, entries: ["keep.txt", "other.txt"].map {
+            RemoteEntry(name: $0, path: path + "/" + $0, kind: .file)
+        })
+    }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { Data() }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
         .init(name: RemotePath.name(of: path), path: path, kind: .directory)
@@ -152,6 +161,138 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         await model.persist()
         return model
     }
+    func testRemovingAnIndexInAnotherWindowClearsSavedContentsWithoutALiveWalk() async throws {
+        let directory = libraryDirectory(), service = HostService(), profile = first
+        let model = try await makeModel(service, directory: directory)
+        let other = try await makeModel(HostService(), directory: directory)
+        let root = "/srv"
+        let store = await model.searchIndexStore()
+        let document = SearchIndexDocument(entry: .init(name: "notes.txt", path: "/srv/notes.txt", kind: .file),
+                                            segments: [.init(text: "saved only")])
+        let index = SearchIndexSnapshot(documents: [document], includeHidden: false, extraction: .init(), isPartial: false)
+        try await store.save(index, profile: profile, root: root)
+        model.routes = [.folder(profile.id, root)]
+        let window = try window(showing: UIHostingController(rootView: NavigationStack {
+            FolderView(model: model, profile: profile, requestedPath: root)
+        }))
+        try await wait(for: "the folder search bar", within: Self.hostedView) {
+            model.cachedListing(profile.id, path: root) != nil && !self.views(UISearchBar.self, in: window).isEmpty
+        }
+        let bar = try XCTUnwrap(views(UISearchBar.self, in: window).first)
+        bar.searchTextField.becomeFirstResponder()
+        try await wait(for: "the Contents scope") { bar.scopeButtonTitles?.contains("Contents") == true }
+        let indexOfContents = try XCTUnwrap(bar.scopeButtonTitles?.firstIndex(of: "Contents"))
+        bar.selectedScopeButtonIndex = indexOfContents
+        bar.delegate?.searchBar?(bar, selectedScopeButtonIndexDidChange: indexOfContents)
+        func enter(_ query: String) {
+            bar.text = query
+            bar.delegate?.searchBar?(bar, textDidChange: query)
+        }
+        func shows(_ count: Int) -> Bool {
+            views(UICollectionView.self, in: window).contains { self.rows($0) == count }
+        }
+        enter("saved")
+        try await wait(for: "the summary and one saved result") { shows(2) }
+        try await other.searchIndexStore().remove(profile: profile, root: root)
+        try await wait(for: "the unavailable message without a result") { shows(1) && !shows(2) }
+        enter("only")
+        XCTAssertTrue(shows(1)); XCTAssertFalse(shows(2))
+        // A rebuild in that window should restore the local query, too.
+        let second = SearchIndexDocument(entry: .init(name: "new.txt", path: "/srv/new.txt", kind: .file),
+                                         segments: [.init(text: "only the new snapshot")])
+        let replacement = SearchIndexSnapshot(createdAt: index.createdAt, documents: [document, second],
+                                              includeHidden: false, extraction: .init(), isPartial: false)
+        try await other.searchIndexStore().save(replacement, profile: profile, root: root)
+        try await wait(for: "the restored query and both new snapshot results") { shows(3) }
+        let listed = await service.listed
+        XCTAssertEqual(listed, [root], "Only the initial folder should have been opened")
+        XCTAssertEqual(bar.text, "only")
+    }
+
+    private struct FolderCommandsProbe: View {
+        @FocusedValue(\.folderCommands) var commands
+        let record: (FolderCommandActions?) -> Void
+        var body: some View {
+            Color.clear.onChange(of: commands, initial: true) { _, value in record(value) }
+        }
+    }
+
+    private func heldReveal(record: @escaping (FolderCommandActions?) -> Void = { _ in }) async throws
+        -> (HostService, AppModel, UIWindow, UISearchBar) {
+        let service = HostService(), model = try await makeModel(service)
+        let profile = first
+        await service.hold("/srv")
+        let entry = RemoteEntry(name: "other.txt", path: "/srv/other.txt", kind: .file, canonicalRoot: "/srv")
+        model.routes = [.folder(profile.id, "/srv"), .file(profile.id, entry)]
+        model.reveal(profile, entry: entry)
+        let window = try window(showing: UIHostingController(rootView: NavigationStack {
+            FolderView(model: model, profile: profile, requestedPath: "/srv")
+        }.background { FolderCommandsProbe(record: record) }))
+        try await wait(for: "the first uncached request", within: Self.hostedView) { await service.waiting.contains("/srv") }
+        try await wait(for: "the folder search bar", within: Self.hostedView) {
+            !self.views(UISearchBar.self, in: window).isEmpty
+        }
+        let bar = try XCTUnwrap(views(UISearchBar.self, in: window).first)
+        XCTAssertNil(model.revealRequest, "The pending reveal belongs to this folder before its rows arrive")
+        return (service, model, window, bar)
+    }
+
+    func testTypingWhileShowInFolderWaitsForAListingKeepsTheNewFilter() async throws {
+        let (service, model, window, bar) = try await heldReveal()
+        let profile = first
+        bar.text = "keep"
+        bar.delegate?.searchBar?(bar, textDidChange: "keep")
+        await service.release("/srv")
+        try await wait(for: "the filtered remote listing", within: Self.hostedView) {
+            model.cachedListing(profile.id, path: "/srv") != nil &&
+                self.views(UICollectionView.self, in: window).contains { self.rows($0) == 1 }
+        }
+        XCTAssertEqual(bar.text, "keep")
+    }
+
+    func testUneditedShowInFolderSelectsTheRequestedRowAfterTheListingArrives() async throws {
+        var commands: FolderCommandActions?
+        let (service, model, window, _) = try await heldReveal { commands = $0 }
+        await service.release("/srv")
+        try await wait(for: "the revealed row to accept Return", within: Self.hostedView) {
+            commands?.openSelection != nil && self.views(UICollectionView.self, in: window).contains { self.rows($0) == 2 }
+        }
+        try XCTUnwrap(commands?.openSelection)()
+        XCTAssertEqual(model.routes.last, .file(first.id, .init(name: "other.txt", path: "/srv/other.txt", kind: .file)))
+    }
+
+    func testClearingANewFilterDoesNotReselectThePendingReveal() async throws {
+        var commands: FolderCommandActions?
+        let (service, model, window, bar) = try await heldReveal { commands = $0 }
+        for value in ["keep", ""] {
+            bar.text = value
+            bar.delegate?.searchBar?(bar, textDidChange: value)
+        }
+        await service.release("/srv")
+        try await wait(for: "both rows and the folder’s keyboard commands", within: Self.hostedView) {
+            commands?.moveSelection != nil && self.views(UICollectionView.self, in: window).contains { self.rows($0) == 2 }
+        }
+        XCTAssertEqual(bar.text, "")
+        XCTAssertNil(commands?.openSelection, "Clearing a new filter must not select either row")
+        try XCTUnwrap(commands?.moveSelection)(1)
+        try await wait(for: "a selection after pressing Down") { commands?.openSelection != nil }
+        try XCTUnwrap(commands?.openSelection)()
+        XCTAssertEqual(model.routes.last, .file(first.id, .init(name: "keep.txt", path: "/srv/keep.txt", kind: .file)))
+    }
+
+    func testRevealRequestIsConsumedByTheRightFolderEvenIfTheFileHasDisappeared() async throws {
+        let model = try await makeModel(HostService())
+        let entry = RemoteEntry(name: "gone.txt", path: "/srv/gone.txt", kind: .file, canonicalRoot: "/srv")
+        model.routes = [.folder(first.id, "/srv"), .file(first.id, entry)]
+        model.reveal(first, entry: entry)
+        XCTAssertEqual(model.routes, [.folder(first.id, "/srv")])
+        XCTAssertNil(model.takeRevealRequest(on: second.id, directory: "/srv"))
+        XCTAssertNil(model.takeRevealRequest(on: first.id, directory: "/"))
+        XCTAssertEqual(model.takeRevealRequest(on: first.id, directory: "/srv"), RemotePathKey(entry.path))
+        XCTAssertNil(model.takeRevealRequest(on: first.id, directory: "/srv"),
+                     "A later filter revision must not start the reveal again, even if no row matched")
+    }
+
     private func connect(_ model: AppModel, _ profile: ConnectionProfile) {
         model.noteForegroundConnection(profile.id)
         model.connectionStates[profile.id] = "Connected"
@@ -205,6 +346,11 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         // A favourite or recent file goes where it says, whatever was left on that server.
         model.openFromLibrary(.folder(first.id, "/srv/releases"))
         XCTAssertEqual(model.routes, [.folder(first.id, "/srv/releases")])
+        // Quick Open explicitly chooses a path, even when it is a parked server's starting directory.
+        model.quickOpen(.folder(second.id, second.startingDirectory))
+        XCTAssertEqual(model.routes, [.folder(second.id, "/data")])
+        model.quickOpen(.folder(second.id, "/data/new"))
+        XCTAssertEqual(model.routes, [.folder(second.id, "/data"), .folder(second.id, "/data/new")])
         closed = await service.closedHosts
         XCTAssertEqual(closed, [])
     }
@@ -297,6 +443,26 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(beside.folderChangeCount(first.id, path: "/srv"), 1)
         XCTAssertEqual(beside.folderChangeCount(first.id, path: "/data"), 0)
         XCTAssertEqual(beside.folderChangeCount(second.id, path: "/srv"), 0)
+    }
+
+    func testBatchCopyConflictsApplyOnlyToTheReviewedByteName() async throws {
+        let model = try AppModel(directory: libraryDirectory(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        await model.load()
+        model.metadata.connections = [first, second]
+        let names = ["café.txt", "cafe\u{301}.txt"]
+        let entries = names.map { RemoteEntry(name: $0, path: "/srv/" + $0, kind: .file) }
+        let existing = RemoteEntry(name: names[0], path: "/data/" + names[0], kind: .file)
+        let folder = FolderListing(DirectorySnapshot(path: "/data", entries: [existing]))
+        let taken = folder.copyConflicts(for: entries).map(RemotePathKey.init)
+        XCTAssertEqual(taken, [RemotePathKey(names[0])])
+        model.enqueueCopies(entries, from: first, to: second, directory: "/data", taken: Set(taken), answer: .replace)
+        let transfers = try XCTUnwrap(model.transfers)
+        XCTAssertEqual(transfers.items.map(\.conflict), [.replace, .fail])
+        XCTAssertEqual(transfers.items.map { RemotePathKey($0.filename) }, names.map(RemotePathKey.init))
+        XCTAssertNotEqual(MovePlace(path: entries[0].path), MovePlace(path: entries[1].path))
+        XCTAssertNotEqual(TransferDestinationPicker.Place(connectionID: second.id, path: names[0]),
+                          TransferDestinationPicker.Place(connectionID: second.id, path: names[1]))
+        await transfers.interrupt(reason: "Reviewed policies recorded before sending")
     }
 
     func testUploadsLeaveOutOrAnswerTakenNamesAndAFinishedOneRefreshesItsFolder() async throws {

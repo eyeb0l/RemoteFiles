@@ -92,6 +92,12 @@ public actor CoalescingFileService: RemoteFileService, ProgressiveFolderListing,
         try Task.checkCancellation()
         return bytes
     }
+    public func readVersionedSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> (data: Data, version: RemoteFileVersion?) {
+        try Task.checkCancellation()
+        let result = try await base.readVersionedSearchFile(profile: profile, path: path, canonicalRoot: canonicalRoot, limit: limit)
+        try Task.checkCancellation()
+        return result
+    }
     public func readSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> Data {
         try Task.checkCancellation()
         // Search cancellation must never cancel a foreground preview of the same file.

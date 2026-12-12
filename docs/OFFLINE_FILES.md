@@ -24,6 +24,10 @@ Open **Offline Files** from the library, even without a connection. Each copy sh
 
 ## Update or remove copies
 
+Search **Offline Files** by file name, path or server to include files inside saved folders. If a live file fails to open, **Open Offline Copy** shows the saved date and opens the verified local version explicitly.
+
+**Review Changes** lists the remote tree and estimates additions, removals and bytes to fetch. **Update Changed Files** lists again and can reuse a member with a matching byte path, size and modification time after checking its local digest. The first update of an older snapshot reads members with missing metadata. A same-size rewrite with the same timestamp can be missed. **Full Update** and the existing **Update Offline Folder** read every file. The previous snapshot remains available until the new manifest is committed.
+
 Long-press a saved file (or swipe its row) to **Update Offline Copy** or **Remove Offline Copy**. Updating explicitly uses the network. It requires the saved connection to retain the same host, port, account, SSH key, starting folder and jump-host configuration; changing its display name is fine. If that route changed or was deleted, the old copy stays readable: save a new copy from the current connection. Removing a copy never deletes anything on the server. There is no automatic synchronization or background SSH transfer.
 
 ## Local previews and sharing

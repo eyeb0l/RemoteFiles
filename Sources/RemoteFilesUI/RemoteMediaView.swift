@@ -111,6 +111,7 @@ struct RemoteMediaView: View {
                         Text(previewFailure ?? "The preview is unavailable.")
                     } actions: {
                         Button("Tap to retry") { retryID += 1 }.buttonStyle(.bordered)
+                        OpenOfflineCopyButton(model: model, profile: profile, entry: entry)
                     }
                 }
             }
