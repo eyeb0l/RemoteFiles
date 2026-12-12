@@ -64,6 +64,19 @@ markers the tests printed, what the lab did). Nothing goes to `/private/tmp`, wh
 `contrast`) runs the selection once per appearance, each from the same neutral settings. The lab reads the
 settings back from the device and stops if it did not take them; `summary.json` records them. `--env KEY=VALUE` adds runner settings.
 
+### Auto-Lock
+
+`test` keeps the screen awake while RF Lab, its hosted test app or the accessibility fixture is active.
+It uses the app's idle timer and leaves the device's Auto-Lock setting alone. The app restores its previous
+timer state when it loses focus and reapplies the override when it becomes active again. At teardown the lab
+signals any surviving app to stop. If the Mac disconnects, the override expires after `--timeout-minutes`
+from app launch, including time asleep. Normal launches, including `app launch`, keep their usual behaviour.
+The lab reserves `REMOTEFILES_DEVICE_LAB` and `REMOTEFILES_LAB_TIMEOUT` and rejects them in `--env`.
+
+Keep the device awake through startup. Auto-Lock can still take effect between launches, on the Home Screen
+or in another app. For a test that deliberately waits there longer than the device's Auto-Lock interval,
+extend the interval manually for that session and restore it afterwards.
+
 ### Test output the lab acts on
 
 While a run holds the fixture, the lab reads the tests' output as it streams: a `REMOTEFILES_PUBLIC_KEY=` line
@@ -101,8 +114,8 @@ without that line means the process was killed outright.
 
 - Pairing a device with this Mac (a cable and Trust, then "Connect via network"), Developer Mode, and signing in
   to Tailscale on it.
-- Unlocking the device and keeping it unlocked: set Auto-Lock to Never for the session. The lab waits for an
-  unlocked device instead of failing, and says so when it locks mid-run.
+- Unlocking the device before testing. The lab waits for an unlocked device and warns if it locks mid-run
+  (see [Auto-Lock](#auto-lock)).
 - `sudo DevToolsSecurity -enable` once on the Mac, for `drive` only.
 - The passcode for "Enable UI Automation" before UI tests. iOS asks on a new bundle ID and again later: on
   7 December 2026 it asked a second time about an hour and a half after the first, with the same lab app. The lab

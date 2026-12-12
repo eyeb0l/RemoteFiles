@@ -51,6 +51,7 @@ LOGS = Path(os.environ.get("REMOTEFILES_LAB_LOGS", Path.home() / "Library/Logs/R
 PRODUCTION_BUNDLE = "dev.iris.RemoteFiles"
 LAB_BUNDLE = "dev.iris.RemoteFilesLab"
 LAB_NAME = "RF Lab"
+IDLE_TIMER_KEYS = ("REMOTEFILES_DEVICE_LAB", "REMOTEFILES_LAB_TIMEOUT")
 AGENT_DEVICE_RUNNER = "dev.iris.devicelab.runner"
 TEAM = "359794K46A"
 TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
@@ -119,8 +120,7 @@ def stream(command, log, timeout, on_line=None, cwd=None, env=None):
     has not gone STOP_GRACE seconds later, whether or not its output has closed."""
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w") as out:
-        process = subprocess.Popen(command, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, start_new_session=True, bufsize=1)
+        process = None
         def signal_group(number):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, number)
@@ -132,8 +132,11 @@ def stream(command, log, timeout, on_line=None, cwd=None, env=None):
             killer.start()
         timer = threading.Timer(timeout, stop)
         timer.daemon = True
-        timer.start()
         try:
+            with interrupts_deferred(signal.SIGINT, signal.SIGTERM):
+                process = subprocess.Popen(command, cwd=cwd, env=env, text=True, stdout=subprocess.PIPE,
+                                           stderr=subprocess.STDOUT, start_new_session=True, bufsize=1)
+            timer.start()
             for line in process.stdout:
                 out.write(line)
                 out.flush()
@@ -143,9 +146,10 @@ def stream(command, log, timeout, on_line=None, cwd=None, env=None):
         finally:
             timer.cancel()
             killer.cancel()
-            if process.poll() is None:
+            if process is not None and process.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
 
 
 # MARK: - devicectl
@@ -225,7 +229,7 @@ def readiness(device):
         problems.append((f"Developer Mode is {device['developer_mode']}. HUMAN: Settings > Privacy & Security > Developer Mode.", True))
     try:
         if lock_state(device).get("passcodeRequired"):  # also reopens an idle tunnel
-            problems.append((f"{device['name']} is locked. HUMAN: unlock it and leave it unlocked (Auto-Lock: Never helps).", True))
+            problems.append((f"{device['name']} is locked. HUMAN: unlock it and keep it awake until the test app opens.", True))
     except LabError as error:
         problems.append((str(error), False))
     return problems
@@ -739,7 +743,7 @@ def start_fixture(server, args):
     def started(name, command, log, environment=None):
         # Kept as soon as it exists, so a failed or interrupted start stops it; recorded with its start time, without
         # which `server stop` could never tell it from a process that reused its PID.
-        with interrupts_deferred():
+        with interrupts_deferred(signal.SIGINT):
             children.append(spawn(command, log, environment))
         pid = children[-1].pid
         state["pids"][name], state["starts"][name] = pid, process_start(pid)
@@ -793,14 +797,19 @@ def discard(path):
 
 
 @contextlib.contextmanager
-def interrupts_deferred():
-    """Hold Ctrl-C until the block ends, so a child is never started without the lab keeping its handle."""
+def interrupts_deferred(*signals):
+    """Finish taking ownership of a child or releasing device state before unwinding."""
     received = []
-    previous = signal.signal(signal.SIGINT, lambda number, frame: received.append(number))
+    previous = {}
     try:
+        for s in signals:
+            previous[s] = signal.signal(s, lambda number, frame: received.append(number))
         yield
     finally:
-        signal.signal(signal.SIGINT, previous)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        if signal.SIGTERM in received:
+            raise SystemExit(128 + signal.SIGTERM)
         if received:
             raise KeyboardInterrupt
 
@@ -1182,6 +1191,21 @@ def lab_rewrites(source, bundle, stamp):
     return changed
 
 
+def add_lab_idle_timer(source):
+    """Compile the same helper into all three foreground apps, only in the build snapshot."""
+    helper = (source / "Tests/DeviceLab/DeviceLabIdleTimer.swift").read_text()
+    entries = ["App/RemoteFilesApp.swift", "App/RemoteFilesTestHost.swift",
+               "Tests/VoiceOverFixtures/RemoteFilesAccessibilityApp.swift"]
+    for entry in entries:
+        path = source / entry
+        text = path.read_text()
+        if text.count(": App {") != 1:
+            raise LabError(f"Cannot attach the device lab idle timer to {entry}; check its App declaration.")
+        text = text.replace(": App {", ": App {\n    private let labIdleTimer = DeviceLabIdleTimer.shared")
+        path.write_text(text + "\n" + helper)
+    return entries
+
+
 def build(args):
     device = resolve_device(args.device) if args.device else None
     identity = source_identity()
@@ -1204,6 +1228,7 @@ def build(args):
         run([modern_python(), "-B", "scripts/generate-project.py"], cwd=source)
         stamp = int(time.time())
         changed = lab_rewrites(source, bundle, stamp)
+        changed.extend(add_lab_idle_timer(source))
         destination = f"id={device['udid']}" if device else "generic/platform=iOS"
         command = ["xcodebuild", "build-for-testing", "-project", "RemoteFiles.xcodeproj", "-scheme", args.scheme,
                    "-configuration", args.configuration, "-destination", destination, "-derivedDataPath", str(derived),
@@ -1619,8 +1644,12 @@ def configured_xctestrun(xctestrun, environment, label):
             targets += configuration.get("TestTargets", [])
     else:
         targets = [value for key, value in plan.items() if not key.startswith("__") and isinstance(value, dict)]
+    # The UI runner is not the foreground app. Never forward fixture keys or arbitrary --env values.
+    idle_settings = {key: environment[key] for key in IDLE_TIMER_KEYS if key in environment}
     for target in targets:
         target.setdefault("EnvironmentVariables", {}).update(environment)  # the runner's; UI tests read theirs there
+        if target.get("IsUITestBundle") and idle_settings:
+            target.setdefault("UITargetAppEnvironmentVariables", {}).update(idle_settings)
     copy = source.with_name(f".lab-{os.getpid()}-{re.sub(r'[^A-Za-z0-9-]+', '-', label)}.xctestrun")
     with contextlib.suppress(FileNotFoundError):
         copy.unlink()  # left by an earlier process with this PID
@@ -1656,6 +1685,10 @@ def selection(args):
 
 
 def test(args):
+    def terminate(number, frame):
+        # Unwind stream's process group and the device cleanup on cancellation.
+        raise SystemExit(128 + number)
+
     device = resolve_device(args.device)
     targets, channel, transfers, fixture = selection(args)
     with contextlib.ExitStack() as locks:
@@ -1664,10 +1697,12 @@ def test(args):
         if fixture:
             locks.enter_context(exclusive("fixture", wait=args.wait_lock))
         locks.enter_context(exclusive(f"device-{device['udid']}", wait=args.wait_lock))
-        return run_tests(args, device, targets, channel, transfers, fixture)
+        previous = signal.signal(signal.SIGTERM, terminate)
+        locks.callback(signal.signal, signal.SIGTERM, previous)
+        return run_tests(args, device, targets, channel, transfers, fixture, locks)
 
 
-def run_tests(args, device, targets, channel, transfers, fixture):
+def run_tests(args, device, targets, channel, transfers, fixture, locks):
     manifest, fresh = lab_manifest(args.allow_stale)
     xctestrun = manifest.get("xctestrun")
     if not xctestrun or not Path(xctestrun).exists():
@@ -1680,6 +1715,7 @@ def run_tests(args, device, targets, channel, transfers, fixture):
     for item in args.env:
         key, _, value = item.partition("=")
         environment[key] = value
+    environment["REMOTEFILES_LAB_TIMEOUT"] = str(args.timeout_minutes * 60)
     evidence = evidence_dir("test-" + "-".join(args.suite or ["only"]))
     looks = args.look or [None]
     summary = {"device": {k: device[k] for k in ("name", "model", "os", "build", "udid")}, "build": manifest, "fresh_build": fresh,
@@ -1687,7 +1723,25 @@ def run_tests(args, device, targets, channel, transfers, fixture):
                "started": datetime.datetime.now().isoformat(timespec="seconds")}
     started = datetime.datetime.now()
     status, completed, problems = 0, False, []
+    release_pending = False
     transfer_port = state["port"] if transfers else None
+
+    def cleanup(name, step):
+        try:
+            return step()
+        except Exception as error:
+            problems.append(f"{name}: {error}")
+            print(f"device-lab: {name} failed: {error}", flush=True)
+
+    def release_idle_timer():
+        nonlocal release_pending
+        if release_pending:
+            release_pending = False
+            cleanup("releasing the idle timer", lambda: devicectl(
+                "device", "notification", "post", "--device", device["udid"], "--name", "dev.iris.devicelab.testsEnded"))
+
+    # Keep a fallback under the device lock in case a signal interrupts entry to finally itself.
+    locks.callback(release_idle_timer)
     try:
         device = wait_ready(device, args.wait)
         for look in looks:
@@ -1720,6 +1774,7 @@ def run_tests(args, device, targets, channel, transfers, fixture):
                 begun = time.monotonic()
                 try:
                     for attempt in (1, 2):
+                        release_pending = True
                         code, timed_out = stream(command, evidence / f"{label}.log", args.timeout_minutes * 60, on_line=hooks)
                         text = (evidence / f"{label}.log").read_text(errors="replace")
                         if AUTOMATION_PROMPT not in text or attempt == 2:
@@ -1761,29 +1816,29 @@ def run_tests(args, device, targets, channel, transfers, fixture):
         problems.append(f"run: {error}")
         raise
     finally:
-        # Each step runs whatever happened before it, and the evidence says if any of them failed.
-        def attempt(name, step):
-            try:
-                return step()
-            except Exception as error:
-                problems.append(f"{name}: {error}")
-                print(f"device-lab: {name} failed: {error}", flush=True)
-        if args.look:
-            attempt("restoring settings", lambda: restore_look(device))
-        for port in faulted:
-            # A test that ended early may have left its fault in place.
-            attempt(f"clearing faults on {port}", lambda port=port: proxy(f"{port} clear"))
-        summary["crash_reports"] = None if args.no_crash_reports else attempt(
-            "collecting crash reports", lambda: crash_reports(device, started, evidence / "crashes"))
-        if summary["crash_reports"]:
-            print("Crash reports: " + ", ".join(summary["crash_reports"]))
-        if not completed or problems or summary["crash_reports"]:
-            status = 1
-        summary["problems"] = problems
-        summary["finished"] = datetime.datetime.now().isoformat(timespec="seconds")
-        summary["status"] = "passed" if status == 0 else "failed"
-        (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
-        print(f"Evidence: {evidence}")
+        # Even a cancellation while installing the handlers must run teardown. The stack
+        # delivers deferred signals before dropping the device lock.
+        try:
+            locks.enter_context(interrupts_deferred(signal.SIGINT, signal.SIGTERM))
+        finally:
+            # Each step runs whatever happened before it, and the evidence says if any of them failed.
+            release_idle_timer()
+            if args.look:
+                cleanup("restoring settings", lambda: restore_look(device))
+            for port in faulted:
+                # A test that ended early may have left its fault in place.
+                cleanup(f"clearing faults on {port}", lambda port=port: proxy(f"{port} clear"))
+            summary["crash_reports"] = None if args.no_crash_reports else cleanup(
+                "collecting crash reports", lambda: crash_reports(device, started, evidence / "crashes"))
+            if summary["crash_reports"]:
+                print("Crash reports: " + ", ".join(summary["crash_reports"]))
+            if not completed or problems or summary["crash_reports"]:
+                status = 1
+            summary["problems"] = problems
+            summary["finished"] = datetime.datetime.now().isoformat(timespec="seconds")
+            summary["status"] = "passed" if status == 0 else "failed"
+            (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
+            print(f"Evidence: {evidence}")
     return status
 
 
@@ -1906,6 +1961,11 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
+        if args.command in ("app", "test"):
+            for item in args.env:
+                key = item.partition("=")[0]
+                if key in IDLE_TIMER_KEYS:
+                    raise LabError(f"{key} is reserved for device lab tests.")
         return args.func(args)
     except LabError as error:
         print(f"device-lab: {error}", file=sys.stderr)
