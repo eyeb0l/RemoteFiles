@@ -1,0 +1,31 @@
+project:
+  id: 9734879e-c646-43c8-99db-e49e31098463
+session:
+  idle_timeout_seconds: 300
+build:
+  framework: ios
+  profiles:
+    preview:
+      ios:
+        app_id: 3c57b025-f6c9-483d-87f5-8905585e4ee3
+        image: ios-macos-26-xcode-27.1
+        build_commands:
+          - >-
+            xcodebuild -quiet -project RemoteFiles.xcodeproj -scheme RemoteFiles
+            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator'
+            -derivedDataPath DerivedData-Revyl -onlyUsePackageVersionsFromResolvedFile
+            -jobs 4 ARCHS=arm64 CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- build
+        output_path: DerivedData-Revyl/Build/Products/Debug-iphonesimulator/RemoteFiles.app
+pr_review:
+  enabled: false
+  review_triggers:
+    drafts: false
+  build:
+    kind: revyl
+    profile: preview
+  proof_of_changes:
+    enabled: true
+    harness:
+      kind: revyl
+  strict_ci_check:
+    build: true

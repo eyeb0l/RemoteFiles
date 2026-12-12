@@ -32,7 +32,7 @@ You'll need a reachable SSH server with SFTP enabled, an account that can read t
 
 The [connection guide](docs/CONNECTIONS.md) covers setup, key installation and troubleshooting. A [jump host](docs/JUMP_HOSTS.md) is supported when your server is reached through a bastion.
 
-For command-line builds, signing and tests, see [build and test](docs/DEVELOPMENT.md).
+To try the demo on a [Revyl cloud simulator](docs/DEVELOPMENT.md#revyl-cloud-simulator), run `scripts/revyl.py` on a Mac with Xcode and the Revyl CLI. For command-line builds, signing and tests, see [build and test](docs/DEVELOPMENT.md).
 
 ## Using RemoteFiles
 
