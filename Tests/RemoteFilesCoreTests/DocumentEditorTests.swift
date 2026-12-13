@@ -295,35 +295,50 @@ private struct SnapshotReadFixture: RemoteFileService {
     }
 
     /// Typing into the largest file the app opens stays well inside a frame per key: the work per
-    /// keystroke must not grow with the document.
+    /// keystroke must not grow with the document, so it is typed in turn with a file an eighth the size.
     func testTypingInALargeDocumentIsNotSlowedByItsSize() throws {
         let line = "The quick brown fox jumps over the lazy dog, again and again.\n"
         let large = String(repeating: line, count: DocumentPolicy.previewByteLimit / line.utf8.count)
         XCTAssertGreaterThan(large.utf8.count, DocumentPolicy.previewByteLimit - line.utf8.count)
-        let clock = ContinuousClock()
+        // Opened three times, so that one reading by the clock isn't left to how busy the runner was then.
+        var opening = Timings()
         var result: (session: DocumentEditorSession, view: EditorTextView, coordinator: EditorTextArea.Coordinator)!
-        let opening = try clock.measure { result = try editor(large, filename: "big.txt") }
-        let view = try XCTUnwrap(result?.view), session = try XCTUnwrap(result?.session)
-        view.selectedRange = NSRange(location: (large as NSString).length / 2, length: 0)
-        let keys = 200
-        let typing = clock.measure {
-            for index in 0..<keys {
-                view.insertText(index % 10 == 9 ? "\n" : "x")
-                view.layoutIfNeeded()
+        for _ in 0..<3 { result = try opening.measure { try editor(large, filename: "big.txt") } }
+        let small = try editor(String(repeating: line, count: DocumentPolicy.previewByteLimit / 8 / line.utf8.count), filename: "small.txt")
+        let files = [small, try XCTUnwrap(result)]
+        // Letters and line breaks are timed apart, so that the many letters can't hide a slow line break.
+        let keys = [(name: "a letter", text: "x"), (name: "a line break", text: "\n")]
+        var typing = keys.map { _ in [Timings(), Timings()] }
+        let compared = files.map(\.session.charactersCompared)
+        for file in files { file.view.selectedRange = NSRange(location: file.session.length / 2, length: 0) }
+        for index in 0..<200 {
+            let key = index % 10 == 9 ? 1 : 0
+            for (which, file) in files.enumerated() {
+                typing[key][which].measure {
+                    file.view.insertText(keys[key].text)
+                    file.view.layoutIfNeeded()
+                }
             }
         }
-        XCTAssertTrue(session.isDirty)
-        let perKey = typing / keys
-        print("EDITOR-BENCH open 2 MiB: \(opening), per key: \(perKey)")
-        XCTAssertLessThan(opening, .seconds(2))
-        XCTAssertLessThan(perKey, .milliseconds(16), "a keystroke took \(perKey) in a \(large.utf8.count)-byte document")
+        for (file, before) in zip(files, compared) {
+            XCTAssertTrue(file.session.isDirty)
+            XCTAssertEqual(file.session.charactersCompared, before, "every keystroke changed the length, which says the text differs without reading it")
+        }
+        print("EDITOR-BENCH open 2 MiB: \(opening)")
+        opening.assertWithin(.seconds(2), "opening \(large.utf8.count) bytes")
+        for (key, timings) in zip(keys, typing) {
+            print("EDITOR-BENCH \(key.name) in 256 KiB: \(timings[0]); in 2 MiB: \(timings[1])")
+            timings[1].assertWithin(.milliseconds(16), "typing \(key.name) in a \(large.utf8.count)-byte document")
+            XCTAssertLessThan(timings[1].medianOnCPU, timings[0].medianOnCPU * 2 + .microseconds(500),
+                              "typing \(key.name) took \(timings[1].medianOnCPU) in 2 MiB against \(timings[0].medianOnCPU) in 256 KiB")
+        }
     }
 
     /// A long file of 64-character lines in an editor, with what one keystroke at a time costs it.
     @MainActor private final class LongFile {
         let session: DocumentEditorSession, view: EditorTextView, length: Int
-        /// Characters compared with the saved text, and the main thread's time on the CPU, per keystroke.
-        private(set) var compared: [Int] = [], onCPU: [Duration] = [], byTheClock: [Duration] = []
+        /// Characters compared with the saved text per keystroke, and how long each keystroke took.
+        private(set) var compared: [Int] = [], timings = Timings()
         init(session: DocumentEditorSession, view: EditorTextView, length: Int) { (self.session, self.view, self.length) = (session, view, length) }
         func replace(_ location: Int, with character: String) {
             view.selectedRange = NSRange(location: location, length: 1)
@@ -336,9 +351,7 @@ private struct SnapshotReadFixture: RemoteFileService {
             return session.charactersCompared - before
         }
         func timed(_ location: Int, with character: String) {
-            let clock = ContinuousClock.now, cpu = threadTime()
-            compared.append(comparing { replace(location, with: character) })
-            onCPU.append(threadTime() - cpu); byTheClock.append(clock.duration(to: .now))
+            compared.append(timings.measure { comparing { replace(location, with: character) } })
         }
     }
 
@@ -353,11 +366,10 @@ private struct SnapshotReadFixture: RemoteFileService {
     /// what was typed while it was on its way.
     ///
     /// Both are held to the characters they read, which must be the same in 2 MiB as in 256 KiB: a count
-    /// of work that no runner's load can change. Time is measured too, but as the main thread's time on
-    /// the CPU and the median of 40 keystrokes taken in turn with the smaller file's. A runner with a load
-    /// of several hundred keeps the thread waiting for whole scheduler slices, which the clock counts: the
-    /// slowest of 40 keystrokes by the clock failed in CI with nothing wrong, and passed a full read of the
-    /// file on every keystroke on a Mac.
+    /// of work that no runner's load can change. Time is measured too, as `Timings` explains, with the
+    /// median of 40 keystrokes on the CPU taken in turn with the smaller file's. The slowest of 40
+    /// keystrokes by the clock failed in CI with nothing wrong, and passed a full read of the file on every
+    /// keystroke on a Mac.
     func testEditsFarApartAndASaveLandingAreNotSlowedByTheDocumentsSize() throws {
         let small = try longFile(lines: 4 * 1_024), large = try longFile(lines: 32 * 1_024)
         for file in [small, large] {
@@ -381,10 +393,9 @@ private struct SnapshotReadFixture: RemoteFileService {
         // From the difference it found to the end of the file is two characters; a line is plenty.
         XCTAssertEqual(large.compared, small.compared, "what a keystroke compares must not grow with the file")
         XCTAssertLessThanOrEqual(large.compared.max() ?? .max, 64, "a keystroke compared \(large.compared.max() ?? 0) characters")
-        let typical = (small: median(small.onCPU), large: median(large.onCPU))
-        print("EDITOR-BENCH far-apart type over, median on the CPU: 256 KiB \(typical.small), 2 MiB \(typical.large); "
-              + "2 MiB by the clock, median \(median(large.byTheClock)) and slowest \(large.byTheClock.max() ?? .zero)")
-        XCTAssertLessThan(typical.large, .milliseconds(8), "typing over the end with an edit at the start behind it took \(typical.large)")
+        let typical = (small: small.timings.medianOnCPU, large: large.timings.medianOnCPU)
+        print("EDITOR-BENCH far-apart type over: 256 KiB \(small.timings); 2 MiB \(large.timings)")
+        large.timings.assertWithin(.milliseconds(8), "typing over the end with an edit at the start behind it")
         XCTAssertLessThan(typical.large, typical.small * 2 + .microseconds(500),
                           "a keystroke took \(typical.large) in 2 MiB against \(typical.small) in 256 KiB")
 
@@ -418,11 +429,12 @@ private struct SnapshotReadFixture: RemoteFileService {
         let (session, view, _) = try editor(large, filename: "big.txt")
         let end = (large as NSString).length
         view.selectedRange = NSRange(location: end, length: 0)
-        let clock = ContinuousClock(), rounds = 100
+        let rounds = 100
+        var undone = Timings(), over = Timings()
         // Back to exactly the saved text, which nothing an edit touched is left to differ from.
         var compared = session.charactersCompared
-        let undone = clock.measure {
-            for _ in 0..<rounds {
+        for _ in 0..<rounds {
+            undone.measure {
                 view.insertText("x")
                 view.deleteBackward()
             }
@@ -431,8 +443,8 @@ private struct SnapshotReadFixture: RemoteFileService {
         XCTAssertEqual(session.charactersCompared, compared, "typing a character and deleting it compares nothing")
         compared = session.charactersCompared
         view.selectedRange = NSRange(location: end - 2, length: 1)
-        let over = clock.measure {
-            for index in 0..<rounds {
+        for index in 0..<rounds {
+            over.measure {
                 view.insertText(index % 2 == 0 ? "y" : "z")
                 view.selectedRange = NSRange(location: end - 2, length: 1)
             }
@@ -440,51 +452,104 @@ private struct SnapshotReadFixture: RemoteFileService {
         XCTAssertTrue(session.isDirty)
         compared = session.charactersCompared - compared
         XCTAssertLessThanOrEqual(compared, rounds * 64, "typing over the end \(rounds) times compared \(compared) characters")
-        let perPair = undone / rounds, perReplacement = over / rounds
-        print("EDITOR-BENCH same length in 2 MiB: type and delete \(perPair), type over \(perReplacement)")
-        XCTAssertLessThan(perPair, .milliseconds(16), "typing a character and deleting it took \(perPair)")
-        XCTAssertLessThan(perReplacement, .milliseconds(16))
+        print("EDITOR-BENCH same length in 2 MiB: type and delete \(undone); type over \(over)")
+        undone.assertWithin(.milliseconds(16), "typing a character and deleting it")
+        over.assertWithin(.milliseconds(16), "typing over a character")
     }
 
-    /// Return asks for the line's indentation, which is read from the text where it is.
+    /// Return asks for the line's indentation, which is read from the text where it is: back to the line's
+    /// start and forward over its spaces, never more of the document.
     func testReturnInALargeDocumentIsNotSlowedByItsSize() throws {
         let line = "    indented: a line of configuration, as long as most are\n"
-        let large = String(repeating: line, count: DocumentPolicy.previewByteLimit / line.utf8.count)
-        let (_, view, coordinator) = try editor(large, filename: "big.yaml")
-        let lineLength = (line as NSString).length
-        var location = lineLength * 10_000 + lineLength - 1
-        let clock = ContinuousClock(), keys = 100
-        let typing = clock.measure {
-            for _ in 0..<keys {
-                let range = NSRange(location: location, length: 0)
-                view.selectedRange = range
-                XCTAssertFalse(coordinator.textView(view, shouldChangeTextIn: range, replacementText: "\n"), "the editor types the line break itself")
-                location += 5
+        // The same Returns, on the same line, taken in turn in 256 KiB and in 2 MiB.
+        let files = try [8, 1].map { try editor(String(repeating: line, count: DocumentPolicy.previewByteLimit / $0 / line.utf8.count), filename: "big.yaml") }
+        let lineLength = (line as NSString).length, start = lineLength * 4_000 + lineLength - 1
+        var location = start
+        var typing = [Timings(), Timings()], read: [[Int]] = [[], []]
+        for _ in 0..<100 {
+            let range = NSRange(location: location, length: 0)
+            for (which, (_, view, coordinator)) in files.enumerated() {
+                let before = coordinator.charactersReadForIndentation
+                let typedByTheEditor = typing[which].measure {
+                    view.selectedRange = range
+                    return !coordinator.textView(view, shouldChangeTextIn: range, replacementText: "\n")
+                }
+                XCTAssertTrue(typedByTheEditor, "the editor types the line break itself")
+                read[which].append(coordinator.charactersReadForIndentation - before)
             }
+            location += 5
         }
-        XCTAssertEqual((view.textStorage.string as NSString).substring(with: NSRange(location: lineLength * 10_000 + lineLength - 1, length: 5)), "\n    ")
-        let perKey = typing / keys
-        print("EDITOR-BENCH Return in 2 MiB: \(perKey)")
-        XCTAssertLessThan(perKey, .milliseconds(16), "Return took \(perKey)")
+        for (_, view, _) in files {
+            XCTAssertEqual((view.textStorage.string as NSString).substring(with: NSRange(location: start, length: 5)), "\n    ")
+        }
+        print("EDITOR-BENCH Return in 256 KiB: \(typing[0]); in 2 MiB: \(typing[1]); "
+              + "characters read for the indentation, first \(read[1][0]), most \(read[1].max() ?? 0)")
+        // The first Return reads its whole line back to the break before it; the rest read back over the
+        // four spaces just typed. A line and its indentation is the most any can read, however long the file.
+        XCTAssertEqual(read[1], read[0], "what Return reads must not grow with the file")
+        XCTAssertLessThanOrEqual(read[1].max() ?? .max, lineLength + 5, "Return read \(read[1].max() ?? 0) characters to find a line's indentation")
+        XCTAssertEqual(Set(read[1].dropFirst()), [9], "back over the four spaces just typed and the break, then forward over the spaces")
+        typing[1].assertWithin(.milliseconds(16), "Return")
+        XCTAssertLessThan(typing[1].medianOnCPU, typing[0].medianOnCPU * 2 + .microseconds(500),
+                          "Return took \(typing[1].medianOnCPU) in 2 MiB against \(typing[0].medianOnCPU) in 256 KiB")
     }
 
     /// The colours of a file near the most that is coloured, after a character typed at its very start:
     /// every run then begins one place later, and what is laid on must still be only what differs.
+    ///
+    /// A pass reads the colours of the whole text, a stretch of one colour at a time, so it is held to one
+    /// read for each stretch and to recolouring only the first line, the same in 7.5 KB as in 60 KB. Its
+    /// time is that of the 10 passes after a character typed at the start, each deleted again after, as
+    /// `Timings` explains: a single pass by the clock took up to 12 ms against 16 in CI with nothing wrong.
     func testRecolouringALargeFileAfterTypingAtItsStartFitsAFrame() async throws {
-        var source = ""
-        var index = 0
-        while source.utf8.count < 60_000 { source += "let value\(index) = \"text\" // note \(index)\n"; index += 1 }
-        let (_, view, coordinator) = try editor(source, filename: "a.swift")
-        let highlighter = try XCTUnwrap(coordinator.highlighter)
-        try await wait { highlighter.applications == 1 }
-        let first = highlighter.lastApply
-        XCTAssertNotEqual(view.textStorage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor, UIColor.label, "the file is coloured")
-        view.selectedRange = NSRange(location: 0, length: 0)
-        view.insertText("x")
-        try await wait { highlighter.applications == 2 }
-        let again = highlighter.lastApply
-        print("EDITOR-BENCH recolour \(source.utf8.count) bytes, \(index) lines: first \(first), after typing at the start \(again)")
-        XCTAssertLessThan(again, .milliseconds(16), "laying colours on after one keystroke took \(again)")
+        func swiftFile(bytes: Int) -> (source: String, lines: Int) {
+            var source = "", lines = 0
+            while source.utf8.count < bytes { source += "let value\(lines) = \"text\" // note \(lines)\n"; lines += 1 }
+            return (source, lines)
+        }
+        var recoloured: [[Int]] = [], timings: [Timings] = []
+        for bytes in [7_500, 60_000] {
+            let (source, lines) = swiftFile(bytes: bytes)
+            let (_, view, coordinator) = try editor(source, filename: "a.swift")
+            let highlighter = try XCTUnwrap(coordinator.highlighter)
+            try await wait { highlighter.applications == 1 }
+            let first = highlighter.lastPass
+            XCTAssertNotEqual(view.textStorage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor, UIColor.label, "the file is coloured")
+            var rounds = (recoloured: [Int](), compared: [Int](), timings: Timings())
+            for round in 0..<20 {
+                let before = (passes: highlighter.passes, applications: highlighter.applications,
+                              recoloured: highlighter.charactersRecoloured, compared: highlighter.stretchesCompared)
+                if round % 2 == 0 {
+                    view.selectedRange = NSRange(location: 0, length: 0)
+                    view.insertText("x")
+                } else {
+                    view.selectedRange = NSRange(location: 1, length: 0)
+                    view.deleteBackward()
+                }
+                // Coloured now rather than after the pause for typing, which only waits.
+                highlighter.schedule(after: .zero)
+                try await wait { highlighter.passes > before.passes }
+                // Without its pass, what the highlighter last measured belongs to another one.
+                guard highlighter.passes > before.passes else { return }
+                XCTAssertEqual(highlighter.passes, before.passes + 1)
+                XCTAssertEqual(highlighter.applications, before.applications + 1, "the first word's colour changes each time")
+                rounds.recoloured.append(highlighter.charactersRecoloured - before.recoloured)
+                rounds.compared.append(highlighter.stretchesCompared - before.compared)
+                // The pass after a deletion only puts the file back, and isn't timed: a wait in the pass after
+                // typing must not be hidden behind one that doesn't wait.
+                if round % 2 == 0 { rounds.timings.record(highlighter.lastPass) }
+            }
+            XCTAssertEqual(view.textStorage.string, source, "typed and deleted as many times")
+            print("EDITOR-BENCH recolour \(source.utf8.count) bytes, \(lines) lines: first \(first.byTheClock) by the clock; "
+                  + "after typing at the start \(rounds.timings); characters recoloured \(Set(rounds.recoloured).sorted()), "
+                  + "stretches compared \(Set(rounds.compared).sorted())")
+            // A stretch is a token, not a character: each line is six, and the first word may make one more.
+            XCTAssertLessThanOrEqual(rounds.compared.max() ?? .max, lines * 6 + 1, "a pass compared \(rounds.compared.max() ?? 0) stretches in \(lines) lines")
+            recoloured.append(rounds.recoloured); timings.append(rounds.timings)
+        }
+        XCTAssertEqual(recoloured[1], recoloured[0], "what typing at the start recolours must not grow with the file")
+        XCTAssertLessThanOrEqual(recoloured[1].max() ?? .max, 16, "typing at the start recoloured \(recoloured[1].max() ?? 0) characters")
+        timings[1].assertWithin(.milliseconds(16), "laying colours on after one keystroke")
     }
 
     func testTheKeyRowTypesWhatItShowsAndFollowsTheKindOfText() throws {
@@ -542,9 +607,38 @@ private struct SnapshotReadFixture: RemoteFileService {
     }
 }
 
-/// The calling thread's own time on a CPU. Time spent waiting for one, as on a busy runner, isn't counted.
-private func threadTime() -> Duration { .nanoseconds(Int64(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID))) }
-private func median(_ durations: [Duration]) -> Duration { durations.sorted()[durations.count / 2] }
+/// Work on the main thread, timed two ways.
+///
+/// The thread's own time on a CPU grows only with the work it does. A busy runner that keeps it waiting
+/// for a CPU adds nothing to that, but neither does a wait on a lock, I/O or another thread. The clock
+/// counts both. A starved runner holds the thread off for whole scheduler slices now and then, so it
+/// slows some samples; a blocking call holds up every one. So the median on the CPU stands for the work,
+/// and the fastest by the clock for the waits that are part of it.
+private struct Timings: CustomStringConvertible {
+    private(set) var onCPU: [Duration] = [], byTheClock: [Duration] = []
+    mutating func measure<T>(_ work: () throws -> T) rethrows -> T {
+        let clock = ContinuousClock.now, cpu = threadCPUTime()
+        defer { record((threadCPUTime() - cpu, clock.duration(to: .now))) }
+        return try work()
+    }
+    mutating func record(_ sample: (onCPU: Duration, byTheClock: Duration)) {
+        onCPU.append(sample.onCPU); byTheClock.append(sample.byTheClock)
+    }
+    var medianOnCPU: Duration { median(onCPU) }
+    var fastest: Duration { byTheClock.min() ?? .zero }
+    var description: String {
+        "median on the CPU \(medianOnCPU); by the clock median \(median(byTheClock)), fastest \(fastest), slowest \(byTheClock.max() ?? .zero)"
+    }
+    /// Fails when the work takes `limit` on the CPU, or when every sample takes it by the clock.
+    func assertWithin(_ limit: Duration, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertFalse(onCPU.isEmpty, "nothing was timed", file: file, line: line)
+        XCTAssertLessThan(medianOnCPU, limit, "\(what) took \(medianOnCPU) on the CPU, the median of \(onCPU.count): it does more work",
+                          file: file, line: line)
+        XCTAssertLessThan(fastest, limit, "\(what) took at least \(fastest) by the clock in all \(byTheClock.count) samples, against "
+                          + "\(medianOnCPU) on the CPU: it waits for something every time, or the runner starved every sample", file: file, line: line)
+    }
+}
+private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .zero : durations.sorted()[durations.count / 2] }
 
 @MainActor final class AppModelFileManagementTests: XCTestCase {
     private var directory: URL!

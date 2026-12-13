@@ -182,10 +182,16 @@ Budget every wait for that:
   spinner only after 1.5 seconds, so a wait for an activity indicator to go can pass before one
   exists.
 - A performance test asserts a count of the work done wherever one exists, such as the editor's
-  `charactersCompared`, and times the work as the main thread's time on the CPU, taking a median rather
-  than the slowest sample by the clock. The load holds a thread off the CPU for whole scheduler slices: the
-  slowest of 40 keystrokes failed at 9.8 ms against 8 ms with nothing wrong, while a real regression stayed
-  under the limit on a Mac ([editor keystroke timing](CI_HISTORY.md#editor-keystroke-timing)).
+  `charactersCompared` or the highlighter's `stretchesCompared`, and times many samples two ways
+  (`Timings` in `DocumentEditorTests`): the median of the main thread's time on the CPU, for the work,
+  and the fastest sample by the clock, for waits on a lock, I/O or another thread, which CPU time
+  leaves out. Never assert one sample, an average or the slowest sample by the clock. The load holds a
+  thread off the CPU for whole scheduler slices: the slowest of 40 keystrokes failed at 9.8 ms against
+  8 ms with nothing wrong, while a real regression stayed under the limit on a Mac
+  ([editor keystroke timing](CI_HISTORY.md#editor-keystroke-timing)). A starved runner slows some
+  samples, but a blocking call slows every one, so the fastest still catches it
+  ([editor timing by work](CI_HISTORY.md#editor-timing-by-work)). Time different kinds of operation
+  separately, so that many fast ones can't hide a slow one.
 - When a timeout fails in CI, read `phase-timings.json`, `<lane>-load.log` and the
   method durations in the lane artifact before changing a limit.
 - To reproduce slow WebKit locally, pause each new `com.apple.WebKit.WebContent`

@@ -530,6 +530,8 @@ struct EditorTextArea: UIViewRepresentable {
         let session: DocumentEditorSession
         private(set) var highlighter: EditorHighlighter?
         private var traitRegistration: (any UITraitChangeRegistration)?
+        /// Characters Return has read to find its line's indentation, which tests hold to the line's length.
+        private(set) var charactersReadForIndentation = 0
         init(session: DocumentEditorSession) { self.session = session }
 
         func attach(_ view: EditorTextView) {
@@ -554,7 +556,7 @@ struct EditorTextArea: UIViewRepresentable {
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             guard text == "\n", textView.markedTextRange == nil else { return true }
             // Read where it is: asking the text view for its string would copy the whole document.
-            let indent = Self.indentation(before: range.location, in: textView.textStorage.mutableString)
+            let indent = Self.indentation(before: range.location, in: textView.textStorage.mutableString, read: &charactersReadForIndentation)
             guard !indent.isEmpty else { return true }
             textView.insertText("\n" + indent)
             return false
@@ -562,16 +564,23 @@ struct EditorTextArea: UIViewRepresentable {
 
         /// The spaces and tabs the line holding `location` starts with, up to `location`.
         static func indentation(before location: Int, in text: NSString) -> String {
+            var read = 0
+            return indentation(before: location, in: text, read: &read)
+        }
+        /// The same, adding the characters it read to `read`.
+        static func indentation(before location: Int, in text: NSString, read: inout Int) -> String {
             guard location <= text.length else { return "" }
             var start = location
             while start > 0 {
                 let previous = text.character(at: start - 1)
+                read += 1
                 if previous == 0x0A || previous == 0x0D { break }
                 start -= 1
             }
             var end = start
             while end < location {
                 let character = text.character(at: end)
+                read += 1
                 guard character == 0x20 || character == 0x09 else { break }
                 end += 1
             }
@@ -595,9 +604,16 @@ struct EditorTextArea: UIViewRepresentable {
     private var coloured = false
     /// How many times colours were laid on, which tests hold to what the edits call for.
     private(set) var applications = 0
-    /// How long the last comparison of colours with the text took, changed or not: it runs on the main
-    /// actor, between keystrokes, and tests hold it to a frame.
-    private(set) var lastApply: Duration = .zero
+    /// How many times the colours were compared with the text, changed or not.
+    private(set) var passes = 0
+    /// Stretches of one colour read from the text to compare with the colours wanted, and characters given
+    /// a new colour, over all passes. Tests hold them to what the edits call for: they count the work, so
+    /// they don't depend on how busy the device is.
+    private(set) var stretchesCompared = 0
+    private(set) var charactersRecoloured = 0
+    /// How long the last pass took, on the main thread's CPU and by the clock. It runs on the main actor,
+    /// between keystrokes, and tests hold it to a frame.
+    private(set) var lastPass: (onCPU: Duration, byTheClock: Duration) = (.zero, .zero)
 
     init(view: EditorTextView, language: String?) { self.view = view; self.language = language }
 
@@ -638,8 +654,8 @@ struct EditorTextArea: UIViewRepresentable {
 
     private func apply(_ runs: SourceHighlightRuns?, to view: EditorTextView) {
         guard runs != nil || coloured else { return }
-        let started = ContinuousClock.now
-        defer { lastApply = started.duration(to: .now) }
+        let started = ContinuousClock.now, cpu = threadCPUTime()
+        defer { passes += 1; lastPass = (threadCPUTime() - cpu, started.duration(to: .now)) }
         let storage = view.textStorage, length = storage.length, plain = UIColor.label
         var changed = false
         func colour(_ range: NSRange, _ wanted: UIColor) {
@@ -649,9 +665,11 @@ struct EditorTextArea: UIViewRepresentable {
                 var effective = NSRange()
                 let current = storage.attribute(.foregroundColor, at: location, longestEffectiveRange: &effective,
                                                 in: NSRange(location: location, length: end - location)) as? UIColor
+                stretchesCompared += 1
                 if !Self.same(current, wanted) {
                     if !changed { changed = true; storage.beginEditing() }
                     storage.addAttribute(.foregroundColor, value: wanted, range: effective)
+                    charactersRecoloured += effective.length
                 }
                 location = max(NSMaxRange(effective), location + 1)
             }
@@ -673,4 +691,7 @@ struct EditorTextArea: UIViewRepresentable {
         return current == wanted || current.cgColor == wanted.cgColor
     }
 }
+
+/// The calling thread's own time on a CPU. Time spent waiting for one, as on a busy device, isn't counted.
+func threadCPUTime() -> Duration { .nanoseconds(Int64(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID))) }
 #endif
