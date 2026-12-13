@@ -317,6 +317,23 @@ Test Case '-[RemoteFilesUITests.RealServerUITests testPreparePublicIdentity]' sk
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_idle_timer_attaches_to_each_foreground_app_in_the_lab_snapshot(self):
+        entries = ["App/RemoteFilesApp.swift", "App/RemoteFilesTestHost.swift",
+                   "Tests/VoiceOverFixtures/RemoteFilesAccessibilityApp.swift"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in entries + ["Tests/DeviceLab/DeviceLabIdleTimer.swift"]:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes((lab.ROOT / name).read_bytes())
+            self.assertCountEqual(lab.add_lab_idle_timer(root), entries)
+            for name in entries:
+                text = (root / name).read_text()
+                self.assertEqual(text.count("DeviceLabIdleTimer.shared"), 1, name)
+                self.assertIn("class DeviceLabIdleTimer", text)
+            (root / entries[0]).write_text("// entry point moved")
+            with self.assertRaisesRegex(lab.LabError, "RemoteFilesApp.swift"):
+                lab.add_lab_idle_timer(root)
+
     def make_tree(self, root):
         (root / "RemoteFiles.xcodeproj").mkdir()
         (root / "App").mkdir()
@@ -566,6 +583,128 @@ class FixtureFileTests(unittest.TestCase):
 
 
 class StartAndRunTests(unittest.TestCase):
+    def test_idle_timer_settings_are_reserved_for_test_runs(self):
+        for command in (["app", "launch"], ["test", "--suite", "ui"]):
+            for key in ("REMOTEFILES_DEVICE_LAB", "REMOTEFILES_LAB_TIMEOUT"):
+                with self.subTest(command=command, key=key), \
+                        patch.object(lab, "resolve_device", side_effect=AssertionError("reached device")), \
+                        patch("sys.stderr") as error:
+                    self.assertEqual(lab.main(command + ["--env", key + "=0"]), 1)
+                    self.assertIn("reserved", str(error.write.call_args_list))
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \
+                patch.object(lab, "resolve_device", return_value=lab.physical_devices(LISTING)[0]), \
+                patch.object(lab, "devicectl", return_value={}) as control:
+            self.assertEqual(lab.main(["app", "launch", "--env", "OTHER=value"]), 0)
+            self.assertIn(json.dumps({"OTHER": "value"}), control.call_args[0])
+
+    def test_sigterm_stops_the_test_runner_and_releases_the_idle_timer(self):
+        # Isolate real signals from unittest, including cancellation before Popen hands back the runner.
+        program = """
+from test_device_lab import lab, LISTING
+import os, signal, sys, plistlib
+from pathlib import Path
+lab.HOME = lab.LOGS = Path(sys.argv[1])
+plan = lab.HOME / 'Lab.xctestrun'
+plan.write_bytes(plistlib.dumps({'Hosted': {}}))
+lab.lab_manifest = lambda stale: ({'xctestrun': str(plan)}, True)
+lab.resolve_device = lambda selector: lab.physical_devices(LISTING)[0]
+lab.wait_ready = lambda device, timeout: device
+phase = sys.argv[2]
+def interrupt(at):
+    if phase == at:
+        os.kill(os.getpid(), signal.SIGTERM)
+def control(*args):
+    interrupt("release")
+    assert lab.lock_holders("device-00008150-TEST")
+    print(*args, flush=True)
+lab.devicectl = control
+if phase == "handover":
+    # Signal at the first line after the run completes, before teardown can defer interrupts.
+    def trace(frame, event, arg):
+        if frame.f_code is lab.run_tests.__code__:
+            if event == "line" and frame.f_locals.get("completed"):
+                sys.settrace(None)
+                print("handover", frame.f_lasti, flush=True)
+                interrupt("handover")
+            return trace
+    sys.settrace(trace)
+outcomes = lab.outcomes
+def before_teardown(text):
+    install = signal.signal
+    def install_once(number, handler):
+        if number == signal.SIGTERM:
+            signal.signal = install
+            interrupt("teardown")
+        return install(number, handler)
+    signal.signal = install_once
+    return outcomes(text)
+if phase == "teardown":
+    lab.outcomes = before_teardown
+popen = lab.subprocess.Popen
+def runner(command, **kwargs):
+    script = 'echo started; exec sleep 15' if phase in ('spawn', 'output') else 'echo started'
+    process = popen(['/bin/sh', '-c', script], **kwargs)
+    print('runner', process.pid, flush=True)
+    interrupt("spawn")
+    return process
+lab.subprocess.Popen = runner
+lab.Hooks.__call__ = lambda self, line: interrupt("output")
+sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
+"""
+        for phase in ("spawn", "output", "handover", "teardown", "release"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run([sys.executable, "-B", "-c", program, directory, phase], cwd=Path(__file__).parent,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+                pid = int(next(line.split()[1] for line in result.stdout.splitlines() if line.startswith("runner ")))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                self.assertEqual(result.stdout.count("device notification post --device 00008150-TEST "
+                                                     "--name dev.iris.devicelab.testsEnded"), 1, result.stdout)
+                self.assertEqual([p.name for p in Path(directory).glob("*.xctestrun")], ["Lab.xctestrun"])
+
+    def test_idle_timer_reaches_the_foreground_apps_and_is_released_even_on_interrupt(self):
+        device = lab.physical_devices(LISTING)[0]
+        targets = [{"BlueprintName": "Hosted"}, {"BlueprintName": "UI", "IsUITestBundle": True,
+                                                "UITargetAppEnvironmentVariables": {"EXISTING": "yes"}}]
+        for version in (1, 2):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(lab, "HOME", Path(directory)), patch.object(lab, "LOGS", Path(directory)), \
+                    patch.object(lab, "resolve_device", return_value=device), patch.object(lab, "wait_ready", return_value=device), \
+                    patch.object(lab, "devicectl") as control:
+                source = Path(directory) / "Lab.xctestrun"
+                plan = ({"Hosted": targets[0], "UI": targets[1]} if version == 1 else
+                        {"__xctestrun_metadata__": {"FormatVersion": 2}, "TestConfigurations": [{"TestTargets": targets}]})
+                source.write_bytes(plistlib.dumps(plan))
+
+                def run(command, log, timeout, on_line):
+                    configured = plistlib.loads(Path(command[command.index("-xctestrun") + 1]).read_bytes())
+                    hosted, ui = ((configured["Hosted"], configured["UI"]) if version == 1 else
+                                  configured["TestConfigurations"][0]["TestTargets"])
+                    flags = {"REMOTEFILES_DEVICE_LAB": "1", "REMOTEFILES_LAB_TIMEOUT": "420"}
+                    for target in (hosted, ui):
+                        self.assertEqual(target["EnvironmentVariables"], {**flags, "DEVICE_CLIENT_KEY": "secret"})
+                    self.assertNotIn("UITargetAppEnvironmentVariables", hosted)
+                    self.assertEqual(ui["UITargetAppEnvironmentVariables"], {**flags, "EXISTING": "yes"})
+                    control.assert_not_called()
+                    if version == 2:
+                        raise KeyboardInterrupt
+                    log.write_text("Test Case '-[Hosted.Example testOne]' passed (0.1 seconds).\n")
+                    return 0, False
+
+                with patch.object(lab, "lab_manifest", return_value=({"xctestrun": str(source)}, True)), \
+                        patch.object(lab, "stream", side_effect=run):
+                    args = ["test", "--only", "Hosted/Example/testOne", "--timeout-minutes", "7",
+                            "--env", "DEVICE_CLIENT_KEY=secret", "--no-crash-reports"]
+                    if version == 2:
+                        with self.assertRaises(KeyboardInterrupt):
+                            lab.main(args)
+                    else:
+                        self.assertEqual(lab.main(args), 0)
+                control.assert_called_once_with("device", "notification", "post", "--device", device["udid"],
+                                                "--name", "dev.iris.devicelab.testsEnded")
+                self.assertEqual(plistlib.loads(source.read_bytes()), plan)
+
     def test_a_start_that_cannot_identify_its_daemon_stops_it(self):
         children = []
 
