@@ -29,6 +29,46 @@ Simulator signing is ad hoc and requires no personal development team. The gener
 
 After adding test files, run `python3 -B scripts/generate-project.py` to include them in the hosted Xcode targets.
 
+## Revyl cloud simulator
+
+From the repository root on a Mac with Xcode 27+, run:
+
+```sh
+scripts/revyl.py
+```
+
+Install the [Revyl CLI](https://docs.revyl.com/install) first if needed
+(`uv tool install revyl`, tested with v0.2.213). On first use, follow the
+CLI sign-in link and approve the matching code for the organization that owns
+the RemoteFiles project. If sign-in times out, check `revyl ping` and access to
+`backend.revyl.ai` over HTTPS. Uploads also use a separate S3 connection.
+
+The [launcher](../scripts/revyl.py) checks for a Free account with pay-as-you-go
+off and iOS minutes remaining, then builds the [preview profile](../.revyl/config.yaml)
+locally. It uploads the simulator bundle to the linked **RemoteFiles** iOS app,
+checks the balance again and opens that exact build on an iPhone 18 Pro in
+Demo mode. Try **Projects → Reports**. Revyl retains
+session video and device logs, so keep real server details and keys out of the session.
+
+**Stop the session when finished** using the stop command printed by Revyl.
+Closing the viewer can leave it running. The five-minute timeout applies to
+inactivity only. Use `revyl device list` to find the session ID if needed.
+
+```sh
+revyl device stop --session-id <session-id> --wait
+revyl billing status                         # current shared allowance
+scripts/revyl.py --build-only                # no sign-in, upload or session
+scripts/revyl.py --no-open                   # print the live link for another browser
+revyl device targets --platform ios          # choose a model with iOS 27 or later
+scripts/revyl.py --model "iPhone Duo"
+```
+
+Each launch requests one simulator. The linked project has automatic PR
+reviews disabled. The launcher uses no cloud build or CI trigger. A bare
+`revyl build` defaults to uploading source for a remote build and bypasses
+the launcher's allowance checks. For the local regression
+tests, run `python3 -B scripts/test_revyl.py`.
+
 ## Reproducible verification
 
 The package tests are a useful starting point. Use the OpenSSH launcher when a

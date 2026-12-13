@@ -1,0 +1,4 @@
+# Keep credentials, session state and the build lock local to this checkout.
+*
+!/.gitignore
+!/config.yaml
