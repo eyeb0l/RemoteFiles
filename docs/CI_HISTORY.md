@@ -2573,3 +2573,61 @@ so the test prints the clock's median and slowest without asserting them. The ot
 tests still use the clock: three average 100 or 200 keystrokes against 16 ms, opening 2 MiB is held to
 2 s, and the recolouring test holds a single pass to 16 ms. Measured on an iOS 27.2 simulator; the first iOS 27.0 evidence is this
 change's own CI run.
+
+## Editor timing by work
+
+[Editor keystroke timing](#editor-keystroke-timing) left four `DocumentEditorTests` benchmarks on
+the clock. The recolouring test held one pass to 16 ms: in the last 13 simulator-core runs on main
+it took 3.4 to 11.9 ms with no change to the editor, the same pass each time. The typing,
+same-length and Return tests averaged 100 or 200 keystrokes against 16 ms, and opening 2 MiB was one
+sample against 2 s. The far-apart test, moved to time on the CPU there, no longer caught a call that
+blocks.
+
+**Counts.** Each test now holds the work to a count, the same in a small file as in a large one:
+
+| Test | Count | Small, large | Typical |
+|---|---|---|---|
+| Recolouring after typing at the start | `EditorHighlighter.charactersRecoloured` | 7.5 KB, 60 KB | 3 characters a pass |
+| The same | `EditorHighlighter.stretchesCompared` | at most 6 a line, and 1 | 10,374 in 1,729 lines |
+| Return | `Coordinator.charactersReadForIndentation` | 256 KiB, 2 MiB | the line, then 9 |
+| Typing a letter or a line break | `DocumentEditorSession.charactersCompared` | 256 KiB, 2 MiB | 0 |
+
+**Time.** `Timings` takes many samples of each kind of operation and asserts two things against the
+old limit: the median of the main thread's `CLOCK_THREAD_CPUTIME_ID`, for the work, and the fastest
+sample by the clock, for a wait on a lock, I/O or another thread that time on the CPU leaves out. A
+starved runner holds the thread off the CPU now and then, so it slows some samples; a call that
+blocks slows every one. Return and typing are also timed in turn in 256 KiB and 2 MiB, the larger
+held under twice the smaller plus 0.5 ms, as the far-apart test is. Letters and line breaks are timed
+apart, and only the recolouring passes after typing are timed, not those that put the file back, so
+that many fast samples can't hide a slow kind.
+
+**Mutations.** Run on an iOS 27.2 iPhone 18 Pro simulator on a MacBook Air whose load average was
+250 to 490 from builds. "Old" is main's tests, "new" this change's. Starvation is `SIGSTOP` of the
+test host, 6 ms in every 10 or 20 ms at random about every 40 ms, three runs of each; mutations are
+to `EditorTextView.swift`.
+
+| Change | Old tests | New tests |
+|---|---|---|
+| None, starved | pass 6 of 6 | pass 6 of 6 |
+| Every colour laid on again | pass | fail: 60,025 characters recoloured against 7,533 |
+| Colours compared a character at a time | pass | fail: 60,025 stretches against at most 10,375 |
+| Return finds its line from the top of the file | pass | fail: 236,557 characters read against at most 64 |
+| Return copies the whole text | pass | fail: 3.27 ms on the CPU in 2 MiB against 0.60 ms in 256 KiB |
+| A 20 ms wait in each colouring pass, Return or keystroke | fail | fail on the fastest by the clock (20.5 to 44.5 ms), with 0.6 to 3.5 ms on the CPU |
+| A 20 ms wait only in the pass after typing at the start | fail | fail: fastest of 10 by the clock 24.3 ms, 2.8 ms on the CPU |
+| A 20 ms wait only after a line break | pass | fail: fastest of 20 by the clock 23.1 ms, 1.9 ms on the CPU |
+
+The recolouring test alone, repeated in one run with the host paused:
+
+| Pauses | Old test | New test |
+|---|---|---|
+| 15 ms at random about every 30 ms, 10 repeats | pass 10 of 10, slowest 7.8 ms | pass 10 of 10, slowest pass 26.6 ms, fastest at most 3.3 ms |
+| 14 ms in every 18, 5 repeats | fail 5 of 5, 20.3 to 23.9 ms | pass 5 of 5, clock median up to 22.1 ms, fastest 1.9 to 3.3 ms |
+
+**Limits.** A runner that starves every sample of a kind still fails the fastest-by-the-clock gate,
+and the failure message says so. A wait shorter than the limit in every sample passes, as it did
+when the clock's average was asserted. CPU time is the guest's, so on a virtual runner whose host is
+overcommitted it may include time the host took the CPU away; the median keeps that from a few
+samples. `stretchesCompared` is bound by the test file's six colours a line, so a change to the
+grammar's tokens for that line can change it without an editor change. Measured on an iOS 27.2
+simulator; the first iOS 27.0 evidence is this change's own CI run.
