@@ -6,6 +6,7 @@ struct ConnectionEditor: View {
     @Bindable var model: AppModel
     let existing: ConnectionProfile?
     @Environment(\.dismiss) private var dismiss
+    @State private var initialized = false
     @State private var name = ""
     @State private var host = ""
     @State private var username = ""
@@ -24,6 +25,7 @@ struct ConnectionEditor: View {
     @State private var resetJumpTrust = false
     @State private var installWhenSaving = false
     @State private var installation: ConnectionKeySetup?
+    @State private var pendingInstallSave: ConnectionProfile?
     @State private var advancedExpanded = false
     @State private var requirePostQuantum = false
 
@@ -48,7 +50,10 @@ struct ConnectionEditor: View {
     }
     private var valid: Bool {
         guard let connection else { return false }
-        return !connection.name.isEmpty && connection.hasValidSSHEndpoints
+        return Self.valid(connection, identities: model.metadata.identities)
+    }
+    static func valid(_ connection: ConnectionProfile, identities: [IdentityMetadata]) -> Bool {
+        !connection.name.isEmpty && connection.hasValidSSHEndpoints && connection.identityIDs.isSubset(of: identities.map(\.id))
     }
     var body: some View {
         Form {
@@ -139,16 +144,21 @@ struct ConnectionEditor: View {
                 }.disabled(!valid || saving)
             }
         }
-        .sheet(item: $installation) { setup in
+        .sheet(item: $installation, onDismiss: {
+            if let profile = pendingInstallSave {
+                pendingInstallSave = nil
+                save(profile)
+            }
+        }) { setup in
             NavigationStack {
                 PublicKeyInstallationView(model: model, identity: setup.identity, connection: setup.profile) {
+                    pendingInstallSave = setup.profile
                     installation = nil
-                    save(setup.profile)
                 }
             }
         }
         .onAppear {
-            if name.isEmpty, let existing {
+            if !initialized, let existing {
                 name = existing.name; host = existing.host; username = existing.username
                 if let jump = existing.jumpHost {
                     useJumpHost = true; jumpHost = jump.host; jumpPort = String(jump.port)
@@ -159,6 +169,7 @@ struct ConnectionEditor: View {
                 // Anything set here shouldn't be hidden from whoever is editing it.
                 advancedExpanded = existing.port != 22 || existing.jumpHost != nil || existing.requiresPostQuantumKeyExchange
             }
+            initialized = true
             if identityID == nil { identityID = model.metadata.identities.first?.id }
             if jumpIdentityID == nil { jumpIdentityID = identityID }
         }
@@ -188,10 +199,20 @@ struct ConnectionEditor: View {
     private func save(_ value: ConnectionProfile) {
         saving = true
         Task {
-            await model.saveConnection(value)
+            let saved = await Self.save(value, in: model)
             saving = false
-            if model.errorMessage == nil { dismiss() }
+            if saved { dismiss() }
         }
+    }
+
+    static func save(_ value: ConnectionProfile, in model: AppModel) async -> Bool {
+        // The key may have gone away while the installation sheet was up.
+        guard valid(value, identities: model.metadata.identities) else {
+            model.errorMessage = "Choose an available SSH key for each server."
+            return false
+        }
+        model.errorMessage = nil
+        return await model.saveConnection(value)
     }
 }
 #endif

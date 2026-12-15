@@ -23,7 +23,15 @@ enum EditorTextKind {
     let kind: EditorTextKind
     /// The text as last saved, or as opened.
     @ObservationIgnored private(set) var saved: NSString
-    @ObservationIgnored let initialText: String
+    @ObservationIgnored private(set) var initialText: String
+    @ObservationIgnored var discarded = false
+    var needsDraft: Bool { isDirty && !discarded }
+    /// SwiftUI can dismantle the weakly held text view before the editor disappears.
+    func detach(_ view: EditorTextView) {
+        guard self.view === view else { return }
+        if !discarded { initialText = view.textStorage.string }
+        self.view = nil
+    }
     private(set) var isDirty = false
     /// Counts edits, so work started for one text can tell that it has been overtaken.
     @ObservationIgnored private(set) var generation = 0
@@ -163,7 +171,10 @@ enum EditorTextKind {
         if let view {
             (untouchedStart, untouchedEnd) = Self.agreement(of: saved, with: view.textStorage.mutableString)
             charactersCompared += untouchedStart + untouchedEnd
-        } else { untouchedStart = saved.length; untouchedEnd = saved.length }
+        } else {
+            untouchedStart = saved.length; untouchedEnd = saved.length
+            isDirty = !sameBytes(initialText, text)
+        }
         updateDirty()
     }
 }
@@ -524,7 +535,10 @@ struct EditorTextArea: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: EditorTextView, context: Context) { view.configure(numbers: numbers, wrap: wrap) }
-    static func dismantleUIView(_ view: EditorTextView, coordinator: Coordinator) { coordinator.detach() }
+    static func dismantleUIView(_ view: EditorTextView, coordinator: Coordinator) {
+        coordinator.session.detach(view)
+        coordinator.detach()
+    }
 
     @MainActor final class Coordinator: NSObject, UITextViewDelegate {
         let session: DocumentEditorSession

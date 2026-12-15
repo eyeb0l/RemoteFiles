@@ -8,6 +8,18 @@ import NIOSSH
 @testable import RemoteFilesCore
 
 final class RemoteResourceTests: XCTestCase {
+    func testFileAndBoundaryErrorsDoNotReportTransportFailure() {
+        let local: [Error] = [RemoteFileError.tooLarge(1), RemoteFileError.listingTooLarge, RemoteFileError.invalidPath,
+            RemoteFileError.notFound, RemoteFileError.permissionDenied, RemoteFileError.unsupportedFile,
+            RemoteResourceError.imageTooLarge, RemoteResourceError.notImage, RemoteResourceError.outsideDocument,
+            RemoteDocumentLinkError.outsideConnection, OriginalFileExportError.outsideRoot, CancellationError(),
+            URLError(.cancelled), CocoaError(.fileReadNoPermission)]
+        for error in local { XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(error), String(describing: error)) }
+        let network: [Error] = [RemoteFileError.connectionEnded, RemoteFileError.timedOut, RemoteFileError.unavailable("Offline"),
+                                URLError(.networkConnectionLost)]
+        for error in network { XCTAssertTrue(SFTPRemoteFileService.isTransportFailure(error), String(describing: error)) }
+    }
+
     /// A Markdown image can point at any file beside its document, and this cache is on disk.
     func testAnImageReferenceCantPullAKeyOrOtherFileIntoTheDiskCache() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

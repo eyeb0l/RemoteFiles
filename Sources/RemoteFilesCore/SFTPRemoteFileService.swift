@@ -1510,6 +1510,21 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     private static let connectionEnded = RemoteFileError.connectionEnded
 
+    /// A transport failure can arrive before the SFTP adapter has mapped it, in particular
+    /// when opening a connection. A refusal about a file is not evidence of a lost session.
+    public nonisolated static func isTransportFailure(_ error: Error) -> Bool {
+        switch error {
+        case RemoteFileError.connectionEnded, RemoteFileError.timedOut, RemoteFileError.unavailable,
+             is NIOConnectionError, is ChannelError, is NIOSSHError, is SSHClientError, is CitadelError,
+             is IOError:
+            return true
+        case let url as URLError:
+            return [.cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .networkConnectionLost,
+                    .notConnectedToInternet, .timedOut].contains(url.code)
+        default: return endsConnection(error)
+        }
+    }
+
     /// Errors NIO, NIOSSH and Citadel raise once the SSH connection or its SFTP channel has closed.
     nonisolated static func endsConnection(_ error: Error) -> Bool {
         switch error {

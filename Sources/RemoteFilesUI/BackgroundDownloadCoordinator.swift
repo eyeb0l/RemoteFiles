@@ -66,7 +66,7 @@ extension TransferManager: BackgroundTransferQueue {
 /// once the screen has begun to lock, and a transfer left running then would stop. A short transfer that
 /// turns out slow asks once that is plain.
 ///
-/// What that costs: a short transfer that the app is locked on, or left, before iOS has handed it a task
+/// What that costs: any transfer that the app is locked on, or left, before iOS has handed it a task
 /// has only the short time. That is so before its first look, after looks that found it near its end, and
 /// after a look that asked where iOS has not yet answered or has refused: a task that arrives with the app
 /// away is turned down. Nothing can be asked for while the app is away, so if the transfer is slow or stops
@@ -93,6 +93,12 @@ final class BackgroundDownloadCoordinator {
     private var shortTime: UIBackgroundTaskIdentifier?
     private var slowWatch: Task<Void, Never>?
     var canContinue: Bool { backgroundTask != nil || shortTime != nil }
+    /// Only a granted continued processing task survives when no real window remains open in the
+    /// foreground (for example entering Demo in the last window, where short time would never expire).
+    /// When the app itself is already backgrounded, short background time still expires normally.
+    func canContinueWithoutWindow(inBackground: Bool = UIApplication.shared.applicationState == .background) -> Bool {
+        backgroundTask != nil || (canContinue && inBackground)
+    }
 
     /// A transfer with less than this left holds the short time and asks for no task as it starts. These
     /// three are choices and not measurements: small enough that an ordinary connection moves it in a few
@@ -125,7 +131,13 @@ final class BackgroundDownloadCoordinator {
             finish(success: transferID.map(queue.transferSucceeded) ?? false)
             guard queue.isForeground, let id = queue.activeID, let running = queue.runningTransfer(id) else { return }
             transferID = id
-            if let remaining = running.remaining, remaining < Self.shortBytes { holdShortTime(for: id, running) }
+            // Even an immediate request is asynchronous. Cover a lock before its launch handler runs.
+            let held = beginShortTime("RemoteFiles " + wording.one) { [weak self] in self?.shortTimeExpired(for: id) }
+            if held != .invalid {
+                shortTime = held
+                status = "This \(wording.one) has a short time to finish in the background."
+            }
+            if shortTime != nil, let remaining = running.remaining, remaining < Self.shortBytes { watchShortTransfer(id, running) }
             else { requestTask(for: id, title: running.title) }
         }
         reportProgress()
@@ -133,11 +145,7 @@ final class BackgroundDownloadCoordinator {
 
     /// For a transfer expected to be over in a moment: no task, so nothing for iOS to show. If it is still
     /// running after `grace` and not nearly done, it is slow, and asks for a task then.
-    private func holdShortTime(for id: UUID, _ running: BackgroundTransferProgress) {
-        let held = beginShortTime("RemoteFiles " + wording.one) { [weak self] in self?.shortTimeExpired(for: id) }
-        guard held != .invalid else { requestTask(for: id, title: running.title); return }
-        shortTime = held
-        status = "This \(wording.one) has a short time to finish in the background."
+    private func watchShortTransfer(_ id: UUID, _ running: BackgroundTransferProgress) {
         let pause = pause
         slowWatch = Task { [weak self, clock = now] in
             // The rate is the one kept since the last look, so a transfer that has stopped moving is slow.
@@ -212,12 +220,26 @@ final class BackgroundDownloadCoordinator {
         task.updateTitle(running.title, subtitle: running.detail)
     }
     private func expire(identifier: String) async {
-        guard requestIdentifier == identifier else { return }
-        // As in `shortTimeExpired`: the list is put right before the task is given back.
+        guard requestIdentifier == identifier, let task = backgroundTask else { return }
+        // Draining publishes queue changes and can start another transfer. Its finish must not
+        // complete this task early, nor may this expiration finish the new transfer.
+        backgroundTask = nil; requestIdentifier = nil
+        await interruptForExpiration { task.setTaskCompleted(success: false) }
+    }
+
+    func interruptForExpiration(grace: Duration = .seconds(1), complete: () -> Void) async {
         let draining = queue?.interruptNow(reason: "iOS stopped this background transfer. Retry to continue.")
         finish(success: false)
         status = "iOS stopped the background transfer. Retry the interrupted \(wording.one) when ready."
-        await draining?.value
+        defer { complete() }
+        guard let draining else { return }
+        // A socket can stall. A task group would wait for its cancelled child to finish awaiting
+        // the worker too, so let the worker finish independently if the grace period runs out.
+        let (done, signal) = AsyncStream<Void>.makeStream()
+        Task { await draining.value; signal.finish() }
+        let timeout = Task { try? await Task.sleep(for: grace); signal.finish() }
+        for await _ in done {}
+        timeout.cancel()
     }
     func finish(success: Bool) {
         releaseShortTime()

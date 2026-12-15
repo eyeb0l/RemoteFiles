@@ -116,7 +116,7 @@ struct DocumentEditorView: View {
                             .accessibilityIdentifier("editor-close")
                             .confirmationDialog("Save changes to “\(RemotePath.displayName(entry.name))”?", isPresented: $confirmingClose, titleVisibility: .visible) {
                                 Button("Save") { closeAfterSave = true; save() }
-                                Button("Discard Changes", role: .destructive) { discardDraft(); dismiss() }
+                                Button("Discard Changes", role: .destructive) { session.discarded = true; discardDraft(); dismiss() }
                                 Button("Keep Editing", role: .cancel) {}
                             } message: { Text("Your changes haven’t been saved to the server.") }
                     }
@@ -154,8 +154,8 @@ struct DocumentEditorView: View {
         // The alert leaving says nothing about which answer was given, and it may be told before the
         // button is: only Keep Editing gives up closing after the save.
         .alert(conflictTitle, isPresented: Binding(get: { conflict != nil }, set: { if !$0 { conflict = nil } })) {
-            if conflict == .changed { Button("Compare Changes") { compare = true; closeAfterSave = false } }
-            Button("Save a Copy…") { copying = true; closeAfterSave = false }
+            if conflict == .changed { Button("Compare Changes") { followConflict { compare = true } } }
+            Button("Save a Copy…") { followConflict { copying = true } }
             if conflict == .missing || reviewedVersion != nil {
                 Button(conflict == .missing ? "Save Anyway" : "Replace Server Copy", role: .destructive) {
                     save(checking: reviewedVersion.map(RemoteSaveExpectation.version) ?? .absent)
@@ -206,7 +206,7 @@ struct DocumentEditorView: View {
         .onDisappear {
             model.editorCovers = false
             session.save = nil; session.edited = nil
-            draftTask?.cancel()
+            if session.needsDraft || draftTask != nil { keepDraftNow() }
         }
         .onChange(of: scenePhase) { _, phase in
             // The app can be ended without warning once it is in the background.
@@ -228,6 +228,24 @@ struct DocumentEditorView: View {
         default:
             return "It was changed after you opened it. Replacing puts your text in place of what is there now."
                 + (uncertain ? " If an earlier save was cut off or could not be confirmed, it may be that save that changed it." : "")
+        }
+    }
+
+    private func followConflict(_ present: @escaping @MainActor () -> Void) {
+        closeAfterSave = false
+        conflict = nil
+        Self.afterConflict(in: session.view?.window, present: present)
+    }
+
+    /// Allow SwiftUI to dismiss the alert first. If UIKit is still animating it, wait for
+    /// the transition before asking the same presenter for another alert or sheet.
+    static func afterConflict(in window: UIWindow?, present: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async {
+            var controller = window?.rootViewController
+            while let presented = controller?.presentedViewController { controller = presented }
+            if let transition = controller?.transitionCoordinator,
+               transition.animate(alongsideTransition: nil, completion: { _ in present() }) { return }
+            present()
         }
     }
 
@@ -334,11 +352,13 @@ struct DocumentEditorView: View {
     }
     private func keepDraftNow() {
         draftTask?.cancel(); draftTask = nil
-        guard let drafts = model.editorDrafts else { return }
+        guard !session.discarded, let drafts = model.editorDrafts else { return }
         guard session.isDirty else { discardDraft(); return }
         let base: RemoteFileVersion?
         if case .version(let version) = expectation { base = version } else { base = nil }
-        let draft = EditorDraft(connectionID: profile.id, path: entry.path, text: session.text, baseVersion: base)
+        guard let current = model.profile(profile.id), EditorDraft.routeKey(current) == EditorDraft.routeKey(profile) else { return }
+        let draft = EditorDraft(connectionID: profile.id, path: entry.path, text: session.text, baseVersion: base,
+                                routeKey: EditorDraft.routeKey(profile))
         model.afterEarlierDraftWork { try? await drafts.keep(draft) }
     }
     private func discardDraft() {

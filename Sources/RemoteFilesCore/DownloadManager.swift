@@ -111,13 +111,15 @@ public final class DownloadManager {
         self.fileLimit = min(max(1, fileLimit), Self.maximumFileBytes)
         self.totalLimit = min(max(1, totalLimit), Self.maximumStoredBytes)
         try Self.makePrivateDirectory(directory)
-        let manifest = directory.appendingPathComponent("downloads.json")
-        if FileManager.default.fileExists(atPath: manifest.path) {
-            let attributes = try FileManager.default.attributesOfItem(atPath: manifest.path)
-            guard let size = attributes[.size] as? NSNumber, size.uint64Value <= 2 * 1024 * 1024 else { throw DownloadManagerError.queueFull }
-            let bytes = try Data(contentsOf: manifest)
-            guard bytes.count <= 2 * 1024 * 1024 else { throw DownloadManagerError.queueFull }
-            items = try JSONDecoder().decode([ManagedDownload].self, from: bytes)
+        // Choose before reconciling any files. If a copy is locked, opening the older one
+        // could sweep a finished file or the only resumable bytes from the newer list.
+        let list = try Self.readList(directory.appendingPathComponent(Self.listName))
+        let beside: SavedList?
+        do { beside = try Self.readList(directory.appendingPathComponent(Self.unsavedListName)) }
+        catch is DecodingError { beside = nil }
+        revision = max(list?.revision ?? 0, beside?.revision ?? 0)
+        if let saved = [list, beside].compactMap({ $0 }).first(where: { $0.revision == revision }) {
+            items = saved.items
             guard items.count <= Self.maximumItems, Set(items.map(\.id)).count == items.count,
                   // Names are judged as the version that saved them judged them, so one it let through
                   // can't make the whole queue unavailable. New downloads are judged by `validFilename`.
@@ -251,7 +253,7 @@ public final class DownloadManager {
     public func setForeground(_ value: Bool, sceneID: UUID? = nil) {
         hadScenes = true
         sceneStates[sceneID ?? Self.defaultSceneID] = value
-        if isForeground { finalizePendingDownloads(); startNext() }
+        if isForeground { finalizePendingDownloads(); saveIfUnsaved(); startNext() }
     }
     public func removeScene(_ id: UUID) {
         sceneStates.removeValue(forKey: id)
@@ -417,10 +419,12 @@ public final class DownloadManager {
                     self.items[index].partialVersion = nil
                     self.items[index].state = .pendingFinalization
                     try self.finalizeDownload(item.id)
+                    // Closing the socket can outlive our background time.
+                    self.persist()
                 }
             } catch {
-                // Describe a moved or redirected selection in terms of the chosen file. The
-                // original error still reaches onFailure, which treats it as a security event.
+                // Describe a moved or redirected selection in terms of the chosen file. The original
+                // error still reaches onFailure, which escalates connection security failures.
                 let shown: Error = switch error {
                 case RemoteDocumentLinkError.outsideConnection, RemoteResourceError.outsideDocument: OriginalFileExportError.outsideRoot
                 // An unknown-size file outgrew the device's free storage, not the per-file limit.
@@ -490,7 +494,9 @@ public final class DownloadManager {
     /// Called on foreground/unlock. Completed network bytes stay private and count
     /// against quota until complete protection can be applied; no network retry occurs.
     public func finalizePendingDownloads() {
-        for id in items.filter({ $0.state == .pendingFinalization }).map(\.id) {
+        let pending = items.filter { $0.state == .pendingFinalization }.map(\.id)
+        guard !pending.isEmpty else { return }
+        for id in pending {
             do { try finalizeDownload(id) }
             catch {
                 guard let index = index(id) else { continue }
@@ -502,9 +508,11 @@ public final class DownloadManager {
                 }
             }
         }
-        // Retry a manifest write that was denied while locked, including when a file
-        // already acquired complete protection before the manifest became unavailable.
         publish()
+    }
+
+    public func saveIfUnsaved() {
+        if persistenceError != nil { publish() }
     }
 
     private func finalizeDownload(_ id: UUID) throws {
@@ -550,16 +558,52 @@ public final class DownloadManager {
         didChange?()
     }
     private func publish() { persist(); didChange?() }
+    static let listName = "downloads.json", unsavedListName = "downloads-unsaved.json"
+    /// What is saved: the list, and a count that rises with every save.
+    struct SavedList: Codable { var revision: UInt64; var items: [ManagedDownload] }
+    private var revision: UInt64 = 0
+    /// Nil only if there is no such file: one that is there and can't be looked at or read throws, so that
+    /// it is never taken for absent. A bare list, saved before saves were counted, is older than any counted one.
+    static func readList(_ url: URL) throws -> SavedList? {
+        let attributes: [FileAttributeKey: Any]
+        do { attributes = try FileManager.default.attributesOfItem(atPath: url.path) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return nil }
+        guard let size = attributes[.size] as? NSNumber, size.uint64Value <= 2 * 1024 * 1024 else { throw DownloadManagerError.queueFull }
+        let bytes = try Data(contentsOf: url)
+        guard bytes.count <= 2 * 1024 * 1024 else { throw DownloadManagerError.queueFull }
+        if let saved = try? JSONDecoder().decode(SavedList.self, from: bytes) { return saved }
+        return SavedList(revision: 0, items: try JSONDecoder().decode([ManagedDownload].self, from: bytes))
+    }
+    /// Writes the saved list. Replaced in tests to stand for a locked device, which refuses it.
+    var writeList: (Data, URL) throws -> Void = { bytes, url in
+        #if os(iOS)
+        try bytes.write(to: url, options: [.atomic, .completeFileProtection])
+        #else
+        try bytes.write(to: url, options: .atomic)
+        #endif
+    }
     private func persist() {
+        let bytes: Data
         do {
-            let bytes = try JSONEncoder().encode(items)
-            #if os(iOS)
-            try bytes.write(to: directory.appendingPathComponent("downloads.json"), options: [.atomic, .completeFileProtection])
-            #else
-            try bytes.write(to: directory.appendingPathComponent("downloads.json"), options: .atomic)
-            #endif
+            guard revision < UInt64.max else { throw DownloadManagerError.unavailable }
+            revision += 1
+            bytes = try JSONEncoder().encode(SavedList(revision: revision, items: items))
+        } catch { persistenceError = error.localizedDescription; return }
+        let unsaved = directory.appendingPathComponent(Self.unsavedListName)
+        do {
+            try writeList(bytes, directory.appendingPathComponent(Self.listName))
             persistenceError = nil
-        } catch { persistenceError = error.localizedDescription }
+            try? FileManager.default.removeItem(at: unsaved)
+        } catch {
+            persistenceError = error.localizedDescription
+            // A new file with this protection can be created while locked. After closing it
+            // the contents stay protected until unlock. A stale fallback loses on revision.
+            #if os(iOS)
+            try? bytes.write(to: unsaved, options: [.atomic, .completeFileProtectionUnlessOpen])
+            #else
+            try? bytes.write(to: unsaved, options: .atomic)
+            #endif
+        }
     }
     private func removeDirectory(_ url: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else { return }

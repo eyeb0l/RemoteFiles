@@ -450,10 +450,15 @@ public actor IdentityStore {
     /// in use stay unlocked, and one no saved connection or jump host uses any more does not.
     public func clearSession(keeping retained: Set<UUID>) {
         for id in Set(unlocked.keys).union(unlocking.keys) where !retained.contains(id) {
-            identityGenerations[id, default: 0] &+= 1
-            unlocked.removeValue(forKey: id)
-            confirming.removeValue(forKey: id)?.task.cancel()
+            lockIdentity(id)
         }
+    }
+
+    /// Cancelling one unlock must not end the foreground session for other keys.
+    public func lockIdentity(_ id: UUID) {
+        identityGenerations[id, default: 0] &+= 1
+        unlocked.removeValue(forKey: id)
+        confirming.removeValue(forKey: id)?.task.cancel()
     }
 
     private func finishedUnlocking(_ id: UUID) {

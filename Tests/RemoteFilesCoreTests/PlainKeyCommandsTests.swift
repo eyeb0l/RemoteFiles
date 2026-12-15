@@ -10,6 +10,25 @@ import RemoteFilesCore
     // assert responder ownership, not a five-second performance target. See docs/CI_HISTORY.md.
     private let focusTimeout: TimeInterval = 30
 
+    func testRetainedBackCommandsCanRepeatAtDepthOne() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(directory: directory)
+        model.routes = [.folder(UUID(), "/")]
+        let back = try XCTUnwrap(AppNavigation.stackBack(model))
+        back(); back()
+        XCTAssertTrue(model.routes.isEmpty)
+        XCTAssertNil(AppNavigation.stackBack(model))
+
+        var path = NavigationPath()
+        path.append("one")
+        let binding = Binding(get: { path }, set: { path = $0 })
+        let offline = try XCTUnwrap(OfflineFilesView.back(binding))
+        offline(); offline()
+        XCTAssertTrue(path.isEmpty)
+        XCTAssertNil(OfflineFilesView.back(binding))
+    }
+
     func testArrowsMoveSelectionAndStopAtEitherEnd() {
         let rows = ["a", "b", "c"].map { FolderRow(.init(name: $0, path: $0, kind: .file)) }
         var cursor = FolderCursor()
