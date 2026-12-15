@@ -68,6 +68,39 @@ private struct PDFFixture: View {
         return window
     }
 
+    func testPDFLoadingParsesOffMainRejectsInvalidFilesAndDiscardsCancelledResults() async throws {
+        let directory = try temporaryDirectory()
+        let file = directory.appendingPathComponent("report.pdf")
+        try writePDF(pages: 2, to: file)
+        let document = try await PDFLoader.load(file) { url in
+            XCTAssertFalse(Thread.isMainThread)
+            return PDFDocument(url: url)
+        }
+        XCTAssertEqual(document?.pageCount, 2)
+        let damaged = directory.appendingPathComponent("damaged.pdf")
+        try Data("not a PDF".utf8).write(to: damaged)
+        let invalid = try await PDFLoader.load(damaged)
+        XCTAssertNil(invalid)
+        let empty = try await PDFLoader.load(file) { _ in PDFDocument() }
+        XCTAssertNil(empty)
+
+        let parsing = expectation(description: "PDF opened")
+        let resume = DispatchSemaphore(value: 0)
+        let request = Task {
+            _ = try await PDFLoader.load(file) { url in
+                let parsed = PDFDocument(url: url)
+                parsing.fulfill()
+                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                return parsed
+            }
+        }
+        await fulfillment(of: [parsing], timeout: 5)
+        request.cancel()
+        resume.signal()
+        do { try await request.value; XCTFail("A cancelled document cannot reach the reader") }
+        catch is CancellationError {}
+    }
+
     func testSavedPageRestoresAfterLayoutAndLaterScrollIsPersisted() async throws {
         let directory = try temporaryDirectory()
         let pdfURL = directory.appendingPathComponent("report.pdf"), store = directory.appendingPathComponent("positions.json")

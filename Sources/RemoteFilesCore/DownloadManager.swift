@@ -70,6 +70,7 @@ public final class DownloadManager {
     public static let reservedDeviceBytes = 1024 * 1024 * 1024
     public static let maximumItems = 100
     public private(set) var items: [ManagedDownload] = []
+    public private(set) var hasPendingDownloads = false
     public private(set) var persistenceError: String?
     public private(set) var activeID: UUID?
     public var didChange: (() -> Void)?
@@ -471,6 +472,7 @@ public final class DownloadManager {
                     return
                 }
             }
+            self.updateStatus()
             // Release the socket without locking another foreground operation's keys.
             if self.isForeground, !self.stopped, let closer = service as? any RemoteFileSessionClosing {
                 await closer.closeSessionPreservingUnlockedIdentities()
@@ -557,7 +559,11 @@ public final class DownloadManager {
         // Keep progress out of disk writes: persist at state transitions only.
         didChange?()
     }
-    private func publish() { persist(); didChange?() }
+    private func updateStatus() {
+        let pending = items.contains { $0.state == .queued || $0.state == .downloading }
+        if pending != hasPendingDownloads { hasPendingDownloads = pending }
+    }
+    private func publish() { updateStatus(); persist(); didChange?() }
     static let listName = "downloads.json", unsavedListName = "downloads-unsaved.json"
     /// What is saved: the list, and a count that rises with every save.
     struct SavedList: Codable { var revision: UInt64; var items: [ManagedDownload] }

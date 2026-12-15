@@ -538,8 +538,10 @@ struct FolderView: View {
         let names = Set(listing.rows.map(\.entry.name))
         let taken = files.map(\.lastPathComponent).filter(names.contains)
         let send: (UploadConflictPolicy?) -> Void = { answer in
-            model.enqueueUploads(files, to: profile, directory: directory, taken: Set(taken), answer: answer)
-            for folder in staging { try? FileManager.default.removeItem(at: folder) }
+            Task {
+                await model.enqueueUploads(files, to: profile, directory: directory, taken: Set(taken), answer: answer)
+                for folder in staging { try? FileManager.default.removeItem(at: folder) }
+            }
         }
         if taken.isEmpty { send(nil) } else { uploadConflict = .init(names: taken, total: files.count, resolve: send, cancel: discard) }
     }
@@ -1030,7 +1032,7 @@ struct FolderView: View {
             listing = prepared; setVisible(rows)
             appliedFilter = query; appliedShowHidden = hidden; appliedSortOrder = order; appliedSearchOptions = options
             model.cache(prepared, id: profile.id, requestedPath: requestedPath)
-            model.connectionStates[profile.id] = "Connected"
+            model.markConnected(profile.id)
             if query != filter || hidden != showHidden || order != sortOrder || options != searchOptions { await updateVisible() }
         } catch {
             guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }

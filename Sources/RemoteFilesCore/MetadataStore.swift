@@ -12,12 +12,13 @@ public struct AppMetadata: Codable, Equatable, Sendable {
 /// One store for each file, shared by everything in the process that names it. Each window has its
 /// own model; with a store apiece, each wrote back its own copy of the file and so undid whatever
 /// another had saved since: a new connection or key, a host whose trust was reset, deleted history.
-final class SharedFileStores<Store: AnyObject>: @unchecked Sendable {
+package final class SharedFileStores<Store: AnyObject>: @unchecked Sendable {
+    package init() {}
     private struct Entry { weak var store: Store? }
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
     /// The store already open on this file, or a new one. Held weakly: when its last user goes, so does it.
-    func store(at fileURL: URL, make: (URL) throws -> Store) rethrows -> Store {
+    package func store(at fileURL: URL, make: (URL) throws -> Store) rethrows -> Store {
         let key = LocalStoreKey.path(of: fileURL)
         lock.lock(); defer { lock.unlock() }
         if let store = entries[key]?.store { return store }

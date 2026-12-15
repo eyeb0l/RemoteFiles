@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 
@@ -79,6 +80,10 @@ public final class TransferManager {
     /// Where files dragged in are copied before they are queued, inside the queue's folder. Emptied at launch.
     public static let incomingFolderName = "Incoming"
     public private(set) var items: [ManagedTransfer] = []
+    // Toolbar visibility follows transitions. Only the progress ring needs to observe items.
+    public private(set) var hasTransfers = false
+    public private(set) var hasPendingTransfers = false
+    public private(set) var problemTransferIDs = Set<UUID>()
     public private(set) var persistenceError: String?
     public private(set) var activeID: UUID?
     /// How many transfers have arrived in each folder since launch, and how many other changes a window
@@ -119,7 +124,7 @@ public final class TransferManager {
     /// Partial copies to remove from servers once the worker's slot is free. See `discardRemotePartial`.
     private var cleanups: [(item: ManagedTransfer, service: any RemoteFileUploading)] = []
     /// Free bytes on the staging volume, or nil when the system cannot say. Injectable for fixtures.
-    var availableDeviceBytes: (URL) -> Int64? = { url in
+    var availableDeviceBytes: @Sendable (URL) -> Int64? = { url in
         (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
     }
 
@@ -160,10 +165,16 @@ public final class TransferManager {
             items[index].state = .failed; items[index].message = RemoteUploadError.sourceUnavailable.localizedDescription
             items[index].partialVersion = nil
         }
+        updateStatus()
         persist()
     }
 
     // MARK: Adding work
+
+    // FileManager.moveItem can itself copy across volumes. Only a rename is safe here.
+    var renameUpload: (URL, URL) -> Bool = { renamex_np($0.path, $1.path, UInt32(RENAME_EXCL)) == 0 }
+    /// An interruption during a copy must also stop that upload from entering the queue later.
+    @ObservationIgnored private var staging: [UUID: ManagedTransfer] = [:]
 
     /// Queues `file` for `directory` on `profile`. The file is taken: it is moved into the transfer's private
     /// folder (or copied, when it is on another volume), so it must be a copy the app owns and never a
@@ -171,31 +182,40 @@ public final class TransferManager {
     @discardableResult public func enqueueUpload(consuming file: URL, named name: String, to profile: ConnectionProfile, directory: String,
                                                  conflict: UploadConflictPolicy = .fail, service: any RemoteFileUploading,
                                                  onFailure: ((Error, ConnectionProfile) -> Void)? = nil,
-                                                 onCompletion: ((ManagedTransfer) -> Void)? = nil) throws -> UUID {
+                                                 onCompletion: ((ManagedTransfer) -> Void)? = nil) async throws -> UUID {
         guard UploadRequest.isValidName(name) else { throw RemoteUploadError.invalidName }
         let version: TransferSourceVersion
         do { version = try LocalFileTransferSource.version(of: file) } catch { throw TransferManagerError.notRegularFile }
         guard version.size <= Self.maximumUploadBytes else { throw RemoteUploadError.tooLarge(Self.maximumUploadBytes) }
-        try makeRoom()
+        try Task.checkCancellation()
+        guard items.count < Self.maximumItems || evictableIndex != nil else { throw TransferManagerError.queueFull }
         let id = UUID()
+        let item = ManagedTransfer(id: id, destination: profile, directory: directory, filename: name, source: .local,
+                                   expectedBytes: version.size, conflict: conflict, state: .queued, sentBytes: 0, message: nil,
+                                   partialVersion: nil, nameTaken: false)
         let folder = jobDirectory(id), staged = folder.appendingPathComponent(name)
         try Self.makePrivateDirectory(folder)
         do {
-            do { try FileManager.default.moveItem(at: file, to: staged) }
-            catch {
-                // Another volume, or a file the app may read and not move: copy, leaving room on the device.
-                if let free = availableDeviceBytes(self.directory), UInt64(max(0, free)) < version.size + UInt64(DownloadManager.reservedDeviceBytes) {
-                    throw TransferManagerError.deviceStorageFull
-                }
-                try FileManager.default.copyItem(at: file, to: staged)
+            if !renameUpload(file, staged) {
+                staging[id] = item
+                defer { staging[id] = nil }
+                let reserve = UInt64(DownloadManager.reservedDeviceBytes)
+                try await Task.detached(priority: .userInitiated) { [availableDeviceBytes, volume = self.directory] in
+                    if let free = availableDeviceBytes(volume), UInt64(max(0, free)) < version.size + reserve {
+                        throw TransferManagerError.deviceStorageFull
+                    }
+                    try FileManager.default.copyItem(at: file, to: staged)
+                }.value
+                try Task.checkCancellation()
+                guard staging[id] != nil else { throw CancellationError() }
             }
+            // Recheck capacity after a copy. Evict a finished transfer only once staging succeeds.
+            try makeRoom()
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
         }
-        items.append(.init(id: id, destination: profile, directory: directory, filename: name, source: .local,
-                           expectedBytes: version.size, conflict: conflict, state: .queued, sentBytes: 0, message: nil,
-                           partialVersion: nil, nameTaken: false))
+        items.append(item)
         contexts[id] = .init(service: service, onFailure: onFailure, onCompletion: onCompletion)
         stopped = false; publish(); startNext()
         return id
@@ -226,11 +246,12 @@ public final class TransferManager {
 
     /// Finished transfers give way to new ones, oldest first; unfinished ones never do, and nor does one
     /// that still has the worker's slot, whose partial copy on the server the worker has yet to remove.
+    private var evictableIndex: Int? {
+        items.firstIndex { ($0.state == .completed || $0.state == .cancelled) && $0.id != activeID }
+    }
     private func makeRoom() throws {
         while items.count >= Self.maximumItems {
-            guard let finished = items.firstIndex(where: { ($0.state == .completed || $0.state == .cancelled) && $0.id != activeID }) else {
-                throw TransferManagerError.queueFull
-            }
+            guard let finished = evictableIndex else { throw TransferManagerError.queueFull }
             removeLocalFiles(items[finished].id)
             items.remove(at: finished)
         }
@@ -291,6 +312,7 @@ public final class TransferManager {
     }
 
     public func removeAll(service: (any RemoteFileUploading)? = nil) {
+        staging.removeAll()
         if let activeID {
             removeActiveWhenFinished = true
             cancel(activeID)
@@ -384,6 +406,7 @@ public final class TransferManager {
     /// the connection and letting the worker drain, is the task returned. iOS suspends an app as soon as it
     /// gives back its background time, so a caller about to do that must have the list right first.
     @discardableResult public func interruptNow(reason: String) -> Task<Void, Never> {
+        staging.removeAll()
         stopped = true
         for index in items.indices where items[index].isPending {
             items[index].state = .interrupted; items[index].message = reason
@@ -402,6 +425,7 @@ public final class TransferManager {
     /// Interrupts only the queued and active transfers `matching` selects, as when a connection they use was
     /// edited, removed or had its host key forgotten. Others keep their place and the queue isn't stopped.
     public func interrupt(reason: String, where matching: (ManagedTransfer) -> Bool) async {
+        staging = staging.filter { !matching($0.value) }
         var selected = Set<UUID>()
         for index in items.indices where items[index].isPending && matching(items[index]) {
             items[index].state = .interrupted; items[index].message = reason
@@ -503,6 +527,7 @@ public final class TransferManager {
                 }
             }
             self.contexts.removeValue(forKey: item.id)
+            self.updateStatus()
             await self.finishWorker(service)
         }
         publish()
@@ -542,15 +567,24 @@ public final class TransferManager {
         // can only be short of what the server holds, which is what Retry measures and continues from.
         if ContinuousClock.now - lastProgressSave >= progressSaveInterval {
             lastProgressSave = .now
-            persist()
+            persist(progressOnly: true)
         }
         didChange?()
     }
-    private func publish() { persist(); didChange?() }
-    static let listName = "transfers.json", unsavedListName = "transfers-unsaved.json"
+    private func updateStatus() {
+        let pending = items.contains(where: \.isPending)
+        let problems = Set(items.lazy.filter { $0.state == .failed || $0.state == .interrupted }.map(\.id))
+        let listed = !items.isEmpty
+        if hasTransfers != listed { hasTransfers = listed }
+        if hasPendingTransfers != pending { hasPendingTransfers = pending }
+        if problemTransferIDs != problems { problemTransferIDs = problems }
+    }
+    private func publish() { updateStatus(); persist(); didChange?() }
+    nonisolated static let listName = "transfers.json", unsavedListName = "transfers-unsaved.json"
     /// What is saved: the list, and a count that rises with every save.
-    struct SavedList: Codable { var revision: UInt64; var items: [ManagedTransfer] }
-    private var revision: UInt64 = 0
+    struct SavedList: Codable, Sendable { var revision: UInt64; var items: [ManagedTransfer] }
+    @ObservationIgnored private var revision: UInt64 = 0
+    private let writer = DispatchQueue(label: "RemoteFiles.transfers.persistence", qos: .utility)
     /// Nil only if there is no such file: one that is there and can't be looked at or read throws, so that
     /// it is never taken for absent. A bare list, saved before saves were counted, is older than any counted one.
     static func readList(_ url: URL) throws -> SavedList? {
@@ -563,23 +597,43 @@ public final class TransferManager {
         return SavedList(revision: 0, items: try JSONDecoder().decode([ManagedTransfer].self, from: bytes))
     }
     /// Writes the saved list. Replaced in tests to stand for a locked device, which refuses it.
-    var writeList: (Data, URL) throws -> Void = { bytes, url in
+    var writeList: @Sendable (Data, URL) throws -> Void = { bytes, url in
         #if os(iOS)
         try bytes.write(to: url, options: [.atomic, .completeFileProtection])
         #else
         try bytes.write(to: url, options: .atomic)
         #endif
     }
-    private func persist() {
+    /// Submit snapshots in revision order. A synchronous transition (including interruptNow)
+    /// is a barrier for earlier progress writes, including the fallback file and its removal.
+    private func persist(progressOnly: Bool = false) {
         revision += 1
-        guard let bytes = try? JSONEncoder().encode(SavedList(revision: revision, items: items)) else { return }
+        let snapshot = SavedList(revision: revision, items: items)
+        let save: @Sendable () -> String? = { [directory, writeList] in
+            Self.write(snapshot, in: directory, using: writeList)
+        }
+        if progressOnly {
+            writer.async { [weak self] in
+                let error = save()
+                Task { @MainActor [weak self] in
+                    guard let self, self.revision == snapshot.revision else { return }
+                    self.persistenceError = error
+                }
+            }
+        } else {
+            persistenceError = writer.sync(execute: save)
+        }
+    }
+    private nonisolated static func write(_ snapshot: SavedList, in directory: URL,
+                                          using writeList: (Data, URL) throws -> Void) -> String? {
+        let bytes: Data
+        do { bytes = try JSONEncoder().encode(snapshot) } catch { return error.localizedDescription }
         let unsaved = directory.appendingPathComponent(Self.unsavedListName)
         do {
             try writeList(bytes, directory.appendingPathComponent(Self.listName))
-            persistenceError = nil
             try? FileManager.default.removeItem(at: unsaved)
+            return nil
         } catch {
-            persistenceError = error.localizedDescription
             // The list is protected while the device is locked and can't be rewritten then, and a transfer
             // can finish then. So that the app being closed before the device is unlocked doesn't lose what
             // the transfer did, the list is written to a file of the class that may be created while locked
@@ -591,6 +645,7 @@ public final class TransferManager {
             #else
             try? bytes.write(to: unsaved, options: .atomic)
             #endif
+            return error.localizedDescription
         }
     }
     private static func makePrivateDirectory(_ directory: URL) throws {

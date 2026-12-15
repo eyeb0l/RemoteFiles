@@ -105,7 +105,7 @@ final class AppModel {
     private(set) var backgroundDownloads = BackgroundDownloadCoordinator()
     private let downloadTransport: any RemoteFileService
     private let demoDownloadTransport = DemoRemoteFileService()
-    private var downloadSceneRegistration: DownloadSceneRegistration?
+    @ObservationIgnored private var downloadSceneRegistration: DownloadSceneRegistration?
     let transferDirectory: URL
     /// Uploads and copies between servers. Shared between windows, as the download queue is.
     private(set) var transfers: TransferManager?
@@ -150,10 +150,10 @@ final class AppModel {
     private(set) var pinProgress = DownloadProgress()
     private(set) var folderPinProgress: OfflineFolderProgress?
     private(set) var cancellingPin = false
-    private var pinTask: Task<Void, Never>?
-    private var pinToken: UUID?
-    private var offlineObservation: OfflineLibraryObservation?
-    private var offlineLibraryToken = UUID()
+    @ObservationIgnored private var pinTask: Task<Void, Never>?
+    @ObservationIgnored private var pinToken: UUID?
+    @ObservationIgnored private var offlineObservation: OfflineLibraryObservation?
+    @ObservationIgnored private var offlineLibraryToken = UUID()
     @ObservationIgnored private var libraryObservation: OfflineLibraryObservation?
     /// Names this window's own saves among those the shared library reports.
     @ObservationIgnored private let libraryOrigin = UUID()
@@ -161,8 +161,8 @@ final class AppModel {
     @ObservationIgnored private var libraryRevision = 0
     /// Counts the times this window's copy of the library was replaced by a saved one.
     @ObservationIgnored private var libraryReplacements = 0
-    private var resourceService: RemoteResourceResolver?
-    private var exportService: RemoteOriginalExporter?
+    @ObservationIgnored private var resourceService: RemoteResourceResolver?
+    @ObservationIgnored private var exportService: RemoteOriginalExporter?
     var originalExporter: RemoteOriginalExporter {
         if let exportService { return exportService }
         let value = RemoteOriginalExporter(service: service, directory: FileManager.default.temporaryDirectory.appendingPathComponent("RemoteOriginalExports-v1", isDirectory: true))
@@ -243,8 +243,8 @@ final class AppModel {
             guard isCurrent() else { throw CancellationError() }
             if let error = result.connectionFailure { handle(error, profile: profile) }
             else {
-                mediaSecurityFailures[profile.id] = nil
-                connectionStates[profile.id] = "Connected"
+                if mediaSecurityFailures[profile.id] != nil { mediaSecurityFailures[profile.id] = nil }
+                markConnected(profile.id)
             }
             return result
         } catch is CancellationError { throw CancellationError() }
@@ -259,7 +259,7 @@ final class AppModel {
     var isForeground = true
     private(set) var isDisconnecting = false
     private var disconnectWork: Task<Void, Never>?
-    private var disconnectKeepsKeys = false
+    @ObservationIgnored private var disconnectKeepsKeys = false
     private var realMetadata = AppMetadata()
     // Read while a view is being made, and written from the background. Observing them would remake
     // every mounted folder each time one more listing is remembered.
@@ -277,11 +277,11 @@ final class AppModel {
 
     let preferences: UserDefaults
     /// Remote folder paths, so kept beside the library with its protection, not in the preferences file.
-    private let folderSortFile: URL
+    private let sortStore: FolderSortStore
     init(directory: URL, fileService: (any RemoteFileService)? = nil, publicKeyInstaller: (any PublicKeyInstalling)? = nil,
          preferences: UserDefaults = .standard, identities: IdentityStore = IdentityStore()) throws {
         searchIndexDirectory = directory.appendingPathComponent("SearchIndexes-v1", isDirectory: true)
-        folderSortFile = directory.appendingPathComponent("folder-sort-orders-v1.json")
+        sortStore = FolderSortStore.shared(directory: directory, preferences: preferences)
         self.preferences = preferences
         self.identities = identities
         downloadDirectory = directory.appendingPathComponent("Downloads-v1", isDirectory: true)
@@ -517,11 +517,14 @@ final class AppModel {
     /// to hold; a file with one of them is sent with `answer`, or left out when there is none. The server
     /// still decides when each file is named: a name taken since is never written over without being asked.
     func enqueueUploads(_ files: [URL], to profile: ConnectionProfile, directory: String,
-                        taken: Set<String> = [], answer: UploadConflictPolicy? = nil) {
+                        taken: Set<String> = [], answer: UploadConflictPolicy? = nil) async {
         defer { for file in files { try? FileManager.default.removeItem(at: file) } }
         guard canTransfer, let transfers, let transport = uploadTransport else { return }
+        let revision = sessionRevision
         var used = Set<String>()
         for file in files {
+            guard canTransfer, self.transfers === transfers, sessionRevision == revision,
+                  self.profile(profile.id) == profile, !Task.isCancelled else { return }
             let name = file.lastPathComponent
             let conflict: UploadConflictPolicy
             if taken.contains(name) {
@@ -530,9 +533,10 @@ final class AppModel {
             } else { conflict = used.contains(name) ? .keepBoth : .fail } // Two files of one name were chosen together.
             used.insert(name)
             do {
-                try transfers.enqueueUpload(consuming: file, named: name, to: profile, directory: directory, conflict: conflict,
-                                            service: transport, onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
-            } catch { errorMessage = "“\(RemotePath.displayName(name))” wasn’t queued. \(error.localizedDescription)" }
+                try await transfers.enqueueUpload(consuming: file, named: name, to: profile, directory: directory, conflict: conflict,
+                                                  service: transport, onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
+            } catch is CancellationError { return }
+            catch { errorMessage = "“\(RemotePath.displayName(name))” wasn’t queued. \(error.localizedDescription)" }
         }
     }
     /// Queues copies of files on one server into a folder on another, or elsewhere on the same one.
@@ -568,16 +572,19 @@ final class AppModel {
     /// Failed and interrupted transfers already looked at in the Transfers list, which the progress bar no
     /// longer points to.
     private var seenTransferProblems: Set<UUID> = []
-    func unseenTransferProblems(in items: [ManagedTransfer]) -> Int {
-        items.filter { ($0.state == .failed || $0.state == .interrupted) && !seenTransferProblems.contains($0.id) }.count
+    var unseenTransferProblems: Int {
+        transfers?.problemTransferIDs.subtracting(seenTransferProblems).count ?? 0
     }
     func transferProblemsSeen() {
-        let problems = Set(transfers?.items.filter { $0.state == .failed || $0.state == .interrupted }.map(\.id) ?? [])
+        let problems = transfers?.problemTransferIDs ?? []
         if problems != seenTransferProblems { seenTransferProblems = problems }
+    }
+    func markConnected(_ id: UUID) {
+        if connectionStates[id] != "Connected" { connectionStates[id] = "Connected" }
     }
     /// A server reached outside the folder and reader on screen, as when choosing where a copy goes.
     func noteConnected(_ id: UUID) {
-        if connectionStates[id] != "Connected" { connectionStates[id] = "Connected" }
+        markConnected(id)
         // Counted among the servers kept connected, as the one used longest ago.
         if !hostOrder.contains(id) { hostOrder.insert(id, at: 0) }
     }
@@ -731,7 +738,9 @@ final class AppModel {
     /// A live failure can offer a standalone pin or a folder member. Only a
     /// copy from this exact server route and byte path is a candidate.
     func offlineCopy(profile: ConnectionProfile, path: String) -> OfflinePin? {
-        offlinePins.lazy.filter { $0.path.utf8.elementsEqual(path.utf8) && $0.matches(profile, path: path) }
+        guard !offlinePins.isEmpty else { return nil }
+        let route = OfflinePin.routeKey(profile)
+        return offlinePins.lazy.filter { $0.matches(profile, routeKey: route, path: path) }
             .max { $0.savedAt < $1.savedAt }
     }
     func openOfflineCopy(_ pin: OfflinePin) {
@@ -742,10 +751,14 @@ final class AppModel {
         }
     }
     func offlinePin(profile: ConnectionProfile, path: String) -> OfflinePin? {
-        standaloneOfflinePins.first { $0.matches(profile, path: path) }
+        guard !offlinePins.isEmpty else { return nil }
+        let route = OfflinePin.routeKey(profile)
+        return standaloneOfflinePins.first { $0.matches(profile, routeKey: route, path: path) }
     }
     func offlineFolder(profile: ConnectionProfile, path: String) -> OfflineFolderPin? {
-        offlineFolders.first { $0.matches(profile, path: path) }
+        guard !offlineFolders.isEmpty else { return nil }
+        let route = OfflinePin.routeKey(profile)
+        return offlineFolders.first { $0.matches(profile, routeKey: route, path: path) }
     }
     func pinOffline(profile: ConnectionProfile, entry: RemoteEntry, includeHidden: Bool = false, incremental: Bool = false) {
         guard pinTask == nil, isForeground, !isDisconnecting, disconnectWork == nil,
@@ -941,7 +954,7 @@ final class AppModel {
         if !demo {
             do { try await readingPositions.remove(connectionID: id) }
             catch { errorMessage = error.localizedDescription }
-            storeFolderSortOrders(folderSortOrders().filter { !$0[0].hasPrefix(id.uuidString + "|") })
+            sortStore.remove(connectionID: id)
         }
         await updateLibrary { library in
             library.connections.removeAll { $0.id == id }
@@ -964,64 +977,16 @@ final class AppModel {
         await resources.clearCache()
         await RemoteImageDecoder.shared.clear()
     }
-    private static let folderSortKey = "folderSortOrders-v1"
-    /// Most folders whose sort choice is remembered; the least recently changed is dropped first.
-    static let folderSortLimit = 200
-    /// A folder's remembered sort, or Name. Demo never reads or writes these choices.
+    static let folderSortLimit = FolderSortStore.limit
     func folderSortOrder(_ id: UUID, path: String) -> FolderSortOrder {
-        guard !demo else { return .name }
-        let key = id.uuidString + "|" + path
-        return folderSortOrders().last { $0[0] == key }.flatMap { FolderSortOrder(rawValue: $0[1]) } ?? .name
+        demo ? .name : sortStore.order(for: id.uuidString + "|" + path)
     }
-    /// Remembers a user's sort choice for a canonical folder path. Name is the default, so it is
-    /// stored as no entry at all.
     func setFolderSortOrder(_ order: FolderSortOrder, id: UUID, path: String) {
         guard !demo else { return }
-        let key = id.uuidString + "|" + path
-        var entries = folderSortOrders().filter { $0[0] != key }
-        if order != .name { entries.append([key, order.rawValue]) }
-        storeFolderSortOrders(Array(entries.suffix(Self.folderSortLimit)))
+        sortStore.set(order, for: id.uuidString + "|" + path)
     }
-    /// Stored as [key, order] pairs, oldest first. Read from the file each time: every window has
-    /// its own model, and a copy held here would be written back over another window's choice.
-    func folderSortOrders() -> [[String]] {
-        moveFolderSortOrdersOutOfPreferences()
-        guard let bytes = try? Data(contentsOf: folderSortFile),
-              let entries = try? JSONDecoder().decode([[String]].self, from: bytes) else { return [] }
-        return entries.filter { $0.count == 2 }
-    }
-    private func storeFolderSortOrders(_ entries: [[String]]) {
-        moveFolderSortOrdersOutOfPreferences()
-        writeFolderSortOrders(entries)
-    }
-    @discardableResult private func writeFolderSortOrders(_ entries: [[String]]) -> Bool {
-        guard !entries.isEmpty else {
-            try? FileManager.default.removeItem(at: folderSortFile)
-            return !FileManager.default.fileExists(atPath: folderSortFile.path)
-        }
-        do {
-            try FileManager.default.createDirectory(at: folderSortFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let bytes = try JSONEncoder().encode(entries)
-            #if os(iOS)
-            try bytes.write(to: folderSortFile, options: [.atomic, .completeFileProtection])
-            #else
-            try bytes.write(to: folderSortFile, options: .atomic)
-            #endif
-            // Which folders exist on a server is not something a backup needs to carry.
-            var values = URLResourceValues(); values.isExcludedFromBackup = true
-            var file = folderSortFile
-            try? file.setResourceValues(values)
-            return true
-        } catch { return false }
-    }
-    /// Earlier versions kept these in the preferences file, the one place remote paths were stored
-    /// without complete file protection. The preference goes only once the file holds its entries.
-    private func moveFolderSortOrdersOutOfPreferences() {
-        guard let legacy = preferences.array(forKey: Self.folderSortKey) else { return }
-        let entries = (legacy as? [[String]])?.filter { $0.count == 2 } ?? []
-        guard FileManager.default.fileExists(atPath: folderSortFile.path) || writeFolderSortOrders(entries) else { return }
-        preferences.removeObject(forKey: Self.folderSortKey)
-    }
+    func folderSortOrders() -> [[String]] { demo ? [] : sortStore.allEntries() }
+    func flushFolderSortOrders() async { await sortStore.flush() }
     /// Forgets the trusted key of the saved endpoint, never unsaved edits in the connection form.
     func resetTrust(for profile: ConnectionProfile) async {
         await resetTrust(endpoint: .destination(of: profile), of: profile)
@@ -1560,7 +1525,7 @@ final class AppModel {
     }
     /// The switch under way. Requests run one at a time, so a second request made while the first
     /// is disconnecting can't save the Demo library as the one to restore.
-    private var demoSwitch: Task<Void, Never>?
+    @ObservationIgnored private var demoSwitch: Task<Void, Never>?
     func setDemo(_ enabled: Bool) async {
         while let pending = demoSwitch { await pending.value }
         guard enabled != demo else { return }

@@ -41,7 +41,7 @@ This is the one case in which a file can be replaced unasked. It needs a folder 
 
 ## Interruptions and Retry
 
-A transfer interrupted by a lost network, Disconnect, the app going to the background or a crash keeps its partial file on the server, and Transfers shows how much was sent. After the app has been closed in the middle of a transfer, that figure is the one saved up to two seconds before, so it can be a little short of what the server holds; Retry measures the server's copy and not the figure. **Retry** continues from the end of those bytes only if all of these hold:
+A transfer interrupted by a lost network, Disconnect, the app going to the background or a crash keeps its partial file on the server, and Transfers shows how much was sent. While bytes are moving, the queue saves progress in the background every two seconds. An interruption saves the new state before the app gives back its background time. Closing the app mid-transfer can leave the last saved figure a little short of what the server holds. **Retry** measures the server's copy and continues from the end of those bytes only if all of these hold:
 
 - the source still has the size and modification time it had when the partial file was written;
 - the partial file is a regular file no longer than the source; and

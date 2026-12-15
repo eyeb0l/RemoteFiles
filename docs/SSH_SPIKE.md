@@ -44,8 +44,9 @@ subsystem and version round trips on every operation. A cancelled caller returns
 while its operation drains the in-flight request and closes its handles. Any failed or
 cancelled operation retires the shared channel once its other users finish; the next operation
 opens a fresh one. A timed-out operation's deadline marks the channel closing before the timeout
-is reported, so no later operation reuses it: the work holds the channel until the server confirms
-its close, and reusing that half-closed channel failed the next request with NIO's "Output closed".
+is reported, so no later operation reuses it. If a browsing or walk request is still waiting five
+seconds after its channel was asked to close, the app closes the SSH socket. This also applies to
+unanswered deferred handle closes. Other work on that socket ends and the next request reconnects.
 Image, media and export transfers keep their own child channel, closed on
 completion, cancellation or timeout, so bulk reads never queue ahead of browsing requests.
 The files of one offline folder save share a single child channel instead, several at a time,
