@@ -64,6 +64,20 @@ final class EnhancedMarkdownPolicyTests: XCTestCase {
         XCTAssertTrue(EnhancedMarkdownPolicy.requiresEnhancedRendering("```MERMAID\ngraph TD\n A-->B\n```"))
     }
 
+    func testDiagramScriptRequiresAMermaidFenceOutsideLiteralExamples() throws {
+        for source in ["$x$ mentions mermaid", "<p>Mermaid</p>", "inline ```mermaid", "    ```mermaid\n    literal",
+                       "```mermaids\nx\n```", "```mermaid options\nx\n```", "````md\n```mermaid\nx\n```\n````"] {
+            XCTAssertFalse(EnhancedMarkdownPolicy.mayContainDiagram(source), source)
+            XCTAssertFalse(try DocumentTextIndex(text: source, markdown: true).requiresDiagramScript, source)
+        }
+        for source in ["  ~~~~ MeRmAiD  \r\ngraph TD\r\n  ~~~~", "> ```mermaid\n> graph TD\n> ```",
+                       "1. ```MERMAID\n   graph TD\n   ```", "- item\n\n  ~~~mermaid\n  graph TD\n  ~~~",
+                       "```mermaid\ngraph TD\nA-->B"] {
+            XCTAssertTrue(EnhancedMarkdownPolicy.mayContainDiagram(source), source)
+            XCTAssertTrue(try DocumentTextIndex(text: source, markdown: true).requiresDiagramScript, source)
+        }
+    }
+
     func testAllOfflineLibrariesAreBundled() throws {
         let scripts = try EnhancedMarkdownPolicy.rendererScripts()
         XCTAssertEqual(scripts.count, 5)
@@ -250,10 +264,43 @@ import WebKit
         XCTAssertEqual(probe?.attacks, 0)
         XCTAssertEqual(probe?.resources, 0)
     }
+    func testOpaqueImageUsesJPEGAndTransparencyUsesPNG() async throws {
+        for (alpha, mime) in [(CGImageAlphaInfo.noneSkipLast, "jpeg"), (.premultipliedLast, "png")] {
+            let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: alpha.rawValue))
+            let image = DisplayImage(image: try XCTUnwrap(context.makeImage()))
+            let data = try await EnhancedMarkdownWebView.Coordinator.dataURL(for: image)
+            XCTAssertTrue(data.hasPrefix("data:image/\(mime);base64,"))
+            let bytes = try XCTUnwrap(Data(base64Encoded: String(data.split(separator: ",")[1])))
+            XCTAssertNotNil(UIImage(data: bytes))
+        }
+    }
+
+    func testImageQueueBoundsAndDeduplicatesWorkEvenAcrossCancellation() async throws {
+        let rules = try await SVGResourceBlocker.rules()
+        let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "test", identityID: UUID())
+        let resolver = MarkdownImageResolver(file: URL(fileURLWithPath: "/fixture.png"))
+        let parent = EnhancedMarkdownWebView(text: "", scripts: [], rules: rules, readingPosition: .init(),
+            navigation: nil, location: .init(profile: profile, path: "/docs/index.md"), resolver: resolver, active: true,
+            onFinish: {}, onFailure: { XCTFail($0) }, openExternalLink: { _ in }, openDocumentLink: nil, openImage: { _, _ in })
+        let coordinator = parent.makeCoordinator()
+        coordinator.images = (0..<12).map { ("\($0).png", "picture") }
+        coordinator.finishedLoading = true
+        for i in 0..<12 { coordinator.loadImage(i); coordinator.loadImage(i) }
+        XCTAssertEqual(coordinator.imageTasks.count, 2)
+        XCTAssertEqual(coordinator.pendingImages, Array(2..<12))
+        coordinator.cancelImages()
+        coordinator.loadImage(0)
+        XCTAssertEqual(coordinator.pendingImages, [0])
+        while let task = coordinator.imageTasks.values.first { await task.value }
+        let references = await resolver.references
+        XCTAssertEqual(references, ["0.png"])
+    }
+
     func testRelativeLinksImagesAndDuplicateHeadingsUseNativeIntegration() async throws {
         let rules = try await SVGResourceBlocker.rules()
         let scripts = try EnhancedMarkdownPolicy.rendererScripts()
-        let source = "![Bounded image](picture.png)\n\n# Repeat\n\n$x$\n\n[Next](Guide.md#chapter) [Web](https://example.com)\n\n# Repeat\n\n# Repeat-1\n\n# Math $x$"
+        let source = "![Bounded image](picture.png)\n\n# Repeat\n\n$x$\n\n[Next](Guide.md#chapter) [Web](https://example.com)\n\n# Repeat\n\n# Repeat-1\n\n# Math $x$" + String(repeating: "\n\nMore text", count: 120)
         let image = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
             UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
         }
@@ -303,6 +350,33 @@ import WebKit
         XCTAssertTrue(imageReady, "Native decoded image bytes must display through the resource blocker")
         let references = await resolver.references
         XCTAssertEqual(references, ["picture.png"])
+        let before = try await inspect("document.querySelector('.rf-image').getBoundingClientRect().height", in: view) as? Double
+        view.scrollView.setContentOffset(CGPoint(x: 0, y: 3000), animated: false)
+        func waitForImage(_ visible: Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < deadline {
+                let ready = try await inspect("!!document.querySelector('.rf-image img')", in: view) as? Bool
+                if ready == visible { return }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTFail("Image did not change after scrolling")
+        }
+        try await waitForImage(false)
+        let reserved = try await inspect("parseFloat(document.querySelector('.rf-image').style.minHeight)", in: view) as? Double
+        XCTAssertEqual(try XCTUnwrap(reserved), try XCTUnwrap(before), accuracy: 1)
+        view.scrollView.setContentOffset(.zero, animated: false)
+        try await waitForImage(true)
+        let reloaded = await resolver.references
+        XCTAssertEqual(reloaded, ["picture.png", "picture.png"])
+        let lockDeadline = ContinuousClock.now + .seconds(3)
+        var lockCleared = false
+        while ContinuousClock.now < lockDeadline {
+            if (try await inspect("document.querySelector('.rf-image').style.minHeight", in: view) as? String) == "" {
+                lockCleared = true; break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(lockCleared, "The height lock clears once the reloaded image decodes")
     }
 
     func testDocumentWithoutDiagramsRendersWithoutLoadingMermaid() async throws {
@@ -388,6 +462,63 @@ import WebKit
         XCTAssertGreaterThan(updatedHeight, originalHeight * 2, "Accessibility sizing must change real text layout")
         XCTAssertTrue(web(window) === view, "Changing Dynamic Type must keep the current renderer")
         XCTAssertEqual(loads, 1, "Dynamic Type updates CSS without reloading the document or its images")
+    }
+
+    func testMarkdownClampsBounceAndRestoresAnAnchorAcrossReflowAndOneRecovery() async throws {
+        let rules = try await SVGResourceBlocker.rules()
+        let scripts = try EnhancedMarkdownPolicy.rendererScripts(includingDiagrams: false)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene); self.window = window
+        let position = DocumentReadingPosition()
+        position.rendered = CGPoint(x: 999_999, y: 999_999)
+        var loads = 0, failures = 0
+        let source = (0..<160).map { "Paragraph \($0) with enough words to wrap across several lines when reflowed.\n\n" }.joined()
+        func content(_ size: DynamicTypeSize, width: CGFloat) -> some View {
+            EnhancedMarkdownWebView(text: source, scripts: scripts, rules: rules, readingPosition: position,
+                navigation: nil, location: nil, resolver: nil, active: true, onFinish: { loads += 1 },
+                onFailure: { _ in failures += 1 }, openExternalLink: { _ in }, openDocumentLink: nil, openImage: { _, _ in })
+                .environment(\.dynamicTypeSize, size).frame(width: width, height: 400)
+        }
+        let host = UIHostingController(rootView: content(.large, width: 360))
+        window.rootViewController = host; window.makeKeyAndVisible()
+        func wait(_ ready: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(20)
+            while !ready() {
+                guard ContinuousClock.now < deadline else { throw CocoaError(.fileReadUnknown) }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        func web(_ root: UIView) -> WKWebView? {
+            if let view = root as? WKWebView { return view }
+            return root.subviews.lazy.compactMap { web($0) }.first
+        }
+        try await wait { loads == 1 }
+        let view = try XCTUnwrap(web(window)), scroll = view.scrollView
+        let coordinator = try XCTUnwrap(scroll.delegate as? EnhancedMarkdownWebView.Coordinator)
+        XCTAssertEqual(scroll.contentInsetAdjustmentBehavior, .never)
+        XCTAssertEqual(scroll.contentOffset.y, scroll.maximumReadingOffset.y, accuracy: 1)
+        XCTAssertEqual(scroll.contentOffset.x, 0, accuracy: 1)
+        scroll.setContentOffset(CGPoint(x: -10, y: -40), animated: false)
+        coordinator.scrollViewDidScroll(scroll)
+        XCTAssertEqual(position.rendered, .zero)
+        scroll.setContentOffset(CGPoint(x: 0, y: 1300), animated: false)
+        coordinator.scrollViewDidEndDecelerating(scroll)
+        try await wait { position.htmlAnchor != nil && abs(position.rendered.y - 1300) < 2 }
+        let original = try XCTUnwrap(position.htmlAnchor)
+        host.rootView = content(.large, width: 230)
+        try await wait { position.rendered.y > 1400 && position.htmlAnchor != nil }
+        let afterWidth = position.rendered.y
+        host.rootView = content(.xxxLarge, width: 230)
+        try await wait { position.rendered.y > afterWidth + 100 && position.htmlAnchor != nil }
+        let target = try await HTMLReadingAnchor.target(for: original, in: view)
+        XCTAssertEqual(try XCTUnwrap(target).y, scroll.contentOffset.y, accuracy: 5)
+        let before = scroll.contentOffset.y
+        coordinator.webViewWebContentProcessDidTerminate(view)
+        try await wait { loads == 2 && abs(scroll.contentOffset.y - before) < 3 }
+        XCTAssertEqual(failures, 0)
+        coordinator.webViewWebContentProcessDidTerminate(view)
+        XCTAssertEqual(failures, 1)
     }
 
     func testSavedPositionWaitsForRenderedGeometryAndSurvivesTheCommit() async throws {

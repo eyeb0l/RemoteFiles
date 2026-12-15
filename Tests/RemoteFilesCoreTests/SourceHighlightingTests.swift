@@ -34,6 +34,25 @@ private actor HighlightTokenizationGate {
 }
 
 final class SourceHighlightingTests: XCTestCase {
+    #if os(iOS)
+    @MainActor func testDirectRunsRestoreSyntaxAndPlainColourAfterOverlappingFindMatches() async throws {
+        let text = "// 🌍 e\u{301}\r\nlet name = 42"
+        let values = try await SourceHighlighting().runs(text, language: "swift", dark: false)
+        let syntax = try XCTUnwrap(values), keyword = (text as NSString).range(of: "let")
+        let run = try XCTUnwrap(syntax.runs.first { $0.range == keyword })
+        let storage = NSTextStorage(string: text, attributes: [.foregroundColor: UIColor.label])
+        for item in syntax.runs { storage.addAttribute(.foregroundColor, value: item.color, range: item.range) }
+        let original = NSAttributedString(attributedString: storage)
+        let coordinator = BoundedSourceTextView.Coordinator()
+        coordinator.highlight(NSRange(location: keyword.location, length: 7), in: storage, syntax: syntax)
+        XCTAssertEqual(storage.attribute(.foregroundColor, at: keyword.location, effectiveRange: nil) as? UIColor, .black)
+        coordinator.highlight(NSRange(location: keyword.location + 2, length: 6), in: storage, syntax: syntax)
+        XCTAssertEqual(storage.attribute(.foregroundColor, at: keyword.location, effectiveRange: nil) as? UIColor, run.color)
+        coordinator.highlight(nil, in: storage, syntax: syntax)
+        XCTAssertTrue(storage.isEqual(to: original))
+    }
+    #endif
+
     func testLanguageSelectionUsesFilenameAndKeepsUnknownTextPlain() {
         for (filename, language) in [
             ("/Projects/App.SWIFT", "swift"), ("README.md", "markdown"),

@@ -22,7 +22,9 @@ Explore Demo → Rich Markdown.md contains examples.
 - **Task lists:** completed and pending tasks retain read-only `☑` and `☐` markers;
   interactive HTML form controls remain blocked.
 
-Rendered scroll position survives Source/Rendered switches. Rich text follows
+The reader saves the visible text or block using the same bounded DOM inspection as
+[static HTML](HTML_PREVIEWS.md). It restores this location after a width or text-size
+change or a switch back from Source, falling back to coordinates when needed. Rich text follows
 the system Dynamic Type body size, including accessibility sizes. Changes update
 the existing preview immediately without reloading the document or its images. Headings and Find
 can reveal ordinary rendered text. Find still uses the native Markdown text index:
@@ -34,7 +36,9 @@ Images load lazily through the existing authenticated SFTP/offline resolver,
 which confines resources to the document folder and checks canonical paths.
 Tapping an image opens the native image viewer and its Share action. Images with
 web/data/file URL sources are not fetched. At most 128 images are considered in
-one rich document.
+one rich document. The renderer prepares at most two images at a time, using JPEG
+for opaque previews and PNG for transparency. It releases distant images while
+reserving their height, then reloads them as they approach the viewport.
 
 ## Structure limits
 
@@ -86,7 +90,8 @@ Content Security Policy, an all-resource content blocker, denied navigation and 
 nonpersistent data store provide independent boundaries. Only explicit HTTP/HTTPS
 link taps open the system browser. Generated SVG is sanitized again before display.
 
-Mermaid is 5.5 MB of script, so it's injected only when the document's text contains the word `mermaid`.
+The reader injects the bundled Mermaid script only for a parsed `mermaid` code
+fence. A memory warning clears the cached renderer scripts.
 
 The existing 2 MiB preview cap applies. Each document renders at most 32 Mermaid
 diagrams of at most 32 KiB each, with 250 edges per diagram. Mermaid initialization

@@ -351,6 +351,8 @@ private struct FindFixture: View {
         await state.navigation.search(inSource: true)
         XCTAssertEqual(state.navigation.matches.count, 2)
         try await assertSourceTarget(state, in: window)
+        let coordinator = try XCTUnwrap(sourceView(window)?.delegate as? BoundedSourceTextView.Coordinator)
+        let builds = coordinator.contentBuilds
         let firstOffset = try XCTUnwrap(sourceView(window)).contentOffset.y
         XCTAssertGreaterThan(firstOffset, 1_000)
         state.navigation.move(1, inSource: true)
@@ -361,6 +363,10 @@ private struct FindFixture: View {
         state.navigation.move(-1, inSource: true)
         try await assertSourceTarget(state, in: window)
         XCTAssertEqual(state.navigation.selected, 1)
+        state.navigation.closeFind()
+        try await waitUntil { coordinator.lastRevealRange == nil }
+        XCTAssertEqual(coordinator.contentBuilds, builds, "Next, Previous and Done must only edit attributes in place")
+        XCTAssertTrue(sourceView(window)?.delegate === coordinator)
     }
 }
 #endif

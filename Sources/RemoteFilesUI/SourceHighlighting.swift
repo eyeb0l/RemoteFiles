@@ -60,6 +60,38 @@ actor SourceHighlighting {
     func clear() { generation += 1; cache.removeAll(); order.removeAll() }
 
     func highlight(_ source: String, language: String?, dark: Bool) async throws -> AttributedString? {
+        try await styled(source, language: language) { tokens in
+            var result = AttributedString()
+            for token in tokens {
+                try Task.checkCancellation()
+                var run = AttributedString(token.content)
+                run.foregroundColor = Self.color(token.type.rawValue, dark: dark)
+                result.append(run)
+            }
+            return result
+        }
+    }
+
+    #if os(iOS)
+    func runs(_ source: String, language: String?, dark: Bool) async throws -> SourceHighlightRuns? {
+        try await styled(source, language: language) { tokens in
+            var offset = 0
+            var runs: [(range: NSRange, color: UIColor)] = []
+            runs.reserveCapacity(tokens.count)
+            for token in tokens {
+                try Task.checkCancellation()
+                let length = token.content.utf16.count
+                if length > 0, let color = Self.color(token.type.rawValue, dark: dark) {
+                    runs.append((NSRange(location: offset, length: length), UIColor(color)))
+                }
+                offset += length
+            }
+            return SourceHighlightRuns(runs: runs)
+        }
+    }
+    #endif
+
+    private func styled<Result>(_ source: String, language: String?, style: ([SourceCodeToken]) throws -> Result) async throws -> Result? {
         try Task.checkCancellation()
         guard let language, !source.isEmpty, source.utf8.count <= Self.byteLimit, !Self.hasLongLine(source) else { return nil }
         let epoch = generation
@@ -79,13 +111,7 @@ actor SourceHighlighting {
             pendingCache = Cached(tokens: tokens, cost: source.utf8.count * 2 + tokens.count * 80)
         }
         guard tokens.contains(where: { $0.type != .plain }) else { return nil }
-        var result = AttributedString()
-        for token in tokens {
-            try Task.checkCancellation()
-            var run = AttributedString(token.content)
-            run.foregroundColor = Self.color(token.type.rawValue, dark: dark)
-            result.append(run)
-        }
+        let result = try style(tokens)
         try Task.checkCancellation()
         guard epoch == generation else { throw CancellationError() }
         // A request may be cancelled while styling its tokens. Cache only after all
@@ -136,21 +162,20 @@ struct SourceCodeView: View {
     @State private var highlightRuns: SourceHighlightRuns?
     #endif
     private struct Request: Equatable {
-        let text: String; let language: String?; let dark: Bool
+        let text: String; let language: String?; let dark: Bool; let bounded: Bool
         static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.language == rhs.language && lhs.dark == rhs.dark && sameBytes(lhs.text, rhs.text)
+            lhs.language == rhs.language && lhs.dark == rhs.dark && lhs.bounded == rhs.bounded && sameBytes(lhs.text, rhs.text)
         }
     }
     private struct Work: Equatable { let request: Request; let phase: ScenePhase }
-    private var request: Request { .init(text: text, language: language, dark: colorScheme == .dark) }
+    private var request: Request { .init(text: text, language: language, dark: colorScheme == .dark, bounded: bounded) }
 
     var body: some View {
         Group {
             #if os(iOS)
             if bounded {
                 BoundedSourceTextView(text: text,
-                    highlighted: highlightedRequest == request ? highlighted : nil,
-                    highlightRevision: highlightRevision, highlightRuns: highlightRuns,
+                    highlightRevision: highlightRevision, highlightRuns: highlightedRequest == request ? highlightRuns : nil,
                     readingPosition: readingPosition, reveal: reveal, wrapLines: wrapLines,
                     revealPending: revealPending, onReveal: onReveal)
                 .scrollsToBottomEdge()
@@ -160,21 +185,32 @@ struct SourceCodeView: View {
             #endif
         }
         .task(id: Work(request: request, phase: scenePhase)) {
-            guard scenePhase == .active else { return }
+            guard scenePhase == .active, highlightedRequest != request else { return }
             let input = request
             do {
-                let result = try await SourceHighlighting.shared.highlight(input.text, language: input.language, dark: input.dark)
-                try Task.checkCancellation()
                 #if os(iOS)
-                let runs = await Task.detached(priority: .userInitiated) { result.map(SourceHighlightRuns.init) }.value
-                try Task.checkCancellation()
-                highlightRuns = runs
+                if bounded {
+                    let runs = try await SourceHighlighting.shared.runs(input.text, language: input.language, dark: input.dark)
+                    try Task.checkCancellation()
+                    highlightRuns = runs
+                    if runs != nil { highlightRevision &+= 1 }
+                } else {
+                    try await highlightOrdinaryText(input)
+                }
+                #else
+                try await highlightOrdinaryText(input)
                 #endif
-                highlighted = result; highlightedRequest = input; highlightRevision &+= 1
+                highlightedRequest = input
                 readingPosition?.sourceHighlights += 1
             } catch is CancellationError { }
             catch { highlighted = nil }
         }
+    }
+
+    private func highlightOrdinaryText(_ input: Request) async throws {
+        let result = try await SourceHighlighting.shared.highlight(input.text, language: input.language, dark: input.dark)
+        try Task.checkCancellation()
+        highlighted = result
     }
 
     private var ordinaryText: some View {

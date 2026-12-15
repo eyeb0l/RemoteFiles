@@ -3,6 +3,11 @@ import SwiftUI
 import WebKit
 import RemoteFilesCore
 
+struct PreviewRequest: Equatable {
+    let text: ExactText
+    let retry: Int
+}
+
 struct HTMLContentView: View {
     let text: String
     let filename: String
@@ -10,6 +15,7 @@ struct HTMLContentView: View {
     @Environment(\.openURL) private var openURL
     @ScaledMetric(relativeTo: .body) private var fontSize = 17.0
     @State private var rules: WKContentRuleList?
+    @State private var retry = 0
     @State private var error: String?
     @State private var loaded = false
     @State private var needsScripts = false
@@ -17,7 +23,13 @@ struct HTMLContentView: View {
     var body: some View {
         ZStack {
             if let error {
-                ContentUnavailableView("Rendered Preview Unavailable", systemImage: "doc.text", description: Text(error))
+                ContentUnavailableView {
+                    Label("Rendered Preview Unavailable", systemImage: "doc.text")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button("Try Again") { retry &+= 1 }
+                }
             } else if let rules {
                 StaticHTMLWebView(text: text, filename: filename, rules: rules, readingPosition: readingPosition, fontScale: fontSize / 17,
                     onFinish: { needsScripts = $0; loaded = true },
@@ -34,8 +46,8 @@ struct HTMLContentView: View {
             } else { LoadingPlaceholder(label: "Rendering HTML…", shape: .document) }
         }
         .confirmingExternalLink($linkToConfirm)
-        .task(id: ExactText(text: text)) {
-            rules = nil; error = nil; loaded = false; needsScripts = false
+        .task(id: PreviewRequest(text: ExactText(text: text), retry: retry)) {
+            error = nil; loaded = false; needsScripts = false
             do {
                 // The shared blocker denies every automatic resource request.
                 let blockers = try await SVGResourceBlocker.rules()
@@ -48,7 +60,7 @@ struct HTMLContentView: View {
                 try await Task.sleep(for: .seconds(30))
                 if !loaded { error = "This HTML could not finish rendering. Use Source to inspect it." }
             } catch is CancellationError { }
-            catch { self.error = error.localizedDescription }
+            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
 }
@@ -138,181 +150,20 @@ struct StaticHTMLWebView: UIViewRepresentable {
         coordinator.detach()
         view.stopLoading(); view.navigationDelegate = nil; view.scrollView.delegate = nil
     }
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, UIScrollViewDelegate {
-        var text: String?
+    @MainActor final class Coordinator: WebReadingCoordinator, WKNavigationDelegate {
         /// The current text size, and the one the loading document's wrapper was built with.
         var textScale: Double = 1
         var loadedTextScale: Double = 1
-        var navigation: WKNavigation?
-        var initialNavigation = true
-        var finishedLoading = false
-        var active = true
-        weak var view: AnchoredHTMLWebView?
-        private var revision: String?
-        private var sessionID = UUID()
-        private var generation = UUID()
-        private var captureTask: Task<Void, Never>?
-        private var geometryObservation: NSKeyValueObservation?
-        private var restorationTask: Task<Void, Never>?
-        private var restoring = false
-        private var applyingRestoration = false
-        private var expectedOffset = CGPoint.zero
-        private var restorationViewport = CGSize.zero
-        private var restorationContent = CGSize.zero
-        let readingPosition: DocumentReadingPosition
         let onFinish: (Bool) -> Void
         let onFailure: (String) -> Void
         let openExternalLink: (URL) -> Void
         var confirmExternalLink: ((URL) -> Void)?
-        private let captureAnchor: (WKWebView) async throws -> SavedReadingPosition.Anchor?
         init(readingPosition: DocumentReadingPosition, onFinish: @escaping (Bool) -> Void,
              onFailure: @escaping (String) -> Void, openExternalLink: @escaping (URL) -> Void,
              captureAnchor: @escaping (WKWebView) async throws -> SavedReadingPosition.Anchor? = { try await HTMLReadingAnchor.capture(in: $0) }) {
-            self.readingPosition = readingPosition; self.onFinish = onFinish
+            self.onFinish = onFinish
             self.onFailure = onFailure; self.openExternalLink = openExternalLink
-            self.captureAnchor = captureAnchor
-        }
-        func attach(_ view: AnchoredHTMLWebView) {
-            self.view = view
-            readingPosition.htmlSessionID = sessionID
-            readingPosition.captureHTMLPosition = { [weak self] in await self?.capturePosition() }
-            view.layoutChanged = { [weak self] in self?.restorePosition() }
-            view.userScrolled = { [weak self] in self?.cancelRestoration() }
-        }
-        func beginLoading(_ text: String) {
-            renewSession()
-            revision = SavedReadingPosition.revision(for: text)
-            self.text = text; initialNavigation = true; finishedLoading = false; restoring = false
-            geometryObservation = nil
-        }
-        /// Preparation may discard replacement bytes and return to this loaded document.
-        /// Reclaim only an unowned session for our revision, keeping the live viewport.
-        func resumeTrackingIfNeeded() {
-            let preparedRevision = readingPosition.revision
-            guard active, finishedLoading, readingPosition.htmlSessionID == nil,
-                  let revision, revision == preparedRevision else { return }
-            renewSession()
-        }
-        private func renewSession() {
-            generation = UUID()
-            captureTask?.cancel(); restorationTask?.cancel(); restoring = false
-            sessionID = UUID()
-            readingPosition.htmlSessionID = sessionID
-            readingPosition.captureHTMLPosition = { [weak self] in await self?.capturePosition() }
-        }
-        @discardableResult
-        func detach() -> Task<Void, Never> {
-            active = false
-            restorationTask?.cancel(); captureTask?.cancel(); geometryObservation = nil
-            view?.layoutChanged = nil; view?.userScrolled = nil
-            // Keep only this final capture alive through representable teardown. Session
-            // and generation checks prevent it writing into a replacement reader.
-            return Task { [self, view] in
-                await capturePosition()
-                withExtendedLifetime(view) {} // Final DOM capture has a one-second deadline.
-                if readingPosition.htmlSessionID == sessionID {
-                    readingPosition.captureHTMLPosition = nil
-                    readingPosition.htmlSessionID = nil
-                    await readingPosition.flush()
-                }
-            }
-        }
-        func capturePosition(attempt: Int = 0) async {
-            guard finishedLoading, !restoring, let view,
-                  readingPosition.htmlSessionID == sessionID else { return }
-            let token = generation
-            let offset = view.scrollView.contentOffset
-            recordCoordinateFallback(offset)
-            let anchor: SavedReadingPosition.Anchor?
-            do { anchor = try await captureAnchor(view) }
-            catch {
-                // A newly launched web process may miss the short inspection deadline.
-                // Retry only while this renderer still owns the same live session.
-                if active, attempt < 2, token == generation, !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-                    await capturePosition(attempt: attempt + 1)
-                }
-                return // The current coordinate fallback was saved before inspection.
-            }
-            guard !Task.isCancelled, token == generation, !restoring, readingPosition.htmlSessionID == sessionID,
-                  abs(view.scrollView.contentOffset.y - offset.y) < 1,
-                  abs(view.scrollView.contentOffset.x - offset.x) < 1 else { return }
-            readingPosition.htmlAnchor = anchor
-            readingPosition.rendered = CGPoint(x: max(0, offset.x), y: max(0, offset.y))
-        }
-        private func recordCoordinateFallback(_ offset: CGPoint) {
-            guard finishedLoading, !restoring, readingPosition.htmlSessionID == sessionID,
-                  offset.x.isFinite, offset.y.isFinite else { return }
-            let point = CGPoint(x: max(0, offset.x), y: max(0, offset.y))
-            if point != readingPosition.rendered {
-                // A previous DOM anchor must not override a newer native position if
-                // inspection fails or this renderer disappears before it completes.
-                readingPosition.htmlAnchor = nil
-                readingPosition.rendered = point
-            }
-        }
-        func restorePosition() {
-            guard active, finishedLoading, let view, !view.scrollView.isDragging,
-                  !view.scrollView.isDecelerating, readingPosition.htmlSessionID == sessionID else { return }
-            captureTask?.cancel(); restorationTask?.cancel()
-            restoring = true
-            expectedOffset = view.scrollView.contentOffset
-            restorationViewport = view.bounds.size
-            restorationContent = view.scrollView.contentSize
-            generation = UUID()
-            let token = generation
-            let anchor = readingPosition.htmlAnchor
-            let fallback = readingPosition.rendered
-            restorationTask = Task { [weak self, weak view] in
-                defer {
-                    if let self, self.generation == token { self.restoring = false }
-                }
-                // A hidden/replaced viewport must not consume its saved anchor before
-                // it has a real layout. The wait is bounded and cancelled on detach.
-                for _ in 0..<25 {
-                    guard let view else { return }
-                    if view.window != nil, view.bounds.width > 0, view.bounds.height > 0 { break }
-                    do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-                }
-                guard let view, view.window != nil, view.bounds.width > 0, view.bounds.height > 0 else { return }
-                // WebKit lays out asynchronously after UIKit bounds/text-size changes.
-                // Keep the original target throughout these bounded corrections.
-                var corrections = 0
-                for attempt in 0..<60 {
-                    do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-                    guard let self, self.active, self.generation == token,
-                          self.readingPosition.htmlSessionID == self.sessionID,
-                          !view.scrollView.isDragging, !view.scrollView.isDecelerating else { return }
-                    let maxY = view.scrollView.maximumReadingOffset.y
-                    // didFinish/DOM readiness can precede delivery of WebKit's native
-                    // scroll geometry. Do not consume the target by clamping it to zero
-                    // during that interval. Truly shorter documents clamp at the deadline.
-                    if attempt < 59, fallback.y > 0,
-                       (maxY == 0 || (anchor == nil && maxY + 1 < fallback.y)) { continue }
-                    let target: CGPoint?
-                    if let anchor { target = try? await HTMLReadingAnchor.target(for: anchor, in: view) }
-                    else { target = nil }
-                    guard !Task.isCancelled, self.active, self.generation == token,
-                          self.readingPosition.htmlSessionID == self.sessionID,
-                          !view.scrollView.isDragging, !view.scrollView.isDecelerating else { return }
-                    let scroll = view.scrollView
-                    // DOM work only resolves geometry. Apply scrolling natively after
-                    // cancellation checks so an old WebKit reply cannot undo user input.
-                    let limit = scroll.maximumReadingOffset
-                    self.expectedOffset = CGPoint(x: min(max(0, fallback.x), limit.x),
-                                                  y: min(max(0, target?.y ?? fallback.y), limit.y))
-                    self.restorationViewport = view.bounds.size
-                    self.restorationContent = scroll.contentSize
-                    self.applyingRestoration = true
-                    scroll.setContentOffset(self.expectedOffset, animated: false)
-                    self.applyingRestoration = false
-                    corrections += 1
-                    if corrections >= 3 { break }
-                }
-                guard let self, !Task.isCancelled, self.generation == token else { return }
-                self.restoring = false
-                await self.capturePosition()
-            }
+            super.init(readingPosition: readingPosition, captureAnchor: captureAnchor)
         }
         func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             if initialNavigation, action.navigationType == .other, action.targetFrame?.isMainFrame == true,
@@ -347,84 +198,344 @@ struct StaticHTMLWebView: UIViewRepresentable {
                 switch result {
                 case .success(let value):
                     let needsScripts = hasScripts && (value as? Bool ?? false)
-                    self.afterNativeGeometry(of: view, token: token) { [weak self] in
+                    if needsScripts { self.onFinish(true); return }
+                    self.afterNativeGeometry(of: view) { [weak self] in
                         guard let self else { return }
                         self.finishedLoading = true
+                        self.markLoadSucceeded()
                         self.resumeTrackingIfNeeded()
                         self.restorePosition()
-                        self.onFinish(needsScripts)
+                        self.onFinish(false)
                     }
                 case .failure(let error):
                     self.onFailure("The HTML preview could not finish loading: " + error.localizedDescription)
                 }
             }
         }
-        /// didFinish and DOM readiness can precede WebKit's first layer-tree commit,
-        /// which then resets the native offset to the top. Restoration, capture and
-        /// scroll tracking start only once that commit has supplied native geometry.
-        /// A reused viewport keeps its geometry; its changed revision starts at the top.
-        private func afterNativeGeometry(of view: WKWebView, token: UUID, _ ready: @escaping () -> Void) {
-            func committed(_ scroll: UIScrollView) -> Bool { scroll.contentSize.width > 0 && scroll.contentSize.height > 0 }
-            guard !committed(view.scrollView) else { ready(); return }
-            geometryObservation = view.scrollView.observe(\.contentSize) { [weak self] scroll, _ in
-                guard MainActor.assumeIsolated({ committed(scroll) }) else { return }
-                // Leave this callback and WebKit's commit, including its offset reset, first.
-                Task { @MainActor [weak self] in
-                    guard let self, self.active, self.generation == token, self.geometryObservation != nil else { return }
-                    self.geometryObservation = nil
-                    ready()
-                }
-            }
+        func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            if navigation === self.navigation { failed() }
         }
-        func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard active, finishedLoading else { return }
-            if restoring {
-                let layoutChanged = restorationViewport != scrollView.bounds.size || restorationContent != scrollView.contentSize
-                restorationViewport = scrollView.bounds.size
-                restorationContent = scrollView.contentSize
-                if applyingRestoration { return }
-                if layoutChanged {
-                    let limit = scrollView.maximumReadingOffset
-                    let clamped = CGPoint(x: min(max(0, expectedOffset.x), limit.x),
-                                          y: min(max(0, expectedOffset.y), limit.y))
-                    if abs(scrollView.contentOffset.y - clamped.y) < 1 &&
-                        abs(scrollView.contentOffset.x - clamped.x) < 1 {
-                        expectedOffset = clamped
-                        return
-                    }
-                }
-                if abs(scrollView.contentOffset.y - expectedOffset.y) < 1 &&
-                    abs(scrollView.contentOffset.x - expectedOffset.x) < 1 { return }
-                // Keyboard and accessibility scrolling can arrive without touch flags.
-                // Only our own offset writes and reflow corrections are suppressed.
-                cancelRestoration()
-            }
-            recordCoordinateFallback(scrollView.contentOffset)
-            captureTask?.cancel()
-            captureTask = Task { [weak self] in
-                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-                await self?.capturePosition()
-            }
+        func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if navigation === self.navigation { failed() }
         }
-        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { cancelRestoration() }
-        private func cancelRestoration() {
-            guard finishedLoading else { return }
-            generation = UUID()
-            restorationTask?.cancel(); restoring = false
+        func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
+            guard active, let text else { return }
+            guard !recovered else { failed(); return }
+            beginLoading(text, recovering: true)
+            loadedTextScale = textScale
+            navigation = view.loadHTMLString(StaticHTMLWebView.html(text, textScale: textScale), baseURL: nil)
         }
-        func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed() }
-        func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed() }
-        func webViewWebContentProcessDidTerminate(_ view: WKWebView) { failed() }
         private func failed() {
-            generation = UUID(); finishedLoading = false; restoring = false
-            restorationTask?.cancel(); captureTask?.cancel(); geometryObservation = nil
-            if active { onFailure("This HTML could not be rendered. Use Source or refresh to try again.") }
+            stopTracking()
+            if active { onFailure("This HTML could not be rendered. Use Source to inspect it.") }
         }
+    }
+}
+
+/// Native offsets and isolated-world DOM anchors share a session across layout
+/// changes. A replacement document owns a new session, even in a reused web view.
+@MainActor class WebReadingCoordinator: NSObject, UIScrollViewDelegate {
+    var text: String?
+    private(set) var recovered = false
+    private var recoveryCount = 0
+    private static let maximumRecoveries = 3
+    var navigation: WKNavigation?
+    var initialNavigation = true
+    var finishedLoading = false
+    var active = true
+    weak var view: AnchoredHTMLWebView?
+    private var revision: String?
+    private var sessionID = UUID()
+    private(set) var generation = UUID()
+    private var captureTask: Task<Void, Never>?
+    private var geometryDeadline: Task<Void, Never>?
+    private var geometryObservation: NSKeyValueObservation?
+    private var restorationTask: Task<Void, Never>?
+    private var resizeCapture: Task<SavedReadingPosition.Anchor?, Never>?
+    private var rearmTask: Task<Void, Never>?
+    var recoveryRearmDelay: Duration = .seconds(2)
+    private var restoring = false
+    private var applyingRestoration = false
+    private var expectedOffset = CGPoint.zero
+    private var restorationViewport = CGSize.zero
+    private var restorationContent = CGSize.zero
+    let readingPosition: DocumentReadingPosition
+    private let captureAnchor: (WKWebView) async throws -> SavedReadingPosition.Anchor?
+    init(readingPosition: DocumentReadingPosition,
+         captureAnchor: @escaping (WKWebView) async throws -> SavedReadingPosition.Anchor? = { try await HTMLReadingAnchor.capture(in: $0) }) {
+        self.readingPosition = readingPosition
+        self.captureAnchor = captureAnchor
+    }
+    func attach(_ view: AnchoredHTMLWebView) {
+        self.view = view
+        readingPosition.htmlSessionID = sessionID
+        readingPosition.captureHTMLPosition = { [weak self] in await self?.capturePosition() }
+        view.willResize = { [weak self] in self?.prepareForResize() }
+        view.layoutChanged = { [weak self] in self?.restorePosition() }
+        view.userScrolled = { [weak self] in self?.cancelRestoration() }
+    }
+    /// A resize can arrive before the last scroll's debounced DOM inspection. Submit
+    /// the inspection while WebKit still has the old bounds, then await it at restoration.
+    private func prepareForResize() {
+        guard active, finishedLoading, !restoring, resizeCapture == nil, let view,
+              readingPosition.htmlSessionID == sessionID, readingPosition.htmlAnchor == nil,
+              readingPosition.rendered.y > 0, !view.scrollView.isDragging, !view.scrollView.isDecelerating else { return }
+        resizeCapture = Task.immediate { [captureAnchor] in try? await captureAnchor(view) }
+    }
+    private func cancelResizeCapture() {
+        resizeCapture?.cancel(); resizeCapture = nil
+    }
+    func beginLoading(_ text: String, recovering: Bool = false) {
+        rearmTask?.cancel(); rearmTask = nil
+        recovered = recovering
+        recoveryCount = recovering ? recoveryCount + 1 : 0
+        renewSession()
+        revision = SavedReadingPosition.revision(for: text)
+        self.text = text; initialNavigation = true; finishedLoading = false; restoring = false
+        // A reused viewport can still report the previous document's full geometry.
+        // Start it at WebKit's commit offset before tracking resumes, so the commit's
+        // own reset cannot look like a new non-touch scroll and cancel restoration.
+        if recovering { view?.scrollView.setContentOffset(.zero, animated: false) }
+        cancelGeometryWait()
+    }
+    /// A recovered WebContent process that stays up cleanly can recover again from a later
+    /// background memory kill (up to `maximumRecoveries`), while a crash during load breaks the loop.
+    func markLoadSucceeded() {
+        guard recovered, recoveryCount < Self.maximumRecoveries else { return }
+        rearmTask?.cancel()
+        let finishedNavigation = navigation, delay = recoveryRearmDelay
+        rearmTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, self.active, self.finishedLoading, self.navigation === finishedNavigation else { return }
+            self.recovered = false
+            self.rearmTask = nil
+        }
+    }
+    /// Preparation may discard replacement bytes and return to this loaded document.
+    /// Reclaim only an unowned session for our revision, keeping the live viewport.
+    func resumeTrackingIfNeeded() {
+        let preparedRevision = readingPosition.revision
+        guard active, finishedLoading, readingPosition.htmlSessionID == nil,
+              let revision, revision == preparedRevision else { return }
+        renewSession()
+    }
+    private func renewSession() {
+        generation = UUID()
+        cancelResizeCapture()
+        captureTask?.cancel(); restorationTask?.cancel(); restoring = false
+        sessionID = UUID()
+        readingPosition.htmlSessionID = sessionID
+        readingPosition.captureHTMLPosition = { [weak self] in await self?.capturePosition() }
+    }
+    @discardableResult
+    func detach() -> Task<Void, Never> {
+        active = false
+        rearmTask?.cancel(); rearmTask = nil
+        restorationTask?.cancel(); captureTask?.cancel(); cancelGeometryWait()
+        cancelResizeCapture()
+        view?.layoutChanged = nil; view?.userScrolled = nil; view?.willResize = nil
+        // Keep only this final capture alive through representable teardown. Session
+        // and generation checks prevent it writing into a replacement reader.
+        return Task { [self, view] in
+            await capturePosition()
+            withExtendedLifetime(view) {} // Final DOM capture has a one-second deadline.
+            if readingPosition.htmlSessionID == sessionID {
+                readingPosition.captureHTMLPosition = nil
+                readingPosition.htmlSessionID = nil
+                await readingPosition.flush()
+            }
+        }
+    }
+    func capturePosition(attempt: Int = 0) async {
+        guard !Task.isCancelled, finishedLoading, !restoring, let view,
+              readingPosition.htmlSessionID == sessionID else { return }
+        let token = generation
+        let offset = view.scrollView.contentOffset
+        recordCoordinateFallback(offset)
+        let anchor: SavedReadingPosition.Anchor?
+        do { anchor = try await captureAnchor(view) }
+        catch {
+            // A newly launched web process may miss the short inspection deadline.
+            // Retry only while this renderer still owns the same live session.
+            if active, attempt < 2, token == generation, !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                await capturePosition(attempt: attempt + 1)
+            }
+            return // The current coordinate fallback was saved before inspection.
+        }
+        guard !Task.isCancelled, token == generation, !restoring, readingPosition.htmlSessionID == sessionID,
+              abs(view.scrollView.contentOffset.y - offset.y) < 1,
+              abs(view.scrollView.contentOffset.x - offset.x) < 1 else { return }
+        readingPosition.htmlAnchor = anchor
+        readingPosition.rendered = CGPoint(x: max(0, offset.x), y: max(0, offset.y))
+    }
+    private func recordCoordinateFallback(_ offset: CGPoint) {
+        guard finishedLoading, !restoring, readingPosition.htmlSessionID == sessionID,
+              offset.x.isFinite, offset.y.isFinite else { return }
+        let point = CGPoint(x: max(0, offset.x), y: max(0, offset.y))
+        if point != readingPosition.rendered {
+            // A previous DOM anchor or pre-resize capture must not override a newer native position if
+            // inspection fails or this renderer disappears before it completes.
+            cancelResizeCapture()
+            readingPosition.htmlAnchor = nil
+            readingPosition.rendered = point
+        }
+    }
+    func restorePosition() {
+        guard active, finishedLoading, let view, !view.scrollView.isDragging,
+              !view.scrollView.isDecelerating, readingPosition.htmlSessionID == sessionID else { return }
+        captureTask?.cancel(); restorationTask?.cancel()
+        restoring = true
+        expectedOffset = view.scrollView.contentOffset
+        restorationViewport = view.bounds.size
+        restorationContent = view.scrollView.contentSize
+        generation = UUID()
+        let token = generation
+        let savedAnchor = readingPosition.htmlAnchor
+        let pendingAnchor = resizeCapture
+        resizeCapture = nil
+        let fallback = readingPosition.rendered
+        restorationTask = Task { [weak self, weak view] in
+            defer {
+                if let self, self.generation == token { self.restoring = false }
+            }
+            let inspected = await pendingAnchor?.value
+            let anchor = savedAnchor ?? inspected
+            // A hidden/replaced viewport must not consume its saved anchor before
+            // it has a real layout. The wait is bounded and cancelled on detach.
+            for _ in 0..<25 {
+                guard let view else { return }
+                if view.window != nil, view.bounds.width > 0, view.bounds.height > 0 { break }
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            }
+            guard let view, view.window != nil, view.bounds.width > 0, view.bounds.height > 0 else { return }
+            // WebKit lays out asynchronously after UIKit bounds/text-size changes.
+            // Keep the original target throughout these bounded corrections.
+            var corrections = 0
+            for attempt in 0..<60 {
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                guard let self, self.active, self.generation == token,
+                      self.readingPosition.htmlSessionID == self.sessionID,
+                      !view.scrollView.isDragging, !view.scrollView.isDecelerating else { return }
+                let maxY = view.scrollView.maximumReadingOffset.y
+                // didFinish/DOM readiness can precede delivery of WebKit's native
+                // scroll geometry. Do not consume the target by clamping it to zero
+                // during that interval. Truly shorter documents clamp at the deadline.
+                if attempt < 59, fallback.y > 0,
+                   (maxY == 0 || (anchor == nil && maxY + 1 < fallback.y)) { continue }
+                let target: CGPoint?
+                if let anchor { target = try? await HTMLReadingAnchor.target(for: anchor, in: view) }
+                else { target = nil }
+                guard !Task.isCancelled, self.active, self.generation == token,
+                      self.readingPosition.htmlSessionID == self.sessionID,
+                      !view.scrollView.isDragging, !view.scrollView.isDecelerating else { return }
+                let scroll = view.scrollView
+                // DOM work only resolves geometry. Apply scrolling natively after
+                // cancellation checks so an old WebKit reply cannot undo user input.
+                let limit = scroll.maximumReadingOffset
+                self.expectedOffset = CGPoint(x: min(max(0, fallback.x), limit.x),
+                                              y: min(max(0, target?.y ?? fallback.y), limit.y))
+                self.restorationViewport = view.bounds.size
+                self.restorationContent = scroll.contentSize
+                self.applyingRestoration = true
+                scroll.setContentOffset(self.expectedOffset, animated: false)
+                self.applyingRestoration = false
+                corrections += 1
+                if corrections >= 3 { break }
+            }
+            guard let self, !Task.isCancelled, self.generation == token else { return }
+            self.restoring = false
+            await self.capturePosition()
+        }
+    }
+    /// didFinish and DOM readiness can precede WebKit's first layer-tree commit,
+    /// which then resets the native offset to the top. Restoration, capture and
+    /// scroll tracking start only once that commit has supplied native geometry.
+    /// A reused viewport keeps its geometry; its changed revision starts at the top.
+    func afterNativeGeometry(of view: WKWebView, documentHeight: CGFloat = 0,
+                             deadline: Duration = .seconds(5), _ ready: @escaping () -> Void) {
+        cancelGeometryWait()
+        let token = generation
+        func committed(_ scroll: UIScrollView) -> Bool {
+            scroll.contentSize.width > 0 && scroll.contentSize.height > 0 &&
+                scroll.contentSize.height + 1 >= documentHeight * scroll.zoomScale
+        }
+        guard !committed(view.scrollView) else { ready(); return }
+        let finish = { [weak self] in
+            guard let self, self.active, self.generation == token, self.geometryObservation != nil else { return }
+            self.cancelGeometryWait()
+            ready()
+        }
+        geometryObservation = view.scrollView.observe(\.contentSize) { scroll, _ in
+            guard MainActor.assumeIsolated({ committed(scroll) }) else { return }
+            // Leave this callback and WebKit's commit, including its offset reset, first.
+            Task { @MainActor in finish() }
+        }
+        geometryDeadline = Task {
+            do { try await Task.sleep(for: deadline) } catch { return }
+            finish()
+        }
+    }
+    private func cancelGeometryWait() {
+        geometryObservation = nil; geometryDeadline?.cancel(); geometryDeadline = nil
+    }
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard active, finishedLoading else { return }
+        if restoring {
+            let layoutChanged = restorationViewport != scrollView.bounds.size || restorationContent != scrollView.contentSize
+            restorationViewport = scrollView.bounds.size
+            restorationContent = scrollView.contentSize
+            if applyingRestoration { return }
+            if layoutChanged {
+                let limit = scrollView.maximumReadingOffset
+                let clamped = CGPoint(x: min(max(0, expectedOffset.x), limit.x),
+                                      y: min(max(0, expectedOffset.y), limit.y))
+                if abs(scrollView.contentOffset.y - clamped.y) < 1 &&
+                    abs(scrollView.contentOffset.x - clamped.x) < 1 {
+                    expectedOffset = clamped
+                    return
+                }
+            }
+            if abs(scrollView.contentOffset.y - expectedOffset.y) < 1 &&
+                abs(scrollView.contentOffset.x - expectedOffset.x) < 1 { return }
+            // Keyboard and accessibility scrolling can arrive without touch flags.
+            // Only our own offset writes and reflow corrections are suppressed.
+            cancelRestoration()
+        }
+        recordCoordinateFallback(scrollView.contentOffset)
+        captureTask?.cancel()
+        captureTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            await self?.capturePosition()
+        }
+    }
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { cancelRestoration() }
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { captureSettledPosition() }
+    }
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { captureSettledPosition() }
+    func captureSettledPosition() {
+        captureTask?.cancel()
+        captureTask = Task { [weak self] in await self?.capturePosition() }
+    }
+    func cancelRestoration() {
+        guard finishedLoading else { return }
+        generation = UUID()
+        cancelResizeCapture()
+        restorationTask?.cancel(); restoring = false
+    }
+    func stopTracking() {
+        cancelResizeCapture()
+        generation = UUID(); finishedLoading = false; restoring = false
+        restorationTask?.cancel(); captureTask?.cancel(); cancelGeometryWait()
     }
 }
 
 /// A viewport callback avoids retaining document layout in route-level state.
 final class AnchoredHTMLWebView: BottomEdgeWebView {
+    var willResize: (() -> Void)?
+    override var frame: CGRect { willSet { if newValue.size != frame.size { willResize?() } } }
+    override var bounds: CGRect { willSet { if newValue.size != bounds.size { willResize?() } } }
     var layoutChanged: (() -> Void)?
     var userScrolled: (() -> Void)?
     private var previousSize = CGSize.zero
@@ -444,7 +555,7 @@ final class AnchoredHTMLWebView: BottomEdgeWebView {
     }
 }
 
-private extension UIScrollView {
+extension UIScrollView {
     /// The furthest offset a restored reading position may use, including the bottom inset.
     var maximumReadingOffset: CGPoint {
         CGPoint(x: max(0, contentSize.width - bounds.width),

@@ -233,7 +233,12 @@ private struct RootPhaseFixture: View {
         let viewer = try await RemoteImageDecoder.shared.decode(url, maxPixel: 3072)
         let cached = try await RemoteImageDecoder.shared.decode(url, maxPixel: 1600)
         XCTAssertTrue(inline.image === cached.image, "Establish a cache hit before the warning")
+        _ = try await MarkdownRendererAssets.shared.load(diagrams: true)
+        _ = try await MarkdownRendererAssets.shared.load(diagrams: false)
+        let cachedScripts = await MarkdownRendererAssets.shared.cachedCount
+        XCTAssertEqual(cachedScripts, 2)
         NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        try await waitUntil { await MarkdownRendererAssets.shared.cachedCount == 0 }
         try await waitUntil {
             guard let decoded = try? await RemoteImageDecoder.shared.decode(url, maxPixel: 1600) else { return false }
             return inline.image !== decoded.image

@@ -576,11 +576,18 @@ struct ReaderView: View {
     }
     private func prepareReading(_ decoded: DocumentPreview, discardingCurrent: Bool = false) async {
         guard case .text(let text, let markdown, _) = decoded else { return }
-        if entry.passage == nil {
+        await Self.prepareReading(text: text, markdown: markdown, navigation: navigation, mappingSource: entry.passage != nil) {
             await model.prepareReadingPosition(readingPosition, text: text, profile: profile, path: entry.path,
                                                discardingCurrent: discardingCurrent)
         }
-        await navigation.prepare(text: text, markdown: markdown, mappingSource: entry.passage != nil)
+    }
+    /// Passage navigation supplies its own location. Otherwise the fingerprint and the
+    /// search index can be prepared independently before the preview is published.
+    static func prepareReading(text: String, markdown: Bool, navigation: ReaderNavigationState, mappingSource: Bool,
+                               preparePosition: @MainActor () async -> Void) async {
+        async let preparedIndex: Void = navigation.prepare(text: text, markdown: markdown, mappingSource: mappingSource)
+        if !mappingSource { await preparePosition() }
+        await preparedIndex
     }
     private func reloadIfNeeded() async {
         guard !model.isForeground || preview == nil || lastSessionRevision != model.sessionRevision || lastRefreshID != refreshID else { return }

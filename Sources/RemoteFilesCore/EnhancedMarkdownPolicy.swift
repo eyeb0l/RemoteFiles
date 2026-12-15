@@ -136,11 +136,29 @@ public enum EnhancedMarkdownPolicy {
         return false
     }
 
-    /// Whether a document might contain a diagram, and so needs Mermaid. The check errs towards
-    /// yes: Mermaid is by far the largest script, 5.5 MB to parse on every open, and most rich
-    /// documents only need math or HTML. Any `mermaid` fence contains this word in some case.
+    /// Marked compares the entire trimmed fence info string. Only parse candidates with
+    /// that spelling, leaving nesting, indentation and literal examples to CommonMark.
     public static func mayContainDiagram(_ source: String) -> Bool {
-        source.range(of: "mermaid", options: [.caseInsensitive, .literal]) != nil
+        mayContainDiagram(source, parsed: nil)
+    }
+
+    static func mayContainDiagram(_ source: String, parsed: AttributedString?) -> Bool {
+        guard source.utf8.count <= maximumSourceBytes,
+              source.range(of: "mermaid", options: [.caseInsensitive, .literal]) != nil,
+              source.range(of: #"(?im)(?:`{3}|~{3})[\t ]*mermaid[\t ]*$"#, options: .regularExpression) != nil else { return false }
+        let document: AttributedString
+        if let parsed { document = parsed }
+        else {
+            guard (try? MarkdownLimits.checkSource(source)) != nil,
+                  let value = try? AttributedString(markdown: source) else { return false }
+            document = value
+        }
+        return document.runs.contains { run in
+            run.presentationIntent?.components.contains { component in
+                guard case .codeBlock(let language) = component.kind else { return false }
+                return language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "mermaid"
+            } == true
+        }
     }
 
     /// Resources are executable app code. Document text is passed separately as a JS argument.
