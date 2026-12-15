@@ -179,42 +179,111 @@ final class SearchDocumentExtractorTests: XCTestCase {
     func testFastOCRRecognizesTextWhenAccurateModelCannotRun() async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         let image = try raster("SEARCHABLE INVOICE")
-        var calls = 0
-        let text = try await SearchDocumentExtractor.withOCRFallback(deadline: deadline) { level in
-            calls += 1
-            if level == .accurate { throw SearchExtractionError.invalidDocument }
-            return try await SearchDocumentExtractor.recognize(image, textLimit: 262_144, deadline: deadline, level: level)
+        let text = try await SearchDocumentExtractor.onExtractionQueue(deadline: deadline) { job in
+            var calls = 0
+            let result = try SearchDocumentExtractor.withOCRFallback(job: job) { level in
+                calls += 1
+                if level == .accurate { throw SearchExtractionError.invalidDocument }
+                return try SearchDocumentExtractor.recognize(image, textLimit: 262_144, job: job, level: level)
+            }
+            XCTAssertEqual(calls, 2)
+            return result
         }
-        XCTAssertEqual(calls, 2)
         XCTAssertTrue(text.value.localizedCaseInsensitiveContains("INVOICE"))
         XCTAssertFalse(text.truncated)
     }
 
-    func testOCRFallbackKeepsSuccessCancellationAndTheOriginalDeadline() async throws {
+    func testOCRFallbackKeepsSuccessCancellationAndTheOriginalDeadline() throws {
+        let job = SearchDocumentExtractor.Job(deadline: .now + .seconds(30))
         var calls = 0
-        let success: String = try await SearchDocumentExtractor.withOCRFallback(deadline: .now.advanced(by: .seconds(30))) { _ in
+        let success: String = try SearchDocumentExtractor.withOCRFallback(job: job) { _ in
             calls += 1; return "recognized"
         }
         XCTAssertEqual(success, "recognized"); XCTAssertEqual(calls, 1)
         calls = 0
         do {
-            let _: String = try await SearchDocumentExtractor.withOCRFallback(deadline: .now.advanced(by: .seconds(30))) { _ in
+            let _: String = try SearchDocumentExtractor.withOCRFallback(job: job) { _ in
                 calls += 1; throw CancellationError()
             }
             XCTFail("Cancellation must not start another model")
         } catch is CancellationError { }
         XCTAssertEqual(calls, 1)
         calls = 0
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
+        let expiring = SearchDocumentExtractor.Job(deadline: .now + .milliseconds(250))
         do {
-            let _: String = try await SearchDocumentExtractor.withOCRFallback(deadline: deadline) { _ in
+            let _: String = try SearchDocumentExtractor.withOCRFallback(job: expiring) { _ in
                 calls += 1
-                try await Task.sleep(until: deadline, clock: .continuous)
+                while ContinuousClock.now < expiring.deadline { Thread.sleep(forTimeInterval: 0.01) }
                 throw SearchExtractionError.invalidDocument
             }
             XCTFail("A model failure must not extend the original deadline")
         } catch SearchExtractionError.deadlineExceeded { }
         XCTAssertEqual(calls, 1)
+    }
+
+    func testLanguageSupportCachedPerLevelAndFailuresAreRetryable() throws {
+        let cache = SearchDocumentExtractor.LanguageCache()
+        XCTAssertThrowsError(try cache.languages(for: .fast) { throw SearchExtractionError.invalidDocument })
+        XCTAssertEqual(cache.languages(for: .accurate) { ["en-US", "ja-JP"] }, ["en-US", "ja-JP"])
+        XCTAssertEqual(cache.languages(for: .fast) { ["en-US"] }, ["en-US"])
+        XCTAssertEqual(cache.languages(for: .accurate) { XCTFail("Repeated query"); return [] }, ["en-US", "ja-JP"])
+        XCTAssertEqual(cache.languages(for: .fast) { XCTFail("Repeated query"); return [] }, ["en-US"])
+        XCTAssertTrue(SearchDocumentExtractor.prefersCPU(.fast))
+        #if os(iOS) && !targetEnvironment(simulator)
+        XCTAssertFalse(SearchDocumentExtractor.prefersCPU(.accurate))
+        #else
+        XCTAssertTrue(SearchDocumentExtractor.prefersCPU(.accurate))
+        #endif
+    }
+
+    func testDispatchWorkReceivesTaskCancellationBeforeFallbackOrPublication() async throws {
+        let started = expectation(description: "The dedicated queue started")
+        let resume = DispatchSemaphore(value: 0)
+        let task = Task {
+            try await SearchDocumentExtractor.onExtractionQueue(deadline: .now + .seconds(30)) { job in
+                XCTAssertFalse(Thread.isMainThread)
+                XCTAssertFalse(withUnsafeCurrentTask { $0 != nil })
+                return try SearchDocumentExtractor.withOCRFallback(job: job) { level -> String in
+                    XCTAssertEqual(level, .accurate)
+                    started.fulfill()
+                    XCTAssertEqual(resume.wait(timeout: .now() + 10), .success)
+                    throw SearchExtractionError.invalidDocument
+                }
+            }
+        }
+        await fulfillment(of: [started], timeout: 5)
+        task.cancel()
+        resume.signal()
+        do { _ = try await task.value; XCTFail("A cancelled job returned text") }
+        catch is CancellationError { }
+    }
+
+    func testCancelledQueuedJobReturnsImmediatelyAndLiveSearchDoesNotWaitBehindIndexBuild() async throws {
+        let indexStarted = expectation(description: "Index extraction started")
+        let releaseIndex = DispatchSemaphore(value: 0)
+        // Even late in an index build (< 45 s remaining), background extraction stays on indexQueue.
+        let indexTask = Task {
+            try await SearchDocumentExtractor.onExtractionQueue(deadline: .now + .seconds(15), priority: .background) { _ in
+                indexStarted.fulfill()
+                XCTAssertEqual(releaseIndex.wait(timeout: .now() + 10), .success)
+                return "index"
+            }
+        }
+        await fulfillment(of: [indexStarted], timeout: 5)
+        // An interactive search stays on liveQueue regardless of deadline length and finishes immediately.
+        let liveResult = try await SearchDocumentExtractor.onExtractionQueue(deadline: .now + .seconds(180), priority: .interactive) { _ in "live" }
+        XCTAssertEqual(liveResult, "live")
+        // A second background job waiting behind the busy index job (even with < 45 s left) cancels immediately.
+        let queued = Task {
+            try await SearchDocumentExtractor.onExtractionQueue(deadline: .now + .seconds(15), priority: .background) { _ in "queued" }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        queued.cancel()
+        do { _ = try await queued.value; XCTFail("Cancelled queued job should throw") }
+        catch is CancellationError {}
+        releaseIndex.signal()
+        let indexResult = try await indexTask.value
+        XCTAssertEqual(indexResult, "index")
     }
 
     func testExpiredDeadlineStopsPDFButRetainsAlreadyReadBoundedText() async throws {

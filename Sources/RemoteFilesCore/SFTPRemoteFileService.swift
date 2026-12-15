@@ -69,10 +69,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     func searchFolders(query: String, root: String, profile: ConnectionProfile, includeHidden: Bool,
                        limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?,
-                       partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update? {
+                       options: SearchQueryOptions, partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update? {
         do {
-            _ = try ServerFolderSearch.helper(query: query, root: root, includeHidden: includeHidden,
-                                              limits: limits, content: content)
+            try ServerFolderSearch.validate(query: query, root: root, limits: limits, content: content, options: options)
         } catch ServerFolderSearch.Failure.unsupported { return nil }
         let session = try await session(for: profile)
         guard !session.serverSearchUnavailable else { return nil }
@@ -90,8 +89,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     // The root stays held until the helper has finished with it.
                     defer { _ = identity.directory.sendClose() }
                     let helper = try ServerFolderSearch.helper(query: query, root: root, includeHidden: includeHidden,
-                        limits: limits, content: content, identity: identity.value)
-                    let decoder = ServerFolderSearch.OutputDecoder(query: query, root: root, includeHidden: includeHidden, limits: limits, content: content)
+                        limits: limits, content: content, options: options, identity: identity.value)
+                    let decoder = ServerFolderSearch.OutputDecoder(query: query, root: root, includeHidden: includeHidden, limits: limits, content: content, options: options)
                     return try await self.retryingRefusal(session, expected: expectsRoom) {
                         try await Self.streamSearchCommand(client: session.client, helper: helper, timeout: timeout, decoder: decoder,
                                                            partial: partial, onChannel: { helperChannels.add($0.closeFuture) })
@@ -110,8 +109,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 switch error {
                 case let failure as SearchRootFailure:
                     throw Self.mapped(failure.underlying) // About this folder, not about what the server can do.
-                case ServerFolderSearch.Failure.resourceLimit, CitadelError.commandOutputTooLarge:
-                    return nil // A narrower subsequent search can still use this capable server.
+                case ServerFolderSearch.Failure.resourceLimit:
+                    // Candidate or entry caps fall back to the SFTP walk for this search without
+                    // marking the helper unavailable for smaller folders or later queries.
+                    return nil
                 case is ServerFolderSearch.Failure, is SSHClient.CommandFailed, is TTYSTDError:
                     session.serverSearchUnavailable = true
                     return nil
@@ -284,6 +285,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 // Exit status, stderr, overflow and deadlines all surface here.
                 try await execution.value
                 return (try decoder.finish(), bytes)
+            } catch CitadelError.commandOutputTooLarge {
+                // Keep validated progress. Repeating the walk over SFTP would start a second budget.
+                execution.cancel()
+                return (decoder.stoppedAtServerLimit(), bytes)
             } catch {
                 execution.cancel()
                 throw error

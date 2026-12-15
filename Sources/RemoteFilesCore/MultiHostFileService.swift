@@ -94,9 +94,9 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
     func searchFolders(query: String, root: String, profile: ConnectionProfile, includeHidden: Bool,
                        limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?,
-                       partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update? {
+                       options: SearchQueryOptions, partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update? {
         try await host(profile).searchFolders(query: query, root: root, profile: profile, includeHidden: includeHidden,
-                                              limits: limits, content: content, partial: partial)
+                                              limits: limits, content: content, options: options, partial: partial)
     }
     public func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data {
         try await host(profile).readFile(profile: profile, path: path, limit: limit)

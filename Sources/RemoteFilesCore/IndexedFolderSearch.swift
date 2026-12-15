@@ -1,6 +1,8 @@
 import Foundation
 
 public extension RemoteFolderSearch {
+    static let indexLimits = Limits(timeLimit: .seconds(180))
+
     /// Builds a bounded, point-in-time snapshot. Callers explicitly save only successful builds;
     /// cancellation and fatal errors leave the previous snapshot intact. No server-side index exists.
     ///
@@ -11,7 +13,7 @@ public extension RemoteFolderSearch {
     /// other hidden-file or extraction choices is not used. A change that keeps both the size and
     /// the modification date is not detected; a build without `previous` reads every file.
     static func buildIndex(below root: String, profile: ConnectionProfile, service: any RemoteFileService,
-                           includeHidden: Bool, limits: Limits = .init(),
+                           includeHidden: Bool, limits: Limits = indexLimits,
                            contentLimits: ContentLimits = .init(maxFileBytes: DocumentPolicy.previewByteLimit),
                            extraction: SearchExtractionOptions = .init(includePDF: true),
                            reusing previous: SearchIndexSnapshot? = nil,
@@ -38,9 +40,9 @@ public extension RemoteFolderSearch {
             final = update; report(update)
         }
         try Task.checkCancellation()
+        let summary = SearchIndexSnapshot.PartialSummary(final)
         return SearchIndexSnapshot(documents: documents, includeHidden: includeHidden, extraction: extraction,
-            isPartial: final.stop != nil || final.skippedDeepFolders > 0 || final.unreadableFolders > 0 ||
-                final.skippedFiles > 0 || final.unreadableFiles > 0 || final.truncatedFiles > 0)
+                                   isPartial: summary != nil, partialSummary: summary)
     }
 
     /// Searches saved text only. It intentionally makes no freshness claim and performs no remote IO.
@@ -106,16 +108,19 @@ public extension RemoteFolderSearch {
     }
 }
 
-/// Exact negative filter for a single printable ASCII token. ASCII whitespace
-/// cannot match any part of the query. For each word with Unicode or control
+/// A literal phrase must contain each token. Use the longest eligible ASCII
+/// token to reject misses. For each word with Unicode or control
 /// bytes ask the original matcher about that word, including the delimiters.
 /// Positive candidates always go through the full search with its real options.
-private struct ASCIIRejection {
+struct ASCIIRejection {
     let query: String, bytes: [UInt8], sensitive: Bool
     init?(_ query: String, sensitive: Bool) {
-        guard (1...64).contains(query.utf8.count), query.utf8.allSatisfy({ (33...126).contains($0) }) else { return nil }
-        self.query = query; self.sensitive = sensitive
-        bytes = sensitive ? Array(query.utf8) : query.utf8.map { $0 | 32 }
+        let tokens = query.utf8.split { $0 == 32 || (9...13).contains($0) }
+        guard let token = tokens.lazy.filter({ $0.count <= 64 && $0.allSatisfy { (33...126).contains($0) } })
+            .max(by: { $0.count < $1.count }) else { return nil }
+        self.query = String(decoding: token, as: UTF8.self)
+        self.sensitive = sensitive
+        bytes = sensitive ? Array(token) : token.map { $0 | 32 }
     }
     func excludes(_ text: String) -> Bool {
         var text = text

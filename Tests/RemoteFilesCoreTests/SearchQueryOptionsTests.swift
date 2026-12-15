@@ -2,6 +2,18 @@ import XCTest
 @testable import RemoteFilesCore
 
 final class SearchQueryOptionsTests: XCTestCase {
+    func testRejectionPicksLongestEligibleASCIITokenWithoutChangingThePhrase() throws {
+        let query = " café\tlongest\r\n" + String(repeating: "z", count: 65) + " foo "
+        let filter = try XCTUnwrap(ASCIIRejection(query, sensitive: false))
+        XCTAssertEqual(filter.query, "longest")
+        XCTAssertTrue(filter.excludes("only short words"))
+        XCTAssertFalse(filter.excludes("LONGEST"))
+        XCTAssertTrue(try XCTUnwrap(ASCIIRejection(query, sensitive: true)).excludes("LONGEST"))
+        XCTAssertNil(ASCIIRejection("東京 café \t", sensitive: false))
+        XCTAssertNil(ASCIIRejection("a\u{0}b", sensitive: false))
+        XCTAssertFalse(try XCTUnwrap(ASCIIRejection("a kelvin", sensitive: false)).excludes("a Kelvin"))
+    }
+
     func testLiteralMatchingAndCaseSensitivity() {
         let text = "Find NEEDLE and a.*b literally"
         XCTAssertNotNil(SearchQueryOptions().range(in: text, query: "needle"))

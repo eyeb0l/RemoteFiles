@@ -199,12 +199,27 @@ final class FolderBrowsingTests: XCTestCase {
         XCTAssertEqual(FolderSearchRow(RemoteEntry(name: "n.md", path: "/n.md", kind: .file), root: "/").subtitle, "In this folder · File")
     }
 
+    func testPartialIndexExplainsSpecificLimitAndKeepsLegacyCopy() async throws {
+        let legacy = SearchIndexSnapshot(documents: [], includeHidden: false, extraction: .init(), isPartial: true)
+        XCTAssertEqual(legacy.partialExplanation, "Some files were skipped or a limit was reached.")
+        let profile = ConnectionProfile(name: "Index", host: "example.invalid", username: "reader", identityID: UUID())
+        let service = TreeService(["/p": [folder("nested"), file("clip.mp4")]])
+        let byDepth = try await RemoteFolderSearch.buildIndex(below: "/p", profile: profile, service: service,
+                                                             includeHidden: false, limits: .init(maxDepth: 0))
+        XCTAssertEqual(byDepth.partialExplanation, "1 file skipped. 1 folder beyond the depth limit.")
+        let expired = try await RemoteFolderSearch.buildIndex(below: "/p", profile: profile, service: service,
+                                                             includeHidden: false, limits: .init(timeLimit: .zero))
+        XCTAssertEqual(expired.partialExplanation, "The build ran out of time. Update the index to continue.")
+    }
+
     func testSearchSummariesReportUnreadableFoldersAndWhyTheSearchStopped() {
         var state = FolderSearchState()
         state.progress.foldersSearched = 1
         XCTAssertEqual(state.summary, "Searched 1 folder.")
         state.progress.foldersSearched = 1_200; state.progress.unreadableFolders = 2; state.progress.skippedDeepFolders = 3
         XCTAssertEqual(state.summary, "Searched 1,200 folders. 2 couldn’t be read. Folders more than 16 levels down weren’t searched.")
+        state.progress.stop = .serverLimit
+        XCTAssertTrue(state.summary.hasSuffix("Reached the server search limit. Search from a subfolder to go further."))
         state.progress.stop = .folderLimit
         XCTAssertEqual(state.summary, "Searched 1,200 folders. 2 couldn’t be read. Stopped after 1,000 folders. Search from a subfolder to go further.")
         state.progress.stop = .timeLimit

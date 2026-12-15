@@ -53,6 +53,37 @@ private actor ContentTreeService: RemoteFileService {
 }
 
 final class FileContentSearchTests: XCTestCase {
+    func testPassageAnchorKeepsByteExactLineBoundariesAndOverlappingContexts() throws {
+        let line = "👋 café needle", original = "intro\r\n" + line + "\u{2028}x" + line + "\n" + line + "!"
+        let anchor = PassageAnchor(text: original, match: try XCTUnwrap(original.range(of: "needle")), truncated: false)
+        let moved = "new\u{85}" + line + "\r\n"
+        let context = try XCTUnwrap(anchor.verifiedContext(in: moved, at: XCTUnwrap(moved.range(of: "needle")).lowerBound))
+        XCTAssertEqual(String(moved[context]), line)
+        let changed = "👋 cafe\u{301} needle"
+        XCTAssertNil(anchor.verifiedContext(in: changed, at: try XCTUnwrap(changed.range(of: "needle")).lowerBound))
+
+        let repeated = "é\r\né\r\né\n" + String(repeating: "x", count: 250_000)
+        let duplicate = PassageAnchor(text: repeated, match: try XCTUnwrap(repeated.range(of: "é\r\né")), truncated: false)
+        XCTAssertNotNil(duplicate.verifiedContext(in: repeated, at: repeated.startIndex))
+        let edited = repeated + "!"
+        XCTAssertNil(duplicate.verifiedContext(in: edited, at: edited.startIndex), "An overlapping duplicate requires the whole document")
+    }
+
+    func testClippedAnchorAllowsGrowthButStillDetectsEarlierAndLaterCopies() throws {
+        let prefix = "🙂 needle"
+        let anchor = PassageAnchor(text: prefix, match: try XCTUnwrap(prefix.range(of: "needle")), truncated: true)
+        let text = prefix + " one\r\n" + prefix + " two"
+        let first = try XCTUnwrap(anchor.verifiedContext(in: text, at: XCTUnwrap(text.range(of: "needle")).lowerBound))
+        let last = try XCTUnwrap(anchor.verifiedContext(in: text, at: XCTUnwrap(text.range(of: "needle", options: .backwards)).lowerBound))
+        XCTAssertTrue(anchor.hasDuplicate(of: first, in: text, includingEarlier: false))
+        XCTAssertFalse(anchor.hasDuplicate(of: last, in: text, includingEarlier: false))
+        XCTAssertTrue(anchor.hasDuplicate(of: last, in: text, includingEarlier: true))
+        let repeated = prefix + "\n" + prefix
+        let whole = PassageAnchor(text: repeated, match: try XCTUnwrap(repeated.range(of: "needle")), truncated: true)
+        let grown = repeated + " extended"
+        XCTAssertNotNil(whole.verifiedContext(in: grown, at: try XCTUnwrap(grown.range(of: "needle")).lowerBound))
+    }
+
     private let profile = ConnectionProfile(name: "Search", host: "example.invalid", username: "reader", identityID: UUID())
     private func file(_ path: String, size: UInt64? = nil) -> RemoteEntry {
         .init(name: RemotePath.name(of: path), path: path, kind: .file, size: size)
@@ -564,11 +595,13 @@ final class FileContentSearchTests: XCTestCase {
         let data = ["/r/a.txt": bytes("alpha"), "/r/b.txt": bytes("bravo")]
         let fileLimited = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile,
             service: ContentTreeService(tree, contents: data), includeHidden: false, contentLimits: .init(maxFiles: 1))
+        XCTAssertEqual(fileLimited.partialSummary?.stop, .fileLimit)
         XCTAssertTrue(fileLimited.isPartial)
         XCTAssertEqual(fileLimited.documents.map(\.entry.path), ["/r/a.txt"])
         let byteService = ContentTreeService(tree, contents: data)
         let byteLimited = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: byteService,
             includeHidden: false, contentLimits: .init(maxFileBytes: 10, maxTotalBytes: 8))
+        XCTAssertEqual(byteLimited.partialSummary?.stop, .byteLimit)
         XCTAssertTrue(byteLimited.isPartial)
         XCTAssertEqual(byteLimited.documents.map(\.entry.path), ["/r/a.txt"])
         let reads = await byteService.reads
@@ -576,9 +609,11 @@ final class FileContentSearchTests: XCTestCase {
         let depthLimited = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile,
             service: ContentTreeService(["/r": [folder("/r/deep")], "/r/deep": [file("/r/deep/a.txt")]]),
             includeHidden: false, limits: .init(maxDepth: 0))
+        XCTAssertEqual(depthLimited.partialSummary?.skippedDeepFolders, 1)
         XCTAssertTrue(depthLimited.isPartial); XCTAssertTrue(depthLimited.documents.isEmpty)
         let textLimited = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile,
             service: ContentTreeService(tree, contents: data), includeHidden: false, extraction: .init(maxTextBytes: 3))
+        XCTAssertEqual(textLimited.partialSummary?.truncatedFiles, 2)
         XCTAssertTrue(textLimited.isPartial)
         XCTAssertEqual(textLimited.documents.flatMap(\.segments).map(\.text), ["alp", "bra"])
     }

@@ -3,6 +3,7 @@ import CoreGraphics
 import ImageIO
 import PDFKit
 import Vision
+import os
 
 public struct SearchTextSegment: Codable, Sendable, Equatable {
     public let text: String
@@ -56,24 +57,31 @@ public enum SearchDocumentExtractor {
         }
     }
 
+    public enum Priority: Sendable {
+        case interactive, background
+    }
+
     public static func extract(_ data: Data, filename: String, options: SearchExtractionOptions,
-                               deadline: ContinuousClock.Instant) async throws -> SearchExtraction {
+                               deadline: ContinuousClock.Instant,
+                               priority: Priority = .interactive) async throws -> SearchExtraction {
         try Task.checkCancellation()
         guard data.count <= DocumentPolicy.previewByteLimit else { throw RemoteFileError.tooLarge(DocumentPolicy.previewByteLimit) }
         guard supports(filename: filename, options: options) else { throw SearchExtractionError.unsupported }
         let textLimit = min(max(0, options.maxTextBytes), maximumTextBytes)
         switch DocumentPolicy.kind(filename: filename) {
         case .pdf:
-            try check(deadline)
-            return try await extractPDF(data, options: options, textLimit: textLimit, deadline: deadline)
+            return try await onExtractionQueue(deadline: deadline, priority: priority) { job in
+                try extractPDF(data, options: options, textLimit: textLimit, job: job)
+            }
         case .image:
-            try check(deadline)
-            let (image, multipleFrames) = try image(data)
-            try check(deadline)
-            let recognized = try await recognize(image, textLimit: textLimit > 0 ? textLimit + keyLookahead : 0, deadline: deadline)
-            let text = hidingKeys(in: recognized, byteLimit: textLimit)
-            return SearchExtraction(segments: text.value.isEmpty ? [] : [.init(text: text.value)],
-                                    isTruncated: multipleFrames || text.truncated)
+            return try await onExtractionQueue(deadline: deadline, priority: priority) { job in
+                let (image, multipleFrames) = try image(data)
+                try job.check()
+                let recognized = try recognize(image, textLimit: textLimit > 0 ? textLimit + keyLookahead : 0, job: job)
+                let text = hidingKeys(in: recognized, byteLimit: textLimit)
+                return SearchExtraction(segments: text.value.isEmpty ? [] : [.init(text: text.value)],
+                                        isTruncated: multipleFrames || text.truncated)
+            }
         default:
             let result: SearchExtraction
             switch DocumentPolicy.decode(data, filename: filename) {
@@ -90,32 +98,32 @@ public enum SearchDocumentExtractor {
     }
 
     private static func extractPDF(_ data: Data, options: SearchExtractionOptions, textLimit: Int,
-                                   deadline: ContinuousClock.Instant) async throws -> SearchExtraction {
+                                   job: Job) throws -> SearchExtraction {
         guard let document = PDFDocument(data: data), !document.isLocked, document.pageCount > 0 else {
             throw SearchExtractionError.invalidDocument
         }
-        try check(deadline)
+        try job.check()
         let pages = min(document.pageCount, min(max(0, options.maxPages), maximumPages))
         var remaining = textLimit, segments: [SearchTextSegment] = []
         var truncated = pages < document.pageCount
         for index in 0..<pages {
-            try check(deadline)
+            try job.check()
             guard remaining > 0 else { truncated = true; break }
             guard let page = document.page(at: index) else { throw SearchExtractionError.invalidDocument }
             let characters = options.includePDF ? page.numberOfCharacters : 0
-            try check(deadline)
+            try job.check()
             // Selecting a bounded prefix avoids materializing an entire PDF page's text.
             let selected = min(characters, remaining + keyLookahead)
             let embedded = selected > 0 ? page.selection(for: NSRange(location: 0, length: selected))?.string ?? "" : ""
-            try check(deadline)
+            try job.check()
             var text = prefix(embedded, byteLimit: remaining + keyLookahead)
             text.truncated = text.truncated || characters > selected
             if embedded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, options.includeOCR {
                 let raster = try render(page)
-                try check(deadline)
-                text = try await recognize(raster, textLimit: remaining + keyLookahead, deadline: deadline)
+                try job.check()
+                text = try recognize(raster, textLimit: remaining + keyLookahead, job: job)
             }
-            try check(deadline)
+            try job.check()
             text = hidingKeys(in: text, byteLimit: remaining)
             if !text.value.isEmpty {
                 segments.append(.init(text: text.value, page: index + 1))
@@ -123,7 +131,7 @@ public enum SearchDocumentExtractor {
             }
             truncated = truncated || text.truncated
         }
-        try check(deadline)
+        try job.check()
         return SearchExtraction(segments: segments, isTruncated: truncated)
     }
 
@@ -171,40 +179,158 @@ public enum SearchDocumentExtractor {
         return image
     }
 
-    private final class Recognition: @unchecked Sendable {
-        let request = VNRecognizeTextRequest()
-    }
+    // Keep interactive searches separate from long background index builds so an automatic OCR
+    // index update never starves a live search, while still keeping PDFKit/Vision off Swift's
+    // cooperative thread pool.
+    private static let liveQueue = DispatchQueue(label: "RemoteFiles.search.extraction.live", qos: .userInitiated,
+                                                 autoreleaseFrequency: .workItem)
+    private static let indexQueue = DispatchQueue(label: "RemoteFiles.search.extraction.index", qos: .utility,
+                                                  autoreleaseFrequency: .workItem)
 
-    private static func recognize(_ image: CGImage, textLimit: Int,
-                                  deadline: ContinuousClock.Instant) async throws -> (value: String, truncated: Bool) {
-        try await withOCRFallback(deadline: deadline) { level in
-            try await recognize(image, textLimit: textLimit, deadline: deadline, level: level)
+    /// Dispatch work has no current Swift task. Carry cancellation across the hop explicitly.
+    /// Only cancel() touches an active request from outside the queue.
+    final class Job: Sendable {
+        let deadline: ContinuousClock.Instant
+        private struct State {
+            var cancelled = false
+            var active: VNRecognizeTextRequest?
+        }
+        private let state = OSAllocatedUnfairLock(uncheckedState: State())
+        init(deadline: ContinuousClock.Instant) { self.deadline = deadline }
+
+        func check() throws {
+            if state.withLock({ $0.cancelled }) { throw CancellationError() }
+            guard ContinuousClock.now < deadline else { throw SearchExtractionError.deadlineExceeded }
+        }
+        func cancel() {
+            let active = state.withLockUnchecked { state in
+                state.cancelled = true
+                return state.active
+            }
+            active?.cancel()
+        }
+        func perform(_ request: VNRecognizeTextRequest, on image: CGImage) throws {
+            state.withLockUnchecked { $0.active = request }
+            defer { state.withLockUnchecked { $0.active = nil } }
+            try check()
+            let duration = ContinuousClock.now.duration(to: deadline).components
+            let seconds = max(0, Double(duration.seconds) + Double(duration.attoseconds) / 1e18)
+            let timeout = DispatchWorkItem { [weak request] in request?.cancel() }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + min(seconds, 86_400), execute: timeout)
+            defer { timeout.cancel() }
+            do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([request]) }
+            catch { try check(); throw error }
+            try check()
         }
     }
 
-    /// Some virtualized hosts cannot compile Vision's accurate model. The distinct fast
-    /// model gets one attempt inside the original budget, never after cancellation.
-    static func withOCRFallback<T>(deadline: ContinuousClock.Instant,
-                                   recognize: (VNRequestTextRecognitionLevel) async throws -> T) async throws -> T {
-        try check(deadline)
-        do { return try await recognize(.accurate) }
+    private final class PendingContinuation<T: Sendable>: @unchecked Sendable {
+        private struct State {
+            var continuation: CheckedContinuation<T, Error>?
+            var result: Result<T, Error>?
+        }
+        private let state = OSAllocatedUnfairLock(uncheckedState: State())
+        func install(_ continuation: CheckedContinuation<T, Error>, cancelled: Bool) {
+            let immediate: Result<T, Error>? = state.withLockUnchecked { state in
+                if let existing = state.result { return existing }
+                if cancelled {
+                    let failure = Result<T, Error>.failure(CancellationError())
+                    state.result = failure
+                    return failure
+                }
+                state.continuation = continuation
+                return nil
+            }
+            if let immediate { continuation.resume(with: immediate) }
+        }
+        func complete(_ outcome: Result<T, Error>) {
+            let waiting: CheckedContinuation<T, Error>? = state.withLockUnchecked { state in
+                guard state.result == nil else { return nil }
+                state.result = outcome
+                let current = state.continuation
+                state.continuation = nil
+                return current
+            }
+            waiting?.resume(with: outcome)
+        }
+    }
+
+    static func onExtractionQueue<T: Sendable>(deadline: ContinuousClock.Instant,
+                                               priority: Priority = .interactive,
+                                               _ work: @escaping @Sendable (Job) throws -> T) async throws -> T {
+        let job = Job(deadline: deadline)
+        let pending = PendingContinuation<T>()
+        let targetQueue = priority == .background ? indexQueue : liveQueue
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let result: T = try await withCheckedThrowingContinuation { continuation in
+                pending.install(continuation, cancelled: Task.isCancelled)
+                targetQueue.async {
+                    pending.complete(Result {
+                        try job.check()
+                        let value = try work(job)
+                        try job.check()
+                        return value
+                    })
+                }
+            }
+            try Task.checkCancellation()
+            return result
+        } onCancel: {
+            job.cancel()
+            pending.complete(.failure(CancellationError()))
+        }
+    }
+
+    private static func recognize(_ image: CGImage, textLimit: Int, job: Job) throws -> (value: String, truncated: Bool) {
+        try withOCRFallback(job: job) { level in
+            try recognize(image, textLimit: textLimit, job: job, level: level)
+        }
+    }
+
+    /// The fast CPU model gets one attempt inside the original budget, never after cancellation.
+    static func withOCRFallback<T>(job: Job, recognize: (VNRequestTextRecognitionLevel) throws -> T) throws -> T {
+        try job.check()
+        do { return try recognize(.accurate) }
         catch {
             if error is CancellationError { throw error }
-            try check(deadline)
-            return try await recognize(.fast)
+            try job.check()
+            return try recognize(.fast)
         }
     }
 
-    static func recognize(_ image: CGImage, textLimit: Int, deadline: ContinuousClock.Instant,
-                          level: VNRequestTextRecognitionLevel) async throws -> (value: String, truncated: Bool) {
-        try check(deadline)
+    struct LanguageCache: Sendable {
+        private let values = OSAllocatedUnfairLock(initialState: [VNRequestTextRecognitionLevel: [String]]())
+        func languages(for level: VNRequestTextRecognitionLevel, load: () throws -> [String]) rethrows -> [String] {
+            if let cached = values.withLock({ $0[level] }) { return cached }
+            let languages = try load()
+            return values.withLock { cache in
+                if let existing = cache[level] { return existing }
+                cache[level] = languages
+                return languages
+            }
+        }
+    }
+    private static let languageCache = LanguageCache()
+
+    static func prefersCPU(_ level: VNRequestTextRecognitionLevel) -> Bool {
+        #if os(iOS) && !targetEnvironment(simulator)
+        return level != .accurate
+        #else
+        return true
+        #endif
+    }
+
+    static func recognize(_ image: CGImage, textLimit: Int, job: Job,
+                          level: VNRequestTextRecognitionLevel) throws -> (value: String, truncated: Bool) {
+        try job.check()
         guard textLimit > 0 else { return ("", true) }
-        let recognition = Recognition()
-        recognition.request.recognitionLevel = level
-        recognition.request.usesLanguageCorrection = false
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = level
+        request.usesLanguageCorrection = false
         // Automatic script detection may compile additional language models beyond the search
         // deadline. Recognize up to three supported device languages, with English as fallback.
-        let supportedLanguages = try recognition.request.supportedRecognitionLanguages()
+        let supportedLanguages = try languageCache.languages(for: level) { try request.supportedRecognitionLanguages() }
         var languages = Locale.preferredLanguages.compactMap { preferred in
             supportedLanguages.first { $0.caseInsensitiveCompare(preferred) == .orderedSame }
                 ?? supportedLanguages.first { $0.split(separator: "-").first == preferred.split(separator: "-").first }
@@ -212,43 +338,25 @@ public enum SearchDocumentExtractor {
         if languages.isEmpty, supportedLanguages.contains("en-US") { languages = ["en-US"] }
         var seenLanguages: Set<String> = []
         languages = languages.filter { seenLanguages.insert($0).inserted }
-        recognition.request.recognitionLanguages = Array(languages.prefix(3))
-        // Prefer supported CPU stages for this bounded, one-image-at-a-time operation.
-        // Vision's internal models still require the cancellation and deadline checks below.
-        for (stage, devices) in try recognition.request.supportedComputeStageDevices {
-            if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
-                recognition.request.setComputeDevice(cpu, for: stage)
+        request.recognitionLanguages = Array(languages.prefix(3))
+        if prefersCPU(level) {
+            for (stage, devices) in try request.supportedComputeStageDevices {
+                if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+                    request.setComputeDevice(cpu, for: stage)
+                }
             }
         }
-        try check(deadline)
-        let duration = ContinuousClock.now.duration(to: deadline).components
-        let seconds = max(0, Double(duration.seconds) + Double(duration.attoseconds) / 1e18)
-        let timeout = DispatchWorkItem { [weak recognition] in recognition?.request.cancel() }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + min(seconds, 86_400), execute: timeout)
-        defer { timeout.cancel() }
-        return try await withTaskCancellationHandler {
-            try check(deadline)
-            do { try VNImageRequestHandler(cgImage: image, options: [:]).perform([recognition.request]) }
-            catch { try check(deadline); throw error }
-            try check(deadline)
-            var text = "", truncated = false
-            for observation in recognition.request.results ?? [] {
-                try check(deadline)
-                guard let candidate = observation.topCandidates(1).first?.string, !candidate.isEmpty else { continue }
-                let separator = text.isEmpty ? "" : "\n"
-                let clipped = prefix(separator + candidate, byteLimit: textLimit - text.utf8.count)
-                text += clipped.value
-                if clipped.truncated { truncated = true; break }
-            }
-            return (text, truncated)
-        } onCancel: {
-            recognition.request.cancel()
+        try job.perform(request, on: image)
+        var text = "", truncated = false
+        for observation in request.results ?? [] {
+            try job.check()
+            guard let candidate = observation.topCandidates(1).first?.string, !candidate.isEmpty else { continue }
+            let separator = text.isEmpty ? "" : "\n"
+            let clipped = prefix(separator + candidate, byteLimit: textLimit - text.utf8.count)
+            text += clipped.value
+            if clipped.truncated { truncated = true; break }
         }
-    }
-
-    private static func check(_ deadline: ContinuousClock.Instant) throws {
-        try Task.checkCancellation()
-        guard ContinuousClock.now < deadline else { throw SearchExtractionError.deadlineExceeded }
+        return (text, truncated)
     }
 
     /// A page or scan can show a key too. Each hidden character takes more bytes than it had, so

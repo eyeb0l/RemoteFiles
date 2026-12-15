@@ -5,7 +5,7 @@ import Foundation
 protocol ServerFolderSearching: Sendable {
     func searchFolders(query: String, root: String, profile: ConnectionProfile, includeHidden: Bool,
                        limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?,
-                       partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update?
+                       options: SearchQueryOptions, partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update?
 }
 
 /// The remote helper only rejects definite ASCII non-matches. Foundation remains the authority for
@@ -13,7 +13,7 @@ protocol ServerFolderSearching: Sendable {
 enum ServerFolderSearch {
     static let outputLimit = 24 * 1_024 * 1_024
     static let candidateLimit = 10_000
-    enum Failure: Error { case unsupported, invalidResponse, resourceLimit }
+    enum Failure: Error { case unsupported, resourceLimit, invalidResponse }
 
     struct RootIdentity: Encodable, Sendable {
         let inode: UInt64
@@ -44,6 +44,8 @@ enum ServerFolderSearch {
         let files: Int?
         let fileBytes: Int?
         let totalBytes: Int?
+        let caseSensitive: Bool
+        let extensions: [String]
         let textExtensions: [String]
         let excludedExtensions: [String]
     }
@@ -56,8 +58,14 @@ enum ServerFolderSearch {
         let input: Data
     }
 
-    static func helper(query: String, root: String, includeHidden: Bool, limits: RemoteFolderSearch.Limits,
-                       content: RemoteFolderSearch.ContentLimits?, rootHandle: String? = nil, identity: RootIdentity? = nil) throws -> Helper {
+    private static let encodedScript: Data? = {
+        guard let url = Bundle.module.url(forResource: "ServerSearch", withExtension: "txt"),
+              let script = try? Data(contentsOf: url) else { return nil }
+        return script.base64EncodedData() + Data([10])
+    }()
+
+    static func validate(query: String, root: String, limits: RemoteFolderSearch.Limits,
+                         content: RemoteFolderSearch.ContentLimits?, options: SearchQueryOptions) throws {
         guard RemotePath.isAbsolute(root), !root.utf8.contains(0), root.utf8.elementsEqual("/".utf8) || !RemotePath.endsWithSeparator(root),
               !RemotePath.components(of: root).contains(where: RemotePath.isDotName) else { throw Failure.unsupported }
         // Cap custom limits too: a server cannot cause unbounded allocations or a long-running job.
@@ -67,17 +75,30 @@ enum ServerFolderSearch {
         if let content, content.maxFiles > 500 || content.maxFileBytes > 256 * 1_024 || content.maxTotalBytes > 16 * 1_024 * 1_024 {
             throw Failure.unsupported // Keep larger custom budgets on the existing SFTP implementation.
         }
+        guard options.fileExtension.utf8.count <= 4_096 else { throw Failure.unsupported }
+    }
+
+    static func helper(query: String, root: String, includeHidden: Bool, limits: RemoteFolderSearch.Limits,
+                       content: RemoteFolderSearch.ContentLimits?, options: SearchQueryOptions = .init(),
+                       rootHandle: String? = nil, identity: RootIdentity? = nil) throws -> Helper {
+        try validate(query: query, root: root, limits: limits, content: content, options: options)
+        guard let encodedScript else { throw Failure.unsupported }
+        let extensions = options.extensions
+        let text = DocumentPolicy.searchTextExtensions.union(["md", "markdown"])
         let parts = limits.timeLimit.components
         let request = Request(root: root, query: query, rootHandle: rootHandle, identity: identity, hidden: includeHidden, depth: limits.maxDepth,
             folders: limits.maxFolders, seconds: Double(parts.seconds) + Double(parts.attoseconds) / 1e18,
             files: content?.maxFiles, fileBytes: content?.maxFileBytes, totalBytes: content?.maxTotalBytes,
-            textExtensions: Array(DocumentPolicy.searchTextExtensions), excludedExtensions: Array(DocumentPolicy.searchExcludedExtensions))
-        let payload = try JSONEncoder().encode(request).base64EncodedString()
-        guard let url = Bundle.module.url(forResource: "ServerSearch", withExtension: "txt") else { throw Failure.unsupported }
-        let script = try String(contentsOf: url, encoding: .utf8)
-        // The script is shell-quoted and holds nothing of the user's. The request is one line of
-        // base64, which the script reads without waiting for the end of its input.
-        return Helper(command: "python3 -I -S -B -c " + quote(script), input: Data((payload + "\n").utf8))
+            caseSensitive: options.caseSensitive, extensions: Array(extensions),
+            textExtensions: Array(extensions.isEmpty ? text : text.intersection(extensions)),
+            excludedExtensions: Array(DocumentPolicy.searchExcludedExtensions))
+        // Both reads use the same buffered binary stream, even if SSH coalesces the two lines.
+        // The fixed one-line command needs no shell-specific escapes or end-of-input.
+        let command = #"python3 -I -S -B -c "import base64,sys;exec(base64.b64decode(sys.stdin.buffer.readline(1048576)))""#
+        var input = encodedScript
+        input.append(try JSONEncoder().encode(request).base64EncodedData())
+        input.append(10)
+        return Helper(command: command, input: input)
     }
 
     static func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'" }
@@ -109,9 +130,10 @@ enum ServerFolderSearch {
 
     /// The whole of an output at once, as one update.
     static func decode(_ data: Data, query: String, root: String, includeHidden: Bool,
-                       limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?) throws -> RemoteFolderSearch.Update {
+                       limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?,
+                       options: SearchQueryOptions = .init()) throws -> RemoteFolderSearch.Update {
         guard data.count <= outputLimit else { throw Failure.invalidResponse }
-        var decoder = OutputDecoder(query: query, root: root, includeHidden: includeHidden, limits: limits, content: content)
+        var decoder = OutputDecoder(query: query, root: root, includeHidden: includeHidden, limits: limits, content: content, options: options)
         var matches: [RemoteEntry] = [], contentMatches: [RemoteFolderSearch.ContentMatch] = []
         for update in try decoder.consume(data) {
             matches += update.matches; contentMatches += update.contentMatches
@@ -127,6 +149,7 @@ enum ServerFolderSearch {
     /// across lines. A line can be split anywhere between chunks.
     struct OutputDecoder {
         let query: String, root: String, includeHidden: Bool
+        let options: SearchQueryOptions
         let limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?
         private var unfinished = Data()
         // Bytes, because two spellings of one name in Unicode are two files on the server.
@@ -137,7 +160,9 @@ enum ServerFolderSearch {
         /// More matches than the search keeps, so there's no need to hear the rest.
         private(set) var isAtMatchLimit = false
 
-        init(query: String, root: String, includeHidden: Bool, limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?) {
+        init(query: String, root: String, includeHidden: Bool, limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?,
+             options: SearchQueryOptions = .init()) {
+            self.options = options
             self.query = query; self.root = root; self.includeHidden = includeHidden; self.limits = limits; self.content = content
         }
 
@@ -162,6 +187,13 @@ enum ServerFolderSearch {
             guard isAtMatchLimit else { throw Failure.invalidResponse }
             var last = latest
             last.matches = []; last.contentMatches = []; last.isFinished = true
+            return last
+        }
+
+        func stoppedAtServerLimit() -> RemoteFolderSearch.Update {
+            var last = latest
+            last.matches = []; last.contentMatches = []
+            last.stop = .serverLimit; last.isFinished = true
             return last
         }
 
@@ -192,6 +224,7 @@ enum ServerFolderSearch {
             var update = RemoteFolderSearch.Update()
             switch value.stop {
             case nil: break
+            case "serverLimit" where value.final: update.stop = .serverLimit
             case "folderLimit": update.stop = .folderLimit
             case "timeLimit": update.stop = .timeLimit
             case "fileLimit": update.stop = .fileLimit
@@ -219,13 +252,13 @@ enum ServerFolderSearch {
                           bytes.count <= content.maxFileBytes else { throw Failure.invalidResponse }
                     transferred += bytes.count
                     guard transferred <= value.bytes else { throw Failure.invalidResponse }
-                    if case .text(let text, _, _) = DocumentPolicy.decode(bytes, filename: entry.name, maxBytes: content.maxFileBytes),
-                       let match = RemoteFolderSearch.firstMatch(in: text, query: query, entry: entry) {
+                    if options.accepts(entry), case .text(let text, _, _) = DocumentPolicy.decode(bytes, filename: entry.name, maxBytes: content.maxFileBytes),
+                       let match = RemoteFolderSearch.firstMatch(in: text, query: query, entry: entry, options: options) {
                         matches.append((key, entry, match))
                     }
                 } else {
                     guard candidate.data == nil else { throw Failure.invalidResponse }
-                    if entry.name.localizedCaseInsensitiveContains(query) { matches.append((key, entry, nil)) }
+                    if options.accepts(entry), options.range(in: entry.name, query: query) != nil { matches.append((key, entry, nil)) }
                 }
             }
             // Breadth-first, in localized natural order, independently of the server's locale.

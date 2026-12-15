@@ -22,6 +22,57 @@ final class ServerFolderSearchTests: XCTestCase {
         }
     }
 
+    func testFilteredSearchUsesServerAndPreservesOptionsForNamesAndContents() async throws {
+        let service = SearchCapabilityService(available: true)
+        let options = SearchQueryOptions(caseSensitive: true, wholeWord: true, fileExtension: ".txt, md")
+        for try await _ in RemoteFolderSearch.names(matching: "needle", below: "/r", profile: profile,
+                                                    service: service, includeHidden: false, options: options) {}
+        for try await _ in RemoteFolderSearch.contents(matching: "needle", below: "/r", profile: profile,
+                                                       service: service, includeHidden: false, options: options) {}
+        let received = await service.receivedOptions, counts = await service.counts
+        XCTAssertEqual(received, [options, options])
+        XCTAssertEqual(counts.listings, 0)
+    }
+
+    func testResourceLimitFallsBackWhileOutputOverflowStopsAtServerLimit() throws {
+        let first = try response(candidates: [candidate("/r/needle")], overrides: ["final": false])
+        // Candidate/entry caps throw resourceLimit so SFTP fallback can carry on (e.g., for non-ASCII queries).
+        do {
+            _ = try ServerFolderSearch.decode(first + response(candidates: [], overrides: ["error": "resourceLimit"]),
+                query: "日本語", root: "/r", includeHidden: false, limits: .init(), content: nil)
+            XCTFail("Expected resourceLimit to request SFTP fallback")
+        } catch ServerFolderSearch.Failure.resourceLimit {}
+        // Output overflow ends the search cleanly at .serverLimit without duplicating earlier hits.
+        var decoder = outputDecoder()
+        _ = try decoder.consume(first)
+        let overflow = decoder.stoppedAtServerLimit()
+        XCTAssertEqual(overflow.stop, .serverLimit)
+        XCTAssertEqual(overflow.foldersSearched, 1)
+        XCTAssertTrue(overflow.matches.isEmpty, "A transport limit must not send an earlier match twice")
+        let explicit = try ServerFolderSearch.decode(first + response(candidates: [], overrides: ["stop": "serverLimit"]),
+            query: "needle", root: "/r", includeHidden: false, limits: .init(), content: nil)
+        XCTAssertEqual(explicit.matches.map(\.name), ["needle"])
+        XCTAssertEqual(explicit.stop, .serverLimit)
+    }
+
+    func testUntrustedCandidatesStillPassEveryLocalFilter() throws {
+        let options = SearchQueryOptions(caseSensitive: true, wholeWord: true, fileExtension: ".md, txt")
+        let names = ["Needle.md", "needle.MD", "needle.csv", "needles.txt", "x-needle.txt"]
+        let result = try ServerFolderSearch.decode(response(candidates: names.map { candidate("/r/" + $0) }),
+            query: "needle", root: "/r", includeHidden: false, limits: .init(), content: nil, options: options)
+        XCTAssertEqual(result.matches.map(\.name), ["needle.MD", "x-needle.txt"])
+        let data = try response(candidates: names.map { candidate("/r/" + $0, text: $0) },
+                                overrides: ["files": 5, "bytes": 100, "charged": 100])
+        let contents = try ServerFolderSearch.decode(data, query: "needle", root: "/r", includeHidden: false,
+                                                     limits: .init(), content: .init(), options: options)
+        XCTAssertEqual(contents.contentMatches.map(\.entry.name), ["needle.MD", "x-needle.txt"])
+        let helper = try ServerFolderSearch.helper(query: "needle", root: "/r", includeHidden: false,
+                                                    limits: .init(), content: .init(), options: options)
+        let encoded = try XCTUnwrap(helper.input.split(separator: 10).last)
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(Data(base64Encoded: Data(encoded)))) as? [String: Any])
+        XCTAssertEqual(Set(try XCTUnwrap(request["textExtensions"] as? [String])), ["md", "txt"])
+    }
+
     func testCancellationAndTransportErrorsNeverStartFallback() async throws {
         for failure in [RemoteFileError.connectionEnded, .timedOut] {
             let service = SearchCapabilityService(available: false, failure: failure)
@@ -84,10 +135,6 @@ final class ServerFolderSearchTests: XCTestCase {
             query: "x", root: "/r", includeHidden: false, limits: .init(), content: nil))
         XCTAssertThrowsError(try ServerFolderSearch.decode(response(candidates: [candidate("/r/needle", text: "secret")]),
             query: "x", root: "/r", includeHidden: false, limits: .init(), content: nil))
-        XCTAssertThrowsError(try ServerFolderSearch.decode(response(candidates: [], overrides: ["error": "resourceLimit"]),
-            query: "x", root: "/r", includeHidden: false, limits: .init(), content: nil)) { error in
-            guard case ServerFolderSearch.Failure.resourceLimit = error else { return XCTFail("Limits must not mark a server unsupported") }
-        }
         XCTAssertThrowsError(try ServerFolderSearch.helper(query: "x", root: "/r", includeHidden: false,
             limits: .init(), content: .init(maxFiles: 501)), "Custom limits must not be silently tightened")
     }
@@ -99,16 +146,20 @@ final class ServerFolderSearchTests: XCTestCase {
                                                    limits: .init(), content: .init())
         let line = try XCTUnwrap(String(data: helper.input, encoding: .utf8))
         XCTAssertTrue(line.hasSuffix("\n"))
-        XCTAssertEqual(line.filter { $0 == "\n" }.count, 1, "One line, so the helper need not wait for the end of its input")
-        let encoded = String(line.dropLast())
+        let lines = line.split(separator: "\n")
+        XCTAssertEqual(lines.count, 2)
+        let script = try XCTUnwrap(Data(base64Encoded: String(try XCTUnwrap(lines.first))))
+        XCTAssertTrue(String(decoding: script, as: UTF8.self).contains("sys.stdin.buffer.readline"))
+        let encoded = String(try XCTUnwrap(lines.last))
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(Data(base64Encoded: encoded))) as? [String: Any])
         XCTAssertEqual(fields["query"] as? String, "quarterly-secret")
         XCTAssertEqual(fields["root"] as? String, "/srv/private-project")
         for hidden in ["quarterly-secret", "private-project", encoded] {
             XCTAssertFalse(helper.command.contains(hidden), "The command line must not carry \(hidden.prefix(24))")
         }
-        XCTAssertTrue(helper.command.hasPrefix("python3 -I -S -B -c '"))
-        XCTAssertTrue(helper.command.hasSuffix("'"), "Nothing follows the script")
+        XCTAssertTrue(helper.command.hasPrefix("python3 -I -S -B -c \""))
+        XCTAssertTrue(helper.command.hasSuffix("\""))
+        XCTAssertFalse(helper.command.contains(where: { "'\\\r\n!$".contains($0) }))
     }
 
     /// A backslash is an ordinary byte in a name on the server, so a reply naming one is kept.
@@ -304,16 +355,23 @@ final class ServerFolderSearchTests: XCTestCase {
     }
 
     private func helperOutput(root: String, query: String, content: RemoteFolderSearch.ContentLimits? = nil, hidden: Bool = false,
-                              limits: RemoteFolderSearch.Limits = .init(), handleRoot: String? = nil, provideHandle: Bool = true) throws -> Data {
+                              limits: RemoteFolderSearch.Limits = .init(), handleRoot: String? = nil, provideHandle: Bool = true,
+                              options: SearchQueryOptions = .init(), prelude: String = "") throws -> Data {
         let helper = try ServerFolderSearch.helper(query: query, root: root, includeHidden: hidden, limits: limits, content: content,
-                                                   rootHandle: provideHandle ? "/dev/fd/9" : nil)
+                                                   options: options, rootHandle: provideHandle ? "/dev/fd/9" : nil)
         let command = "exec 9<" + ServerFolderSearch.quote(handleRoot ?? root) + "; " + helper.command
         let process = Process(), input = Pipe(), output = Pipe(), errors = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/sh"); process.arguments = ["-c", command]
         process.standardInput = input; process.standardOutput = output; process.standardError = errors
         try process.run()
         // As over SSH: the request is written and the input left open, so the helper must not wait for its end.
-        try input.fileHandleForWriting.write(contentsOf: helper.input)
+        var request = helper.input
+        if !prelude.isEmpty {
+            let lines = request.split(separator: 10)
+            let script = try XCTUnwrap(Data(base64Encoded: Data(lines[0])))
+            request = (Data((prelude + "\n").utf8) + script).base64EncodedData() + Data([10]) + lines[1] + Data([10])
+        }
+        try input.fileHandleForWriting.write(contentsOf: request)
         defer { try? input.fileHandleForWriting.close() }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
@@ -481,6 +539,45 @@ final class ServerFolderSearchTests: XCTestCase {
 
     }
 
+    func testHelperSkipsUndecodableNamesWithoutAbandoningTheFolder() throws {
+        // APFS refuses malformed UTF-8. Supply the name Python receives from Linux's surrogateescape.
+        let prelude = #"""
+        import contextlib, itertools, os, types
+        original = os.scandir
+        @contextlib.contextmanager
+        def listing(fd):
+            with original(fd) as entries:
+                bad = types.SimpleNamespace(name=os.fsdecode(b'bad\xff'))
+                yield itertools.chain([bad], entries)
+        os.scandir = listing
+        os.supports_fd.add(listing)
+        """#
+        let root = try fixture()
+        for content in [nil, RemoteFolderSearch.ContentLimits()] {
+            let data = try helperOutput(root: root.path, query: "needle", content: content, prelude: prelude)
+            let found = try ServerFolderSearch.decode(data, query: "needle", root: root.path, includeHidden: false,
+                                                       limits: .init(), content: content)
+            XCTAssertGreaterThanOrEqual(found.skippedFiles, 2)
+            XCTAssertNil(found.stop)
+            XCTAssertTrue(found.isFinished)
+            XCTAssertFalse(content == nil ? found.matches.isEmpty : found.contentMatches.isEmpty)
+        }
+    }
+
+    func testFilteredHelperReadsOnlyRequestedExtensionsWithoutWaitingForEOF() throws {
+        let root = try fixture()
+        try Data("needle".utf8).write(to: root.appendingPathComponent("a.txt"))
+        try Data("needle".utf8).write(to: root.appendingPathComponent("sub/b.MD"))
+        let options = SearchQueryOptions(caseSensitive: true, wholeWord: true, fileExtension: "md")
+        let bytes = try helperOutput(root: root.path, query: "needle", content: .init(maxFiles: 1), options: options)
+        let result = try ServerFolderSearch.decode(bytes, query: "needle", root: root.path, includeHidden: false, limits: .init(),
+                                                   content: .init(maxFiles: 1), options: options)
+        XCTAssertEqual(result.filesSearched, 1)
+        XCTAssertEqual(result.skippedFiles, 0, "Files excluded by the extension filter are outside the search")
+        XCTAssertEqual(result.contentMatches.map(\.entry.name), ["b.MD"])
+        XCTAssertNil(result.stop)
+    }
+
     func testHelperRequiresHeldDirectoryAndIgnoresDifferentExecNamespace() throws {
         let sftpRoot = try fixture(), execRoot = try fixture()
         try Data("SFTP needle".utf8).write(to: sftpRoot.appendingPathComponent("identity.txt"))
@@ -517,13 +614,15 @@ private actor SearchCapabilityService: RemoteFileService, ServerFolderSearching 
     let partialPaths: [String]
     let listed: [String]
     var counts = (attempts: 0, listings: 0)
+    var receivedOptions: [SearchQueryOptions] = []
     init(available: Bool, failure: RemoteFileError? = nil, delay: Duration = .zero, partialPaths: [String] = [], listed: [String] = ["/r/needle.txt"]) {
         self.available = available; self.failure = failure; self.delay = delay; self.partialPaths = partialPaths; self.listed = listed
     }
     func searchFolders(query: String, root: String, profile: ConnectionProfile, includeHidden: Bool,
                        limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?,
-                       partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update? {
+                       options: SearchQueryOptions, partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update? {
         counts.attempts += 1
+        receivedOptions.append(options)
         if !partialPaths.isEmpty {
             var update = RemoteFolderSearch.Update()
             update.matches = partialPaths.map { RemoteEntry(name: RemotePath.name(of: $0), path: $0, kind: .file) }

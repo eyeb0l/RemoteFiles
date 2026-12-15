@@ -116,7 +116,7 @@ final class AutomaticSearchIndexUpdater {
                 finish(key, token: token, outcome: nil); return
             }
             let snapshot = try await RemoteFolderSearch.buildIndex(below: root, profile: profile, service: service,
-                includeHidden: saved.includeHidden, extraction: saved.extraction, reusing: saved) { update in
+                includeHidden: saved.includeHidden, limits: RemoteFolderSearch.indexLimits, extraction: saved.extraction, reusing: saved) { update in
                 final = update
                 shown.offer(update)
             }
