@@ -141,6 +141,45 @@ private struct SnapshotReadFixture: RemoteFileService {
         XCTAssertEqual(code.spellCheckingType, .no)
     }
 
+    func testDisappearanceKeepsTheLatestTypingUnlessSavedOrDiscarded() throws {
+        let (session, view, coordinator) = try editor("one")
+        view.selectedRange = NSRange(location: 3, length: 0)
+        view.insertText(" two")
+        let sent = session.textForSaving()
+        view.insertText(" three")
+        EditorTextArea.dismantleUIView(view, coordinator: coordinator)
+        XCTAssertTrue(session.needsDraft)
+        XCTAssertEqual(session.text, "one two three")
+        session.markSaved(sent)
+        XCTAssertTrue(session.needsDraft, "A late save did not include the last typing")
+        session.markSaved(session.text)
+        XCTAssertFalse(session.needsDraft)
+        let recovered = DocumentEditorSession(filename: "notes.txt", text: "recovered", saved: "original")
+        XCTAssertTrue(recovered.needsDraft)
+        recovered.discarded = true
+        XCTAssertFalse(recovered.needsDraft)
+    }
+
+    func testConflictFollowUpWaitsUntilTheAlertActionReturns() async {
+        var events = ["conflict"]
+        await withCheckedContinuation { done in
+            DocumentEditorView.afterConflict(in: nil) {
+                events.append("present")
+                done.resume()
+            }
+            events.append("returned")
+        }
+        XCTAssertEqual(events, ["conflict", "returned", "present"])
+    }
+
+    func testNewFolderExplainsDuplicatesAndInvalidNamesBeforeSubmission() {
+        let listing = FolderListing(.init(path: "/", entries: [.init(name: "café", path: "/café", kind: .directory)]))
+        XCTAssertEqual(NewFolderPrompt.problem("café", in: listing), "That name is already in use.")
+        XCTAssertNotNil(NewFolderPrompt.problem("bad/name", in: listing))
+        XCTAssertNil(NewFolderPrompt.problem("cafe\u{301}", in: listing), "Server names are byte exact")
+        XCTAssertNil(NewFolderPrompt.problem("new", in: listing))
+    }
+
     func testUnsavedChangesAreTrackedThroughEditsUndoneAndSaved() throws {
         let (session, view, _) = try editor("one\n")
         XCTAssertFalse(session.isDirty)

@@ -50,6 +50,10 @@ final class PublicKeyInstallationFlow {
             }
         }
     }
+    func sceneChanged(to phase: ScenePhase, password: inout String) {
+        guard phase == .background else { return }
+        cancel(); password = ""
+    }
     func cancel() {
         token = UUID(); operation?.cancel(); operation = nil
         review = nil; isWorking = false
@@ -141,7 +145,7 @@ struct PublicKeyInstallationView: View {
         }
         .onDisappear { cancel() }
         .onChange(of: flow.message) { _, value in if value != nil { statusFocused = true } }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { cancel() } }
+        .onChange(of: scenePhase) { _, phase in flow.sceneChanged(to: phase, password: &password) }
     }
     private func cancel() { flow.cancel(); password = "" }
 }

@@ -458,10 +458,7 @@ struct UnlockKeyView: View {
         .navigationTitle("Unlock SSH Key")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { cancel() } } }
-        .onDisappear {
-            passphrase = ""; operation?.cancel()
-            if !completedUnlock { Task { await model.identities.clearSession() } }
-        }
+        .onDisappear { stopUnlock() }
         .onChange(of: scenePhase) { _, phase in if phase == .background { cancel() } }
         .task {
             hasBiometricUnlock = await model.identities.hasBiometricUnlock(identity)
@@ -504,8 +501,15 @@ struct UnlockKeyView: View {
     }
 
     private func cancel() {
-        operation?.cancel(); passphrase = ""; model.sheet = nil
-        Task { await model.identities.clearSession() }
+        stopUnlock(); model.sheet = nil
+    }
+
+    private func stopUnlock() {
+        passphrase = ""
+        guard let operation, !completedUnlock else { return }
+        operation.cancel(); self.operation = nil
+        // Cancellation can race with caching the key, for example while enabling Face ID.
+        Task { await model.cancelUnlock(identity) }
     }
 }
 

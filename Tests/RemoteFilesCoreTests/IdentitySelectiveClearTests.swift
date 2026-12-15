@@ -51,6 +51,27 @@ final class IdentitySelectiveClearTests: XCTestCase {
         XCTAssertFalse(keptAfterwards); XCTAssertFalse(droppedAfterwards)
     }
 
+    func testLockingAnIdentityDuringUnlockDoesNotTouchUnrelatedKeys() async throws {
+        let biometrics = GatedBiometrics()
+        let store = EncryptedKeyFixture.makeStore(biometrics: biometrics)
+        let other = try await EncryptedKeyFixture.importKey(into: store, name: "Active")
+        let target = try await EncryptedKeyFixture.importKey(into: store, name: "Cancelled")
+        for key in [other, target] { try await EncryptedKeyFixture.unlock(key, in: store) }
+        try await store.enableBiometricUnlock(target)
+        await store.lockIdentity(target.id)
+        biometrics.pause()
+        let pending = Task { try await store.unlockWithBiometrics(target, reason: "Test") }
+        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(biometrics.heldLoads, 1)
+        await store.lockIdentity(target.id)
+        biometrics.resume()
+        do { _ = try await pending.value; XCTFail("A cancelled unlock must not cache its result") }
+        catch IdentityError.sessionEnded {}
+        let active = try await EncryptedKeyFixture.isUnlocked(other, in: store)
+        let cancelled = try await EncryptedKeyFixture.isUnlocked(target, in: store)
+        XCTAssertTrue(active); XCTAssertFalse(cancelled)
+    }
+
     func testAnIdentityIDNoKeyHasIsIgnored() async throws {
         let store = EncryptedKeyFixture.makeStore()
         let identity = try await EncryptedKeyFixture.importKey(into: store)

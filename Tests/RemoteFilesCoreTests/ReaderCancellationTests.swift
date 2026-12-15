@@ -70,6 +70,16 @@ import RemoteFilesCore
         print("READER REGRESSION stage=\(stage), cancel=\(cancel), operations=\(operations), cached=\(model.cachedDocument(profile.id, path: entry.path) != nil), recents=\(model.metadata.recents.count)")
         await model.disconnect()
     }
+    func testPreviewLimitIsContentForAnyFileButOnlyLogsOfferTailing() {
+        XCTAssertEqual(ReaderView.previewForReadError(RemoteFileError.tooLarge(DocumentPolicy.previewByteLimit)), .tooLarge)
+        XCTAssertNil(ReaderView.previewForReadError(RemoteFileError.connectionEnded))
+        XCTAssertNil(ReaderView.previewForReadError(CancellationError()))
+        XCTAssertTrue(ReaderView.largeDocumentMessage(size: 3 << 20).contains("Save Original to Files"))
+        XCTAssertTrue(ReaderView.largeDocumentMessage(size: 1 << 30).contains("download"))
+        XCTAssertTrue(LogWindow.supports("events.log"))
+        XCTAssertFalse(LogWindow.supports("notes.md"))
+    }
+
     func testCancellationDuringResourceClearDoesNotPublish() async throws {
         try await verifyRejectedPublication(stage: .resources, cancel: true)
     }

@@ -34,6 +34,22 @@ final class EditorDraftStoreTests: XCTestCase {
         XCTAssertNil(gone)
     }
 
+    func testLateDraftFromAnotherWindowCannotBeOfferedOnAChangedRoute() async throws {
+        let store = EditorDraftStore(directory: directory)
+        var profile = ConnectionProfile(name: "Server", host: "old.invalid", username: "reader", identityID: UUID(), startingDirectory: "/srv")
+        let draft = EditorDraft(connectionID: profile.id, path: "/notes", text: "old edits", baseVersion: nil,
+                                routeKey: EditorDraft.routeKey(profile))
+        try await store.keep(draft)
+        profile.name = "Renamed"
+        profile.startingDirectory = "/other"
+        profile.identityID = UUID()
+        let same = await store.draft(for: profile, path: draft.path)
+        XCTAssertEqual(same, draft, "Display name, starting folder and key changes keep drafts for the same server and account.")
+        profile.host = "new.invalid"
+        let moved = await store.draft(for: profile, path: draft.path)
+        XCTAssertNil(moved)
+    }
+
     func testAConnectionsDraftsGoWithItAndOthersStay() async throws {
         let store = EditorDraftStore(directory: directory), first = UUID(), second = UUID()
         try await store.keep(EditorDraft(connectionID: first, path: "/a", text: "1", baseVersion: nil))

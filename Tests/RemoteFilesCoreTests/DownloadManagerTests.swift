@@ -116,7 +116,7 @@ final class DownloadManagerTests: XCTestCase {
         manager.setForeground(false)
         let id = try manager.enqueue(profile: profile, entry: entry())
         let manifest = directory.appendingPathComponent("downloads.json")
-        var records = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [[String: Any]])
+        var records = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(manager.items)) as? [[String: Any]])
         records[0].removeValue(forKey: "canonicalRoot")
         try JSONSerialization.data(withJSONObject: records).write(to: manifest)
         let restored = try DownloadManager(service: service, directory: directory)
@@ -134,7 +134,7 @@ final class DownloadManagerTests: XCTestCase {
         manager.setForeground(false)
         let id = try manager.enqueue(profile: profile, entry: entry())
         let manifest = directory.appendingPathComponent("downloads.json")
-        var records = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [[String: Any]])
+        var records = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(manager.items)) as? [[String: Any]])
         records[0]["filename"] = "docs/\u{200D}join.txt"
         try JSONSerialization.data(withJSONObject: records).write(to: manifest)
         let restored = try DownloadManager(directory: directory)
@@ -234,6 +234,52 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(persisted.items.first?.state, .completed)
         let requests = await service.requests.count
         XCTAssertEqual(requests, 1)
+    }
+
+    func testLockedCompletionSurvivesRelaunchAndAnOlderFallbackCannotResurrectIt() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = try DownloadManager(service: DownloadFixture(bytes: Data([1, 2])), directory: directory)
+        manager.protectedDataAvailable = { false }
+        let id = try manager.enqueue(profile: profile, entry: entry())
+        manager.writeList = { _, _ in throw CocoaError(.fileWriteNoPermission) }
+        try await wait { manager.activeID == nil }
+        XCTAssertNotNil(manager.persistenceError)
+        let fallback = directory.appendingPathComponent(DownloadManager.unsavedListName)
+        let old = try Data(contentsOf: fallback)
+        let restored = try DownloadManager(directory: directory)
+        XCTAssertEqual(restored.items.first?.state, .pendingFinalization)
+        XCTAssertThrowsError(try restored.completedURL(id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fallback.path))
+        restored.setForeground(true)
+        XCTAssertEqual(try Data(contentsOf: restored.completedURL(id)), Data([1, 2]))
+        try restored.remove(id)
+        try old.write(to: fallback)
+        XCTAssertTrue(try DownloadManager(directory: directory).items.isEmpty)
+    }
+
+    func testLockedPartialVersionSurvivesRelaunchAndForegroundRetriesFailedWrites() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = ResumableDownloadFixture(content: Data(0..<10))
+        await service.failNext(after: 4)
+        let manager = try DownloadManager(service: service, directory: directory)
+        let id = try manager.enqueue(profile: profile, entry: entry(size: 10))
+        manager.writeList = { _, _ in throw CocoaError(.fileWriteNoPermission) }
+        try await wait { manager.activeID == nil }
+        let restored = try DownloadManager(service: service, directory: directory)
+        let version = await service.version
+        XCTAssertEqual(restored.items.first?.partialVersion, version)
+        XCTAssertEqual(restored.items.first?.receivedBytes, 4)
+        let write = restored.writeList
+        restored.writeList = manager.writeList
+        try restored.retry(id, profile: profile)
+        try await wait { restored.activeID == nil }
+        XCTAssertNotNil(restored.persistenceError)
+        restored.writeList = write
+        restored.setForeground(true)
+        XCTAssertNil(restored.persistenceError)
+        let starts = await service.starts
+        XCTAssertEqual(starts, [0, 4])
+        XCTAssertEqual(try DownloadManager(directory: directory).items.first?.state, .completed)
     }
 
     func testProtectionFailureWithAvailableDataFailsClosedAndCleansBytes() async throws {

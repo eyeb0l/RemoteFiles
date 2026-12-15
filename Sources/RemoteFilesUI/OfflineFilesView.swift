@@ -237,6 +237,10 @@ private struct OfflineUpdateReview: View {
 struct OfflineFilesView: View {
     let model: AppModel
     @State private var path = NavigationPath()
+    // A repeated keyboard command can arrive before the previous pop has removed the command.
+    static func back(_ path: Binding<NavigationPath>) -> (() -> Void)? {
+        path.wrappedValue.isEmpty ? nil : { if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() } }
+    }
     @State private var query = ""
     init(model: AppModel, initial: OfflinePin? = nil) {
         self.model = model
@@ -273,9 +277,9 @@ struct OfflineFilesView: View {
         .environment(\.offlineKeyboardScope, keyboardScope)
         .background { OfflineKeyboardHost(scope: keyboardScope).frame(width: 0, height: 0) }
         // The library's own navigation replaces the app's while this sheet covers it.
-        .focusedSceneValue(\.navigationCommands, NavigationCommandActions(context: "offline", back: path.isEmpty ? nil : { path.removeLast() }))
-        .onChange(of: path.count, initial: true) { _, count in
-            PlainKeyCommands.shared.setOfflineBack(count == 0 ? nil : { path.removeLast() }, in: keyboardScope)
+        .focusedSceneValue(\.navigationCommands, NavigationCommandActions(context: "offline", back: Self.back($path)))
+        .onChange(of: path.count, initial: true) { _, _ in
+            PlainKeyCommands.shared.setOfflineBack(Self.back($path), in: keyboardScope)
         }
     }
 

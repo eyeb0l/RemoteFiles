@@ -428,22 +428,31 @@ struct NewFolderPrompt: ViewModifier {
     @State private var name = ""
     @State private var failure: String?
     @State private var working = false
+    static func problem(_ name: String, in listing: FolderListing?) -> String? {
+        guard !name.isEmpty else { return nil }
+        guard UploadRequest.isValidName(name) else { return RenamePrompt.reason(against: name) }
+        if listing?.rows.contains(where: { $0.entry.name.utf8.elementsEqual(name.utf8) }) == true {
+            return "That name is already in use."
+        }
+        return nil
+    }
+    private var problem: String? { Self.problem(name, in: listing) }
     func body(content: Content) -> some View {
         content.alert("New Folder", isPresented: $presented) {
             TextField("Folder name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Create") {
-                guard let listing else { return }
-                if listing.rows.contains(where: { $0.entry.name.utf8.elementsEqual(name.utf8) }) {
-                    failure = "That name is already in use."; return
-                }
+                guard let listing, !name.isEmpty, problem == nil else { return }
                 working = true
                 model.createFolder(profile: profile, directory: listing.path, name: name) { error in
                     working = false; failure = error
                     if error == nil { name = ""; created() }
                 }
-            }.disabled(working || !model.canManageFiles || listing == nil || !UploadRequest.isValidName(name))
+            }.disabled(working || !model.canManageFiles || listing == nil || name.isEmpty || problem != nil)
             Button("Cancel", role: .cancel) { name = "" }
-        }.alert("Couldn’t create folder", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+        } message: {
+            Text(problem ?? "Enter a name for the new folder.")
+        }
+        .alert("Couldn’t create folder", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         } message: { Text(failure ?? "") }
     }

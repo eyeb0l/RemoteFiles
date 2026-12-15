@@ -23,7 +23,11 @@ private final class DownloadSceneRegistration {
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
         ) { [weak manager, weak transfers] _ in
-            Task { @MainActor in manager?.finalizePendingDownloads(); transfers?.saveIfUnsaved() }
+            Task { @MainActor in
+                manager?.finalizePendingDownloads()
+                manager?.saveIfUnsaved()
+                transfers?.saveIfUnsaved()
+            }
         }
     }
     deinit {
@@ -31,12 +35,12 @@ private final class DownloadSceneRegistration {
         let manager = manager, transfers = transfers, id = id
         Task { @MainActor in
             manager.removeScene(id)
-            if !manager.isForeground, !BackgroundDownloadCoordinator.shared(for: manager).canContinue {
+            if !manager.isForeground, !BackgroundDownloadCoordinator.shared(for: manager).canContinueWithoutWindow() {
                 await manager.interrupt(reason: "The download window closed. Retry to continue.")
             }
             guard let transfers else { return }
             transfers.removeScene(id)
-            if !transfers.isForeground, !BackgroundDownloadCoordinator.shared(for: transfers).canContinue {
+            if !transfers.isForeground, !BackgroundDownloadCoordinator.shared(for: transfers).canContinueWithoutWindow() {
                 await transfers.interrupt(reason: "The window closed. Retry to continue.")
             }
         }
@@ -394,12 +398,14 @@ final class AppModel {
     /// Changes this window's copy of the library at once and then the saved one. The change is made
     /// to the library as it is saved now, never by writing this copy over it, so a window that hasn't
     /// yet heard of a connection or key added in another can't remove it by saving something else.
-    private func updateLibrary(_ change: @escaping @Sendable (inout AppMetadata) -> Void) async {
+    @discardableResult private func updateLibrary(_ change: @escaping @Sendable (inout AppMetadata) -> Void) async -> Bool {
         change(&metadata)
-        guard !demo else { return }
+        guard !demo else { return true }
         let replacements = libraryReplacements
-        do { ownSaveFinished(try await metadataStore.update(origin: libraryOrigin, change), replacements: replacements) }
-        catch { errorMessage = error.localizedDescription }
+        do {
+            ownSaveFinished(try await metadataStore.update(origin: libraryOrigin, change), replacements: replacements)
+            return true
+        } catch { errorMessage = error.localizedDescription; return false }
     }
     /// This window's copy held its own change before it was saved. If another window's save replaced
     /// the copy while this one waited, the copy no longer does, and the save just made is the one
@@ -864,14 +870,16 @@ final class AppModel {
         do { ownSaveFinished(try await metadataStore.save(metadata, origin: libraryOrigin), replacements: replacements) }
         catch { errorMessage = error.localizedDescription }
     }
-    func saveConnection(_ value: ConnectionProfile) async {
+    @discardableResult func saveConnection(_ value: ConnectionProfile) async -> Bool {
         // Its downloads stop, in every window: its server, account or key may have changed, and Retry won't
         // continue one across a changed connection. Other connections' downloads go on.
         await downloads?.interrupt(reason: Self.changedConnectionDownloadMessage) { $0.profile.id == value.id }
         await transfers?.interrupt(reason: Self.changedConnectionTransferMessage) { $0.profiles.contains { $0.id == value.id } }
         // A connection being added has no session and nothing read through it, so the servers already
         // connected stay connected and their folders aren't listed again. An edit ends every session, as before.
-        if metadata.connections.contains(where: { $0.id == value.id }) {
+        let previousIndex = metadata.connections.firstIndex { $0.id == value.id }
+        let previous = previousIndex.map { metadata.connections[$0] }
+        if previous != nil {
             await disconnect(preservingDownloads: true, keepingKeys: true)
             sessionRevision += 1
         }
@@ -880,13 +888,31 @@ final class AppModel {
         parkedRoutes[value.id] = nil
         do { try await searchIndexStore().remove(connectionID: value.id) }
         catch { errorMessage = error.localizedDescription }
-        await updateLibrary { library in
+        let saved = await updateLibrary { library in
             library.connections.removeAll { $0.id == value.id }
             library.connections.append(value)
+        }
+        guard saved else {
+            // Keep the old route and its drafts if the library could not be written. Do not
+            // roll back a different edit that reached this window while the save was pending.
+            if profile(value.id) == value {
+                metadata.connections.removeAll { $0.id == value.id }
+                if let previous {
+                    let restoreIndex = min(previousIndex ?? metadata.connections.count, metadata.connections.count)
+                    metadata.connections.insert(previous, at: restoreIndex)
+                }
+            }
+            return false
+        }
+        if let previous, EditorDraft.routeKey(previous) != EditorDraft.routeKey(value), let drafts = editorDrafts {
+            // A pending write from the old editor must not put its text back after removal.
+            afterEarlierDraftWork { await drafts.removeAll(connectionID: value.id) }
+            await draftWork?.value
         }
         // An edit may have moved the connection to another key. The old one stays unlocked only while
         // something else uses it.
         await lockUnreferencedKeys()
+        return true
     }
     /// The files downloaded through a connection that are still in the Downloads list.
     func downloads(from profile: ConnectionProfile) -> [ManagedDownload] {
@@ -1099,7 +1125,9 @@ final class AppModel {
         }
     }
     func handle(_ error: Error, profile: ConnectionProfile) {
-        guard !isDisconnecting else { return }
+        // A file refusal, including a link outside its allowed root, says nothing about
+        // the SSH session. It must not invalidate another read or reset a declined prompt.
+        guard !isDisconnecting, isConnectionSecurityError(error) || SFTPRemoteFileService.isTransportFailure(error) else { return }
         connectionFailureRevisions[profile.id, default: 0] += 1
         connectionStates[profile.id] = Self.disconnectedState
         if (error as? IdentityError) == .hardwareKeyDeclined {
@@ -1224,10 +1252,19 @@ final class AppModel {
         files.stop(connection: id)
         await closeHostSession(id)
         // Its key locks unless a server still connected, or a transfer under way, uses it too.
-        var inUse = Set(metadata.connections.filter { connectionStates[$0.id] != nil }.flatMap(\.identityIDs))
+        await identities.clearSession(keeping: identitiesInUse(includingDisconnected: true))
+    }
+    func cancelUnlock(_ identity: IdentityMetadata) async {
+        guard !identitiesInUse(includingDisconnected: false).contains(identity.id) else { return }
+        await identities.lockIdentity(identity.id)
+    }
+    private func identitiesInUse(includingDisconnected: Bool) -> Set<UUID> {
+        var inUse = Set(metadata.connections.filter {
+            connectionStates[$0.id] != nil && (includingDisconnected || connectionStates[$0.id] != Self.disconnectedState)
+        }.flatMap(\.identityIDs))
         for item in downloads?.items ?? [] where item.state == .queued || item.state == .downloading { inUse.formUnion(item.profile.identityIDs) }
         for item in transfers?.items ?? [] where item.isPending { inUse.formUnion(item.profiles.flatMap(\.identityIDs)) }
-        await identities.clearSession(keeping: inUse)
+        return inUse
     }
     private func closeHostSession(_ id: UUID) async {
         await (service as? any HostSessionClosing)?.closeSession(of: id)

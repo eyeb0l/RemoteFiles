@@ -132,7 +132,9 @@ struct ReaderView: View {
                         } actions: {
                             Button("Last 200 Lines") { viewingLog = true }.buttonStyle(.borderedProminent)
                         }
-                    } else { infoView("Too Large to Preview", detail: "The document exceeds the 2 MiB preview limit.") }
+                    } else {
+                        infoView("Too Large to Preview", detail: Self.largeDocumentMessage(size: entry.size))
+                    }
                 }
             } else if loading || preview != nil {
                 // A kept document isn't shown only while the app is returning from the background.
@@ -407,7 +409,7 @@ struct ReaderView: View {
             let document = EditorDocument(text: text, format: format, version: version, opening: prepared.1)
             // A draft still being kept or removed for the editor that has just closed is settled first.
             await model.draftWork?.value
-            if let drafts = model.editorDrafts, let draft = await drafts.draft(connectionID: profile.id, path: entry.path) {
+            if let drafts = model.editorDrafts, let draft = await drafts.draft(for: profile, path: entry.path) {
                 // Nothing to restore when what was kept is what the server holds.
                 if sameBytes(draft.text, text) {
                     let id = profile.id, path = entry.path
@@ -485,6 +487,19 @@ struct ReaderView: View {
     private var loadsOwnContent: Bool { isMedia || kind.isCertificateFile }
     private var showsSource: Bool {
         source || ![.markdown, .html, .svg].contains(DocumentPolicy.kind(filename: entry.name))
+    }
+    static func largeDocumentMessage(size: UInt64?) -> String {
+        let limit = "The document exceeds the 2 MiB preview limit."
+        if let size, size > UInt64(DownloadManager.maximumFileBytes) { return limit }
+        if let size, size > UInt64(RemoteOriginalExporter.maximumFileBytes) {
+            return limit + " Return to the folder to download the original."
+        }
+        return limit + " Use Save Original to Files to open it in another app."
+    }
+
+    static func previewForReadError(_ error: Error) -> DocumentPreview? {
+        if case RemoteFileError.tooLarge = error { return .tooLarge }
+        return nil
     }
     private func infoView(_ title: String, detail: String) -> some View {
         ContentUnavailableView(title, systemImage: "doc", description: Text("\(detail)\n\n\(RemotePath.displayName(entry.name))\n\(entry.size.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file) } ?? "Size unavailable")"))
@@ -668,8 +683,9 @@ struct ReaderView: View {
             await applyInitialFragment()
         } catch {
             guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
-            if !Task.isCancelled, case RemoteFileError.tooLarge = error, LogWindow.supports(entry.name), entry.navigationRoot == nil {
-                preview = .tooLarge; navigation.clear(); displayedVersion = nil; loading = false
+            if !Task.isCancelled, let refusal = Self.previewForReadError(error) {
+                guard isCurrent() else { return }
+                preview = refusal; navigation.clear(); displayedVersion = nil; loading = false
                 return
             }
             if !Task.isCancelled && !(error is CancellationError) {

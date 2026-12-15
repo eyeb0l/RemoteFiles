@@ -45,7 +45,11 @@ private actor DownloadingService: RemoteFileService {
     func end(succeeded: Bool) { self.succeeded = succeeded; running = nil; activeID = nil }
     func runningTransfer(_ id: UUID) -> BackgroundTransferProgress? { id == activeID ? running : nil }
     func transferSucceeded(_ id: UUID) -> Bool { succeeded }
-    func interruptNow(reason: String) -> Task<Void, Never> { interruptions.append(reason); end(succeeded: false); return Task { } }
+    var drain: () async -> Void = {}
+    func interruptNow(reason: String) -> Task<Void, Never> {
+        interruptions.append(reason); end(succeeded: false)
+        return Task { await drain() }
+    }
 }
 
 /// Stands in for the short time iOS gives an app as it leaves the screen and for the clock the coordinator
@@ -864,6 +868,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(system.asked, [], "Nothing is asked for that iOS would show.")
         XCTAssertEqual(system.begun, 1)
         XCTAssertTrue(coordinator.canContinue, "Left for the Home Screen or locked, the transfer has the short time to finish in.")
+        XCTAssertFalse(coordinator.canContinueWithoutWindow(inBackground: false), "Short time alone does not keep a transfer running while the app stays active without a real window.")
+        XCTAssertTrue(coordinator.canContinueWithoutWindow(inBackground: true), "A window discarded while the app is already backgrounded still lets short time finish.")
         // Progress is not a new transfer.
         queue.progress(completed: 1_000_000); coordinator.update(queue)
         XCTAssertEqual(system.begun, 1); XCTAssertEqual(system.ended, [])
@@ -884,8 +890,12 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             queue.start(completed: 0, remaining: remaining)
             coordinator.update(queue)
             XCTAssertEqual(system.asked, [queue.activeID], "Asked at once, while the app is in front: \(String(describing: remaining))")
-            XCTAssertEqual(system.begun, 0)
+            XCTAssertEqual(system.begun, 1)
+            queue.isForeground = false
+            XCTAssertTrue(coordinator.canContinue, "An immediate lock is covered while iOS considers the request.")
             queue.end(succeeded: true); coordinator.update(queue)
+            XCTAssertEqual(system.ended, [system.held])
+            XCTAssertFalse(coordinator.canContinue)
         }
         // A transfer that is retried with little left to move is a short one.
         let queue = WatchedQueue(), system = ShortTime()
@@ -894,6 +904,42 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         coordinator.update(queue)
         XCTAssertEqual(system.asked, []); XCTAssertEqual(system.begun, 1)
         queue.end(succeeded: true); coordinator.update(queue)
+    }
+
+    func testExpirationCompletesAfterDrainAndLeavesTheNextTransferAlone() async {
+        let queue = WatchedQueue(), system = ShortTime()
+        let coordinator = system.coordinator()
+        queue.start(completed: 0, remaining: 100)
+        coordinator.update(queue)
+        var events: [String] = []
+        queue.drain = {
+            events.append("drained")
+            queue.start(completed: 0, remaining: 200)
+            coordinator.update(queue)
+        }
+        await coordinator.interruptForExpiration { events.append("completed") }
+        XCTAssertEqual(events, ["drained", "completed"])
+        XCTAssertEqual(queue.interruptions.count, 1)
+        XCTAssertTrue(coordinator.canContinue)
+        queue.end(succeeded: true); coordinator.update(queue)
+    }
+
+    func testExpirationDoesNotWaitIndefinitelyForAStalledSocket() async {
+        let queue = WatchedQueue(), system = ShortTime()
+        let coordinator = system.coordinator()
+        let (held, release) = AsyncStream<Void>.makeStream()
+        queue.drain = { for await _ in held {} }
+        queue.start(completed: 0, remaining: 100)
+        coordinator.update(queue)
+        var completed = false
+        let started = ContinuousClock.now
+        await coordinator.interruptForExpiration(grace: .milliseconds(60)) { completed = true }
+        let elapsed = started.duration(to: .now)
+        release.finish()
+        XCTAssertTrue(completed)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(45), "Expiration waits out its grace window before giving up on a stalled drain.")
+        XCTAssertLessThan(elapsed, .seconds(1), "Expiration does not wait indefinitely for a stalled socket.")
+        XCTAssertEqual(queue.interruptions.count, 1)
     }
 
     /// Each look is two seconds after the last by the coordinator's clock, which the test moves.

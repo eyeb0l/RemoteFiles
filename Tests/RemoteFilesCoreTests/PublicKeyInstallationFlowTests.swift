@@ -24,6 +24,27 @@ private actor ControlledKeyInstaller: PublicKeyInstalling {
 }
 
 @MainActor final class PublicKeyInstallationFlowTests: XCTestCase {
+    func testOnlyBackgroundingClearsThePasswordAndCancelsInstallation() async throws {
+        let installer = ControlledKeyInstaller()
+        let flow = PublicKeyInstallationFlow(installer: installer)
+        var password = "fixture password"
+        flow.prepare(host: "fixture.invalid", port: 22, username: "reader", identity: try identity())
+        flow.sceneChanged(to: .inactive, password: &password)
+        XCTAssertEqual(password, "fixture password")
+        XCTAssertNotNil(flow.review)
+        flow.confirm(password: password)
+        try await wait { await installer.waiting(1) }
+        flow.sceneChanged(to: .inactive, password: &password)
+        XCTAssertTrue(flow.isWorking)
+        flow.sceneChanged(to: .background, password: &password)
+        XCTAssertEqual(password, "")
+        XCTAssertFalse(flow.isWorking)
+        XCTAssertNil(flow.review)
+        await installer.finish(1, result: .success(.installed))
+        await Task.yield()
+        XCTAssertNil(flow.result)
+    }
+
     func testAutomaticSetupContinuesOnlyAfterConfirmedCurrentInstallation() async throws {
         let installer = ControlledKeyInstaller()
         var savedConnections = 0

@@ -9,8 +9,23 @@ public struct EditorDraft: Codable, Equatable, Sendable {
     /// The server's copy the edits were made to, which a later save must still find there.
     public var baseVersion: RemoteFileVersion?
     public var keptAt: Date
-    public init(connectionID: UUID, path: String, text: String, baseVersion: RemoteFileVersion?, keptAt: Date = .now) {
+    /// Earlier drafts had only a connection ID. A late write from another window can outlive a route change.
+    public var routeKey: String?
+    public init(connectionID: UUID, path: String, text: String, baseVersion: RemoteFileVersion?, keptAt: Date = .now,
+                routeKey: String? = nil) {
+        self.routeKey = routeKey
         self.connectionID = connectionID; self.path = path; self.text = text; self.baseVersion = baseVersion; self.keptAt = keptAt
+    }
+
+    /// Server and account identity for an absolute path. Display names, starting folders and SSH keys
+    /// do not change which server file a path names; hosts, ports, accounts and bastions do.
+    public static func routeKey(_ profile: ConnectionProfile) -> String {
+        var parts = [profile.id.uuidString, profile.host.lowercased(), String(profile.port), profile.username]
+        if let hop = profile.jumpHost {
+            parts += ["jump", hop.host.lowercased(), String(hop.port), hop.username]
+        }
+        let data = (try? JSONEncoder().encode(parts)) ?? Data()
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -54,6 +69,12 @@ public actor EditorDraftStore {
         let url = file(connectionID, path)
         guard let data = try? Data(contentsOf: url), let draft = try? JSONDecoder().decode(EditorDraft.self, from: data),
               draft.connectionID == connectionID, draft.path.utf8.elementsEqual(path.utf8) else { return nil }
+        return draft
+    }
+
+    public func draft(for profile: ConnectionProfile, path: String) -> EditorDraft? {
+        guard let draft = draft(connectionID: profile.id, path: path),
+              draft.routeKey == nil || draft.routeKey == EditorDraft.routeKey(profile) else { return nil }
         return draft
     }
 

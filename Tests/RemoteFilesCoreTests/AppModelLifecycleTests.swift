@@ -183,6 +183,129 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
 }
 
 @MainActor final class AppModelLifecycleTests: XCTestCase {
+    func testFileErrorsLeaveTheSessionAndPendingMediaCheckAlone() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = MediaConnectionService()
+        let model = try AppModel(directory: directory, fileService: service)
+        let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
+        let location = RemoteDocumentLocation(profile: profile, path: "/media/a.mp4")
+        let first = try await model.loadMediaResource(for: "a.mp4", in: location)
+        defer { try? FileManager.default.removeItem(at: first.file) }
+        await service.holdNextCheck()
+        let check = Task { try await model.loadMediaResource(for: "a.mp4", in: location) }
+        try await wait { await service.isWaiting() }
+        let errors: [Error] = [RemoteFileError.notFound, RemoteFileError.permissionDenied, RemoteFileError.tooLarge(10),
+            RemoteFileError.invalidPath, RemoteFileError.listingTooLarge, RemoteFileError.unsupportedFile,
+            RemoteResourceError.notImage, RemoteResourceError.imageTooLarge, RemoteResourceError.outsideDocument,
+            RemoteDocumentLinkError.outsideConnection, OriginalFileExportError.outsideRoot, CancellationError()]
+        for error in errors {
+            model.handle(error, profile: profile)
+            XCTAssertEqual(model.connectionStates[profile.id], "Connected", String(describing: error))
+            XCTAssertNil(model.mediaSecurityFailure(profile.id))
+        }
+        XCTAssertTrue(model.isSecurityError(RemoteDocumentLinkError.outsideConnection))
+        XCTAssertTrue(model.isSecurityError(RemoteResourceError.outsideDocument))
+        await service.release()
+        let verified = try await check.value
+        XCTAssertEqual(verified.file, first.file)
+        model.handle(RemoteFileError.connectionEnded, profile: profile)
+        XCTAssertEqual(model.connectionStates[profile.id], "Disconnected")
+    }
+
+    func testWindowErrorsFollowTheFrontmostPresenter() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(directory: directory)
+        let root = WindowErrorAlert(model: model, onSheet: false).presented
+        let sheet = WindowErrorAlert(model: model, onSheet: true).presented
+        model.errorMessage = "A save failed"
+        XCTAssertTrue(root.wrappedValue); XCTAssertFalse(sheet.wrappedValue)
+        model.sheet = .settings
+        root.wrappedValue = false
+        XCTAssertFalse(root.wrappedValue); XCTAssertTrue(sheet.wrappedValue)
+        model.editorCovers = true
+        XCTAssertFalse(root.wrappedValue); XCTAssertFalse(sheet.wrappedValue)
+        model.editorCovers = false
+        sheet.wrappedValue = false
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testConnectionEditorRequiresBothKeysAndOnlyTheCurrentSaveCanFail() async throws {
+        let library = try await keyedLibrary()
+        let model = library.model, profile = library.x
+        XCTAssertTrue(ConnectionEditor.valid(profile, identities: library.all))
+        XCTAssertFalse(ConnectionEditor.valid(profile, identities: [library.xKey]))
+        XCTAssertFalse(ConnectionEditor.valid(profile, identities: [library.jumpKey]))
+        var edit = profile
+        edit.name = ""
+        XCTAssertFalse(ConnectionEditor.valid(edit, identities: library.all))
+        edit.name = "Renamed"
+        model.metadata.identities.removeAll { $0.id == library.jumpKey.id }
+        let refused = await ConnectionEditor.save(edit, in: model)
+        XCTAssertFalse(refused)
+        XCTAssertEqual(model.profile(profile.id)?.name, profile.name)
+        XCTAssertNotNil(model.errorMessage)
+        model.metadata.identities = library.all
+        let saved = await ConnectionEditor.save(edit, in: model)
+        XCTAssertTrue(saved)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.profile(profile.id)?.name, edit.name)
+    }
+
+    func testFailedRouteSaveKeepsTheOldConnectionAndItsDraft() async throws {
+        let library = try await keyedLibrary()
+        let model = library.model, drafts = try XCTUnwrap(model.editorDrafts)
+        let draft = EditorDraft(connectionID: library.x.id, path: "/notes", text: "keep", baseVersion: nil)
+        try await drafts.keep(draft)
+        // A directory in place of this fixture's library makes the atomic save fail.
+        let url = library.directory.appendingPathComponent("library-v1.json")
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        var edit = library.x
+        edit.host = "new.invalid"
+        let saved = await ConnectionEditor.save(edit, in: model)
+        XCTAssertFalse(saved)
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(model.profile(edit.id), library.x)
+        XCTAssertEqual(model.metadata.connections.map(\.id), [library.x.id, library.y.id], "A failed save restores the previous connection in place.")
+        let kept = await drafts.draft(for: library.x, path: draft.path)
+        XCTAssertEqual(kept, draft)
+    }
+
+    func testChangingARouteRemovesItsDraftsAfterPendingWritesButRenamingStartingFolderAndKeyKeepThem() async throws {
+        let library = try await keyedLibrary()
+        let model = library.model, drafts = try XCTUnwrap(model.editorDrafts)
+        let draft = EditorDraft(connectionID: library.x.id, path: "/notes", text: "old server", baseVersion: nil,
+                                routeKey: EditorDraft.routeKey(library.x))
+        try await drafts.keep(draft)
+        try await drafts.keep(EditorDraft(connectionID: library.y.id, path: "/notes", text: "other", baseVersion: nil))
+        var edit = library.x
+        edit.name = "New name"
+        edit.startingDirectory = "/var/log"
+        edit.identityID = library.yKey.id
+        await model.saveConnection(edit)
+        let kept = await drafts.draft(for: edit, path: draft.path)
+        XCTAssertEqual(kept, draft, "Changing display name, starting folder or SSH key keeps unsaved edits.")
+        model.afterEarlierDraftWork { try? await drafts.keep(draft) }
+        edit.jumpHost?.username = "new-account"
+        await model.saveConnection(edit)
+        let removed = await drafts.draft(connectionID: edit.id, path: draft.path)
+        let other = await drafts.draft(for: library.y, path: draft.path)
+        XCTAssertNil(removed)
+        XCTAssertEqual(other?.text, "other")
+    }
+
+    func testCancellingAnUnlockPreservesOtherKeysAndTheKeyOfAnActiveSession() async throws {
+        let library = try await keyedLibrary()
+        let model = library.model
+        model.connectionStates = [library.x.id: "Connected", library.y.id: "Disconnected"]
+        await model.cancelUnlock(library.yKey)
+        try await assertLocked([library.yKey], in: library.store, "The cancelled unlock cannot leave a cached key")
+        await model.cancelUnlock(library.jumpKey)
+        try await assertUnlocked([library.xKey, library.jumpKey], in: library.store, "X and its jump host are still connected")
+    }
+
     func testCachedMediaAfterFailedConnectionCheckStaysDisconnectedAndRecoversWithoutDownloading() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1706,7 +1829,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let home = Task { await library.model.disconnectAndGoHome() }
         try await Task.sleep(for: .milliseconds(50))
         await base.finishClose()
-        await edit.value; await home.value
+        _ = await edit.value; await home.value
         try await assertLocked(library.all, in: library.store, "Disconnect after an edit's close")
     }
 

@@ -272,15 +272,17 @@ struct AppNavigation: View {
                 }
             }
             .tint(RemoteFilesStyle.accent)
+            .modifier(WindowErrorAlert(model: model, onSheet: true))
         }
         // Said once nothing is in front of it: an editor covering the window would hide it, and it waits.
         .alert(model.files.failure?.title ?? "", isPresented: Binding(get: { model.files.failure != nil && model.sheet == nil && !model.editorCovers },
                                                                      set: { if !$0 { model.files.failure = nil } })) {
             Button("OK") { model.files.failure = nil }
         } message: { Text(model.files.failure?.message ?? "") }
-        .alert("Something went wrong", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
-            Button("OK") { model.errorMessage = nil }
-        } message: { Text(model.errorMessage ?? "") }
+        .modifier(WindowErrorAlert(model: model, onSheet: false))
+    }
+    static func stackBack(_ model: AppModel) -> (() -> Void)? {
+        model.routes.isEmpty ? nil : { if !model.routes.isEmpty { model.routes.removeLast() } }
     }
     /// Back matches the workspace's Previous Folder button, or pops the stack.
     private var navigationCommands: NavigationCommandActions {
@@ -289,9 +291,24 @@ struct AppNavigation: View {
         if workspace {
             back = model.canGoBackInWorkspace ? { model.goBackInWorkspace() } : nil
         } else {
-            back = model.routes.isEmpty ? nil : { model.routes.removeLast() }
+            back = Self.stackBack(model)
         }
         return NavigationCommandActions(context: workspace ? "workspace" : "stack", back: back, downloads: { model.sheet = .downloads }, offlineFiles: { model.sheet = .offlineFiles }, quickOpen: { model.sheet = .quickOpen })
+    }
+}
+
+/// Only the frontmost presenter owns the message. An editor handles its own failures.
+struct WindowErrorAlert: ViewModifier {
+    let model: AppModel
+    let onSheet: Bool
+    var presented: Binding<Bool> {
+        Binding(get: { model.errorMessage != nil && !model.editorCovers && (model.sheet != nil) == onSheet },
+                set: { if !$0, !model.editorCovers, (model.sheet != nil) == onSheet { model.errorMessage = nil } })
+    }
+    func body(content: Content) -> some View {
+        content.alert("Something went wrong", isPresented: presented) {
+            Button("OK") {}
+        } message: { Text(model.errorMessage ?? "") }
     }
 }
 
