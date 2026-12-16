@@ -245,6 +245,14 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
                         if self.readingPosition.htmlAnchor != nil || restoreAfterCommit { self.restorePosition() }
                         else { self.captureSettledPosition() }
                         self.updateTheme(); self.updateTextSize(); self.parent.onFinish(); self.revealIfNeeded()
+                        // On a slow runner, IntersectionObserver can post `load` before callAsyncJavaScript's
+                        // reply sets `imageGeneration`, causing Swift to drop the first request. Re-observe
+                        // any images not already queued or loading.
+                        if !self.images.isEmpty {
+                            let received = Array(Set(self.pendingImages).union(self.imageTasks.keys))
+                            view.callAsyncJavaScript("RemoteFilesMarkdown.resumeImages(received)",
+                                arguments: ["received": received], in: nil, in: .defaultClient) { _ in }
+                        }
                         self.drainImages()
                     }
                 case .failure:

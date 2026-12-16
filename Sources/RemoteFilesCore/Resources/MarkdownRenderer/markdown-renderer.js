@@ -239,8 +239,11 @@
     const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
     first.node.parentElement.scrollIntoView({block:'center'}); return true;
   }
-  function resumeImages() {
-    for (const image of images) if (!image.loaded) {
+  function resumeImages(received = []) {
+    const known = new Set(received);
+    for (let index = 0; index < images.length; index++) {
+      const image = images[index];
+      if (image.loaded || known.has(index)) continue;
       image.requested = false; observer?.unobserve(image.button); observer?.observe(image.button);
     }
   }
