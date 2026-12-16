@@ -312,13 +312,12 @@ final class AppModel {
         Self.windows.add(self)
     }
     deinit {
-        // A scene may be discarded without a background callback. A background
-        // window can still hold the store after the last foreground model goes.
+        // A scene may be discarded without a background callback. Selectively lock any keys
+        // no surviving foreground window is using or unlocking, or clear all when none remain.
         Task { @MainActor [identities, metadataStore] in
-            guard !Self.windows.allObjects.contains(where: {
-                $0.metadataStore === metadataStore && $0.identities === identities && $0.isForeground
-            }) else { return }
-            await identities.clearSession()
+            let retained = Self.retainedKeys(metadataStore: metadataStore, identities: identities)
+            if retained.isEmpty { await identities.clearSession() }
+            else { await identities.clearSession(keeping: retained) }
         }
     }
     func load() async {
@@ -1274,16 +1273,22 @@ final class AppModel {
               !otherWindowsKeys.contains(identity.id) else { return }
         await identities.lockIdentity(identity.id)
     }
+    private static func retainedKeys(metadataStore: MetadataStore, identities: IdentityStore,
+                                     excluding excluded: AppModel? = nil) -> Set<UUID> {
+        windows.allObjects.reduce(into: Set<UUID>()) { keys, window in
+            guard window !== excluded, window.metadataStore === metadataStore,
+                  window.identities === identities, window.isForeground, !window.isDisconnecting else { return }
+            keys.formUnion(window.identitiesInUse(includingDisconnected: false))
+            if case .unlock(let identity) = window.sheet { keys.insert(identity.id) }
+        }
+    }
     private var otherForegroundWindows: [AppModel] {
         Self.windows.allObjects.filter {
             $0 !== self && $0.metadataStore === metadataStore && $0.identities === identities && $0.isForeground && !$0.isDisconnecting
         }
     }
     private var otherWindowsKeys: Set<UUID> {
-        otherForegroundWindows.reduce(into: Set<UUID>()) {
-            $0.formUnion($1.identitiesInUse(includingDisconnected: false))
-            if case .unlock(let identity) = $1.sheet { $0.insert(identity.id) }
-        }
+        Self.retainedKeys(metadataStore: metadataStore, identities: identities, excluding: self)
     }
     private func lockKeysAfterClose() async {
         let retained = otherWindowsKeys

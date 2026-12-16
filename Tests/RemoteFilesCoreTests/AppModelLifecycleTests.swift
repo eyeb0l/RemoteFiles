@@ -1825,6 +1825,23 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         try await assertLocked(library.all, in: library.store, "Only a background model remains")
     }
 
+    func testDiscardingForegroundWindowLocksItsExclusiveKeysWhileAnotherStaysForeground() async throws {
+        let library = try await keyedLibrary()
+        library.model.markConnected(library.x.id)
+        var other: AppModel? = try AppModel(directory: library.directory, identities: library.store)
+        await other?.load()
+        other?.markConnected(library.y.id)
+        weak var released = other
+        other = nil
+        try await waitForOfflineState { released == nil }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while try await EncryptedKeyFixture.isUnlocked(library.yKey, in: library.store), ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        try await assertLocked([library.yKey], in: library.store, "Discarded window's exclusive key must lock")
+        try await assertUnlocked([library.xKey, library.jumpKey], in: library.store, "Surviving foreground window's keys stay unlocked")
+    }
+
     func testDisconnectAndCancelledUnlockKeepOtherWindowsActiveKeysOnly() async throws {
         let library = try await keyedLibrary()
         let other = try AppModel(directory: library.directory, identities: library.store)
