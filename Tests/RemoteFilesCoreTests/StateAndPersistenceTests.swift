@@ -314,25 +314,40 @@ final class StateAndPersistenceTests: XCTestCase {
         XCTAssertEqual(counts.reads, 3)
     }
 
-    func testCancellingSharedReadCancelsUnderlyingWorkAndAllowsRetry() async throws {
-        let base = ControlledFileService()
+    func testCancellingOneSharedReadLeavesTheOtherWaiterRunning() async throws {
+        let base = ControlledFileService(), connection = profile()
         let service = CoalescingFileService(base: base)
-        let connection = profile()
         let first = Task { try await service.readFile(profile: connection, path: "/report.md", limit: 100) }
-        let second = Task { try await service.readFile(profile: connection, path: "/report.md", limit: 100) }
         try await waitForStarts(base, reads: 1)
-        for _ in 0..<24 { await Task.yield() }
+        let second = Task { try await service.readFile(profile: connection, path: "/report.md", limit: 100) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await service.readWaiterCount < 2, ContinuousClock.now < deadline { await Task.yield() }
+        let joined = await service.readWaiterCount
+        XCTAssertEqual(joined, 2)
         first.cancel()
-        for request in [first, second] {
-            do { _ = try await request.value; XCTFail("Every shared waiter must observe cancellation") }
-            catch is CancellationError {}
-        }
-        var counts = await base.counts()
+        do { _ = try await first.value; XCTFail("Cancelled waiter returned bytes") } catch is CancellationError {}
+        await base.release()
+        let bytes = try await second.value
+        XCTAssertEqual(bytes, Data("fixture".utf8))
+        let counts = await base.counts()
         XCTAssertEqual(counts.reads, 1)
-        XCTAssertEqual(counts.cancellations, 1)
+        XCTAssertEqual(counts.cancellations, 0)
+    }
+
+    func testCancellingLastWaiterCancelsUnderlyingReadAndAllowsRetry() async throws {
+        let base = ControlledFileService(), connection = profile()
+        let service = CoalescingFileService(base: base)
+        let request = Task { try await service.readFile(profile: connection, path: "/report.md", limit: 100) }
+        try await waitForStarts(base, reads: 1)
+        request.cancel()
+        do { _ = try await request.value; XCTFail("Cancelled waiter returned bytes") } catch is CancellationError {}
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await base.counts().cancellations == 0, ContinuousClock.now < deadline { await Task.yield() }
+        let cancelled = await base.counts()
+        XCTAssertEqual(cancelled.cancellations, 1)
         await base.release()
         _ = try await service.readFile(profile: connection, path: "/report.md", limit: 100)
-        counts = await base.counts()
+        let counts = await base.counts()
         XCTAssertEqual(counts.reads, 2)
     }
 

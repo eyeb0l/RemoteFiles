@@ -148,9 +148,9 @@ actor OfflineFolderDownload {
         }
     }
 
-    /// `exact` is a file that grew past what it was given beside others, to be saved again alone.
+    /// An exact retry runs alone after growth or a failed local fingerprint check.
     private struct FileJob: Sendable { let index: Int; let entry: RemoteEntry; var exact = false }
-    private enum FileOutcome: Sendable { case saved(OfflinePin), tooLarge, failed(Error) }
+    private enum FileOutcome: Sendable { case saved(OfflinePin), tooLarge, needsFullDownload, failed(Error) }
 
     /// Lists the folder breadth first and saves its files in that order, up to `window` at once. However they
     /// overlap, the outcome is that of saving one file after another: results are committed strictly in order,
@@ -196,7 +196,7 @@ actor OfflineFolderDownload {
         var waiting: [FileJob] = [], found = 0
         var stopped: Error?   // Why the walk ended early, after every file it found.
         // Space is reserved from a file's start until it's committed, since until then its bytes are staged.
-        var running: [Int: (job: FileJob, limit: Int)] = [:], reserved = 0, alone = false, pooled = 0
+        var running: [Int: (job: FileJob, limit: Int, network: Int)] = [:], reserved = 0, alone = false, pooled = 0
         var finished: [Int: (job: FileJob, limit: Int, outcome: FileOutcome)] = [:]
         // Listings started early, by queue position. Each is taken up only where the walk would have listed that
         // folder, and only if it succeeded. One that failed is listed again, alone, once every file before it has
@@ -209,7 +209,8 @@ actor OfflineFolderDownload {
         // reported at once, rather than after an early listing connected again. They also keep off the channel
         // folders open on. A transport that can't list that way lists one folder at a time, as before.
         defer { ahead.values.forEach { $0.cancel() } }
-        let service = service, profile = profile, background = service as? any BackgroundFolderListing
+        let service = (service as? CoalescingFileService)?.base ?? service
+        let profile = profile, background = service as? any BackgroundFolderListing
         func listAhead() {
             guard stopped == nil, let background else { return }
             for position in index..<min(queue.count, index + max(0, Self.listingsAhead)) where ahead[position] == nil {
@@ -217,7 +218,7 @@ actor OfflineFolderDownload {
                 ahead[position] = Task {
                     OfflineListingMetrics.shared.began()
                     defer { OfflineListingMetrics.shared.ended() }
-                    guard let listing = try await background.listDirectoryInBackground(profile: profile, path: path) else {
+                    guard let listing = try await background.listDirectoryInBackground(profile: profile, path: path, resolvesLinks: false) else {
                         throw RemoteFileError.connectionEnded
                     }
                     return listing
@@ -242,7 +243,12 @@ actor OfflineFolderDownload {
                 index += 1
                 let listing: DirectorySnapshot
                 if let early { listing = early } else {
-                    listing = try await OfflineListingMetrics.listing { try await service.listDirectory(profile: profile, path: current) }
+                    listing = try await OfflineListingMetrics.listing {
+                        if let walker = service as? any FolderWalking {
+                            return try await walker.listDirectoryForWalk(profile: profile, path: current)
+                        }
+                        return try await service.listDirectory(profile: profile, path: current)
+                    }
                 }
                 try Task.checkCancellation()
                 guard listing.path.utf8.elementsEqual(current.utf8) else { throw RemoteDocumentLinkError.outsideConnection }
@@ -293,11 +299,12 @@ actor OfflineFolderDownload {
 
         return try await withThrowingTaskGroup(of: (Int, FileOutcome).self) { group in
             defer { group.cancelAll() }
-            func start(_ job: FileJob, limit: Int, overlapped: Bool) {
+            func start(_ job: FileJob, limit: Int, overlapped: Bool, verifyOnly: Bool = false) {
                 waiting.removeFirst()
-                running[job.index] = (job, limit); reserved += limit; alone = !overlapped
-                if overlapped { pooled += limit }
-                group.addTask { (job.index, await self.save(job, limit: limit, overlapped: overlapped, batch: batch)) }
+                let network = overlapped && !verifyOnly ? limit : 0
+                running[job.index] = (job, limit, network); reserved += limit; alone = !overlapped
+                pooled += network
+                group.addTask { (job.index, await self.save(job, limit: limit, overlapped: overlapped, verifyOnly: verifyOnly, batch: batch)) }
             }
             while true {
                 try Task.checkCancellation()
@@ -310,7 +317,11 @@ actor OfflineFolderDownload {
                     let share = job.entry.size.flatMap { size in
                         window > 1 && !job.exact && size <= UInt64(Self.overlappedFileBytes) ? Self.overlapLimit(size: size, fileLimit: fileLimit) : nil
                     }
-                    if let share, !alone, pooled + share <= Self.overlapPool, byteLimit - savedBytes - reserved >= share {
+                    // Hashing a local blob reserves its exact size but no network read window.
+                    if !alone, window > 1, !job.exact, reuseFrom != nil, let pin = reusable(job.entry),
+                       pin.byteCount <= fileLimit, pin.byteCount <= byteLimit - savedBytes - reserved {
+                        start(job, limit: pin.byteCount, overlapped: true, verifyOnly: true)
+                    } else if let share, !alone, pooled + share <= Self.overlapPool, byteLimit - savedBytes - reserved >= share {
                         start(job, limit: share, overlapped: true)
                     } else if running.isEmpty {
                         // Everything before it is committed, so this is the limit it has one file at a time.
@@ -326,8 +337,8 @@ actor OfflineFolderDownload {
                     if let stopped { throw stopped }
                     break
                 }
-                guard let (done, outcome) = try await group.next(), let (job, limit) = running.removeValue(forKey: done) else { break }
-                if alone { alone = false } else { pooled -= limit }
+                guard let (done, outcome) = try await group.next(), let (job, limit, network) = running.removeValue(forKey: done) else { break }
+                alone = false; pooled -= network
                 finished[done] = (job, limit, outcome)
                 while let (job, given, outcome) = finished.removeValue(forKey: result.files.count) {
                     let available = byteLimit - savedBytes
@@ -339,11 +350,11 @@ actor OfflineFolderDownload {
                     case .tooLarge where given >= limit:
                         if limit < fileLimit { throw OfflineFileError.storageFull }
                         throw OfflineFileError.tooLarge(fileLimit)
-                    case .tooLarge:
-                        // It grew past what it was given beside the others. Save it again alone, and redo what
+                    case .tooLarge, .needsFullDownload:
+                        // The file grew or its local copy failed verification. Save it alone and redo what
                         // came after it, whose space it may need.
                         while let (other, outcome) = try await group.next() {
-                            guard let (later, laterLimit) = running.removeValue(forKey: other) else { continue }
+                            guard let (later, laterLimit, _) = running.removeValue(forKey: other) else { continue }
                             finished[other] = (later, laterLimit, outcome)
                         }
                         for (later, _, outcome) in finished.values {
@@ -416,20 +427,86 @@ actor OfflineFolderDownload {
         names.removeValue(forKey: job.index)
     }
 
+    /// Dedicated serial utility queue so synchronous local SHA-256 verification never starves Swift's
+    /// cooperative thread pool or thrashes storage with 16 concurrent large-file hashes.
+    private static let fingerprintQueue = DispatchQueue(label: "RemoteFiles.offline.fingerprint", qos: .utility)
+
+    private final class FingerprintCancel: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var continuation: CheckedContinuation<(Int, String), Error>?
+        private var result: Result<(Int, String), Error>?
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+        func install(_ continuation: CheckedContinuation<(Int, String), Error>, cancelled: Bool) {
+            let immediate: Result<(Int, String), Error>? = lock.withLock {
+                if let existing = result { return existing }
+                if cancelled || self.cancelled {
+                    self.cancelled = true
+                    let failure = Result<(Int, String), Error>.failure(CancellationError())
+                    result = failure
+                    return failure
+                }
+                self.continuation = continuation
+                return nil
+            }
+            if let immediate { continuation.resume(with: immediate) }
+        }
+        func cancel() {
+            let waiting: CheckedContinuation<(Int, String), Error>? = lock.withLock {
+                cancelled = true
+                guard result == nil else { return nil }
+                result = .failure(CancellationError())
+                let current = continuation
+                continuation = nil
+                return current
+            }
+            waiting?.resume(throwing: CancellationError())
+        }
+        func complete(_ outcome: Result<(Int, String), Error>) {
+            let waiting: CheckedContinuation<(Int, String), Error>? = lock.withLock {
+                guard result == nil else { return nil }
+                result = outcome
+                let current = continuation
+                continuation = nil
+                return current
+            }
+            waiting?.resume(with: outcome)
+        }
+    }
+
+    nonisolated static func fingerprintOffPool(_ url: URL, limit: Int) async throws -> (Int, String) {
+        let gate = FingerprintCancel()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                gate.install(continuation, cancelled: Task.isCancelled)
+                fingerprintQueue.async {
+                    gate.complete(Result {
+                        if gate.isCancelled { throw CancellationError() }
+                        return try OfflineFileStore.fingerprint(url, limit: limit, isCancelled: { gate.isCancelled })
+                    })
+                }
+            }
+        } onCancel: {
+            gate.cancel()
+        }
+    }
+
     /// One file, start to finish, off the actor.
-    private nonisolated func save(_ job: FileJob, limit: Int, overlapped: Bool, batch: SnapshotTransferBatch?) async -> FileOutcome {
+    private nonisolated func save(_ job: FileJob, limit: Int, overlapped: Bool, verifyOnly: Bool, batch: SnapshotTransferBatch?) async -> FileOutcome {
         let entry = job.entry
         do {
             try Task.checkCancellation()
-            if let reuseFrom, let pin = reusable(entry), pin.byteCount <= limit {
+            if !job.exact, let reuseFrom, let pin = reusable(entry), pin.byteCount <= limit {
                 let file = reuseFrom.appendingPathComponent(pin.blobID.uuidString).appendingPathComponent("original")
-                if let (count, digest) = try? OfflineFileStore.fingerprint(file, limit: limit),
+                if let (count, digest) = try? await Self.fingerprintOffPool(file, limit: limit),
                    count == pin.byteCount, digest == pin.digest {
                     try Task.checkCancellation()
                     return .saved(pin)
                 }
                 try Task.checkCancellation()
             }
+            if verifyOnly { return .needsFullDownload }
             let adapter = SnapshotDownloadService(base: service, root: path, batch: batch, overlapped: overlapped)
             // A directory of its own: an exporter clears abandoned output from its directory when it starts.
             // A file fails after a minute without bytes, as a managed download does, not after three minutes in all.
@@ -451,7 +528,7 @@ actor OfflineFolderDownload {
             let file = package.appendingPathComponent("original")
             try FileManager.default.moveItem(at: prepared.url, to: file)
             try OfflineFileStore.protectFile(file)
-            let (count, digest) = try OfflineFileStore.fingerprint(file, limit: limit)
+            let (count, digest) = try await Self.fingerprintOffPool(file, limit: limit)
             let old = oldFiles[RemotePathKey(entry.path)]
             let pin = OfflinePin(id: old?.id ?? UUID(), connectionID: profile.id, connectionName: profile.name,
                 routeKey: OfflinePin.routeKey(profile), path: entry.path, filename: entry.name,

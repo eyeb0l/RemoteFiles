@@ -146,6 +146,12 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         try Data(repeating: 1, count: 10).write(to: destination)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: 10)
     }
+    func readSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> Data {
+        guard canonicalRoot == profile.startingDirectory, RemotePath.parent(of: path) == canonicalRoot else {
+            throw RemoteDocumentLinkError.outsideConnection
+        }
+        return Data(RemotePath.name(of: path).utf8.prefix(limit))
+    }
     func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         uploads.append((profile, request))
@@ -462,6 +468,56 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertGreaterThan(model.sessionRevision, revision)
         closes = await service.closes; disconnects = await service.disconnects
         XCTAssertEqual(closes + disconnects, 1)
+    }
+
+    func testDisconnectStopsOnlyThatServersAutomaticIndexUpdate() async throws {
+        let service = HostService(), model = try await makeModel(service)
+        let store = await model.searchIndexStore()
+        let snapshot = SearchIndexSnapshot(createdAt: Date().addingTimeInterval(-86400), documents: [],
+                                           includeHidden: false, extraction: .init(), isPartial: false)
+        for profile in [first, second] {
+            connect(model, profile)
+            let root = profile.startingDirectory
+            try await store.save(snapshot, profile: profile, root: root)
+            try await store.setUpdatesAutomatically(true, profile: profile, root: root)
+            await service.hold(root)
+            let started = await model.indexUpdates.updateIfDue(profile, root: root, model: model)
+            XCTAssertTrue(started)
+        }
+        try await wait { await service.waiting.count == 2 }
+        await model.disconnect(first)
+        XCTAssertFalse(model.indexUpdates.isUpdating(first, root: "/srv"))
+        XCTAssertTrue(model.indexUpdates.isUpdating(second, root: "/data"))
+        let restartedAfterDisconnect = await model.indexUpdates.updateIfDue(first, root: "/srv", model: model)
+        XCTAssertFalse(restartedAfterDisconnect, "A disconnected server must not start an automatic index update")
+        await service.release("/srv"); await service.release("/data")
+        try await wait { !model.indexUpdates.isUpdating(self.second, root: "/data") }
+        let outcome = try XCTUnwrap(model.indexUpdates.outcome(second, root: "/data"))
+        XCTAssertFalse(outcome.failed, outcome.message)
+        XCTAssertEqual(model.indexUpdates.savedRevision, 1)
+        let updated = try await store.load(profile: second, root: "/data")
+        XCTAssertEqual(updated?.documents.count, 2)
+        let cancelled = try await store.load(profile: first, root: "/srv")
+        XCTAssertTrue(try XCTUnwrap(cancelled).documents.isEmpty)
+    }
+
+    func testPausingAnUploadReleasesBackgroundTimeAndResumeUsesTheWindow() async throws {
+        let service = HostService(), model = try await makeModel(service)
+        await service.hold("pause.txt")
+        model.enqueueUploads([try file("pause.txt")], to: first, directory: "/srv")
+        try await wait { await service.waiting == ["pause.txt"] }
+        let queue = try XCTUnwrap(model.transfers)
+        let id = try XCTUnwrap(queue.activeID)
+        model.pauseTransfer(id)
+        XCTAssertFalse(model.backgroundTransfers.canContinue)
+        try await wait { queue.activeID == nil }
+        let paused = try XCTUnwrap(queue.items.first)
+        XCTAssertEqual(paused.state, .paused)
+        await service.release("pause.txt")
+        model.resumeTransfer(paused)
+        try await wait { queue.activeID == nil }
+        XCTAssertEqual(queue.items.first?.state, .completed)
+        XCTAssertEqual(model.folderChangeCount(first.id, path: "/srv"), 1)
     }
 
     func testDisconnectingOneServerLeavesTheOthersAndTheLastOneDisconnectsEverything() async throws {

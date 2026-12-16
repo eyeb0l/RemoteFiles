@@ -473,6 +473,14 @@ final class AppModel {
         }
         if !failures.isEmpty { errorMessage = "\(failures.count) couldn’t be queued.\n" + failures.prefix(3).joined(separator: "\n") }
     }
+    func pauseDownload(_ id: UUID) { downloads?.pause(id) }
+    func resumeDownload(_ item: ManagedDownload) {
+        guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id) else { return }
+        do {
+            try downloads?.resume(item.id, profile: profile, service: demo ? demoDownloadTransport : downloadTransport,
+                                  onFailure: downloadFailureHandler())
+        } catch { errorMessage = error.localizedDescription }
+    }
     func retryDownload(_ item: ManagedDownload) {
         guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id) else { return }
         do {
@@ -558,6 +566,14 @@ final class AppModel {
                                           service: transport, onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
             } catch { errorMessage = "“\(RemotePath.displayName(name))” wasn’t queued. \(error.localizedDescription)" }
         }
+    }
+    func pauseTransfer(_ id: UUID) { transfers?.pause(id) }
+    func resumeTransfer(_ item: ManagedTransfer) {
+        guard canTransfer, let transport = uploadTransport else { return }
+        do {
+            try transfers?.resume(item.id, profiles: item.profiles.compactMap { profile($0.id) }, service: transport,
+                                  onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
+        } catch { errorMessage = error.localizedDescription }
     }
     /// Retry continues from the bytes the server kept. `conflict` answers a name that turned out to be taken.
     func retryTransfer(_ item: ManagedTransfer, conflict: UploadConflictPolicy? = nil) {
@@ -716,6 +732,9 @@ final class AppModel {
         sessionRevision += 1
     }
     private static let disconnectedState = "Disconnected"
+    func isConnected(_ connectionID: UUID) -> Bool {
+        demo || (connectionStates[connectionID].map { $0 != Self.disconnectedState } ?? false)
+    }
     private func loadOfflineLibrary() async {
         offlineObservation = nil
         let token = UUID(); offlineLibraryToken = token
@@ -1207,6 +1226,7 @@ final class AppModel {
         }
         guard !isDisconnecting, disconnectWork == nil else { return }
         let id = profile.id
+        indexUpdates.cancel(connection: id)
         routes.removeAll { $0.connectionID == id }
         parkedRoutes[id] = nil; hostOrder.removeAll { $0 == id }
         if foregroundConnectionID == id { foregroundConnectionID = nil; cancelPrefetch() }

@@ -201,8 +201,11 @@ child channel. Without it, behaviour is unchanged.
 
 ### Uploads: pipelined writes and safe replacement
 
-RemoteFiles uploads files and copies them between servers (`docs/TRANSFERS.md`). Four additions to the
-SFTP client serve that; none changes what an existing caller sends.
+RemoteFiles uploads files and copies them between servers (`docs/TRANSFERS.md`). The client
+retains the extension pairs received in `SSH_FXP_VERSION`. `SFTPClient.copyData` sends the
+`copy-data` extended request with two handles on the same client, two offsets and a length,
+and requires an OK status. RemoteFiles opts in for same-connection copies on servers advertising
+version 1. The OpenSSH integration tests exercise multi-request copies, resume and streaming fallback.
 
 `SFTPFile.sendWrite(_:at:)` queues one `SSH_FXP_WRITE` of the whole buffer and returns its future, like
 `sendClose`. Upstream's `write` awaits each 32,000-byte slice before sending the next, which holds an
@@ -212,9 +215,8 @@ modification time goes out with the `CLOSE` that follows it. Both fail unless th
 
 `SFTPClient.posixRename(at:to:)` sends `posix-rename@openssh.com` and `SFTPClient.hardLink(at:to:)` sends
 `hardlink@openssh.com`, both `SSH_FXP_EXTENDED` requests naming two paths, through a new
-`SFTPMessage.PosixRename` (whose `request` says which) and its serializer case. They are the only protocol
-extensions the client sends. RemoteFiles names an uploaded file with the hard link, which refuses an
-existing name in one step whatever the server's RENAME does, and replaces one, when asked, with the
+`SFTPMessage.PosixRename` (whose `request` says which) and its serializer case. RemoteFiles names
+an uploaded file with the hard link, which refuses an existing name in one step whatever the server's RENAME does, and replaces one, when asked, with the
 rename. A server without either answers `SSH_FX_OP_UNSUPPORTED`, and RemoteFiles then looks and renames,
 or moves the old file aside. The message parser still rejects extended packets, so the bundled server
 never receives them, and its inbound switch lists the new case with the other messages a client cannot

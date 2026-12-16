@@ -11,6 +11,67 @@ import Citadel
 /// A skip without that fixture must never be reported as an authentication pass.
 final class SFTPIntegrationTests: XCTestCase {
     #if os(macOS)
+    func testSameServerCopyStreamsWhenOpenSSHOmitsCopyData() async throws {
+        let server = try await limitedServer(sessions: 2, options: ["ForceCommand=/usr/libexec/sftp-server -P copy-data"])
+        let root = server.fixture.files, path = root + "/report.md"
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+        var source = RemoteFileTransferSource(service: server.service, profile: server.profile, path: path, canonicalRoot: root)
+        source.sameConnection = true
+        let copy = try await server.service.uploadFile(profile: server.profile,
+            request: .init(directory: root, name: UUID().uuidString, conflict: .fail,
+                           partialName: UploadRequest.partialName(for: UUID()), limit: UInt64(bytes.count)),
+            source: source, started: { _, _ in }, progress: { _ in })
+        defer { try? FileManager.default.removeItem(atPath: copy.path) }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: copy.path)), bytes)
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.serverSideCopies, 0)
+        XCTAssertEqual(metrics.bytesSent, bytes.count)
+        XCTAssertEqual(metrics.bytesReceived, bytes.count)
+    }
+
+    func testFailedBatchOpenCanBeReplacedOnTheSameSession() async throws {
+        let fixture = try Fixture()
+        let script = fixture.directory + "/fail-first-open"
+        let marker = fixture.directory + "/first-open"
+        try "#!/bin/sh\nif mkdir '\(marker)' 2>/dev/null; then exit 1; fi\nexec /usr/libexec/sftp-server\n"
+            .write(toFile: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+        let server = try await limitedServer(sessions: 3, options: ["ForceCommand=" + script])
+        let batch = SnapshotTransferBatch(), root = fixture.files
+        let target = URL(fileURLWithPath: fixture.directory + "/batch-download")
+        func download() async throws {
+            _ = try await server.service.downloadSnapshotFile(profile: server.profile, path: root + "/report.md",
+                canonicalRoot: root, destination: target, limit: 1024, batch: batch, overlapped: false, progress: { _ in })
+        }
+        do { try await download(); XCTFail("The first SFTP subsystem exited") } catch {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+        }
+        try await download()
+        await server.service.endSnapshotBatch(batch)
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: URL(fileURLWithPath: root + "/report.md")))
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.sftpChannels, 2)
+    }
+
+    func testOfflineWalkSkipsLinkLookupsInRootAndPrefetchedFolders() async throws {
+        let fixture = try Fixture()
+        let log = fixture.directory + "/walk-requests"
+        let server = try await limitedServer(sessions: 4, options: ["ForceCommand=/usr/libexec/sftp-server -e -l DEBUG3 2>>" + log])
+        let tree = try Self.offlineTree(in: fixture, folders: 1, files: 1)
+        for folder in [tree, tree + "/folder 0"] {
+            try FileManager.default.createSymbolicLink(atPath: folder + "/ignored-link", withDestinationPath: fixture.files + "/report.md")
+        }
+        let store = try OfflineFileStore(directory: URL(fileURLWithPath: fixture.directory + "/walk-save"))
+        let folder = try await store.pinFolder(profile: server.profile, path: tree, service: server.service)
+        XCTAssertEqual(folder.skippedLinks, 2)
+        let requests = try String(contentsOfFile: log, encoding: .utf8)
+        XCTAssertTrue(requests.contains("realpath"))
+        XCTAssertFalse(requests.contains("ignored-link"), "Neither link should be named in a metadata request")
+        _ = try await server.service.listDirectory(profile: server.profile, path: tree)
+        XCTAssertTrue(try String(contentsOfFile: log, encoding: .utf8).contains("ignored-link"), "Browsing does resolve the same link")
+    }
+
     func testNewSFTPRequestOverlappingRekeyCompletes() async throws {
         let server = try await limitedServer(sessions: 10, options: ["LogLevel=DEBUG3", "RekeyLimit=32K"])
         var profile = server.profile
@@ -1148,6 +1209,7 @@ final class SFTPIntegrationTests: XCTestCase {
         for (id, data) in jobs { XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), data) }
         let queued = await service.metrics()
         XCTAssertEqual(queued.connections, 1)
+        XCTAssertEqual(queued.sftpChannels, 1, "All twenty files shared one SFTP channel")
         _ = try await service.listDirectory(profile: profile, path: tree)
         let later = await service.metrics()
         XCTAssertEqual(later.connections, 2, "A new request after the queue drains must start a fresh connection")
@@ -3029,6 +3091,40 @@ final class BoundedPreviewReaderTests: XCTestCase {
             }
             XCTAssertEqual(Array(result.0), bytes, "Hint \(hint)")
         }
+    }
+
+    func testPacingUsesTheConfirmedServerReadCap() {
+        for cap in [32 * 1024, 16 * 1024] {
+            var pacing = TransferPacing(window: 16, limit: 64, chunkSize: 64 * 1024)
+            let start = ContinuousClock.now
+            pacing.received(bytes: cap, latency: .milliseconds(16), at: start)
+            pacing.updateChunkSize(cap)
+            for i in 1...16 {
+                pacing.received(bytes: cap, latency: .milliseconds(16), at: start + .milliseconds(i))
+            }
+            XCTAssertEqual(pacing.window, 24)
+        }
+    }
+
+    func testWriterReportsConfirmationsDuringDrainAndFlushesThrottledProgress() async throws {
+        let loop = MultiThreadedEventLoopGroup.singleton.next()
+        let first = loop.makePromise(of: Void.self), last = loop.makePromise(of: Void.self)
+        let reports = ProgressRecorder()
+        let reported = expectation(description: "First write reported before the last acknowledgement")
+        let writer = PipelinedWriter(sendWrite: { _, offset in (offset == 0 ? first : last).futureResult },
+            offset: 0, total: 2, activity: .ignored, reportInterval: .seconds(60)) { progress in
+                await reports.record(progress)
+                if progress.receivedBytes == 1 { reported.fulfill() }
+            }
+        try await writer.write(Data([1]))
+        try await writer.write(Data([2]))
+        let draining = Task { try await writer.finish() }
+        first.succeed(())
+        await fulfillment(of: [reported], timeout: 5)
+        last.succeed(())
+        try await draining.value
+        let values = await reports.values
+        XCTAssertEqual(values.map(\.receivedBytes), [1, 2])
     }
 
     func testTransferWindowGrowsWithTheConnectionAndStopsAtItsCapacity() {

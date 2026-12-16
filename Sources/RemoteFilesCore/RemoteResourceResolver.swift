@@ -171,6 +171,10 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         try await localFile(for: reference, in: document, progress: { _ in })
     }
     public func localFile(for reference: String, in document: RemoteDocumentLocation, progress: @escaping DownloadProgressHandler) async throws -> URL {
+        try await localFile(for: reference, in: document, preview: nil, progress: progress)
+    }
+    private func localFile(for reference: String, in document: RemoteDocumentLocation, preview: RemoteEntry?,
+                           progress: @escaping DownloadProgressHandler) async throws -> URL {
         try Task.checkCancellation()
         let path = try RemoteResourcePath.resolve(reference, relativeTo: document)
         // A document's image reference can't pull a file that may hold a private key into this
@@ -182,6 +186,16 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         // reader's copy nor shares its transfer, which may return one.
         let binding = await lookupBinding(for: document.profile)
         try Task.checkCancellation()
+        // A live preview check outranks the freshness window. Use the same trusted binding
+        // for this comparison and the fetch, even if trust changes while resolving the key.
+        if let preview, let binding {
+            try prepareCacheDirectory()
+            let target = storedFile(key: key, binding: binding)
+            if let mode = try Self.fileMode(at: target), mode & S_IFMT == S_IFREG,
+               Self.storedVersion(at: target) != RemoteFileVersion(size: preview.size, modifiedAt: preview.modifiedAt) {
+                _ = invalidateResources([reference], in: document)
+            }
+        }
         let generation = generations[key]
         let flightKey = key + ":" + (binding ?? "untrusted") + ":" + (generation?.uuidString ?? "initial")
         let waiter = UUID()
@@ -253,7 +267,7 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         if !RemoteResourcePath.contains(current.path, in: document.resourceRoot) {
             _ = invalidateResources([reference], in: document)
         }
-        let file = try await localFile(for: reference, in: document, progress: progress)
+        let file = try await localFile(for: reference, in: document, preview: current, progress: progress)
         return RemoteResourcePreview(file: file, connectionFailure: nil)
     }
 

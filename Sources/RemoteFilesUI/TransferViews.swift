@@ -43,6 +43,8 @@ struct TransfersView: View {
                 Section {
                     ForEach(queue.items) { item in
                         TransferRow(item: item, isActive: queue.activeID == item.id, canRetry: model.canTransfer,
+                                    pause: { model.pauseTransfer(item.id) },
+                                    resume: { model.resumeTransfer(item) },
                                     cancel: { queue.cancel(item.id) },
                                     retry: { model.retryTransfer(item, conflict: $0) },
                                     remove: { model.removeTransfer(item) })
@@ -87,6 +89,8 @@ private struct TransferRow: View {
     let item: ManagedTransfer
     let isActive: Bool
     let canRetry: Bool
+    let pause: () -> Void
+    let resume: () -> Void
     let cancel: () -> Void
     let retry: (UploadConflictPolicy?) -> Void
     let remove: () -> Void
@@ -102,6 +106,7 @@ private struct TransferRow: View {
         switch item.state {
         case .completed: return "checkmark.circle.fill"
         case .transferring: return item.isCopy ? "arrow.left.arrow.right.circle" : "arrow.up.circle"
+        case .paused: return "pause.circle"
         case .queued: return "clock"
         default: return "exclamationmark.circle"
         }
@@ -109,7 +114,7 @@ private struct TransferRow: View {
     private var symbolColor: Color {
         switch item.state {
         case .completed: return .green
-        case .transferring, .queued: return .secondary
+        case .transferring, .queued, .paused: return .secondary
         default: return .orange
         }
     }
@@ -142,7 +147,7 @@ private struct TransferRow: View {
             }
             if item.state == .transferring { ThinProgress(fraction: item.progress.fraction) }
             if item.keepsPartialBytes, !item.nameTaken {
-                Text("\(item.progress.transferLabel()). Retry continues from there.")
+                Text(item.state == .paused ? item.progress.transferLabel() : "\(item.progress.transferLabel()). Retry continues from there.")
                     .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
             }
             if let message = item.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
@@ -159,7 +164,10 @@ private struct TransferRow: View {
         Group {
             switch item.state {
             case .completed: EmptyView()
+            case .paused:
+                Button(action: resume) { IconTarget(symbol: "play.circle") }.accessibilityLabel("Resume Transfer").disabled(!canRetry || isActive)
             case .queued, .transferring:
+                Button(action: pause) { IconTarget(symbol: "pause.circle") }.accessibilityLabel("Pause Transfer")
                 Button(role: .destructive, action: cancel) { IconTarget(symbol: "xmark.circle") }.accessibilityLabel("Cancel")
             case .failed where item.nameTaken:
                 // The bytes are already on the server; either answer only gives them a name.
@@ -207,9 +215,9 @@ struct TransferStatusButton: View {
         let downloads = model.downloads?.items.filter { $0.state == .queued || $0.state == .downloading } ?? []
         Button { model.sheet = pending.isEmpty && !downloads.isEmpty ? .downloads : .transfers } label: {
             Group {
-                if !pending.isEmpty { TransferRing(fraction: Self.fraction(of: pending)) }
+                if !pending.isEmpty { TransferRing(symbol: downloads.isEmpty ? "arrow.up" : "arrow.up.arrow.down", fraction: Self.fraction(of: pending)) }
                 else if let first = downloads.first {
-                    TransferRing(fraction: first.expectedBytes.flatMap { $0 == 0 ? nil : min(1, Double(first.receivedBytes) / Double($0)) })
+                    TransferRing(symbol: "arrow.down", fraction: first.expectedBytes.flatMap { $0 == 0 ? nil : min(1, Double(first.receivedBytes) / Double($0)) })
                 }
                 else if problems > 0 { Image(systemName: "exclamationmark.circle").foregroundStyle(.orange) }
                 else if finished != nil { Image(systemName: "checkmark.circle").foregroundStyle(.green) }
@@ -242,6 +250,7 @@ struct TransferStatusButton: View {
 
 /// A small ring that fills as bytes are confirmed, around an arrow that says which way they are going.
 private struct TransferRing: View {
+    let symbol: String
     let fraction: Double?
     var body: some View {
         ZStack {
@@ -252,7 +261,7 @@ private struct TransferRing: View {
                     .rotationEffect(.degrees(-90))
                     .animation(.linear(duration: 0.2), value: fraction)
             }
-            Image(systemName: "arrow.up").font(.system(size: 10, weight: .bold)).foregroundStyle(RemoteFilesStyle.accent)
+            Image(systemName: symbol).font(.system(size: 10, weight: .bold)).foregroundStyle(RemoteFilesStyle.accent)
         }
         .frame(width: 22, height: 22)
     }

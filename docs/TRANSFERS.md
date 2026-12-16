@@ -3,11 +3,11 @@
 RemoteFiles can send a file to a server from this device, or copy a file from one server to another. Both are things you ask for, one file or batch at a time: browsing, reading, searching and downloading still never write to a server.
 
 - **Upload:** in a remote folder, choose **Folder actions → Upload Files…** and pick one or more files, or **Upload Photos…** to pick photos and videos from the library. On iPad you can also drag files from another app onto the folder. The photo picker is the system's own: it shows the library without RemoteFiles being given access to it, and hands over only what you choose, as the original's bytes in its own format and under its own name.
-- **Copy:** touch and hold a file and choose **Copy to Server…**, pick a server (the file's own server is offered too) and a folder, then tap **Copy Here**. The bytes go from the first server, through this device, to the second; nothing is stored on the device.
+- **Copy:** touch and hold a file and choose **Copy to Server…**, pick a server (the file's own server is offered too) and a folder, then tap **Copy Here**. Between servers, the bytes pass through this device without being stored here. On the same connection, a server that supports `copy-data` copies the bytes itself.
 
 ![Copy destination chooser in dark mode on iPad](screenshots/managed-features/ipad-copy-destination-dark.png)
 
-Starting a transfer leaves the folder you started it from on screen. A ring in the folder's navigation bar fills as the server confirms bytes, turns into a tick for a few seconds when the queue has finished, and into an orange mark when a transfer needs attention. A file that arrives in a folder on screen appears there without a refresh, in every window showing that folder and not only the one the transfer was started in. Tapping the ring opens **Transfers**, which lists every upload and copy with **Cancel**, **Retry** and **Remove**; once the list has something in it, Home shows the same button beside Settings. **Clear Finished** removes completed and cancelled entries (one cancelled a moment ago goes once it has stopped, so that its partial file is still removed from the server), and **Delete All** cancels what is running and empties the list. Files already sent stay on their servers.
+Starting a transfer leaves the folder you started it from on screen. A ring in the folder's navigation bar fills as the server confirms bytes, turns into a tick for a few seconds when the queue has finished, and into an orange mark when a transfer needs attention. A file that arrives in a folder on screen appears there without a refresh, in every window showing that folder and not only the one the transfer was started in. Tapping the ring opens **Transfers**, which lists every upload and copy with **Pause**, **Resume**, **Cancel**, **Retry** and **Remove**; once the list has something in it, Home shows the same button beside Settings. **Clear Finished** removes completed and cancelled entries (one cancelled a moment ago goes once it has stopped, so that its partial file is still removed from the server), and **Delete All** cancels what is running and empties the list. Files already sent stay on their servers.
 
 Only regular files are sent. Folders can't be uploaded or copied yet, and a copy takes one file at a time.
 
@@ -41,6 +41,8 @@ This is the one case in which a file can be replaced unasked. It needs a folder 
 
 ## Interruptions and Retry
 
+**Pause** stops a running upload or copy and keeps its partial file, or sets a queued item aside. The next queued item can run while the app is in front. Paused items stay paused through Disconnect and relaunch. **Resume** puts one back in the queue with the same version, folder and partial-file checks as **Retry**. **Remove** also discards a paused upload’s staged file and asks the server to remove its partial file.
+
 A transfer interrupted by a lost network, Disconnect, the app going to the background or a crash keeps its partial file on the server, and Transfers shows how much was sent. While bytes are moving, the queue saves progress in the background every two seconds. An interruption saves the new state before the app gives back its background time. Closing the app mid-transfer can leave the last saved figure a little short of what the server holds. **Retry** measures the server's copy and continues from the end of those bytes only if all of these hold:
 
 - the source still has the size and modification time it had when the partial file was written;
@@ -49,7 +51,7 @@ A transfer interrupted by a lost network, Disconnect, the app going to the backg
 
 Otherwise it starts again from the first byte. As for [downloads](DOWNLOADS.md#resuming-interrupted-downloads), a rewrite of the source that keeps its size within one modification-time tick, away from where the transfer stopped, can't be told apart without sending everything.
 
-**Cancel**, **Remove**, and a refusal that Retry would only repeat (permission denied, a missing or redirected folder, a source that changed) remove the partial file from the server. If the server can't be reached then, a hidden `.rf-upload-….part` file stays in the folder; it is safe to delete. The same is true of one left beside a finished file, if the server named the file and then refused to remove the partial name: it is a second name for that file, not a second copy.
+**Cancel**, **Remove**, and a refusal that Retry would only repeat (permission denied, a missing or redirected folder, a source that changed) remove the partial file from the server. Cleanup is best effort. Disconnect and background expiration cancel cleanup, and no cleanup starts while the app is in the background. If cleanup stops or the server cannot be reached, a hidden `.rf-upload-….part` file stays in the folder; it is safe to delete. The same is true of one left beside a finished file, if the server named the file and then refused to remove the partial name: it is a second name for that file, not a second copy.
 
 An upload's file is copied into the app when you choose it and deleted once it has been sent or removed from the list. Its private folder is excluded from backups and protected like the download folder. A copy keeps nothing on the device.
 
@@ -71,11 +73,11 @@ Background behavior is the download queue's: the transfer under way may go on wh
 
 A server or account can refuse writes altogether, for example OpenSSH's `internal-sftp -R`. An upload to it fails with the server's refusal and changes nothing.
 
-A copy to another folder of the same server reads the file over the channel it writes on, so it works on a server that allows one channel at a time. A copy between two servers uses one channel on each.
+A copy on the same connection opens both files on one SFTP channel. When the server advertises `copy-data` version 1, it copies up to 8 MiB per request directly to the hidden partial file. Each confirmation advances progress and resets the idle deadline. Before naming the copy, RemoteFiles checks the destination length and the open source’s size and modification time. An interrupted copy still checks the last 64 KiB over the network before continuing. Without the extension, or if the first request is refused as unsupported, RemoteFiles streams the bytes over that same channel. A later error stops the copy. A copy between two servers uses one channel on each.
 
 ## Speed
 
-Writes are pipelined: 32 requests of 32 KiB are in flight at first and up to 128 once the connection has shown what it delivers in a round trip, as a download's read window grows. Each confirmation counts as it arrives, so a slowly supplied file still shows progress and isn't taken for one that has stopped. A copy reads from one server a window ahead of what the other has confirmed, so a slow destination holds the source back and a few mebibytes at most wait in memory.
+Writes are pipelined: 32 requests of 32 KiB are in flight at first and up to 128 once the connection has shown what it delivers in a round trip, as a download's read window grows. Each confirmation counts as it arrives, so a slowly supplied file still shows progress and isn't taken for one that has stopped. The final writes report confirmed bytes as they drain, including the last confirmation even within the usual reporting interval. A copy between servers reads from one server a window ahead of what the other has confirmed, so a slow destination holds the source back and a few mebibytes at most wait in memory.
 
 A file in a queue costs about seven round trips beyond its bytes: checking the folder, creating the partial file, the close, the link that names it, removing the partial name, and little else, because the channel is already open. Through a loopback proxy adding the delay shown, on a MacBook Air (M3), each a median of three to five runs ([how](PERFORMANCE.md#uploads-and-copies-21-november)):
 

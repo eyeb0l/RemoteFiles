@@ -133,6 +133,15 @@ final class SFTPMessageSerializer: MessageToByteEncoder {
             // RemoteFiles: version 3, the only one this client asks for, has no flags after the two paths.
             // They belong to version 5. OpenSSH ignores the extra word; a server that checks the length of
             // what it is sent answers SSH_FX_BAD_MESSAGE.
+        case .copyData(var copy):
+            out.writeInteger(SFTPMessage.CopyData.id.rawValue)
+            out.writeInteger(copy.requestId)
+            out.writeSSHString(SFTPMessage.CopyData.name)
+            out.writeSSHString(&copy.source)
+            out.writeInteger(copy.readOffset)
+            out.writeInteger(copy.length)
+            out.writeSSHString(&copy.destination)
+            out.writeInteger(copy.writeOffset)
         case .posixRename(let rename):
             out.writeInteger(SFTPMessage.PosixRename.id.rawValue)
             out.writeInteger(rename.requestId)

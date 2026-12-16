@@ -55,6 +55,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// Lets a test name a file as a server without `hardlink@openssh.com` has to.
     func setPublishesWithHardLinks(_ value: Bool) { publishesWithHardLinks = value }
     private var publishesWithHardLinks = true
+    private(set) var usesServerCopyData = true
+    func setUsesServerCopyData(_ value: Bool) { usesServerCopyData = value }
     /// Lets a benchmark compare fixed and growing read windows in one process.
     func setTransferWindow(floor: Int, limit: Int) { transferWindowFloor = floor; transferWindowLimit = limit }
     /// Lets a benchmark start each transfer at the window the last one on the connection settled at, or, with
@@ -381,11 +383,14 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// disk on the server can't retire or queue behind the channel foreground browsing uses. Opening
     /// a channel per folder took three round trips more each time.
     public func listDirectoryInBackground(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot? {
+        try await listDirectoryInBackground(profile: profile, path: path, resolvesLinks: true)
+    }
+    public func listDirectoryInBackground(profile: ConnectionProfile, path: String, resolvesLinks: Bool) async throws -> DirectorySnapshot? {
         try Task.checkCancellation()
         guard let session = active, session.profile == profile, !session.control.isCancelled, session.client.isConnected else { return nil }
         return try await perform(session: session, role: .walk) { sftp, closes in
             try await Self.snapshot(path, sftp: sftp, readWindow: Self.walkReadWindow, metadataLimit: Self.walkMetadataLimit,
-                                    progress: nil, closes: closes, partial: nil, resolvesLinks: true)
+                                    progress: nil, closes: closes, partial: nil, resolvesLinks: resolvesLinks)
         }
     }
 
@@ -636,6 +641,18 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination, limit: limit,
                            progress: progress, canonicalPaths: true, managed: true, resumeVersion: resumeVersion, started: started).entry
+    }
+    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
+                             batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try await download(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination, limit: limit,
+                           progress: progress, canonicalPaths: false, managed: true, resumeVersion: resumeVersion, started: started, batch: batch).entry
+    }
+    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
+                                     batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination, limit: limit,
+                           progress: progress, canonicalPaths: true, managed: true, resumeVersion: resumeVersion, started: started, batch: batch).entry
     }
     func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
                               batch: SnapshotTransferBatch, overlapped: Bool, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
@@ -1245,14 +1262,15 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             try await waitWhileLent(session)
             guard !batch.ended else { throw CancellationError() }
         }
-        if batch.session !== session || batch.control.isClosed { batch.retire() }
+        if batch.session !== session || batch.control.isClosed || batch.control.hasInactiveClient { batch.retire() }
+        let openingID = batch.openingID
         let opening: Task<SFTPClient, Error>
         if let existing = batch.opening {
             opening = existing
         } else {
             opening = Task {
                 let channel = try await self.openTransferSFTP(for: session, purpose: .transfer)
-                if let loan = channel.loan { self.lend(loan, to: batch) }
+                if batch.openingID == openingID, let loan = channel.loan { self.lend(loan, to: batch) }
                 return channel.sftp
             }
             batch.session = session; batch.opening = opening
@@ -1271,13 +1289,25 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         do {
             return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(), close: close) { activity in
                 defer { drained.set() }
-                let sftp = try await opening.value
-                control.install(sftp)
+                let sftp = try await self.batchClient(opening, id: openingID, batch: batch)
                 try Task.checkCancellation()
                 return try await operation(sftp, activity)
             }
         } catch {
             throw Self.mapped(error)
+        }
+    }
+
+    private func batchClient(_ opening: Task<SFTPClient, Error>, id: UUID, batch: SnapshotTransferBatch) async throws -> SFTPClient {
+        do {
+            let client = try await opening.value
+            guard batch.openingID == id, !batch.control.isClosed, client.isActive else { throw RemoteFileError.connectionEnded }
+            batch.control.install(client)
+            return client
+        } catch {
+            // Other waiters on this open may already have retired it and started a replacement.
+            if batch.openingID == id { batch.retire() }
+            throw error
         }
     }
 
@@ -1677,9 +1707,12 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
             session = try await self.session(for: profile)
         }
         guard version.size <= request.limit, version.size < UInt64(Int.max) else { throw RemoteUploadError.tooLarge(request.limit) }
+        let usesServerCopyData = usesServerCopyData && !session.serverCopyDataUnavailable
         let reportInterval = progressInterval, atomicReplace = replacesWithPosixRename, hardLinks = publishesWithHardLinks
         let windowFloor = transferWindowFloor, windowLimit = transferWindowLimit
-        let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (entry: RemoteEntry, sent: UInt64, linked: Bool) = { sftp, activity in
+        let copyDataRejected = LockedFlag()
+        let publishedResult = LockedBox<(entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool)>()
+        let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool) = { sftp, activity in
             let readSource: @Sendable (UInt64, Int) async throws -> Data = { offset, count in
                 guard let within else { return try await source.read(at: offset, count: count) }
                 do { return try await Self.readRange(of: within.path, root: within.canonicalRoot, offset: offset, count: count, sftp: sftp) }
@@ -1748,16 +1781,22 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
             do {
                 await started(version, start)
                 try Task.checkCancellation()
-                let writer = PipelinedWriter(file: file, offset: start, total: version.size, activity: activity,
-                                             reportInterval: reportInterval, progress: progress)
                 await progress(.init(receivedBytes: start, totalBytes: version.size))
-                if start < version.size {
+                var serverCopy = false
+                if let within, usesServerCopyData, start < version.size, sftp.supportsExtension("copy-data", version: "1") {
+                    serverCopy = try await Self.copyOnServer(within, to: file, from: start, version: version, sftp: sftp,
+                                                             activity: activity, interval: reportInterval, progress: progress)
+                    if !serverCopy { copyDataRejected.set() }
+                }
+                if !serverCopy, start < version.size {
+                    let writer = PipelinedWriter(file: file, offset: start, total: version.size, activity: activity,
+                                                 reportInterval: reportInterval, progress: progress)
                     do { try await sendSource(start) { try await writer.write($0) } }
                     catch RemoteFileError.tooLarge { throw RemoteUploadError.sourceChanged } // The source grew.
+                    try await writer.finish()
+                    guard writer.offset == version.size else { throw RemoteUploadError.sourceChanged }
                 }
-                try await writer.finish()
-                guard writer.offset == version.size else { throw RemoteUploadError.sourceChanged }
-                await progress(.init(receivedBytes: version.size, totalBytes: version.size))
+                try Task.checkCancellation()
                 // The source's modification time goes with its bytes, as a copy made by hand would keep it.
                 var times = SFTPFileAttributes()
                 if let modified = version.modifiedAt { times.accessModificationTime = .init(accessTime: modified, modificationTime: modified) }
@@ -1777,22 +1816,84 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
                 await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
                 let entry = RemoteEntry(name: published.name, path: RemotePath.appending(published.name, to: directory), kind: .file,
                                         size: version.size, modifiedAt: version.modifiedAt)
-                return (entry, writer.offset - start, published.linked)
+                let outcome = (entry, serverCopy ? 0 : version.size - start, published.linked, serverCopy)
+                publishedResult.set(outcome)
+                return outcome
             } catch {
                 try? await file.close()
                 if let status = error as? SFTPMessage.Status, status.errorCode == .failure { throw RemoteUploadError.refused }
                 throw error
             }
         }
-        let result: (entry: RemoteEntry, sent: UInt64, linked: Bool)
-        if let batch, batch.sharesChannel {
-            result = try await performOnBatchChannel(session: session, batch: batch, operation: operation)
-        } else {
-            result = try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
+        let result: (entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool)
+        do {
+            if let batch, batch.sharesChannel {
+                result = try await performOnBatchChannel(session: session, batch: batch, operation: operation)
+            } else {
+                result = try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
+            }
+        } catch is CancellationError {
+            // Once the server has already published the file under its final name, preserve that
+            // result across TransferIdleDeadline's trailing cancellation check so Pause cannot
+            // leave a stale paused row that would collide on Resume.
+            guard let published = publishedResult.value else { throw CancellationError() }
+            result = published
         }
+        if copyDataRejected.isSet { session.serverCopyDataUnavailable = true }
         measurements.fileOperations += 1; measurements.bytesSent += Int(clamping: result.sent)
+        if result.serverCopy { measurements.serverSideCopies += 1 }
+        else if within != nil { measurements.bytesReceived += Int(clamping: result.sent) }
         if result.linked { measurements.linkedPublishes += 1 }
         return result.entry
+    }
+
+    /// Returns false only when the server refuses the very first request as unsupported or denied
+    /// (for example OpenSSH `sftp-server -P copy-data`, which still advertises `copy-data` in VERSION).
+    private nonisolated static func copyOnServer(_ source: RemoteFileTransferSource, to destination: SFTPFile,
+                                                 from start: UInt64, version: TransferSourceVersion, sftp: SFTPClient,
+                                                 activity: TransferActivity, interval: Duration,
+                                                 progress: @escaping DownloadProgressHandler) async throws -> Bool {
+        let file: SFTPFile, attributes: SFTPFileAttributes
+        do { (file, attributes) = try await openCanonicalFile(source.path, root: source.canonicalRoot, sftp: sftp) }
+        catch { throw sourceFailure(error) }
+        do {
+            guard transferVersion(attributes) == version else { throw RemoteUploadError.sourceChanged }
+            var offset = start
+            var lastReport: ContinuousClock.Instant?
+            while offset < version.size {
+                try Task.checkCancellation()
+                let length = min(version.size - offset, 8 * 1024 * 1024)
+                do {
+                    try await sftp.copyData(from: file, readOffset: offset, length: length, to: destination, writeOffset: offset)
+                } catch let status as SFTPMessage.Status where offset == start && (
+                    status.errorCode == .unsupportedOperation || status.errorCode == .permissionDenied || status.errorCode == .badMessage
+                ) {
+                    try? await file.close()
+                    return false
+                } catch let status as SFTPMessage.Status where status.errorCode == .eof {
+                    // OpenSSH answers OK on a short read / EOF rather than SSH_FX_EOF, so the final
+                    // destination and source FSTAT check below enforces exactness on OpenSSH; this
+                    // branch handles servers that return SSH_FX_EOF directly.
+                    throw RemoteUploadError.sourceChanged
+                }
+                offset += length
+                activity.receivedBytes(Int(length))
+                let now = ContinuousClock.now
+                if offset == version.size || lastReport.map({ $0.duration(to: now) >= interval }) ?? true {
+                    lastReport = now
+                    await progress(.init(receivedBytes: offset, totalBytes: version.size))
+                }
+            }
+            let written = destination.sendReadAttributes()
+            let after = file.sendReadAttributes()
+            guard try await written.get().size == version.size,
+                  transferVersion(try await after.get()) == version else { throw RemoteUploadError.sourceChanged }
+            try? await file.close()
+            return true
+        } catch {
+            try? await file.close()
+            throw error
+        }
     }
 
     /// Whether the last bytes of a partial copy are the source's bytes at the same offsets.
@@ -2193,7 +2294,7 @@ private final class ConsumerFailure: @unchecked Sendable {
 /// task next waits for one: a source that supplies bytes slowly leaves the window unfilled for a long
 /// time, and the transfer must still be seen to be moving, by its idle deadline and by its progress.
 final class PipelinedWriter: @unchecked Sendable {
-    private let file: SFTPFile
+    private let sendWrite: (ByteBuffer, UInt64) -> EventLoopFuture<Void>
     private let total: UInt64
     private let activity: TransferActivity
     private let reportInterval: Duration
@@ -2209,9 +2310,17 @@ final class PipelinedWriter: @unchecked Sendable {
     /// The offset after everything handed to `write` so far.
     private(set) var offset: UInt64
 
-    init(file: SFTPFile, offset: UInt64, total: UInt64, activity: TransferActivity, reportInterval: Duration,
-         progress: @escaping DownloadProgressHandler) {
-        self.file = file; self.offset = offset; self.confirmed = offset; self.total = total
+    private var lastReported: UInt64
+
+    convenience init(file: SFTPFile, offset: UInt64, total: UInt64, activity: TransferActivity, reportInterval: Duration,
+                     progress: @escaping DownloadProgressHandler) {
+        self.init(sendWrite: file.sendWrite, offset: offset, total: total, activity: activity,
+                  reportInterval: reportInterval, progress: progress)
+    }
+
+    init(sendWrite: @escaping (ByteBuffer, UInt64) -> EventLoopFuture<Void>, offset: UInt64, total: UInt64,
+         activity: TransferActivity, reportInterval: Duration, progress: @escaping DownloadProgressHandler) {
+        self.sendWrite = sendWrite; self.offset = offset; self.confirmed = offset; self.lastReported = offset; self.total = total
         self.activity = activity; self.reportInterval = reportInterval; self.progress = progress
     }
 
@@ -2222,8 +2331,7 @@ final class PipelinedWriter: @unchecked Sendable {
             while pending.count >= lock.withLock({ pacing.window }) { try await pending.removeFirst().get() }
             try Task.checkCancellation()
             let bytes = slice.readableBytes, sent = ContinuousClock.now
-            let done = file.sendWrite(slice, at: offset)
-            done.whenSuccess { [self] in confirm(bytes, sentAt: sent) }
+            let done = sendWrite(slice, offset).map { [self] in confirm(bytes, sentAt: sent) }
             pending.append(done)
             offset += UInt64(bytes)
         }
@@ -2232,7 +2340,11 @@ final class PipelinedWriter: @unchecked Sendable {
 
     /// Waits for every write to be confirmed, in order, and throws the first that wasn't.
     func finish() async throws {
-        while !pending.isEmpty { try await pending.removeFirst().get() }
+        while !pending.isEmpty {
+            try await pending.removeFirst().get()
+            await report()
+        }
+        await report(force: true)
     }
 
     private func confirm(_ bytes: Int, sentAt: ContinuousClock.Instant) {
@@ -2244,11 +2356,13 @@ final class PipelinedWriter: @unchecked Sendable {
         activity.receivedBytes(bytes)
     }
 
-    private func report() async {
+    private func report(force: Bool = false) async {
         let now = ContinuousClock.now
-        guard lastReport.map({ $0.duration(to: now) >= reportInterval }) ?? true else { return }
-        lastReport = now
-        await progress(.init(receivedBytes: lock.withLock { confirmed }, totalBytes: total))
+        guard force || lastReport.map({ $0.duration(to: now) >= reportInterval }) ?? true else { return }
+        let bytes = lock.withLock { confirmed }
+        guard bytes > lastReported else { return }
+        lastReport = now; lastReported = bytes
+        await progress(.init(receivedBytes: bytes, totalBytes: total))
     }
 }
 
@@ -2325,6 +2439,7 @@ final class CollectedEntries: @unchecked Sendable {
 }
 
 public struct TransportMetrics: Sendable {
+    public fileprivate(set) var serverSideCopies = 0
     public fileprivate(set) var serverSearchAttempts = 0
     public fileprivate(set) var serverSearchOperations = 0
     public fileprivate(set) var connections = 0
@@ -2363,6 +2478,20 @@ protocol SnapshotBatchDownloading: RemoteFileService {
 
 extension SFTPRemoteFileService: SnapshotBatchDownloading {}
 
+/// Adjacent managed downloads may share one channel while keeping their individual
+/// idle deadlines, version checks and canonical snapshot boundaries.
+protocol BatchedManagedDownloading: ResumableManagedDownloading {
+    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
+                             batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
+    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
+                                     batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) async
+}
+
+extension SFTPRemoteFileService: BatchedManagedDownloading {}
+
 /// Uploads a queue's files over one SFTP channel of their own. See `SnapshotTransferBatch`.
 protocol BatchedUploading: RemoteFileUploading {
     func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch,
@@ -2392,6 +2521,7 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     let sharesChannel: Bool
     // Actor-isolated to SFTPRemoteFileService.
     fileprivate var session: LiveSession?
+    fileprivate var openingID = UUID()
     fileprivate var opening: Task<SFTPClient, Error>?
     fileprivate var control = SFTPChannelControl()
     fileprivate var ended = false
@@ -2413,6 +2543,7 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     /// Closes the channel, including one still opening, so that the next file opens another.
     fileprivate func retire() {
         Self.close(control, opening: opening)
+        openingID = UUID()
         session = nil; opening = nil; control = SFTPChannelControl(); loan = nil
     }
     private static func close(_ control: SFTPChannelControl, opening: Task<SFTPClient, Error>?) {
@@ -2442,6 +2573,7 @@ private final class LiveSession: @unchecked Sendable {
     var walkUsesForeground = false
     var walkReclamation: Task<Void, Never>?
     var serverSearchUnavailable = false
+    var serverCopyDataUnavailable = false
     /// Operations using or opening the shared channels, and the slot browsing has lent a transfer, if any.
     var foregroundUsers = 0
     var foregroundLoan: ForegroundLoan?
@@ -2639,6 +2771,7 @@ private final class SFTPChannelControl: @unchecked Sendable {
     private var client: SFTPClient?
     private var closing: LockedFlag?
     private var cancelled = false
+    var hasInactiveClient: Bool { lock.withLock { client?.isActive == false } }
     var hasClient: Bool { lock.lock(); defer { lock.unlock() }; return client != nil }
     var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
     /// `closing` is set synchronously on close, before the asynchronous channel close begins.
@@ -2699,6 +2832,13 @@ private final class LockedFlag: @unchecked Sendable {
     }
 }
 
+private final class LockedBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T?
+    var value: T? { lock.lock(); defer { lock.unlock() }; return stored }
+    func set(_ newValue: T) { lock.lock(); stored = newValue; lock.unlock() }
+}
+
 /// Grows a transfer's read window to cover what the connection delivers in a round trip, and half as
 /// much again so that a faster link shows itself. The shortest latency seen stands for the round trip
 /// itself, so requests queueing at a slow link don't count: the window settles at a little over the
@@ -2711,7 +2851,9 @@ struct TransferPacing {
     private(set) var window: Int
     /// Whether the window is what the connection was last seen to carry, and not only where it started.
     private(set) var isJudged = false
-    private let floor: Int, limit: Int, chunkSize: Int
+    private let floor: Int, limit: Int
+    private var chunkSize: Int
+    mutating func updateChunkSize(_ size: Int) { chunkSize = max(1, size) }
     private var shortestLatency: Duration?
     private var intervalStart: ContinuousClock.Instant?
     private var intervalBytes = 0
@@ -2841,9 +2983,12 @@ enum BoundedPreviewReader {
                 if let end = expectedEnd, request.offset >= end, buffer.readableBytes > 0 { expectedEnd = nil }
                 if buffer.readableBytes == 0 {
                     endOfFile = min(endOfFile, request.offset)
-                } else if buffer.readableBytes < request.amount {
-                    // A filled gap proves the earlier short read was the server's maximum, not EOF.
-                    if let short = request.fillsShortRead { chunk = min(chunk, max(short, 4 * 1024)) }
+                } else if let short = request.fillsShortRead {
+                    // A nonempty gap reply proves the earlier short read wasn't EOF.
+                    chunk = min(chunk, max(short, 4 * 1024))
+                    pacing.updateChunkSize(chunk)
+                }
+                if buffer.readableBytes > 0, buffer.readableBytes < request.amount {
                     var offset = request.offset + buffer.readableBytes
                     var position = order.firstIndex(of: id)! + 1
                     while offset < request.offset + request.amount {
@@ -2852,8 +2997,6 @@ enum BoundedPreviewReader {
                         offset += amount; position += 1
                     }
                     waiting.sort { issued[$0]!.offset < issued[$1]!.offset }
-                } else if let short = request.fillsShortRead {
-                    chunk = min(chunk, max(short, 4 * 1024))
                 }
                 while let head = order.first, let buffer = received.removeValue(forKey: head) {
                     order.removeFirst()

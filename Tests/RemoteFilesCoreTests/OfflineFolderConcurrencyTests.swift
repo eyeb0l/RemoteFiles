@@ -153,7 +153,8 @@ private actor BatchFolderFixture: RemoteFileService, SnapshotBatchDownloading, B
         guard bytes.count <= limit else { throw RemoteFileError.tooLarge(limit) }
         try bytes.write(to: destination)
         await progress(.init(receivedBytes: UInt64(bytes.count), isComplete: true))
-        return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(bytes.count))
+        return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(bytes.count),
+                     modifiedAt: tree[RemotePath.parent(of: path)]?.first(where: { $0.path == path })?.modifiedAt)
     }
     private static func bytes(below url: URL) -> Int {
         guard let items = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
@@ -234,6 +235,44 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
         await fulfillment(of: [completed], timeout: 10)
         let completions = await service.completions
         guard completions.contains(path) else { throw BarrierError.missingCompletion(path) }
+    }
+
+    func testLargeLocalVerificationDoesNotDrainDownloadsAndCorruptionRetriesAlone() async throws {
+        let (store, original) = try setup()
+        let paths = [root + "/a", root + "/b", root + "/c"]
+        let big = Data(repeating: 42, count: OfflineFolderDownload.overlappedFileBytes + 1)
+        let entries = paths.map { path in
+            RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file,
+                        size: path == paths[1] ? UInt64(big.count) : 1, modifiedAt: path == paths[1] ? Date(timeIntervalSince1970: 1000) : nil)
+        }
+        func configure(_ fixture: BatchFolderFixture) async {
+            await fixture.setEntries(root, entries)
+            for path in paths { await fixture.setContents(path, path == paths[1] ? big : Data([1])) }
+        }
+        await configure(original)
+        _ = try await store.pinFolder(profile: profile, path: root, service: original)
+        let update = BatchFolderFixture()
+        await configure(update)
+        await update.gate([paths[0]])
+        let task = Task { try await store.pinFolder(profile: profile, path: root, incremental: true, service: update) }
+        addTeardownBlock { task.cancel(); await update.release(); _ = await task.result }
+        try await waitForStarts([paths[0], paths[2]], service: update)
+        await update.release()
+        let folder = try await task.value
+        let starts = await update.starts
+        XCTAssertEqual(Set(starts.map(\.path)), [paths[0], paths[2]])
+        let lease = try await store.lease(folder.fileIDs[1])
+        XCTAssertEqual(try Data(contentsOf: lease.url), big)
+        try Data(repeating: 0, count: big.count).write(to: lease.url)
+        let repair = BatchFolderFixture()
+        await configure(repair)
+        let repaired = try await store.pinFolder(profile: profile, path: root, incremental: true, service: repair)
+        let downloads = await repair.starts.filter { $0.path == paths[1] }
+        XCTAssertEqual(downloads.count, 1)
+        XCTAssertEqual(downloads.first?.alongside, 0)
+        XCTAssertEqual(downloads.first?.overlapped, false)
+        let bytes = try await savedBytes(store, repaired)
+        XCTAssertEqual(bytes[paths[1]], big)
     }
 
     func testOverlappingFilesCommitInWalkOrderWithinTheWindow() async throws {

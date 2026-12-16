@@ -47,11 +47,17 @@ opens a fresh one. A timed-out operation's deadline marks the channel closing be
 is reported, so no later operation reuses it. If a browsing or walk request is still waiting five
 seconds after its channel was asked to close, the app closes the SSH socket. This also applies to
 unanswered deferred handle closes. Other work on that socket ends and the next request reconnects.
+Coalesced lists and reads keep a waiter per caller. Cancelling the last waiter cancels the transport
+request. Closing a host cancels that host’s requests. A successful live preview check invalidates a
+fresh cached file if its stored version differs from the live size and modification time.
 Image, media and export transfers keep their own child channel, closed on
 completion, cancellation or timeout, so bulk reads never queue ahead of browsing requests.
 The files of one offline folder save share a single child channel instead, several at a time,
 closed when the save ends or on cancellation or timeout ([details](PERFORMANCE.md#offline-folders-one-channel-sixteen-files-at-a-time)).
-Its next few folders are listed ahead on the session's walk channel, over a session already open, and taken up in walk order
+Adjacent managed downloads on the same route also share a channel until the queue drains,
+changes route or stops. A failed open or a dead channel is retired before another file uses the batch.
+A late failure from an earlier open cannot retire its replacement.
+An offline save skips link-target lookups. Its next few folders are listed ahead on the session's walk channel, over a session already open, and taken up in walk order
 ([details](PERFORMANCE.md#offline-folders-listing-ahead-while-files-run)).
 On a server with few session slots, walks share browsing after a channel refusal. An idle or draining
 walk channel is reclaimed when needed for an isolated transfer; two slots suffice for browsing and
@@ -59,8 +65,9 @@ one transfer. On a server allowing one, browsing lends its slot to a transfer an
 deadline, for it back; a folder save returns it between files when browsing is waiting.
 [Server compatibility](SERVER_COMPATIBILITY.md) records the behaviour and acceptance.
 A listing canonicalizes its path once and skips Citadel's repeated `realpath`, saving one round
-trip per folder. The application only exposes realpath, stat, readdir, and read operations; it
-does not issue remote writes or shell commands.
+trip per folder. Folder listing and downloads remain read-only. For an explicit same-connection
+copy, Citadel can send the advertised version 1 `copy-data` extension with bounded ranges and
+open handles on that channel ([copy checks and fallback](TRANSFERS.md#connections-and-background-behavior)).
 
 Listings used to cost one round trip per request: `realpath`, `opendir`, one `readdir` per batch, a
 final `readdir` for EOF and `close`. OpenSSH's sftp-server returns at most 100 names per `readdir`, and
@@ -89,7 +96,7 @@ Citadel's `readAll` trusts the initial stat size. The adapter instead keeps up t
 reads in flight (sixteen for transfers), delivers bytes strictly in file order, applies the
 configured limit to every response, and probes one byte beyond the limit to detect growth. A
 short read is treated as a gap to fill, not EOF; once a filled gap confirms the server's
-maximum read size, later requests use that size. NIOSSH sizes each channel's receive window to the
+maximum read size, later requests and the adaptive transfer window use that size. NIOSSH sizes each channel's receive window to the
 client's maximum packet size; its 128 KiB default capped transfers near 64 KiB per round trip, so the
 adapter sets 2 MiB. With a 40 ms simulated RTT a 3 MiB download fell from about 2.2 s to 0.6 s
 (`scripts/benchmark-latency.sh`). An explicit 15-second

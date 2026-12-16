@@ -4,6 +4,13 @@ import Foundation
 /// open one: work nobody asked for must not connect, prompt for a key or replace a session.
 public protocol BackgroundFolderListing: Sendable {
     func listDirectoryInBackground(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot?
+    func listDirectoryInBackground(profile: ConnectionProfile, path: String, resolvesLinks: Bool) async throws -> DirectorySnapshot?
+}
+
+public extension BackgroundFolderListing {
+    func listDirectoryInBackground(profile: ConnectionProfile, path: String, resolvesLinks: Bool) async throws -> DirectorySnapshot? {
+        try await listDirectoryInBackground(profile: profile, path: path)
+    }
 }
 
 /// Lists a folder and also hands over what has arrived so far, so that a person can start on a large or
@@ -14,8 +21,7 @@ public protocol ProgressiveFolderListing: Sendable {
                        partial: @escaping @Sendable (DirectorySnapshot) -> Void) async throws -> DirectorySnapshot
 }
 
-/// Shares an in-flight request for the same resource. Cancellation retires the shared request;
-/// all its waiters observe cancellation, and the next explicit request starts fresh work.
+/// Shares a request until its last waiter leaves or the session closes.
 public actor CoalescingFileService: RemoteFileService, ProgressiveFolderListing, RemoteFileSessionClosing, HostSessionClosing,
     KeyExchangeReporting {
     private struct Key: Hashable {
@@ -25,62 +31,105 @@ public actor CoalescingFileService: RemoteFileService, ProgressiveFolderListing,
     private struct VersionedKey: Hashable { let read: Key; let allowedRoot: String?; let since: RemoteFileVersion? }
     /// The wrapped service, for background work that must neither join nor cancel others' requests.
     public nonisolated let base: any RemoteFileService
-    private var lists: [Key: (UUID, Task<DirectorySnapshot, Error>)] = [:]
-    private var reads: [Key: (UUID, Task<Data, Error>)] = [:]
-    private var versionedReads: [VersionedKey: (UUID, Task<RemoteFileRead, Error>)] = [:]
+    /// Cancellation must remove a waiter synchronously. A refresh submitted immediately
+    /// after cancel() must never join the abandoned task while its transport drains.
+    private final class Flights<K: Hashable & Sendable, Value: Sendable>: @unchecked Sendable {
+        private struct Flight {
+            let id: UUID
+            let task: Task<Void, Never>
+            var waiters: [UUID: CheckedContinuation<Value, Error>]
+        }
+        private let lock = NSLock()
+        private var active: [K: Flight] = [:]
+        var waiterCount: Int { lock.withLock { active.values.reduce(0) { $0 + $1.waiters.count } } }
+        func contains(_ waiter: UUID, for key: K) -> Bool { lock.withLock { active[key]?.waiters[waiter] != nil } }
+
+        func join(_ key: K, waiter: UUID, continuation: CheckedContinuation<Value, Error>,
+                  start: (UUID) -> Task<Void, Never>) {
+            lock.withLock {
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                if active[key] != nil {
+                    active[key]!.waiters[waiter] = continuation
+                } else {
+                    let id = UUID()
+                    active[key] = Flight(id: id, task: start(id), waiters: [waiter: continuation])
+                }
+            }
+        }
+        func finish(_ key: K, id: UUID, result: Result<Value, Error>) {
+            let completed = lock.withLock { active[key]?.id == id ? active.removeValue(forKey: key) : nil }
+            guard let completed else { return }
+            for waiter in completed.waiters.values { waiter.resume(with: result) }
+        }
+        func cancel(_ key: K, waiter: UUID) {
+            let (continuation, task) = lock.withLock {
+                let continuation = active[key]?.waiters.removeValue(forKey: waiter)
+                let task = active[key]?.waiters.isEmpty == true ? active.removeValue(forKey: key)?.task : nil
+                return (continuation, task)
+            }
+            task?.cancel()
+            continuation?.resume(throwing: CancellationError())
+        }
+        func cancel(where matches: (K) -> Bool) {
+            let cancelled = lock.withLock { active.keys.filter(matches).compactMap { active.removeValue(forKey: $0) } }
+            for flight in cancelled {
+                flight.task.cancel()
+                for waiter in flight.waiters.values { waiter.resume(throwing: CancellationError()) }
+            }
+        }
+    }
+    private let lists = Flights<Key, DirectorySnapshot>()
+    private let reads = Flights<Key, Data>()
+    private let versionedReads = Flights<VersionedKey, RemoteFileRead>()
+    /// Lets controlled transport tests wait for both callers to join before cancelling one.
+    var readWaiterCount: Int { reads.waiterCount }
     public init(base: any RemoteFileService) { self.base = base }
+
     public func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
-        try Task.checkCancellation()
-        let key = Key(profile: profile, path: path, limit: 0)
-        if let (_, task) = lists[key], !task.isCancelled { return try await waiting(task) }
-        let id = UUID()
-        let task = Task { try await base.listDirectory(profile: profile, path: path) }
-        lists[key] = (id, task)
-        defer { if lists[key]?.0 == id { lists[key] = nil } }
-        return try await waiting(task)
+        try await waiting(lists, key: Key(profile: profile, path: path, limit: 0)) { [base] in
+            try await base.listDirectory(profile: profile, path: path)
+        }
     }
     /// Whoever joins a listing already under way gets only its result.
     public func listDirectory(profile: ConnectionProfile, path: String,
                               partial: @escaping @Sendable (DirectorySnapshot) -> Void) async throws -> DirectorySnapshot {
-        try Task.checkCancellation()
-        let key = Key(profile: profile, path: path, limit: 0)
-        if let (_, task) = lists[key], !task.isCancelled { return try await waiting(task) }
         guard let progressive = base as? any ProgressiveFolderListing else { return try await listDirectory(profile: profile, path: path) }
-        let id = UUID()
-        let task = Task { try await progressive.listDirectory(profile: profile, path: path, partial: partial) }
-        lists[key] = (id, task)
-        defer { if lists[key]?.0 == id { lists[key] = nil } }
-        return try await waiting(task)
+        let key = Key(profile: profile, path: path, limit: 0), waiter = UUID()
+        return try await waiting(lists, key: key, waiter: waiter) { [lists] in
+            try await progressive.listDirectory(profile: profile, path: path) { snapshot in
+                if lists.contains(waiter, for: key) { partial(snapshot) }
+            }
+        }
     }
     public func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data {
-        try Task.checkCancellation()
-        let key = Key(profile: profile, path: path, limit: limit)
-        if let (_, task) = reads[key], !task.isCancelled { return try await waiting(task) }
-        let id = UUID()
-        let task = Task { try await base.readFile(profile: profile, path: path, limit: limit) }
-        reads[key] = (id, task)
-        defer { if reads[key]?.0 == id { reads[key] = nil } }
-        return try await waiting(task)
+        try await waiting(reads, key: Key(profile: profile, path: path, limit: limit)) { [base] in
+            try await base.readFile(profile: profile, path: path, limit: limit)
+        }
     }
     public func readFileIfChanged(profile: ConnectionProfile, path: String, allowedRoot: String?, limit: Int, since: RemoteFileVersion?) async throws -> RemoteFileRead {
-        try Task.checkCancellation()
         let key = VersionedKey(read: Key(profile: profile, path: path, limit: limit), allowedRoot: allowedRoot, since: since)
-        if let (_, task) = versionedReads[key], !task.isCancelled { return try await waiting(task) }
-        let id = UUID()
-        let task = Task { try await base.readFileIfChanged(profile: profile, path: path, allowedRoot: allowedRoot, limit: limit, since: since) }
-        versionedReads[key] = (id, task)
-        defer { if versionedReads[key]?.0 == id { versionedReads[key] = nil } }
-        return try await waiting(task)
+        return try await waiting(versionedReads, key: key) { [base] in
+            try await base.readFileIfChanged(profile: profile, path: path, allowedRoot: allowedRoot, limit: limit, since: since)
+        }
     }
-    private func waiting<T: Sendable>(_ task: Task<T, Error>) async throws -> T {
-        try await withTaskCancellationHandler {
-            let result = try await task.value
-            try Task.checkCancellation()
-            // A transport can finish successfully while its cancellation is draining.
-            // Disconnect retires the shared task even when its callers remain alive.
-            guard !task.isCancelled else { throw CancellationError() }
-            return result
-        } onCancel: { task.cancel() }
+    private func waiting<K, V>(_ flights: Flights<K, V>, key: K, waiter: UUID = UUID(),
+                               operation: @escaping @Sendable () async throws -> V) async throws -> V {
+        let value: V = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                flights.join(key, waiter: waiter, continuation: continuation) { id in
+                    Task {
+                        let result: Result<V, Error>
+                        do {
+                            try Task.checkCancellation()
+                            result = .success(try await operation())
+                        } catch { result = .failure(error) }
+                        flights.finish(key, id: id, result: result)
+                    }
+                }
+            }
+        } onCancel: { flights.cancel(key, waiter: waiter) }
+        try Task.checkCancellation()
+        return value
     }
     public func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
         try Task.checkCancellation()
@@ -136,15 +185,13 @@ public actor CoalescingFileService: RemoteFileService, ProgressiveFolderListing,
     /// Closes one server's connection where the base keeps one for each, and everything otherwise.
     public func closeSession(of connectionID: UUID) async {
         guard let closer = base as? any HostSessionClosing else { await closeSessionPreservingUnlockedIdentities(); return }
-        for (key, value) in lists where key.profile.id == connectionID { value.1.cancel(); lists[key] = nil }
-        for (key, value) in reads where key.profile.id == connectionID { value.1.cancel(); reads[key] = nil }
-        for (key, value) in versionedReads where key.read.profile.id == connectionID { value.1.cancel(); versionedReads[key] = nil }
+        cancelCoalesced(connectionID)
         await closer.closeSession(of: connectionID)
     }
-    private func cancelCoalesced() {
-        lists.values.forEach { $0.1.cancel() }; reads.values.forEach { $0.1.cancel() }
-        versionedReads.values.forEach { $0.1.cancel() }
-        lists.removeAll(); reads.removeAll(); versionedReads.removeAll()
+    private func cancelCoalesced(_ id: UUID? = nil) {
+        lists.cancel { id == nil || $0.profile.id == id }
+        reads.cancel { id == nil || $0.profile.id == id }
+        versionedReads.cancel { id == nil || $0.read.profile.id == id }
     }
     // Snapshot downloads, like original exports, never join foreground coalesced reads.
     public func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,

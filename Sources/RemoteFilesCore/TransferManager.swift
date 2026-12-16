@@ -3,7 +3,7 @@ import Foundation
 import Observation
 
 public enum ManagedTransferState: String, Codable, Sendable {
-    case queued, transferring, completed, cancelled, interrupted, failed
+    case queued, transferring, paused, completed, cancelled, interrupted, failed
 }
 
 /// One file on its way to a server: from this device (an upload) or from another server (a copy).
@@ -38,9 +38,9 @@ public struct ManagedTransfer: Identifiable, Codable, Sendable {
     /// Every connection this transfer uses.
     public var profiles: [ConnectionProfile] { [destination] + (sourceProfile.map { [$0] } ?? []) }
     public var isPending: Bool { state == .queued || state == .transferring }
-    /// An interrupted or failed transfer whose sent bytes are kept on the server so Retry can continue.
+    /// A paused, interrupted or failed transfer whose sent bytes are kept on the server so Retry can continue.
     public var keepsPartialBytes: Bool {
-        partialVersion?.allowsResume == true && sentBytes > 0 && (state == .interrupted || state == .failed)
+        partialVersion?.allowsResume == true && sentBytes > 0 && (state == .paused || state == .interrupted || state == .failed)
     }
     public var progress: DownloadProgress {
         .init(receivedBytes: sentBytes, totalBytes: expectedBytes, isComplete: state == .completed)
@@ -122,7 +122,10 @@ public final class TransferManager {
     }
     private var batches: [BatchKey: SnapshotTransferBatch] = [:]
     /// Partial copies to remove from servers once the worker's slot is free. See `discardRemotePartial`.
-    private var cleanups: [(item: ManagedTransfer, service: any RemoteFileUploading)] = []
+    private var cleanupEpoch: UInt64 = 0
+    private var activeCleanupEpoch: UInt64?
+    private var cleanups: [(item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64)] = []
+    private var activeCleanup: (item: ManagedTransfer, task: Task<Void, Never>)?
     /// Free bytes on the staging volume, or nil when the system cannot say. Injectable for fixtures.
     var availableDeviceBytes: @Sendable (URL) -> Int64? = { url in
         (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
@@ -277,10 +280,26 @@ public final class TransferManager {
 
     // MARK: Stopping and removing
 
+    public func pause(_ id: UUID) {
+        guard let index = index(id), items[index].isPending else { return }
+        items[index].state = .paused; items[index].message = nil
+        if activeID == id { worker?.cancel() } else { contexts.removeValue(forKey: id) }
+        publish(); startNext()
+    }
+
+    public func resume(_ id: UUID, profiles: [ConnectionProfile], service: any RemoteFileUploading,
+                       onFailure: ((Error, ConnectionProfile) -> Void)? = nil, onCompletion: ((ManagedTransfer) -> Void)? = nil) throws {
+        guard let index = index(id), items[index].state == .paused else { return }
+        try retry(id, profiles: profiles, service: service, onFailure: onFailure, onCompletion: onCompletion)
+    }
+
     public func cancel(_ id: UUID) {
         guard let index = index(id), items[index].isPending else { return }
         items[index].state = .cancelled; items[index].message = nil
-        if activeID == id { worker?.cancel() } else {
+        if activeID == id {
+            activeCleanupEpoch = cleanupEpoch
+            worker?.cancel()
+        } else {
             // A retry waiting in the queue gives up the bytes it kept on the server, as a cancelled transfer does.
             let context = contexts.removeValue(forKey: id)
             if items[index].partialVersion != nil, let service = context?.service { discardRemotePartial(items[index], service: service) }
@@ -292,7 +311,7 @@ public final class TransferManager {
     /// Removes a transfer and its staged file. Its partial copy on the server is removed too when
     /// `service` can reach it; if it can't, a hidden `.rf-upload-….part` file stays there.
     public func remove(_ id: UUID, service: (any RemoteFileUploading)? = nil) {
-        guard activeID != id else { removeActiveWhenFinished = true; cancel(id); return }
+        guard activeID != id else { removeActive(service: service); return }
         guard let index = index(id) else { return }
         if items[index].partialVersion != nil, let service = service ?? contexts[id]?.service {
             discardRemotePartial(items[index], service: service)
@@ -313,16 +332,26 @@ public final class TransferManager {
 
     public func removeAll(service: (any RemoteFileUploading)? = nil) {
         staging.removeAll()
-        if let activeID {
-            removeActiveWhenFinished = true
-            cancel(activeID)
-        }
+        removeActive(service: service)
         // Retire queued jobs together so removing one cannot start the next.
         for item in items where item.id != activeID {
             if item.partialVersion != nil, let service = service ?? contexts[item.id]?.service { discardRemotePartial(item, service: service) }
             removeRecord(item.id)
         }
         publish(); startNext()
+    }
+
+    private func removeActive(service: (any RemoteFileUploading)?) {
+        guard let activeID, let index = index(activeID) else { return }
+        // Until the worker drops its context it may still receive the partial's version.
+        // Let it arrange cleanup then. During connection close the caller owns cleanup.
+        if !removeActiveWhenFinished, contexts[activeID] == nil, items[index].state == .paused,
+           items[index].partialVersion != nil, let service {
+            discardRemotePartial(items[index], service: service)
+        }
+        removeActiveWhenFinished = true
+        activeCleanupEpoch = cleanupEpoch
+        cancel(activeID)
     }
 
     private func removeRecord(_ id: UUID) {
@@ -339,21 +368,27 @@ public final class TransferManager {
     /// beside a transfer on the same connection.
     /// Only noted here. The caller starts the worker once it has finished changing the list, so that a
     /// removal of several transfers can't start one of them part-way through.
-    private func discardRemotePartial(_ item: ManagedTransfer, service: any RemoteFileUploading) {
-        cleanups.append((item, service))
+    private func discardRemotePartial(_ item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64? = nil) {
+        cleanups.append((item, service, epoch ?? cleanupEpoch))
     }
     /// Returns the transports the removals went through.
     private func runCleanups() async -> [any RemoteFileUploading] {
         var used: [any RemoteFileUploading] = []
-        while !cleanups.isEmpty {
+        while isForeground, !cleanups.isEmpty {
             let next = cleanups.removeFirst()
+            guard next.epoch == cleanupEpoch else { continue }
             if !used.contains(where: { ($0 as AnyObject) === (next.service as AnyObject) }) { used.append(next.service) }
             // The worker's own task may be cancelled, and the removal must still be asked for.
-            await Task {
+            let epoch = next.epoch
+            let cleanup = Task<Void, Never> {
+                guard !Task.isCancelled, self.isForeground, self.cleanupEpoch == epoch else { return }
                 try? await next.service.removePartialUpload(profile: next.item.destination, directory: next.item.directory,
                                                             partialName: UploadRequest.partialName(for: next.item.id),
                                                             restoring: next.item.conflict == .replace ? next.item.filename : nil)
-            }.value
+            }
+            activeCleanup = (next.item, cleanup)
+            await cleanup.value
+            activeCleanup = nil
         }
         return used
     }
@@ -379,6 +414,7 @@ public final class TransferManager {
         // while its connection closes goes too, and the asking is never left for the transfer after it.
         if removeActiveWhenFinished, let activeID { removeRecord(activeID) }
         removeActiveWhenFinished = false
+        activeCleanupEpoch = nil
         activeID = nil; worker = nil; publish(); startNext()
     }
 
@@ -408,6 +444,9 @@ public final class TransferManager {
     @discardableResult public func interruptNow(reason: String) -> Task<Void, Never> {
         staging.removeAll()
         stopped = true
+        cleanupEpoch &+= 1
+        cleanups.removeAll()
+        activeCleanup?.task.cancel()
         for index in items.indices where items[index].isPending {
             items[index].state = .interrupted; items[index].message = reason
         }
@@ -426,6 +465,8 @@ public final class TransferManager {
     /// edited, removed or had its host key forgotten. Others keep their place and the queue isn't stopped.
     public func interrupt(reason: String, where matching: (ManagedTransfer) -> Bool) async {
         staging = staging.filter { !matching($0.value) }
+        cleanups.removeAll { matching($0.item) }
+        if let activeCleanup, matching(activeCleanup.item) { activeCleanup.task.cancel() }
         var selected = Set<UUID>()
         for index in items.indices where items[index].isPending && matching(items[index]) {
             items[index].state = .interrupted; items[index].message = reason
@@ -448,8 +489,8 @@ public final class TransferManager {
     private func stagedURL(_ item: ManagedTransfer) -> URL { jobDirectory(item.id).appendingPathComponent(item.filename) }
 
     private func startNext() {
-        guard worker == nil else { return }
-        guard isForeground, !stopped, let item = items.first(where: { $0.state == .queued }), let index = index(item.id) else {
+        guard worker == nil, isForeground else { return }
+        guard !stopped, let item = items.first(where: { $0.state == .queued }), let index = index(item.id) else {
             // Nothing to send: partial copies waiting to be removed take the slot instead.
             if let service = cleanups.first?.service { worker = Task { [weak self] in await self?.finishWorker(service) } }
             return
@@ -479,10 +520,12 @@ public final class TransferManager {
         let request = UploadRequest(directory: item.directory, name: item.filename, conflict: item.conflict,
                                     partialName: UploadRequest.partialName(for: item.id), resumeVersion: item.partialVersion,
                                     limit: item.isCopy ? Self.maximumCopyBytes : Self.maximumUploadBytes)
-        activeID = item.id; items[index].state = .transferring
+        activeID = item.id; activeCleanupEpoch = nil; items[index].state = .transferring
+        let workerEpoch = cleanupEpoch
         worker = Task { [weak self, service] in
             guard let self else { return }
             do {
+                try Task.checkCancellation()
                 let started: UploadStartHandler = { [weak self] version, offset in await self?.recordStart(version: version, offset: offset, id: item.id) }
                 let progress: DownloadProgressHandler = { [weak self] progress in await self?.updateProgress(progress, id: item.id) }
                 let entry: RemoteEntry
@@ -494,8 +537,11 @@ public final class TransferManager {
                     entry = try await service.uploadFile(profile: item.destination, request: request, source: source,
                                                         started: started, progress: progress)
                 }
-                try Task.checkCancellation()
-                if let index = self.index(item.id), self.items[index].state == .transferring {
+                // Once uploadFile returns, the file is already published under its final name.
+                // A pause racing with publication must record completion rather than leaving a
+                // stale paused row that would collide with the published file on Resume.
+                if let index = self.index(item.id),
+                   self.items[index].state == .transferring || self.items[index].state == .paused {
                     self.items[index].state = .completed; self.items[index].message = nil
                     self.items[index].sentBytes = entry.size ?? self.items[index].sentBytes
                     self.items[index].partialVersion = nil; self.items[index].nameTaken = false
@@ -506,6 +552,8 @@ public final class TransferManager {
                     self.removeLocalFiles(item.id)
                     self.arrivals[item.destination.id.uuidString + "|" + item.directory, default: 0] += 1
                     context.onCompletion?(self.items[index])
+                } else {
+                    try Task.checkCancellation()
                 }
             } catch {
                 let shown: Error = switch error {
@@ -518,11 +566,11 @@ public final class TransferManager {
                     if case RemoteUploadError.destinationExists = error { self.items[index].nameTaken = true }
                     if !(error is CancellationError) { context.onFailure?(error, item.destination) }
                 }
-                // Only an interrupted transfer, or one waiting for a decision about its name, keeps its bytes
-                // on the server: not a cancellation, and not a refusal that Retry would only repeat.
+                // Keep paused and resumable transfers unless explicitly removed while draining.
                 if let index = self.index(item.id), self.items[index].partialVersion != nil,
-                   !Self.allowsResume(after: error) || self.items[index].state == .cancelled {
-                    self.cleanups.append((self.items[index], service))
+                   self.removeActiveWhenFinished || self.items[index].state == .cancelled ||
+                   (self.items[index].state != .paused && !Self.allowsResume(after: error)) {
+                    self.discardRemotePartial(self.items[index], service: service, epoch: self.activeCleanupEpoch ?? workerEpoch)
                     self.items[index].partialVersion = nil; self.items[index].sentBytes = 0
                 }
             }
@@ -541,7 +589,7 @@ public final class TransferManager {
     /// Persist which source version the server's partial copy holds before any of its bytes are sent,
     /// so bytes kept after an interruption are never attributed to a different version.
     private func recordStart(version: TransferSourceVersion, offset: UInt64, id: UUID) {
-        guard let index = index(id), items[index].state == .transferring else { return }
+        guard let index = index(id), activeID == id, items[index].state == .transferring || items[index].state == .paused else { return }
         // Kept even for a source that can't be continued from: it marks that the server holds a partial
         // copy, which a cancellation or removal then asks it to drop.
         items[index].partialVersion = version
