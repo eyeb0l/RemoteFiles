@@ -93,6 +93,15 @@ enum FolderSortOrder: String, CaseIterable, Sendable {
     }
 }
 
+/// Both pickers prepare these with the listing, so toggling visibility never reconnects to the server.
+struct DestinationFolders: Sendable {
+    let all: [FolderRow], visible: [FolderRow]
+    init(_ listing: FolderListing) {
+        all = listing.destinationFolders(showHidden: true)
+        visible = listing.rows.count == listing.defaultRows.count ? all : listing.destinationFolders(showHidden: false)
+    }
+}
+
 /// Prepared away from the main actor and retained for an immediate return to a folder.
 struct FolderListing: Sendable {
     let path: String
@@ -124,6 +133,9 @@ struct FolderListing: Sendable {
         entries.append(RemoteEntry(name: RemotePath.name(of: destination), path: destination, kind: old.kind, size: old.size,
                                    modifiedAt: old.modifiedAt, link: old.link))
         return FolderListing(DirectorySnapshot(path: path, entries: entries))
+    }
+    func destinationFolders(showHidden: Bool) -> [FolderRow] {
+        (showHidden ? rows : defaultRows).filter { $0.entry.effectiveKind == .directory }
     }
     func visible(query: String, showHidden: Bool, order: FolderSortOrder, options: SearchQueryOptions = .init()) -> [FolderRow] {
         if query.isEmpty && order == .name && options == SearchQueryOptions() { return showHidden ? rows : defaultRows }
@@ -372,6 +384,13 @@ struct FolderMarks: Sendable {
         if !keys.insert(key).inserted { keys.remove(key) }
     }
     init(all rows: [FolderRow]? = nil) { frozen = rows }
+    /// A filter only changes which marks the button can touch. The common case stays O(1).
+    mutating func setVisible(_ visible: [FolderRow], selected: Bool) {
+        guard hidden > 0 else { self = Self(all: selected ? visible : nil); return }
+        // Reconciliation has already materialised the keys when there are hidden marks.
+        if selected { keys.formUnion(visible.lazy.map(\.pathKey)) }
+        else { keys.subtract(visible.lazy.map(\.pathKey)) }
+    }
     func reconciled(listing: [FolderRow], visible: [FolderRow]) -> Self {
         var result = Self()
         let selected = frozen.map { Set($0.lazy.map(\.pathKey).filter { !keys.contains($0) }) } ?? keys

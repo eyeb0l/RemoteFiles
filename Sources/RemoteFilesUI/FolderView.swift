@@ -215,6 +215,9 @@ struct FolderView: View {
     @State private var pendingFolderSelection: RemotePathKey?
     @State private var editingTypes = false
     @State private var newFolder = false
+    @State private var newFile = false
+    @State private var afterCreation: NewFilePrompt.Outcome?
+    @State private var editConnection = false
     @State private var types = ""
     @State private var search = FolderSearchState()
     @State private var searchOptions = SearchQueryOptions()
@@ -376,6 +379,10 @@ struct FolderView: View {
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                         if model.fileManager != nil {
                             Button("New Folder", systemImage: "folder.badge.plus") { newFolder = true }.disabled(!canManage)
+                            if model.fileEditor != nil {
+                                Button("New File", systemImage: "doc.badge.plus") { newFile = true }
+                                    .disabled(!canManage || !model.canEditFiles)
+                            }
                             Button("Select", systemImage: "checkmark.circle") { startSelecting() }
                                 .disabled(listing == nil || visible.isEmpty || searchingSubfolders)
                         }
@@ -439,8 +446,19 @@ struct FolderView: View {
         .onChange(of: searchingSubfolders) { _, searching in if searching, selecting { stopSelecting() } }
         .task(id: ReloadWork(foreground: model.isForeground, session: model.sessionRevision, refresh: refreshID,
                              changes: model.folderChangeCount(profile.id, path: path))) { await reloadIfNeeded() }
-        .sheet(isPresented: $showingConnectionDetails) {
-            NavigationStack { ConnectionDetailsView(model: model, profile: profile) }
+        .sheet(isPresented: $newFile, onDismiss: finishCreation) {
+            NewFilePrompt(model: model, profile: profile, listing: listing) { afterCreation = $0; newFile = false }
+                .coversKeyboardCommands()
+        }
+        .sheet(isPresented: $showingConnectionDetails, onDismiss: {
+            guard editConnection else { return }
+            editConnection = false
+            if !model.demo, isFrontmost, model.isForeground, model.profile(profile.id) != nil {
+                model.sheet = .connection(profile.id)
+            }
+        }) {
+            NavigationStack { ConnectionDetailsView(model: model, profile: profile) { editConnection = true } }
+                .coversKeyboardCommands()
         }
         .sheet(isPresented: $choosingUploads) {
             UploadFilePicker { beginUpload($0) }.ignoresSafeArea().coversKeyboardCommands()
@@ -738,6 +756,26 @@ struct FolderView: View {
         .accessibilityAddTraits(selected || isMarked ? .isSelected : [])
         .accessibilityAddTraits(workspaceNavigate != nil ? .isLink : [])
     }
+    private func finishCreation() {
+        defer { afterCreation = nil }
+        guard let outcome = afterCreation, isFrontmost, model.editor == nil,
+              model.profile(profile.id) == profile, model.isForeground, model.sessionRevision == outcome.revision else { return }
+        switch outcome.result {
+        case .failure(let error): model.handle(error, profile: profile)
+        case .success(let entry):
+            guard RemotePath.parent(of: entry.path).utf8.elementsEqual(path.utf8) else { return }
+            open(entry, page: nil)
+            let kind = DocumentPolicy.kind(filename: entry.name)
+            let editableKind: Bool = switch kind {
+            case .markdown, .plainText, .html, .svg: true
+            case .image, .pdf, .video, .audio, .certificate, .protectedCertificate, .unsupported: false
+            }
+            if editableKind, let document = outcome.document, model.canEditFiles, model.routes.last == .file(profile.id, entry) {
+                model.editor = .init(profile: profile, entry: entry, document: document)
+            }
+        }
+    }
+
     private var canManage: Bool { model.canManageFiles && listing != nil }
     /// Rename, Move, Select and Delete for one of this folder's own rows. They act on the name listed here:
     /// for a link that is the link, and never what it leads to.
@@ -771,7 +809,22 @@ struct FolderView: View {
         marked.toggle(RemotePathKey(id)); markRevision &+= 1
     }
     private func markAll(_ all: Bool) {
-        marked = FolderMarks(all: all ? visible : nil); markRevision &+= 1
+        guard marked.hidden > 0 else {
+            marked.setVisible(visible, selected: all); markRevision &+= 1
+            return
+        }
+        let snapshot = marked, displayed = visible, revision = visibleRevision, generation = markRevision
+        preparingSelection = true
+        Task {
+            let changed = await Task.detached {
+                var result = snapshot
+                result.setVisible(displayed, selected: all)
+                return result
+            }.value
+            preparingSelection = false
+            guard selecting, generation == markRevision, revision == visibleRevision else { return }
+            marked = changed; markRevision &+= 1
+        }
     }
     private func reconcileMarks() async {
         guard selecting, marksRevision != visibleRevision else { return }

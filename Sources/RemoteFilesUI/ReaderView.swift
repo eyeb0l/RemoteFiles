@@ -216,7 +216,7 @@ struct ReaderView: View {
                     }
                     Section {
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
-                        if entry.canonicalRoot != nil {
+                        if model.canReveal(profile, entry: entry) {
                             Button("Show in Folder", systemImage: "folder") { model.reveal(profile, entry: entry) }
                         }
                         OfflinePinActions(model: model, profile: profile, entry: entry)

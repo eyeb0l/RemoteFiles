@@ -369,6 +369,57 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(model.routes.last, .file(first.id, .init(name: "keep.txt", path: "/srv/keep.txt", kind: .file)))
     }
 
+    func testQuickOpenDefaultsOnlyToAnActiveOrSoleSavedConnection() {
+        XCTAssertEqual(QuickOpenView.defaultServer(active: second.id, connections: [first, second]), second.id)
+        XCTAssertEqual(QuickOpenView.defaultServer(active: nil, connections: [first]), first.id)
+        XCTAssertNil(QuickOpenView.defaultServer(active: nil, connections: [first, second]))
+        XCTAssertNil(QuickOpenView.defaultServer(active: UUID(), connections: [first, second]))
+        XCTAssertNil(QuickOpenView.defaultServer(active: second.id, connections: []))
+    }
+
+    func testCopyPickerOffersAncestorsThroughRootAndCountsFiles() {
+        XCTAssertEqual(TransferDestinationPicker.ancestors(of: "/srv/app").map(\.path), ["/srv", "/"])
+        XCTAssertTrue(TransferDestinationPicker.ancestors(of: "/").isEmpty)
+        XCTAssertTrue(TransferDestinationPicker.ancestors(of: ".").isEmpty)
+        for held in [true, false] {
+            XCTAssertTrue(TransferDestinationPicker.guidance(count: 1, holdsSource: held).contains("the file "))
+            XCTAssertTrue(TransferDestinationPicker.guidance(count: 2, holdsSource: held).contains("files"))
+        }
+    }
+
+    func testRevealingQuickOpenAndLinkedFilesRespectsBothRoots() async throws {
+        let model = try await makeModel(HostService())
+        let file = RemoteEntry(name: "note", path: "/srv/sub/note", kind: .file)
+        model.quickOpen(.file(first.id, file))
+        let selection = model.workspaceSelection
+        model.reveal(first, entry: file)
+        XCTAssertEqual(model.routes, [.folder(first.id, "/srv/sub")])
+        XCTAssertNotEqual(model.workspaceSelection, selection)
+        XCTAssertEqual(model.takeRevealRequest(on: first.id, directory: "/srv/sub"), RemotePathKey(file.path))
+        XCTAssertTrue(model.canReveal(first, entry: .init(name: "note", path: file.path, kind: .file, navigationRoot: "/srv")))
+        for bad in [RemoteEntry(name: "note", path: "/srv-other/note", kind: .file, navigationRoot: "/srv"),
+                    RemoteEntry(name: "note", path: "/srv/../note", kind: .file, navigationRoot: "/srv"),
+                    RemoteEntry(name: "note", path: "/srv/note", kind: .file, canonicalRoot: "/srv/sub")] {
+            model.reveal(first, entry: bad)
+            XCTAssertNil(model.revealRequest)
+        }
+        let before = model.workspaceSelection
+        model.openSearchResult(.file(first.id, file))
+        XCTAssertNotEqual(model.workspaceSelection, before)
+        XCTAssertEqual(model.workspaceFile, .file(first.id, file))
+    }
+
+    func testRemovingAStaleFavouriteNeverTogglesItBackOn() async throws {
+        let model = try await makeModel(HostService())
+        let stale = SavedLocation(connectionID: UUID(), path: "/gone", name: "gone")
+        let other = SavedLocation(connectionID: first.id, path: "/gone", name: "gone")
+        model.metadata.favourites = [stale, other]
+        await model.persist()
+        await model.removeFavourite(stale)
+        await model.removeFavourite(stale)
+        XCTAssertEqual(model.metadata.favourites, [other])
+    }
+
     func testRevealRequestIsConsumedByTheRightFolderEvenIfTheFileHasDisappeared() async throws {
         let model = try await makeModel(HostService())
         let entry = RemoteEntry(name: "gone.txt", path: "/srv/gone.txt", kind: .file, canonicalRoot: "/srv")

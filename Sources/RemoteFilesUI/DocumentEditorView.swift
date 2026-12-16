@@ -15,6 +15,7 @@ struct EditorDocument: Identifiable {
     var recovered: String? = nil
     /// Where the reader's source was scrolled to, so that the editor opens on the same lines.
     var opening: EditorOpeningPosition? = nil
+    var focusOnOpen = false
 }
 
 /// A character of the text, and how far below the top of the view its line was showing.
@@ -38,6 +39,7 @@ struct DocumentEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var session: DocumentEditorSession
+    @State private var format: TextFileFormat
     @State private var expectation: RemoteSaveExpectation
     @State private var saving = false
     @State private var failure: String?
@@ -50,11 +52,12 @@ struct DocumentEditorView: View {
     @State private var copyNotice: String?
     @State private var line = ""
     @State private var jumping = false
-    @State private var numbers = false
-    @State private var wrap = true
+    @AppStorage("editorLineNumbers") private var numbers = false
+    @AppStorage("editorWrapLines") private var wrap = true
     @State private var confirmingClose = false
     @State private var closeAfterSave = false
     @State private var saves = 0
+    @State private var savedSelection: NSRange?
     /// A save was cut off, so the server may hold it even though it was reported as failed.
     @State private var uncertain = false
     @State private var draftTask: Task<Void, Never>?
@@ -72,12 +75,14 @@ struct DocumentEditorView: View {
                                             saved: document.recovered == nil ? nil : document.text)
         session.opening = document.opening
         _session = State(initialValue: session)
+        _format = State(initialValue: document.format)
         _expectation = State(initialValue: document.version.map { .version($0) } ?? .anything)
     }
 
     var body: some View {
         NavigationStack {
             EditorTextArea(session: session, numbers: numbers, wrap: wrap)
+                .id(ObjectIdentifier(session))
                 .ignoresSafeArea(.container, edges: .bottom)
                 .contentStatus(progress: saving ? "Saving…" : nil, failure: failure.map { "Not saved · \($0)" }, retry: { save() })
                 .textFullScreen($fullScreen, identifier: "editor-exit-full-screen") {
@@ -147,10 +152,20 @@ struct DocumentEditorView: View {
         .tint(RemoteFilesStyle.accent)
         .interactiveDismissDisabled()
         .coversKeyboardCommands()
+        .background {
+            PresentationKeyHost(keys: editorKeys, enabled: {
+                model.isForeground && model.sheet == nil && !jumping && !copying && !confirmingClose &&
+                    !preview && !compare && conflict == nil && copyNotice == nil &&
+                    session.view?.findInteraction?.isFindNavigatorVisible != true
+            }).frame(width: 0, height: 0)
+        }
         .focusedSceneValue(\.editorFullScreen, FullScreenCommand(isOn: fullScreen) { [fullScreen = $fullScreen] in
             withAnimation { fullScreen.wrappedValue.toggle() }
         })
         .sensoryFeedback(.success, trigger: saves)
+        .onChange(of: session.cursor) {
+            if savedSelection != session.view?.selectedRange { savedSelection = nil }
+        }
         // The alert leaving says nothing about which answer was given, and it may be told before the
         // button is: only Keep Editing gives up closing after the save.
         .alert(conflictTitle, isPresented: Binding(get: { conflict != nil }, set: { if !$0 { conflict = nil } })) {
@@ -177,7 +192,8 @@ struct DocumentEditorView: View {
             Button("OK") { copyNotice = nil }
         } message: { Text(copyNotice ?? "") }
         .sheet(isPresented: $compare) {
-            EditorReview(model: model, profile: profile, entry: entry, draft: session.view?.text ?? session.initialText) { version in
+            EditorReview(model: model, profile: profile, entry: entry, draft: session.text,
+                         canLoad: model.canEditFiles && !saving, load: loadServerCopy) { version in
                 compare = false
                 save(checking: .version(version))
             }
@@ -199,8 +215,8 @@ struct DocumentEditorView: View {
         }
         .onAppear {
             model.editorCovers = true
-            session.save = { save() }
-            session.edited = { scheduleDraft() }
+            attachSession()
+            if document.focusOnOpen { session.view?.becomeFirstResponder() }
             // Recovered changes are still unsaved, so they stay kept until they are saved or discarded.
         }
         .onDisappear {
@@ -214,10 +230,39 @@ struct DocumentEditorView: View {
         }
     }
 
+    private var editorKeys: [PresentationKeyHost.Key] {
+        [
+            .init("Go to Line…", "l", .command) { line = ""; jumping = true },
+            .init("Save a Copy…", "s", [.shift, .command]) { if !saving { copying = true } },
+            .init("Close", "w", .command) { close() },
+            .init("Exit Full Screen", UIKeyCommand.inputEscape, available: fullScreen,
+                  when: { session.view?.markedTextRange == nil }) {
+                withAnimation { fullScreen = false }
+            }
+        ]
+    }
+    private func attachSession() {
+        session.save = { save() }
+        session.edited = { scheduleDraft() }
+    }
+    private func loadServerCopy(_ copy: EditorLines.Comparison) {
+        guard !saving, model.canEditFiles, model.profile(profile.id) == profile else { return }
+        // A fresh text view also retires the discarded draft's undo stack and highlighting work.
+        session.save = nil; session.edited = nil; session.discarded = true
+        session = DocumentEditorSession(filename: entry.name, text: copy.text)
+        attachSession()
+        format = copy.format; expectation = .version(copy.version)
+        uncertain = false; conflict = nil; reviewedVersion = nil; failure = nil
+        compare = false; closeAfterSave = false; savedSelection = nil
+        discardDraft()
+        onSaved(copy.bytes, copy.version)
+    }
+
     private var subtitle: String {
         if saving { return "Saving…" }
         if session.isDirty { return "Edited" }
-        return saves > 0 ? "Saved" : profile.name
+        if savedSelection != nil { return "Saved" }
+        return session.cursor.subtitle(format: format)
     }
     private var conflictTitle: String {
         conflict == .missing ? "This file is no longer on the server" : "This file changed on the server"
@@ -250,7 +295,9 @@ struct DocumentEditorView: View {
     }
 
     private func close() {
+        guard !saving else { return }
         guard session.isDirty else { discardDraft(); dismiss(); return }
+        if fullScreen { fullScreen = false }
         // The question hangs from the button and leaves the keyboard live beneath it, so typing is put
         // away first: nothing more goes into the text while it is being asked what to do with it.
         session.view?.resignFirstResponder()
@@ -259,7 +306,7 @@ struct DocumentEditorView: View {
 
     private func saveCopy() {
         guard !saving, UploadRequest.isValidName(copyName) else { return }
-        let name = copyName, text = session.view?.text ?? session.initialText, format = document.format
+        let name = copyName, text = session.text, format = self.format
         let path = RemotePath.appending(name, to: RemotePath.parent(of: entry.path))
         saving = true; closeAfterSave = false
         Task {
@@ -284,7 +331,7 @@ struct DocumentEditorView: View {
             if closeAfterSave { dismiss() }
             return
         }
-        let sent = session.textForSaving(), text = sent.text, format = document.format, expecting = checked ?? expectation
+        let sent = session.textForSaving(), text = sent.text, format = self.format, expecting = checked ?? expectation
         saving = true; failure = nil
         Task {
             defer { saving = false }
@@ -304,7 +351,8 @@ struct DocumentEditorView: View {
                     // save then asks before replacing, where it would otherwise replace unasked.
                     uncertain = true
                 }
-                saves += 1
+                session.view?.updateCursor()
+                saves += 1; savedSelection = session.isDirty ? nil : session.view?.selectedRange
                 UIAccessibility.post(notification: .announcement, argument: "Saved")
                 onSaved(data, result.version)
                 if session.isDirty {

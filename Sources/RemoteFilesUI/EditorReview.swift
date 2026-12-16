@@ -42,12 +42,21 @@ enum EditorLines {
         return changes
     }
 
+    struct Comparison: Sendable {
+        let lines: [String]
+        let bytes: Data
+        let text: String
+        let format: TextFileFormat
+        let version: RemoteFileVersion
+    }
+
     static func comparison(service: any RemoteFileService, profile: ConnectionProfile, entry: RemoteEntry,
-                           draft: String) async throws -> ([String], RemoteFileVersion) {
+                           draft: String) async throws -> Comparison {
         let (bytes, version) = try await service.readVerifiedSnapshot(profile: profile, entry: entry, limit: DocumentPolicy.previewByteLimit)
         let server = try safeText(bytes, filename: entry.name)
         let local = try safeText(Data(draft.utf8), filename: entry.name)
-        return (changes(server: server, draft: local), version)
+        return Comparison(lines: changes(server: server, draft: local), bytes: bytes, text: server,
+                          format: TextFileFormat(data: bytes), version: version)
     }
 
     static func safeText(_ bytes: Data, filename: String) throws -> String {
@@ -64,38 +73,61 @@ enum EditorLines {
 
 struct EditorReview: View {
     let model: AppModel, profile: ConnectionProfile, entry: RemoteEntry, draft: String
+    var canLoad: Bool = true
+    let load: (EditorLines.Comparison) -> Void
     let replace: (RemoteFileVersion) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var version: RemoteFileVersion?
-    @State private var lines: [String]?
+    @State private var comparison: EditorLines.Comparison?
+    @State private var confirmingLoad = false
+    private struct Read: Equatable {
+        let foreground: Bool, revision: Int, generation: Int
+    }
+    private var read: Read {
+        Read(foreground: model.isForeground, revision: model.sessionRevision, generation: model.listingGeneration(profile.id))
+    }
     @State private var failure: String?
     var body: some View {
         NavigationStack {
             List {
                 if let failure { Text(failure) }
-                else if let lines {
+                else if let comparison {
+                    let lines = comparison.lines
                     Section("− Server   + Draft") {
                         if lines.isEmpty { Text("Both copies have the same text.") }
                         ForEach(lines.indices, id: \.self) { i in
                             Text(verbatim: lines[i]).font(.system(.footnote, design: .monospaced))
                         }
                     }
-                    if let version {
-                        Button("Replace Server Copy", role: .destructive) { replace(version) }
-                    }
+                    Button("Load Server Copy") { confirmingLoad = true }
+                        .disabled(!canLoad || !model.canEditFiles)
+                        .confirmationDialog("Discard this draft and load the compared server copy?", isPresented: $confirmingLoad,
+                                            titleVisibility: .visible) {
+                            Button("Discard Draft and Load", role: .destructive) { load(comparison) }
+                            Button("Cancel", role: .cancel) {}
+                        }
+                    Button("Replace Server Copy", role: .destructive) { replace(comparison.version) }
+                        .disabled(!canLoad || !model.canEditFiles)
                 } else { ProgressView("Reading current server copy…") }
             }
             .navigationTitle("Compare Changes").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Keep Editing") { dismiss() } } }
-            .task(id: model.isForeground) {
-                lines = nil; version = nil; failure = nil
-                guard model.isForeground else { return }
-                let revision = model.sessionRevision, generation = model.listingGeneration(profile.id)
+            .task(id: read) {
+                comparison = nil; confirmingLoad = false; failure = nil
+                let request = read
+                guard request.foreground else { return }
+                guard model.profile(profile.id) == profile else {
+                    failure = "This connection changed. Close the editor and reopen the file."
+                    return
+                }
                 do {
-                    let (changes, current) = try await EditorLines.comparison(service: model.searchService, profile: profile,
-                                                                                entry: entry, draft: draft)
-                    guard !Task.isCancelled, revision == model.sessionRevision, generation == model.listingGeneration(profile.id) else { return }
-                    version = current; lines = changes
+                    let result = try await EditorLines.comparison(service: model.searchService, profile: profile,
+                                                                  entry: entry, draft: draft)
+                    guard !Task.isCancelled, request == read else { return }
+                    guard model.profile(profile.id) == profile else {
+                        failure = "This connection changed. Close the editor and reopen the file."
+                        return
+                    }
+                    comparison = result
                 } catch {
                     guard !Task.isCancelled else { return }
                     failure = (error as? DocumentEditing.Refusal)?.explanation ?? error.localizedDescription

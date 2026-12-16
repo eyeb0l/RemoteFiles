@@ -278,6 +278,13 @@ public struct RemoteFilesCommands: Commands {
     var frontmostOfflineReader: ReaderCommandActions? { offlineFilesInFront ? offlineReader : nil }
     var frontmostReader: ReaderCommandActions? { offlineFilesShows ? frontmostOfflineReader : SystemFindRouter.shared.reader }
     var frontmostOfflineBack: (() -> Void)? { offlineFilesInFront ? activeOfflineSession?.back : nil }
+    // Each sheet owns its commands, including on Mac where several windows can remain key.
+    private let presentations = NSHashTable<PresentationKeyHost.Controller>.weakObjects()
+    func register(_ host: PresentationKeyHost.Controller) { presentations.add(host) }
+    var frontmostPresentation: PresentationKeyHost.Controller? {
+        guard let root else { return nil }
+        return presentations.allObjects.first { $0.isInFront(of: root) }
+    }
     /// Set while the scene's commands update.
     var folder: FolderCommandActions?
     var closeFind: (() -> Void)?
@@ -324,6 +331,7 @@ public struct RemoteFilesCommands: Commands {
 
     /// Closes Find in the reader in front: the root's, or Offline Files' while that sheet is in front.
     var frontmostCloseFind: (() -> Void)? {
+        if let host = frontmostPresentation { return host.escape }
         if offlineFilesShows { return frontmostOfflineReader?.closeFind }
         guard let root, root.presentedViewController == nil else { return nil }
         return closeFind
@@ -369,6 +377,9 @@ public final class RemoteFilesAppDelegate: UIResponder, UIApplicationDelegate {
         RemoteFilesStyle.installSearchFieldBackground()
         return true
     }
+    @objc func performPresentationKey(_ command: UIKeyCommand) {
+        PlainKeyCommands.shared.frontmostPresentation?.performKey(command)
+    }
     @objc func closeReaderFind(_ sender: Any?) { PlainKeyCommands.shared.frontmostCloseFind?() }
     @objc func selectNextFolderRow(_ sender: Any?) { PlainKeyCommands.shared.folder?.moveSelection?(1) }
     @objc func selectPreviousFolderRow(_ sender: Any?) { PlainKeyCommands.shared.folder?.moveSelection?(-1) }
@@ -385,6 +396,7 @@ public final class RemoteFilesAppDelegate: UIResponder, UIApplicationDelegate {
     /// and an alert or menu over the window keeps Escape, Return and the arrows.
     override public func responds(to aSelector: Selector!) -> Bool {
         let keys = PlainKeyCommands.shared
+        if aSelector == #selector(performPresentationKey(_:)) { return keys.frontmostPresentation != nil }
         if aSelector == #selector(noticeTab(_:)) { keys.tabPressed(); return false }
         if ([keys.escape, keys.next, keys.previous, keys.open, keys.sheetBack] + keys.sheetReader.map(\.key)).contains(where: { $0.action == aSelector }) {
             return keys.canPerform(aSelector)
@@ -414,6 +426,83 @@ struct KeyboardWindowReader: UIViewRepresentable {
             super.didMoveToWindow()
             let window = window
             Task { @MainActor [weak self] in self?.changed?(window) }
+        }
+    }
+}
+
+/// Put plain keys on the presentation itself without taking first responder from its text field.
+/// Return in Quick Open remains the field's ordinary submit action.
+struct PresentationKeyHost: UIViewControllerRepresentable {
+    struct Key {
+        let title: String, input: String, modifiers: UIKeyModifierFlags, run: () -> Void
+        let available: Bool
+        let when: (() -> Bool)?
+        init(_ title: String, _ input: String, _ modifiers: UIKeyModifierFlags = [], available: Bool = true,
+             when: (() -> Bool)? = nil, run: @escaping () -> Void) {
+            self.available = available
+            self.when = when
+            self.title = title; self.input = input; self.modifiers = modifiers; self.run = run
+        }
+    }
+    let keys: [Key]
+    let enabled: () -> Bool
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.enabled = enabled
+        controller.update(keys)
+    }
+    static func dismantleUIViewController(_ controller: Controller, coordinator: ()) { controller.detach() }
+
+    final class Controller: UIViewController {
+        weak var presentation: UIViewController?
+        var enabled: () -> Bool = { false }
+        private var actions: [Key] = []
+        var escape: (() -> Void)? {
+            actions.first { $0.input == UIKeyCommand.inputEscape && $0.available && ($0.when?() ?? true) }?.run
+        }
+        private var commands: [UIKeyCommand] = []
+        override func loadView() { view = UIView(); view.isUserInteractionEnabled = false }
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            var owner: UIViewController = self
+            while let parent = owner.parent { owner = parent }
+            guard presentation !== owner else { return }
+            detach()
+            presentation = owner
+            PlainKeyCommands.shared.register(self)
+            install()
+        }
+        func detach() {
+            commands.forEach { presentation?.removeKeyCommand($0) }
+            presentation = nil
+        }
+        func isInFront(of root: UIViewController) -> Bool {
+            guard let presentation, presentation.viewIfLoaded?.window?.rootViewController === root,
+                  !presentation.isBeingDismissed, presentation.presentedViewController == nil else { return false }
+            return enabled()
+        }
+        func update(_ keys: [Key]) {
+            let same = actions.elementsEqual(keys) { $0.input == $1.input && $0.modifiers == $1.modifiers && $0.available == $1.available }
+            actions = keys
+            if !same { install() }
+        }
+        private func install() {
+            guard let presentation else { return }
+            commands.forEach { presentation.removeKeyCommand($0) }
+            commands = actions.filter(\.available).map { key in
+                // Use the same selector as the window for Escape. UIKit can route it via either responder.
+                let action = key.input == UIKeyCommand.inputEscape ? #selector(RemoteFilesAppDelegate.closeReaderFind(_:))
+                    : #selector(RemoteFilesAppDelegate.performPresentationKey(_:))
+                let command = UIKeyCommand(title: key.title, action: action,
+                                           input: key.input, modifierFlags: key.modifiers)
+                command.wantsPriorityOverSystemBehavior = true
+                presentation.addKeyCommand(command)
+                return command
+            }
+        }
+        func performKey(_ key: UIKeyCommand) {
+            guard enabled() else { return }
+            actions.first { $0.available && ($0.when?() ?? true) && $0.input == key.input && $0.modifiers == key.modifierFlags }?.run()
         }
     }
 }

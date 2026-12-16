@@ -1,6 +1,7 @@
 #if os(iOS)
 import XCTest
 import UIKit
+import SwiftUI
 @testable import RemoteFilesCore
 @testable import RemoteFilesUI
 
@@ -39,9 +40,11 @@ private struct SnapshotReadFixture: RemoteFileService {
         }
         let expected = try XCTUnwrap(RemoteFileVersion(size: file.size, modifiedAt: file.modifiedAt))
         let service = CoalescingFileService(base: SnapshotReadFixture(file: file, opened: expected))
-        let (lines, actual) = try await EditorLines.comparison(service: service, profile: profile, entry: file, draft: "draft")
-        XCTAssertEqual(actual, expected)
-        XCTAssertEqual(lines, ["− 1  other", "+ 1  draft"])
+        let comparison = try await EditorLines.comparison(service: service, profile: profile, entry: file, draft: "draft")
+        XCTAssertEqual(comparison.version, expected)
+        XCTAssertEqual(comparison.text, "other")
+        XCTAssertEqual(comparison.format.data(for: comparison.text), comparison.bytes)
+        XCTAssertEqual(comparison.lines, ["− 1  other", "+ 1  draft"])
         let log = try await LogWindow.read(service: service, profile: profile, entry: file)
         XCTAssertEqual(log.tail(200).text, "other")
     }
@@ -204,6 +207,63 @@ private struct SnapshotReadFixture: RemoteFileService {
             events.append("returned")
         }
         XCTAssertEqual(events, ["conflict", "returned", "present"])
+    }
+
+    func testNewFileOnlyOpensAnEditorForAVerifiedEmptyVersionWithoutAnOlderDraft() throws {
+        let version = try XCTUnwrap(RemoteFileVersion(size: 0, modifiedAt: .now))
+        let outcome = NewFilePrompt.Outcome.created(path: "/srv/new.txt", version: version, hasDraft: false, revision: 2)
+        XCTAssertEqual(try outcome.result.get().path, "/srv/new.txt")
+        XCTAssertEqual(outcome.document?.version, version)
+        XCTAssertEqual(outcome.document?.text, "")
+        XCTAssertEqual(outcome.document?.focusOnOpen, true)
+        XCTAssertNil(NewFilePrompt.Outcome.created(path: "/a", version: nil, hasDraft: false, revision: 2).document)
+        XCTAssertNil(NewFilePrompt.Outcome.created(path: "/a", version: version, hasDraft: true, revision: 2).document)
+        XCTAssertNil(NewFilePrompt.Outcome.created(path: "/a", version: .init(size: 1, modifiedAt: .now), hasDraft: false, revision: 2).document)
+    }
+
+    func testGutterTracksHorizontalScrollingAndCursorUsesComposedColumns() async throws {
+        let (session, view, _) = try editor("first\n🦊e\u{301}" + String(repeating: "x", count: 600))
+        view.configure(numbers: true, wrap: false)
+        view.go(to: 2)
+        view.selectedRange = NSRange(location: 10, length: 0)
+        view.updateCursor()
+        let format = TextFileFormat(data: Data("\u{FEFF}a\r\n".utf8))
+        XCTAssertEqual(session.cursor.subtitle(format: format), "Line 2 : Col 3 · CRLF · BOM")
+        view.setContentOffset(CGPoint(x: 100, y: 0), animated: false)
+        view.layoutIfNeeded()
+        XCTAssertGreaterThan(view.contentSize.width, view.bounds.width)
+        XCTAssertLessThan(view.contentSize.width, 20_000)
+        XCTAssertGreaterThan(view.bounds.minX, 0)
+        XCTAssertEqual(view.gutter.frame.minX, view.bounds.minX)
+        XCTAssertEqual(view.gutter.backgroundColor, .systemBackground)
+        let number = try XCTUnwrap(view.subviews.compactMap { $0 as? UILabel }.first { !$0.isHidden })
+        XCTAssertTrue(view.gutter.frame.contains(number.frame))
+        // Jumping to the end of the unwrapped line must bring the caret into the viewport.
+        let endLocation = view.textStorage.length
+        view.selectedRange = NSRange(location: endLocation, length: 0)
+        view.scrollRangeToVisible(view.selectedRange)
+        view.layoutIfNeeded()
+        let lineEnd = try XCTUnwrap(view.position(from: view.beginningOfDocument, offset: endLocation))
+        let endCaret = view.caretRect(for: lineEnd)
+        XCTAssertLessThanOrEqual(endCaret.maxX, view.bounds.maxX + 0.5)
+        XCTAssertGreaterThanOrEqual(endCaret.minX, view.gutter.frame.maxX - 0.5)
+        // Jumping back to column 0 must clear the pinned gutter rather than landing underneath it.
+        view.go(to: 2)
+        view.layoutIfNeeded()
+        let lineStart = try XCTUnwrap(view.position(from: view.beginningOfDocument, offset: view.selectedRange.location))
+        XCTAssertGreaterThanOrEqual(view.caretRect(for: lineStart).minX, view.gutter.frame.maxX - 0.5)
+        let width = view.gutter.bounds.width
+        view.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+        try await wait { view.layoutIfNeeded(); return view.gutter.bounds.width > width }
+        view.configure(numbers: false, wrap: true)
+        XCTAssertTrue(view.gutter.isHidden)
+    }
+
+    func testOfflineSearchMatchesTheExportedNameAsWellAsPathAndConnection() {
+        let pin = OfflinePin(id: UUID(), connectionID: UUID(), connectionName: "Studio", routeKey: "", path: "/srv/real",
+                             filename: "Alias.md", previewFilename: nil, byteCount: 1, savedAt: .now, blobID: UUID(), digest: "")
+        for query in ["alias", "srv", "studio"] { XCTAssertTrue(OfflineFilesView.matches(pin, query: query)) }
+        XCTAssertFalse(OfflineFilesView.matches(pin, query: "missing"))
     }
 
     func testNewFolderExplainsDuplicatesAndInvalidNamesBeforeSubmission() {
@@ -820,6 +880,59 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         XCTAssertEqual(said.title, "Couldn’t move “Empty”")
         XCTAssertEqual(said.message, "A folder can’t be moved into itself.")
         XCTAssertNil(AppModel.moveFailure([], renaming: false))
+    }
+
+    func testFreshEditorsUseTheSavedLineNumberAndWrappingPreferences() async throws {
+        let (model, _) = try model()
+        let file = RemoteEntry(name: "Example.swift", path: "/Projects/Example.swift", kind: .file)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        func editor(in view: UIView) -> EditorTextView? {
+            if let text = view as? EditorTextView { return text }
+            for child in view.subviews { if let text = editor(in: child) { return text } }
+            return nil
+        }
+        for configured in [false, true] {
+            if configured {
+                defaults.set(true, forKey: "editorLineNumbers")
+                defaults.set(false, forKey: "editorWrapLines")
+            }
+            let window = UIWindow(windowScene: scene)
+            defer { window.isHidden = true; window.rootViewController = nil }
+            let document = EditorDocument(text: "first line", format: TextFileFormat(), version: nil)
+            let content = DocumentEditorView(model: model, profile: profile, entry: file, document: document,
+                                             fullScreen: .constant(false)) { _, _ in }.defaultAppStorage(defaults)
+            window.rootViewController = UIHostingController(rootView: content)
+            window.isHidden = false
+            window.layoutIfNeeded()
+            try await wait { editor(in: window) != nil }
+            let text = try XCTUnwrap(editor(in: window))
+            XCTAssertEqual(text.gutter.isHidden, !configured)
+            XCTAssertEqual(text.alwaysBounceHorizontal, configured)
+        }
+    }
+
+    func testLoadingAComparedCopyKeepsItsExactEncodingAndChecksItsVersionOnTheNextSave() async throws {
+        let (model, service) = try model()
+        let file = RemoteEntry(name: "Conflict.txt", path: "/Projects/Conflict.txt", kind: .file)
+        let bytes = Data("\u{feff}first\r\nsecond\r\n".utf8)
+        let saved = try await model.saveFile(profile: profile, path: file.path, contents: bytes, expecting: .absent)
+        let copy = try await EditorLines.comparison(service: service, profile: profile, entry: file, draft: "local")
+        XCTAssertEqual(copy.bytes, bytes)
+        XCTAssertEqual(copy.text, "first\nsecond\n")
+        XCTAssertEqual(copy.format.data(for: copy.text), bytes)
+        XCTAssertEqual(copy.version, saved.version)
+        let changed = Data("server changed again".utf8)
+        _ = try await model.saveFile(profile: profile, path: file.path, contents: changed, expecting: .anything)
+        do {
+            _ = try await model.saveFile(profile: profile, path: file.path, contents: copy.format.data(for: copy.text + "edit"),
+                                         expecting: .version(copy.version))
+            XCTFail("Loading the compared version must not authorise a later overwrite")
+        } catch RemoteSaveError.changed {}
+        let current = try await service.readFile(profile: profile, path: file.path, limit: 100)
+        XCTAssertEqual(current, changed)
     }
 
     func testSavingAnEditHasItsFolderListedAgain() async throws {

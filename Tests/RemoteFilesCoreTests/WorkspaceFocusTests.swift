@@ -29,6 +29,18 @@ import UIKit
         }
     }
 
+    func testSheetSelectionsRevealOnlyTheOverlaidWorkspaceColumns() {
+        let frames = WorkspaceColumnFrames()
+        frames.library = CGRect(x: 0, y: 0, width: 300, height: 600)
+        frames.folder = CGRect(x: 300, y: 0, width: 300, height: 600)
+        frames.reader = CGRect(x: 600, y: 0, width: 400, height: 600)
+        XCTAssertNil(frames.selectionVisibility(file: true, current: .all))
+        frames.reader.origin.x = 200
+        XCTAssertEqual(frames.selectionVisibility(file: true, current: .all), .detailOnly)
+        XCTAssertEqual(frames.selectionVisibility(file: false, current: .all), .doubleColumn)
+        XCTAssertEqual(frames.selectionVisibility(file: false, current: .detailOnly), .doubleColumn)
+    }
+
     func testLibraryRowsInTheWorkspaceCanTakeKeyboardFocus() async throws {
         let id = UUID()
         let library = List {

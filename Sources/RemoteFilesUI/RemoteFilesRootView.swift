@@ -249,7 +249,9 @@ struct AppNavigation: View {
             Group {
                 if case .offlineFiles = sheet { OfflineFilesView(model: model) }
                 else if case .offlineDocument(let pin) = sheet { OfflineFilesView(model: model, initial: pin) }
-                else if case .move(let profile, let folder, let entries, let showHidden) = sheet {
+                else if case .copy(let source, let entries) = sheet {
+                    TransferDestinationPicker(model: model, source: source, entries: entries)
+                } else if case .move(let profile, let folder, let entries, let showHidden) = sheet {
                     // Its stack starts several folders deep, so it keeps its own path.
                     MoveDestinationPicker(model: model, profile: profile, folder: folder, entries: entries, showHidden: showHidden)
                 } else {
@@ -261,8 +263,7 @@ struct AppNavigation: View {
                         case .offlineDocument, .offlineFiles: EmptyView()
                         case .downloads: TransferActivityView(model: model, downloads: true)
                         case .transfers: TransferActivityView(model: model, downloads: false)
-                        case .copy(let source, let entries): TransferDestinationPicker(model: model, source: source, entries: entries)
-                        case .move: EmptyView()
+                        case .copy, .move: EmptyView()
                         case .trust(let endpoint, let key): TrustView(model: model, endpoint: endpoint, key: key)
                         case .changed(let endpoint, let previous, let current): ChangedHostView(model: model, endpoint: endpoint, previous: previous, current: current)
                         case .unlock(let identity): UnlockKeyView(model: model, identity: identity)
@@ -357,8 +358,14 @@ private struct RouteDestination: View {
 }
 
 /// Where each workspace column was last laid out. A plain class so layout updates don't redraw.
-private final class WorkspaceColumnFrames {
+final class WorkspaceColumnFrames {
     var library = CGRect.zero, folder = CGRect.zero, reader = CGRect.zero
+    func selectionVisibility(file: Bool, current: NavigationSplitViewVisibility) -> NavigationSplitViewVisibility? {
+        if !file && current == .detailOnly { return .doubleColumn }
+        if file && (Self.overlaps(folder, reader) || (current == .all && Self.overlaps(library, reader))) { return .detailOnly }
+        if current == .all && (Self.overlaps(library, folder) || Self.overlaps(library, reader)) { return .doubleColumn }
+        return nil
+    }
     /// Side-by-side columns only touch; an overlaid column covers the one beneath it.
     static func overlaps(_ a: CGRect, _ b: CGRect) -> Bool { a.intersection(b).width > 1 }
 }
@@ -516,6 +523,12 @@ private struct IPadWorkspace: View {
             if collapsedAfterSelection, width > old, !readerFullScreen { collapsedAfterSelection = false; visibility = .all }
             revealLibrary()
         }
+        // Sheet selections can name the very same file again, without changing routes.
+        .onChange(of: model.workspaceSelection) {
+            if let columns = frames.selectionVisibility(file: model.workspaceFile != nil, current: visibility) {
+                collapse(to: columns)
+            }
+        }
         .onChange(of: model.workspaceFolder == nil) { _, noFolder in if noFolder { revealLibrary() } }
     }
 }
@@ -544,6 +557,25 @@ struct HomeView: View {
     private var showsConnectionNames: Bool { model.metadata.connections.count > 1 }
     /// Servers with a connection open or opening.
     private var connectedCount: Int { model.connectionStates.values.filter { $0 == "Connected" || $0 == "Connecting…" }.count }
+    private func removeFavourite(_ location: SavedLocation) -> some View {
+        Button("Remove Favourite", systemImage: "star.slash", role: .destructive) {
+            Task { await model.removeFavourite(location) }
+        }
+    }
+    @ViewBuilder private func connectionActions(_ profile: ConnectionProfile, confirmDelete: Bool) -> some View {
+        if !model.demo {
+            Button("Edit Connection", systemImage: "pencil") { model.sheet = .connection(profile.id) }
+            if confirmDelete {
+                // Not a destructive role on swipe: that takes the row away before the dialog is answered.
+                Button("Delete Connection", systemImage: "trash") { connectionToDelete = profile }.tint(.red)
+            } else {
+                Button("Delete Connection", systemImage: "trash", role: .destructive) {
+                    if model.downloads(from: profile).isEmpty { Task { await model.removeConnection(profile) } }
+                    else { connectionToDelete = profile }
+                }
+            }
+        }
+    }
     private func state(_ profile: ConnectionProfile) -> (label: String, color: Color?) {
         switch model.connectionStates[profile.id] {
         case "Connected": return ("Connected", .green)
@@ -592,6 +624,8 @@ struct HomeView: View {
                                         color: RemoteFilesStyle.accent,
                                         visibleSubtitle: showsConnectionNames ? "\(server) · \(location.path)" : location.path)
                         }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) { removeFavourite(location) }
+                        .contextMenu { removeFavourite(location) }
                     }
                 }
             }
@@ -604,14 +638,9 @@ struct HomeView: View {
                                         visibleSubtitle: state.color == nil ? profile.host : "\(profile.host) · \(state.label)",
                                         statusColor: state.color)
                         }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) { connectionActions(profile, confirmDelete: true) }
                         .contextMenu {
-                            if !model.demo {
-                                Button("Edit Connection", systemImage: "pencil") { model.sheet = .connection(profile.id) }
-                                Button("Delete Connection", systemImage: "trash", role: .destructive) {
-                                    if model.downloads(from: profile).isEmpty { Task { await model.removeConnection(profile) } }
-                                    else { connectionToDelete = profile }
-                                }
-                            }
+                            connectionActions(profile, confirmDelete: false)
                             Button("Disconnect", systemImage: "network.slash") { Task { await model.disconnect(profile) } }
                             if connectedCount > 1 {
                                 Button("Disconnect All", systemImage: "network.slash") { Task { await model.disconnectAndGoHome() } }
@@ -662,14 +691,23 @@ struct HomeView: View {
         .confirmationDialog("Delete “\(connectionToDelete?.name ?? "")”?", isPresented: Binding(
             get: { connectionToDelete != nil }, set: { if !$0 { connectionToDelete = nil } }),
             titleVisibility: .visible, presenting: connectionToDelete) { profile in
-            Button("Delete Connection and Its Downloads", role: .destructive) {
-                Task { await model.removeConnection(profile, removingDownloads: true) }
+            let count = model.downloads(from: profile).count
+            if count > 0 {
+                Button("Delete Connection and Its Downloads", role: .destructive) {
+                    Task { await model.removeConnection(profile, removingDownloads: true) }
+                }
+                Button("Delete Connection Only", role: .destructive) { Task { await model.removeConnection(profile) } }
+            } else {
+                Button("Delete Connection", role: .destructive) { Task { await model.removeConnection(profile) } }
             }
-            Button("Delete Connection Only", role: .destructive) { Task { await model.removeConnection(profile) } }
             Button("Cancel", role: .cancel) {}
         } message: { profile in
             let count = model.downloads(from: profile).count
-            Text("\(count) \(count == 1 ? "file" : "files") downloaded from it \(count == 1 ? "is" : "are") on this device.")
+            if count > 0 {
+                Text("\(count) \(count == 1 ? "file" : "files") downloaded from it \(count == 1 ? "is" : "are") on this device.")
+            } else {
+                Text("This removes the saved connection, its reading history, search indexes and unsaved drafts. Files on the server are unchanged.")
+            }
         }
         .navigationSubtitle(model.demo ? "Demo workspace · sample files" : "")
         .navigationBarTitleDisplayMode(.inline)

@@ -2,7 +2,9 @@
 
 [Documentation](README.md) · [RemoteFiles](../README.md)
 
-Open **Quick Open** from the library or press **⌘P**. Space-separated fragments match a name or its parent folders in recent files, favourites, remembered listings and offline copies. These suggestions use local data. Enable **Show Hidden Files** to include hidden paths. Pasting an absolute path requires choosing a server and pressing **Open Path** before connecting.
+Open **Quick Open** from the library or press **⌘P**. Space-separated fragments match a name or its parent folders in recent files, favourites, remembered listings and offline copies. These suggestions use local data. Enable **Show Hidden Files** to include hidden paths. Use ↑ and ↓ to select a result, Return to open it and Escape to cancel. For an absolute path, Quick Open selects the active server, or the only saved server if there is just one. Check or choose the server, then press Return or **Open Path** to connect.
+
+Swipe left or touch and hold a favourite in the library to remove it, even if the server is unavailable. Saved connections also offer **Edit Connection** and **Delete Connection** on a left swipe.
 
 Folders list their contents with folders first. Use **Folder actions** to refresh, show hidden files, add a favourite, or choose how the folder is sorted. The title menu lists the folder's ancestors and copies its path. The search field filters this folder, searches names in its subfolders, or searches file contents. **Search Options** adds matching filters, PDF text and on-device OCR; **Saved Search Index** builds a local text snapshot for repeated searches.
 

@@ -19,6 +19,16 @@ enum EditorTextKind {
 /// SwiftUI is told only when the answer to "are there unsaved changes?" changes, so a keystroke costs
 /// what the text view charges for it and nothing more.
 @MainActor @Observable final class DocumentEditorSession {
+    struct Cursor: Equatable {
+        var line = 1, column = 1
+        func subtitle(format: TextFileFormat) -> String {
+            var text = "Line \(line) : Col \(column)"
+            if format.usesCarriageReturns { text += " · CRLF" }
+            if format.hasByteOrderMark { text += " · BOM" }
+            return text
+        }
+    }
+    var cursor = Cursor()
     let filename: String
     let kind: EditorTextKind
     /// The text as last saved, or as opened.
@@ -179,6 +189,19 @@ enum EditorTextKind {
     }
 }
 
+/// TextKit 2's `UITextView` overwrites `textContainer.size.width` to the viewport width during
+/// layout even when `widthTracksTextView` is false; keep unwrapped text on an unbounded width.
+private final class EditorTextContainer: NSTextContainer {
+    var wrapsLines = true
+    override var size: CGSize {
+        get { super.size }
+        set {
+            let width = wrapsLines ? newValue.width : 1_000_000
+            super.size = CGSize(width: width, height: newValue.height)
+        }
+    }
+}
+
 /// The text view an editor types into: TextKit 2, so only the lines on screen are laid out however long
 /// the file is, with the reader's source font and margins so that Edit doesn't move the text.
 final class EditorTextView: UITextView {
@@ -195,10 +218,28 @@ final class EditorTextView: UITextView {
     private(set) var indexedCharacters = 0
     private var indexTask: Task<Void, Never>?
     private var labels = [UILabel]()
+    let gutter = UIView()
+    private let separator = UIView()
+    private var cachedNumberFont: UIFont = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private var cachedDigitWidth: CGFloat = 8
+    private var gutterWidth: CGFloat = 0
+    private func refreshNumberFont() {
+        cachedNumberFont = UIFontMetrics(forTextStyle: .caption1).scaledFont(
+            for: .monospacedDigitSystemFont(ofSize: 12, weight: .regular),
+            maximumPointSize: 22, compatibleWith: traitCollection)
+        cachedDigitWidth = ("0" as NSString).size(withAttributes: [.font: cachedNumberFont]).width
+        for label in labels { label.font = cachedNumberFont }
+    }
+    private var numberGutterWidth: CGFloat {
+        let digits = max(4, String(starts.count).count)
+        return ceil(cachedDigitWidth * CGFloat(digits)) + 18
+    }
 
     func configure(numbers: Bool, wrap: Bool) {
         guard numbers != showLines || wrap != wraps else { return }
         showLines = numbers; wraps = wrap; lastWidth = -1
+        gutter.isHidden = !numbers
+        (textContainer as? EditorTextContainer)?.wrapsLines = wrap
         textContainer.widthTracksTextView = wrap
         textContainer.size = CGSize(width: wrap ? max(1, bounds.width) : 1_000_000, height: CGFloat.greatestFiniteMagnitude)
         alwaysBounceHorizontal = !wrap
@@ -213,11 +254,11 @@ final class EditorTextView: UITextView {
         unchangedPrefix = min(unchangedPrefix, range.location)
         unchangedSuffix = min(unchangedSuffix, length - NSMaxRange(range))
         indexTask?.cancel(); indexTask = nil
-        if showLines { indexLines() }
+        if showLines || session?.isDirty == false { indexLines() }
     }
     private func indexLines() {
         indexTask?.cancel(); indexTask = nil
-        guard showLines else { labels.forEach { $0.removeFromSuperview() }; labels = []; return }
+        if !showLines { labels.forEach { $0.removeFromSuperview() }; labels = [] }
         indexTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
             await self?.updateLines()
@@ -256,6 +297,8 @@ final class EditorTextView: UITextView {
     private func installLines(_ offsets: [Int], length: Int) {
         starts = offsets; indexedLength = length
         unchangedPrefix = length; unchangedSuffix = length
+        lastWidth = -1
+        updateCursor()
         setNeedsLayout()
     }
     func go(to line: Int) {
@@ -276,9 +319,51 @@ final class EditorTextView: UITextView {
         selectedRange = .init(location: start, length: 0)
         becomeFirstResponder(); scrollRangeToVisible(selectedRange)
     }
+    override func scrollRangeToVisible(_ range: NSRange) {
+        super.scrollRangeToVisible(range)
+        guard !wraps,
+              let start = position(from: beginningOfDocument, offset: min(range.location, textStorage.length)) else { return }
+        let rect = caretRect(for: start)
+        guard rect.minX.isFinite else { return }
+        let minOffsetX = -adjustedContentInset.left
+        let visibleLeft = bounds.minX + adjustedContentInset.left
+        if rect.minX < visibleLeft {
+            contentOffset.x = max(minOffsetX, rect.minX - adjustedContentInset.left - 8)
+        } else if rect.maxX > bounds.maxX {
+            let usageWidth = textLayoutManager.map {
+                ceil($0.usageBoundsForTextContainer.maxX + textContainerInset.left + textContainerInset.right)
+            } ?? 0
+            let fullWidth = max(contentSize.width, usageWidth)
+            if contentSize.width < fullWidth { contentSize.width = fullWidth }
+            let maxOffsetX = max(minOffsetX, fullWidth - bounds.width + adjustedContentInset.right)
+            contentOffset.x = min(maxOffsetX, rect.maxX - bounds.width + 8)
+        }
+    }
+    func updateCursor() {
+        guard let session, !session.isDirty, selectedRange.location <= textStorage.length else { return }
+        guard indexIsCurrent else {
+            if indexTask == nil { indexLines() }
+            return
+        }
+        let offset = selectedRange.location
+        var lo = 0, hi = starts.count
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if starts[mid] <= offset { lo = mid } else { hi = mid }
+        }
+        // Count composed characters only on the current line. TextKit offsets are UTF-16.
+        let prefix = textStorage.mutableString.substring(with: NSRange(location: starts[lo], length: offset - starts[lo]))
+        let cursor = DocumentEditorSession.Cursor(line: lo + 1, column: prefix.count + 1)
+        if session.cursor != cursor { session.cursor = cursor }
+    }
     private func positionNumbers() {
+        let width = gutterWidth
+        let x = wraps ? max(bounds.minX, 0) : bounds.minX
+        gutter.frame = CGRect(x: x, y: bounds.minY, width: width, height: bounds.height)
+        let pixel = 1 / max(1, traitCollection.displayScale)
+        separator.frame = CGRect(x: width - pixel, y: 0, width: pixel, height: bounds.height)
         labels.forEach { $0.isHidden = true }
-        guard showLines, !starts.isEmpty, let top = closestPosition(to: bounds.origin) else { return }
+        guard showLines, !starts.isEmpty, let top = closestPosition(to: CGPoint(x: bounds.minX + width + 8, y: bounds.minY)) else { return }
         let first = offset(from: beginningOfDocument, to: top)
         var lo = 0, hi = starts.count
         while lo < hi {
@@ -293,14 +378,15 @@ final class EditorTextView: UITextView {
             if rect.maxY < bounds.minY { continue }
             if used == labels.count {
                 let label = UILabel()
-                label.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+                label.font = cachedNumberFont
+                label.layer.zPosition = 2
                 label.textColor = .secondaryLabel; label.textAlignment = .right
                 label.isAccessibilityElement = false
                 addSubview(label); labels.append(label)
             }
             let label = labels[used]
             label.text = String(i + 1); label.isHidden = false
-            label.frame = CGRect(x: textContainerInset.left - 65, y: rect.minY, width: 56, height: rect.height)
+            label.frame = CGRect(x: x + 4, y: rect.minY, width: width - 12, height: rect.height)
             used += 1
         }
     }
@@ -311,12 +397,22 @@ final class EditorTextView: UITextView {
     init(session: DocumentEditorSession) {
         // The designated initialiser builds a TextKit 1 stack unless handed a TextKit 2 container.
         let content = NSTextContentStorage(), layout = NSTextLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        let container = EditorTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         container.widthTracksTextView = true
         layout.textContainer = container
         content.addTextLayoutManager(layout)
         super.init(frame: .zero, textContainer: container)
         self.session = session
+        gutter.isUserInteractionEnabled = false
+        gutter.isHidden = true; gutter.layer.zPosition = 1
+        gutter.backgroundColor = .systemBackground
+        separator.backgroundColor = .separator
+        gutter.addSubview(separator); addSubview(gutter)
+        refreshNumberFont()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: EditorTextView, _) in
+            view.refreshNumberFont()
+            view.lastWidth = -1; view.setNeedsLayout()
+        }
         backgroundColor = .systemBackground
         alwaysBounceVertical = true
         keyboardDismissMode = .interactive
@@ -350,16 +446,58 @@ final class EditorTextView: UITextView {
     }
     static var attributes: [NSAttributedString.Key: Any] { [.font: font, .foregroundColor: UIColor.label] }
 
+    /// TextKit 2's `UITextView` resets `contentSize.width` to the viewport width even when wrapping is
+    /// off; preserve the laid-out unwrapped width so horizontal scrolling stays reachable.
+    override var contentSize: CGSize {
+        get { super.contentSize }
+        set {
+            guard !wraps, let manager = textLayoutManager else {
+                super.contentSize = newValue
+                return
+            }
+            let needed = ceil(manager.usageBoundsForTextContainer.maxX + textContainerInset.left + textContainerInset.right)
+            super.contentSize = CGSize(width: max(newValue.width, needed), height: newValue.height)
+        }
+    }
+
     /// Text keeps a readable measure on a wide screen, and there is room to scroll the last line well
     /// clear of the keyboard and the bottom edge.
     override func layoutSubviews() {
+        var targetLeftContentInset: CGFloat?
+        let wasAtLeadingEdge = contentOffset.x <= -adjustedContentInset.left + 1
         if bounds.width != lastWidth {
             lastWidth = bounds.width
             let side = max(20, (bounds.width - Self.readableWidth) / 2)
-            let insets = UIEdgeInsets(top: 16, left: showLines ? max(70, side) : side, bottom: 120, right: side)
+            let leftContentInset: CGFloat
+            let leftTextInset: CGFloat
+            if showLines && !wraps {
+                // Keep the pinned gutter in contentInset.left so UIKit's caret tracking and Find
+                // scroll ranges clear of the opaque gutter rather than underneath it.
+                gutterWidth = numberGutterWidth
+                leftContentInset = gutterWidth
+                leftTextInset = 8
+            } else {
+                leftContentInset = 0
+                leftTextInset = showLines ? max(numberGutterWidth + 8, side) : side
+                gutterWidth = showLines ? leftTextInset - 8 : 0
+            }
+            targetLeftContentInset = leftContentInset
+            let rightTextInset: CGFloat = (showLines && !wraps) ? 20 : side
+            let insets = UIEdgeInsets(top: 16, left: leftTextInset, bottom: 120, right: rightTextInset)
             if textContainerInset != insets { textContainerInset = insets }
         }
         super.layoutSubviews()
+        if !wraps, let manager = textLayoutManager {
+            let needed = ceil(manager.usageBoundsForTextContainer.maxX + textContainerInset.left + textContainerInset.right)
+            if contentSize.width < needed { contentSize.width = needed }
+        }
+        // Update contentInset.left after super.layoutSubviews() and contentSize expansion,
+        // so UIScrollView does not clamp horizontal scroll against a stale viewport width.
+        if let leftContentInset = targetLeftContentInset, contentInset.left != leftContentInset {
+            contentInset.left = leftContentInset
+            horizontalScrollIndicatorInsets.left = leftContentInset
+            if wasAtLeadingEdge { contentOffset.x = -adjustedContentInset.left }
+        }
         if opening != nil { scheduleOpeningPosition() }
         if showLines { positionNumbers() }
     }
@@ -616,6 +754,10 @@ struct EditorTextArea: UIViewRepresentable {
             }
         }
         func detach() { highlighter?.cancel(); highlighter = nil }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            (textView as? EditorTextView)?.updateCursor()
+        }
 
         func textViewDidChange(_ textView: UITextView) {
             session.textChanged()
