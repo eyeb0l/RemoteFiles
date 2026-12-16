@@ -638,7 +638,7 @@ struct ReaderView: View {
                 try Task.checkCancellation()
                 guard isCurrent() else { return }
                 loadedAt = .now
-                model.connectionStates[profile.id] = "Connected"
+                model.markConnected(profile.id)
                 await model.recordRecent(profile: profile, entry: entry)
                 await applyInitialFragment()
                 if token == requestID { loading = false }
@@ -676,7 +676,7 @@ struct ReaderView: View {
                     textFormat = fresh.format; editRefusal = fresh.refusal
                     displayedVersion = version
                     model.cache(bytes, decodedAs: decoded, version: version, id: profile.id, path: entry.path)
-                    model.connectionStates[profile.id] = "Connected"
+                    model.markConnected(profile.id)
                     await model.recordRecent(profile: profile, entry: entry)
                 })
             guard published else { await restoreDiscardedPreparation(); return }

@@ -312,7 +312,7 @@ final class FolderBrowsingTests: XCTestCase {
         XCTAssertEqual(listings.filter { $0 == "/r" }.count, 2, "The search made its own request instead of sharing one")
     }
 
-    @MainActor func testSortChosenBeforeInitialListingIsSavedUnderItsCanonicalPath() throws {
+    @MainActor func testSortChosenBeforeInitialListingIsSavedUnderItsCanonicalPath() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -338,12 +338,13 @@ final class FolderBrowsingTests: XCTestCase {
         XCTAssertEqual(reopened.order, .kind, "The choice survives leaving the view and relaunching")
         sort.choose(.name, canonicalPath: canonical)
         sort.receiveListing(at: canonical)
+        await model.flushFolderSortOrders()
         XCTAssertTrue(model.folderSortOrders().isEmpty, "Choosing Name still removes the saved choice")
         XCTAssertNil(preferences.array(forKey: "folderSortOrders-v1"), "Remote folder paths are not kept in the preferences file")
     }
 
     /// Earlier versions kept sort choices, and so remote folder paths, in the preferences file.
-    @MainActor func testSortChoicesMoveFromPreferencesToAProtectedFileOutsideBackups() throws {
+    @MainActor func testSortChoicesMoveFromPreferencesToAProtectedFileOutsideBackups() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -352,6 +353,7 @@ final class FolderBrowsingTests: XCTestCase {
         preferences.set([[id.uuidString + "|/srv/reports", "size"], ["malformed"]], forKey: "folderSortOrders-v1")
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
         XCTAssertEqual(model.folderSortOrder(id, path: "/srv/reports"), .size, "An earlier choice is kept")
+        await model.flushFolderSortOrders()
         XCTAssertNil(preferences.array(forKey: "folderSortOrders-v1"), "And leaves the preferences file")
         let file = directory.appendingPathComponent("folder-sort-orders-v1.json")
         XCTAssertEqual(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
@@ -364,10 +366,49 @@ final class FolderBrowsingTests: XCTestCase {
         let second = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
         XCTAssertEqual(second.folderSortOrder(id, path: "/srv/other"), .kind, "Another window reads what this one saved")
         XCTAssertEqual(second.folderSortOrder(id, path: "/srv/reports"), .size)
+        second.setFolderSortOrder(.modified, id: id, path: "/srv/third")
+        XCTAssertEqual(model.folderSortOrder(id, path: "/srv/third"), .modified)
+        await model.flushFolderSortOrders()
         XCTAssertEqual(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true, "Set again after each write")
+        XCTAssertEqual(try JSONDecoder().decode([[String]].self, from: Data(contentsOf: file)), model.folderSortOrders())
+        // A changed file would be visible to a lookup that reopened it, or to a new per-window cache.
+        try Data("[]".utf8).write(to: file)
+        let alias = directory.appendingPathComponent(".", isDirectory: true)
+        let third = try AppModel(directory: alias, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
+        for window in [model, second, third] {
+            XCTAssertEqual(window.folderSortOrder(id, path: "/srv/other"), .kind)
+            XCTAssertEqual(window.folderSortOrder(id, path: "/srv/third"), .modified)
+        }
+        let isolated = try AppModel(directory: directory.appendingPathComponent("separate"), preferences: preferences)
+        XCTAssertEqual(isolated.folderSortOrder(id, path: "/srv/other"), .name)
     }
 
-    @MainActor func testSortAfterPartialListingPersistsAndCompleteListingKeepsTheLatestChoice() throws {
+    @MainActor func testUnreadableSortFileIsNotOverwrittenAndRecoversWhenReadable() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "FolderBrowsingTests-" + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { try? FileManager.default.removeItem(at: directory); preferences.removePersistentDomain(forName: suite) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let id = UUID()
+        let file = directory.appendingPathComponent("folder-sort-orders-v1.json")
+        let saved = [[id.uuidString + "|/srv/saved", "size"]]
+        try JSONEncoder().encode(saved).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
+
+        let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
+        XCTAssertEqual(model.folderSortOrder(id, path: "/srv/saved"), .name)
+        // A write while the existing file could not be read must not wipe the saved choices on disk.
+        model.setFolderSortOrder(.kind, id: id, path: "/srv/new")
+        await model.flushFolderSortOrders()
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        XCTAssertEqual(model.folderSortOrder(id, path: "/srv/saved"), .size, "Once readable, the store loads and recovers saved choices")
+        XCTAssertEqual(model.folderSortOrder(id, path: "/srv/new"), .name)
+        XCTAssertEqual(try JSONDecoder().decode([[String]].self, from: Data(contentsOf: file)), saved)
+    }
+
+    @MainActor func testSortAfterPartialListingPersistsAndCompleteListingKeepsTheLatestChoice() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -391,6 +432,7 @@ final class FolderBrowsingTests: XCTestCase {
         // A quiet refresh can update the accepted listing's canonical path. The binding
         // always supplies that current path, rather than retaining an older one.
         sort.choose(.kind, canonicalPath: "/Retargeted")
+        await model.flushFolderSortOrders()
         XCTAssertEqual(model.folderSortOrder(id, path: "/Retargeted"), .kind)
         XCTAssertEqual(model.folderSortOrder(id, path: path), .modified)
     }
@@ -441,7 +483,12 @@ final class FolderBrowsingTests: XCTestCase {
         XCTAssertEqual(model.folderSortOrder(other, path: "/Projects"), .name, "The least recently changed choice is dropped first")
         XCTAssertEqual(model.folderSortOrder(profile.id, path: "/f\(AppModel.folderSortLimit + 4)"), .modified)
 
+        await model.flushFolderSortOrders()
+        let file = directory.appendingPathComponent("folder-sort-orders-v1.json")
+        XCTAssertEqual(try JSONDecoder().decode([[String]].self, from: Data(contentsOf: file)), model.folderSortOrders())
         await model.removeConnection(profile)
+        await model.flushFolderSortOrders()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertTrue(model.folderSortOrders().isEmpty, "Deleting a connection forgets its folders")
 
         await model.setDemo(true)

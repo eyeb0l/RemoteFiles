@@ -18,7 +18,11 @@ public struct OfflinePin: Identifiable, Codable, Hashable, Sendable {
     var remoteModifiedAt: Date? = nil
 
     public func matches(_ profile: ConnectionProfile, path: String) -> Bool {
-        connectionID == profile.id && routeKey == Self.routeKey(profile) && self.path.utf8.elementsEqual(path.utf8)
+        matches(profile, routeKey: Self.routeKey(profile), path: path)
+    }
+
+    public func matches(_ profile: ConnectionProfile, routeKey: String, path: String) -> Bool {
+        connectionID == profile.id && self.routeKey == routeKey && self.path.utf8.elementsEqual(path.utf8)
     }
 
     /// Display names and setup tips do not change a route. Accounts, keys, roots and bastions do.

@@ -75,7 +75,7 @@ struct RemoteCertificateView: View {
                 try Task.checkCancellation()
                 guard isCurrent() else { return }
             }
-            model.connectionStates[profile.id] = "Connected"
+            model.markConnected(profile.id)
             await model.recordRecent(profile: profile, entry: entry)
         } catch is CancellationError {
         } catch RemoteFileError.tooLarge {

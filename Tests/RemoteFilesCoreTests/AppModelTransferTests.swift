@@ -1,5 +1,7 @@
 #if os(iOS)
 import XCTest
+import Observation
+import os
 import Foundation
 import SwiftUI
 import UIKit
@@ -133,12 +135,25 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
         .init(name: RemotePath.name(of: path), path: path, kind: .directory)
     }
+    private var heldProgress: DownloadProgressHandler?
+    func reportBytes() async { await heldProgress?(.init(receivedBytes: 3, totalBytes: 10)) }
+    func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
+                      progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        heldProgress = progress
+        defer { heldProgress = nil }
+        waiting.append(path)
+        while isHeld(path) { try await Task.sleep(for: .milliseconds(5)) }
+        try Data(repeating: 1, count: 10).write(to: destination)
+        return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: 10)
+    }
     func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         uploads.append((profile, request))
         let version = try await source.describe()
         await started(version, 0)
         if isHeld(request.name) {
+            heldProgress = progress
+            defer { heldProgress = nil }
             waiting.append(request.name)
             while isHeld(request.name) { try await Task.sleep(for: .milliseconds(5)) }
         }
@@ -165,6 +180,70 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         await model.persist()
         return model
     }
+    func testRepeatedConnectionSuccessAndServiceCachesDoNotInvalidateViews() async throws {
+        let model = try await makeModel(HostService())
+        model.markConnected(first.id)
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            XCTAssertEqual(model.connectionStates[first.id], "Connected")
+        } onChange: { changes.withLock { $0 += 1 } }
+        model.markConnected(first.id)
+        model.noteConnected(first.id)
+        XCTAssertEqual(changes.withLock { $0 }, 0)
+
+        let resources = model.resources, exporter = model.originalExporter
+        withObservationTracking {
+            XCTAssertTrue(model.resources === resources)
+            XCTAssertTrue(model.originalExporter === exporter)
+        } onChange: { XCTFail("Replacing a private service cache must not invalidate the reader") }
+        await model.disconnect()
+        XCTAssertEqual(changes.withLock { $0 }, 1, "A real connection transition still invalidates")
+        XCTAssertFalse(model.resources === resources)
+        XCTAssertFalse(model.originalExporter === exporter)
+    }
+
+    func testToolbarVisibilityObservesTransitionsButNotUploadOrDownloadBytes() async throws {
+        let service = HostService()
+        let model = try await makeModel(service)
+        let downloads = try XCTUnwrap(model.downloads), transfers = try XCTUnwrap(model.transfers)
+        func observeVisibility() -> OSAllocatedUnfairLock<Bool> {
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking {
+                XCTAssertTrue(TransferStatusButton.isShown(model, whenListed: true))
+                XCTAssertTrue(TransferStatusButton.isShown(model, whenListed: false))
+            } onChange: { changed.withLock { $0 = true } }
+            return changed
+        }
+        XCTAssertFalse(TransferStatusButton.isShown(model, whenListed: true))
+        await service.hold("/srv/in.txt")
+        try downloads.enqueue(profile: first, entry: .init(name: "in.txt", path: "/srv/in.txt", kind: .file, size: 10), service: service)
+        try await wait { await service.waiting.contains("/srv/in.txt") }
+        let downloading = observeVisibility()
+        await service.reportBytes()
+        XCTAssertEqual(downloads.items.first?.receivedBytes, 3)
+        XCTAssertFalse(downloading.withLock { $0 })
+        await service.release("/srv/in.txt")
+        try await wait { downloads.activeID == nil }
+        XCTAssertTrue(downloading.withLock { $0 })
+        XCTAssertFalse(TransferStatusButton.isShown(model, whenListed: true))
+
+        await service.hold("out.txt")
+        await model.enqueueUploads([try file("out.txt")], to: first, directory: "/srv")
+        try await wait { await service.waiting.contains("out.txt") }
+        let uploading = observeVisibility()
+        await service.reportBytes()
+        XCTAssertEqual(transfers.items.first?.sentBytes, 3)
+        XCTAssertFalse(uploading.withLock { $0 })
+        await transfers.interrupt(reason: "Stopped")
+        XCTAssertTrue(uploading.withLock { $0 })
+        XCTAssertTrue(TransferStatusButton.isShown(model, whenListed: false), "An unseen interruption needs attention")
+        model.transferProblemsSeen()
+        XCTAssertFalse(TransferStatusButton.isShown(model, whenListed: false))
+        XCTAssertTrue(TransferStatusButton.isShown(model, whenListed: true))
+        transfers.removeAll()
+        XCTAssertFalse(TransferStatusButton.isShown(model, whenListed: true))
+    }
+
     func testRemovingAnIndexInAnotherWindowClearsSavedContentsWithoutALiveWalk() async throws {
         let directory = libraryDirectory(), service = HostService(), profile = first
         let model = try await makeModel(service, directory: directory)
@@ -441,7 +520,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let window = try await makeModel(service, directory: directory)
         let beside = try await makeModel(service, directory: directory)
         XCTAssertTrue(window.transfers === beside.transfers)
-        window.enqueueUploads([try file("sent.txt")], to: first, directory: "/srv")
+        await window.enqueueUploads([try file("sent.txt")], to: first, directory: "/srv")
         try await wait { window.transfers?.items.allSatisfy { $0.state == .completed } == true }
         XCTAssertEqual(window.folderChangeCount(first.id, path: "/srv"), 1)
         XCTAssertEqual(beside.folderChangeCount(first.id, path: "/srv"), 1)
@@ -476,7 +555,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let kept = try file("kept.txt"), taken = try file("taken.txt")
         XCTAssertEqual(model.folderChangeCount(first.id, path: "/srv"), 0)
         // No answer for a taken name: that file is left out, and the rest are sent.
-        model.enqueueUploads([kept, taken], to: first, directory: "/srv", taken: ["taken.txt"], answer: nil)
+        await model.enqueueUploads([kept, taken], to: first, directory: "/srv", taken: ["taken.txt"], answer: nil)
         XCTAssertEqual(model.transfers?.items.map(\.filename), ["kept.txt"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: taken.path), "A copy that isn't sent isn't kept")
         try await wait { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
@@ -486,7 +565,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
 
         // An answer goes with the taken name only, and two files of one name are kept beside each other.
         let again = try file("taken.txt"), one = try file("same.txt"), two = try file("same.txt")
-        model.enqueueUploads([again, one, two], to: first, directory: "/srv", taken: ["taken.txt"], answer: .replace)
+        await model.enqueueUploads([again, one, two], to: first, directory: "/srv", taken: ["taken.txt"], answer: .replace)
         try await wait { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
         let conflicts = await service.uploads.suffix(3).map(\.request.conflict)
         XCTAssertEqual(conflicts, [.replace, .fail, .keepBoth])
@@ -496,7 +575,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         // Nothing is queued from the background, and what was offered is not kept.
         model.isForeground = false
         let late = try file("late.txt")
-        model.enqueueUploads([late], to: first, directory: "/srv")
+        await model.enqueueUploads([late], to: first, directory: "/srv")
         XCTAssertEqual(model.transfers?.items.count, 4)
         XCTAssertFalse(FileManager.default.fileExists(atPath: late.path))
     }
@@ -1096,7 +1175,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         coordinator.beginShortTime = { _, handler in MainActor.assumeIsolated { expired = handler; return system.held } }
         coordinator.endShortTime = { _ in MainActor.assumeIsolated { given = model.transfers?.items.map(\.state) } }
         await service.hold("slow.txt")
-        model.enqueueUploads([try file("slow.txt")], to: first, directory: "/srv")
+        await model.enqueueUploads([try file("slow.txt")], to: first, directory: "/srv")
         try await wait { await service.waiting == ["slow.txt"] }
         try await wait { model.transfers?.items.first?.state == .transferring }
         XCTAssertTrue(coordinator.canContinue, "A few bytes to send: the short time is held.")
@@ -1151,8 +1230,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let service = HostService()
         let model = try await makeModel(service)
         await service.hold("held.bin")
-        model.enqueueUploads([try file("held.bin")], to: first, directory: "/srv")
-        model.enqueueUploads([try file("other.bin")], to: second, directory: "/data")
+        await model.enqueueUploads([try file("held.bin")], to: first, directory: "/srv")
+        await model.enqueueUploads([try file("other.bin")], to: second, directory: "/data")
         try await wait { await service.waiting == ["held.bin"] }
 
         var edited = first; edited.host = "moved.invalid"

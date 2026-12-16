@@ -637,7 +637,13 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(folder.fileIDs.count, 5); XCTAssertEqual(owner.offlinePins.count, 5)
         XCTAssertTrue(owner.standaloneOfflinePins.isEmpty); XCTAssertNil(owner.folderPinProgress)
         XCTAssertEqual(second.offlineFolders, [folder]); XCTAssertEqual(second.offlinePins.count, 5)
+        let member = try XCTUnwrap(second.offlinePins.first)
+        XCTAssertEqual(second.offlineFolder(profile: profile, path: folder.path), folder)
+        XCTAssertEqual(second.offlineCopy(profile: profile, path: member.path), member)
+        XCTAssertNil(second.offlinePin(profile: profile, path: member.path), "A folder member is not a standalone pin")
         owner.metadata.connections[0].host = "changed.invalid"
+        XCTAssertNil(owner.offlineFolder(profile: owner.metadata.connections[0], path: folder.path))
+        XCTAssertNil(owner.offlineCopy(profile: owner.metadata.connections[0], path: member.path))
         owner.refreshOfflineFolder(folder)
         XCTAssertNotNil(owner.errorMessage); XCTAssertNil(owner.pinningName)
         await owner.removeConnection(owner.metadata.connections[0])
@@ -1472,7 +1478,9 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let deadline = ContinuousClock.now + .seconds(5)
         while model.pinningName != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         let pin = try XCTUnwrap(model.offlinePins.first)
+        XCTAssertEqual(model.offlinePin(profile: profile, path: pin.path), pin)
         profile.host = "another.invalid"; model.metadata.connections = [profile]
+        XCTAssertNil(model.offlinePin(profile: profile, path: pin.path))
         model.refreshOfflinePin(pin)
         XCTAssertNotNil(model.errorMessage); XCTAssertNil(model.pinningName)
         await model.removeConnection(profile)

@@ -195,14 +195,14 @@ struct TransferStatus: ToolbarContent {
 struct TransferStatusButton: View {
     let model: AppModel
     static func isShown(_ model: AppModel, whenListed: Bool) -> Bool {
-        if model.downloads?.items.contains(where: { $0.state == .queued || $0.state == .downloading }) == true { return true }
+        if model.downloads?.hasPendingDownloads == true { return true }
         guard let queue = model.transfers else { return false }
-        return queue.items.contains(where: \.isPending) || model.unseenTransferProblems(in: queue.items) > 0
-            || model.transferNotice != nil || (whenListed && !queue.items.isEmpty)
+        return queue.hasPendingTransfers || model.unseenTransferProblems > 0
+            || model.transferNotice != nil || (whenListed && queue.hasTransfers)
     }
     var body: some View {
         let pending = model.transfers?.items.filter(\.isPending) ?? []
-        let problems = model.unseenTransferProblems(in: model.transfers?.items ?? [])
+        let problems = model.unseenTransferProblems
         let finished = model.transferNotice
         let downloads = model.downloads?.items.filter { $0.state == .queued || $0.state == .downloading } ?? []
         Button { model.sheet = pending.isEmpty && !downloads.isEmpty ? .downloads : .transfers } label: {

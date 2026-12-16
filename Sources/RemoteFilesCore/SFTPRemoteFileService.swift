@@ -24,7 +24,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private var measurements = TransportMetrics()
     /// Managed transfers fail after this long without receiving file bytes.
     private var managedTransferIdle: Duration = .seconds(60)
-    /// How long a dedicated transfer may take to drain after its channel was asked to close
+    /// How long an operation may take to drain after its channel was asked to close
     /// before the connection's socket is closed too. See `performOnDedicatedChannel`.
     private var dedicatedCloseGrace: Duration = .seconds(5)
     /// How often a transfer reports its progress. Its start, first bytes and end always report.
@@ -1045,8 +1045,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// so an interrupted operation cannot leave a handle open on a reused channel.
     ///
     /// A deadline marks the channel closing before the timeout is reported, so no later operation
-    /// reuses it: the timed-out work holds the channel until the server confirms the close or TCP
-    /// drops, and the half-closed channel would fail the next request.
+    /// reuses it: the timed-out work holds the channel until the server confirms the close or the
+    /// close grace expires, and the half-closed channel would fail the next request.
     ///
     /// An operation that has what its caller needs can leave its handles closing in `DeferredCloses`
     /// rather than wait a round trip for the replies. The channel stays in use until they arrive, and
@@ -1058,10 +1058,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         do {
             // Outside the deadline: on a one-channel server this waits for a transfer, which may take a while.
             try await enterForeground(session)
-            return try await Self.detachedDeadline(seconds: timeoutSeconds, extending: progress, onTimeout: {
-                channel.close()
-                if !channel.hasClient { session.control.close() }
-            }) {
+            return try await Self.sharedDeadline(seconds: timeoutSeconds, extending: progress, grace: dedicatedCloseGrace,
+                closeChannel: { channel.close(); return channel.hasClient }, closeSession: { session.control.close() }) {
                 let shared: SharedSFTPChannel
                 do { shared = try await self.acquireSFTP(for: session, role: role) } catch {
                     await self.leaveForeground(session)
@@ -1076,7 +1074,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     if pending.isEmpty {
                         await self.release(shared, from: session, reusable: true, leaving: true)
                     } else {
-                        Task { await self.release(shared, from: session, reusable: await self.settle(pending, on: shared), leaving: true) }
+                        Task { await self.release(shared, from: session, reusable: await self.settle(pending, on: shared, session: session), leaving: true) }
                     }
                     return value
                 } catch {
@@ -1084,7 +1082,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     if pending.isEmpty {
                         await self.release(shared, from: session, reusable: false, leaving: true)
                     } else {
-                        Task { _ = await self.settle(pending, on: shared); await self.release(shared, from: session, reusable: false, leaving: true) }
+                        Task { _ = await self.settle(pending, on: shared, session: session); await self.release(shared, from: session, reusable: false, leaving: true) }
                     }
                     throw error
                 }
@@ -1134,8 +1132,24 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
-    private func settle(_ pending: [EventLoopFuture<Void>], on shared: SharedSFTPChannel) async -> Bool {
-        await DeferredCloses.succeeded(pending, within: .seconds(Int64(timeoutSeconds))) {
+    /// The caller can return before the request drains, including on cancellation. Only the
+    /// operation itself can disarm the fallback, never the caller leaving detachedDeadline.
+    nonisolated static func sharedDeadline<T: Sendable>(seconds: UInt64, extending progress: DeadlineExtension? = nil,
+        grace: Duration, closeChannel: @escaping @Sendable () -> Bool, closeSession: @escaping @Sendable () -> Void,
+        operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        let drained = LockedFlag()
+        return try await detachedDeadline(seconds: seconds, extending: progress, onTimeout: {
+            guard closeChannel() else { closeSession(); return }
+            drained.closeIfStalled(after: grace, closeSession)
+        }) {
+            defer { drained.set() }
+            return try await operation()
+        }
+    }
+
+    private func settle(_ pending: [EventLoopFuture<Void>], on shared: SharedSFTPChannel, session: LiveSession) async -> Bool {
+        await DeferredCloses.succeeded(pending, within: .seconds(Int64(timeoutSeconds)), grace: dedicatedCloseGrace,
+                                       closeSession: { session.control.close() }) {
             // Marked first, so that nothing reuses a channel being closed.
             shared.closing.set()
             shared.close()
@@ -1179,10 +1193,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let close: @Sendable () -> Void = {
             channel.close()
             guard channel.hasClient else { session.control.close(); return }
-            Task {
-                try? await Task.sleep(for: grace)
-                if !drained.isSet { session.control.close() }
-            }
+            drained.closeIfStalled(after: grace) { session.control.close() }
         }
         let work: @Sendable (TransferActivity) async throws -> T = { activity in
             defer { drained.set() }
@@ -1255,10 +1266,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let control = batch.control, drained = LockedFlag(), grace = dedicatedCloseGrace
         let close: @Sendable () -> Void = {
             control.close()
-            Task {
-                try? await Task.sleep(for: grace)
-                if !drained.isSet { session.control.close() }
-            }
+            drained.closeIfStalled(after: grace) { session.control.close() }
         }
         do {
             return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(), close: close) { activity in
@@ -2268,13 +2276,15 @@ final class DeferredCloses: @unchecked Sendable {
     }
     /// Whether every close succeeded. Replies can't be cancelled, so `onTimeout` must make them fail by
     /// closing what they are waiting on. Anything that outlasted `limit` counts as failed.
-    static func succeeded(_ futures: [EventLoopFuture<Void>], within limit: Duration,
-                          onTimeout: @escaping @Sendable () -> Void) async -> Bool {
-        let fired = LockedFlag()
+    static func succeeded(_ futures: [EventLoopFuture<Void>], within limit: Duration, grace: Duration,
+                          closeSession: @escaping @Sendable () -> Void, onTimeout: @escaping @Sendable () -> Void) async -> Bool {
+        let fired = LockedFlag(), drained = LockedFlag()
+        defer { drained.set() }
         let watchdog = Task {
             try await Task.sleep(for: limit)
             fired.set()
             onTimeout()
+            drained.closeIfStalled(after: grace, closeSession)
         }
         var succeeded = true
         for future in futures where (try? await future.get()) == nil { succeeded = false }
@@ -2679,6 +2689,14 @@ private final class LockedFlag: @unchecked Sendable {
     private var value = false
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
     func set() { lock.lock(); value = true; lock.unlock() }
+
+    /// A channel close needs a reply. Closing the underlying socket fails requests locally.
+    func closeIfStalled(after grace: Duration, _ closeSession: @escaping @Sendable () -> Void) {
+        Task {
+            try? await Task.sleep(for: grace)
+            if !isSet { closeSession() }
+        }
+    }
 }
 
 /// Grows a transfer's read window to cover what the connection delivers in a round trip, and half as

@@ -1779,6 +1779,9 @@ final class SFTPIntegrationTests: XCTestCase {
     /// `timedOut` within the listing's deadline, not hang or surface a transport error.
     func testStalledServerRepliesFailTheListingAsTimedOut() async throws {
         let (fixture, proxy, service, profile) = try await connectedThroughProxy(name: "Stalled replies")
+        await service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(1))
+        let before = await service.metrics()
+        XCTAssertTrue(proxy.hasConnectedClient)
         proxy.stallReplies()
         let started = ContinuousClock.now
         do {
@@ -1790,6 +1793,14 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(elapsed, .seconds(9), "Only the deadline ends a listing that is still waiting")
         XCTAssertLessThan(elapsed, .seconds(20), "The deadline must end the listing rather than wait for the server")
         XCTAssertGreaterThan(proxy.heldReplyBytes, 0, "The server answered the listing, but its replies were held")
+        let deadline = ContinuousClock.now + .seconds(4)
+        while proxy.hasConnectedClient, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(proxy.hasConnectedClient, "The shared channel never answered CLOSE, so its socket must close locally")
+        proxy.resumeReplies()
+        let retry = try await service.listDirectory(profile: profile, path: fixture.files + "/docs")
+        XCTAssertTrue(retry.entries.contains { $0.name == "source.md" })
+        let after = await service.metrics()
+        XCTAssertEqual(after.connections, before.connections + 1, "Retry must replace the dead SSH session")
     }
 
     /// A deadline asks the shared SFTP channel to close, but the timed-out work holds it until the
@@ -1816,6 +1827,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// A cancelled caller returns before the deadline; the deadline must still retire the channel.
     func testAbandonedOperationsDeadlineRetiresTheSharedChannel() async throws {
         let (fixture, proxy, service, profile) = try await connectedThroughProxy(name: "Abandoned deadline")
+        await service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(15))
         let before = await service.metrics()
         proxy.stallReplies()
         let abandoned = Task { try await service.listDirectory(profile: profile, path: fixture.files + "/empty") }
@@ -2109,6 +2121,43 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(metrics.sftpChannels, 1, "No close failed, so the first channel stayed in use")
     }
 
+    func testSilentSharedChannelAndDeferredCloseForceSocketTeardownAfterGrace() async throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        addTeardownBlock { try? await group.shutdownGracefully() }
+        let loop = group.next()
+        for deferred in [false, true] {
+            let reply = loop.makePromise(of: Void.self)
+            let channel = LockedCount(), socket = LockedCount()
+            let grace = Duration.milliseconds(100)
+            let started = ContinuousClock.now
+            let closeSocket: @Sendable () -> Void = {
+                XCTAssertEqual(channel.value, 1)
+                socket.increment()
+                reply.fail(ChannelError.ioOnClosedChannel)
+            }
+            // A missing fallback must fail the test rather than leave it waiting for TCP.
+            let watchdog = loop.scheduleTask(in: .seconds(3)) { reply.fail(ChannelError.ioOnClosedChannel) }
+            defer { watchdog.cancel() }
+            if deferred {
+                let ok = await DeferredCloses.succeeded([reply.futureResult], within: .zero, grace: grace,
+                                                        closeSession: closeSocket) { channel.increment() }
+                XCTAssertFalse(ok)
+            } else {
+                do {
+                    try await SFTPRemoteFileService.sharedDeadline(seconds: 0, grace: grace,
+                        closeChannel: { channel.increment(); return true }, closeSession: closeSocket) {
+                        try await reply.futureResult.get()
+                    }
+                    XCTFail("Expected the shared request to time out")
+                } catch RemoteFileError.timedOut {}
+                XCTAssertEqual(channel.value, 1, "The open channel is retired before Retry")
+                _ = try? await reply.futureResult.get()
+            }
+            XCTAssertGreaterThanOrEqual(ContinuousClock.now - started, grace)
+            XCTAssertEqual(socket.value, 1, "An unanswered channel close must retire the SSH session")
+        }
+    }
+
     /// A channel stays reusable only if every deferred close succeeded, within a deadline.
     func testDeferredClosesSucceedOnlyIfAllOfThemDidInTime() async throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -2117,7 +2166,7 @@ final class SFTPIntegrationTests: XCTestCase {
         struct Refused: Error {}
         let unexpected: @Sendable () -> Void = { XCTFail("Nothing was left unanswered") }
         let empty = DeferredCloses()
-        let none = await DeferredCloses.succeeded(empty.take(), within: .seconds(60), onTimeout: unexpected)
+        let none = await DeferredCloses.succeeded(empty.take(), within: .seconds(60), grace: .seconds(1), closeSession: unexpected, onTimeout: unexpected)
         XCTAssertTrue(none)
         let closes = DeferredCloses()
         closes.add(loop.makeSucceededFuture(()))
@@ -2125,15 +2174,15 @@ final class SFTPIntegrationTests: XCTestCase {
         let mixed = closes.take()
         XCTAssertEqual(mixed.count, 2)
         XCTAssertTrue(closes.take().isEmpty, "Taken once")
-        let failed = await DeferredCloses.succeeded(mixed, within: .seconds(60), onTimeout: unexpected)
+        let failed = await DeferredCloses.succeeded(mixed, within: .seconds(60), grace: .seconds(1), closeSession: unexpected, onTimeout: unexpected)
         XCTAssertFalse(failed)
-        let succeeded = await DeferredCloses.succeeded([loop.makeSucceededFuture(()), loop.makeSucceededFuture(())], within: .seconds(60), onTimeout: unexpected)
+        let succeeded = await DeferredCloses.succeeded([loop.makeSucceededFuture(()), loop.makeSucceededFuture(())], within: .seconds(60), grace: .seconds(1), closeSession: unexpected, onTimeout: unexpected)
         XCTAssertTrue(succeeded)
 
         // A close the server never answers: closing the channel is what ends the wait.
         let unanswered = loop.makePromise(of: Void.self)
         let closed = LockedCount()
-        let timedOut = await DeferredCloses.succeeded([unanswered.futureResult], within: .milliseconds(50)) {
+        let timedOut = await DeferredCloses.succeeded([unanswered.futureResult], within: .milliseconds(50), grace: .milliseconds(50), closeSession: unexpected) {
             closed.increment()
             unanswered.fail(Refused())
         }
@@ -2143,7 +2192,7 @@ final class SFTPIntegrationTests: XCTestCase {
         // An answer after the channel was closed doesn't make it reusable again.
         let late = loop.makePromise(of: Void.self)
         let lateClosed = LockedCount()
-        let lateResult = await DeferredCloses.succeeded([late.futureResult], within: .milliseconds(50)) {
+        let lateResult = await DeferredCloses.succeeded([late.futureResult], within: .milliseconds(50), grace: .milliseconds(50), closeSession: unexpected) {
             lateClosed.increment()
             late.succeed(())
         }
@@ -2843,6 +2892,7 @@ private final class ReplyStallingProxy: @unchecked Sendable {
     private var replies: [Relay] = []
     var port: Int { lock.withLock { listener?.localAddress?.port ?? 0 } }
     var heldReplyBytes: Int { lock.withLock { held } }
+    var hasConnectedClient: Bool { lock.withLock { connections.contains(where: \.isActive) } }
 
     static func start(target: Int) async throws -> ReplyStallingProxy {
         let proxy = ReplyStallingProxy()

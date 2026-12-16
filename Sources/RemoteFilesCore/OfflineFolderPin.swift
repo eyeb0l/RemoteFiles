@@ -43,7 +43,11 @@ public struct OfflineFolderPin: Identifiable, Codable, Hashable, Sendable {
     }
 
     public func matches(_ profile: ConnectionProfile, path: String) -> Bool {
-        connectionID == profile.id && routeKey == OfflinePin.routeKey(profile) && self.path.utf8.elementsEqual(path.utf8)
+        matches(profile, routeKey: OfflinePin.routeKey(profile), path: path)
+    }
+
+    public func matches(_ profile: ConnectionProfile, routeKey: String, path: String) -> Bool {
+        connectionID == profile.id && self.routeKey == routeKey && self.path.utf8.elementsEqual(path.utf8)
     }
 }
 

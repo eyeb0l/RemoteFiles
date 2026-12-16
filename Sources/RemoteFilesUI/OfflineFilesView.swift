@@ -674,7 +674,8 @@ struct OfflineReaderView: View {
                                                                   connectionID: local.pin.connectionID, path: local.pin.path)
                 try Task.checkCancellation()
                 guard requestID == token else { return }
-                guard let document = PDFDocument(url: local.url), document.pageCount > 0 else { throw OfflineFileError.damaged }
+                guard let document = try await PDFLoader.load(local.url) else { throw OfflineFileError.damaged }
+                guard requestID == token else { return }
                 let restoration = RemoteMediaView.pdfRestoration(openingPage: nil, saved: restorable ? readingPosition.pdfAnchor : nil,
                                                                  pageCount: document.pageCount)
                 pdfRestoration = restoration; pdfPage = restoration?.ordinal ?? 0
