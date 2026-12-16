@@ -9,6 +9,20 @@ final class EditorDraftStoreTests: XCTestCase {
     }
     override func tearDown() { try? FileManager.default.removeItem(at: directory) }
 
+    func testWindowsUseOneDraftStoreAcrossDirectoryCreationAndMoves() async throws {
+        let first = EditorDraftStore.shared(directory: directory)
+        let id = UUID()
+        try await first.keep(.init(connectionID: id, path: "/old", text: "keep this", baseVersion: nil))
+        let second = EditorDraftStore.shared(directory: directory.appendingPathComponent("."))
+        XCTAssertTrue(first === second)
+        XCTAssertFalse(first === EditorDraftStore.shared(directory: directory.appendingPathComponent("Demo")))
+        await second.follow(connectionID: id, gone: [], moved: [("/old", "/new")])
+        let old = await first.draft(connectionID: id, path: "/old")
+        let moved = await first.draft(connectionID: id, path: "/new")
+        XCTAssertNil(old)
+        XCTAssertEqual(moved?.text, "keep this")
+    }
+
     func testADraftIsKeptForItsFileAndGoesWhenRemoved() async throws {
         let store = EditorDraftStore(directory: directory), id = UUID()
         let version = RemoteFileVersion(size: 12, modifiedAt: Date(timeIntervalSince1970: 1_700_000_000))

@@ -14,6 +14,8 @@ a file you open, a position on the network), what they gain, and steps or a file
 RemoteFiles is an SFTP browser whose browsing is read-only and whose writes are each asked for. These are the properties to hold it to:
 
 - It connects only to a host whose key you have accepted, and tells you when that key changes.
+- A connection reset can leave a previously loaded document visible or allow a fresh cached media preview. A failed host-key, key-exchange, identity, authentication or path-boundary check never permits that fallback.
+- Windows using the same library share unlocked keys. The last window to enter the background clears every unlocked key and invalidates pending unlocks.
 - Private keys stay in the Keychain on the device, and are not shown, copied or indexed when
   they appear in a file.
 - Browsing, reading, searching and downloading never write to the server. The app writes only when asked: an upload or a copy between servers; a rename, a move, a deletion or a saved edit; and installing a public key, which asks first.

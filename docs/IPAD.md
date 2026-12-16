@@ -16,7 +16,7 @@ A window too narrow for three columns, such as an unfolded iPhone Duo, slides th
 
 A compact width or height, such as a folded iPhone Duo or a landscape iPhone, uses the existing stack navigation. The layout follows size classes, not the device idiom. Both layouts use the same route state, so the current folder and file stay put when the window changes size or the device folds or unfolds.
 
-Editing or deleting the visible connection clears its selected routes so old-server content is not shown under changed settings. Disconnect closes that server; when it was the only one connected, all columns return to their initial state ([several servers at once](#several-servers-at-once)). Backgrounding retains location while closing connections and clearing unlocked keys; an edit leaves the keys other connections use unlocked. Demo uses the same workspace without contacting a server.
+Editing or deleting the visible connection clears its selected routes so old-server content is not shown under changed settings. Disconnect closes that server; when it was the only one connected, all columns return to their initial state ([several servers at once](#several-servers-at-once)). Backgrounding retains the window's location and closes its browsing connections. An edit leaves the keys other connections use unlocked. Demo uses the same workspace without contacting a server.
 
 Thirteen journeys are written for the iPhone and fail on an iPad ([which, and why](AUTOMATED_ACCEPTANCE.md#ui-journeys-on-an-ipad)). Simulator results do not establish physical iPad, iPhone Duo or Stage Manager behavior. On a physical iPad the workspace, rotation, Stage Manager, Split View and two windows passed by hand ([18 November iPad session](REAL_SERVER_ACCEPTANCE.md#18-november-2026-ipad-session)); an iPhone Duo has not been tested.
 
@@ -26,11 +26,11 @@ Opening a second server leaves the first connected. Each server has its own SSH 
 
 Each server also keeps its place. Choosing another connection in the library parks the folder, the folders you came through and the file you had open; choosing the first connection again returns to them. Choosing the connection that is already on screen goes to its starting folder, and a favourite or a recent file always goes where it says. A server's place is forgotten when it is disconnected, edited or removed, and when you enter or leave Demo. The stack on iPhone keeps the connections open in the same way, though going Home there leaves a server's folders as it always did.
 
-**Disconnect**, in a connection's menu in the library or in a folder's or document's actions, closes that server and leaves the others connected and where they were; its key locks unless another connected server or a transfer under way uses it. With no other server connected it is Disconnect as before: every session closes, queued transfers stop and unlocked keys lock. **Disconnect All**, offered in the library while more than one server is connected, does that at once.
+**Disconnect**, in a connection's menu in the library or in a folder's or document's actions, closes that server and leaves the others connected and where they were; its key locks unless another connected server or a transfer under way uses it. When the window has no other server connected, its sessions close, queued transfers stop and keys unused by other foreground windows lock. **Disconnect All**, offered in the library while more than one server is connected, does that at once.
 
 Adding a connection leaves the servers already connected as they are. Editing or removing one, or forgetting a host key, still ends every server's session, as it did when there was only one: the server on screen reconnects, and the others when chosen.
 
-A window keeps at most six servers connected. Opening a seventh closes the one used longest ago, which reconnects when it is next opened; a server an offline save is reading from is never the one closed. Going to the background closes every connection, as before, and returning reconnects the server on screen; the others reconnect when chosen, each still where it was.
+A window keeps at most six servers connected. Opening a seventh closes the one used longest ago, which reconnects when it is next opened; a server an offline save is reading from is never the one closed. Going to the background closes that window's browsing connections. Returning reconnects the server on screen. The others reconnect when chosen, each still where it was.
 
 Connections are per window, so two windows on one server use two connections. [Uploads and copies between servers](TRANSFERS.md) and downloads use connections of their own.
 
@@ -39,6 +39,8 @@ On an iPad Pro 11-inch (M5) Simulator (iOS 27.2), two connections to a loopback 
 ## Several windows
 
 Each window browses on its own connections and has its own folder, reader and search. They share one library: a connection, key, favourite or recent added, changed or removed in one window appears in the others, and no window saves an older copy of the library over a newer one. Trusted host keys and reading history are shared the same way, so a host whose trust is reset in one window must be accepted again in every window. A connection edited or removed in one window closes its folders and readers in the others, as it does where it was edited. Downloads, offline files and saved search indexes were already shared. Editing or removing a connection, or forgetting a host key, interrupts only the downloads it affects, in every window; entering Demo in one window leaves the others' downloads running ([Downloads](DOWNLOADS.md#background-behavior)).
+
+Windows on the same library share editor drafts and unlocked SSH keys. Demo drafts stay separate. When a window disconnects or goes into the background, keys in use by another foreground window stay unlocked. The last window to enter the background locks them all. If saving a library change fails, the window shows the last saved library and reports the error.
 
 ## Keyboard shortcuts
 

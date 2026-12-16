@@ -94,6 +94,8 @@ public final class TransferManager {
     /// A window renamed, moved or deleted something in `directory`, or saved an edit there.
     public func noteChange(on connection: UUID, in directory: String) { arrivals[connection.uuidString + "|" + directory, default: 0] += 1 }
     public var didChange: (() -> Void)?
+    /// App windows coordinate locking across the library when a shared queue stops.
+    @ObservationIgnored package var hasForegroundWindow: () -> Bool = { false }
     private let directory: URL
     private var worker: Task<Void, Never>?
     private struct JobContext {
@@ -408,7 +410,7 @@ public final class TransferManager {
                 batches[key] = nil
                 await (transport as? any BatchedUploading)?.endSnapshotBatch(batch)
             }
-            await Self.close(transport, lockingKeys: !isForeground || stopped)
+            await Self.close(transport, lockingKeys: (!isForeground || stopped) && !hasForegroundWindow())
         }
         // Asked to go while it still had the slot. Here, and not as its transfer ends, so that one asked to go
         // while its connection closes goes too, and the asking is never left for the transfer after it.
@@ -456,7 +458,7 @@ public final class TransferManager {
         // Retire only the contexts present at interruption, before yielding.
         contexts.removeAll()
         return Task {
-            await (service as? any RemoteFileService)?.disconnect()
+            if let service { await Self.close(service, lockingKeys: !hasForegroundWindow()) }
             await activeWorker?.value
         }
     }

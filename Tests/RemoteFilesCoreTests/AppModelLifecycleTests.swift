@@ -231,6 +231,47 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertNil(model.errorMessage)
     }
 
+    func testConnectionEditorShowsFieldSpecificGuidanceAndFlagsHiddenErrors() throws {
+        let key = IdentityMetadata(name: "Key", publicKey: "fixture", fingerprint: "fixture",
+                                   requiresPassphrase: true, keychainReference: "fixture")
+        for host in ["files.local", "192.0.2.1", "2001:db8::1", "fe80::1%en0", " ssh.example. "] {
+            XCTAssertNil(ConnectionEditor.hostProblem(host), host)
+        }
+        for (host, advice) in [("https://files", "scheme"), ("ssh://files", "scheme"), ("user@files", "username"),
+                               ("[::1]", "brackets"), ("[2001:db8::1]:22", "brackets"),
+                               ("files:22", "port"), ("files here", "spaces"), ("files/path", "hostname"),
+                               ("files?", "hostname"), ("", "hostname"), ("bad\0host", "hostname")] {
+            for jump in [false, true] {
+                let hint = try XCTUnwrap(ConnectionEditor.hostProblem(host, jump: jump))
+                XCTAssertTrue(hint.contains(advice), hint)
+                XCTAssertTrue(hint.contains("IP address"), hint)
+            }
+        }
+        func check(port: String, jump: Bool, identity: UUID?, name: String = "Files", host: String = "files.invalid",
+                   username: String = "reader") -> [ConnectionEditor.Field: String] {
+            ConnectionEditor.problems(name: name, host: host, username: username, identityID: identity, port: port,
+                                      useJumpHost: jump, jumpHost: host, jumpUsername: username, jumpIdentityID: identity,
+                                      jumpPort: port, identities: [key])
+        }
+        for port in ["1", "22", "65535"] {
+            XCTAssertTrue(check(port: port, jump: true, identity: key.id).isEmpty)
+        }
+        for port in ["", "x", "-1", "0", "65536", "22.5"] {
+            let problems = check(port: port, jump: true, identity: key.id)
+            XCTAssertEqual(Set(problems.keys), [.port, .jumpPort])
+            XCTAssertNotNil(ConnectionEditor.advancedProblem(problems, expanded: false))
+            XCTAssertNil(ConnectionEditor.advancedProblem(problems, expanded: true))
+        }
+        for missing in [nil, UUID()] {
+            let all = check(port: "22", jump: true, identity: missing, name: " ", host: "ssh://bad", username: " ")
+            XCTAssertEqual(Set(all.keys), [.name, .host, .username, .identity, .jumpHost, .jumpUsername, .jumpIdentity])
+            XCTAssertNotNil(ConnectionEditor.advancedProblem(all, expanded: false))
+            let direct = check(port: "22", jump: false, identity: missing)
+            XCTAssertEqual(Set(direct.keys), [.identity])
+            XCTAssertNil(ConnectionEditor.advancedProblem(direct, expanded: false))
+        }
+    }
+
     func testConnectionEditorRequiresBothKeysAndOnlyTheCurrentSaveCanFail() async throws {
         let library = try await keyedLibrary()
         let model = library.model, profile = library.x
@@ -251,6 +292,30 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertTrue(saved)
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.profile(profile.id)?.name, edit.name)
+    }
+
+    func testFailedLibraryChangeRestoresLatestSavedRevisionAndSubsequentSaves() async throws {
+        let library = try await keyedLibrary()
+        let stale = try AppModel(directory: library.directory)
+        // Never loaded, so this writer has not observed the other window's save.
+        await library.model.favourite(profile: library.x, path: "/saved")
+        let saved = await stale.metadataStore.current()
+        let url = library.directory.appendingPathComponent("library-v1.json")
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        await stale.favourite(profile: library.y, path: "/failed")
+        XCTAssertNotNil(stale.errorMessage)
+        XCTAssertEqual(stale.metadata, saved.metadata)
+        await library.model.removeFavourite(try XCTUnwrap(saved.metadata.favourites.first))
+        XCTAssertNotNil(library.model.errorMessage)
+        XCTAssertEqual(library.model.metadata, saved.metadata, "Even an equal revision replaces the failed edit")
+        try FileManager.default.removeItem(at: url)
+        await stale.favourite(profile: library.y, path: "/later")
+        let latest = await stale.metadataStore.current()
+        XCTAssertEqual(latest.revision, saved.revision + 1)
+        XCTAssertEqual(stale.metadata, latest.metadata)
+        XCTAssertEqual(stale.metadata.favourites.map(\.path), ["/saved", "/later"])
+        try await waitForOfflineState { library.model.metadata == latest.metadata }
     }
 
     func testFailedRouteSaveKeepsTheOldConnectionAndItsDraft() async throws {
@@ -339,7 +404,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let first = try await model.loadMediaResource(for: "a.mp4", in: location)
         defer { try? FileManager.default.removeItem(at: first.file) }
         for securityError in [HostTrustError.invalidStore as Error, IdentityError.missingSecret,
-                              RemoteFileError.authenticationFailed] {
+                              RemoteFileError.securityFailure("Key exchange failed"), RemoteFileError.authenticationFailed] {
             model.handle(securityError, profile: profile)
             XCTAssertNotNil(model.mediaSecurityFailure(profile.id))
             await service.fail(RemoteFileError.timedOut)
@@ -1701,6 +1766,172 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         try await waitForOfflineState { second.metadata.connections == [later] && second.metadata.favourites.map(\.path) == ["/later"] }
         onDisk = try await saved()
         XCTAssertEqual(second.metadata, onDisk)
+    }
+
+    func testWindowsShareOnlyTheirLibrarysStoresAndReleaseModels() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = try AppModel(directory: directory)
+        await first.load()
+        weak var released: AppModel?
+        do {
+            let second = try AppModel(directory: directory)
+            released = second
+            await second.load()
+            let separate = try AppModel(directory: directory.appendingPathComponent("Other"))
+            let injected = try AppModel(directory: directory, identities: EncryptedKeyFixture.makeStore())
+            XCTAssertTrue(first.identities === second.identities)
+            XCTAssertFalse(first.identities === separate.identities)
+            XCTAssertFalse(first.identities === injected.identities)
+            let real = try XCTUnwrap(first.editorDrafts)
+            XCTAssertTrue(real === second.editorDrafts)
+            XCTAssertFalse(real === separate.editorDrafts)
+            await first.setDemo(true)
+            await second.setDemo(true)
+            XCTAssertTrue(first.editorDrafts === second.editorDrafts)
+            XCTAssertFalse(first.editorDrafts === real)
+        }
+        try await waitForOfflineState { released == nil }
+        XCTAssertNil(released)
+    }
+
+    func testBackgroundKeepsOnlyOtherForegroundWindowsActiveKeysAndLastWindowLocksAll() async throws {
+        let library = try await keyedLibrary()
+        let other = try AppModel(directory: library.directory, identities: library.store)
+        await other.load()
+        other.markConnected(library.x.id)
+        library.model.markConnected(library.y.id)
+        await library.model.background()
+        try await assertUnlocked([library.xKey, library.jumpKey], in: other.identities, "Other window is still browsing X")
+        try await assertLocked([library.yKey], in: other.identities, "Only the background window used Y")
+        await other.background()
+        try await assertLocked(library.all, in: library.store, "Last foreground window left")
+    }
+
+    func testDiscardingLastForegroundWindowLocksKeysStillHeldByBackgroundModel() async throws {
+        let library = try await keyedLibrary()
+        var other: AppModel? = try AppModel(directory: library.directory, identities: library.store)
+        await other?.load()
+        other?.markConnected(library.x.id)
+        await library.model.background()
+        try await assertUnlocked([library.xKey], in: library.store, "One foreground window")
+        weak var released = other
+        other = nil
+        try await waitForOfflineState { released == nil }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while try await EncryptedKeyFixture.isUnlocked(library.xKey, in: library.store), ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        try await assertLocked(library.all, in: library.store, "Only a background model remains")
+    }
+
+    func testDisconnectAndCancelledUnlockKeepOtherWindowsActiveKeysOnly() async throws {
+        let library = try await keyedLibrary()
+        let other = try AppModel(directory: library.directory, identities: library.store)
+        await other.load()
+        other.markConnected(library.x.id)
+        library.model.markConnected(library.x.id)
+        library.model.markConnected(library.y.id)
+        await library.model.disconnect(library.x)
+        await library.model.cancelUnlock(library.jumpKey)
+        try await assertUnlocked(library.all, in: other.identities, "X in the other window, Y here")
+        await library.model.disconnectAndGoHome()
+        try await assertUnlocked([library.xKey, library.jumpKey], in: other.identities, "Disconnect All leaves X open elsewhere")
+        try await assertLocked([library.yKey], in: other.identities, "Disconnected Y")
+        other.handle(RemoteFileError.connectionEnded, profile: library.x)
+        await library.model.disconnectAndGoHome()
+        try await assertLocked(library.all, in: other.identities, "No remaining active session")
+    }
+
+    func testWindowCreatedInBackgroundNeverCountsAsForegroundForKeyLocking() async throws {
+        let store = EncryptedKeyFixture.makeStore()
+        let service = KeyedDownloadService(identities: store)
+        let library = try await keyedLibrary(fileService: service, store: store)
+        let backgroundScene = try AppModel(directory: library.directory, fileService: service, identities: store, initiallyForeground: false)
+        await backgroundScene.load()
+        XCTAssertFalse(backgroundScene.isForeground)
+        XCTAssertTrue(backgroundScene.downloads?.isForeground == true, "The foreground window is still active")
+        await service.hold("/bg-held.bin")
+        library.model.enqueueDownload(profile: library.y, entry: file("bg-held.bin"))
+        try await waitUntil("Active download") { library.model.downloads?.items.first?.state == .downloading }
+        await library.model.background()
+        XCTAssertFalse(backgroundScene.downloads?.isForeground == true, "No foreground window remains")
+        try await assertLocked(library.all, in: store, "Background-created window must not keep queued download keys unlocked")
+    }
+
+    func testScenePhaseRelayReconcilesPhasesThatArrivedBeforeModelLoaded() async throws {
+        // Case 1: scene starts inactive, becomes active while model is still nil -> attach activates it.
+        let library1 = try await keyedLibrary()
+        let relay1 = ScenePhaseRelay()
+        relay1.changed(to: .inactive, model: nil)
+        let startedInactive = try AppModel(directory: library1.directory, identities: library1.store,
+                                           initiallyForeground: (relay1.latestPhase ?? .inactive) == .active)
+        await startedInactive.load()
+        XCTAssertFalse(startedInactive.isForeground)
+        relay1.changed(to: .active, model: nil)
+        _ = relay1.attach(startedInactive, fallbackPhase: .inactive)
+        XCTAssertTrue(startedInactive.isForeground, "Active phase recorded before load finished must activate the model")
+        XCTAssertTrue(startedInactive.downloads?.isForeground == true)
+        await startedInactive.background()
+        await library1.model.background()
+
+        // Case 2: scene starts active, goes to background while model is still nil -> attach backgrounds it and locks keys.
+        let library2 = try await keyedLibrary()
+        let relay2 = ScenePhaseRelay()
+        relay2.changed(to: .active, model: nil)
+        let startedActive = try AppModel(directory: library2.directory, identities: library2.store,
+                                         initiallyForeground: (relay2.latestPhase ?? .active) == .active)
+        await startedActive.load()
+        XCTAssertTrue(startedActive.isForeground)
+        relay2.changed(to: .background, model: nil)
+        let bgTask = relay2.attach(startedActive, fallbackPhase: .active)
+        XCTAssertFalse(startedActive.isForeground, "Background phase recorded before load finished must clear isForeground at once")
+        await bgTask?.value
+        await library2.model.background()
+        XCTAssertFalse(startedActive.downloads?.isForeground == true)
+        try await assertLocked(library2.all, in: library2.store, "Deferred background phase must not leave keys unlocked")
+    }
+
+    func testCancelUnlockSparesIdentityWhileAnotherForegroundWindowPresentsItsUnlockSheet() async throws {
+        let library = try await keyedLibrary()
+        let other = try AppModel(directory: library.directory, identities: library.store)
+        await other.load()
+        // Window 2 has X marked Disconnected while its unlock sheet is showing.
+        other.handle(RemoteFileError.connectionEnded, profile: library.x)
+        other.sheet = .unlock(library.xKey)
+        await library.model.cancelUnlock(library.xKey)
+        try await assertUnlocked([library.xKey], in: library.store, "Other window is presenting unlock sheet for X")
+        other.sheet = nil
+        await library.model.cancelUnlock(library.xKey)
+        try await assertLocked([library.xKey], in: library.store, "No window is unlocking or using X now")
+    }
+
+    func testDisconnectAllDrainingDownloadCannotLockAnotherWindowsKeys() async throws {
+        let store = EncryptedKeyFixture.makeStore()
+        let service = KeyedDownloadService(identities: store)
+        let library = try await keyedLibrary(fileService: service, store: store)
+        let other = try AppModel(directory: library.directory, identities: store)
+        await other.load()
+        other.markConnected(library.x.id)
+        await service.hold("/held.bin")
+        library.model.enqueueDownload(profile: library.y, entry: file("held.bin"))
+        try await waitUntil("Active download") { library.model.downloads?.items.first?.state == .downloading }
+        await library.model.disconnectAndGoHome()
+        try await assertUnlocked([library.xKey, library.jumpKey], in: store, "The queue and browser both closed")
+        try await assertLocked([library.yKey], in: store, "Interrupted download")
+    }
+
+    func testEditingTheLastReferenceLocksTheOldKeyInEveryWindow() async throws {
+        let library = try await keyedLibrary()
+        let other = try AppModel(directory: library.directory, identities: library.store)
+        await other.load()
+        other.markConnected(library.x.id)
+        var edited = library.x
+        edited.identityID = library.yKey.id
+        await library.model.saveConnection(edited)
+        try await assertLocked([library.xKey], in: other.identities, "Old key lost its last reference")
+        try await assertUnlocked([library.jumpKey, library.yKey], in: other.identities, "Keys still referenced")
+        try await waitForOfflineState { other.profile(edited.id) == edited }
     }
 
     // MARK: Keys stay unlocked through changes to connections

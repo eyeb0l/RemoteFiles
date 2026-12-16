@@ -33,6 +33,11 @@ public struct EditorDraft: Codable, Equatable, Sendable {
 /// One protected file for each document; a draft goes when its edits are saved or discarded, when its
 /// connection is removed, and at the latest when it is a month old.
 public actor EditorDraftStore {
+    private static let stores = SharedFileStores<EditorDraftStore>()
+    public static func shared(directory: URL) -> EditorDraftStore {
+        stores.store(at: directory) { EditorDraftStore(directory: $0) }
+    }
+
     public static let limit = 24
     public static let maximumAge: TimeInterval = 30 * 24 * 60 * 60
     private let directory: URL

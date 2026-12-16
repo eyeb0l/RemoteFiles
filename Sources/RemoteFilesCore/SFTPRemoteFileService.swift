@@ -128,7 +128,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     }
                     if session.transferChannels.count == 0, session.foregroundLoan == nil { session.serverSearchUnavailable = true }
                     return nil
-                case let status as SFTPMessage.Status where status.errorCode == .failure || status.errorCode == .unsupportedOperation:
+                case let status as SFTPMessage.Status where [.failure, .unsupportedOperation, .noSuchFile, .permissionDenied].contains(status.errorCode):
                     session.serverSearchUnavailable = true
                     return nil
                 case RemoteFileError.notFound, RemoteFileError.permissionDenied, RemoteFileError.unsupportedFile:
@@ -501,7 +501,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     public func readVersionedSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> (data: Data, version: RemoteFileVersion?) {
         let (data, version) = try await boundedRead(profile: profile, path: path, allowedRoot: canonicalRoot, limit: limit,
                                                     since: nil, requiresCanonicalRoot: true, requiresCanonicalFile: true, role: .walk)
-        guard let data else { throw RemoteFileError.unavailable("The file could not be read.") }
+        guard let data else { throw RemoteFileError.operationFailed("The file could not be read.") }
         return (data, version)
     }
 
@@ -892,7 +892,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private func session(for profile: ConnectionProfile) async throws -> LiveSession {
         try Task.checkCancellation()
         guard profile.hasValidSSHEndpoints else {
-            throw RemoteFileError.unavailable("Enter a valid hostname, username, and port from 1 to 65535 for both endpoints.")
+            throw RemoteFileError.operationFailed("Enter a valid hostname, username, and port from 1 to 65535 for both endpoints.")
         }
         if let active, active.profile == profile, !active.control.isCancelled, active.client.isConnected { return active }
         if let pending, pendingProfile == profile, !pending.isCancelled {
@@ -982,7 +982,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     let hops = [destinationExchange] + (jumpExchange.map { [$0] } ?? [])
                     if profile.requiresPostQuantumKeyExchange,
                        !hops.allSatisfy({ $0.value.map(KeyExchangeAlgorithm.isPostQuantum) ?? false }) {
-                        throw RemoteFileError.unavailable(Self.noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
+                        throw RemoteFileError.securityFailure(Self.noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
                     }
                     return LiveSession(profile: profile, client: client, control: control, bastion: bastion,
                                        destinationKey: destinationKey, jumpHostKey: jumpHostKey,
@@ -1023,25 +1023,16 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     /// What a failed connection is reported as, to the caller that started it and to any that joined it.
     nonisolated static func connectionFailure(_ error: Error, profile: ConnectionProfile) -> Error {
-        switch error {
-        case SSHClientError.allAuthenticationOptionsFailed, SSHClientError.unsupportedPrivateKeyAuthentication,
-             is AuthenticationFailed, CitadelError.unauthorized:
-            return RemoteFileError.authenticationFailed
-        default: break
-        }
         if profile.jumpHost != nil, let sshError = error as? NIOSSHError, sshError.type == .channelSetupRejected {
             return RemoteFileError.unavailable("The jump host couldn't reach the destination. Check its hostname and port, and that the jump host permits TCP forwarding to it.")
         }
         if let sshError = error as? NIOSSHError, sshError.type == .keyExchangeNegotiationFailure {
             if profile.requiresPostQuantumKeyExchange, sshError.isMissingCommonKeyExchangeAlgorithm {
-                return RemoteFileError.unavailable(noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
+                return RemoteFileError.securityFailure(noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
             }
-            return RemoteFileError.unavailable(noCommonAlgorithms(jumpHost: profile.jumpHost != nil))
+            return RemoteFileError.securityFailure(noCommonAlgorithms(jumpHost: profile.jumpHost != nil))
         }
-        if error is NIOConnectionError {
-            return RemoteFileError.unavailable("Couldn't connect to this server. Check its address and network. For local Wi-Fi, allow RemoteFiles in Settings → Privacy & Security → Local Network, then try again.")
-        }
-        return error
+        return mapped(error)
     }
 
     /// The SSH stack reports every key-exchange, host-key, cipher and MAC mismatch as the same error, without
@@ -1110,6 +1101,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 }
             }
         } catch {
+            retireBrokenSocket(error, session: session)
             throw Self.mapped(error)
         }
     }
@@ -1239,6 +1231,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 return try await TransferIdleDeadline.run(idle: interval, clock: ContinuousClock(), close: close, operation: work)
             }
         } catch {
+            retireBrokenSocket(error, session: session)
+            // Search still needs the protocol status to select its ordinary SFTP walk.
+            if case .search = purpose { throw error }
             throw Self.mapped(error)
         }
     }
@@ -1299,6 +1294,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 return try await operation(sftp, activity)
             }
         } catch {
+            retireBrokenSocket(error, session: session)
             throw Self.mapped(error)
         }
     }
@@ -1535,49 +1531,104 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     /// Call from the failing caller's task: cancellation is read from that task.
-    private nonisolated static func mapped(_ error: Error) -> Error {
+    nonisolated static func mapped(_ error: Error) -> Error {
         if Task.isCancelled { return CancellationError() }
-        if let status = error as? SFTPMessage.Status {
+        if let failure = transportFailure(error) { return failure }
+        switch error {
+        case let status as SFTPMessage.Status:
             switch status.errorCode {
-            case .permissionDenied:
-                return RemoteFileError.permissionDenied
-            case .noSuchFile:
-                return RemoteFileError.notFound
-            case .noConnection, .connectionLost:
-                return connectionEnded
-            default: break
+            case .permissionDenied: return RemoteFileError.permissionDenied
+            case .noSuchFile: return RemoteFileError.notFound
+            case .unsupportedOperation: return RemoteFileError.operationFailed("This server doesn’t support that SFTP operation.")
+            case .badMessage: return RemoteFileError.operationFailed("The server couldn’t understand the SFTP request.")
+            case .eof: return RemoteFileError.operationFailed("The file or folder ended before the request was complete.")
+            default: return RemoteFileError.operationFailed("The server couldn’t complete the file operation. Check the path and account permissions.")
             }
+        case SFTPError.errorStatus(let status): return mapped(status)
+        case SFTPError.directoryListingEntryLimitExceeded, SFTPError.directoryListingMetadataLimitExceeded:
+            return RemoteFileError.listingTooLarge
+        case SFTPError.fileHandleInvalid:
+            return RemoteFileError.operationFailed("The server no longer has this file open. Reopen it and try again.")
+        case SFTPError.unsupportedVersion:
+            return RemoteFileError.operationFailed("The server doesn’t support the required SFTP version.")
+        case is SFTPError:
+            return RemoteFileError.operationFailed("The server sent an invalid SFTP response.")
+        case is AuthenticationFailed, CitadelError.unauthorized, is SSHClientError:
+            return RemoteFileError.authenticationFailed
+        case CitadelError.unsupported, CitadelError.commandOutputTooLarge:
+            return RemoteFileError.operationFailed("The server couldn’t complete this SSH request.")
+        case let ssh as NIOSSHError:
+            switch ssh.type {
+            case .invalidExchangeHashSignature, .invalidHostKeyForKeyExchange, .invalidUserAuthSignature,
+                 .invalidCertificate, .invalidOpenSSHPublicKey, .unknownPublicKey, .unknownSignature,
+                 .weakSharedSecret, .keyExchangeNegotiationFailure, .unsupportedVersion:
+                return RemoteFileError.securityFailure("The secure SSH connection could not be verified.")
+            default:
+                return RemoteFileError.securityFailure("The SSH connection ended due to a protocol error.")
+            }
+        case is CitadelError:
+            return RemoteFileError.securityFailure("The SSH connection ended due to a protocol error.")
+        case is IOError, is ChannelError:
+            return RemoteFileError.operationFailed("A local network or system error stopped the request.")
+        default: return error
         }
-        return endsConnection(error) ? connectionEnded : error
     }
 
-    private static let connectionEnded = RemoteFileError.connectionEnded
-
-    /// A transport failure can arrive before the SFTP adapter has mapped it, in particular
-    /// when opening a connection. A refusal about a file is not evidence of a lost session.
-    public nonisolated static func isTransportFailure(_ error: Error) -> Bool {
+    /// Only recognised connectivity errors may substitute cached bytes for a live check.
+    /// In particular an SSH negotiation or authentication failure is never a network outage.
+    nonisolated static func transportFailure(_ error: Error) -> RemoteFileError? {
         switch error {
-        case RemoteFileError.connectionEnded, RemoteFileError.timedOut, RemoteFileError.unavailable,
-             is NIOConnectionError, is ChannelError, is NIOSSHError, is SSHClientError, is CitadelError,
-             is IOError:
-            return true
-        case let url as URLError:
+        case let failure as RemoteFileError:
+            switch failure {
+            case .connectionEnded, .timedOut, .unavailable: return failure
+            default: return nil
+            }
+        case is NIOConnectionError:
+            return .unavailable("Couldn't connect to this server. Check its address and network. For local Wi-Fi, allow RemoteFiles in Settings → Privacy & Security → Local Network, then try again.")
+        case ChannelError.connectTimeout, SFTPError.missingResponse: return .timedOut
+        case ChannelError.connectPending: return .unavailable("An SSH connection is already starting. Try again in a moment.")
+        case let io as IOError:
+            switch io.errnoCode {
+            case ETIMEDOUT: return .timedOut
+            case ECONNRESET, EPIPE, ENOTCONN, ECONNABORTED, ENETRESET, ESHUTDOWN: return .connectionEnded
+            case ECONNREFUSED: return .unavailable("The server refused the connection. Check that SSH is running on the selected port.")
+            case ENETUNREACH, EHOSTUNREACH, ENETDOWN, EHOSTDOWN, EADDRNOTAVAIL:
+                return .unavailable("The server is unreachable. Check the address, network and VPN connection.")
+            default: return nil
+            }
+        case ChannelError.alreadyClosed, ChannelError.outputClosed, ChannelError.inputClosed, ChannelError.ioOnClosedChannel,
+             ChannelError.eof, SFTPError.connectionClosed:
+            return .connectionEnded
+        case SFTPError.errorStatus(let status): return transportFailure(status)
+        case let status as SFTPMessage.Status where status.errorCode == .noConnection || status.errorCode == .connectionLost:
+            return .connectionEnded
+        case let ssh as NIOSSHError where ssh.type == .tcpShutdown || ssh.type == .creatingChannelAfterClosure:
+            return .connectionEnded
+        case SSHClientError.channelCreationFailed, CitadelError.channelCreationFailed, CitadelError.channelFailure,
+             _ where isChannelRefusal(error):
+            return .unavailable("The server refused an SSH channel. Check that SFTP is enabled and try again when other transfers finish.")
+        default: return nil
+        }
+    }
+
+    public nonisolated static func isTransportFailure(_ error: Error) -> Bool {
+        if let url = error as? URLError {
             return [.cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .networkConnectionLost,
                     .notConnectedToInternet, .timedOut].contains(url.code)
-        default: return endsConnection(error)
         }
+        return endsConnection(error)
     }
 
-    /// Errors NIO, NIOSSH and Citadel raise once the SSH connection or its SFTP channel has closed.
     nonisolated static func endsConnection(_ error: Error) -> Bool {
-        switch error {
-        case ChannelError.alreadyClosed, ChannelError.outputClosed, ChannelError.ioOnClosedChannel, ChannelError.eof,
-             SFTPError.connectionClosed:
-            return true
-        case let error as NIOSSHError:
-            return error.type == .tcpShutdown
-        default:
-            return false
+        transportFailure(error) != nil
+    }
+
+    /// A refused or closed child channel does not invalidate its siblings. Retire a
+    /// broken socket only if it is still the one this operation was using.
+    private func retireBrokenSocket(_ error: Error, session: LiveSession) {
+        guard active === session, Self.endsConnection(error) else { return }
+        if error is IOError || (error as? NIOSSHError)?.type == .tcpShutdown || !session.client.isConnected {
+            closeTransport()
         }
     }
 
@@ -2194,7 +2245,7 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
     /// would reach the destination's upload and be reported as that server refusing to write.
     private nonisolated static func sourceFailure(_ error: Error) -> Error {
         if let status = error as? SFTPMessage.Status, status.errorCode == .failure {
-            return RemoteFileError.unavailable("The server couldn’t read the file to copy.")
+            return RemoteFileError.operationFailed("The server couldn’t read the file to copy.")
         }
         if isChannelRefusal(error) {
             return RemoteFileError.unavailable("The server the file is on refused another SFTP channel, so it can’t be copied from there while its own connection is busy. Try again, or download it and upload it instead.")

@@ -75,6 +75,8 @@ public final class DownloadManager {
     public private(set) var persistenceError: String?
     public private(set) var activeID: UUID?
     public var didChange: (() -> Void)?
+    /// App windows coordinate locking across the library when a shared queue stops.
+    @ObservationIgnored package var hasForegroundWindow: () -> Bool = { false }
     private let service: (any RemoteFileService)?
     private let directory: URL
     private let fileLimit: Int
@@ -307,7 +309,11 @@ public final class DownloadManager {
         // admitted by another foreground window while the old worker drains owns new contexts.
         contexts.removeAll()
         return Task {
-            if activeWorker != nil { await activeService?.disconnect() }
+            if activeWorker != nil {
+                if hasForegroundWindow(), let closer = activeService as? any RemoteFileSessionClosing {
+                    await closer.closeSessionPreservingUnlockedIdentities()
+                } else { await activeService?.disconnect() }
+            }
             await activeWorker?.value
         }
     }
@@ -522,7 +528,7 @@ public final class DownloadManager {
             // Only the finished route is ours to close on a multi-host transport.
             if self.isForeground, !self.stopped, let closer = service as? any HostSessionClosing {
                 await closer.closeSession(of: item.profile.id)
-            } else if self.isForeground, !self.stopped, let closer = service as? any RemoteFileSessionClosing {
+            } else if (self.isForeground && !self.stopped) || self.hasForegroundWindow(), let closer = service as? any RemoteFileSessionClosing {
                 await closer.closeSessionPreservingUnlockedIdentities()
             } else { await service.disconnect() }
             self.contexts.removeValue(forKey: item.id)

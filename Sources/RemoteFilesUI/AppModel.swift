@@ -89,6 +89,9 @@ final class AppModel {
     }
     /// Saved indexes set to update automatically, updated while this window is connected.
     let indexUpdates = AutomaticSearchIndexUpdater()
+    // The metadata store identifies the library even when its directory has two spellings.
+    // Injected identity stores participate only with windows using that same store.
+    private static let windows = NSHashTable<AppModel>.weakObjects()
     let identities: IdentityStore
     let trust: HostTrustStore
     let publicKeyInstaller: any PublicKeyInstalling
@@ -279,7 +282,10 @@ final class AppModel {
     /// Remote folder paths, so kept beside the library with its protection, not in the preferences file.
     private let sortStore: FolderSortStore
     init(directory: URL, fileService: (any RemoteFileService)? = nil, publicKeyInstaller: (any PublicKeyInstalling)? = nil,
-         preferences: UserDefaults = .standard, identities: IdentityStore = IdentityStore()) throws {
+         preferences: UserDefaults = .standard, identities suppliedStore: IdentityStore? = nil,
+         initiallyForeground: Bool = true) throws {
+        let identities = suppliedStore ?? IdentityStore.shared(directory: directory)
+        self.isForeground = initiallyForeground
         searchIndexDirectory = directory.appendingPathComponent("SearchIndexes-v1", isDirectory: true)
         sortStore = FolderSortStore.shared(directory: directory, preferences: preferences)
         self.preferences = preferences
@@ -288,8 +294,8 @@ final class AppModel {
         transferDirectory = directory.appendingPathComponent("Transfers-v1", isDirectory: true)
         offlineDirectory = directory.appendingPathComponent("Offline-v1", isDirectory: true)
         let drafts = directory.appendingPathComponent("EditorDrafts-v1", isDirectory: true)
-        draftStore = EditorDraftStore(directory: drafts)
-        demoDraftStore = EditorDraftStore(directory: drafts.appendingPathComponent("Demo", isDirectory: true))
+        draftStore = EditorDraftStore.shared(directory: drafts)
+        demoDraftStore = EditorDraftStore.shared(directory: drafts.appendingPathComponent("Demo", isDirectory: true))
         resourceDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("RemoteImages-v1")
         // Shared with every other window on this library: each has its own model, and with a store
         // apiece each would write back its own copy of these files over what another had saved.
@@ -303,6 +309,17 @@ final class AppModel {
         downloadTransport = fileService ?? SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore)
         transferTransport = fileService.map { $0 as? any RemoteFileUploading }
             ?? MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore)
+        Self.windows.add(self)
+    }
+    deinit {
+        // A scene may be discarded without a background callback. A background
+        // window can still hold the store after the last foreground model goes.
+        Task { @MainActor [identities, metadataStore] in
+            guard !Self.windows.allObjects.contains(where: {
+                $0.metadataStore === metadataStore && $0.identities === identities && $0.isForeground
+            }) else { return }
+            await identities.clearSession()
+        }
     }
     func load() async {
         let saved = await metadataStore.current()
@@ -405,7 +422,17 @@ final class AppModel {
         do {
             ownSaveFinished(try await metadataStore.update(origin: libraryOrigin, change), replacements: replacements)
             return true
-        } catch { errorMessage = error.localizedDescription; return false }
+        } catch {
+            // Even an equal revision must replace the optimistic edit. A later save may
+            // already have arrived while current() was returning to the main actor.
+            let saved = await metadataStore.current()
+            if saved.revision >= libraryRevision {
+                libraryRevision = saved.revision
+                libraryChanged(to: saved.metadata)
+            }
+            errorMessage = error.localizedDescription
+            return false
+        }
     }
     /// This window's copy held its own change before it was saved. If another window's save replaced
     /// the copy while this one waited, the copy no longer does, and the save just made is the one
@@ -417,10 +444,18 @@ final class AppModel {
         libraryChanged(to: saved.metadata)
     }
     private func loadDownloads() {
+        // A shared queue may shut down on behalf of another window. While a window
+        // is in front, leave key locking to its model, including on Disconnect All.
+        let foreground = { [weak metadataStore, weak identities] in
+            Self.windows.allObjects.contains {
+                $0.metadataStore === metadataStore && $0.identities === identities && $0.isForeground
+            }
+        }
         let queue: TransferManager?
         do {
             let loaded = try TransferManager.shared(directory: demo ? transferDirectory.appendingPathComponent("Demo", isDirectory: true) : transferDirectory)
             let coordinator = BackgroundDownloadCoordinator.shared(for: loaded)
+            loaded.hasForegroundWindow = foreground
             backgroundTransfers = coordinator
             loaded.didChange = { [weak coordinator, weak loaded] in
                 guard let coordinator, let loaded else { return }
@@ -432,6 +467,7 @@ final class AppModel {
             let manager = try DownloadManager.shared(directory: demo ? downloadDirectory.appendingPathComponent("Demo", isDirectory: true) : downloadDirectory)
             manager.protectedDataAvailable = { UIApplication.shared.isProtectedDataAvailable }
             let coordinator = BackgroundDownloadCoordinator.shared(for: manager)
+            manager.hasForegroundWindow = foreground
             backgroundDownloads = coordinator
             manager.didChange = { [weak coordinator, weak manager] in
                 guard let coordinator, let manager else { return }
@@ -909,8 +945,7 @@ final class AppModel {
         await transfers?.interrupt(reason: Self.changedConnectionTransferMessage) { $0.profiles.contains { $0.id == value.id } }
         // A connection being added has no session and nothing read through it, so the servers already
         // connected stay connected and their folders aren't listed again. An edit ends every session, as before.
-        let previousIndex = metadata.connections.firstIndex { $0.id == value.id }
-        let previous = previousIndex.map { metadata.connections[$0] }
+        let previous = profile(value.id)
         if previous != nil {
             await disconnect(preservingDownloads: true, keepingKeys: true)
             sessionRevision += 1
@@ -924,18 +959,7 @@ final class AppModel {
             library.connections.removeAll { $0.id == value.id }
             library.connections.append(value)
         }
-        guard saved else {
-            // Keep the old route and its drafts if the library could not be written. Do not
-            // roll back a different edit that reached this window while the save was pending.
-            if profile(value.id) == value {
-                metadata.connections.removeAll { $0.id == value.id }
-                if let previous {
-                    let restoreIndex = min(previousIndex ?? metadata.connections.count, metadata.connections.count)
-                    metadata.connections.insert(previous, at: restoreIndex)
-                }
-            }
-            return false
-        }
+        guard saved else { return false }
         if let previous, EditorDraft.routeKey(previous) != EditorDraft.routeKey(value), let drafts = editorDrafts {
             // A pending write from the old editor must not put its text back after removal.
             afterEarlierDraftWork { await drafts.removeAll(connectionID: value.id) }
@@ -975,11 +999,12 @@ final class AppModel {
             catch { errorMessage = error.localizedDescription }
             sortStore.remove(connectionID: id)
         }
-        await updateLibrary { library in
+        let removed = await updateLibrary { library in
             library.connections.removeAll { $0.id == id }
             library.favourites.removeAll { $0.connectionID == id }
             library.recents.removeAll { $0.connectionID == id }
         }
+        guard removed else { return }
         await lockUnreferencedKeys()
         await forgetUnusedHostKeys(of: profile)
     }
@@ -1160,6 +1185,7 @@ final class AppModel {
     private func isConnectionSecurityError(_ error: Error) -> Bool {
         if error is HostTrustError || error is IdentityError || error is ConnectionIdentityUnlockRequired { return true }
         if case RemoteFileError.authenticationFailed = error { return true }
+        if case RemoteFileError.securityFailure = error { return true }
         return false
     }
     func isSecurityError(_ error: Error) -> Bool {
@@ -1177,7 +1203,7 @@ final class AppModel {
             // Joining a close that keeps keys must not leave them unlocked for a call that locks them.
             let joinedKeepsKeys = disconnectKeepsKeys
             await disconnectWork.value
-            if joinedKeepsKeys, !keepingKeys { await identities.clearSession() }
+            if joinedKeepsKeys, !keepingKeys { await lockKeysAfterClose() }
             return
         }
         let task = Task {
@@ -1240,11 +1266,29 @@ final class AppModel {
         files.stop(connection: id)
         await closeHostSession(id)
         // Its key locks unless a server still connected, or a transfer under way, uses it too.
-        await identities.clearSession(keeping: identitiesInUse(includingDisconnected: true))
+        let retained = identitiesInUse(includingDisconnected: true).union(otherWindowsKeys)
+        await identities.clearSession(keeping: retained)
     }
     func cancelUnlock(_ identity: IdentityMetadata) async {
-        guard !identitiesInUse(includingDisconnected: false).contains(identity.id) else { return }
+        guard !identitiesInUse(includingDisconnected: false).contains(identity.id),
+              !otherWindowsKeys.contains(identity.id) else { return }
         await identities.lockIdentity(identity.id)
+    }
+    private var otherForegroundWindows: [AppModel] {
+        Self.windows.allObjects.filter {
+            $0 !== self && $0.metadataStore === metadataStore && $0.identities === identities && $0.isForeground && !$0.isDisconnecting
+        }
+    }
+    private var otherWindowsKeys: Set<UUID> {
+        otherForegroundWindows.reduce(into: Set<UUID>()) {
+            $0.formUnion($1.identitiesInUse(includingDisconnected: false))
+            if case .unlock(let identity) = $1.sheet { $0.insert(identity.id) }
+        }
+    }
+    private func lockKeysAfterClose() async {
+        let retained = otherWindowsKeys
+        if retained.isEmpty { await identities.clearSession() }
+        else { await identities.clearSession(keeping: retained) }
     }
     private func identitiesInUse(includingDisconnected: Bool) -> Set<UUID> {
         var inUse = Set(metadata.connections.filter {
@@ -1294,16 +1338,16 @@ final class AppModel {
         await previousExporter?.cancelAll()
         await resourceService?.cancelAll(); resourceService = nil
         await publicKeyInstaller.cancelAll()
-        // The base service's own disconnect locks keys, so a close that keeps them uses the one that doesn't.
-        // A service without one, such as Demo's, holds no keys.
-        if keepingKeys, let closer = service as? any RemoteFileSessionClosing { await closer.closeSessionPreservingUnlockedIdentities() }
-        else { await service.disconnect() }
+        // Only the model knows which keys the other windows still need.
+        if keepingKeys || !otherForegroundWindows.isEmpty, let closer = service as? any RemoteFileSessionClosing {
+            await closer.closeSessionPreservingUnlockedIdentities()
+        } else { await service.disconnect() }
         await previousPin?.value
         await RemoteImageDecoder.shared.clear()
         await SourceHighlighting.shared.clear()
         await previousExporter?.cancelAndDrain()
         exportService = nil
-        if !keepingKeys { await identities.clearSession() }
+        if !keepingKeys { await lockKeysAfterClose() }
         connectionStates = [:]; hostOrder = []
         declinedConfirmations.removeAll()
         // Names already seen stay in memory for an instant return from the background, unless they
@@ -1318,6 +1362,7 @@ final class AppModel {
         } else { clearCaches() }
     }
     func background() async {
+        isForeground = false
         // Offline navigation owns no connection or credentials. Keep its stack while the reader
         // releases protected local resources; transient trust/key/edit sheets still disappear.
         switch sheet {
@@ -1326,6 +1371,8 @@ final class AppModel {
         }
         // A deletion or a save that is nearly done finishes over the connection it is using.
         await files.settle()
+        // Lock after in-flight file operations settle, and again when the transport drains.
+        await lockKeysAfterClose()
         downloads?.setForeground(false, sceneID: downloadSceneRegistration?.id)
         transfers?.setForeground(false, sceneID: downloadSceneRegistration?.id)
         await disconnect(preservingDownloads: downloads?.isForeground == true || backgroundDownloads.canContinue,

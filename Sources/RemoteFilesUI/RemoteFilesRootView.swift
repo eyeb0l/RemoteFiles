@@ -19,10 +19,32 @@ import UIKit
 @MainActor final class ScenePhaseRelay {
     private var changes = 0
     private var leaving: Task<Void, Never>?
+    private(set) var latestPhase: ScenePhase?
     nonisolated init() {}
     /// The task that carries this change out, where there is one.
     @discardableResult func changed(to phase: ScenePhase, model: AppModel?) -> Task<Void, Never>? {
-        changed(to: phase, leave: { model?.isForeground = false }, close: { await model?.background() }, arrive: { model?.sceneBecameActive() })
+        latestPhase = phase
+        guard let model else { return nil }
+        return changed(to: phase, leave: { model.isForeground = false }, close: { await model.background() }, arrive: { model.sceneBecameActive() })
+    }
+    /// Reconciles the latest observed phase once `model` has finished loading, so a phase change
+    /// that arrived while `model` was nil is neither lost nor overwritten by a stale task capture.
+    @discardableResult func attach(_ model: AppModel, fallbackPhase: ScenePhase) -> Task<Void, Never>? {
+        let phase = latestPhase ?? fallbackPhase
+        latestPhase = phase
+        switch phase {
+        case .active:
+            guard !model.isForeground else { return nil }
+            guard leaving == nil else { return changed(to: .active, model: model) }
+            changes += 1
+            model.sceneBecameActive()
+            return nil
+        case .background:
+            return changed(to: .background, model: model)
+        default:
+            model.isForeground = false
+            return nil
+        }
     }
     /// `leave` is done at once as the window goes to the background and `close` after it, which takes a
     /// while; `arrive` is done when the window is active, once any `close` begun before it has finished.
@@ -70,7 +92,8 @@ public struct RemoteFilesRootView: View {
             guard model == nil, startupError == nil else { return }
             do {
                 let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent("RemoteFiles", isDirectory: true)
-                let loaded = try AppModel(directory: directory)
+                let initialPhase = lifecycle.latestPhase ?? scenePhase
+                let loaded = try AppModel(directory: directory, initiallyForeground: initialPhase == .active)
                 await loaded.load()
                 let arguments = ProcessInfo.processInfo.arguments
                 if arguments.contains("--demo") {
@@ -81,10 +104,11 @@ public struct RemoteFilesRootView: View {
                         loaded.indexUpdates.interval = seconds
                     }
                 }
+                lifecycle.attach(loaded, fallbackPhase: scenePhase)
                 model = loaded
             } catch { startupError = error.localizedDescription }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .background {
                 ReaderWarmUp.cancel()
                 Task { await SearchIndexStore.clearAllMemoryCaches() }

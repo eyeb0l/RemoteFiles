@@ -5,6 +5,7 @@ import CoreGraphics
 import zlib
 import Crypto
 import NIOSSH
+import NIOCore
 @testable import RemoteFilesCore
 
 private actor PixelGate {
@@ -820,7 +821,9 @@ final class RemoteResourceTests: XCTestCase {
                                         requiresPassphrase: true, keychainReference: "fixture")
         let errors: [Error] = [HostTrustError.invalidStore, IdentityError.missingSecret,
             ConnectionIdentityUnlockRequired(identity: identity), RemoteFileError.authenticationFailed,
-            RemoteFileError.permissionDenied, RemoteFileError.notFound, RemoteResourceError.outsideDocument]
+            RemoteFileError.permissionDenied, RemoteFileError.notFound, RemoteResourceError.outsideDocument,
+            RemoteFileError.securityFailure("Key exchange refused"), RemoteFileError.operationFailed("File refused"),
+            RemoteDocumentLinkError.outsideConnection, IOError(errnoCode: EACCES, reason: "local refusal")]
         for expected in errors {
             await service.setLookupError(expected)
             do {
@@ -865,6 +868,12 @@ final class RemoteResourceTests: XCTestCase {
             XCTAssertEqual(progress.last?.receivedBytes, 11)
             let attributes = try FileManager.default.attributesOfItem(atPath: cached.file.path)
             XCTAssertEqual(attributes[.modificationDate] as? Date, modified, "Offline playback must not extend freshness")
+        }
+        for code in [ECONNRESET, EPIPE] {
+            await service.setLookupError(IOError(errnoCode: code, reason: "fixture"))
+            let cached = try await resolver.localFileForPreview(for: "a.mp4", in: doc)
+            XCTAssertEqual(cached.file, first.file)
+            guard case .connectionEnded? = cached.connectionFailure else { return XCTFail("Reset went unreported") }
         }
         await service.setLookupError(nil)
         let recovered = try await resolver.localFileForPreview(for: "a.mp4", in: doc, allowCachedFallback: false)

@@ -7,6 +7,8 @@ struct ConnectionEditor: View {
     let existing: ConnectionProfile?
     @Environment(\.dismiss) private var dismiss
     @State private var initialized = false
+    @State private var edited = false
+    @FocusState private var nameFocused: Bool
     @State private var name = ""
     @State private var host = ""
     @State private var username = ""
@@ -53,14 +55,77 @@ struct ConnectionEditor: View {
         return Self.valid(connection, identities: model.metadata.identities)
     }
     static func valid(_ connection: ConnectionProfile, identities: [IdentityMetadata]) -> Bool {
-        !connection.name.isEmpty && connection.hasValidSSHEndpoints && connection.identityIDs.isSubset(of: identities.map(\.id))
+        !connection.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        connection.hasValidSSHEndpoints && connection.identityIDs.isSubset(of: identities.map(\.id))
     }
+
+    enum Field { case name, host, username, identity, port, jumpHost, jumpUsername, jumpIdentity, jumpPort }
+
+    static func hostProblem(_ input: String, jump: Bool = false) -> String? {
+        let host = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ConnectionProfile.isValidSSHHost(host) else { return nil }
+        let prompt = jump ? "Enter only the jump host’s hostname or IP address" : "Enter only a hostname or IP address"
+        if host.contains("://") { return prompt + ", without a URL scheme." }
+        if host.contains("@") { return prompt + ". Put the username in the account field." }
+        if host.contains(where: \.isWhitespace) { return prompt + ", without spaces." }
+        if host.hasPrefix("[") || host.hasSuffix("]") {
+            return host.contains("]:") ? prompt + ", without brackets or a port." : prompt + ", without brackets."
+        }
+        if host.contains(":") { return prompt + ". Enter the port separately under Advanced." }
+        return prompt + "."
+    }
+
+    static func problems(name: String, host: String, username: String, identityID: UUID?, port: String,
+                         useJumpHost: Bool, jumpHost: String, jumpUsername: String, jumpIdentityID: UUID?,
+                         jumpPort: String, identities: [IdentityMetadata]) -> [Field: String] {
+        var result: [Field: String] = [:]
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result[.name] = "Enter a display name." }
+        func endpoint(_ host: String, _ username: String, _ identity: UUID?, _ port: String, jump: Bool) {
+            result[jump ? .jumpHost : .host] = hostProblem(host, jump: jump)
+            if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || username.contains("\0") {
+                result[jump ? .jumpUsername : .username] = jump ? "Enter the jump account username." : "Enter the account username."
+            }
+            if !identities.contains(where: { $0.id == identity }) {
+                result[jump ? .jumpIdentity : .identity] = jump ? "Choose an available key for the jump host." : "Choose an available SSH key."
+            }
+            if !(1...65535).contains(Int(port) ?? 0) {
+                result[jump ? .jumpPort : .port] = jump ? "Enter a jump port from 1 to 65535." : "Enter an SSH port from 1 to 65535."
+            }
+        }
+        endpoint(host, username, identityID, port, jump: false)
+        if useJumpHost { endpoint(jumpHost, jumpUsername, jumpIdentityID, jumpPort, jump: true) }
+        return result
+    }
+
+    static func advancedProblem(_ problems: [Field: String], expanded: Bool) -> String? {
+        guard !expanded else { return nil }
+        if let port = problems[.port] { return "Advanced: " + port }
+        if [.jumpHost, .jumpUsername, .jumpIdentity, .jumpPort].contains(where: { problems[$0] != nil }) {
+            return "Open Advanced to complete the jump host settings."
+        }
+        return nil
+    }
+
+    @ViewBuilder private func hint(_ message: String?) -> some View {
+        if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+    }
+
     var body: some View {
+        let problems = Self.problems(name: name, host: host, username: username, identityID: identityID, port: port,
+                                    useJumpHost: useJumpHost, jumpHost: jumpHost, jumpUsername: jumpUsername,
+                                    jumpIdentityID: jumpIdentityID, jumpPort: jumpPort, identities: model.metadata.identities)
+        let showHints = edited || existing != nil || useJumpHost || installWhenSaving || requirePostQuantum
         Form {
             Section {
-                TextField("Display name", text: $name).textContentType(.nickname)
+                TextField("Display name", text: $name).textContentType(.nickname).focused($nameFocused)
+                    .accessibilityHint(showHints ? (problems[.name] ?? "") : "")
+                if showHints { hint(problems[.name]) }
                 TextField("Hostname or IP address", text: $host).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                    .accessibilityHint(showHints ? (problems[.host] ?? "") : "")
+                if showHints { hint(problems[.host]) }
                 TextField("Account username", text: $username).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityHint(showHints ? (problems[.username] ?? "") : "")
+                if showHints { hint(problems[.username]) }
                 TextField("Starting directory (optional)", text: $directory).textInputAutocapitalization(.never).autocorrectionDisabled()
             } header: { Text("Server") } footer: {
                 Text("Leave the directory blank to start in the account’s home folder, or enter a full path such as /srv/files.")
@@ -73,7 +138,9 @@ struct ConnectionEditor: View {
                         Text("Choose a key").tag(nil as UUID?)
                         ForEach(model.metadata.identities) { key in Text(key.name).tag(Optional(key.id)) }
                     }
+                    .accessibilityHint(showHints ? (problems[.identity] ?? "") : "")
                 }
+                if showHints { hint(problems[.identity]) }
                 NavigationLink("Generate or Import Key", destination: KeyManagerView(model: model))
                 if !useJumpHost {
                     Toggle("Install Public Key When Saving", isOn: $installWhenSaving)
@@ -88,19 +155,29 @@ struct ConnectionEditor: View {
                     LabeledContent("SSH port") {
                         TextField("22", text: $port).keyboardType(.numberPad)
                             .multilineTextAlignment(.trailing).frame(maxWidth: 80).accessibilityLabel("SSH port")
+                            .accessibilityHint(problems[.port] ?? "")
                     }
+                    hint(problems[.port])
                     Toggle("Use Jump Host", isOn: $useJumpHost)
                     if useJumpHost {
                         TextField("Jump hostname or IP address", text: $jumpHost).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                            .accessibilityHint(problems[.jumpHost] ?? "")
+                        hint(problems[.jumpHost])
                         TextField("Jump account username", text: $jumpUsername).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .accessibilityHint(problems[.jumpUsername] ?? "")
+                        hint(problems[.jumpUsername])
                         LabeledContent("Jump SSH port") {
                             TextField("22", text: $jumpPort).keyboardType(.numberPad)
                                 .multilineTextAlignment(.trailing).frame(maxWidth: 80).accessibilityLabel("Jump SSH port")
+                                .accessibilityHint(problems[.jumpPort] ?? "")
                         }
+                        hint(problems[.jumpPort])
                         Picker("Jump Host Identity", selection: $jumpIdentityID) {
                             Text("Choose a key").tag(nil as UUID?)
                             ForEach(model.metadata.identities) { key in Text(key.name).tag(Optional(key.id)) }
                         }
+                        .accessibilityHint(problems[.jumpIdentity] ?? "")
+                        hint(problems[.jumpIdentity])
                         Text("Connects through another SSH server first. It must allow TCP forwarding and look up the hostname above.")
                             .font(.footnote).foregroundStyle(.secondary)
                         if existing?.jumpHost != nil {
@@ -114,6 +191,7 @@ struct ConnectionEditor: View {
                          : "RemoteFiles always prefers a post-quantum key exchange and uses a classical one only when the server has none. Turn this on to refuse such servers instead.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                hint(Self.advancedProblem(problems, expanded: advancedExpanded))
             }
             Section {
                 DisclosureGroup("Before you connect") {
@@ -128,6 +206,9 @@ struct ConnectionEditor: View {
                 }
             }
         }
+        .onChange(of: [name, host, username, directory, port]) { edited = true }
+        .onChange(of: nameFocused) { if !nameFocused { edited = true } }
+        .onChange(of: identityID) { previous, _ in if previous != nil { edited = true } }
         .navigationTitle(existing == nil ? "Add Connection" : "Edit Connection")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

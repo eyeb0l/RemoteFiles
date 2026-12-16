@@ -1,0 +1,120 @@
+import XCTest
+import NIOCore
+import NIOPosix
+@testable import NIOSSH
+@testable import Citadel
+@testable import RemoteFilesCore
+
+final class SFTPErrorTests: XCTestCase {
+    private let profile = ConnectionProfile(name: "Files", host: "files.invalid", username: "test", identityID: UUID())
+
+    private func status(_ code: SFTPStatusCode) -> SFTPMessage.Status {
+        .init(requestId: 1, errorCode: code, message: "raw server diagnostic", languageTag: "")
+    }
+
+    func testFileFailuresAreReadableAndNeverPermitCachedPlayback() throws {
+        let codes: [SFTPStatusCode] = [.failure, .unsupportedOperation, .badMessage, .eof, .unknown(42), .noSuchFile, .permissionDenied]
+        var failures: [Error] = [SFTPError.invalidResponse, SFTPError.invalidPacketLength(4), SFTPError.unknownMessage,
+            SFTPError.fileHandleInvalid, SFTPError.unsupportedVersion(.v3), SFTPError.directoryListingEntryLimitExceeded(20)]
+        for code in codes { failures += [status(code), SFTPError.errorStatus(status(code))] }
+        for error in failures {
+            let mapped = try XCTUnwrap(SFTPRemoteFileService.mapped(error) as? RemoteFileError)
+            XCTAssertFalse(mapped.localizedDescription.contains("raw server diagnostic"))
+            XCTAssertFalse(mapped.localizedDescription.isEmpty)
+            XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(error))
+            XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(mapped))
+        }
+        guard case RemoteFileError.permissionDenied = SFTPRemoteFileService.mapped(status(.permissionDenied)),
+              case RemoteFileError.notFound = SFTPRemoteFileService.mapped(status(.noSuchFile)),
+              case RemoteFileError.listingTooLarge = SFTPRemoteFileService.mapped(SFTPError.directoryListingMetadataLimitExceeded(1))
+        else { return XCTFail("Lost the specific reason for a refusal") }
+    }
+
+    func testSocketAndChannelFailuresAreMappedBothDuringLoginAndWhileReading() throws {
+        let ended: [Error] = [ChannelError.eof, ChannelError.ioOnClosedChannel, NIOSSHError.tcpShutdown,
+            SFTPError.connectionClosed, SFTPError.errorStatus(status(.connectionLost)), status(.noConnection)]
+            + [ECONNRESET, EPIPE, ENOTCONN, ECONNABORTED, ENETRESET, ESHUTDOWN].map { IOError(errnoCode: $0, reason: "fixture") }
+        let timeouts: [Error] = [SFTPError.missingResponse, ChannelError.connectTimeout(.seconds(17)), IOError(errnoCode: ETIMEDOUT, reason: "fixture")]
+        let refused: [Error] = [ChannelError.connectPending, CitadelError.channelFailure, CitadelError.channelCreationFailed,
+            SSHClientError.channelCreationFailed, NIOSSHError.channelSetupRejected(reasonCode: 1, reason: "fixture")]
+            + [ENETUNREACH, EHOSTUNREACH, ENETDOWN, EHOSTDOWN, EADDRNOTAVAIL, ECONNREFUSED].map { IOError(errnoCode: $0, reason: "fixture") }
+        for (errors, expected) in [(ended, RemoteFileError.connectionEnded), (timeouts, .timedOut), (refused, .unavailable(""))] {
+            for error in errors {
+                XCTAssertTrue(SFTPRemoteFileService.endsConnection(error), String(describing: error))
+                for result in [SFTPRemoteFileService.mapped(error), SFTPRemoteFileService.connectionFailure(error, profile: profile)] {
+                    XCTAssertTrue(SFTPRemoteFileService.isTransportFailure(result))
+                    switch (expected, try XCTUnwrap(result as? RemoteFileError)) {
+                    case (.connectionEnded, .connectionEnded), (.timedOut, .timedOut): break
+                    case (.unavailable, .unavailable(let text)):
+                        XCTAssertFalse(text.isEmpty)
+                        XCTAssertFalse(text.contains("jump host"))
+                    default: XCTFail("Unexpected mapping for \(error): \(result)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testTrustAndAuthenticationFailuresAreNeverConnectivityFailures() {
+        var strict = profile
+        strict.requiresPostQuantumKeyExchange = true
+        let errors: [Error] = [HostTrustError.invalidKey, IdentityError.missingSecret, RemoteDocumentLinkError.outsideConnection,
+            RemoteResourceError.outsideDocument, CitadelError.unauthorized, CitadelError.invalidMac,
+            NIOSSHError.noCommonKeyExchangeAlgorithm, NIOSSHError.invalidUserAuthSignature, NIOSSHError.invalidPacketFormat,
+            SSHClientError.allAuthenticationOptionsFailed,
+            IOError(errnoCode: EACCES, reason: "fixture"), ChannelError.writeMessageTooLarge]
+        for error in errors {
+            XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(error))
+            let result = SFTPRemoteFileService.connectionFailure(error, profile: strict)
+            XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(result), String(describing: result))
+        }
+        // Unrecognised IOError/ChannelError still map to readable non-transport errors rather than leaking raw NIO text.
+        for local in [IOError(errnoCode: EACCES, reason: "raw-io-leak") as Error, ChannelError.writeMessageTooLarge] {
+            guard case RemoteFileError.operationFailed(let message) = SFTPRemoteFileService.mapped(local) else {
+                return XCTFail("Expected readable operationFailed for \(local)")
+            }
+            XCTAssertFalse(message.contains("raw-io-leak"))
+            XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(RemoteFileError.operationFailed(message)))
+        }
+        // Protocol errors stay securityFailure (fail-closed) but do not claim host verification failed.
+        guard case RemoteFileError.securityFailure(let protocolMessage) = SFTPRemoteFileService.mapped(NIOSSHError.invalidPacketFormat) else {
+            return XCTFail("Expected securityFailure for protocol error")
+        }
+        XCTAssertTrue(protocolMessage.contains("protocol"), protocolMessage)
+        guard case RemoteFileError.securityFailure(let verifyMessage) = SFTPRemoteFileService.mapped(NIOSSHError.invalidUserAuthSignature) else {
+            return XCTFail("Expected securityFailure for signature verification error")
+        }
+        XCTAssertTrue(verifyMessage.contains("verified"), verifyMessage)
+        let refusal = SFTPRemoteFileService.connectionFailure(NIOSSHError.noCommonKeyExchangeAlgorithm, profile: strict)
+        XCTAssertEqual(refusal.localizedDescription, SFTPRemoteFileService.noPostQuantumKeyExchange(jumpHost: false))
+    }
+
+    func testMissingSavedIdentityNeverPermitsCachedPlayback() async throws {
+        let library = try MetadataStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        do {
+            _ = try await library.identity(id: profile.identityID)
+            XCTFail("A deleted identity cannot be used")
+        } catch RemoteFileError.securityFailure(let message) {
+            XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(RemoteFileError.securityFailure(message)))
+        }
+    }
+
+    func testSilentSSHPeerUsesConfiguredLoginTimeout() async throws {
+        let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .childChannelInitializer { $0.eventLoop.makeSucceededVoidFuture() }
+            .bind(host: "127.0.0.1", port: 0).get()
+        defer { listener.close(promise: nil) }
+        let control = SocketControl()
+        defer { control.close() }
+        var settings = SSHClientSettings(host: "127.0.0.1", port: try XCTUnwrap(listener.localAddress?.port),
+            authenticationMethod: { .passwordBased(username: "fixture", password: "unused") }, hostKeyValidator: .trustedKeys([]))
+        settings.connectTimeout = .milliseconds(250)
+        settings.onChannelCreated = { control.install($0) }
+        do {
+            _ = try await SSHClient.connect(to: settings)
+            XCTFail("A silent peer cannot authenticate")
+        } catch ChannelError.connectTimeout(let timeout) {
+            XCTAssertEqual(timeout, settings.connectTimeout)
+        }
+    }
+}

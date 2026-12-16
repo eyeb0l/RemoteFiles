@@ -247,16 +247,13 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
             throw RemoteResourceError.missingFile(path)
         } catch {
             try Task.checkCancellation()
-            switch error {
-            case RemoteFileError.connectionEnded, RemoteFileError.timedOut, RemoteFileError.unavailable:
-                if allowCachedFallback, document.canonicalRoot == nil,
-                   let file = try await freshCachedFile(for: reference, in: document) {
-                    let size = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.uint64Value ?? 0
-                    await progress(.init(receivedBytes: size, totalBytes: size, isComplete: true))
-                    try Task.checkCancellation()
-                    return RemoteResourcePreview(file: file, connectionFailure: error as? RemoteFileError)
-                }
-            default: break
+            if allowCachedFallback, document.canonicalRoot == nil,
+               let failure = SFTPRemoteFileService.transportFailure(error),
+               let file = try await freshCachedFile(for: reference, in: document) {
+                let size = (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.uint64Value ?? 0
+                await progress(.init(receivedBytes: size, totalBytes: size, isComplete: true))
+                try Task.checkCancellation()
+                return RemoteResourcePreview(file: file, connectionFailure: failure)
             }
             throw error
         }

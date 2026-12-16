@@ -18,11 +18,12 @@ guards prompt completion for immediate/delayed child closure and continued paren
 
 ## Local changes
 
-`Sources/Citadel/ClientSession.swift` has two narrow additive changes: `SSHClientSettings.onChannelCreated`
+`Sources/Citadel/ClientSession.swift` uses the configured `SSHClientSettings.connectTimeout` for login on direct and
+forwarded channels, replacing the fixed ten-second deadline, and cancels that scheduled timeout task once authentication succeeds, fails, or closes. `SSHClientSettings.onChannelCreated`
 is called by the existing NIO channel initializer. This lets RemoteFiles cancel or time out a connection by
 closing its actual socket before host-key verification or user authentication completes. The handshake
 handler also observes `channel.closeFuture` and fails its pending promise, so cancellation does not
-have to wait for the dependency's hidden ten-second login timer. This replaces the original
+have to wait for the login timer. This replaces the original
 `channelInactive` override: upstream NIOSSH consumes that event, and a jump connection retains its
 handshake handler while awaiting authentication. Upstream regression tests exposed the resulting
 ten-second delay even after closing the forwarded child. The close-future observer captures only the
@@ -232,8 +233,7 @@ but zero, before sending anything: a plain rename must not pass for a flagged on
 
 `createDirectory`, `remove` and `rename` now require an `ok` status. The inbound handler passes `eof`
 through as success, and upstream discarded the response, so a request that changes the server could
-count an `eof` as done. RemoteFiles calls `remove` and `rename` only for uploads; `createDirectory` is
-not called.
+count an `eof` as done. RemoteFiles uses `createDirectory` for New Folder.
 
 `SFTPMessage` gains `lstat` as a request the client can send (the parser already read it for the bundled
 server), and `SFTPClient` gains `sendLinkAttributes`, `sendRemove`, `sendRemoveDirectory`, `sendRename`,

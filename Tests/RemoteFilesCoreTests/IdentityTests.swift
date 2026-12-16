@@ -357,7 +357,8 @@ final class IdentityTests: XCTestCase {
             XCTAssertEqual(metadata.fingerprint, fingerprint)
             _ = try await store.unlock(metadata)
         }
-        try await withGeneratedKey(passphrase: "fixture-only-passphrase") { text, publicKey, fingerprint in
+        // Recent ssh-keygen defaults to 32 rounds, the unsupported case tested below.
+        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "16"]) { text, publicKey, fingerprint in
             let secrets = MemorySecrets()
             let store = IdentityStore(secretStore: secrets)
             for (passphrase, expected) in [(nil, IdentityError.missingPassphrase), ("wrong", .decryptionFailed)] {
@@ -385,7 +386,7 @@ final class IdentityTests: XCTestCase {
                 XCTFail("Cleared session must ask for a passphrase again")
             } catch { XCTAssertEqual(error as? IdentityError, .missingPassphrase) }
         }
-        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-Z", "aes128-ctr"]) { text, _, _ in
+        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "16", "-Z", "aes128-ctr"]) { text, _, _ in
             let result = try OpenSSHIdentityParser.parse(text, passphrase: "fixture-only-passphrase")
             XCTAssertTrue(result.encrypted)
         }
@@ -394,7 +395,7 @@ final class IdentityTests: XCTestCase {
                 guard case IdentityError.unsupportedFormat = $0 else { return XCTFail("Expected unsupported bcrypt configuration") }
             }
         }
-        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-Z", "aes256-cbc"]) { text, _, _ in
+        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "16", "-Z", "aes256-cbc"]) { text, _, _ in
             XCTAssertThrowsError(try OpenSSHIdentityParser.parse(text, passphrase: "fixture-only-passphrase")) {
                 guard case IdentityError.unsupportedFormat = $0 else { return XCTFail("Expected unsupported encryption") }
             }

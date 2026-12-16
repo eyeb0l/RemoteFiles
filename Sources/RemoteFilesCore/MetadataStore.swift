@@ -60,7 +60,7 @@ public actor MetadataStore {
     public func current() -> Saved { Saved(metadata: metadata, revision: revision, origin: lastOrigin) }
     public func identity(id: UUID) throws -> IdentityMetadata {
         guard let identity = metadata.identities.first(where: { $0.id == id }) else {
-            throw RemoteFileError.unavailable("The SSH identity for this connection is missing. Choose a key in connection settings.")
+            throw RemoteFileError.securityFailure("The SSH identity for this connection is missing. Choose a key in connection settings.")
         }
         return identity
     }
