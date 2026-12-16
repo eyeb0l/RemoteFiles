@@ -72,6 +72,7 @@ final class EnhancedMarkdownPolicyTests: XCTestCase {
         }
         for source in ["  ~~~~ MeRmAiD  \r\ngraph TD\r\n  ~~~~", "> ```mermaid\n> graph TD\n> ```",
                        "1. ```MERMAID\n   graph TD\n   ```", "- item\n\n  ~~~mermaid\n  graph TD\n  ~~~",
+                       "```mermaid\u{00A0}\ngraph TD\nA-->B\n```",
                        "```mermaid\ngraph TD\nA-->B"] {
             XCTAssertTrue(EnhancedMarkdownPolicy.mayContainDiagram(source), source)
             XCTAssertTrue(try DocumentTextIndex(text: source, markdown: true).requiresDiagramScript, source)

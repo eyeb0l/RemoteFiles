@@ -145,7 +145,7 @@ public enum EnhancedMarkdownPolicy {
     static func mayContainDiagram(_ source: String, parsed: AttributedString?) -> Bool {
         guard source.utf8.count <= maximumSourceBytes,
               source.range(of: "mermaid", options: [.caseInsensitive, .literal]) != nil,
-              source.range(of: #"(?im)(?:`{3}|~{3})[\t ]*mermaid[\t ]*$"#, options: .regularExpression) != nil else { return false }
+              source.range(of: #"(?im)(?:`{3}|~{3})[^\S\r\n]*mermaid[^\S\r\n]*$"#, options: .regularExpression) != nil else { return false }
         let document: AttributedString
         if let parsed { document = parsed }
         else {
