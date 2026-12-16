@@ -119,20 +119,28 @@ import RemoteFilesCore
         defer { window.isHidden = true }
         let keys = PlainKeyCommands(), host = PresentationKeyHost.Controller()
         keys.attach(root)
-        var enabled = true, ran = ""
+        var enabled = true, escapeAllowed = true, ran = ""
         host.enabled = { enabled }
-        host.update([.init("Exit Full Screen", UIKeyCommand.inputEscape) { ran = "escape" },
+        host.update([.init("Exit Full Screen", UIKeyCommand.inputEscape, when: { escapeAllowed }) { ran = "escape" },
                      .init("Go to Line…", "l", .command) { ran = "line" }])
         sheet.addChild(host); sheet.view.addSubview(host.view); host.didMove(toParent: sheet)
         present(sheet, from: root)
         keys.register(host)
         XCTAssertTrue(keys.frontmostPresentation === host)
         let escape = try XCTUnwrap(sheet.keyCommands?.first { $0.input == UIKeyCommand.inputEscape })
+        let line = try XCTUnwrap(sheet.keyCommands?.first { $0.input == "l" && $0.modifierFlags == .command })
         XCTAssertTrue(escape.wantsPriorityOverSystemBehavior)
         let action = try XCTUnwrap(escape.action)
         XCTAssertTrue(keys.canPerform(action))
         keys.frontmostCloseFind?()
         XCTAssertEqual(ran, "escape")
+        // A per-key predicate (such as active IME marked text) declines Escape without blocking other shortcuts.
+        escapeAllowed = false
+        XCTAssertFalse(keys.canPerform(action))
+        XCTAssertTrue(keys.frontmostPresentation === host)
+        host.performKey(line)
+        XCTAssertEqual(ran, "line")
+        escapeAllowed = true
         enabled = false
         XCTAssertFalse(keys.canPerform(action))
         XCTAssertNil(keys.frontmostPresentation)

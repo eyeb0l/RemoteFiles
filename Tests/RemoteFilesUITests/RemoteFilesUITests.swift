@@ -2785,7 +2785,7 @@ final class FileManagementUITests: XCTestCase {
         text.typeText("first edit")
         app.buttons["editor-save"].tap()
         XCTAssertTrue(app.staticTexts["Saved"].waitForExistence(timeout: 10), app.debugDescription)
-        app.typeKey("w", modifierFlags: .command)
+        app.buttons["editor-close"].tap()
         XCTAssertTrue(text.waitForNonExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.navigationBars["Example.swift.txt"].waitForExistence(timeout: 10))
         app.buttons["Document actions"].tap()

@@ -436,8 +436,11 @@ struct PresentationKeyHost: UIViewControllerRepresentable {
     struct Key {
         let title: String, input: String, modifiers: UIKeyModifierFlags, run: () -> Void
         let available: Bool
-        init(_ title: String, _ input: String, _ modifiers: UIKeyModifierFlags = [], available: Bool = true, run: @escaping () -> Void) {
+        let when: (() -> Bool)?
+        init(_ title: String, _ input: String, _ modifiers: UIKeyModifierFlags = [], available: Bool = true,
+             when: (() -> Bool)? = nil, run: @escaping () -> Void) {
             self.available = available
+            self.when = when
             self.title = title; self.input = input; self.modifiers = modifiers; self.run = run
         }
     }
@@ -454,7 +457,9 @@ struct PresentationKeyHost: UIViewControllerRepresentable {
         weak var presentation: UIViewController?
         var enabled: () -> Bool = { false }
         private var actions: [Key] = []
-        var escape: (() -> Void)? { actions.first { $0.input == UIKeyCommand.inputEscape && $0.available }?.run }
+        var escape: (() -> Void)? {
+            actions.first { $0.input == UIKeyCommand.inputEscape && $0.available && ($0.when?() ?? true) }?.run
+        }
         private var commands: [UIKeyCommand] = []
         override func loadView() { view = UIView(); view.isUserInteractionEnabled = false }
         override func viewDidAppear(_ animated: Bool) {
@@ -497,7 +502,7 @@ struct PresentationKeyHost: UIViewControllerRepresentable {
         }
         func performKey(_ key: UIKeyCommand) {
             guard enabled() else { return }
-            actions.first { $0.available && $0.input == key.input && $0.modifiers == key.modifierFlags }?.run()
+            actions.first { $0.available && ($0.when?() ?? true) && $0.input == key.input && $0.modifiers == key.modifierFlags }?.run()
         }
     }
 }

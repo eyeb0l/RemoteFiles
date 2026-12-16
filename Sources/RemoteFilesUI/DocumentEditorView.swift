@@ -156,8 +156,7 @@ struct DocumentEditorView: View {
             PresentationKeyHost(keys: editorKeys, enabled: {
                 model.isForeground && model.sheet == nil && !jumping && !copying && !confirmingClose &&
                     !preview && !compare && conflict == nil && copyNotice == nil &&
-                    session.view?.findInteraction?.isFindNavigatorVisible != true &&
-                    session.view?.markedTextRange == nil
+                    session.view?.findInteraction?.isFindNavigatorVisible != true
             }).frame(width: 0, height: 0)
         }
         .focusedSceneValue(\.editorFullScreen, FullScreenCommand(isOn: fullScreen) { [fullScreen = $fullScreen] in
@@ -235,8 +234,9 @@ struct DocumentEditorView: View {
         [
             .init("Go to Line…", "l", .command) { line = ""; jumping = true },
             .init("Save a Copy…", "s", [.shift, .command]) { if !saving { copying = true } },
-            .init("Close", "w", .command, available: !saving) { close() },
-            .init("Exit Full Screen", UIKeyCommand.inputEscape, available: fullScreen) {
+            .init("Close", "w", .command) { close() },
+            .init("Exit Full Screen", UIKeyCommand.inputEscape, available: fullScreen,
+                  when: { session.view?.markedTextRange == nil }) {
                 withAnimation { fullScreen = false }
             }
         ]
