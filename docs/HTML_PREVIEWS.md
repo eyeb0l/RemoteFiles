@@ -37,9 +37,9 @@ lays the page out within the view's width, so text and headings wrap. Content an
 author made wide, such as a fixed-width table, can still scroll sideways. The
 wrapper disables CSS scroll anchoring (`overflow-anchor`) because WebKit's own
 post-reflow scroll request competes with app-owned anchor restoration. The
-reader starts restoring, capturing and tracking scrolls only after WebKit's
-first layer-tree commit supplies native geometry; DOM readiness can arrive
-seconds earlier, and that commit resets the native offset to the top. Offline
+reader waits up to five seconds for WebKit's first native layout before restoring
+and tracking scrolls. DOM readiness can arrive earlier, and the first commit can
+reset the native offset to the top. Script-only pages skip this wait. Offline
 HTML keeps an in-session position but still does not persist history across
 launches.
 

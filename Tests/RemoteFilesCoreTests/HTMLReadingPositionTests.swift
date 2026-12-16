@@ -12,6 +12,40 @@ import RemoteFilesCore
         (0..<500).map { "Passage \($0): café 東京 🌍 e\u{301} remains readable after the viewport changes. " }.joined() + "</p>"
     }
 
+    func testRefreshingHTMLAndSVGReusesTheProtectedWebView() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        func web(_ root: UIView) -> WKWebView? {
+            if let view = root as? WKWebView { return view }
+            return root.subviews.lazy.compactMap { web($0) }.first
+        }
+        func refresh<Content: View>(_ content: (Int) -> Content, counting selector: String) async throws {
+            let host = UIHostingController(rootView: content(1))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            func shows(_ count: Int) async throws -> Bool {
+                guard let view = web(window), !view.isLoading else { return false }
+                return try await number("document.querySelectorAll('\(selector)').length", in: view) == Double(count)
+            }
+            try await waitUntil(timeout: .seconds(60)) { try await shows(1) }
+            let original = try XCTUnwrap(web(window))
+            host.rootView = content(2)
+            try await waitUntil { try await shows(2) }
+            XCTAssertTrue(original === web(window))
+            XCTAssertFalse(original.configuration.defaultWebpagePreferences.allowsContentJavaScript)
+        }
+        let position = DocumentReadingPosition()
+        try await refresh({ count in
+            HTMLContentView(text: String(repeating: "<p>Updated</p>", count: count), filename: "page.html", readingPosition: position)
+        }, counting: "p")
+        try await refresh({ count in
+            let shapes = String(repeating: "<rect width='10' height='10'/>", count: count)
+            return SVGContentView(text: "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'>\(shapes)</svg>", filename: "image.svg")
+        }, counting: "rect")
+    }
+
     func testTextAnchorKeepsUnicodePassageAfterWidthAndFontChanges() async throws {
         let fixture = try await host()
         addTeardownBlock { @MainActor in fixture.close() }
@@ -178,6 +212,67 @@ import RemoteFilesCore
         let captured = try await HTMLReadingAnchor.capture(in: fixture.view)
         XCTAssertNil(captured)
         XCTAssertEqual(fixture.view.scrollView.contentOffset.y, 700, accuracy: 2)
+    }
+
+    func testNativeGeometryDeadlineCompletesOnceAndSupersededWaitCannotFinish() async throws {
+        let fixture = try await host()
+        addTeardownBlock { @MainActor in fixture.close() }
+        let coordinator = WebReadingCoordinator(readingPosition: DocumentReadingPosition())
+        coordinator.attach(fixture.view)
+        defer { coordinator.detach() }
+        var completions = 0
+        coordinator.afterNativeGeometry(of: fixture.view, documentHeight: 1_000_000, deadline: .milliseconds(5)) {
+            XCTFail("Replaced load must not complete")
+        }
+        coordinator.beginLoading("replacement")
+        coordinator.afterNativeGeometry(of: fixture.view, documentHeight: 1_000_000, deadline: .milliseconds(10)) {
+            completions += 1
+        }
+        try await waitUntil { completions > 0 }
+        XCTAssertEqual(completions, 1)
+    }
+
+    func testResizeSubmitsPendingAnchorCaptureBeforeChangingTheViewport() async throws {
+        let fixture = try await host()
+        defer { fixture.close() }
+        let position = DocumentReadingPosition()
+        var widths: [CGFloat] = []
+        let coordinator = WebReadingCoordinator(readingPosition: position, captureAnchor: { view in
+            widths.append(view.bounds.width)
+            return nil
+        })
+        coordinator.attach(fixture.view)
+        defer { coordinator.detach() }
+        coordinator.finishedLoading = true
+        position.rendered.y = 600
+        let original = fixture.view.bounds.width
+        fixture.view.frame.size.width = 240
+        XCTAssertEqual(widths, [original])
+    }
+
+    func testHTMLTerminationReloadsOncePreservingThePassage() async throws {
+        let fixture = try await host()
+        addTeardownBlock { @MainActor in fixture.close() }
+        let position = DocumentReadingPosition()
+        position.rendered.y = 700
+        var failures = 0, loads = 0
+        let coordinator = StaticHTMLWebView.Coordinator(readingPosition: position, onFinish: { _ in loads += 1 },
+            onFailure: { _ in failures += 1 }, openExternalLink: { _ in })
+        coordinator.attach(fixture.view)
+        defer { coordinator.detach() }
+        fixture.view.navigationDelegate = coordinator
+        fixture.view.scrollView.delegate = coordinator
+        coordinator.beginLoading(prose)
+        coordinator.navigation = fixture.view.loadHTMLString(StaticHTMLWebView.html(prose), baseURL: nil)
+        try await waitUntil(timeout: .seconds(30)) { loads == 1 && position.htmlAnchor != nil }
+        XCTAssertEqual(fixture.view.scrollView.contentOffset.y, 700, accuracy: 2)
+        coordinator.webViewWebContentProcessDidTerminate(fixture.view)
+        try await waitUntil { loads == 2 && abs(fixture.view.scrollView.contentOffset.y - 700) < 3 }
+        XCTAssertEqual(failures, 0)
+        coordinator.webViewWebContentProcessDidTerminate(fixture.view)
+        XCTAssertEqual(failures, 1)
+        coordinator.beginLoading("replacement")
+        XCTAssertFalse(coordinator.recovered)
     }
 
     func testLegacyCoordinateHistoryRestoresThroughHTMLCoordinator() async throws {

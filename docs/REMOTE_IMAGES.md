@@ -52,7 +52,8 @@ Images appear on their own rows and load as they approach the viewport. Repeated
 - Decoded image cache: **32 MiB** explicit LRU. Rows/viewer also retain their currently
   displayed thumbnail. Memory warnings clear the decoded LRU along with document/folder caches. Background/disconnect clears decoded caches and cancels flights.
 - ImageIO downsamples from the disk URL, disables full-source caching, and decodes away
-  from MainActor. Inline thumbnails have a **1600-pixel** longest edge; full-screen uses
+  from MainActor. Two decodes can run at once. A waiting full-screen request gets
+  the next free slot ahead of queued thumbnails. Inline thumbnails have a **1600-pixel** longest edge; full-screen uses
   **3072 pixels**. ImageIO chooses a decoder from a file's contents, not its name, so only
   JPEG, PNG, HEIC/HEIF, GIF, TIFF, WebP, BMP and ICO data is decoded; other formats ImageIO
   knows, such as camera RAW, are refused. Sources over **64 million pixels** or 32,768 pixels

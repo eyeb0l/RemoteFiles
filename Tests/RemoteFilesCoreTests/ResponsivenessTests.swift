@@ -52,7 +52,7 @@ private struct SourceFixture: View {
         // Reading `unrelated` re-evaluates this body, as Find does for the reader around the text. A new
         // closure each time is what makes SwiftUI update the representable, as in the real reader.
         let revision = state.unrelated
-        BoundedSourceTextView(text: state.text, highlighted: nil, readingPosition: nil, onReveal: { _ in _ = revision })
+        BoundedSourceTextView(text: state.text, readingPosition: nil, onReveal: { _ in _ = revision })
     }
 }
 
@@ -96,6 +96,31 @@ private struct SourceFixture: View {
         XCTAssertEqual(FileSymbol.name(forFilename: "main.swift"), "chevron.left.forwardslash.chevron.right")
         XCTAssertEqual(FileSymbol.name(forFilename: "backup.tar"), "archivebox")
         XCTAssertEqual(FileSymbol.name(forFilename: "notes.txt"), "doc.text")
+    }
+
+    func testSourceReactivationKeepsColoursUntilTheRequestChanges() async throws {
+        let position = DocumentReadingPosition()
+        func content(_ phase: ScenePhase, dark: Bool) -> some View {
+            SourceCodeView(text: "let value = 42", language: "swift", bounded: true, readingPosition: position)
+                .environment(\.scenePhase, phase)
+                .environment(\.colorScheme, dark ? .dark : .light)
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: content(.active, dark: false))
+        window.rootViewController = host; window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        try await waitUntil { position.sourceHighlights == 1 }
+        for phase in [ScenePhase.inactive, .active] {
+            host.rootView = content(phase, dark: false)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(position.sourceHighlights, 1)
+        host.rootView = content(.active, dark: true)
+        try await waitUntil { position.sourceHighlights >= 2 }
+        XCTAssertEqual(position.sourceHighlights, 2)
     }
 
     func testSourceViewBuildsItsTextOncePerRealChange() async throws {

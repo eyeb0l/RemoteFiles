@@ -188,7 +188,11 @@ final class EditorTextView: UITextView {
     private var lastWidth: CGFloat = -1
     private var showLines = false
     private var wraps = true
-    private var starts = [Int]()
+    private(set) var starts = [Int]()
+    private var indexedLength = 0
+    private var hasStorageEdits = false
+    private var unchangedPrefix = 0, unchangedSuffix = 0
+    private(set) var indexedCharacters = 0
     private var indexTask: Task<Void, Never>?
     private var labels = [UILabel]()
 
@@ -202,22 +206,73 @@ final class EditorTextView: UITextView {
         indexLines()
         setNeedsLayout()
     }
-    func indexLines() {
-        guard showLines || !labels.isEmpty || indexTask != nil else { return }
-        indexTask?.cancel(); starts = []
-        guard showLines else { labels.forEach { $0.removeFromSuperview() }; labels = []; indexTask = nil; return }
+    // Keep the last complete gutter while typing. Only read the span touched since that
+    // index, plus the neighbouring UTF-16 units where CR/LF can join or split.
+    fileprivate func linesChanged(in range: NSRange, length: Int) {
+        hasStorageEdits = true
+        unchangedPrefix = min(unchangedPrefix, range.location)
+        unchangedSuffix = min(unchangedSuffix, length - NSMaxRange(range))
+        indexTask?.cancel(); indexTask = nil
+        if showLines { indexLines() }
+    }
+    private func indexLines() {
+        indexTask?.cancel(); indexTask = nil
+        guard showLines else { labels.forEach { $0.removeFromSuperview() }; labels = []; return }
         indexTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-            guard let text = self?.text else { return }
-            let offsets = await Task.detached { EditorLines.starts(in: text) }.value
-            guard !Task.isCancelled else { return }
-            self?.starts = offsets; self?.setNeedsLayout()
+            await self?.updateLines()
         }
     }
+    private var indexIsCurrent: Bool { !starts.isEmpty && unchangedPrefix == textStorage.length && indexedLength == textStorage.length }
+
+    private func updateLines() async {
+        guard !indexIsCurrent else { return }
+        let length = textStorage.length
+        let lower = max(0, unchangedPrefix - 1)
+        let end = length - unchangedSuffix, previousEnd = indexedLength - unchangedSuffix
+        let storage = textStorage.mutableString
+        let followedByLF = end < length && storage.character(at: end) == 10
+        let piece: String
+        if !hasStorageEdits, let session, session.initialText.utf16.count == length {
+            piece = session.initialText
+        } else {
+            piece = storage.substring(with: NSRange(location: lower, length: end - lower))
+        }
+        indexedCharacters += end - lower
+        let previous = starts
+        let worker = Task.detached(priority: .userInitiated) {
+            var result = previous.isEmpty ? [0] : Array(previous.prefix { $0 <= lower })
+            var changed = EditorLines.starts(in: piece)
+            if followedByLF && piece.utf16.last == 13 { changed.removeLast() }
+            result.append(contentsOf: changed.dropFirst().map { lower + $0 })
+            guard !Task.isCancelled else { return result }
+            for offset in previous where offset > previousEnd { result.append(offset + end - previousEnd) }
+            return result
+        }
+        let offsets = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled else { return }
+        installLines(offsets, length: length)
+    }
+    private func installLines(_ offsets: [Int], length: Int) {
+        starts = offsets; indexedLength = length
+        unchangedPrefix = length; unchangedSuffix = length
+        setNeedsLayout()
+    }
     func go(to line: Int) {
-        let offsets = starts.isEmpty ? EditorLines.starts(in: text) : starts
-        let start = offsets[min(max(line - 1, 0), offsets.count - 1)]
+        indexTask?.cancel(); indexTask = nil
         opening = nil
+        if !indexIsCurrent, textStorage.length <= 4096 {
+            installLines(EditorLines.starts(in: textStorage.string), length: textStorage.length)
+        }
+        if indexIsCurrent { selectLine(line); return }
+        indexTask = Task { [weak self] in
+            await self?.updateLines()
+            guard !Task.isCancelled else { return }
+            self?.selectLine(line)
+        }
+    }
+    private func selectLine(_ line: Int) {
+        let start = starts[min(max(line, 1), starts.count) - 1]
         selectedRange = .init(location: start, length: 0)
         becomeFirstResponder(); scrollRangeToVisible(selectedRange)
     }
@@ -232,7 +287,7 @@ final class EditorTextView: UITextView {
         }
         var used = 0
         for i in max(0, lo - 1)..<starts.count {
-            guard let pos = position(from: beginningOfDocument, offset: starts[i]) else { break }
+            guard starts[i] <= textStorage.length, let pos = position(from: beginningOfDocument, offset: starts[i]) else { break }
             let rect = caretRect(for: pos)
             if rect.minY > bounds.maxY || used >= 180 { break }
             if rect.maxY < bounds.minY { continue }
@@ -376,7 +431,10 @@ private final class EditObserver: NSObject, NSTextStorageDelegate {
     func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorage.EditActions, range editedRange: NSRange,
                      changeInLength delta: Int) {
         guard editedMask.contains(.editedCharacters) else { return }
-        MainActor.assumeIsolated { session?.charactersChanged(in: editedRange, length: textStorage.length) }
+        MainActor.assumeIsolated {
+            session?.charactersChanged(in: editedRange, length: textStorage.length)
+            session?.view?.linesChanged(in: editedRange, length: textStorage.length)
+        }
     }
 }
 
@@ -561,7 +619,6 @@ struct EditorTextArea: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             session.textChanged()
-            (textView as? EditorTextView)?.indexLines()
             (textView as? EditorTextView)?.updateUndoItems()
             highlighter?.schedule(after: EditorHighlighter.typingPause)
         }
@@ -654,9 +711,7 @@ struct EditorTextArea: UIViewRepresentable {
             // Its own task, away from the main actor, and stopped with this one: a pass that typing has
             // overtaken doesn't go on reading a text nobody will see coloured.
             let reading = Task.detached(priority: .utility) { () -> SourceHighlightRuns? in
-                guard let highlighted = try? await SourceHighlighting.shared.highlight(text, language: language, dark: dark),
-                      !Task.isCancelled else { return nil }
-                return SourceHighlightRuns(highlighted)
+                try? await SourceHighlighting.shared.runs(text, language: language, dark: dark)
             }
             self.reading = reading
             let runs = await withTaskCancellationHandler { await reading.value } onCancel: { reading.cancel() }

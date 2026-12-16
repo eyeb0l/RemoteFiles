@@ -7,6 +7,25 @@ import Crypto
 import NIOSSH
 @testable import RemoteFilesCore
 
+private actor PixelGate {
+    private(set) var started: [Int] = []
+    private var suspended: [Int: CheckedContinuation<Void, Never>] = [:]
+    private var open = false
+    func read(_ size: Int) async throws -> DisplayImage {
+        started.append(size)
+        if !open { await withCheckedContinuation { suspended[size] = $0 } }
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        return DisplayImage(image: try XCTUnwrap(context.makeImage()))
+    }
+    func release(_ size: Int) { suspended.removeValue(forKey: size)?.resume() }
+    func releaseAll() {
+        open = true
+        for waiter in suspended.values { waiter.resume() }
+        suspended.removeAll()
+    }
+}
+
 final class RemoteResourceTests: XCTestCase {
     func testFileAndBoundaryErrorsDoNotReportTransportFailure() {
         let local: [Error] = [RemoteFileError.tooLarge(1), RemoteFileError.listingTooLarge, RemoteFileError.invalidPath,
@@ -18,6 +37,54 @@ final class RemoteResourceTests: XCTestCase {
         let network: [Error] = [RemoteFileError.connectionEnded, RemoteFileError.timedOut, RemoteFileError.unavailable("Offline"),
                                 URLError(.networkConnectionLost)]
         for error in network { XCTAssertTrue(SFTPRemoteFileService.isTransportFailure(error), String(describing: error)) }
+    }
+
+    func testDecoderBoundsWorkPrioritisesViewerAndRejectsStalePixels() async throws {
+        let gate = PixelGate(), file = URL(fileURLWithPath: "/fixture.png")
+        let decoder = RemoteImageDecoder { _, size in try await gate.read(size) }
+        defer { Task { await gate.releaseAll() } }
+        func wait(_ condition: () async -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !(await condition()) {
+                guard ContinuousClock.now < deadline else { throw CocoaError(.fileReadUnknown) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        func request(_ size: Int) -> Task<DisplayImage, Error> {
+            Task { try await decoder.decode(file, maxPixel: size) }
+        }
+        let first = request(101), second = request(102)
+        try await wait { await gate.started.count == 2 }
+        let cancelled = request(104)
+        try await wait { await decoder.queuedCount == 1 }
+        cancelled.cancel()
+        do { _ = try await cancelled.value; XCTFail("A cancelled waiter must leave the queue") } catch is CancellationError {}
+        let third = request(103)
+        try await wait { await decoder.queuedCount == 1 }
+        let viewer = request(3072)
+        try await wait { await decoder.queuedCount == 2 }
+        await gate.release(101)
+        _ = try await first.value
+        try await wait { await gate.started.count == 3 }
+        let order = await gate.started
+        XCTAssertEqual(order.last, 3072)
+        await decoder.invalidate(files: [file])
+        await gate.release(102); await gate.release(3072)
+        for work in [second, third, viewer] {
+            do { _ = try await work.value; XCTFail("Invalidated decode returned pixels") } catch is RemoteImageDecoder.Invalidated {}
+        }
+        let fresh = request(102)
+        try await wait { await gate.started.count == 4 }
+        await decoder.clear()
+        await gate.releaseAll()
+        let clearedPixels = try await fresh.value
+        XCTAssertEqual(clearedPixels.image.width, 1)
+        // A clear skips repopulating the cache, so the next request decodes again.
+        _ = try await decoder.decode(file, maxPixel: 102)
+        let calls = await gate.started
+        XCTAssertEqual(calls.filter { $0 == 102 }.count, 3)
+        XCTAssertFalse(calls.contains(103))
+        XCTAssertFalse(calls.contains(104))
     }
 
     /// A Markdown image can point at any file beside its document, and this cache is on disk.

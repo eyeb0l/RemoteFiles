@@ -32,6 +32,14 @@ import UIKit
     @ObservationIgnored var captureHTMLPosition: (() async -> Void)?
     @ObservationIgnored var htmlSessionID: UUID?
     @ObservationIgnored public var source: CGPoint = .zero { didSet { if source != oldValue { scheduleSave() } } }
+    @ObservationIgnored private var updatingSource = false
+    func setSourcePosition(_ point: CGPoint, anchor: SavedReadingPosition.Anchor?) {
+        guard source != point || sourceAnchor != anchor else { return }
+        updatingSource = true
+        source = point; sourceAnchor = anchor
+        updatingSource = false
+        scheduleSave()
+    }
     @ObservationIgnored private var store: ReadingPositionStore?
     @ObservationIgnored private var connectionID: UUID?
     @ObservationIgnored private var path: String?
@@ -124,7 +132,7 @@ import UIKit
     }
 
     private func scheduleSave() {
-        guard !preparing, store != nil else { return }
+        guard !preparing, !updatingSource, store != nil else { return }
         pendingSave?.cancel()
         pendingSave = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }

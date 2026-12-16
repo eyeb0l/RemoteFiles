@@ -116,6 +116,40 @@ private struct SnapshotReadFixture: RemoteFileService {
         return (session, view, coordinator)
     }
 
+    func testColdGoSeesStorageEditsBeforeTheFirstIndexOrDelegateNotification() async throws {
+        let (session, view, _) = try editor(String(repeating: "a line\n", count: 1_000))
+        view.textStorage.replaceCharacters(in: NSRange(location: 1, length: 1), with: "\n")
+        XCTAssertEqual(session.generation, 0)
+        view.go(to: 2)
+        try await wait { view.selectedRange.location == 2 }
+        XCTAssertEqual(view.starts, EditorLines.starts(in: view.textStorage.string))
+    }
+
+    func testGutterKeepsItsIndexWhileTypingAndGoUsesTheLatestLineBreaks() async throws {
+        let original = "🦊\r\nfirst\n" + String(repeating: "another line\n", count: 10_000)
+        let (_, view, _) = try editor(original)
+        view.go(to: 3)
+        XCTAssertEqual(view.selectedRange.location, 0, "A cold large-file jump must yield to the main actor")
+        try await wait { view.selectedRange.location == 10 }
+        view.configure(numbers: true, wrap: true)
+        view.layoutIfNeeded()
+        let before = view.starts, read = view.indexedCharacters
+        view.textStorage.replaceCharacters(in: NSRange(location: 3, length: 0), with: "x")
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.starts, before)
+        XCTAssertTrue(view.subviews.compactMap { $0 as? UILabel }.contains { !$0.isHidden && $0.text == "1" })
+        let split = EditorLines.starts(in: view.textStorage.string)
+        try await wait { view.starts == split }
+        XCTAssertLessThanOrEqual(view.indexedCharacters - read, 3)
+        view.textStorage.replaceCharacters(in: NSRange(location: 3, length: 1), with: "")
+        view.go(to: 2)
+        try await wait { view.selectedRange.location == 4 }
+        XCTAssertEqual(view.starts, before)
+        view.textStorage.replaceCharacters(in: NSRange(location: 4, length: view.textStorage.length - 4), with: "a")
+        view.layoutIfNeeded()
+        try await wait { view.starts == [0, 4] }
+    }
+
     func testTheTextViewUsesTextKit2AndTheReadersSourceFont() throws {
         let (_, view, _) = try editor("let value = 1\n", filename: "a.swift")
         XCTAssertNotNil(view.textLayoutManager, "TextKit 1 lays out a whole document; the editor depends on TextKit 2's viewport")

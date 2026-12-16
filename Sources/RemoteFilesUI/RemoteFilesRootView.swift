@@ -96,6 +96,7 @@ public struct RemoteFilesRootView: View {
             model?.clearCaches()
             Task {
                 await RemoteImageDecoder.shared.clear()
+                await MarkdownRendererAssets.shared.clear()
                 await SourceHighlighting.shared.clear()
             }
         }

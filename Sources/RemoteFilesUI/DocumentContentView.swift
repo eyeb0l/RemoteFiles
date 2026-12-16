@@ -21,6 +21,7 @@ public struct DocumentContentView: View {
     @State private var preparedSource: String?
     @State private var preparationFailed = false
     @State private var enhancedRendering = false
+    @State private var requiresDiagramScript = false
     @State private var deferInitialOverflow = false
     /// The prepared parts are the pieces of a long document, laid out a few at a time.
     @State private var divided = false
@@ -50,8 +51,9 @@ public struct DocumentContentView: View {
             } else if !source, let filename, DocumentPolicy.kind(filename: filename) == .svg {
                 SVGContentView(text: text, filename: filename)
             } else if markdown, !source, enhancedRendering {
-                EnhancedMarkdownView(text: text, readingPosition: position, navigation: navigation,
+                EnhancedMarkdownView(text: preparedSource ?? text, diagrams: requiresDiagramScript, readingPosition: position, navigation: navigation,
                                      location: location, resolver: resolver, openDocumentLink: openDocumentLink)
+                    .safeAreaInset(edge: .top) { preparationNotice }
             } else if !markdown || source {
                 SourceCodeView(text: text, language: markdown ? "markdown" : SourceLanguage.forFilename(filename),
                                bounded: true, readingPosition: position, reveal: navigation?.reveal,
@@ -78,7 +80,7 @@ public struct DocumentContentView: View {
         }
         .onChange(of: dynamicTypeSize) { _, _ in
             // A long document holds its own place as its pieces take their new heights.
-            guard !source, !divided, navigation?.pendingRevealID == nil else { return }
+            guard !source, !enhancedRendering, !divided, navigation?.pendingRevealID == nil else { return }
             let position = readingPosition ?? localReadingPosition
             position.overflowGeometry.restoreReadingAnchor { position.rendered = $0 }
         }
@@ -176,7 +178,7 @@ public struct DocumentContentView: View {
             Label("The updated document could not be rendered. Showing the previous rendering.", systemImage: "exclamationmark.triangle")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-        } else if preparedSource != text {
+        } else if preparedSource.map({ sameBytes($0, text) }) != true {
             ProgressView("Preparing updated document…")
                 .font(.callout)
         }
@@ -223,7 +225,7 @@ public struct DocumentContentView: View {
     }
 
     private func prepareMarkdownIfNeeded() async {
-        guard markdown, preparedSource != text else { return }
+        guard markdown, preparedSource.map({ sameBytes($0, text) }) != true else { return }
         let input = text
         (readingPosition ?? localReadingPosition).overflowGeometry.documentDidChange(input)
         // Small documents and coordinate restoration keep precise eager layout.
@@ -240,6 +242,7 @@ public struct DocumentContentView: View {
             guard let result = index.renderableParts else { throw MarkdownPreparation.Refused() }
             guard !Task.isCancelled else { return }
             enhancedRendering = index.requiresEnhancedRendering
+            requiresDiagramScript = index.requiresDiagramScript
             linksToConfirm = index.linksNeedingConfirmation
             divided = index.isDivided
             preparedRevision += 1

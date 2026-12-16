@@ -20,6 +20,26 @@ import RemoteFilesCore
 }
 
 @MainActor final class ReaderCancellationTests: XCTestCase {
+    func testSearchIndexPreparesWhilePositionIsSuspendedAndPassagesSkipHistory() async throws {
+        let gate = ReaderPublicationGate(), navigation = ReaderNavigationState()
+        defer { gate.resume() }
+        let work = Task {
+            await ReaderView.prepareReading(text: "# Heading", markdown: true, navigation: navigation, mappingSource: false) {
+                await gate.suspend()
+            }
+        }
+        try await gate.waitUntilSuspended()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while navigation.index == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(navigation.index?.headings.first?.title, "Heading")
+        gate.resume()
+        await work.value
+        await ReaderView.prepareReading(text: "Another text", markdown: false, navigation: navigation, mappingSource: true) {
+            XCTFail("Opening a passage must skip history")
+        }
+        XCTAssertEqual(navigation.index?.source, "Another text")
+    }
+
     private enum Stage { case resources, decoded }
     private func verifyRejectedPublication(stage: Stage, cancel: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -3,7 +3,7 @@
   'use strict';
   const tags = ['p','br','hr','h1','h2','h3','h4','h5','h6','blockquote','pre','code','ul','ol','li','strong','b','em','i','s','del','sup','sub','kbd','samp','var','table','thead','tbody','tfoot','tr','th','td','caption','colgroup','col','div','span','details','summary','dl','dt','dd','abbr','mark','a','img'];
   const attributes = ['href','src','alt','title','colspan','rowspan','scope','start','reversed','open','align'];
-  let images = [], generation = 0, observer;
+  let images = [], generation = 0, observer, unloadObserver;
   function escape(value) {
     const element = document.createElement('span'); element.textContent = value; return element.innerHTML;
   }
@@ -18,7 +18,7 @@
   }
   async function render(source) {
     const revision = ++generation;
-    observer?.disconnect(); images = [];
+    observer?.disconnect(); unloadObserver?.disconnect(); images = [];
     if (new TextEncoder().encode(source).length > 2097152) throw new Error('Markdown exceeds the 2 MiB preview limit.');
     const blocks = [], nonce = 'rf-' + crypto.getRandomValues(new Uint32Array(4)).join('-') + '-';
     function placeholder(kind, text, display) {
@@ -80,7 +80,10 @@
       const button = document.createElement('button'); button.type = 'button'; button.className = 'rf-image';
       button.textContent = alt || 'Image';
       if (images.length < 128 && reference && !/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(reference)) {
-        const index = images.length; images.push({reference,alt,button,requested:false});
+        // Keep DOM text and element ordinals stable for reading anchors as images come and go.
+        const label = document.createElement('span'), slot = document.createElement('span');
+        label.textContent = button.textContent; button.replaceChildren(label, slot);
+        const index = images.length; images.push({reference,alt,button,label,requested:false});
         button.dataset.imageIndex = String(index);
         button.addEventListener('click', () => report({kind:'open',index,generation:revision}));
       } else { button.disabled = true; button.textContent += ' (external image blocked)'; }
@@ -136,23 +139,51 @@
       for (const entry of entries) {
         if (!entry.isIntersecting) continue;
         const index = Number(entry.target.dataset.imageIndex), image = images[index];
-        if (!image || image.requested) continue;
+        if (revision !== generation || !image || image.requested) continue;
         image.requested = true; report({kind:'load',index,generation:revision});
       }
     }, {rootMargin:'300px'});
-    for (const image of images) observer.observe(image.button);
+    unloadObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (revision !== generation || entry.isIntersecting) continue;
+        const index = Number(entry.target.dataset.imageIndex), image = images[index];
+        if (!image?.requested) continue;
+        if (image.loaded) {
+          image.button.style.minHeight = image.button.getBoundingClientRect().height + 'px';
+          image.button.lastElementChild.replaceWith(document.createElement('span'));
+        }
+        image.loaded = image.requested = false;
+        report({kind:'unload',index,generation:revision});
+      }
+    }, {rootMargin:'1200px'});
+    for (const image of images) { observer.observe(image.button); unloadObserver.observe(image.button); }
     document.documentElement.dataset.rendered = 'true';
     // The native scroll view receives this height in a later layer-tree commit.
     return {generation:revision,height:document.documentElement.scrollHeight,
       images:images.map(image => ({reference:image.reference,alt:image.alt}))};
   }
   function setImage(index, revision, data, error) {
-    if (revision !== generation || !images[index]) return;
+    if (revision !== generation || !images[index]?.requested) return;
     const image = images[index];
-    if (error) { image.button.textContent = image.alt + ' — ' + error; return; }
+    if (error) {
+      image.button.style.minHeight = '';
+      image.label.textContent = image.alt + ' — ' + error; image.label.hidden = false;
+      image.button.removeAttribute('aria-label'); return;
+    }
+    const oldRect = image.button.getBoundingClientRect();
+    const oldHeight = oldRect.height, above = oldRect.top < 0;
+    image.label.hidden = true;
     image.loaded = true;
     const node = document.createElement('img'); node.src = data; node.alt = image.alt;
-    image.button.replaceChildren(node); image.button.setAttribute('aria-label','Open image ' + image.alt);
+    image.button.lastElementChild.replaceWith(node); image.button.setAttribute('aria-label','Open image ' + image.alt);
+    node.decode().then(() => {
+      if (revision !== generation || !image.loaded) return;
+      image.button.style.minHeight = '';
+      if (above) {
+        const delta = image.button.getBoundingClientRect().height - oldHeight;
+        if (Math.abs(delta) > 0.5) window.scrollBy(0, delta);
+      }
+    }).catch(() => { if (revision === generation && image.loaded) image.button.style.minHeight = ''; });
   }
   function reveal(text, occurrence, heading) {
     if (heading !== null) {
@@ -163,7 +194,7 @@
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node, all = '';
     while ((node = walker.nextNode())) {
-      if (node.parentElement.closest('math,svg')) continue;
+      if (node.parentElement.closest('math,svg,[hidden]')) continue;
       nodes.push({node,start:all.length}); all += node.textContent;
     }
     const fold = text => text.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();

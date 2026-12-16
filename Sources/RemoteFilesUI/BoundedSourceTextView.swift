@@ -41,19 +41,6 @@ import UIKit
 /// noticeable time to measure, so this is prepared before reaching the main actor.
 struct SourceHighlightRuns: @unchecked Sendable {
     let runs: [(range: NSRange, color: UIColor)]
-    init(_ highlighted: AttributedString) {
-        var offset = 0
-        var result: [(range: NSRange, color: UIColor)] = []
-        result.reserveCapacity(highlighted.runs.count)
-        for run in highlighted.runs {
-            let count = String(highlighted[run.range].characters).utf16.count
-            if let color = run.foregroundColor {
-                result.append((NSRange(location: offset, length: count), UIColor(color)))
-            }
-            offset += count
-        }
-        runs = result
-    }
 }
 
 /// Width-constrained, selectable original source. Wrapping is visual only: no
@@ -61,10 +48,8 @@ struct SourceHighlightRuns: @unchecked Sendable {
 struct BoundedSourceTextView: UIViewRepresentable {
     @ScaledMetric(relativeTo: .body) private var fontSize: CGFloat = 17
     let text: String
-    let highlighted: AttributedString?
-    /// Changes whenever `highlighted` does, so a new highlight is noticed without comparing it.
+    /// Changes whenever new syntax colours arrive, without comparing all the runs.
     var highlightRevision = 0
-    /// The colours of `highlighted`, when already worked out away from the main actor.
     var highlightRuns: SourceHighlightRuns? = nil
     let readingPosition: DocumentReadingPosition?
     var reveal: ReaderTextReveal? = nil
@@ -92,19 +77,15 @@ struct BoundedSourceTextView: UIViewRepresentable {
     }
     func updateUIView(_ view: SourceTextView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.position = readingPosition
-        coordinator.wrapLines = wrapLines
         view.bottomEdgeInset = context.environment.bottomEdgeInset
         view.onPosition = { point, anchor in
-            readingPosition?.source = point
-            readingPosition?.sourceAnchor = anchor
+            readingPosition?.setSourcePosition(point, anchor: anchor)
         }
         // This runs on every SwiftUI update, including each keystroke in Find. Rebuilding and
         // comparing a 2 MiB attributed string would stall the main thread, so do it only when
         // something it depends on has changed.
-        let content = Coordinator.Content(text: text, highlightRevision: highlightRevision, highlighted: highlighted != nil,
+        let content = Coordinator.Content(text: text, highlightRevision: highlightRevision, highlighted: highlightRuns != nil,
                                           fontSize: fontSize, wrapLines: wrapLines,
-                                          reveal: reveal?.inSource == true ? reveal?.id : nil,
                                           contentSizeCategory: context.environment.sizeCategory)
         if coordinator.applied == content, view.textContainer.widthTracksTextView == wrapLines {
             revealIfNeeded(view, coordinator: coordinator)
@@ -128,15 +109,11 @@ struct BoundedSourceTextView: UIViewRepresentable {
         if let width = view.unwrappedWidth {
             view.textContainer.size = CGSize(width: max(1, width), height: CGFloat.greatestFiniteMagnitude)
         }
-        if let highlighted {
-            for run in (highlightRuns ?? SourceHighlightRuns(highlighted)).runs where NSMaxRange(run.range) <= result.length {
-                result.addAttribute(.foregroundColor, value: run.color, range: run.range)
-            }
+        for run in highlightRuns?.runs ?? [] where NSMaxRange(run.range) <= result.length {
+            result.addAttribute(.foregroundColor, value: run.color, range: run.range)
         }
+        coordinator.lastRevealRange = nil
         // Refresh identity must remain literal even for canonically equivalent Unicode.
-        if let reveal, reveal.inSource, NSMaxRange(reveal.target.range) <= result.length {
-            result.addAttributes([.backgroundColor: UIColor.systemYellow, .foregroundColor: UIColor.black], range: reveal.target.range)
-        }
         if view.attributedText.string.utf8.elementsEqual(text.utf8), view.attributedText.isEqual(to: result) {
             revealIfNeeded(view, coordinator: coordinator)
             return
@@ -159,19 +136,20 @@ struct BoundedSourceTextView: UIViewRepresentable {
         revealIfNeeded(view, coordinator: coordinator)
     }
     private func revealIfNeeded(_ view: SourceTextView, coordinator: Coordinator) {
-        guard revealPending, reveal?.inSource == true else {
+        let range = reveal.flatMap { $0.inSource && NSMaxRange($0.target.range) <= view.textStorage.length ? $0.target.range : nil }
+        coordinator.highlight(range, in: view.textStorage, syntax: highlightRuns)
+        guard revealPending, let reveal, let range else {
             view.pendingReveal = nil; view.revealDeadline = nil; view.revealCompletion = nil
             return
         }
-        guard revealPending, let reveal, reveal.inSource, coordinator.revealID != reveal.id,
-              NSMaxRange(reveal.target.range) <= view.attributedText.length else { return }
+        guard coordinator.revealID != reveal.id else { return }
         coordinator.revealID = reveal.id
         view.pendingOffset = nil
         view.restoreAnchor = false
         view.anchor = nil
-        view.pendingReveal = reveal.target.range
+        view.pendingReveal = range
         view.revealDeadline = Date().addingTimeInterval(5)
-        view.revealCompletion = { [weak view] point in view?.captureReadingAnchor(); readingPosition?.source = point; onReveal?(reveal.id) }
+        view.revealCompletion = { [weak view] in view?.captureReadingAnchor(); onReveal?(reveal.id) }
         view.setNeedsLayout()
     }
     final class Coordinator: NSObject, UITextViewDelegate {
@@ -181,31 +159,65 @@ struct BoundedSourceTextView: UIViewRepresentable {
             let highlighted: Bool
             let fontSize: CGFloat
             let wrapLines: Bool
-            let reveal: UUID?
             let contentSizeCategory: ContentSizeCategory
             static func == (lhs: Self, rhs: Self) -> Bool {
                 lhs.highlightRevision == rhs.highlightRevision && lhs.highlighted == rhs.highlighted
-                    && lhs.fontSize == rhs.fontSize && lhs.wrapLines == rhs.wrapLines && lhs.reveal == rhs.reveal
+                    && lhs.fontSize == rhs.fontSize && lhs.wrapLines == rhs.wrapLines
                     && lhs.contentSizeCategory == rhs.contentSizeCategory && sameBytes(lhs.text, rhs.text)
             }
         }
         var applied: Content?
         /// How many times the attributed text was built, which tests hold to one per real change.
         var contentBuilds = 0
-        var position: DocumentReadingPosition?
         var applying = false
         var revealID: UUID?
-        var wrapLines = true
+        var lastRevealRange: NSRange?
+        func highlight(_ range: NSRange?, in storage: NSTextStorage, syntax: SourceHighlightRuns?) {
+            guard range != lastRevealRange else { return }
+            storage.beginEditing()
+            defer { storage.endEditing() }
+            if let old = lastRevealRange {
+                storage.removeAttribute(.backgroundColor, range: old)
+                storage.addAttribute(.foregroundColor, value: UIColor.label, range: old)
+                // Runs are ordered and disjoint. Visit only the colours the old match covered.
+                let runs = syntax?.runs ?? []
+                var lo = 0, hi = runs.count
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if NSMaxRange(runs[mid].range) <= old.location { lo = mid + 1 } else { hi = mid }
+                }
+                for run in runs[lo...] {
+                    if run.range.location >= NSMaxRange(old) { break }
+                    storage.addAttribute(.foregroundColor, value: run.color, range: NSIntersectionRange(old, run.range))
+                }
+            }
+            if let range {
+                storage.addAttributes([.backgroundColor: UIColor.systemYellow, .foregroundColor: UIColor.black], range: range)
+            }
+            lastRevealRange = range
+        }
         func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
             // VoiceOver and other non-touch scrolling do not set dragging flags.
             // captureReadingAnchor still excludes restoration and pending Find work.
             guard !applying else { return }
             (scrollView as? SourceTextView)?.captureReadingAnchor()
         }
+        private var nextCapture = ContinuousClock.now
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate { scrollViewDidEndScrollingAnimation(scrollView) }
+        }
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            scrollViewDidEndScrollingAnimation(scrollView)
+        }
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard !applying, scrollView.isDragging || scrollView.isDecelerating else { return }
             (scrollView as? SourceTextView)?.pendingOffset = nil
             (scrollView as? SourceTextView)?.restoreAnchor = false
+            sampleScroll(scrollView, now: .now)
+        }
+        func sampleScroll(_ scrollView: UIScrollView, now: ContinuousClock.Instant) {
+            guard now >= nextCapture else { return }
+            nextCapture = now + .milliseconds(200)
             (scrollView as? SourceTextView)?.captureReadingAnchor()
         }
     }
@@ -256,7 +268,7 @@ final class SourceTextView: UITextView {
     var pendingReveal: NSRange?
     var revealDeadline: Date?
     private var revealScheduled = false
-    var revealCompletion: ((CGPoint) -> Void)?
+    var revealCompletion: (() -> Void)?
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
         let handled = super.accessibilityScroll(direction)
         if handled {
@@ -279,13 +291,19 @@ final class SourceTextView: UITextView {
         lastWidth = bounds.width
         super.layoutSubviews()
         restoreUnwrappedContainer()
-        guard window != nil, bounds.width > 0, bounds.height > 0, !attributedText.string.isEmpty else { return }
+        guard window != nil, bounds.width > 0, bounds.height > 0, textStorage.length > 0 else { return }
         if restoreAnchor { scheduleAnchorRestoration() }
         if !restoreAnchor, let target = pendingOffset {
             pendingOffset = nil
-            setContentOffset(CGPoint(x: textContainer.widthTracksTextView ? 0 : min(max(0, target.x), max(0, contentSize.width - bounds.width)), y: min(max(0, target.y), max(0, contentSize.height - bounds.height + adjustedContentInset.bottom))), animated: false)
+            let x = textContainer.widthTracksTextView ? 0 : min(max(0, target.x), max(0, contentSize.width - bounds.width))
+            let y = clampedY(target.y == 0 ? -adjustedContentInset.top : target.y)
+            setContentOffset(CGPoint(x: x, y: y), animated: false)
         }
         scheduleReveal()
+    }
+    func clampedY(_ y: CGFloat) -> CGFloat {
+        let top = -adjustedContentInset.top
+        return max(top, min(y, contentSize.height - bounds.height + adjustedContentInset.bottom))
     }
     private func scheduleAnchorRestoration() {
         guard !anchorCorrectionScheduled else { return }
@@ -303,8 +321,7 @@ final class SourceTextView: UITextView {
             guard rect.height > 0, rect.minY.isFinite else { self.restoreAnchor = false; return }
             let x = min(max(0, self.pendingOffset?.x ?? self.contentOffset.x),
                         max(0, self.contentSize.width - self.bounds.width))
-            let y = min(max(0, rect.minY - anchor.viewportY),
-                        max(0, self.contentSize.height - self.bounds.height + self.adjustedContentInset.bottom))
+            let y = self.clampedY(rect.minY - anchor.viewportY)
             let stable = abs(self.contentOffset.y - y) < 0.5
             self.setContentOffset(CGPoint(x: self.textContainer.widthTracksTextView ? 0 : x, y: y), animated: false)
             self.anchorAttempts += 1
@@ -377,7 +394,7 @@ final class SourceTextView: UITextView {
             if abs(self.contentOffset.x - expected.x) < 1, abs(self.contentOffset.y - expected.y) < 1,
                abs(currentRect.minX - textRect.minX) < 1, abs(currentRect.minY - textRect.minY) < 1 {
                 self.pendingReveal = nil; self.revealDeadline = nil
-                self.revealCompletion?(CGPoint(x: max(0, self.contentOffset.x), y: max(0, self.contentOffset.y)))
+                self.revealCompletion?()
                 self.revealCompletion = nil
             } else {
                 self.scheduleReveal()

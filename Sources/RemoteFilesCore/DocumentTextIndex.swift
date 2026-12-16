@@ -34,6 +34,7 @@ public struct DocumentTextIndex: Sendable {
     /// Whether the rendered document needs the rich renderer (`EnhancedMarkdownPolicy`), decided from
     /// the same parse as the parts. Never for a refused document, which isn't rendered at all.
     public let requiresEnhancedRendering: Bool
+    public let requiresDiagramScript: Bool
     /// The parts' links that `ExternalLinkPolicy` confirms before opening. Found here, away from the
     /// UI actor, because a document can hold a hundred thousand of them.
     public let linksNeedingConfirmation: Set<URL>
@@ -54,6 +55,7 @@ public struct DocumentTextIndex: Sendable {
         source = text
         guard markdown else {
             self.parts = []; self.headings = []; self.rendered = []; self.isSourceOnly = false; self.requiresEnhancedRendering = false
+            requiresDiagramScript = false
             self.linksNeedingConfirmation = []; self.isDivided = false
             return
         }
@@ -69,11 +71,13 @@ public struct DocumentTextIndex: Sendable {
             // bound on it.
             plan = enhanced ? LongDocument.Plan() : try LongDocument.plan(document, dividedAbove: dividedAbove)
             requiresEnhancedRendering = enhanced
+            requiresDiagramScript = enhanced && EnhancedMarkdownPolicy.mayContainDiagram(text, parsed: document)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             // Source is then the only way to read the document, so Find must still work there.
             self.parts = []; self.headings = []; self.rendered = []; self.isSourceOnly = true; self.requiresEnhancedRendering = false
+            requiresDiagramScript = false
             self.linksNeedingConfirmation = []; self.isDivided = false
             return
         }

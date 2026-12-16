@@ -10,35 +10,43 @@ struct SVGContentView: View {
     let text: String
     let filename: String
     @State private var prepared: String?
+    @State private var revision = 0
     @State private var rules: WKContentRuleList?
+    @State private var retry = 0
     @State private var error: String?
     @State private var loaded = false
     var body: some View {
         ZStack {
             if let error {
-                ContentUnavailableView("Rendered Preview Unavailable", systemImage: "doc.text", description: Text(error))
+                ContentUnavailableView {
+                    Label("Rendered Preview Unavailable", systemImage: "doc.text")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button("Try Again") { prepared = nil; retry &+= 1 }
+                }
             } else if let prepared, let rules {
-                StaticSVGWebView(svg: prepared, rules: rules, filename: filename,
+                StaticSVGWebView(svg: prepared, revision: revision, rules: rules, filename: filename,
                                  onFinish: { loaded = true }, onFailure: { error = $0 })
                     .opacity(loaded ? 1 : 0)
                     .accessibilityHidden(!loaded)
                 if !loaded { LoadingPlaceholder(label: "Preparing image…", shape: .plain) }
             } else { LoadingPlaceholder(label: "Preparing image…", shape: .plain) }
         }
-        .task(id: ExactText(text: text)) {
-            prepared = nil; rules = nil; error = nil; loaded = false
+        .task(id: PreviewRequest(text: ExactText(text: text), retry: retry)) {
+            error = nil; loaded = false
             do {
                 let svg = try await SVGPreparation.shared.prepare(text)
                 let blockers = try await SVGResourceBlocker.rules()
                 try Task.checkCancellation()
-                rules = blockers; prepared = svg
+                rules = blockers; prepared = svg; revision &+= 1
                 try await Task.sleep(for: .seconds(15))
                 if !loaded {
                     svgRenderingLog.error("SVG rendering exceeded its fifteen-second deadline")
                     error = "This SVG could not finish rendering. Use Source to inspect it."
                 }
             } catch is CancellationError { }
-            catch { self.error = error.localizedDescription }
+            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
 }
@@ -68,6 +76,7 @@ private actor SVGPreparation {
 /// CSP, all-resource blocking and denied navigation are independent boundaries.
 struct StaticSVGWebView: UIViewRepresentable {
     let svg: String
+    var revision = 0
     let rules: WKContentRuleList
     let filename: String
     let onFinish: () -> Void
@@ -95,10 +104,10 @@ struct StaticSVGWebView: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: WKWebView, context: Context) {
-        guard context.coordinator.svg != svg else { return }
-        context.coordinator.svg = svg
-        context.coordinator.trace("load requested", view)
-        view.loadHTMLString(Self.html(svg), baseURL: nil)
+        let coordinator = context.coordinator
+        guard coordinator.revision != revision || coordinator.svg.map({ sameBytes($0, svg) }) != true else { return }
+        coordinator.revision = revision
+        coordinator.load(svg, in: view)
     }
     static func html(_ svg: String) -> String {
         """
@@ -108,11 +117,26 @@ struct StaticSVGWebView: UIViewRepresentable {
         """
     }
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.cancelRearm()
         coordinator.trace("dismantled", view)
         view.stopLoading(); view.navigationDelegate = nil
     }
     final class Coordinator: NSObject, WKNavigationDelegate {
         var svg: String?
+        var revision = 0
+        private var navigation: WKNavigation?
+        private var recovered = false
+        private var recoveryCount = 0
+        private static let maximumRecoveries = 3
+        private var rearmTask: Task<Void, Never>?
+        func cancelRearm() { rearmTask?.cancel(); rearmTask = nil }
+        func load(_ svg: String, in view: WKWebView, recovering: Bool = false) {
+            cancelRearm()
+            self.svg = svg; recovered = recovering
+            recoveryCount = recovering ? recoveryCount + 1 : 0
+            trace("load requested", view)
+            navigation = view.loadHTMLString(StaticSVGWebView.html(svg), baseURL: nil)
+        }
         private let diagnosticID = UUID().uuidString
         func trace(_ event: String, _ view: WKWebView) {
             svgRenderingLog.notice("SVG \(self.diagnosticID, privacy: .public) \(event, privacy: .public): attached=\(view.window != nil, privacy: .public) width=\(Double(view.bounds.width), privacy: .public) height=\(Double(view.bounds.height), privacy: .public) loading=\(view.isLoading, privacy: .public) progress=\(view.estimatedProgress, privacy: .public)")
@@ -129,10 +153,31 @@ struct StaticSVGWebView: UIViewRepresentable {
         }
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { trace("started", webView) }
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { trace("committed", webView) }
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { trace("finished", webView); onFinish() }
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { trace("failed", webView); onFailure("This SVG could not be rendered. Use Source to inspect it.") }
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { trace("failed", webView); onFailure("This SVG could not be rendered. Use Source to inspect it.") }
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { trace("process terminated", webView); onFailure("The image preview stopped. Use Source or refresh to try again.") }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard navigation === self.navigation else { return }
+            if recovered, recoveryCount < Self.maximumRecoveries {
+                cancelRearm()
+                let finishedNavigation = navigation
+                rearmTask = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    guard let self, self.navigation === finishedNavigation else { return }
+                    self.recovered = false; self.rearmTask = nil
+                }
+            }
+            trace("finished", webView); onFinish()
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            guard navigation === self.navigation else { return }
+            trace("failed", webView); onFailure("This SVG could not be rendered. Use Source to inspect it.")
+        }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            self.webView(webView, didFail: navigation, withError: error)
+        }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            trace("process terminated", webView)
+            guard let svg, !recovered else { onFailure("The image preview stopped. Use Source to inspect it."); return }
+            load(svg, in: webView, recovering: true)
+        }
     }
 }
 #endif

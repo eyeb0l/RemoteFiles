@@ -20,6 +20,36 @@ import WebKit
 import RemoteFilesCore
 
 @MainActor final class BoundedSourceDisplayTests: XCTestCase {
+    func testSourceSamplesContinuousScrollingAndAlwaysCapturesOnSettle() {
+        let view = SourceTextView(usingTextLayoutManager: true)
+        view.frame = CGRect(x: 0, y: 0, width: 320, height: 300)
+        view.contentInsetAdjustmentBehavior = .never
+        view.contentInset.top = 48
+        view.text = String(repeating: "a line\n", count: 200)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.clampedY(-120), -48)
+        let coordinator = BoundedSourceTextView.Coordinator()
+        var captures = 0
+        view.onPosition = { _, _ in captures += 1 }
+        view.pendingOffset = .zero
+        view.pendingReveal = NSRange(location: 2, length: 1)
+        coordinator.scrollViewDidEndDecelerating(view)
+        view.pendingOffset = nil
+        coordinator.scrollViewDidEndDecelerating(view)
+        XCTAssertEqual(captures, 0, "Neither restoration nor a pending Find reveal should overwrite the saved location")
+        view.pendingReveal = nil
+        let start = ContinuousClock.now
+        for _ in 0..<60 { coordinator.sampleScroll(view, now: start) }
+        XCTAssertEqual(captures, 1)
+        coordinator.sampleScroll(view, now: start + .milliseconds(201))
+        XCTAssertEqual(captures, 2)
+        coordinator.scrollViewDidEndDragging(view, willDecelerate: true)
+        XCTAssertEqual(captures, 2)
+        coordinator.scrollViewDidEndDecelerating(view)
+        coordinator.scrollViewDidEndDragging(view, willDecelerate: false)
+        XCTAssertEqual(captures, 4)
+    }
+
     func testSmallJSONWrapsByDefaultAndCanScrollHorizontally() async throws {
         // Below every bounded-layout threshold: this reproduces ordinary JSON
         // lines extending past an iPhone viewport, rather than the huge-file path.
@@ -226,6 +256,22 @@ import RemoteFilesCore
         XCTAssertFalse(view.configuration.websiteDataStore.isPersistent)
     }
 
+    func testSVGRecoversOncePerPreparedDocument() async throws {
+        let rules = try await SVGResourceBlocker.rules()
+        let view = WKWebView(frame: .zero, configuration: StaticSVGWebView.configuration(rules: rules))
+        var failures = 0
+        let coordinator = StaticSVGWebView.Coordinator(onFinish: {}, onFailure: { _ in failures += 1 })
+        coordinator.load("<svg/>", in: view)
+        coordinator.webViewWebContentProcessDidTerminate(view)
+        XCTAssertEqual(failures, 0)
+        coordinator.webViewWebContentProcessDidTerminate(view)
+        XCTAssertEqual(failures, 1)
+        coordinator.load("<svg><rect/></svg>", in: view)
+        coordinator.webViewWebContentProcessDidTerminate(view)
+        XCTAssertEqual(failures, 1)
+        view.stopLoading()
+    }
+
     func testStaticSVGRendererDisablesContentJavaScriptAndUsesNoPersistentData() async throws {
         let rules = try await SVGResourceBlocker.rules()
         let renderer = StaticSVGWebView(svg: "<svg/>", rules: rules, filename: "safe.svg", onFinish: {}, onFailure: { _ in })
@@ -395,6 +441,10 @@ import RemoteFilesCore
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
         try await wait("script-only entry", failure: { nil }) { finished }
         XCTAssertTrue(needsScripts, "An app entry file must not be presented as a successfully rendered blank page")
+        func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(views) }
+        let web = try XCTUnwrap(views(window).compactMap { $0 as? WKWebView }.first)
+        let coordinator = try XCTUnwrap(web.navigationDelegate as? StaticHTMLWebView.Coordinator)
+        XCTAssertFalse(coordinator.finishedLoading, "A script-only shell must bypass native geometry and position tracking")
     }
     /// A page chooses its links' text. A link whose text shows a different address from where it
     /// leads, or that is plain http, is handed over for confirmation; the rest open as before.
