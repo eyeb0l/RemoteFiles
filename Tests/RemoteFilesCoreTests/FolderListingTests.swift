@@ -5,6 +5,32 @@ import Foundation
 
 /// The fast paths must agree with the slower definitions they replace, on every kind of name.
 final class FolderListingTests: XCTestCase {
+    func testSelectAndDeselectAllOnlyChangeVisibleMarks() {
+        let rows = ["café", "cafe\u{301}", "c"].map { FolderRow(.init(name: $0, path: "/" + $0, kind: .file)) }
+        var marks = FolderMarks(all: [rows[0]])
+        let visible = Array(rows.dropFirst())
+        marks = marks.reconciled(listing: rows, visible: visible)
+        marks.setVisible(visible, selected: true)
+        XCTAssertEqual(marks.hidden, 1)
+        XCTAssertEqual(marks.entries(in: rows).map { RemotePathKey($0.path) }, rows.map(\.pathKey))
+        marks.setVisible(visible, selected: false)
+        XCTAssertEqual(marks.hidden, 1)
+        XCTAssertEqual(marks.count, 1)
+        XCTAssertTrue(marks.contains(rows[0].pathKey))
+        XCTAssertFalse(marks.contains(rows[1].pathKey))
+    }
+
+    func testDestinationFoldersToggleHiddenWithoutOfferingRegularFiles() {
+        let listing = FolderListing(.init(path: "/", entries: [
+            .init(name: ".config", path: "/.config", kind: .directory),
+            .init(name: "file", path: "/file", kind: .file),
+            .init(name: "docs", path: "/docs", kind: .directory)
+        ]))
+        let choices = DestinationFolders(listing)
+        XCTAssertEqual(choices.visible.map(\.entry.name), ["docs"])
+        XCTAssertEqual(Set(choices.all.map(\.entry.name)), [".config", "docs"])
+    }
+
     func testFrozenSelectionAndByteDistinctCursor() {
         let rows = ["café", "cafe\u{301}", "d"].map { FolderRow(.init(name: $0, path: "/" + $0, kind: .file)) }
         var cursor = FolderCursor()

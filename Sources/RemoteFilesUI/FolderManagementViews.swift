@@ -198,12 +198,12 @@ struct MoveDestinationPicker: View {
     let folder: String
     let entries: [RemoteEntry]
     /// Whether the folder the move was asked from shows hidden files, so that the same folders are offered.
-    let showHidden: Bool
+    @State private var showHidden: Bool
     @State private var path: [MovePlace]
     @State private var working = false
 
     init(model: AppModel, profile: ConnectionProfile, folder: String, entries: [RemoteEntry], showHidden: Bool = false) {
-        self.model = model; self.profile = profile; self.folder = folder; self.entries = entries; self.showHidden = showHidden
+        self.model = model; self.profile = profile; self.folder = folder; self.entries = entries; _showHidden = State(initialValue: showHidden)
         _path = State(initialValue: Self.ancestors(of: folder))
     }
 
@@ -223,9 +223,9 @@ struct MoveDestinationPicker: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            MoveDestinationFolder(model: model, profile: profile, source: folder, entries: entries, requestedPath: "/", title: title, showHidden: showHidden, working: $working)
+            MoveDestinationFolder(model: model, profile: profile, source: folder, entries: entries, requestedPath: "/", title: title, showHidden: $showHidden, working: $working)
                 .navigationDestination(for: MovePlace.self) { place in
-                    MoveDestinationFolder(model: model, profile: profile, source: folder, entries: entries, requestedPath: place.path, title: title, showHidden: showHidden, working: $working)
+                    MoveDestinationFolder(model: model, profile: profile, source: folder, entries: entries, requestedPath: place.path, title: title, showHidden: $showHidden, working: $working)
                 }
         }
         .interactiveDismissDisabled(working)
@@ -245,10 +245,11 @@ private struct MoveDestinationFolder: View {
     let entries: [RemoteEntry]
     let requestedPath: String
     let title: String
-    let showHidden: Bool
+    @Binding var showHidden: Bool
     @Binding var working: Bool
     @State private var listing: FolderListing?
-    @State private var folders: [FolderRow] = []
+    @State private var destinations: DestinationFolders?
+    private var folders: [FolderRow] { (showHidden ? destinations?.all : destinations?.visible) ?? [] }
     @State private var error: String?
     @State private var attempt = 0
     @State private var newFolder = false
@@ -337,6 +338,11 @@ private struct MoveDestinationFolder: View {
         // Beside the way back up a folder, Cancel would crowd it; on the far side it reads as the sheet's.
         .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Cancel") { model.sheet = nil }.disabled(working) } }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu("Folder Options", systemImage: "ellipsis") {
+                    Toggle("Show Hidden Folders", isOn: $showHidden)
+                }.disabled(working)
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button("New Folder", systemImage: "folder.badge.plus") { newFolder = true }
                     .disabled(!model.canManageFiles || listing == nil || working)
@@ -356,13 +362,12 @@ private struct MoveDestinationFolder: View {
         error = nil
         do {
             let snapshot = try await model.service.listDirectory(profile: profile, path: requestedPath)
-            let hidden = showHidden
-            let prepared = await Task.detached(priority: .userInitiated) { () -> (FolderListing, [FolderRow]) in
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (FolderListing, DestinationFolders) in
                 let value = FolderListing(snapshot)
-                return (value, value.visible(query: "", showHidden: hidden, order: .name, options: .init()).filter { $0.entry.effectiveKind == .directory })
+                return (value, DestinationFolders(value))
             }.value
             guard !Task.isCancelled else { return }
-            listing = prepared.0; folders = prepared.1
+            listing = prepared.0; destinations = prepared.1
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
             self.error = error.localizedDescription
@@ -419,7 +424,78 @@ private struct MoveDestinationFolder: View {
     }
 }
 
-/// What a folder offers for the items marked in it, in place of its usual bottom edge.
+/// Keep the field and any server error together. The folder presents the editor or a
+/// security prompt from onDismiss, once this sheet has really left the screen.
+struct NewFilePrompt: View {
+    struct Outcome {
+        let revision: Int
+        let result: Result<RemoteEntry, Error>
+        var document: EditorDocument?
+        static func created(path: String, version: RemoteFileVersion?, hasDraft: Bool, revision: Int) -> Self {
+            let entry = RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file, size: 0, modifiedAt: version?.modifiedAt)
+            var outcome = Self(revision: revision, result: .success(entry))
+            if let version, version.size == 0, !hasDraft {
+                outcome.document = EditorDocument(text: "", format: .init(), version: version, focusOnOpen: true)
+            }
+            return outcome
+        }
+    }
+    let model: AppModel, profile: ConnectionProfile, listing: FolderListing?
+    let finish: (Outcome) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    @State private var name = ""
+    @State private var failure: String?
+    @State private var working = false
+    private var problem: String? { NewFolderPrompt.problem(name, in: listing) }
+    private var canCreate: Bool {
+        !working && model.canManageFiles && model.canEditFiles && listing != nil &&
+            model.profile(profile.id) == profile && !name.isEmpty && problem == nil
+    }
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("File name", text: $name)
+                        .focused($focused).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .disabled(working).onSubmit(create)
+                        .onChange(of: RemotePathKey(name)) { failure = nil }
+                } footer: {
+                    if let message = problem ?? failure { Text(message).foregroundStyle(.red) }
+                    else if working { ProgressView("Creating file…") }
+                }
+            }
+            .navigationTitle("New File").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(working) }
+                ToolbarItem(placement: .confirmationAction) { Button("Create", action: create).disabled(!canCreate) }
+            }
+        }
+        .interactiveDismissDisabled(working)
+        .onAppear { focused = true }
+    }
+    private func create() {
+        guard canCreate, let listing else { return }
+        let revision = model.sessionRevision, path = RemotePath.appending(name, to: listing.path)
+        working = true; failure = nil
+        Task {
+            defer { working = false }
+            do {
+                let saved = try await model.saveFile(profile: profile, path: path, contents: Data(), expecting: .absent)
+                // A deleted file might still have a recoverable draft. Leave recovery to the reader.
+                await model.draftWork?.value
+                let draft = await model.editorDrafts?.draft(for: profile, path: path)
+                finish(.created(path: path, version: saved.version, hasDraft: draft != nil, revision: revision))
+            } catch RemoteSaveError.changed {
+                failure = "That name is already in use."
+            } catch {
+                if model.isSecurityError(error) { finish(.init(revision: revision, result: .failure(error))) }
+                else { failure = error.localizedDescription }
+            }
+        }
+    }
+}
+
 struct NewFolderPrompt: ViewModifier {
     let model: AppModel, profile: ConnectionProfile
     let listing: FolderListing?

@@ -1060,6 +1060,9 @@ final class AppModel {
             await updateLibrary { $0.identities.removeAll { $0.id == id } }
         } catch { errorMessage = error.localizedDescription }
     }
+    func removeFavourite(_ location: SavedLocation) async {
+        await updateLibrary { $0.favourites.removeAll { $0.id == location.id } }
+    }
     func favourite(profile: ConnectionProfile, path: String) async {
         let id = profile.id
         if metadata.favourites.contains(where: { $0.connectionID == id && $0.path == path }) {
@@ -1254,9 +1257,12 @@ final class AppModel {
     private func closeHostSession(_ id: UUID) async {
         await (service as? any HostSessionClosing)?.closeSession(of: id)
     }
+    /// The split view responds to explicit destinations picked outside its own columns.
+    private(set) var workspaceSelection = 0
     /// Quick Open names an exact destination, even if the server was parked
     /// elsewhere. Keep the current folder on Back when drilling into a folder.
     func quickOpen(_ route: Route) {
+        workspaceSelection &+= 1
         if routes.last?.connectionID == route.connectionID, case .folder(let id, let path) = route {
             showFolder(id, path: path)
         } else {
@@ -1337,7 +1343,17 @@ final class AppModel {
         revealRequest = nil
         return request.path
     }
+    func canReveal(_ profile: ConnectionProfile, entry: RemoteEntry) -> Bool {
+        guard self.profile(profile.id) == profile, RemotePath.isAbsolute(entry.path), entry.path != "/",
+              RemotePath.components(of: entry.path).allSatisfy({ RemotePath.isSingleName($0) }) else { return false }
+        let parent = RemotePath.parent(of: entry.path)
+        return [entry.navigationRoot, entry.canonicalRoot].compactMap { $0 }.allSatisfy {
+            RemoteResourcePath.contains(parent, in: $0)
+        }
+    }
     func reveal(_ profile: ConnectionProfile, entry: RemoteEntry) {
+        guard canReveal(profile, entry: entry) else { return }
+        workspaceSelection &+= 1
         revealRequest = (UUID(), profile.id, RemotePathKey(entry.path))
         showFolder(profile.id, path: RemotePath.parent(of: entry.path))
     }
@@ -1365,6 +1381,10 @@ final class AppModel {
     var workspaceFile: Route? {
         if case .file = routes.last { return routes.last }
         return nil
+    }
+    func openSearchResult(_ route: Route) {
+        workspaceSelection &+= 1
+        openInWorkspace(route)
     }
     func openInWorkspace(_ route: Route) {
         let currentFolder = workspaceFolder

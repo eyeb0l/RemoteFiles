@@ -241,6 +241,7 @@ struct OfflineFilesView: View {
         path.wrappedValue.isEmpty ? nil : { if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() } }
     }
     @State private var query = ""
+    @State private var folderToRemove: OfflineFolderPin?
     init(model: AppModel, initial: OfflinePin? = nil) {
         self.model = model
         var value = NavigationPath()
@@ -253,6 +254,13 @@ struct OfflineFilesView: View {
         NavigationStack(path: $path) {
             library
                 .searchable(text: $query, prompt: "Search offline files and folders")
+                .alert("Remove offline folder?", isPresented: Binding(get: { folderToRemove != nil }, set: { if !$0 { folderToRemove = nil } }),
+                       presenting: folderToRemove) { folder in
+                    Button("Remove Folder", role: .destructive) { Task { await model.removeOfflineFolder(folder) } }
+                    Button("Cancel", role: .cancel) {}
+                } message: { folder in
+                    Text("This file belongs to “\(folder.name)”. Removing the folder removes all \(folder.fileIDs.count) of its saved files from this device.")
+                }
                 .navigationTitle("Offline Files")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
@@ -287,32 +295,55 @@ struct OfflineFilesView: View {
         let names = model.offlineFolders.map(\.name) + model.standaloneOfflinePins.map(\.filename)
         return Set(Dictionary(grouping: names, by: { $0 }).filter { $0.value.count > 1 }.keys)
     }
-    private func source(_ connection: String, parent path: String) -> String {
-        Set(model.offlinePins.map(\.connectionName) + model.offlineFolders.map(\.connectionName)).count > 1 ? "\(connection) · \(path)" : path
+    static func matches(_ pin: OfflinePin, query: String) -> Bool {
+        pin.filename.localizedStandardContains(query) || pin.path.localizedStandardContains(query) || pin.connectionName.localizedStandardContains(query)
+    }
+    @ViewBuilder private func fileActions(_ pin: OfflinePin, folder: OfflineFolderPin?, swipe: Bool) -> some View {
+        if let folder {
+            // The store updates and removes a snapshot as one unit.
+            // Not a destructive role on swipe: that takes the row away before the confirmation answers.
+            if swipe {
+                Button("Remove Folder", systemImage: "trash") { folderToRemove = folder }.tint(.red)
+            } else {
+                Button("Remove Offline Folder", systemImage: "trash", role: .destructive) { folderToRemove = folder }
+            }
+            Button(swipe ? "Update Folder" : "Update Offline Folder", systemImage: "arrow.clockwise") { model.refreshOfflineFolder(folder) }
+                .tint(.blue).disabled(model.pinningName != nil || !model.isForeground)
+        } else {
+            Button(swipe ? "Remove" : "Remove Offline Copy", systemImage: "trash", role: .destructive) {
+                Task { await model.removeOfflinePin(pin) }
+            }
+            Button(swipe ? "Update" : "Update Offline Copy", systemImage: "arrow.clockwise") { model.refreshOfflinePin(pin) }
+                .tint(.blue).disabled(model.pinningName != nil || !model.isForeground)
+        }
     }
     private var storedBytes: Int64 { Int64(model.offlinePins.reduce(0) { $0 + $1.byteCount }) }
     private static let storageLimit: Int64 = 512 * 1024 * 1024
     private var library: some View {
         let repeated = repeatedNames
+        let multipleConnections = Set(model.offlinePins.map(\.connectionName) + model.offlineFolders.map(\.connectionName)).count > 1
+        func source(_ connection: String, parent path: String) -> String { multipleConnections ? "\(connection) · \(path)" : path }
+        let folders = model.offlineFolders.filter { query.isEmpty || $0.path.localizedStandardContains(query) || $0.connectionName.localizedStandardContains(query) }
+        let pins = query.isEmpty ? model.standaloneOfflinePins : model.offlinePins.filter { Self.matches($0, query: query) }
+        var containingFolder: [UUID: OfflineFolderPin] = [:]
+        if !query.isEmpty {
+            for folder in model.offlineFolders {
+                for id in folder.fileIDs { containingFolder[id] = folder }
+            }
+        }
         return List {
             if let error = model.offlineError {
                 ContentUnavailableView("Offline library unavailable", systemImage: "exclamationmark.folder", description: Text(error))
                     .listRowSeparator(.hidden)
+            } else if !query.isEmpty && folders.isEmpty && pins.isEmpty {
+                ContentUnavailableView.search(text: query).accessibilityIdentifier("offline-no-matches").listRowSeparator(.hidden)
             } else if model.offlinePins.isEmpty && model.offlineFolders.isEmpty {
                 ContentUnavailableView("No offline files", systemImage: "pin", description: Text("Choose Keep Offline in a file’s actions menu, or Keep Folder Offline in Folder actions."))
                     .accessibilityIdentifier("offline-empty")
                     .listRowSeparator(.hidden)
             }
             Section {
-                if !query.isEmpty {
-                    ForEach(model.offlinePins.filter { $0.path.localizedStandardContains(query) || $0.connectionName.localizedStandardContains(query) }) { pin in
-                        NavigationLink(value: OfflineDocumentRoute(pin: pin)) {
-                            LocationRow(name: pin.filename, subtitle: "\(pin.connectionName) · \(pin.path) · \(QuietDate.saved(pin.savedAt))",
-                                        symbol: FileSymbol.name(forFilename: pin.documentFilename))
-                        }
-                    }
-                }
-                ForEach(model.offlineFolders.filter { query.isEmpty || $0.path.localizedStandardContains(query) || $0.connectionName.localizedStandardContains(query) }) { folder in
+                ForEach(folders) { folder in
                     NavigationLink(value: OfflineFolderRoute(folderID: folder.id, path: folder.path)) {
                         LocationRow(name: folder.name,
                                     subtitle: "\(folder.connectionName) · \(folder.path). \(folder.fileIDs.count) files, saved \(folder.savedAt.formatted(date: .abbreviated, time: .shortened))",
@@ -330,29 +361,20 @@ struct OfflineFilesView: View {
                             .disabled(model.pinningName != nil || !model.isForeground)
                     }
                 }
-                ForEach(query.isEmpty ? model.standaloneOfflinePins : []) { pin in
+                ForEach(pins) { pin in
+                    let parent = containingFolder[pin.id]
                     let size = ByteCountFormatter.string(fromByteCount: Int64(pin.byteCount), countStyle: .file)
                     NavigationLink(value: OfflineDocumentRoute(pin: pin)) {
                         LocationRow(name: pin.filename,
                                     subtitle: "\(pin.connectionName) · \(pin.path). Saved \(pin.savedAt.formatted(date: .abbreviated, time: .shortened)), \(size)",
                                     symbol: FileSymbol.name(forFilename: pin.documentFilename),
-                                    visibleSubtitle: repeated.contains(pin.filename) ? source(pin.connectionName, parent: RemotePath.parent(of: pin.path))
+                                    visibleSubtitle: !query.isEmpty ? "\(pin.connectionName) · \(pin.path) · \(QuietDate.saved(pin.savedAt))" : repeated.contains(pin.filename) ? source(pin.connectionName, parent: RemotePath.parent(of: pin.path))
                                         : "\(size) · saved \(QuietDate.saved(pin.savedAt))")
                     }
                     .navigationLinkIndicatorVisibility(.hidden)
                     .accessibilityIdentifier("offline-file-" + pin.filename)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button("Remove", systemImage: "trash", role: .destructive) { Task { await model.removeOfflinePin(pin) } }
-                            .tint(.red)
-                        Button("Update", systemImage: "arrow.clockwise") { model.refreshOfflinePin(pin) }
-                            .tint(.blue)
-                            .disabled(model.pinningName != nil || !model.isForeground)
-                    }
-                    .contextMenu {
-                        Button("Update Offline Copy", systemImage: "arrow.clockwise") { model.refreshOfflinePin(pin) }
-                            .disabled(model.pinningName != nil || !model.isForeground)
-                        Button("Remove Offline Copy", systemImage: "trash", role: .destructive) { Task { await model.removeOfflinePin(pin) } }
-                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) { fileActions(pin, folder: parent, swipe: true) }
+                    .contextMenu { fileActions(pin, folder: parent, swipe: false) }
                 }
             } footer: {
                 VStack(alignment: .leading, spacing: 8) {

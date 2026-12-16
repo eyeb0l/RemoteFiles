@@ -6,6 +6,7 @@ import RemoteFilesCore
 struct ConnectionDetailsView: View {
     let model: AppModel
     let profile: ConnectionProfile
+    let edit: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var exchange: ConnectionKeyExchange?
     @State private var loaded = false
@@ -14,6 +15,9 @@ struct ConnectionDetailsView: View {
         Form {
             if !model.demo, let exchange {
                 Section { KeyExchangeSummary(postQuantum: exchange.isPostQuantum, explanation: explanation(exchange)) }
+            }
+            if !model.demo {
+                Button("Edit Connection", systemImage: "pencil") { edit(); dismiss() }
             }
             Section("Server") {
                 LabeledContent("Address", value: "\(profile.host):\(String(profile.port))")

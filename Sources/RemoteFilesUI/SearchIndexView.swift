@@ -158,7 +158,7 @@ struct SearchIndexView: View {
                             dismiss()
                             // The reader rechecks the canonical search root when fetching current bytes.
                             let entry = match.destination(query: query, options: options, savedRoot: root)
-                            model.openInWorkspace(.file(profile.id, entry))
+                            model.openSearchResult(.file(profile.id, entry))
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(RemotePath.displayName(match.entry.name))

@@ -83,6 +83,8 @@ struct QuickOpenView: View {
     @State private var server: UUID?
     @State private var hidden = false
     @State private var hits: [QuickOpenSources.Hit] = []
+    @State private var selectedIndex = 0
+    @State private var keyboardSelection = false
     @State private var completed: Request?
     @State private var submitted: Request?
     @State private var resolving = false
@@ -97,65 +99,110 @@ struct QuickOpenView: View {
     private var allowsPath: Bool {
         server != nil && (hidden || !RemotePath.components(of: query).contains(where: RemotePath.isHidden))
     }
+    static func defaultServer(active: UUID?, connections: [ConnectionProfile]) -> UUID? {
+        if let active, connections.contains(where: { $0.id == active }) { return active }
+        return connections.count == 1 ? connections.first?.id : nil
+    }
+    private func submit() {
+        if absolute { resolve() }
+        else if completed != request { submitted = request }
+        else if hits.indices.contains(selectedIndex) { open(hits[selectedIndex]) }
+    }
+    private func move(_ delta: Int) {
+        guard completed == request, !absolute, !hits.isEmpty else { return }
+        keyboardSelection = true
+        selectedIndex = min(max(0, selectedIndex + delta), hits.count - 1)
+    }
     var body: some View {
-        List {
+        VStack(spacing: 0) {
             TextField("File name or absolute path", text: $query)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().focused($focus)
-                .submitLabel(.go).onSubmit {
-                    if absolute { resolve() }
-                    else if completed == request {
-                        if let first = hits.first { open(first) }
-                    } else { submitted = request }
-                }
-            if absolute {
-                Picker("Server", selection: $server) {
-                    Text("Choose a server").tag(UUID?.none)
-                    ForEach(model.metadata.connections) { profile in Text(profile.name).tag(Optional(profile.id)) }
-                }
-                Button("Open Path") { resolve() }.disabled(!allowsPath || resolving)
-                if resolving { ProgressView("Opening…") }
-                if let error { Text(error).foregroundStyle(.secondary) }
-            } else if completed == request {
-                if hits.isEmpty { Text("No local matches").foregroundStyle(.secondary) }
-                ForEach(hits) { hit in
-                    Button { open(hit) } label: {
-                        VStack(alignment: .leading) {
-                            Text(RemotePath.displayName(hit.entry.name))
-                            Text((hit.pin?.connectionName ?? model.profile(hit.server)?.name ?? "Server")
-                                + " · " + RemotePath.parent(of: hit.entry.path)).font(.caption).foregroundStyle(.secondary)
-                            if let pin = hit.pin { Text("Offline · \(pin.savedAt.formatted())").font(.caption) }
+                .submitLabel(.go).onSubmit(submit)
+                .textFieldStyle(.roundedBorder).padding(.horizontal).padding(.vertical, 8)
+            ScrollViewReader { scroll in
+                List {
+                    if absolute {
+                        Picker("Server", selection: $server) {
+                            Text("Choose a server").tag(UUID?.none)
+                            ForEach(model.metadata.connections) { profile in Text(profile.name).tag(Optional(profile.id)) }
                         }
-                    }.buttonStyle(.plain)
-                    .accessibilityIdentifier("quick-open-result")
+                        Button("Open Path") { resolve() }.disabled(!allowsPath || resolving)
+                        if resolving { ProgressView("Opening…") }
+                        if let error { Text(error).foregroundStyle(.secondary) }
+                    } else if !hits.isEmpty {
+                        let stale = completed != request
+                        ForEach(Array(hits.enumerated()), id: \.element.id) { index, hit in
+                            let selected = !stale && keyboardSelection && selectedIndex == index
+                            Button { open(hit) } label: {
+                                VStack(alignment: .leading) {
+                                    Text(RemotePath.displayName(hit.entry.name))
+                                    Text((hit.pin?.connectionName ?? model.profile(hit.server)?.name ?? "Server")
+                                        + " · " + RemotePath.parent(of: hit.entry.path)).font(.caption).foregroundStyle(.secondary)
+                                    if let pin = hit.pin { Text("Offline · \(pin.savedAt.formatted())").font(.caption) }
+                                }
+                            }.buttonStyle(.plain)
+                            .disabled(stale)
+                            .opacity(stale ? 0.55 : 1)
+                            .id(hit.id)
+                            .listRowBackground(selected ? Color.accentColor.opacity(0.18) : nil)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityIdentifier("quick-open-result")
+                        }
+                    } else if completed == request { Text("No local matches").foregroundStyle(.secondary) }
+                    else { ProgressView("Searching…") }
                 }
-            } else { ProgressView("Searching…") }
+                .onChange(of: selectedIndex) {
+                    if keyboardSelection, hits.indices.contains(selectedIndex) { scroll.scrollTo(hits[selectedIndex].id) }
+                }
+            }
+        }
+        .background {
+            let canMove = completed == request && !absolute && !hits.isEmpty
+            PresentationKeyHost(keys: [
+                .init("Cancel", UIKeyCommand.inputEscape) { model.sheet = nil },
+                .init("Previous Result", UIKeyCommand.inputUpArrow, available: canMove) { move(-1) },
+                .init("Next Result", UIKeyCommand.inputDownArrow, available: canMove) { move(1) }
+            ], enabled: {
+                guard case .quickOpen = model.sheet else { return false }
+                return PlainKeyCommands.shared.editingField?.markedTextRange == nil
+            }).frame(width: 0, height: 0)
         }
         .navigationTitle("Quick Open").navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { model.sheet = nil } }
             ToolbarItem { Menu("Options", systemImage: "ellipsis") { Toggle("Show Hidden Files", isOn: $hidden) } }
         }
-        .onAppear { focus = true }
+        .onAppear {
+            server = Self.defaultServer(active: model.routes.last?.connectionID, connections: model.metadata.connections)
+            focus = true
+        }
         .onDisappear { pathTask?.cancel() }
-        .onChange(of: request) { _, new in
+        .onChange(of: request) { old, new in
+            if old.hidden != new.hidden || old.revision != new.revision || !new.foreground || absolute { hits = [] }
+            selectedIndex = 0; keyboardSelection = false
             pathTask?.cancel()
             if new != submitted { submitted = nil }
         }
         .onChange(of: server) { pathTask?.cancel() }
         .task(id: request) {
-            hits = []; error = nil; completed = nil
+            error = nil; completed = nil
             guard !absolute, model.isForeground else { return }
-            let source = model.quickOpenSources(), work = request
+            let work = request
+            if !work.query.path.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            guard !Task.isCancelled, work == request else { return }
+            let source = model.quickOpenSources()
             let worker = Task.detached { try source.matches(work.query.path, hidden: work.hidden) }
             let result = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, work == request, let result else { return }
-            hits = result; completed = work
+            selectedIndex = 0; keyboardSelection = false; hits = result; completed = work
             if submitted == work, let first = result.first { submitted = nil; open(first) }
             else { submitted = nil }
         }
     }
     private func open(_ hit: QuickOpenSources.Hit) {
-        guard completed == request, model.isForeground else { return }
+        guard case .quickOpen = model.sheet, completed == request, model.isForeground else { return }
         if let pin = hit.pin {
             model.openOfflineCopy(pin)
         } else if model.profile(hit.server) != nil {

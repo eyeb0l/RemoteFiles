@@ -6,7 +6,7 @@ Connect to an existing SSH/SFTP server, verify its identity, and understand how 
 
 ## Before you connect
 
-The connection form shows what every connection needs. **Advanced** holds the SSH port, the jump host and **Require Post-Quantum Key Exchange**; it opens by itself when editing a connection that uses any of them. A folder's actions menu has **Connection Details**, which shows whether the open connection's key exchange is post-quantum; see [seeing and requiring it](KEY_SUPPORT.md#seeing-and-requiring-it). **Before you connect** summarises the requirements below, including a Tailscale tip. Connections saved with the former **Show Tailscale Setup Tips** option keep that stored value, which never changed how the app connects.
+The connection form shows what every connection needs. **Advanced** holds the SSH port, the jump host and **Require Post-Quantum Key Exchange**; it opens by itself when editing a connection that uses any of them. A folder's actions menu has **Connection Details**, which shows whether the open connection's key exchange is post-quantum; see [seeing and requiring it](KEY_SUPPORT.md#seeing-and-requiring-it). Choose **Edit Connection** in those details to change the saved settings. **Before you connect** summarises the requirements below, including a Tailscale tip. Connections saved with the former **Show Tailscale Setup Tips** option keep that stored value, which never changed how the app connects.
 
 <img src="screenshots/simplified-ui/connection.png" width="240" alt="Add Connection form with Server and SSH identity sections, and Advanced expanded to show only the SSH port and Use Jump Host">
 

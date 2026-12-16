@@ -65,6 +65,89 @@ import RemoteFilesCore
                           "the menu's Enter and Exit Full Screen follow the reader")
     }
 
+    // XCTest types Escape as text. Exercise UIKit's installed command and the real app delegate
+    // in each SwiftUI presentation, including the states in which Escape must pass through.
+    func testEscapeCancelsQuickOpenAndLeavesEditorFullScreenOnlyWhenInFront() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(directory: directory)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene), root = UIViewController()
+        window.rootViewController = root; window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let delegate = RemoteFilesAppDelegate()
+        PlainKeyCommands.shared.attach(root)
+        func escape(in sheet: UIViewController) throws -> UIKeyCommand {
+            let key = try XCTUnwrap(sheet.keyCommands?.first { $0.input == UIKeyCommand.inputEscape })
+            XCTAssertEqual(key.action, #selector(RemoteFilesAppDelegate.closeReaderFind(_:)))
+            XCTAssertTrue(key.wantsPriorityOverSystemBehavior)
+            return key
+        }
+        model.sheet = .quickOpen
+        let quick = UIHostingController(rootView: NavigationStack { QuickOpenView(model: model) })
+        present(quick, from: root)
+        let cancel = try escape(in: quick)
+        XCTAssertTrue(delegate.responds(to: cancel.action))
+        delegate.closeReaderFind(cancel)
+        XCTAssertNil(model.sheet)
+        dismiss(quick)
+
+        let profile = ConnectionProfile(name: "Demo", host: "demo.invalid", username: "demo", identityID: UUID())
+        let entry = RemoteEntry(name: "test.txt", path: "/test.txt", kind: .file)
+        let file = AppModel.FullScreenFile(connectionID: profile.id, path: entry.path)
+        model.fullScreenFile = file
+        let editor = UIHostingController(rootView: DocumentEditorView(model: model, profile: profile, entry: entry,
+            document: .init(text: "test", format: .init(), version: nil), fullScreen: model.fullScreen(file)) { _, _ in })
+        present(editor, from: root)
+        let exit = try escape(in: editor)
+        XCTAssertTrue(delegate.responds(to: exit.action))
+        let cover = UIViewController()
+        present(cover, from: editor)
+        XCTAssertFalse(delegate.responds(to: exit.action))
+        XCTAssertEqual(model.fullScreenFile, file)
+        dismiss(cover)
+        delegate.closeReaderFind(exit)
+        XCTAssertNil(model.fullScreenFile)
+        XCTAssertNotNil(editor.view.window)
+        dismiss(editor)
+    }
+
+    func testPresentationKeysFollowTheFrontmostSheetAndYieldToFindAndAlerts() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene), root = UIViewController(), sheet = UIViewController()
+        window.rootViewController = root; window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let keys = PlainKeyCommands(), host = PresentationKeyHost.Controller()
+        keys.attach(root)
+        var enabled = true, ran = ""
+        host.enabled = { enabled }
+        host.update([.init("Exit Full Screen", UIKeyCommand.inputEscape) { ran = "escape" },
+                     .init("Go to Line…", "l", .command) { ran = "line" }])
+        sheet.addChild(host); sheet.view.addSubview(host.view); host.didMove(toParent: sheet)
+        present(sheet, from: root)
+        keys.register(host)
+        XCTAssertTrue(keys.frontmostPresentation === host)
+        let escape = try XCTUnwrap(sheet.keyCommands?.first { $0.input == UIKeyCommand.inputEscape })
+        XCTAssertTrue(escape.wantsPriorityOverSystemBehavior)
+        let action = try XCTUnwrap(escape.action)
+        XCTAssertTrue(keys.canPerform(action))
+        keys.frontmostCloseFind?()
+        XCTAssertEqual(ran, "escape")
+        enabled = false
+        XCTAssertFalse(keys.canPerform(action))
+        XCTAssertNil(keys.frontmostPresentation)
+        enabled = true
+        let alert = UIViewController()
+        present(alert, from: sheet)
+        XCTAssertNil(keys.frontmostPresentation)
+        dismiss(alert)
+        XCTAssertTrue(keys.frontmostPresentation === host)
+        host.detach()
+        XCTAssertNil(keys.frontmostPresentation)
+        XCTAssertFalse(sheet.keyCommands?.contains(escape) == true)
+        dismiss(sheet)
+    }
+
     func testCommandsAreInstalledOnceWithPriority() {
         let keys = PlainKeyCommands(), root = UIViewController()
         keys.attach(root)

@@ -3,7 +3,7 @@
 RemoteFiles can send a file to a server from this device, or copy a file from one server to another. Both are things you ask for, one file or batch at a time: browsing, reading, searching and downloading still never write to a server.
 
 - **Upload:** in a remote folder, choose **Folder actions → Upload Files…** and pick one or more files, or **Upload Photos…** to pick photos and videos from the library. On iPad you can also drag files from another app onto the folder. The photo picker is the system's own: it shows the library without RemoteFiles being given access to it, and hands over only what you choose, as the original's bytes in its own format and under its own name.
-- **Copy:** touch and hold a file and choose **Copy to Server…**, pick a server (the file's own server is offered too) and a folder, then tap **Copy Here**. Between servers, the bytes pass through this device without being stored here. On the same connection, a server that supports `copy-data` copies the bytes itself.
+- **Copy:** touch and hold a file and choose **Copy to Server…**, pick a server (the file's own server is offered too) and a folder, then tap **Copy Here**. In **Folder Options**, jump to an enclosing folder up to the server root, choose one of that server’s favourites or turn on **Show Hidden Folders**. **Cancel** closes the picker from any folder. Between servers, the bytes pass through this device without being stored here. On the same connection, a server that supports `copy-data` copies the bytes itself.
 
 ![Copy destination chooser in dark mode on iPad](screenshots/managed-features/ipad-copy-destination-dark.png)
 

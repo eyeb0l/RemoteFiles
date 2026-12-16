@@ -31,6 +31,22 @@ final class RemoteFileManagementTests: XCTestCase {
         XCTAssertEqual(actual, Data("updated".utf8))
     }
 
+    func testEmptyFileCreationIsExclusiveAndTheFirstEditChecksItsVersion() async throws {
+        let path = "/Projects/new.txt"
+        let created = try await service.saveFile(profile: profile, path: path, contents: Data(), expecting: .absent, limit: 256)
+        let version = try XCTUnwrap(created.version)
+        XCTAssertEqual(version.size, 0)
+        let listed = try await names("/Projects")
+        XCTAssertTrue(listed.contains("new.txt"))
+        do {
+            _ = try await service.saveFile(profile: profile, path: path, contents: Data(), expecting: .absent, limit: 256)
+            XCTFail("A second create must not replace the first file")
+        } catch RemoteSaveError.changed {}
+        _ = try await service.saveFile(profile: profile, path: path, contents: Data("first edit".utf8), expecting: .version(version), limit: 256)
+        let saved = try await service.readFile(profile: profile, path: path, limit: 256)
+        XCTAssertEqual(saved, Data("first edit".utf8))
+    }
+
     func testCreateFolderIsExclusiveAndStartsEmpty() async throws {
         try await service.createFolder(profile: profile, directory: "/Projects", name: "New")
         let items = try await names("/Projects/New")

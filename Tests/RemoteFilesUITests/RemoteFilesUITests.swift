@@ -317,6 +317,27 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(file.waitForNonExistence(timeout: 5))
     }
 
+    func testOfflineSearchShowsNoMatchesAndOffersActionsOnAResult() {
+        let app = openDemoOfflineNavigationGuide()
+        app.navigationBars.buttons["Offline Files"].tap()
+        let file = app.buttons["offline-file-Navigation guide.md"]
+        XCTAssertTrue(file.waitForExistence(timeout: 5))
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+        field.tap(); field.typeText("unlikelymissingname")
+        let empty = app.descendants(matching: .any)["offline-no-matches"].firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(file.exists)
+        field.buttons["Clear text"].tap()
+        field.typeText("guide")
+        XCTAssertTrue(file.waitForExistence(timeout: 5))
+        file.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Update Offline Copy"].waitForExistence(timeout: 5))
+        app.buttons["Remove Offline Copy"].tap()
+        XCTAssertTrue(file.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(empty.waitForExistence(timeout: 5))
+    }
+
     func testQuickOpenOfflineResultKeepsItsReaderAfterBackgrounding() throws {
         let app = openDemoOfflineNavigationGuide()
         let file = app.buttons["offline-file-Navigation guide.md"]
@@ -2673,7 +2694,7 @@ final class FileManagementUITests: XCTestCase {
         }
     }
 
-    func testQuickOpenReturnFindsACachedFileAndPathsRequireAServer() throws {
+    func testQuickOpenReturnFindsACachedFileAndPathsUseTheActiveServer() throws {
         let app = launch()
         let field = app.textFields["File name or absolute path"]
         app.typeKey("p", modifierFlags: .command)
@@ -2686,23 +2707,127 @@ final class FileManagementUITests: XCTestCase {
 
         app.typeKey("p", modifierFlags: .command)
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        field.tap(); field.typeText("/Projects/Reports/2026/Quarterly review.md\n")
+        field.tap(); field.typeText("/Projects/Reports/2026/Quarterly review.md")
         let open = app.buttons["Open Path"]
         XCTAssertTrue(open.waitForExistence(timeout: 5))
-        XCTAssertFalse(open.isEnabled, "An absolute path has no implicit server")
+        XCTAssertTrue(open.isEnabled, "Quick Open uses the active connection")
         XCTAssertFalse(app.buttons["quick-open-result"].exists)
-        let server = app.buttons.matching(NSPredicate(format: "label == %@ OR (label == %@ AND value == %@)",
+        let server = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR (label == %@ AND value == %@)",
+            "Server, Studio Server · Demo", "Server", "Studio Server · Demo")).firstMatch
+        XCTAssertTrue(server.waitForExistence(timeout: 5), app.debugDescription)
+        server.tap()
+        app.buttons["Choose a server"].tap()
+        XCTAssertFalse(open.isEnabled, "Clearing the server removes permission to open the absolute path")
+        let cleared = app.buttons.matching(NSPredicate(format: "label == %@ OR (label == %@ AND value == %@)",
             "Server, Choose a server", "Server", "Choose a server")).firstMatch
-        XCTAssertTrue(server.waitForExistence(timeout: 5), app.debugDescription); server.tap()
+        XCTAssertTrue(cleared.waitForExistence(timeout: 5), app.debugDescription); cleared.tap()
         let demo = app.buttons["Studio Server · Demo"]
         XCTAssertTrue(demo.waitForExistence(timeout: 5), app.debugDescription); demo.tap()
-        XCTAssertTrue(open.isEnabled); open.tap()
+        XCTAssertTrue(open.isEnabled)
+        field.tap(); field.typeText("\n")
         XCTAssertTrue(app.navigationBars["Quarterly review.md"].waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertFalse(source.exists, "The new title must not retain the previous document")
         app.buttons["Source"].tap()
         XCTAssertTrue(source.waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertTrue((source.value as? String ?? "").hasPrefix("# A little closer to home"))
+    }
+
+    func testCopyPickerJumpsToRootAndCancelsWithoutChangingTheSource() {
+        let app = launch()
+        row("Example.swift", in: app).press(forDuration: 1)
+        app.buttons["Copy to Server…"].tap()
+        let server = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Studio Server · Demo, demo.invalid")).firstMatch
+        XCTAssertTrue(server.waitForExistence(timeout: 10)); server.tap()
+        let options = app.buttons["Folder Options"]
+        XCTAssertTrue(options.waitForExistence(timeout: 10), app.debugDescription)
+        options.tap()
+        XCTAssertTrue(app.buttons["Show Hidden Folders"].waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.buttons["/Projects/Reports"].exists, app.debugDescription)
+        app.buttons["/"].tap()
+        XCTAssertTrue(app.navigationBars["/"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(options.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(row("Example.swift", in: app).isHittable)
+    }
+
+    func testHomeRemovesAFavouriteWithoutRemovingItsDemoServer() {
+        continueAfterFailure = false
+        let app = XCUIApplication.underTest(); app.launchArguments = ["--demo"]; app.launch()
+        let reports = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Reports, Studio Server")).firstMatch
+        XCTAssertTrue(reports.waitForExistence(timeout: 15))
+        reports.swipeLeft()
+        let remove = app.buttons["Remove Favourite"].firstMatch
+        XCTAssertTrue(remove.waitForExistence(timeout: 5), app.debugDescription)
+        remove.tap()
+        XCTAssertTrue(reports.waitForNonExistence(timeout: 5))
+        let server = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Studio Server · Demo, demo.invalid")).firstMatch
+        XCTAssertTrue(server.exists)
+        server.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Disconnect"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Edit Connection"].exists)
+        XCTAssertFalse(app.buttons["Delete Connection"].exists)
+    }
+
+    func testNewFileValidatesInlineAndOpensTheEditorForTheFirstSave() {
+        let app = launch()
+        app.buttons["Folder actions"].tap()
+        app.buttons["New File"].tap()
+        let field = app.textFields["File name"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+        field.tap(); field.typeText("Example.swift")
+        XCTAssertTrue(app.staticTexts["That name is already in use."].waitForExistence(timeout: 5))
+        let create = app.buttons["Create"]
+        XCTAssertFalse(create.isEnabled)
+        field.typeText(".txt")
+        create.tap()
+        let text = waitForEditor(in: app)
+        text.typeText("first edit")
+        app.buttons["editor-save"].tap()
+        XCTAssertTrue(app.staticTexts["Saved"].waitForExistence(timeout: 10), app.debugDescription)
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(text.waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.navigationBars["Example.swift.txt"].waitForExistence(timeout: 10))
+        app.buttons["Document actions"].tap()
+        app.buttons["Show in Folder"].tap()
+        XCTAssertTrue(row("Example.swift.txt", in: app).waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    func testQuickOpenArrowsKeepTheFieldEditingAndReturnOpensTheSelection() {
+        let app = launch()
+        app.typeKey("p", modifierFlags: .command)
+        let field = app.textFields["File name or absolute path"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        let hits = app.buttons.matching(identifier: "quick-open-result")
+        XCTAssertTrue(hits.element(boundBy: 1).waitForExistence(timeout: 5))
+        app.typeKey(.downArrow, modifierFlags: [])
+        XCTAssertTrue(hits.element(boundBy: 1).waitForSelection(timeout: 5), app.debugDescription)
+        app.typeKey(.upArrow, modifierFlags: [])
+        XCTAssertTrue(hits.element(boundBy: 0).waitForSelection(timeout: 5), app.debugDescription)
+        field.typeText("Example")
+        XCTAssertEqual(field.value as? String, "Example")
+        field.typeText(".swift\n")
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(app.navigationBars["Example.swift"].waitForExistence(timeout: 10))
+    }
+
+    func testEditorShortcutsOpenLineAndCopyPromptsAndCloseTheEditor() {
+        let app = launch()
+        row("Example.swift", in: app).tap()
+        let text = edit(in: app)
+        text.tap()
+        app.typeKey("l", modifierFlags: .command)
+        let line = app.alerts["Go to Line"]
+        XCTAssertTrue(line.waitForExistence(timeout: 5), app.debugDescription)
+        line.buttons["Cancel"].tap()
+        app.typeKey("s", modifierFlags: [.command, .shift])
+        let copy = app.alerts["Save a Copy"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 5), app.debugDescription)
+        copy.buttons["Cancel"].tap()
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(text.waitForNonExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.navigationBars["Example.swift"].waitForExistence(timeout: 10))
     }
 
     func testNewFolderIsAvailableToQuickOpen() throws {

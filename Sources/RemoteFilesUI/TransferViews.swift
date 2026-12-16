@@ -525,15 +525,30 @@ struct TransferDestinationPicker: View {
     let source: ConnectionProfile
     let entries: [RemoteEntry]
     @Environment(\.dismiss) private var dismiss
+    @State private var path: [Place] = []
+    @State private var showHidden = false
     struct Place: Hashable {
         let connectionID: UUID
         let folder: RemotePathKey
         init(connectionID: UUID, path: String) { self.connectionID = connectionID; folder = RemotePathKey(path) }
     }
+    static func ancestors(of path: String) -> [RemotePathKey] {
+        guard RemotePath.isAbsolute(path) else { return [] }
+        return RemotePath.selfAndAncestors(of: path).dropFirst().map(RemotePathKey.init)
+    }
+    static func guidance(count: Int, holdsSource: Bool) -> String {
+        if holdsSource {
+            return count == 1 ? "This is the folder the file is in. Choose another." : "This folder contains selected files. Choose another."
+        }
+        return count == 1 ? "Copy Here puts the file in this folder." : "Copy Here puts the files in this folder."
+    }
     private var title: String {
         entries.count == 1 ? "Copy “\(RemotePath.displayName(entries[0].exportFilename ?? entries[0].name))”" : "Copy \(entries.count) Files"
     }
     var body: some View {
+        NavigationStack(path: $path) { servers }
+    }
+    private var servers: some View {
         List {
             Section {
                 ForEach(model.metadata.connections) { profile in
@@ -553,7 +568,14 @@ struct TransferDestinationPicker: View {
         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         .navigationDestination(for: Place.self) { place in
             if let profile = model.profile(place.connectionID) {
-                TransferDestinationFolder(model: model, source: source, entries: entries, profile: profile, requestedPath: place.folder.path)
+                TransferDestinationFolder(model: model, source: source, entries: entries, profile: profile, requestedPath: place.folder.path, showHidden: $showHidden) { destination in
+                    let target = Place(connectionID: profile.id, path: destination)
+                    if let existing = path.lastIndex(of: target) {
+                        path.removeSubrange((existing + 1)...)
+                    } else {
+                        path.append(target)
+                    }
+                }
             }
         }
     }
@@ -565,8 +587,11 @@ private struct TransferDestinationFolder: View {
     let entries: [RemoteEntry]
     let profile: ConnectionProfile
     let requestedPath: String
+    @Binding var showHidden: Bool
+    let jump: (String) -> Void
     @State private var listing: FolderListing?
-    @State private var folders: [FolderRow] = []
+    @State private var destinations: DestinationFolders?
+    private var folders: [FolderRow] { (showHidden ? destinations?.all : destinations?.visible) ?? [] }
     @State private var takenNames: [String] = []
     @State private var error: String?
     @State private var attempt = 0
@@ -583,7 +608,7 @@ private struct TransferDestinationFolder: View {
             if let listing {
                 List {
                     if folders.isEmpty {
-                        ContentUnavailableView("No folders here", systemImage: "folder", description: Text("Copy Here puts the file in this folder."))
+                        ContentUnavailableView("No folders here", systemImage: "folder", description: holdsSource ? nil : Text(TransferDestinationPicker.guidance(count: entries.count, holdsSource: false)))
                             .listRowSeparator(.hidden)
                     }
                     ForEach(folders, id: \.pathKey) { row in
@@ -598,7 +623,7 @@ private struct TransferDestinationFolder: View {
                 .safeAreaInset(edge: .bottom) {
                     VStack(spacing: 6) {
                         if holdsSource {
-                            Text("This is the folder the file is in. Choose another.").font(.footnote).foregroundStyle(.secondary)
+                            Text(TransferDestinationPicker.guidance(count: entries.count, holdsSource: true)).font(.footnote).foregroundStyle(.secondary)
                         }
                         Button { copyHere(listing) } label: {
                             Label("Copy Here", systemImage: "arrow.down.doc").frame(maxWidth: .infinity)
@@ -622,6 +647,28 @@ private struct TransferDestinationFolder: View {
         .navigationSubtitle(profile.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) { Button("Cancel") { model.sheet = nil } }
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu("Folder Options", systemImage: "ellipsis") {
+                    Toggle("Show Hidden Folders", isOn: $showHidden)
+                    let ancestors = TransferDestinationPicker.ancestors(of: path)
+                    if !ancestors.isEmpty {
+                        Section("Enclosing Folders") {
+                            ForEach(ancestors, id: \.self) { parent in
+                                Button(RemotePath.displayName(parent.path), systemImage: "folder") { jump(parent.path) }
+                            }
+                        }
+                    }
+                    let favourites = model.metadata.favourites.filter { $0.connectionID == profile.id }
+                    if !favourites.isEmpty {
+                        Section("Favourites") {
+                            ForEach(favourites) { location in
+                                Button(RemotePath.displayName(location.path), systemImage: "star") { jump(location.path) }
+                            }
+                        }
+                    }
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button("New Folder", systemImage: "folder.badge.plus") { newFolder = true }
                     .disabled(!model.canManageFiles || listing == nil)
@@ -637,12 +684,11 @@ private struct TransferDestinationFolder: View {
             let snapshot = try await model.service.listDirectory(profile: profile, path: requestedPath)
             let prepared = await Task.detached(priority: .userInitiated) { [entries] in
                 let value = FolderListing(snapshot)
-                let folders = value.visible(query: "", showHidden: false, order: .name, options: .init())
-                    .filter { $0.entry.effectiveKind == .directory }
+                let folders = DestinationFolders(value)
                 return (value, folders, value.copyConflicts(for: entries))
             }.value
             guard !Task.isCancelled else { return }
-            listing = prepared.0; folders = prepared.1; takenNames = prepared.2
+            listing = prepared.0; destinations = prepared.1; takenNames = prepared.2
             model.noteConnected(profile.id)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
