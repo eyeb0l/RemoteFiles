@@ -26,9 +26,8 @@ final class AutomaticSearchIndexUpdater {
     @ObservationIgnored private var tasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     /// When an update last started, so a failing index waits a full interval before trying again.
     @ObservationIgnored private var attempts: [String: Date] = [:]
-    @ObservationIgnored private var checking: Set<String> = []
-    /// Advanced by every cancellation, so a check suspended across it cannot start an update afterwards.
-    @ObservationIgnored private var epoch = 0
+    /// Removing a check's token prevents it starting work if it returns after cancellation.
+    @ObservationIgnored private var checking: [String: UUID] = [:]
 
     nonisolated static func key(_ profile: ConnectionProfile, root: String) -> String { profile.id.uuidString + "|" + root }
 
@@ -39,10 +38,12 @@ final class AutomaticSearchIndexUpdater {
     @discardableResult
     func updateIfDue(_ profile: ConnectionProfile, root: String, model: AppModel, now: Date = Date()) async -> Bool {
         let key = Self.key(profile, root: root)
-        guard canRun(profile, model: model), tasks[key] == nil, !checking.contains(key) else { return false }
+        guard canRun(profile, model: model), tasks[key] == nil, checking[key] == nil else { return false }
         if let attempt = attempts[key], now.timeIntervalSince(attempt) >= 0, now.timeIntervalSince(attempt) < interval { return false }
-        checking.insert(key); defer { checking.remove(key) }
-        let revision = model.sessionRevision, service = model.searchService, epoch = epoch
+        let check = UUID()
+        checking[key] = check
+        defer { if checking[key] == check { checking[key] = nil } }
+        let revision = model.sessionRevision, service = model.searchService
         let store = await model.searchIndexStore()
         let saved: SearchIndexSnapshot
         do {
@@ -52,7 +53,7 @@ final class AutomaticSearchIndexUpdater {
                   snapshot.isDueForAutomaticUpdate(at: now, interval: interval) else { return false }
             saved = snapshot
         } catch { return false }
-        guard canRun(profile, model: model), model.sessionRevision == revision, self.epoch == epoch, tasks[key] == nil else { return false }
+        guard canRun(profile, model: model), model.sessionRevision == revision, checking[key] == check, tasks[key] == nil else { return false }
         attempts[key] = now
         progress[key] = .init()
         let token = UUID()
@@ -68,8 +69,18 @@ final class AutomaticSearchIndexUpdater {
     /// Stops a running automatic update, for example because a manual build or deletion replaces it.
     /// The next opening of the folder may start a new one.
     func cancel(_ profile: ConnectionProfile, root: String) {
-        let key = Self.key(profile, root: root)
-        epoch += 1
+        cancel(key: Self.key(profile, root: root))
+    }
+
+    func cancel(connection id: UUID) {
+        let prefix = id.uuidString + "|"
+        for key in Set(tasks.keys).union(checking.keys).union(attempts.keys) where key.hasPrefix(prefix) {
+            cancel(key: key)
+        }
+    }
+
+    private func cancel(key: String) {
+        checking[key] = nil
         tasks.removeValue(forKey: key)?.task.cancel()
         progress.removeValue(forKey: key); attempts.removeValue(forKey: key)
     }
@@ -77,7 +88,7 @@ final class AutomaticSearchIndexUpdater {
     /// Ends every update when the session closes. Cancelled updates save nothing and run again
     /// when their folder next opens.
     func cancelAll() {
-        epoch += 1
+        checking.removeAll()
         for (_, entry) in tasks { entry.task.cancel() }
         tasks.removeAll(); progress.removeAll(); attempts.removeAll()
     }
@@ -86,7 +97,7 @@ final class AutomaticSearchIndexUpdater {
     func clearOutcome(_ profile: ConnectionProfile, root: String) { outcomes.removeValue(forKey: Self.key(profile, root: root)) }
 
     private func canRun(_ profile: ConnectionProfile, model: AppModel) -> Bool {
-        model.isForeground && !model.isDisconnecting && model.profile(profile.id) == profile
+        model.isForeground && !model.isDisconnecting && model.isConnected(profile.id) && model.profile(profile.id) == profile
     }
 
     private func run(_ saved: SearchIndexSnapshot, profile: ConnectionProfile, root: String, key: String, token: UUID,

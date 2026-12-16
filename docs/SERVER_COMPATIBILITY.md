@@ -10,7 +10,9 @@ is evidence for that configuration, rather than a guarantee about a NAS vendor o
 
 Browsing normally retains one SFTP channel and searches/prefetch retain another. Downloads and
 offline folder saves use an isolated channel so their cancellation, deadlines and bulk reads do not
-share the browsing channel. A folder save's files share its one transfer channel.
+share the browsing channel. A folder save's files share its one transfer channel. Adjacent managed downloads
+on the same route also reuse their transfer channel. Same-connection copies need just one
+SFTP channel with or without the [optional server-side copy extension](TRANSFERS.md#connections-and-background-behavior).
 
 When a server refuses the walk channel, searches share browsing for the rest of that authenticated
 connection. If the walk channel already occupies the last slot when a transfer is refused, the

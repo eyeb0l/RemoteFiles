@@ -127,7 +127,8 @@ final class BackgroundDownloadCoordinator {
 
     func update(_ queue: any BackgroundTransferQueue) {
         self.queue = queue
-        if transferID != queue.activeID {
+        // A paused row gives up its background time immediately, even while the worker drains.
+        if transferID != queue.activeID || transferID.map({ queue.runningTransfer($0) == nil }) == true {
             finish(success: transferID.map(queue.transferSucceeded) ?? false)
             guard queue.isForeground, let id = queue.activeID, let running = queue.runningTransfer(id) else { return }
             transferID = id

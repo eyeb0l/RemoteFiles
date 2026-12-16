@@ -21,6 +21,14 @@ public final class SFTPClient: Sendable {
         }
     }
     
+    fileprivate let extensions = NIOLockedValueBox<[(String, String)]>([])
+
+    public func supportsExtension(_ name: String, version: String? = nil) -> Bool {
+        extensions.withLockedValue { pairs in
+            pairs.contains { $0.0 == name && (version == nil || $0.1 == version) }
+        }
+    }
+
     /// In-flight request ID tracker.
     fileprivate let responses: SFTPResponses
     
@@ -647,6 +655,18 @@ public final class SFTPClient: Sendable {
         guard flags == 0 else { throw SFTPError.unsupportedVersion(.v3) }
     }
 
+    /// RemoteFiles: both handles must belong to this SFTP channel.
+    public func copyData(from source: SFTPFile, readOffset: UInt64, length: UInt64,
+                         to destination: SFTPFile, writeOffset: UInt64) async throws {
+        guard source.client === self, destination.client === self, source.isActive, destination.isActive else {
+            throw SFTPError.fileHandleInvalid
+        }
+        try Self.requireOK(try await sendRequest(.copyData(.init(
+            requestId: allocateRequestId(), source: source.handle, readOffset: readOffset,
+            length: length, destination: destination.handle, writeOffset: writeOffset
+        ))))
+    }
+
     /// RemoteFiles: renames with `posix-rename@openssh.com`, which replaces an existing `newPath` atomically.
     /// A server without the extension answers `unsupportedOperation` (thrown as its status).
     public func posixRename(at oldPath: String, to newPath: String) async throws {
@@ -829,6 +849,7 @@ extension SSHClient {
                         throw SFTPError.unsupportedVersion(serverVersion.version)
                     }
                     
+                    client.extensions.withLockedValue { $0 = serverVersion.extensionData }
                     logger.info("SFTP connection opened and ready")
                     return client
                 }

@@ -5,6 +5,52 @@ import NIOSSH
 /// Uploads and copies between connections against the isolated OpenSSH fixture
 /// (`scripts/test-openssh.sh swift test --filter SFTPUploadIntegrationTests`).
 final class SFTPUploadIntegrationTests: XCTestCase {
+    func testServerCopyUsesBoundedRequestsAndStreamingFallback() async throws {
+        let server = try await connected(name: "Server copy")
+        let bytes = Self.pattern(8 * 1024 * 1024 + 37)
+        let path = server.folder + "/source.bin"
+        try bytes.write(to: URL(fileURLWithPath: path))
+        var source = RemoteFileTransferSource(service: server.service, profile: server.profile, path: path, canonicalRoot: server.folder)
+        source.sameConnection = true
+        await server.service.setProgressInterval(.zero)
+        for enabled in [true, false] {
+            await server.service.setUsesServerCopyData(enabled)
+            let before = await server.service.metrics(), progress = ProgressRecorder()
+            let copy = try await server.service.uploadFile(profile: server.profile,
+                request: .init(directory: server.folder, name: "copy-\(enabled).bin", conflict: .fail,
+                               partialName: UploadRequest.partialName(for: UUID()), limit: UInt64(bytes.count)),
+                source: source, started: { _, _ in }, progress: { await progress.record($0) })
+            let after = await server.service.metrics(), reports = await progress.values
+            XCTAssertEqual(after.serverSideCopies - before.serverSideCopies, enabled ? 1 : 0)
+            XCTAssertEqual(after.bytesSent - before.bytesSent, enabled ? 0 : bytes.count)
+            XCTAssertEqual(after.bytesReceived - before.bytesReceived, enabled ? 0 : bytes.count)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: copy.path)), bytes)
+            XCTAssertEqual(reports.last?.isComplete, true)
+            if enabled { XCTAssertEqual(reports.map(\.receivedBytes), [0, 8 * 1024 * 1024, UInt64(bytes.count), UInt64(bytes.count)]) }
+        }
+    }
+
+    func testServerCopyRechecksSourceVersionBeforePublishing() async throws {
+        let server = try await connected(name: "Changed source")
+        let path = server.folder + "/source.bin"
+        try Data(repeating: 7, count: 8192).write(to: URL(fileURLWithPath: path))
+        var source = RemoteFileTransferSource(service: server.service, profile: server.profile, path: path, canonicalRoot: server.folder)
+        source.sameConnection = true
+        do {
+            _ = try await server.service.uploadFile(profile: server.profile,
+                request: .init(directory: server.folder, name: "changed.bin", conflict: .fail,
+                               partialName: UploadRequest.partialName(for: UUID()), limit: 8192),
+                source: source, started: { _, _ in }, progress: { update in
+                    if update.receivedBytes > 0 {
+                        do { try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 123456)], ofItemAtPath: path) }
+                        catch { XCTFail("Could not modify the source: \(error)") }
+                    }
+                })
+            XCTFail("A modified source was published")
+        } catch RemoteUploadError.sourceChanged {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: server.folder + "/changed.bin"))
+    }
+
     func testUploadWritesExactBytesUnderItsNameAndLeavesNoPartialCopy() async throws {
         let server = try await connected(name: "Upload exact bytes")
         let bytes = Self.pattern(3 * 1024 * 1024 + 4_321)
@@ -265,6 +311,9 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: resumed.path)), bytes)
         let starts = await offsets.values
         XCTAssertEqual(starts, [0, UInt64(prefix.count)])
+        let copied = await service.metrics()
+        XCTAssertEqual(copied.serverSideCopies, 2)
+        XCTAssertEqual(copied.bytesSent, 0)
         // Browsing has its channel back afterwards, and everything went over one connection.
         let listing = try await service.listDirectory(profile: profile, path: folder)
         XCTAssertEqual(listing.entries.map(\.name).sorted(), ["fresh.bin", "resumed.bin"])

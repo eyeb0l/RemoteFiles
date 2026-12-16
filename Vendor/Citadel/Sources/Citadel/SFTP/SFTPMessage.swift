@@ -39,6 +39,7 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
     case rename(SFTPMessage.Rename)
     case fsetstat(SFTPMessage.FileSetStat)
     case setstat(SFTPMessage.SetStat)
+    case copyData(SFTPMessage.CopyData)
     case posixRename(SFTPMessage.PosixRename)
 
     var requestId: UInt32 {
@@ -78,6 +79,7 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
                 return message.requestId
             case .setstat(let message):
                 return message.requestId
+            case .copyData(let message): return message.requestId
             case .posixRename(let message):
                 return message.requestId
             }
@@ -120,6 +122,7 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
             return .fsetstat(message)
         case .setstat(let message):
             return .setstat(message)
+        case .copyData(let message): return .copyData(message)
         case .posixRename(let message):
             return .posixRename(message)
         }
@@ -144,6 +147,7 @@ enum SFTPRequest: CustomDebugStringConvertible, Sendable {
         case .rename(let message): return message.debugDescription
         case .fsetstat(let message): return message.debugDescription
         case .setstat(let message): return message.debugDescription
+        case .copyData(let message): return message.debugDescription
         case .posixRename(let message): return message.debugDescription
         }
     }
@@ -221,7 +225,7 @@ enum SFTPResponse: Sendable {
             self = .fsetstat(message)
         case .setstat(let message):
             self = .setstat(message)
-        case .realpath, .openFile, .fstat, .closeFile, .read, .write, .initialize, .version, .stat, .lstat, .rmdir, .opendir, .readdir, .remove, .symlink, .readlink, .rename, .posixRename:
+        case .realpath, .openFile, .fstat, .closeFile, .read, .write, .initialize, .version, .stat, .lstat, .rmdir, .opendir, .readdir, .remove, .symlink, .readlink, .rename, .copyData, .posixRename:
             return nil
         }
     }
@@ -393,6 +397,20 @@ public enum SFTPMessage: Sendable {
 
         public var debugDescription: String { "{\(self.requestId)}(\(self.oldPath),\(self.newPath),\(self.flags))" }
         fileprivate var debugVariantWithoutLargeData: Self { self }
+    }
+
+    /// RemoteFiles: copy a range between two open handles on this channel.
+    public struct CopyData: SFTPMessageContent, Sendable {
+        public static let id = SFTPMessageType.extended
+        public static let name = "copy-data"
+        public let requestId: UInt32
+        public var source: ByteBuffer
+        public let readOffset: UInt64
+        public let length: UInt64
+        public var destination: ByteBuffer
+        public let writeOffset: UInt64
+
+        public var debugDescription: String { "{\(requestId)}(copy-data, \(length) bytes)" }
     }
 
     /// RemoteFiles: an SSH_FXP_EXTENDED request that names two paths and is answered with a status.
@@ -619,6 +637,7 @@ public enum SFTPMessage: Sendable {
     case attributes(Attributes)
     case readdir(ReadDir)
     case rename(Rename)
+    case copyData(CopyData)
     case posixRename(PosixRename)
     
     public var messageType: SFTPMessageType {
@@ -649,6 +668,7 @@ public enum SFTPMessage: Sendable {
                 .symlink(let message as SFTPMessageContent),
                 .readlink(let message as SFTPMessageContent),
                 .rename(let message as SFTPMessageContent),
+                .copyData(let message as SFTPMessageContent),
                 .posixRename(let message as SFTPMessageContent):
             return message.id
         }
@@ -682,6 +702,7 @@ public enum SFTPMessage: Sendable {
                 .symlink(let message as SFTPMessageContent),
                 .readlink(let message as SFTPMessageContent),
                 .rename(let message as SFTPMessageContent),
+                .copyData(let message as SFTPMessageContent),
                 .posixRename(let message as SFTPMessageContent):
             return "\(message.id)\(message.debugDescription)"
         }
@@ -714,6 +735,7 @@ public enum SFTPMessage: Sendable {
         case .symlink(let message): return Self.symlink(message.debugVariantWithoutLargeData)
         case .readlink(let message): return Self.readlink(message.debugVariantWithoutLargeData)
         case .rename(let message): return Self.rename(message.debugVariantWithoutLargeData)
+        case .copyData: return self
         case .posixRename(let message): return Self.posixRename(message.debugVariantWithoutLargeData)
         }
     }

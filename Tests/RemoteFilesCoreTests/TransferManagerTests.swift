@@ -93,6 +93,74 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(final.items.first?.state, .interrupted)
     }
 
+    func testPauseKeepsRemotePartialAndResumeWaitsForForeground() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = UploadFixture(held: ["a"], confirmsBeforeHolding: true)
+        let manager = try TransferManager(directory: directory)
+        let id = try await manager.enqueueUpload(consuming: file("a", Data(repeating: 9, count: 2000)), named: "a", to: profile, directory: "/srv", service: service)
+        let queued = try await manager.enqueueUpload(consuming: file("b"), named: "b", to: profile, directory: "/srv", service: service)
+        try await manager.enqueueUpload(consuming: file("c"), named: "c", to: profile, directory: "/srv", service: service)
+        manager.pause(queued)
+        try await wait { await service.waiting == ["a"] }
+        manager.pause(id)
+        try await wait { manager.activeID == nil }
+        XCTAssertEqual(manager.items.map(\.state), [.paused, .paused, .completed])
+        let version = try XCTUnwrap(manager.items.first?.partialVersion)
+        XCTAssertTrue(manager.items[0].keepsPartialBytes)
+        XCTAssertFalse(manager.items[0].isPending)
+        await manager.interrupt(reason: "Disconnected")
+        let restored = try TransferManager(directory: directory)
+        XCTAssertEqual(restored.items.map(\.state), [.paused, .paused, .completed])
+        restored.setForeground(false)
+        try restored.resume(id, profiles: [profile], service: service)
+        XCTAssertNil(restored.activeID)
+        await service.release("a")
+        restored.setForeground(true)
+        try await wait { restored.activeID == nil }
+        let resumed = await service.requests.last?.request.resumeVersion, removed = await service.removedPartials
+        XCTAssertEqual(resumed, version)
+        XCTAssertTrue(removed.isEmpty)
+        XCTAssertEqual(restored.items.map(\.state), [.completed, .paused, .completed])
+    }
+
+    func testRemovingAPausedUploadWhileItDrainsCleansUpExactlyOnce() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = UploadFixture(held: ["a"], confirmsBeforeHolding: true)
+        let manager = try TransferManager(directory: directory)
+        let id = try await manager.enqueueUpload(consuming: file("a"), named: "a", to: profile, directory: "/srv", service: service)
+        try await wait { await service.waiting == ["a"] }
+        manager.pause(id)
+        manager.remove(id, service: service)
+        try await wait { manager.activeID == nil }
+        let removed = await service.removedPartials
+        XCTAssertEqual(removed, [UploadRequest.partialName(for: id)])
+        XCTAssertTrue(manager.items.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
+    }
+
+    func testDisconnectCancelsAnActiveCleanupAndDiscardsQueuedCleanups() async throws {
+        for scoped in [true, false] {
+            let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+            let service = UploadFixture(held: ["a", "b"], confirmsBeforeHolding: true)
+            await service.holdCleanups()
+            let manager = try TransferManager(directory: directory)
+            for name in ["a", "b"] {
+                let id = try await manager.enqueueUpload(consuming: file(name), named: name, to: profile, directory: "/srv", service: service)
+                try await wait { await service.waiting.contains(name) }
+                manager.pause(id)
+                try await wait { manager.activeID == nil }
+            }
+            manager.removeAll(service: service)
+            try await wait { await service.removedPartials.count == 1 }
+            if scoped { await manager.interrupt(reason: "Edited", where: { $0.destination.id == self.profile.id }) }
+            else { await manager.interrupt(reason: "Disconnected") }
+            try await wait { await service.cancelledCleanup }
+            try await wait { await service.sessionCloses + service.disconnects >= 3 }
+            let removed = await service.removedPartials
+            XCTAssertEqual(removed.count, 1)
+        }
+    }
+
     func testAnUploadTakesItsFileSendsItAndKeepsNothingOnceItIsThere() async throws {
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let service = UploadFixture()
@@ -675,6 +743,67 @@ final class TransferManagerTests: XCTestCase {
         }
         XCTAssertFalse(UploadRequest.isValidName(UploadRequest.partialName(for: id)), "A person's file is never given a partial copy's name")
     }
+
+    func testRemovingAPausedUploadAfterDisconnectStillDeletesItsServerPartial() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = UploadFixture(held: ["paused.bin"])
+        let manager = try TransferManager(directory: directory)
+        let id = try await manager.enqueueUpload(consuming: try file("paused.bin"), named: "paused.bin", to: profile, directory: "/srv", service: service)
+        try await wait { await service.waiting == ["paused.bin"] }
+        manager.pause(id)
+        try await wait { manager.activeID == nil && manager.items.first?.state == .paused }
+        await manager.interrupt(reason: "Disconnected.")
+        XCTAssertEqual(manager.items.first?.state, .paused, "Paused uploads stay paused through Disconnect")
+        manager.remove(id, service: service)
+        XCTAssertTrue(manager.items.isEmpty)
+        try await wait { await service.removedPartials == [UploadRequest.partialName(for: id)] }
+    }
+
+    func testPausingJustAsUploadPublishesRecordsCompletionInsteadOfLeavingStalePause() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = try TransferManager(directory: directory)
+        let published = PublishRaceFixture()
+        var completed = false
+        let id = try await manager.enqueueUpload(consuming: try file("race.bin"), named: "race.bin", to: profile, directory: "/srv",
+                                           service: published, onCompletion: { _ in completed = true })
+        try await wait { await published.inPublish }
+        manager.pause(id)
+        await published.finishPublish()
+        try await wait { manager.activeID == nil }
+        XCTAssertEqual(manager.items.first?.state, .completed)
+        XCTAssertNil(manager.items.first?.partialVersion)
+        XCTAssertTrue(completed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
+    }
+
+    func testCancelActiveFollowedByDisconnectDropsItsCleanupInsteadOfReconnecting() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = UploadFixture(held: ["active.bin"])
+        let manager = try TransferManager(directory: directory)
+        let id = try await manager.enqueueUpload(consuming: try file("active.bin"), named: "active.bin", to: profile, directory: "/srv", service: service)
+        try await wait { await service.waiting == ["active.bin"] }
+        manager.cancel(id)
+        await manager.interrupt(reason: "Disconnected.")
+        try await wait { manager.activeID == nil }
+        let removed = await service.removedPartials
+        XCTAssertTrue(removed.isEmpty, "A cancel before Disconnect must not reconnect to delete the partial after Disconnect")
+    }
+}
+
+private actor PublishRaceFixture: RemoteFileUploading {
+    private(set) var inPublish = false
+    private var release: CheckedContinuation<Void, Never>?
+    func finishPublish() { release?.resume(); release = nil }
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        let version = try await source.describe()
+        await started(version, 0)
+        inPublish = true
+        await withCheckedContinuation { release = $0 }
+        return RemoteEntry(name: request.name, path: request.directory + "/" + request.name, kind: .file,
+                           size: version.size, modifiedAt: version.modifiedAt)
+    }
+    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {}
 }
 
 private func XCTUnwrapAsync<T>(_ value: @autoclosure () async -> T?, file: StaticString = #filePath, line: UInt = #line) async throws -> T {
@@ -745,7 +874,16 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, RemoteFil
         let name = request.conflict == .keepBoth ? published[request.name] ?? request.name : request.name
         return RemoteEntry(name: name, path: request.directory + "/" + name, kind: .file, size: version.size, modifiedAt: version.modifiedAt)
     }
-    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws { removedPartials.append(partialName) }
+    private var holdsCleanup = false
+    private(set) var cancelledCleanup = false
+    func holdCleanups() { holdsCleanup = true }
+    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
+        removedPartials.append(partialName)
+        if holdsCleanup {
+            do { try await Task.sleep(for: .seconds(10)) }
+            catch is CancellationError { cancelledCleanup = true; throw CancellationError() }
+        }
+    }
 
     func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
         guard let bytes = remoteFiles[path] else { throw RemoteFileError.notFound }

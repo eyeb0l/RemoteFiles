@@ -998,6 +998,29 @@ final class RemoteResourceTests: XCTestCase {
         let listed = await service.listings
         XCTAssertEqual(listed, 0, "Image resolution must not download/list sibling directories")
     }
+    func testLivePreviewVersionOverridesFreshCacheEvenForSameSizeRewrite() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let service = VersionedResourceTransportMock(), document = location
+        let resolver = RemoteResourceResolver(service: service, directory: dir)
+        let first = try await resolver.localFileForPreview(for: "a.png", in: document)
+        XCTAssertEqual(try Data(contentsOf: first.file), Data("version one".utf8))
+        _ = try await resolver.localFileForPreview(for: "a.png", in: document)
+        let before = await service.downloads
+        XCTAssertEqual(before, 1)
+        await service.update(Data("version two".utf8), modifiedAt: Date(timeIntervalSince1970: 2_000))
+        let refreshed = try await resolver.localFileForPreview(for: "a.png", in: document)
+        XCTAssertEqual(try Data(contentsOf: refreshed.file), Data("version two".utf8))
+        let after = await service.downloads
+        XCTAssertEqual(after, 2)
+
+        await service.update(Data("unversioned".utf8), modifiedAt: nil)
+        _ = try await resolver.localFile(for: "b.png", in: document)
+        await service.update(Data("version now".utf8), modifiedAt: Date(timeIntervalSince1970: 3_000))
+        let versioned = try await resolver.localFileForPreview(for: "b.png", in: document)
+        XCTAssertEqual(try Data(contentsOf: versioned.file), Data("version now".utf8))
+    }
+
     func testStaleCopyRevalidatesWithMetadataBeforeTransferringAgain() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1483,11 +1506,11 @@ private actor ScopedResourceTransportMock: RemoteFileService {
 
 private actor VersionedResourceTransportMock: RemoteFileService {
     private var bytes = Data("version one".utf8)
-    private var modifiedAt = Date(timeIntervalSince1970: 1_000)
+    private var modifiedAt: Date? = Date(timeIntervalSince1970: 1_000)
     private var lookupPath: String?
     private(set) var downloads = 0
     private(set) var lookups = 0
-    func update(_ value: Data, modifiedAt date: Date) { bytes = value; modifiedAt = date }
+    func update(_ value: Data, modifiedAt date: Date?) { bytes = value; modifiedAt = date }
     func redirectLookups(to path: String) { lookupPath = path }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
         lookups += 1

@@ -8,7 +8,7 @@ public protocol RemoteFileSessionClosing: Sendable {
 }
 
 public enum ManagedDownloadState: String, Codable, Sendable {
-    case queued, downloading, pendingFinalization, completed, cancelled, interrupted, failed
+    case queued, downloading, paused, pendingFinalization, completed, cancelled, interrupted, failed
 }
 
 public struct ManagedDownload: Identifiable, Codable, Sendable {
@@ -29,9 +29,10 @@ public struct ManagedDownload: Identifiable, Codable, Sendable {
     public var partialVersion: RemoteFileVersion?
     /// Fully received files retain their storage reservation while protection is pending.
     public var retainsDownloadedBytes: Bool { state == .completed || state == .pendingFinalization }
-    /// An interrupted or failed transfer whose received bytes are kept so Retry can continue.
+    public var isPending: Bool { state == .queued || state == .downloading }
+    /// A paused, interrupted or failed transfer whose received bytes are kept so Retry can continue.
     public var keepsPartialBytes: Bool {
-        partialVersion != nil && receivedBytes > 0 && (state == .interrupted || state == .failed)
+        partialVersion != nil && receivedBytes > 0 && (state == .paused || state == .interrupted || state == .failed)
     }
     public var progress: DownloadProgress {
         .init(receivedBytes: receivedBytes, totalBytes: expectedBytes, isComplete: state == .completed)
@@ -200,6 +201,19 @@ public final class DownloadManager {
         stopped = false; publish(); startNext()
     }
 
+    public func pause(_ id: UUID) {
+        guard let index = index(id), items[index].isPending else { return }
+        items[index].state = .paused; items[index].message = nil
+        if activeID == id { worker?.cancel() } else { contexts.removeValue(forKey: id) }
+        publish(); startNext()
+    }
+
+    public func resume(_ id: UUID, profile: ConnectionProfile, service: (any RemoteFileService)? = nil,
+                       onFailure: ((Error, ConnectionProfile) -> Void)? = nil) throws {
+        guard let index = index(id), items[index].state == .paused else { return }
+        try retry(id, profile: profile, service: service, onFailure: onFailure)
+    }
+
     public func cancel(_ id: UUID) {
         guard let index = index(id), items[index].state == .queued || items[index].state == .downloading else { return }
         items[index].state = .cancelled; items[index].message = nil
@@ -214,9 +228,22 @@ public final class DownloadManager {
     }
 
     public func remove(_ id: UUID) throws {
-        guard activeID != id else { cancel(id); return }
+        if activeID == id {
+            if let index = index(id), items[index].state == .paused { removeActiveWhenFinished = true }
+            cancel(id); return
+        }
         try removeRecord(id)
         publish(); startNext()
+    }
+
+    public func removeFinished() throws {
+        defer { publish(); startNext() }
+        var firstError: Error?
+        for item in items where item.state == .completed || item.state == .cancelled {
+            if item.id == activeID { removeActiveWhenFinished = true; continue }
+            do { try removeRecord(item.id) } catch { firstError = firstError ?? error }
+        }
+        if let firstError { throw firstError }
     }
 
     public func removeAll() throws {
@@ -304,7 +331,9 @@ public final class DownloadManager {
         // Its connection is closed so the transfer drains, but keys stay unlocked: the queued downloads left,
         // and browsing in the window that started it, still use them. Only an explicit Disconnect locks them.
         if activeWorker != nil {
-            if let closer = activeService as? any RemoteFileSessionClosing { await closer.closeSessionPreservingUnlockedIdentities() }
+            if let closer = activeService as? any HostSessionClosing, let connection = items.first(where: { $0.id == activeID })?.profile.id {
+                await closer.closeSession(of: connection)
+            } else if let closer = activeService as? any RemoteFileSessionClosing { await closer.closeSessionPreservingUnlockedIdentities() }
             else { await activeService?.disconnect() }
         }
         await activeWorker?.value
@@ -332,7 +361,8 @@ public final class DownloadManager {
         items[index].partialVersion = nil; items[index].receivedBytes = 0
         try removeDirectory(jobDirectory(items[index].id))
     }
-    private func startNext(continuing nextID: UUID? = nil) {
+    /// A batch is handed directly to the next worker only after matching its transport, profile and route.
+    private func startNext(continuing nextID: UUID? = nil, batch previousBatch: SnapshotTransferBatch? = nil) {
         guard worker == nil || nextID != nil, isForeground, !stopped, cleanupBlockedIDs.isEmpty,
               let item = items.first(where: { $0.state == .queued }), nextID == nil || nextID == item.id, let index = index(item.id) else { return }
         let retained = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes }
@@ -367,11 +397,14 @@ public final class DownloadManager {
         if item.partialVersion != nil, !(service is any ResumableManagedDownloading) || partialLength(item) == nil {
             do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id); publish(); return }
         }
+        let batched = service as? any BatchedManagedDownloading
+        let batch = batched.map { _ in previousBatch ?? SnapshotTransferBatch() }
         let resumeVersion = items[index].partialVersion
         activeID = item.id; items[index].state = .downloading
         worker = Task { [weak self, service] in
             guard let self else { return }
             do {
+                try Task.checkCancellation()
                 try Self.makePrivateDirectory(self.jobDirectory(item.id))
                 let target = self.fileURL(item)
                 let progress: DownloadProgressHandler = { [weak self] progress in
@@ -381,7 +414,17 @@ public final class DownloadManager {
                     await self?.recordStart(version: version, offset: offset, id: item.id)
                 }
                 let remote: RemoteEntry
-                if let resumable = service as? any ResumableManagedDownloading {
+                if let batched, let batch {
+                    if let root = item.canonicalRoot {
+                        remote = try await batched.downloadManagedSnapshotFile(profile: item.profile, path: item.path,
+                            canonicalRoot: root, destination: target, limit: limit, batch: batch, resumeVersion: resumeVersion,
+                            started: started, progress: progress)
+                    } else {
+                        remote = try await batched.downloadManagedFile(profile: item.profile, path: item.path,
+                            allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, batch: batch,
+                            resumeVersion: resumeVersion, started: started, progress: progress)
+                    }
+                } else if let resumable = service as? any ResumableManagedDownloading {
                     if let root = item.canonicalRoot {
                         remote = try await resumable.downloadManagedSnapshotFile(profile: item.profile, path: item.path,
                             canonicalRoot: root, destination: target, limit: limit, resumeVersion: resumeVersion,
@@ -408,20 +451,22 @@ public final class DownloadManager {
                     remote = try await service.downloadFile(profile: item.profile, path: item.path,
                         allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, progress: progress)
                 }
-                try Task.checkCancellation()
                 guard remote.kind == .file else { throw OriginalFileExportError.notRegularFile }
                 let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
                 guard attributes[.type] as? FileAttributeType == .typeRegular,
                       let size = attributes[.size] as? NSNumber, size.uint64Value <= UInt64(limit) else {
                     throw OriginalFileExportError.tooLarge(limit)
                 }
-                if let index = self.index(item.id), self.items[index].state == .downloading {
+                if let index = self.index(item.id),
+                   self.items[index].state == .downloading || self.items[index].state == .paused {
                     self.items[index].receivedBytes = size.uint64Value
                     self.items[index].partialVersion = nil
                     self.items[index].state = .pendingFinalization
                     try self.finalizeDownload(item.id)
                     // Closing the socket can outlive our background time.
                     self.persist()
+                } else {
+                    try Task.checkCancellation()
                 }
             } catch {
                 // Describe a moved or redirected selection in terms of the chosen file. The original
@@ -439,9 +484,9 @@ public final class DownloadManager {
                     self.items[index].message = error is CancellationError ? nil : shown.localizedDescription
                     if !(error is CancellationError) { context.onFailure?(error, item.profile) }
                 }
-                // Only an interrupted transfer keeps its bytes: not a cancellation, and not a
-                // refusal about the file itself, which Retry would only repeat.
-                if let index = self.index(item.id), !Self.allowsResume(after: error) || self.items[index].state == .cancelled {
+                // A pause keeps the partial for the transport to verify on Resume.
+                if let index = self.index(item.id), self.items[index].state != .paused,
+                   !Self.allowsResume(after: error) || self.items[index].state == .cancelled {
                     self.items[index].partialVersion = nil
                 }
             }
@@ -466,15 +511,18 @@ public final class DownloadManager {
                OfflinePin.routeKey(next.profile) == OfflinePin.routeKey(item.profile),
                let nextService = self.contexts[next.id]?.service, nextService as AnyObject === service as AnyObject,
                service is any RemoteFileSessionClosing {
-                self.startNext(continuing: next.id)
+                self.startNext(continuing: next.id, batch: batch)
                 if self.activeID == next.id {
                     self.contexts.removeValue(forKey: item.id)
                     return
                 }
             }
             self.updateStatus()
-            // Release the socket without locking another foreground operation's keys.
-            if self.isForeground, !self.stopped, let closer = service as? any RemoteFileSessionClosing {
+            if let batch { await batched?.endSnapshotBatch(batch) }
+            // Only the finished route is ours to close on a multi-host transport.
+            if self.isForeground, !self.stopped, let closer = service as? any HostSessionClosing {
+                await closer.closeSession(of: item.profile.id)
+            } else if self.isForeground, !self.stopped, let closer = service as? any RemoteFileSessionClosing {
                 await closer.closeSessionPreservingUnlockedIdentities()
             } else { await service.disconnect() }
             self.contexts.removeValue(forKey: item.id)
@@ -541,7 +589,7 @@ public final class DownloadManager {
     /// Persist which remote version the destination now holds before any of its bytes arrive,
     /// so bytes kept after an interruption are never attributed to a different version.
     private func recordStart(version: RemoteFileVersion?, offset: UInt64, id: UUID) {
-        guard let index = index(id), items[index].state == .downloading else { return }
+        guard let index = index(id), activeID == id, items[index].state == .downloading || items[index].state == .paused else { return }
         items[index].partialVersion = version; items[index].receivedBytes = offset
         publish()
     }

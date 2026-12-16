@@ -7,6 +7,7 @@ struct DownloadsView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var saving: DownloadSaveFile?
+    @State private var confirmClearFinished = false
     var body: some View {
         List {
             if let manager = model.downloads {
@@ -27,6 +28,8 @@ struct DownloadsView: View {
                                         catch { model.errorMessage = error.localizedDescription }
                                     },
                                     finish: { manager.finalizePendingDownloads() },
+                                    pause: { model.pauseDownload(item.id) },
+                                    resume: { model.resumeDownload(item) },
                                     cancel: { manager.cancel(item.id) },
                                     retry: { model.retryDownload(item) },
                                     remove: {
@@ -47,7 +50,21 @@ struct DownloadsView: View {
         .presentationBackground(Color(uiColor: .systemBackground))
         .navigationTitle("Downloads")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            if model.downloads?.items.contains(where: { $0.state == .completed || $0.state == .cancelled }) == true {
+                ToolbarItem(placement: .bottomBar) {
+                    Button("Clear Finished") { confirmClearFinished = true }
+                }
+            }
+        }
+        .confirmationDialog("Clear finished downloads?", isPresented: $confirmClearFinished, titleVisibility: .visible) {
+            Button("Clear Finished", role: .destructive) {
+                do { try model.downloads?.removeFinished() } catch { model.errorMessage = error.localizedDescription }
+            }
+        } message: {
+            Text("This removes completed and cancelled downloads and their local files from this app. Copies saved to Files are unchanged.")
+        }
         .modifier(DeleteAllLocalFilesAction(title: "Delete all downloads?",
             message: "This cancels queued and active downloads and removes all download files and history from this app. Copies saved to Files are unchanged.",
             isAvailable: model.downloads?.items.isEmpty == false) { [store = model.downloads] in
@@ -64,6 +81,8 @@ private struct DownloadRow: View {
     let canRetry: Bool
     let save: () -> Void
     let finish: () -> Void
+    let pause: () -> Void
+    let resume: () -> Void
     let cancel: () -> Void
     let retry: () -> Void
     let remove: () -> Void
@@ -78,6 +97,7 @@ private struct DownloadRow: View {
         switch item.state {
         case .completed: return "checkmark.circle.fill"
         case .downloading: return "arrow.down.circle"
+        case .paused: return "pause.circle"
         case .queued: return "clock"
         case .pendingFinalization: return "lock"
         default: return "exclamationmark.circle"
@@ -86,7 +106,7 @@ private struct DownloadRow: View {
     private var symbolColor: Color {
         switch item.state {
         case .completed: return .green
-        case .downloading, .queued, .pendingFinalization: return .secondary
+        case .downloading, .queued, .paused, .pendingFinalization: return .secondary
         default: return .orange
         }
     }
@@ -108,7 +128,7 @@ private struct DownloadRow: View {
             }
             if item.state == .downloading { ThinProgress(fraction: item.progress.fraction) }
             if item.keepsPartialBytes {
-                Text("\(item.progress.sizeLabel()) kept. Retry continues from there.")
+                Text(item.state == .paused ? "\(item.progress.sizeLabel()) kept." : "\(item.progress.sizeLabel()) kept. Retry continues from there.")
                     .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
             }
             if let message = item.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
@@ -131,7 +151,10 @@ private struct DownloadRow: View {
                 Button(action: save) { IconTarget(symbol: "square.and.arrow.down") }.accessibilityLabel("Save to Files")
             } else if item.state == .pendingFinalization {
                 Button(action: finish) { IconTarget(symbol: "lock.open") }.accessibilityLabel("Finish Download").disabled(!canRetry)
+            } else if item.state == .paused {
+                Button(action: resume) { IconTarget(symbol: "play.circle") }.accessibilityLabel("Resume Download").disabled(!canRetry || isActive)
             } else if item.state == .queued || item.state == .downloading {
+                Button(action: pause) { IconTarget(symbol: "pause.circle") }.accessibilityLabel("Pause Download")
                 Button(role: .destructive, action: cancel) { IconTarget(symbol: "xmark.circle") }.accessibilityLabel("Cancel")
             } else {
                 Button(action: retry) { IconTarget(symbol: "arrow.clockwise") }.accessibilityLabel("Retry").disabled(!canRetry || isActive)

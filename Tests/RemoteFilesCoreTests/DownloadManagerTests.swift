@@ -16,6 +16,80 @@ final class DownloadManagerTests: XCTestCase {
         }
         XCTFail("Timed out waiting for downloads")
     }
+    func testPausePreservesBytesAcrossRelaunchAndResumeWaitsForForeground() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let content = Data("abcdef".utf8), service = ResumableDownloadFixture(content: content)
+        await service.holdNext(after: 3)
+        let manager = try DownloadManager(service: service, directory: directory)
+        let active = try manager.enqueue(profile: profile, entry: entry())
+        let queued = try manager.enqueue(profile: profile, entry: entry("queued.bin"))
+        let next = try manager.enqueue(profile: profile, entry: entry("next.bin"))
+        manager.pause(queued)
+        try await wait { manager.items.first?.receivedBytes == 3 }
+        manager.pause(active)
+        try await wait { manager.activeID == nil }
+        XCTAssertEqual(manager.items.map(\.state), [.paused, .paused, .completed])
+        XCTAssertTrue(manager.items[0].keepsPartialBytes)
+        XCTAssertFalse(manager.items[0].isPending)
+        await manager.interrupt(reason: "Disconnected")
+        let restored = try DownloadManager(service: service, directory: directory)
+        XCTAssertEqual(restored.items.map(\.state), [.paused, .paused, .completed])
+        restored.setForeground(false)
+        try restored.resume(active, profile: profile)
+        let cancelled = try restored.enqueue(profile: profile, entry: entry("cancel.bin"))
+        restored.cancel(cancelled)
+        try restored.removeFinished()
+        XCTAssertEqual(restored.items.map(\.state), [.queued, .paused])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(next.uuidString).path))
+        XCTAssertNil(restored.activeID)
+        restored.setForeground(true)
+        try await wait { restored.activeID == nil }
+        let starts = await service.starts
+        XCTAssertEqual(starts, [0, 0, 3])
+        XCTAssertEqual(try Data(contentsOf: restored.completedURL(active)), content)
+        XCTAssertEqual(restored.items.last?.state, .paused)
+        try restored.removeAll()
+        XCTAssertTrue(restored.items.isEmpty)
+    }
+
+    func testClearFinishedPreservesUnfinishedAndUnprotectedDownloads() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = ResumableDownloadFixture(content: Data([1, 2, 3]))
+        let manager = try DownloadManager(service: service, directory: directory)
+        manager.protectedDataAvailable = { false }
+        try manager.enqueue(profile: profile, entry: entry())
+        try await wait { manager.activeID == nil }
+        await service.failNext(after: 1)
+        try manager.enqueue(profile: profile, entry: entry("failed"))
+        try await wait { manager.activeID == nil }
+        manager.setForeground(false)
+        try manager.enqueue(profile: profile, entry: entry("interrupted"))
+        await manager.interrupt(reason: "Disconnected")
+        let cancelled = try manager.enqueue(profile: profile, entry: entry("cancelled"))
+        manager.cancel(cancelled)
+        try manager.removeFinished()
+        XCTAssertEqual(manager.items.map(\.state), [.pendingFinalization, .failed, .interrupted])
+        XCTAssertTrue(manager.items[1].keepsPartialBytes)
+    }
+
+    func testManagedBatchesFollowRoutesAndCloseOnlyTheFinishedHost() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = ResumableDownloadFixture(content: Data([1]))
+        let manager = try DownloadManager(service: service, directory: directory)
+        let other = ConnectionProfile(name: "B", host: "b.invalid", username: "b", identityID: UUID())
+        try manager.enqueue(profile: profile, entry: entry("a"))
+        try manager.enqueue(profile: profile, entry: .init(name: "b", path: "/safe/b", kind: .file, canonicalRoot: "/safe"))
+        try manager.enqueue(profile: other, entry: entry("c"))
+        try await wait { manager.activeID == nil }
+        XCTAssertEqual(manager.items.map(\.state), [.completed, .completed, .completed])
+        let events = await service.events
+        XCTAssertEqual(events, ["file", "snapshot", "end", profile.id.uuidString, "file", "end", other.id.uuidString])
+        let batches = await service.batches
+        XCTAssertEqual(batches.count, 3)
+        XCTAssertTrue(batches[0] === batches[1])
+        XCTAssertFalse(batches[1] === batches[2])
+    }
+
     /// Editing, removing or forgetting the host key of one connection stops only its downloads. Another
     /// connection's transfer keeps running, and its queued downloads start when the stopped one drains.
     func testInterruptingOneConnectionsDownloadsLeavesOthersRunning() async throws {
@@ -801,6 +875,53 @@ final class DownloadManagerTests: XCTestCase {
         let starts = await service.starts
         XCTAssertEqual(starts, [0, 6])
     }
+
+    func testPausingJustAsDownloadFinishesRecordsCompletionInsteadOfLeavingStalePause() async throws {
+        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let service = FinishRaceDownloadFixture(content: Data("completed".utf8))
+        let manager = try DownloadManager(service: service, directory: directory)
+        let id = try manager.enqueue(profile: profile, entry: entry("race.bin", size: 9))
+        try await wait { await service.atReturn }
+        manager.pause(id)
+        await service.finishReturn()
+        try await wait { manager.activeID == nil }
+        XCTAssertEqual(manager.items.first?.state, .completed)
+        XCTAssertNil(manager.items.first?.partialVersion)
+        XCTAssertEqual(try Data(contentsOf: try manager.completedURL(id)), Data("completed".utf8))
+    }
+}
+
+private actor FinishRaceDownloadFixture: RemoteFileService, ResumableManagedDownloading {
+    let content: Data
+    private(set) var atReturn = false
+    private var release: CheckedContinuation<Void, Never>?
+    init(content: Data) { self.content = content }
+    func finishReturn() { release?.resume(); release = nil }
+    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
+                             resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        let version = RemoteFileVersion(size: UInt64(content.count), modifiedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        await started(version, 0)
+        try content.write(to: destination)
+        atReturn = true
+        await withCheckedContinuation { release = $0 }
+        return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(content.count))
+    }
+    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
+                                     resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try await downloadManagedFile(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination,
+                                      limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
+    }
+    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
+                             limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try await downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination,
+                                      limit: limit, resumeVersion: nil, started: { _, _ in }, progress: progress)
+    }
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
+    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
+    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
+    func disconnect() async {}
 }
 
 /// Downloads named in `held` wait until their task is cancelled, as a transfer drains when its worker is.
@@ -923,7 +1044,27 @@ private struct OrdinaryManagedDownloadFixture: RemoteFileService, ManagedRemoteF
 }
 
 /// Continues a destination only when it holds a prefix of the same version, as the SFTP transport does.
-private actor ResumableDownloadFixture: RemoteFileService, ResumableManagedDownloading, RemoteFileSessionClosing {
+private actor ResumableDownloadFixture: RemoteFileService, BatchedManagedDownloading, RemoteFileSessionClosing, HostSessionClosing {
+    private(set) var batches: [SnapshotTransferBatch] = []
+    private(set) var events: [String] = []
+    private var hold: Int?
+    func holdNext(after bytes: Int) { hold = bytes }
+    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
+                             batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        batches.append(batch); events.append("file")
+        return try await downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination,
+                                             limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
+    }
+    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
+                                     batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        batches.append(batch); events.append("snapshot")
+        return try await downloadManagedSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot, destination: destination,
+                                                     limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
+    }
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) { events.append("end") }
+    func closeSession(of connectionID: UUID) { events.append(connectionID.uuidString) }
     private var content: Data
     private var modifiedAt = Date(timeIntervalSince1970: 1_700_000_000)
     private var failure: (bytes: Int, error: Error)?
@@ -947,6 +1088,12 @@ private actor ResumableDownloadFixture: RemoteFileService, ResumableManagedDownl
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
         try handle.seekToEnd()
+        if let hold {
+            self.hold = nil
+            try handle.write(contentsOf: content.prefix(hold))
+            await progress(.init(receivedBytes: UInt64(hold), totalBytes: UInt64(content.count)))
+            try await Task.sleep(for: .seconds(30))
+        }
         let end = failure.map { min(content.count, start + $0.bytes) } ?? content.count
         try handle.write(contentsOf: content.subdata(in: start..<end))
         if let failure { self.failure = nil; throw failure.error }

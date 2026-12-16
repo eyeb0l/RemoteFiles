@@ -396,7 +396,8 @@ public actor OfflineFileStore {
         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
         #endif
     }
-    static func fingerprint(_ url: URL, limit: Int) throws -> (Int, String) {
+    static func fingerprint(_ url: URL, limit: Int, isCancelled: () -> Bool = { Task.isCancelled }) throws -> (Int, String) {
+        if isCancelled() { throw CancellationError() }
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular else { throw OfflineFileError.damaged }
         guard let size = attributes[.size] as? NSNumber, size.uint64Value <= UInt64(limit) else { throw OfflineFileError.damaged }
@@ -404,7 +405,7 @@ public actor OfflineFileStore {
         defer { try? file.close() }
         var hash = SHA256(), count = 0
         while let data = try file.read(upToCount: 64 * 1_024), !data.isEmpty {
-            try Task.checkCancellation()
+            if isCancelled() { throw CancellationError() }
             guard data.count <= limit - count else { throw OfflineFileError.damaged }
             count += data.count; hash.update(data: data)
         }
