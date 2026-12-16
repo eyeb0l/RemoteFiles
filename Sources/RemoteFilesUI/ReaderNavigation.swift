@@ -88,6 +88,9 @@ struct ReaderTextReveal: Equatable {
         isFinding = false; query = ""; matches = []
         reveal = .init(target: heading.target, inSource: false)
     }
+    func readingModeChanged(source: Bool, kind: DocumentKind) {
+        if !source, isFinding, kind == .html || kind == .svg { closeFind() }
+    }
     func startFind() { isFinding = true; findFocusRequest += 1 }
     func restoreFindKeyboard() { if isFinding { findKeyboardRestoreRequest += 1 } }
     func closeFind() { isFinding = false; query = ""; reveal = nil; matches = [] }
@@ -115,6 +118,33 @@ struct ReaderFindBar: View {
     @Bindable var navigation: ReaderNavigationState
     let inSource: Bool
     let isCovered: Bool
+    var body: some View {
+        ReaderFindControls(query: $navigation.query, status: status, hasMatches: !navigation.matches.isEmpty,
+                           isCovered: isCovered, focusRequest: navigation.findFocusRequest,
+                           restoreRequest: navigation.findKeyboardRestoreRequest,
+                           focusOnAppear: navigation.passage == nil, passageExcerpt: navigation.passageExcerpt,
+                           move: { navigation.move($0, inSource: inSource) }, close: navigation.closeFind)
+    }
+    private var status: String {
+        if navigation.query.isEmpty { return " " }
+        if navigation.searching { return "Searching…" }
+        if navigation.passageRequiresSource { return "Match in Source" }
+        if navigation.matches.isEmpty { return navigation.passage == nil ? "No results" : "Passage changed" }
+        return "\(navigation.selected + 1) of \(navigation.matches.count)\(navigation.truncated ? "+" : "")"
+    }
+}
+
+struct ReaderFindControls: View {
+    @Binding var query: String
+    let status: String
+    let hasMatches: Bool
+    let isCovered: Bool
+    let focusRequest: Int
+    let restoreRequest: Int
+    var focusOnAppear = true
+    var passageExcerpt: String?
+    let move: (Int) -> Void
+    let close: () -> Void
     @FocusState private var focused: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.offlineKeyboardScope) private var offlineKeyboardScope
@@ -125,11 +155,11 @@ struct ReaderFindBar: View {
         layout {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                TextField("Find in document", text: $navigation.query)
+                TextField("Find in document", text: $query)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.search).focused($focused)
                     // Return moves to the next result, like Find Next.
-                    .onSubmit { navigation.move(1, inSource: inSource) }
+                    .onSubmit { move(1) }
                     .accessibilityIdentifier("reader-find-query")
                 if !large { statusText }
             }
@@ -137,13 +167,13 @@ struct ReaderFindBar: View {
             .background(.fill.tertiary, in: .capsule)
             HStack(spacing: 0) {
                 if large { statusText; Spacer(minLength: 8) }
-                Button { focused = false; navigation.move(-1, inSource: inSource) } label: { IconTarget(symbol: "chevron.up") }
+                Button { focused = false; move(-1) } label: { IconTarget(symbol: "chevron.up") }
                     .accessibilityLabel("Previous result")
-                    .disabled(navigation.matches.isEmpty)
-                Button { focused = false; navigation.move(1, inSource: inSource) } label: { IconTarget(symbol: "chevron.down") }
+                    .disabled(!hasMatches)
+                Button { focused = false; move(1) } label: { IconTarget(symbol: "chevron.down") }
                     .accessibilityLabel("Next result")
-                    .disabled(navigation.matches.isEmpty)
-                Button { focused = false; navigation.closeFind() } label: {
+                    .disabled(!hasMatches)
+                Button { focused = false; close() } label: {
                     Text("Done").frame(minHeight: 44).padding(.horizontal, 6).contentShape(Rectangle())
                 }
                 // Offline Files needs a native cancel binding ahead of its sheet's dismissal.
@@ -154,12 +184,12 @@ struct ReaderFindBar: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 6)
         .background {
-            FindCancelResponder(request: navigation.findKeyboardRestoreRequest, enabled: !isCovered) {
-                navigation.closeFind()
+            FindCancelResponder(request: restoreRequest, enabled: !isCovered) {
+                close()
             }
         }
-        .onAppear { focused = !isCovered && navigation.passage == nil }
-        .onChange(of: navigation.findFocusRequest) { _, _ in focused = !isCovered }
+        .onAppear { focused = !isCovered && focusOnAppear }
+        .onChange(of: focusRequest) { _, _ in focused = !isCovered }
         // iPad apps on Mac can leave this hidden field first responder under Headings.
         // Its responder chain then bypasses the covering sheet and takes Escape underneath it.
         // The presenting reader restores a native responder after the sheet's dismissal.
@@ -176,15 +206,8 @@ struct ReaderFindBar: View {
             .lineLimit(1).fixedSize()
             .contentTransition(.numericText())
             .accessibilityIdentifier("reader-find-status")
-            .accessibilityValue(Text(verbatim: navigation.passageExcerpt ?? ""))
+            .accessibilityValue(Text(verbatim: passageExcerpt ?? ""))
             .accessibilityAddTraits(.updatesFrequently)
-    }
-    private var status: String {
-        if navigation.query.isEmpty { return " " }
-        if navigation.searching { return "Searching…" }
-        if navigation.passageRequiresSource { return "Match in Source" }
-        if navigation.matches.isEmpty { return navigation.passage == nil ? "No results" : "Passage changed" }
-        return "\(navigation.selected + 1) of \(navigation.matches.count)\(navigation.truncated ? "+" : "")"
     }
 }
 
@@ -225,6 +248,7 @@ struct ReaderBottomBar: ToolbarContent {
     let findTitle: String
     let find: () -> Void
     var headings: (() -> Void)?
+    var headingsTitle = "Headings"
     /// Nil for a document with only one way to read it.
     var source: Binding<Bool>?
     var body: some ToolbarContent {
@@ -265,7 +289,7 @@ struct ReaderBottomBar: ToolbarContent {
     }
 
     private func headingsButton(_ action: @escaping () -> Void) -> some View {
-        Button("Headings", systemImage: "list.bullet.indent", action: action)
+        Button(headingsTitle, systemImage: "list.bullet.indent", action: action)
     }
 }
 

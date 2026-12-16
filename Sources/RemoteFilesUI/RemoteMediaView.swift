@@ -13,12 +13,12 @@ struct RemoteMediaView: View {
     let refreshID: Int
     /// Owned by the reader route, so a PDF's position survives refresh and suspension.
     var readingPosition: DocumentReadingPosition? = nil
+    var pdfNavigation: PDFNavigationState? = nil
     @State private var image: DisplayImage?
-    @State private var pdf: PDFDocument?
-    /// Where a newly loaded PDF opens: a search result's page once, then the saved position.
-    @State private var pdfRestoration: SavedReadingPosition.Anchor?
-    @State private var pdfPage = 0
-    @State private var appliedOpeningPage = false
+    @State private var localPDF = PDFNavigationState()
+    private var pdf: PDFNavigationState { pdfNavigation ?? localPDF }
+    @State private var linkToConfirm: URL?
+    @State private var resumePlaybackTime: Double?
     @State private var loading = true
     @State private var downloadProgress = DownloadProgress()
     @State private var failure: String?
@@ -35,7 +35,7 @@ struct RemoteMediaView: View {
     @Namespace private var photoTransition
 
     private var location: RemoteDocumentLocation { .init(profile: profile, path: entry.path, canonicalRoot: entry.canonicalRoot) }
-    private var hasContent: Bool { image != nil || pdf != nil || playback.player != nil }
+    private var hasContent: Bool { image != nil || pdf.document != nil || playback.player != nil }
     private var previewFailure: String? { failure ?? playback.failure }
     private var symbol: String {
         switch kind {
@@ -70,11 +70,9 @@ struct RemoteMediaView: View {
                         viewer = .init(reference: reference, filename: entry.name, location: location, preview: image)
                     }
                     .accessibilityFocused($imageFocused)
-                } else if kind == .pdf, let pdf {
-                    PDFDocumentView(document: pdf, restoration: pdfRestoration, readingPosition: readingPosition,
-                                    onPageChange: { pdfPage = $0 })
-                        .accessibilityLabel("PDF \(entry.name), \(pdf.pageCount) \(pdf.pageCount == 1 ? "page" : "pages")")
-                        .overlay(alignment: .bottomLeading) { PDFPageBadge(page: min(pdfPage, pdf.pageCount - 1) + 1, count: pdf.pageCount) }
+                } else if kind == .pdf, pdf.document != nil {
+                    PDFReaderView(navigation: pdf, filename: entry.name, readingPosition: readingPosition,
+                                  foreground: model.isForeground, confirmExternalLink: { linkToConfirm = $0 })
                 } else if let player = playback.player {
                     VStack(spacing: 0) {
                         if kind == .audio {
@@ -117,6 +115,7 @@ struct RemoteMediaView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .confirmingExternalLink($linkToConfirm)
         .animation(RemoteFilesStyle.contentFade, value: hasContent)
         .contentStatus(progress: hasContent && loading ? "Updating…" : nil,
                        failure: hasContent ? previewFailure.map { "Previously loaded copy · \($0)" } : nil,
@@ -125,14 +124,18 @@ struct RemoteMediaView: View {
         .onDisappear { if !fullScreenPlayback { requestID = UUID(); playback.stop() } }
         // Inactive is Control Centre or a system prompt, with the connection still open: playback waits
         // where it is. Only the background ends it, when the model leaves the foreground below.
-        .onChange(of: scenePhase) { _, phase in if phase != .active { playback.pause() } }
-        .onChange(of: model.isForeground) { _, active in if !active { playback.stop() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { playback.noteSceneActive() }
+            else { playback.pauseForInactivity() }
+        }
+        .onChange(of: model.isForeground) { _, active in if !active { suspendPlayback() } }
         .onChange(of: model.mediaSecurityFailure(profile.id)) { _, message in
             guard let message else { return }
-            requestID = UUID(); image = nil; pdf = nil; viewer = nil; playback.stop()
+            requestID = UUID(); image = nil; pdf.clear(); viewer = nil; linkToConfirm = nil
+            resumePlaybackTime = nil; playback.stop()
             failure = message; loading = false
         }
-        .onChange(of: model.isDisconnecting) { _, disconnecting in if disconnecting { playback.stop() } }
+        .onChange(of: model.isDisconnecting) { _, disconnecting in if disconnecting { resumePlaybackTime = nil; playback.stop() } }
         .fullScreenCover(item: $viewer, onDismiss: { imageFocused = true }) { item in
             RemoteImageViewer(item: item, resolver: model.resources).coversKeyboardCommands()
                 .navigationTransition(.zoom(sourceID: PhotoStage.transitionID, in: photoTransition))
@@ -158,8 +161,16 @@ struct RemoteMediaView: View {
         }
     }
 
+    private func suspendPlayback() {
+        // The load task and foreground observer can arrive in either order.
+        linkToConfirm = nil
+        if playback.player != nil { resumePlaybackTime = playback.resumeTime }
+        playback.stop()
+    }
+
     private func load() async {
-        guard !model.isDisconnecting else { loading = false; return }
+        guard !model.isDisconnecting else { resumePlaybackTime = nil; loading = false; return }
+        if refreshID != lastRefreshID || retryID != lastRetryID { resumePlaybackTime = nil }
         model.noteForegroundConnection(profile.id)
         if model.isForeground, playback.player != nil, lastLoadedSession == model.sessionRevision,
            refreshID == lastRefreshID, retryID == lastRetryID { loading = false; return }
@@ -167,13 +178,13 @@ struct RemoteMediaView: View {
         let revision = model.sessionRevision
         let generation = model.listingGeneration(profile.id)
         guard model.isForeground else {
-            image = nil; pdf = nil; playback.stop(); loading = false
+            image = nil; pdf.clear(); suspendPlayback(); loading = false
             failure = "Connection paused while the app is in the background."
             return
         }
         if refreshID != lastRefreshID || retryID != lastRetryID {
             // PDFKit may read pages lazily from the cached file. Release it before replacing that file.
-            pdf = nil
+            pdf.clear(); linkToConfirm = nil
             playback.pause()
             await model.resources.invalidate(reference, in: location)
             lastRefreshID = refreshID
@@ -205,6 +216,10 @@ struct RemoteMediaView: View {
                 guard requestID == token, !model.isDisconnecting, model.isForeground, model.sessionRevision == revision, model.listingGeneration(profile.id) == generation else {
                     playback.stop(); return
                 }
+                if let resume = resumePlaybackTime {
+                    resumePlaybackTime = nil
+                    playback.seekWhenReady(to: resume)
+                }
             } else {
                 // Hash the bytes before PDFKit opens them: a changed document starts at the top.
                 var restorable = false
@@ -218,13 +233,7 @@ struct RemoteMediaView: View {
                 }
                 try Task.checkCancellation()
                 guard requestID == token, !model.isDisconnecting, model.isForeground, model.sessionRevision == revision, model.listingGeneration(profile.id) == generation else { return }
-                let restoration = Self.pdfRestoration(openingPage: appliedOpeningPage ? nil : entry.openingPage,
-                                                      saved: restorable ? readingPosition?.pdfAnchor : nil,
-                                                      pageCount: document.pageCount)
-                appliedOpeningPage = true
-                if restorable, restoration != nil { readingPosition?.pdfAnchor = restoration }
-                pdfRestoration = restoration; pdfPage = restoration?.ordinal ?? 0
-                pdf = document
+                pdf.load(document, openingPage: entry.openingPage, position: restorable ? readingPosition : nil)
             }
             lastLoadedSession = revision
             await model.recordRecent(profile: profile, entry: entry)
@@ -232,7 +241,9 @@ struct RemoteMediaView: View {
         catch {
             guard !Task.isCancelled, requestID == token, !model.isDisconnecting, model.isForeground, model.sessionRevision == revision else { return }
             failure = error.localizedDescription
-            if model.isSecurityError(error) { image = nil; pdf = nil; playback.stop() }
+            if model.isSecurityError(error) {
+                image = nil; pdf.clear(); linkToConfirm = nil; resumePlaybackTime = nil; playback.stop()
+            }
         }
     }
 }
@@ -364,7 +375,7 @@ struct NativePlaybackView: UIViewControllerRepresentable {
 extension RemoteMediaView {
     /// A search result's page wins once over saved history; either must exist in this revision.
     static func pdfRestoration(openingPage: Int?, saved: SavedReadingPosition.Anchor?, pageCount: Int) -> SavedReadingPosition.Anchor? {
-        if let openingPage, (1...pageCount).contains(openingPage) { return .init(kind: "pdf-page", ordinal: openingPage - 1) }
+        if let openingPage, openingPage > 0, openingPage <= pageCount { return .init(kind: "pdf-page", ordinal: openingPage - 1) }
         guard let saved, saved.kind == "pdf-page", saved.ordinal < pageCount else { return nil }
         return saved
     }
@@ -407,7 +418,7 @@ enum PDFLoader {
         try Task.checkCancellation()
         let gate = Gate()
         let worker = Task.detached(priority: .userInitiated) {
-            guard !Task.isCancelled, let document = open(file), document.pageCount > 0, !Task.isCancelled else {
+            guard !Task.isCancelled, let document = open(file), document.isLocked || document.pageCount > 0, !Task.isCancelled else {
                 gate.complete(.success(nil))
                 return
             }
@@ -426,7 +437,7 @@ enum PDFLoader {
     }
 }
 
-private enum MediaPreviewError: LocalizedError {
+enum MediaPreviewError: LocalizedError {
     case invalidPDF
     var errorDescription: String? { "This file is not a readable PDF, or its PDF data is damaged." }
 }
@@ -438,6 +449,8 @@ struct PDFDocumentView: UIViewRepresentable {
     var readingPosition: DocumentReadingPosition? = nil
     /// Reports the zero-based page PDFKit considers current.
     var onPageChange: ((Int) -> Void)? = nil
+    var confirmExternalLink: ((URL) -> Void)? = nil
+    var navigation: PDFNavigationState? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> RestoringPDFView {
@@ -458,6 +471,7 @@ struct PDFDocumentView: UIViewRepresentable {
         if view.document !== document {
             view.document = document
             view.restart(with: restoration)
+            navigation?.attach(view)
         }
     }
     static func dismantleUIView(_ view: RestoringPDFView, coordinator: Coordinator) {
@@ -472,6 +486,7 @@ struct PDFDocumentView: UIViewRepresentable {
 
         func attach(_ view: RestoringPDFView, parent: PDFDocumentView) {
             self.view = view; self.parent = parent
+            parent.navigation?.attach(view)
             // Without a delegate that takes link taps, PDFKit opens the URL itself, whatever its scheme.
             view.delegate = self
             NotificationCenter.default.addObserver(self, selector: #selector(pageChanged), name: .PDFViewPageChanged, object: view)
@@ -480,7 +495,10 @@ struct PDFDocumentView: UIViewRepresentable {
             parent.readingPosition?.capturePDFPosition = { [weak self] in self?.record() }
         }
         func detach() {
-            if let view { NotificationCenter.default.removeObserver(self, name: .PDFViewPageChanged, object: view) }
+            if let view {
+                parent?.navigation?.detach(view)
+                NotificationCenter.default.removeObserver(self, name: .PDFViewPageChanged, object: view)
+            }
             view?.onRestored = nil
             view?.delegate = nil
             view = nil
@@ -489,7 +507,9 @@ struct PDFDocumentView: UIViewRepresentable {
         /// document cannot start another app, a shortcut or an install through a custom scheme.
         func pdfViewWillClick(onLink sender: PDFView, with url: URL) {
             guard DocumentPolicy.allowsExternalLink(url) else { return }
-            openURL?(url)
+            if let confirm = parent?.confirmExternalLink, ExternalLinkPolicy.needsConfirmation(url, visibleText: nil) {
+                confirm(url)
+            } else { openURL?(url) }
         }
         /// Saves where the reader is. Ignored until restoration so the initial layout at page 1
         /// never replaces a saved or requested position.

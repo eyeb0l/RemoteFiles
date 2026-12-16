@@ -12,6 +12,7 @@ struct HTMLContentView: View {
     let text: String
     let filename: String
     let readingPosition: DocumentReadingPosition
+    var openDocumentLink: ((URL) -> Void)? = nil
     @Environment(\.openURL) private var openURL
     @ScaledMetric(relativeTo: .body) private var fontSize = 17.0
     @State private var rules: WKContentRuleList?
@@ -33,7 +34,8 @@ struct HTMLContentView: View {
             } else if let rules {
                 StaticHTMLWebView(text: text, filename: filename, rules: rules, readingPosition: readingPosition, fontScale: fontSize / 17,
                     onFinish: { needsScripts = $0; loaded = true },
-                    onFailure: { error = $0 }, openExternalLink: { openURL($0) }, confirmExternalLink: { linkToConfirm = $0 })
+                    onFailure: { error = $0 }, openExternalLink: { openURL($0) }, confirmExternalLink: { linkToConfirm = $0 },
+                    openDocumentLink: openDocumentLink)
                     .scrollsToBottomEdge()
                     // Hidden until WebKit reports the page finished, as it paints before that and showed
                     // through the placeholder's skeleton.
@@ -79,6 +81,8 @@ struct StaticHTMLWebView: UIViewRepresentable {
     /// Given a link whose text calls for a look at where it leads first. Without this, every link opens.
     var confirmExternalLink: ((URL) -> Void)? = nil
 
+    var openDocumentLink: ((URL) -> Void)? = nil
+
     static func configuration(rules: WKContentRuleList) -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -87,6 +91,17 @@ struct StaticHTMLWebView: UIViewRepresentable {
         // size under root `zoom`, so text size changed only the margins. Mobile matches the iPhone.
         config.defaultWebpagePreferences.preferredContentMode = .mobile
         config.userContentController.add(rules)
+        // about:blank has no base against which WebKit can resolve a sibling file.
+        // Only the app's isolated world can ask the reader to resolve a raw reference.
+        config.userContentController.addUserScript(WKUserScript(source: """
+            document.addEventListener('click', event => {
+              const reference = event.target.closest?.('a[href]')?.getAttribute('href')?.trim();
+              if (!reference || reference.startsWith('#') || reference.startsWith('//') ||
+                  /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(reference)) return;
+              event.preventDefault();
+              window.webkit.messageHandlers.htmlLink.postMessage({kind:'link', reference});
+            });
+            """, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
         return config
     }
     /// WebKit's CSS scroll anchoring requests its own native scroll after reflow,
@@ -119,7 +134,9 @@ struct StaticHTMLWebView: UIViewRepresentable {
     }
     func makeUIView(context: Context) -> WKWebView {
         let view = AnchoredHTMLWebView(frame: .zero, configuration: Self.configuration(rules: rules))
+        view.configuration.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "htmlLink")
         context.coordinator.attach(view)
+        context.coordinator.openDocumentLink = openDocumentLink
         context.coordinator.confirmExternalLink = confirmExternalLink
         // A long press would otherwise offer a preview of a link, which may load its destination.
         view.allowsLinkPreview = false
@@ -132,6 +149,7 @@ struct StaticHTMLWebView: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: WKWebView, context: Context) {
+        context.coordinator.openDocumentLink = openDocumentLink
         context.coordinator.confirmExternalLink = confirmExternalLink
         (view as? AnchoredHTMLWebView)?.bottomEdgeInset = context.environment.bottomEdgeInset
         let coordinator = context.coordinator
@@ -147,10 +165,19 @@ struct StaticHTMLWebView: UIViewRepresentable {
         }
     }
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "htmlLink", contentWorld: .defaultClient)
         coordinator.detach()
         view.stopLoading(); view.navigationDelegate = nil; view.scrollView.delegate = nil
     }
-    @MainActor final class Coordinator: WebReadingCoordinator, WKNavigationDelegate {
+    @MainActor final class Coordinator: WebReadingCoordinator, WKNavigationDelegate, WKScriptMessageHandler {
+        var openDocumentLink: ((URL) -> Void)?
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard active, message.frameInfo.isMainFrame, message.name == "htmlLink",
+                  let body = message.body as? [String: String], body["kind"] == "link",
+                  let reference = body["reference"], let url = URL(string: reference),
+                  DocumentPolicy.isRelativeDocumentLink(url) else { return }
+            openDocumentLink?(url)
+        }
         /// The current text size, and the one the loading document's wrapper was built with.
         var textScale: Double = 1
         var loadedTextScale: Double = 1
@@ -254,7 +281,7 @@ struct StaticHTMLWebView: UIViewRepresentable {
     private var resizeCapture: Task<SavedReadingPosition.Anchor?, Never>?
     private var rearmTask: Task<Void, Never>?
     var recoveryRearmDelay: Duration = .seconds(2)
-    private var restoring = false
+    private(set) var restoring = false
     private var applyingRestoration = false
     private var expectedOffset = CGPoint.zero
     private var restorationViewport = CGSize.zero

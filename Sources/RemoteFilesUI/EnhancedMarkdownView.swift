@@ -33,7 +33,7 @@ struct EnhancedMarkdownView: View {
                     Button("Try Again") { retry &+= 1 }
                 }
             } else if loadedDiagrams == diagrams, let scripts, let rules {
-                EnhancedMarkdownWebView(text: text, scripts: scripts, rules: rules,
+                EnhancedMarkdownWebView(text: text, scripts: scripts, rules: rules, diagrams: diagrams,
                     readingPosition: readingPosition, navigation: navigation,
                     location: location, resolver: resolver, active: scenePhase == .active,
                     onFinish: { loaded = true }, onFailure: { error = $0 },
@@ -90,6 +90,7 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
     let text: String
     let scripts: [String]
     let rules: WKContentRuleList
+    var diagrams = false
     let readingPosition: DocumentReadingPosition
     let navigation: ReaderNavigationState?
     let location: RemoteDocumentLocation?
@@ -162,6 +163,7 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
         let wasActive = coordinator.parent.active
         coordinator.parent = self
         (view as? BottomEdgeWebView)?.bottomEdgeInset = context.environment.bottomEdgeInset
+        coordinator.isDark = context.environment.colorScheme == .dark
         coordinator.bodyPointSize = Self.bodyPointSize(for: context.environment.dynamicTypeSize)
         if active, !wasActive, coordinator.finished {
             view.evaluateJavaScript("RemoteFilesMarkdown.resumeImages()", in: nil, in: .defaultClient) { _ in }
@@ -170,7 +172,7 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
         coordinator.resumeTrackingIfNeeded()
         if coordinator.text.map({ sameBytes($0, text) }) != true {
             coordinator.loadDocument(in: view)
-        } else { coordinator.updateTextSize(); coordinator.revealIfNeeded() }
+        } else { coordinator.updateTheme(); coordinator.updateTextSize(); coordinator.revealIfNeeded() }
     }
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.cancelImages(); coordinator.textSizeTask?.cancel(); coordinator.detach()
@@ -181,6 +183,8 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
     @MainActor final class Coordinator: WebReadingCoordinator, WKNavigationDelegate, WKScriptMessageHandler {
         var parent: EnhancedMarkdownWebView
         var finished: Bool { finishedLoading }
+        var isDark = false
+        private var renderedDark = false
         var imageGeneration = 0
         var textSizeTask: Task<Void, Never>?
         var bodyPointSize: CGFloat = 17
@@ -207,8 +211,9 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
             guard navigation === self.navigation, let source = text else { return }
             initialNavigation = false
             appliedBodyPointSize = bodyPointSize
-            view.callAsyncJavaScript("document.documentElement.style.setProperty('--rf-body-size', bodySize + 'px'); return await RemoteFilesMarkdown.render(source)",
-                arguments: ["source": source, "bodySize": bodyPointSize],
+            renderedDark = isDark
+            view.callAsyncJavaScript("document.documentElement.style.setProperty('--rf-body-size', bodySize + 'px'); return await RemoteFilesMarkdown.render(source, dark)",
+                arguments: ["source": source, "bodySize": bodyPointSize, "dark": isDark],
                 in: nil, in: .defaultClient) { [weak self, weak view] result in
                 guard let self, self.active, let view, navigation === self.navigation else { return }
                 switch result {
@@ -225,7 +230,11 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
                         guard let self, self.active, let view, navigation === self.navigation else { return }
                         let scroll = view.scrollView
                         let geometryCommitted = scroll.contentSize.height + 1 >= height * scroll.zoomScale
-                        if geometryCommitted {
+                        // During process recovery this can still be the old document's geometry.
+                        // Keep WebKit's commit offset until the shared restorer resolves the passage,
+                        // so its reset to the top cannot look like a user cancelling restoration.
+                        let restoreAfterCommit = self.recovered || !geometryCommitted
+                        if !restoreAfterCommit {
                             let limit = scroll.maximumReadingOffset, saved = self.readingPosition.rendered
                             let target = CGPoint(x: min(max(0, saved.x), limit.x), y: min(max(0, saved.y), limit.y))
                             scroll.setContentOffset(target, animated: false)
@@ -233,15 +242,30 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
                         self.finishedLoading = true
                         self.markLoadSucceeded()
                         self.resumeTrackingIfNeeded()
-                        if self.readingPosition.htmlAnchor != nil || !geometryCommitted { self.restorePosition() }
+                        if self.readingPosition.htmlAnchor != nil || restoreAfterCommit { self.restorePosition() }
                         else { self.captureSettledPosition() }
-                        self.updateTextSize(); self.parent.onFinish(); self.revealIfNeeded()
+                        self.updateTheme(); self.updateTextSize(); self.parent.onFinish(); self.revealIfNeeded()
+                        // On a slow runner, IntersectionObserver can post `load` before callAsyncJavaScript's
+                        // reply sets `imageGeneration`, causing Swift to drop the first request. Re-observe
+                        // any images not already queued or loading.
+                        if !self.images.isEmpty {
+                            let received = Array(Set(self.pendingImages).union(self.imageTasks.keys))
+                            view.callAsyncJavaScript("RemoteFilesMarkdown.resumeImages(received)",
+                                arguments: ["received": received], in: nil, in: .defaultClient) { _ in }
+                        }
                         self.drainImages()
                     }
                 case .failure:
                     self.parent.onFailure("This Markdown could not be rendered. Use Source or refresh to try again.")
                 }
             }
+        }
+        func updateTheme() {
+            guard active, finished, parent.diagrams, let view, renderedDark != isDark else { return }
+            renderedDark = isDark
+            view.callAsyncJavaScript("await RemoteFilesMarkdown.setTheme(dark, adjustScroll)",
+                                     arguments: ["dark": isDark, "adjustScroll": !restoring],
+                                     in: nil, in: .defaultClient) { _ in }
         }
         func updateTextSize() {
             guard active, finished, let view, appliedBodyPointSize != bodyPointSize else { return }
@@ -258,8 +282,12 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
             }
         }
         func revealIfNeeded() {
-            guard finished, let view, let navigation = parent.navigation,
-                  let reveal = navigation.reveal, !reveal.inSource,
+            guard finished, let view, let navigation = parent.navigation else { return }
+            if !navigation.isFinding, navigation.reveal == nil, lastReveal != nil {
+                lastReveal = nil
+                view.evaluateJavaScript("RemoteFilesMarkdown.clearSelection()", in: nil, in: .defaultClient) { _ in }
+            }
+            guard let reveal = navigation.reveal, !reveal.inSource,
                   navigation.pendingRevealID == reveal.id, lastReveal != reveal.id else { return }
             cancelRestoration()
             lastReveal = reveal.id

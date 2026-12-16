@@ -28,6 +28,20 @@ private struct PDFFixture: View {
     }
 }
 
+/// Holds a search open so replacement and late callbacks do not depend on PDFKit timing.
+private final class SuspendedFindDocument: PDFDocument {
+    private var running = false
+    private(set) var cancellations = 0
+    override var isFinding: Bool { running }
+    override func beginFindString(_ string: String, withOptions options: NSString.CompareOptions) {
+        running = true
+    }
+    override func cancelFindString() {
+        cancellations += 1
+        running = false
+    }
+}
+
 @MainActor final class PDFReadingPositionTests: XCTestCase {
     private func temporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -99,6 +113,206 @@ private struct PDFFixture: View {
         resume.signal()
         do { try await request.value; XCTFail("A cancelled document cannot reach the reader") }
         catch is CancellationError {}
+    }
+
+    func testLockedDocumentDefersRestorationAndClearsEveryPasswordAttempt() async throws {
+        let directory = try temporaryDirectory()
+        let original = directory.appendingPathComponent("original.pdf")
+        let protected = directory.appendingPathComponent("protected.pdf")
+        try writePDF(pages: 7, to: original)
+        let source = try XCTUnwrap(PDFDocument(url: original))
+        XCTAssertTrue(source.write(to: protected, withOptions: [.ownerPasswordOption: "fixture-owner", .userPasswordOption: "fixture-reader"]))
+        let loaded = try await PDFLoader.load(protected)
+        let document = try XCTUnwrap(loaded)
+        XCTAssertTrue(document.isLocked)
+        let navigation = PDFNavigationState(), position = DocumentReadingPosition()
+        position.pdfAnchor = .init(kind: "pdf-page", ordinal: 4)
+        navigation.load(document, openingPage: 3, position: position)
+        var actions = ReaderCommandActions(context: "locked")
+        navigation.configure(&actions)
+        XCTAssertNil(actions.find)
+        XCTAssertNil(navigation.restoration)
+        var input = "incorrect"
+        XCTAssertFalse(navigation.unlock(password: &input))
+        XCTAssertTrue(input.isEmpty)
+        XCTAssertFalse(navigation.ready)
+        XCTAssertEqual(position.pdfAnchor?.ordinal, 4)
+        input = "fixture-reader"
+        XCTAssertTrue(navigation.unlock(password: &input))
+        XCTAssertTrue(input.isEmpty)
+        XCTAssertTrue(navigation.ready)
+        XCTAssertEqual(navigation.restoration?.ordinal, 2)
+        XCTAssertEqual(position.pdfAnchor?.ordinal, 2)
+        position.pdfAnchor = .init(kind: "pdf-page", ordinal: 5)
+        navigation.load(document, openingPage: 3, position: position)
+        XCTAssertEqual(navigation.restoration?.ordinal, 5, "The opening page is consumed only once")
+    }
+
+    func testLockedReaderClearsSecureFieldWhenSceneOrConnectionBackgrounds() async throws {
+        let directory = try temporaryDirectory()
+        let original = directory.appendingPathComponent("original.pdf")
+        let protected = directory.appendingPathComponent("protected.pdf")
+        try writePDF(pages: 2, to: original)
+        let source = try XCTUnwrap(PDFDocument(url: original))
+        XCTAssertTrue(source.write(to: protected, withOptions: [.ownerPasswordOption: "fixture-owner", .userPasswordOption: "fixture-reader"]))
+        let navigation = PDFNavigationState()
+        navigation.load(try XCTUnwrap(PDFDocument(url: protected)), position: nil)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }, window = UIWindow(windowScene: scene)
+        func reader(_ phase: ScenePhase, foreground: Bool) -> some View {
+            PDFReaderView(navigation: navigation, filename: "protected.pdf", readingPosition: nil,
+                          foreground: foreground, confirmExternalLink: { _ in XCTFail("Locked document sent a link") })
+                .environment(\.scenePhase, phase)
+        }
+        let host = UIHostingController(rootView: reader(.active, foreground: true))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        func field() -> UITextField? { views(window).compactMap { $0 as? UITextField }.first { $0.isSecureTextEntry } }
+        try await waitUntil({ field() != nil })
+        let secure = try XCTUnwrap(field())
+        XCTAssertNil(pdfView(window))
+        for phase in [ScenePhase.background, .active] {
+            secure.insertText("fixture")
+            XCTAssertTrue(secure.hasText)
+            host.rootView = reader(phase, foreground: phase == .background)
+            try await waitUntil({ !secure.hasText })
+            XCTAssertTrue(field() === secure)
+            XCTAssertTrue(navigation.locked)
+        }
+    }
+
+    func testPDFFindCommandsHighlightWrapClearAndCancel() async throws {
+        let url = try temporaryDirectory().appendingPathComponent("find.pdf")
+        try writePDF(pages: 8, label: "Café", to: url)
+        let document = try XCTUnwrap(PDFDocument(url: url))
+        let state = PDFFixtureState(document: document, restoration: nil, position: DocumentReadingPosition())
+        let window = try host(state)
+        try await waitUntil({ self.pdfView(window)?.isRestored == true })
+        let view = try XCTUnwrap(pdfView(window)), navigation = PDFNavigationState()
+        navigation.load(document, position: state.position)
+        navigation.attach(view)
+        var actions = ReaderCommandActions(context: "pdf")
+        navigation.configure(&actions)
+        XCTAssertNil(actions.headings)
+        try XCTUnwrap(actions.find)()
+        navigation.query = "absent"
+        navigation.query = "CAFE"
+        try await waitUntil({ !navigation.searching })
+        XCTAssertEqual(navigation.status, "1 of 8")
+        XCTAssertEqual(view.highlightedSelections?.count, 1)
+        navigation.configure(&actions)
+        try XCTUnwrap(actions.findPrevious)()
+        XCTAssertEqual(navigation.selected, 7)
+        XCTAssertTrue(view.currentSelection?.pages.first === document.page(at: 7))
+        try XCTUnwrap(actions.findNext)()
+        XCTAssertEqual(navigation.selected, 0)
+        navigation.query = ""
+        XCTAssertTrue(view.highlightedSelections?.isEmpty ?? true)
+        XCTAssertNil(view.currentSelection)
+        navigation.query = "absent"
+        try await waitUntil({ !navigation.searching })
+        XCTAssertEqual(navigation.status, "No results")
+        navigation.query = "Café"
+        try XCTUnwrap(actions.closeFind)()
+        XCTAssertFalse(navigation.searching)
+        XCTAssertFalse(navigation.isFinding)
+        XCTAssertTrue(navigation.matches.isEmpty)
+        XCTAssertNil(document.delegate)
+    }
+
+    func testReplacingAnActivePDFSearchIgnoresLateMatchesAndCompletion() async throws {
+        let document = SuspendedFindDocument()
+        document.insert(PDFPage(), at: 0)
+        let navigation = PDFNavigationState()
+        navigation.load(document, position: nil)
+        navigation.startFind()
+        navigation.query = "first"
+        try await waitUntil({ document.isFinding })
+        let previous = try XCTUnwrap(document.delegate)
+        navigation.query = "second"
+        XCTAssertEqual(document.cancellations, 1)
+        XCTAssertNil(document.delegate)
+        try await waitUntil({ document.isFinding })
+        let current = try XCTUnwrap(document.delegate)
+        previous.didMatchString?(PDFSelection(document: document))
+        previous.documentDidEndDocumentFind?(Notification(name: .PDFDocumentDidEndFind, object: document))
+        current.didMatchString?(PDFSelection(document: document))
+        try await waitUntil({ !navigation.matches.isEmpty })
+        XCTAssertEqual(navigation.matches.count, 1)
+        XCTAssertTrue(navigation.searching)
+        navigation.clear()
+        XCTAssertEqual(document.cancellations, 2)
+        XCTAssertNil(document.delegate)
+        XCTAssertTrue(navigation.matches.isEmpty)
+    }
+
+    func testPDFSearchCapsResultsAndDetachesWhenReplaced() async throws {
+        let url = try temporaryDirectory().appendingPathComponent("dense.pdf")
+        try writePDF(pages: 90, label: "x x x x x x x", to: url)
+        let document = try XCTUnwrap(PDFDocument(url: url)), navigation = PDFNavigationState()
+        navigation.load(document, position: nil)
+        navigation.startFind()
+        navigation.query = "x"
+        try await waitUntil({ !navigation.searching })
+        XCTAssertEqual(navigation.status, "1 of 500+")
+        XCTAssertEqual(navigation.matches.count, 500)
+        XCTAssertNil(document.delegate)
+        navigation.query = "x x"
+        navigation.load(try XCTUnwrap(PDFDocument(url: url)), position: nil)
+        XCTAssertFalse(navigation.searching)
+        XCTAssertNil(document.delegate)
+        XCTAssertTrue(navigation.matches.isEmpty)
+    }
+
+    func testOutlinePageJumpsAndExternalLinkConfirmation() async throws {
+        let url = try temporaryDirectory().appendingPathComponent("outline.pdf")
+        try writePDF(pages: 12, to: url)
+        let document = try XCTUnwrap(PDFDocument(url: url)), navigation = PDFNavigationState()
+        let root = PDFOutline(), chapter = PDFOutline(), section = PDFOutline()
+        chapter.label = "Chapter"
+        chapter.destination = PDFDestination(page: try XCTUnwrap(document.page(at: 2)), at: CGPoint(x: 0, y: 792))
+        section.label = "Section"
+        section.action = PDFActionGoTo(destination: PDFDestination(page: try XCTUnwrap(document.page(at: 6)), at: CGPoint(x: 0, y: 792)))
+        chapter.insertChild(section, at: 0)
+        root.insertChild(chapter, at: 0)
+        root.insertChild(PDFOutline(), at: 1)
+        document.outlineRoot = root
+        let position = DocumentReadingPosition()
+        navigation.load(document, position: position)
+        XCTAssertEqual(navigation.outline.map(\.title), ["Chapter", "Section"])
+        XCTAssertEqual(navigation.outline.map(\.level), [0, 1])
+        XCTAssertEqual(navigation.outline.map(\.pageNumber), [3, 7])
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }, window = UIWindow(windowScene: scene)
+        var confirmed: [URL] = [], opened: [URL] = []
+        window.rootViewController = UIHostingController(rootView: PDFReaderView(navigation: navigation, filename: "outline.pdf",
+            readingPosition: position, foreground: true, confirmExternalLink: { confirmed.append($0) })
+            .environment(\.openURL, OpenURLAction { opened.append($0); return .handled }))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        try await waitUntil({ self.pdfView(window)?.isRestored == true })
+        let view = try XCTUnwrap(pdfView(window))
+        let http = try XCTUnwrap(URL(string: "http://example.com/")), https = try XCTUnwrap(URL(string: "https://example.com/"))
+        for link in [http, https, URL(fileURLWithPath: "/private")] {
+            view.delegate?.pdfViewWillClick?(onLink: view, with: link)
+        }
+        XCTAssertEqual(confirmed, [http])
+        XCTAssertEqual(opened, [https])
+        for invalid in ["", "0", "-1", "13", "abc"] { XCTAssertNil(PDFPageBadge.pageIndex(invalid, count: 12)) }
+        XCTAssertEqual(PDFPageBadge.pageIndex("12", count: 12), 11)
+        navigation.jump(to: try XCTUnwrap(PDFPageBadge.pageIndex("4", count: 12)))
+        try await waitUntil({ view.currentPage === document.page(at: 3) })
+        XCTAssertEqual(navigation.page, 3)
+        XCTAssertEqual(position.pdfAnchor?.ordinal, 3)
+        var commands = ReaderCommandActions(context: "pdf")
+        navigation.configure(&commands)
+        try XCTUnwrap(commands.headings)()
+        XCTAssertTrue(navigation.outlinePresented)
+        navigation.jump(to: try XCTUnwrap(navigation.outline.last))
+        XCTAssertFalse(navigation.outlinePresented)
+        try await waitUntil({ view.currentPage === document.page(at: 6) && position.pdfAnchor?.ordinal == 6 })
+        XCTAssertEqual(navigation.page, 6)
     }
 
     func testSavedPageRestoresAfterLayoutAndLaterScrollIsPersisted() async throws {

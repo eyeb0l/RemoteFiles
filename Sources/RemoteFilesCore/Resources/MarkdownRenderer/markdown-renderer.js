@@ -3,7 +3,7 @@
   'use strict';
   const tags = ['p','br','hr','h1','h2','h3','h4','h5','h6','blockquote','pre','code','ul','ol','li','strong','b','em','i','s','del','sup','sub','kbd','samp','var','table','thead','tbody','tfoot','tr','th','td','caption','colgroup','col','div','span','details','summary','dl','dt','dd','abbr','mark','a','img'];
   const attributes = ['href','src','alt','title','colspan','rowspan','scope','start','reversed','open','align'];
-  let images = [], generation = 0, observer, unloadObserver;
+  let images = [], diagrams = [], themeRevision = 0, generation = 0, observer, unloadObserver;
   function escape(value) {
     const element = document.createElement('span'); element.textContent = value; return element.innerHTML;
   }
@@ -16,9 +16,35 @@
     const code = document.createElement('pre'); code.textContent = source;
     element.append(label, code); element.className = 'rf-error';
   }
-  async function render(source) {
+  async function setTheme(dark, adjustScroll = true) {
+    if (typeof mermaid === 'undefined' || !diagrams.length) return;
+    const revision = generation, theme = ++themeRevision;
+    mermaid.initialize({startOnLoad:false, securityLevel:'strict', suppressErrorRendering:true,
+      maxTextSize:32768, maxEdges:250, htmlLabels:false, flowchart:{htmlLabels:false},
+      theme:dark ? 'dark' : 'default'});
+    for (const {element, text, index} of diagrams) {
+      if (generation !== revision || theme !== themeRevision) return;
+      try {
+        const result = await mermaid.render(element.id + '-diagram-' + theme + '-' + index, text);
+        if (generation !== revision || theme !== themeRevision) return;
+        const safe = DOMPurify.sanitize(result.svg, {USE_PROFILES:{svg:true,svgFilters:true},
+          FORBID_TAGS:['foreignObject','image','a'], FORBID_ATTR:['href','xlink:href'], RETURN_DOM_FRAGMENT:true});
+        const before = element.getBoundingClientRect();
+        element.className = 'rf-diagram'; element.setAttribute('role','img');
+        element.setAttribute('aria-label','Mermaid diagram: ' + text.slice(0,1000)); element.replaceChildren(safe);
+        if (adjustScroll && before.top < 0) {
+          const delta = element.getBoundingClientRect().height - before.height;
+          if (Math.abs(delta) > 0.5) window.scrollBy(0, delta);
+        }
+      } catch {
+        if (generation === revision && theme === themeRevision) readableFailure(element,'Diagram',text);
+      }
+    }
+  }
+  async function render(source, dark) {
+    const isDark = typeof dark === 'boolean' ? dark : matchMedia('(prefers-color-scheme: dark)').matches;
     const revision = ++generation;
-    observer?.disconnect(); unloadObserver?.disconnect(); images = [];
+    observer?.disconnect(); unloadObserver?.disconnect(); images = []; diagrams = [];
     if (new TextEncoder().encode(source).length > 2097152) throw new Error('Markdown exceeds the 2 MiB preview limit.');
     const blocks = [], nonce = 'rf-' + crypto.getRandomValues(new Uint32Array(4)).join('-') + '-';
     function placeholder(kind, text, display) {
@@ -104,10 +130,6 @@
       while (used.has(id)) { suffix++; id = base + '-' + suffix; }
       used.add(id); suffixes.set(base,suffix+1); heading.id = id;
     }
-    // Mermaid is injected only for documents that might have a diagram.
-    if (typeof mermaid !== 'undefined') mermaid.initialize({startOnLoad:false, securityLevel:'strict', suppressErrorRendering:true,
-      maxTextSize:32768, maxEdges:250, htmlLabels:false, flowchart:{htmlLabels:false},
-      theme:matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default'});
     let diagramCount = 0, mathCount = 0;
     for (let index = 0; index < blocks.length; index++) {
       if (generation !== revision) return;
@@ -125,16 +147,12 @@
         if (++diagramCount > 32 || block.text.length > 32768 || /%%\s*\{|^\s*---/m.test(block.text)) {
           readableFailure(element,'Diagram',block.text); continue;
         }
-        try {
-          const result = await mermaid.render(nonce + 'diagram-' + index, block.text);
-          if (generation !== revision) return;
-          const safe = DOMPurify.sanitize(result.svg, {USE_PROFILES:{svg:true,svgFilters:true},
-            FORBID_TAGS:['foreignObject','image','a'], FORBID_ATTR:['href','xlink:href'], RETURN_DOM_FRAGMENT:true});
-          element.className = 'rf-diagram'; element.setAttribute('role','img');
-          element.setAttribute('aria-label','Mermaid diagram: ' + block.text.slice(0,1000)); element.replaceChildren(safe);
-        } catch { readableFailure(element,'Diagram',block.text); }
+        if (typeof mermaid === 'undefined') readableFailure(element,'Diagram',block.text);
+        else diagrams.push({element, text:block.text, index});
       }
     }
+    if (diagrams.length) await setTheme(isDark);
+    if (generation !== revision) return;
     observer = new IntersectionObserver(entries => {
       for (const entry of entries) {
         if (!entry.isIntersecting) continue;
@@ -192,9 +210,12 @@
     }
     const root = document.getElementById('rf-content'), nodes = [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    let node, all = '';
+    let node, previousBlock, all = '';
     while ((node = walker.nextNode())) {
       if (node.parentElement.closest('math,svg,[hidden]')) continue;
+      const block = node.parentElement.closest('p,li,h1,h2,h3,h4,h5,h6,td,th,blockquote,pre,dt,dd,summary,figcaption,div');
+      if (nodes.length && previousBlock !== block) all += ' ';
+      previousBlock = block;
       nodes.push({node,start:all.length}); all += node.textContent;
     }
     const fold = text => text.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
@@ -211,14 +232,21 @@
     const originalStart = offsets[start], originalEnd = (offsets[start+target.length] ?? all.length);
     const first = nodes.findLast(item => item.start <= originalStart), last = nodes.findLast(item => item.start < originalEnd);
     if (!first || !last) return false;
-    const range = document.createRange(); range.setStart(first.node,originalStart-first.start); range.setEnd(last.node,originalEnd-last.start);
+    // A virtual separator maps to the end of the preceding text node.
+    const range = document.createRange();
+    range.setStart(first.node,Math.min(first.node.length,originalStart-first.start));
+    range.setEnd(last.node,Math.min(last.node.length,originalEnd-last.start));
     const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
     first.node.parentElement.scrollIntoView({block:'center'}); return true;
   }
-  function resumeImages() {
-    for (const image of images) if (!image.loaded) {
+  function resumeImages(received = []) {
+    const known = new Set(received);
+    for (let index = 0; index < images.length; index++) {
+      const image = images[index];
+      if (image.loaded || known.has(index)) continue;
       image.requested = false; observer?.unobserve(image.button); observer?.observe(image.button);
     }
   }
-  window.RemoteFilesMarkdown = {render,setImage,reveal,resumeImages};
+  function clearSelection() { window.getSelection()?.removeAllRanges(); }
+  window.RemoteFilesMarkdown = {render,setTheme,setImage,reveal,clearSelection,resumeImages};
 })();

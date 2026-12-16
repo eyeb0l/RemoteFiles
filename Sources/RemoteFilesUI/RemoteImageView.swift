@@ -296,6 +296,7 @@ final class ImageZoomScrollView: UIScrollView {
     var onTap: (() -> Void)?
     private var fittedBounds: CGSize = .zero
     private var fittedAspect: CGFloat = 0
+    private var fittedShortSide: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -316,7 +317,12 @@ final class ImageZoomScrollView: UIScrollView {
     /// Swapping in a sharper copy of the same picture keeps the current zoom and position.
     func show(_ image: UIImage) {
         imageView.image = image
-        guard image.size.height > 0, abs(image.size.width / image.size.height - fittedAspect) > 0.01 else { return }
+        let width = image.size.width, height = image.size.height
+        guard width > 0, height > 0 else { return }
+        let aspect = width / height
+        let shortSide = min(width, height, fittedShortSide > 0 ? fittedShortSide : min(width, height))
+        let tolerance = max(0.01, 1.5 / shortSide)
+        guard fittedAspect <= 0 || abs(aspect / fittedAspect - 1) > tolerance else { return }
         fittedBounds = .zero
         setNeedsLayout()
     }
@@ -327,6 +333,7 @@ final class ImageZoomScrollView: UIScrollView {
               bounds.width > 0, bounds.height > 0 else { return }
         fittedBounds = bounds.size
         fittedAspect = size.width / size.height
+        fittedShortSide = min(size.width, size.height)
         setZoomScale(minimumZoomScale, animated: false)
         let scale = min(bounds.width / size.width, bounds.height / size.height)
         imageView.frame = CGRect(x: 0, y: 0, width: size.width * scale, height: size.height * scale)

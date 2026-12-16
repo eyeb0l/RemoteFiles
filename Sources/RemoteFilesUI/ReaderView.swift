@@ -40,6 +40,7 @@ struct ReaderView: View {
     @State private var openingLink = false
     @State private var linkError: String?
     @State private var navigation = ReaderNavigationState()
+    @State private var pdfNavigation = PDFNavigationState()
     @State private var headingsPresented = false
     @State private var appliedInitialFragment = false
     @State private var contentRevision = UUID()
@@ -94,9 +95,10 @@ struct ReaderView: View {
         let active: Bool
     }
     private var bottomBar: ReaderBottomBar {
-        ReaderBottomBar(findTitle: findTitle, find: startFind,
-                        headings: navigation.index?.headings.isEmpty == false ? { headingsPresented = true } : nil,
-                        source: hasRenderedMode ? $source : nil)
+        if kind == .pdf { return pdfNavigation.bottomBar }
+        return ReaderBottomBar(findTitle: findTitle, find: startFind,
+                               headings: navigation.index?.headings.isEmpty == false ? { headingsPresented = true } : nil,
+                               source: hasRenderedMode ? $source : nil)
     }
     var body: some View {
         // One view, not a Group: a Group's lifecycle modifiers would run per branch, and leaving the
@@ -105,7 +107,7 @@ struct ReaderView: View {
             if isMedia {
                 RemoteMediaView(model: model, profile: profile, entry: entry,
                                 kind: DocumentPolicy.kind(filename: entry.name), refreshID: refreshID,
-                                readingPosition: readingPosition)
+                                readingPosition: readingPosition, pdfNavigation: pdfNavigation)
             } else if kind == .certificate {
                 RemoteCertificateView(model: model, profile: profile, entry: entry, refreshID: refreshID)
             } else if kind == .protectedCertificate {
@@ -170,7 +172,7 @@ struct ReaderView: View {
         // The native bottom toolbar spans the split view's folder and reader columns.
         // In the workspace, keep the controls and their scroll edge inside the reader.
         .safeAreaBar(edge: .bottom, spacing: 0) {
-            if workspaceNavigate != nil, !fullScreen, case .text = preview {
+            if workspaceNavigate != nil, !fullScreen, hasBottomBar {
                 bottomBar.workspaceControls
             }
         }
@@ -219,6 +221,7 @@ struct ReaderView: View {
                         }
                         OfflinePinActions(model: model, profile: profile, entry: entry)
                     }
+                    if voiceOverEnabled, pdfNavigation.ready { Section { pdfNavigation.menu } }
                     if let editObstacle {
                         Section(editObstacle) {
                             Button("Can’t Edit Here", systemImage: "pencil.slash") {}.disabled(true)
@@ -250,7 +253,7 @@ struct ReaderView: View {
                     }
                 } label: { Label("Document actions", systemImage: "ellipsis") }
             }
-            if workspaceNavigate == nil, case .text = preview { bottomBar }
+            if workspaceNavigate == nil, hasBottomBar { bottomBar }
         }
         .background {
             ReaderAppearance(appeared: {
@@ -322,6 +325,7 @@ struct ReaderView: View {
             if !active { releaseInactiveContent(keepPreview: true); Task { await readingPosition.flush() } }
         }
         .onChange(of: model.sessionRevision) { _, _ in cancelLink() }
+        .onChange(of: source) { _, source in navigation.readingModeChanged(source: source, kind: kind) }
         // Full screen is for reading text; anything else the file turns out to be gets the bars back.
         .onChange(of: showsText) { _, text in if !text { fullScreen = false } }
         .preference(key: ReaderFullScreenKey.self, value: fullScreen)
@@ -339,6 +343,10 @@ struct ReaderView: View {
         case .text, .empty: return true
         default: return false
         }
+    }
+    private var hasBottomBar: Bool {
+        if case .text = preview { return true }
+        return pdfNavigation.ready
     }
     private var hasRenderedMode: Bool { [.markdown, .html, .svg].contains(DocumentPolicy.kind(filename: entry.name)) }
     private var findTitle: String { [.html, .svg].contains(DocumentPolicy.kind(filename: entry.name)) ? "Find in Source" : "Find in Document" }
@@ -358,6 +366,7 @@ struct ReaderView: View {
             if navigation.isFinding { actions.closeFind = { navigation.closeFind() } }
             if navigation.index?.headings.isEmpty == false { actions.headings = { headingsPresented = true } }
         }
+        if kind == .pdf { pdfNavigation.configure(&actions) }
         if hasRenderedMode { actions.toggleSource = { source.toggle() } }
         if showsText || fullScreen { actions.toggleFullScreen = { withAnimation { fullScreen.toggle() } } }
         actions.isFullScreen = fullScreen

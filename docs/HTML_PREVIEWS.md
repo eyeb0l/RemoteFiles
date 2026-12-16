@@ -18,10 +18,12 @@ This is the user-selected static document preview. Document JavaScript is
 disabled, a leading Content Security Policy disables executable/embedded content,
 all automatic resource requests are blocked, and the data store is ephemeral.
 Linked CSS, images, fonts and scripts are not fetched over SFTP or the web.
-Only explicit taps on allowed absolute HTTP/HTTPS links open externally; other
-navigation and form submission remain inactive. Internal fragment links can
-scroll within the current preview. The original HTML is never rewritten for
-copying or export; renderer-only metadata/styles wrap the displayed copy.
+Only explicit taps on allowed absolute HTTP/HTTPS links open externally, and relative
+document links open through the same confined document-link flow as Markdown (forwarded from
+an isolated app content world while document JavaScript stays disabled); other navigation and
+form submission remain inactive. Internal fragment links can scroll within the current preview.
+The original HTML is never rewritten for copying or export; renderer-only metadata/styles wrap
+the displayed copy.
 
 App-owned anchor inspection runs in an isolated WebKit content world with
 document JavaScript still disabled. It visits at most 20,000 DOM nodes and

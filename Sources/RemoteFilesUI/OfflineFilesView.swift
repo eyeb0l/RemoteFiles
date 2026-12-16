@@ -1,6 +1,5 @@
 #if os(iOS)
 import SwiftUI
-import PDFKit
 import UniformTypeIdentifiers
 import RemoteFilesCore
 import Textual
@@ -402,9 +401,10 @@ struct OfflineReaderView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var preview: DocumentPreview?
     @State private var image: DisplayImage?
-    @State private var pdf: PDFDocument?
-    @State private var pdfRestoration: SavedReadingPosition.Anchor?
-    @State private var pdfPage = 0
+    @State private var pdf = PDFNavigationState()
+    @State private var linkToConfirm: URL?
+    @State private var resumePlaybackTime: Double?
+    @State private var resumeDigest: String?
     @State private var viewer: OfflineImagePresentation?
     @AccessibilityFocusState private var imageFocused: Bool
     @Namespace private var photoTransition
@@ -456,13 +456,10 @@ struct OfflineReaderView: View {
                         if let lease { viewer = OfflineImagePresentation(lease: lease, preview: image) }
                     }
                     .accessibilityFocused($imageFocused)
-                } else if let pdf {
-                    PDFDocumentView(document: pdf, restoration: pdfRestoration, readingPosition: readingPosition,
-                                    onPageChange: { pdfPage = $0 })
-                        .accessibilityLabel("PDF \(savedCopy.filename), \(pdf.pageCount) \(pdf.pageCount == 1 ? "page" : "pages")")
-                        .overlay(alignment: .bottomLeading) { PDFPageBadge(page: min(pdfPage, pdf.pageCount - 1) + 1, count: pdf.pageCount) }
-                }
-                else if let player = playback.player {
+                } else if pdf.document != nil {
+                    PDFReaderView(navigation: pdf, filename: savedCopy.filename, readingPosition: readingPosition,
+                                  foreground: scenePhase != .background, confirmExternalLink: { linkToConfirm = $0 })
+                } else if let player = playback.player {
                     if kind == .video {
                         VideoStage(playback: playback, player: player, isFullScreen: fullScreenPlayback,
                                    openFullScreen: { fullScreenPlayback = true })
@@ -496,6 +493,7 @@ struct OfflineReaderView: View {
         .safeAreaBar(edge: .top, spacing: 0) {
             if navigation.isFinding { ReaderFindBar(navigation: navigation, inSource: showsSource, isCovered: headingsPresented) }
         }
+        .confirmingExternalLink($linkToConfirm)
         .navigationTitle(RemotePath.displayName(savedCopy.filename)).navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -515,6 +513,14 @@ struct OfflineReaderView: View {
                     .disabled(lease == nil)
                     .accessibilityHint("Shares the saved file’s original bytes")
                 }
+            }
+            if pdf.ready {
+                if voiceOverEnabled {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu { pdf.menu } label: { Label("Document actions", systemImage: "ellipsis") }
+                    }
+                }
+                pdf.bottomBar
             }
             if case .text = preview {
                 // VoiceOver reaches the bottom bar after the whole document; these are a shortcut.
@@ -550,7 +556,18 @@ struct OfflineReaderView: View {
         .onAppear { visible = true }
         // A full-screen image or video covers this reader; it keeps what's loaded for its return.
         .onDisappear { visible = false; if viewer == nil, !fullScreenPlayback { saveAndRelease() } }
-        .onChange(of: scenePhase) { _, phase in if phase == .background { saveAndRelease() } }
+        .onChange(of: source) { _, source in navigation.readingModeChanged(source: source, kind: kind) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { playback.noteSceneActive() }
+            if phase == .inactive { playback.pauseForInactivity() }
+            if phase == .background {
+                if playback.player != nil {
+                    resumePlaybackTime = playback.resumeTime
+                    resumeDigest = lease?.verifiedDigest
+                }
+                saveAndRelease()
+            }
+        }
         .sheet(isPresented: $headingsPresented, onDismiss: {
             navigation.restoreFindKeyboard()
         }) {
@@ -572,7 +589,7 @@ struct OfflineReaderView: View {
         } message: { Text(linkError ?? "") }
         // Nothing published in this sheet reaches the scene's commands, so the reader's commands are
         // handed over directly, and withheld while its Headings sheet or image viewer covers it.
-        .onChange(of: canRead && !headingsPresented && viewer == nil && !fullScreenPlayback ? commands : nil, initial: true) { _, commands in
+        .onChange(of: canRead && !headingsPresented && !pdf.outlinePresented && viewer == nil && !fullScreenPlayback ? commands : nil, initial: true) { _, commands in
             if let keyboardScope { PlainKeyCommands.shared.setOfflineReader(readerID, commands, in: keyboardScope) }
         }
         .onDisappear {
@@ -588,6 +605,7 @@ struct OfflineReaderView: View {
     /// A saved copy has no Refresh: updating it needs a connection and is chosen in Offline Files.
     private var commands: ReaderCommandActions {
         var actions = ReaderCommandActions(context: "offline|\(pin.id)", showsSource: source)
+        if kind == .pdf { pdf.configure(&actions); return actions }
         guard case .text = preview else { return actions }
         actions.find = startFind
         if navigation.isFinding, !navigation.matches.isEmpty {
@@ -613,7 +631,8 @@ struct OfflineReaderView: View {
         cancelLink()
         navigation.clear()
         readingPosition.overflowGeometry.releaseInactiveContent()
-        requestID = UUID(); loaded = false; playback.stop(); image = nil; pdf = nil; lease = nil; preview = nil
+        requestID = UUID(); loaded = false; playback.stop()
+        image = nil; pdf.clear(); linkToConfirm = nil; lease = nil; preview = nil
     }
     private func cancelLink() {
         linkRequestID = UUID(); linkTask?.cancel(); linkTask = nil
@@ -676,14 +695,16 @@ struct OfflineReaderView: View {
                 guard requestID == token else { return }
                 guard let document = try await PDFLoader.load(local.url) else { throw OfflineFileError.damaged }
                 guard requestID == token else { return }
-                let restoration = RemoteMediaView.pdfRestoration(openingPage: nil, saved: restorable ? readingPosition.pdfAnchor : nil,
-                                                                 pageCount: document.pageCount)
-                pdfRestoration = restoration; pdfPage = restoration?.ordinal ?? 0
-                pdf = document
+                pdf.load(document, position: restorable ? readingPosition : nil)
             case .video, .audio:
                 try await playback.prepare(local.url, filename: local.pin.documentFilename)
                 try Task.checkCancellation()
                 guard requestID == token else { playback.stop(); return }
+                if let resume = resumePlaybackTime, resumeDigest == local.verifiedDigest {
+                    playback.seekWhenReady(to: resume)
+                }
+                resumePlaybackTime = nil
+                resumeDigest = nil
             case .certificate, .protectedCertificate:
                 // The view reads the leased file itself. Its text never reaches `preview`.
                 break

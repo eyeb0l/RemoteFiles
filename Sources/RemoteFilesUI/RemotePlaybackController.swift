@@ -17,12 +17,17 @@ final class RemotePlaybackController {
     @ObservationIgnored private var observation: NSKeyValueObservation?
     @ObservationIgnored private var playbackObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeObserver: Any?
-    @ObservationIgnored private var failedToEnd: NSObjectProtocol?
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var seekGeneration = 0
+    @ObservationIgnored private(set) var seeking = false
+    @ObservationIgnored private var pendingReadySeek: Double?
+    @ObservationIgnored private var wasPlayingBeforeInterruption = false
+    @ObservationIgnored private var pausedForInactivityWhilePlaying = false
     @ObservationIgnored private var requestID = UUID()
     @ObservationIgnored private var playbackID = UUID()
 
     isolated deinit {
-        if let failedToEnd { NotificationCenter.default.removeObserver(failedToEnd) }
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         player?.pause()
     }
@@ -74,28 +79,58 @@ final class RemotePlaybackController {
         player = AVPlayer(playerItem: item) // The user starts playback with the native controls.
         duration = seconds.isFinite && seconds > 0 ? seconds : 0
         videoAspectRatio = aspectRatio
-        playbackObservation = player?.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
-            let playing = player.timeControlStatus != .paused
+        playbackObservation = player?.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                guard self?.playbackID == token else { return }
-                self?.isPlaying = playing
+                guard let self, self.playbackID == token else { return }
+                self.isPlaying = self.player?.timeControlStatus != .paused
             }
         }
         timeObserver = player?.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
-            Task { @MainActor [weak self] in
-                guard self?.playbackID == token, time.seconds.isFinite else { return }
-                self?.elapsed = max(0, time.seconds)
+            MainActor.assumeIsolated {
+                guard let self, self.playbackID == token, !self.seeking, self.pendingReadySeek == nil, time.seconds.isFinite else { return }
+                self.elapsed = max(0, time.seconds)
             }
         }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-            guard item.status == .failed else { return }
-            Task { @MainActor [weak self] in self?.playbackFailed(token: token) }
+            let status = item.status
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackID == token else { return }
+                if status == .failed { self.playbackFailed(token: token) }
+                else if status == .readyToPlay, let target = self.pendingReadySeek {
+                    self.pendingReadySeek = nil
+                    self.seek(to: target)
+                }
+            }
         }
-        failedToEnd = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification,
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification,
             object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.playbackFailed(token: token) }
+            })
+        let session = AVAudioSession.sharedInstance()
+        observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: session, queue: .main) { [weak self] note in
+            guard let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext else { return }
+            MainActor.assumeIsolated {
+                guard self?.playbackID == token else { return }
+                self?.handleAudioSessionDeactivation(source: context.source)
             }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: session, queue: .main) { [weak self] note in
+            guard let context = note.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext else { return }
+            MainActor.assumeIsolated {
+                guard self?.playbackID == token else { return }
+                self?.handleAudioResumption(recommendation: context.recommendation)
+            }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
+            guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+            MainActor.assumeIsolated {
+                guard self?.playbackID == token else { return }
+                self?.handleRouteChange(reason: reason)
+            }
+        })
     }
 
     private static func displayAspectRatio(of asset: AVURLAsset) async -> CGFloat? {
@@ -106,19 +141,95 @@ final class RemotePlaybackController {
         return width > 0 && height > 0 ? width / height : nil
     }
 
-    func pause() { player?.pause() }
+    var resumeTime: Double? {
+        guard player != nil, elapsed > 0, duration <= 0 || elapsed < duration - 0.5 else { return nil }
+        return elapsed
+    }
+
+    func pause() {
+        wasPlayingBeforeInterruption = false
+        pausedForInactivityWhilePlaying = false
+        player?.pause()
+        isPlaying = false
+    }
+
+    /// Scene inactivity (Control Centre, Siri, an incoming call) pauses playback without cancelling
+    /// a pending system interruption resume; a plain Control Centre dismissal never auto-resumes.
+    func pauseForInactivity() {
+        if player?.timeControlStatus != .paused { pausedForInactivityWhilePlaying = true }
+        player?.pause()
+        isPlaying = false
+    }
+
+    func noteSceneActive() {
+        pausedForInactivityWhilePlaying = false
+    }
+
+    func handleAudioSessionDeactivation(source: AVAudioSession.DeactivationSource) {
+        guard source == .system else { return }
+        let activelyPlaying = (player?.timeControlStatus != .paused) || pausedForInactivityWhilePlaying
+        wasPlayingBeforeInterruption = wasPlayingBeforeInterruption || activelyPlaying
+        pausedForInactivityWhilePlaying = false
+        player?.pause()
+        isPlaying = false
+    }
+
+    func handleAudioResumption(recommendation: AVAudioSession.ResumptionRecommendation) {
+        defer { wasPlayingBeforeInterruption = false; pausedForInactivityWhilePlaying = false }
+        guard wasPlayingBeforeInterruption, recommendation == .shouldResume, let player else { return }
+        AVAudioSession.sharedInstance().activate(options: []) { _, _ in }
+        player.play()
+    }
+
+    func handleRouteChange(reason: AVAudioSession.RouteChangeReason) {
+        if reason == .oldDeviceUnavailable { pause() }
+    }
+
     func togglePlayback() {
+        wasPlayingBeforeInterruption = false
+        pausedForInactivityWhilePlaying = false
         guard let player else { return }
-        if isPlaying { player.pause() }
-        else {
-            if duration > 0 && player.currentTime().seconds >= duration - 0.05 { player.seek(to: .zero) }
+        if player.timeControlStatus != .paused {
+            player.pause()
+            isPlaying = false
+        } else {
+            AVAudioSession.sharedInstance().activate(options: []) { _, _ in }
+            if pendingReadySeek == nil {
+                let current = seeking ? elapsed : player.currentTime().seconds
+                if duration > 0 && current >= duration - 0.05 { seek(to: 0) }
+            }
             player.play()
         }
     }
+
+    /// Applies an initial restored timestamp once the item is ready to seek, avoiding a rejected
+    /// seek before `readyToPlay`.
+    func seekWhenReady(to seconds: Double) {
+        seek(to: seconds)
+    }
+
     func seek(to seconds: Double) {
-        guard seconds.isFinite else { return }
+        guard let player, seconds.isFinite else { return }
         let target = max(0, min(seconds, duration))
-        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        if player.currentItem?.status != .readyToPlay {
+            pendingReadySeek = target
+            elapsed = target
+            return
+        }
+        pendingReadySeek = nil
+        seekGeneration += 1
+        let generation = seekGeneration
+        seeking = true
+        elapsed = target
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, self.seekGeneration == generation else { return }
+                self.seeking = false
+                if !finished, let current = self.player?.currentTime().seconds, current.isFinite {
+                    self.elapsed = max(0, current)
+                }
+            }
+        }
     }
 
     func stop(deactivateAudioSession: Bool = true) {
@@ -129,8 +240,13 @@ final class RemotePlaybackController {
         playbackObservation = nil
         if let timeObserver { player?.removeTimeObserver(timeObserver) }
         timeObserver = nil
-        if let failedToEnd { NotificationCenter.default.removeObserver(failedToEnd) }
-        failedToEnd = nil
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        pendingReadySeek = nil
+        wasPlayingBeforeInterruption = false
+        pausedForInactivityWhilePlaying = false
+        seekGeneration += 1
+        seeking = false
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
