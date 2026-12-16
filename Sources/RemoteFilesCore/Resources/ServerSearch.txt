@@ -3,7 +3,7 @@
 # totals. The last line has final set, and only that one can carry an error.
 import base64, collections, errno, json, os, re, signal, stat, sys, time
 
-# The request is the first line of standard input, so the query and folder are in no process list.
+# The request follows the script on the same binary stream, so the query and folder are in no process list.
 r = json.loads(base64.b64decode(sys.stdin.buffer.readline(1 << 20)))
 root = r['root']
 result = dict(version=2, root=root, candidates=[], folders=0, unreadableFolders=0,
@@ -78,7 +78,15 @@ def send_progress():
     last_line, last_folders, unsent_bytes = now, result['folders'], 0
     result['candidates'] = []
 
-query_lower = r['query'].lower()
+extensions = set(r['extensions'])
+def accepts_extension(name):
+    # Only reject definite misses. Foundation checks the exact path extension on the device.
+    if not extensions:
+        return True
+    stem, dot, suffix = name.rpartition('.')
+    return bool(stem and dot and (not suffix.isascii() or suffix.lower() in extensions))
+
+query_lower = r['query'] if r['caseSensitive'] else r['query'].lower()
 query_ascii = r['query'].isascii()
 query_bytes = query_lower.encode('ascii') if query_ascii else b''
 
@@ -87,10 +95,10 @@ def candidate(name, data):
     if not query_ascii or not name.isascii():
         return True
     if data is None:
-        return query_lower in name.lower()
+        return query_lower in (name if r['caseSensitive'] else name.lower())
     if not data.isascii():
         return True
-    return query_bytes in data.lower()
+    return query_bytes in (data if r['caseSensitive'] else data.lower())
 
 def surrogate(name):
     # Unrepresentable filesystem bytes cannot be safely mapped to Swift paths.
@@ -127,8 +135,10 @@ def add(path, kind, info, data=None):
     result['candidates'].append(item)
 
 def scan_file(fd, name, path):
+    if not accepts_extension(name):
+        return  # Like the SFTP walk, count only files in the requested scope.
     suffix = name.lower().rsplit('.', 1)[-1]
-    text = suffix in r['textExtensions'] or suffix in ('md', 'markdown') or '.' not in name or name.startswith('.')
+    text = suffix in r['textExtensions'] or '.' not in name or name.startswith('.')
     if suffix in r['excludedExtensions'] or not text:
         result['skippedFiles'] += 1
         return
@@ -242,7 +252,10 @@ try:
                         if entries_seen > 100000:
                             raise ResourceLimit()
                         if r['hidden'] or not entry.name.startswith('.'):
-                            entries.append(entry)
+                            if surrogate(entry.name):
+                                result['skippedFiles'] += 1
+                            else:
+                                entries.append(entry)
                 result['folders'] += 1
                 subfolders = []
                 if r.get('files') is None:
@@ -250,12 +263,10 @@ try:
                     # no system call. On a cold disk each stat can be a read. The app orders the matches.
                     for entry in entries:
                         name = entry.name
-                        if surrogate(name):
-                            raise Unsupported()
                         try:
                             if entry.is_dir(follow_symlinks=False):
                                 subfolders.append(name)
-                            if candidate(name, None):
+                            if accepts_extension(name) and candidate(name, None) and (not extensions or entry.is_file(follow_symlinks=False)):
                                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                                 mode = info.st_mode
                                 kind = 'directory' if stat.S_ISDIR(mode) else 'file' if stat.S_ISREG(mode) else 'symlink' if stat.S_ISLNK(mode) else 'other'
@@ -267,15 +278,13 @@ try:
                     entries.sort(key=lambda entry: natural(entry.name))
                     for entry in entries:
                         name = entry.name
-                        if surrogate(name):
-                            raise Unsupported()
                         check_time()
                         try:
                             if entry.is_dir(follow_symlinks=False):
                                 subfolders.append(name)
                             elif entry.is_file(follow_symlinks=False):
                                 scan_file(fd, name, os.path.join(path, name))
-                            else:
+                            elif not extensions:
                                 result['skippedFiles'] += 1
                         except OSError:
                             continue

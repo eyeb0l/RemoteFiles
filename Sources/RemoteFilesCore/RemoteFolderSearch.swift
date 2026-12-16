@@ -38,7 +38,7 @@ public enum RemoteFolderSearch {
     }
 
     /// Why a search ended before every folder was listed.
-    public enum Stop: Sendable, Equatable { case folderLimit, matchLimit, timeLimit, fileLimit, byteLimit }
+    public enum Stop: String, Codable, Sendable, Equatable { case folderLimit, matchLimit, timeLimit, fileLimit, byteLimit, serverLimit }
 
     public struct Update: Sendable {
         /// Matches found since the previous update, sorted by name within each folder.
@@ -126,13 +126,13 @@ public enum RemoteFolderSearch {
         try Task.checkCancellation()
         // Paths already reported if the server gives up part way, which the walk then doesn't repeat.
         var delivered = Set<Data>()
-        if options == SearchQueryOptions(), extraction == SearchExtractionOptions(), collect == nil,
+        if extraction == SearchExtractionOptions(), collect == nil,
            let server = service as? any ServerFolderSearching {
             let (partials, sink) = AsyncStream.makeStream(of: Update.self)
             let running = Task {
                 defer { sink.finish() }
                 return try await server.searchFolders(query: query, root: root, profile: profile, includeHidden: includeHidden,
-                                                      limits: limits, content: content, partial: { sink.yield($0) })
+                                                      limits: limits, content: content, options: options, partial: { sink.yield($0) })
             }
             await withTaskCancellationHandler {
                 for await partial in partials {

@@ -1,5 +1,6 @@
 import Foundation
 import Crypto
+import Darwin
 
 /// An in-memory fingerprint of the original, display-safe line and the match's
 /// position in it. A clipped final line can grow past the extracted prefix.
@@ -11,41 +12,59 @@ struct PassageAnchor: Hashable, Sendable {
     init(text: String, match: Range<String.Index>, truncated: Bool) {
         let start = text[..<match.lowerBound].lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
         let end = text[match.upperBound...].firstIndex(where: \.isNewline) ?? text.endIndex
-        let line = Data(text[start..<end].utf8)
         // The search returns the first hit. If its line could recur later,
         // only an unchanged snapshot can distinguish the original occurrence.
-        wholeDocument = Self.repeats(line, in: text, excluding: start, clipped: false, includingEarlier: false)
-        let context = wholeDocument ? Data(text.utf8) : line
+        wholeDocument = Self.repeats(start..<end, in: text, clipped: false, includingEarlier: false)
+        let context = wholeDocument ? text.startIndex..<text.endIndex : start..<end
         column = text[(wholeDocument ? text.startIndex : start)..<match.lowerBound].utf8.count
-        length = context.count
+        length = text.utf8[context].count
         clipped = truncated && (wholeDocument || end == text.endIndex)
-        digest = Data(SHA256.hash(data: context))
+        digest = Data(Self.hash(context, in: text))
     }
 
     private static func endsLine(_ end: String.Index, in text: String) -> Bool {
         end == text.endIndex || (end.samePosition(in: text) != nil && text[end].isNewline)
     }
 
+    private static func hash(_ context: Range<String.Index>, in text: String) -> SHA256.Digest {
+        let offset = text.utf8[..<context.lowerBound].count, length = text.utf8[context].count
+        var contiguous = text
+        return contiguous.withUTF8 { bytes in
+            var hash = SHA256()
+            hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: UnsafeRawBufferPointer(bytes)[offset..<(offset + length)]))
+            return hash.finalize()
+        }
+    }
+
     /// Only another line start can duplicate this context. It can span several
     /// lines, and only a clipped final line is allowed to continue after it.
-    private static func repeats(_ context: Data, in text: String, excluding start: String.Index,
+    private static func repeats(_ context: Range<String.Index>, in text: String,
                                 clipped: Bool, includingEarlier: Bool) -> Bool {
-        let bytes = text.utf8
-        var cursor = includingEarlier ? text.startIndex : start
-        // For the first hit, reject absent contexts before walking the remaining lines.
-        if cursor == start {
-            guard bytes[start...].count > context.count,
-                  Data(bytes[bytes.index(after: start)...]).range(of: context) != nil else { return false }
-        }
-        while cursor < text.endIndex {
-            if cursor != start {
-                guard let end = bytes.index(cursor, offsetBy: context.count, limitedBy: bytes.endIndex) else { return false }
-                if (clipped || endsLine(end, in: text)), bytes[cursor..<end].elementsEqual(context) { return true }
+        let start = text.utf8[..<context.lowerBound].count, length = text.utf8[context].count
+        guard length > 0 else { return false }
+        // Keep indices in the original string: withUTF8 can change a bridged string's representation.
+        var contiguous = text
+        return contiguous.withUTF8 { bytes in
+            guard let base = bytes.baseAddress else { return false }
+            var cursor = includingEarlier ? text.startIndex : context.lowerBound
+            // Reject the common unique line in one pass. Searching again at each byte of a
+            // repetitive line can instead rescan the same long prefix thousands of times.
+            if cursor == context.lowerBound {
+                guard bytes.count - start > length,
+                      memmem(base + start + 1, bytes.count - start - 1, base + start, length) != nil else { return false }
             }
-            guard let newline = text[cursor...].firstIndex(where: \.isNewline) else { break }
-            cursor = text.index(after: newline)
+            while cursor < text.endIndex {
+                if cursor != context.lowerBound {
+                    let offset = text.utf8[..<cursor].count
+                    guard length <= bytes.count - offset else { return false }
+                    if (clipped || endsLine(text.utf8.index(cursor, offsetBy: length), in: text)),
+                       memcmp(base + offset, base + start, length) == 0 { return true }
+                }
+                guard let newline = text[cursor...].firstIndex(where: \.isNewline) else { break }
+                cursor = text.index(after: newline)
+            }
+            return false
         }
-        return false
     }
 
     func verifiedContext(in text: String, at match: String.Index) -> Range<String.Index>? {
@@ -58,14 +77,13 @@ struct PassageAnchor: Hashable, Sendable {
             guard start == text.startIndex || (start.samePosition(in: text) != nil && text[text.index(before: start)].isNewline),
                   clipped || Self.endsLine(end, in: text) else { return nil }
         }
-        guard SHA256.hash(data: Data(utf8[start..<end])).elementsEqual(digest) else { return nil }
+        guard Self.hash(start..<end, in: text).elementsEqual(digest) else { return nil }
         return start..<end
     }
 
     func hasDuplicate(of context: Range<String.Index>, in text: String, includingEarlier: Bool) -> Bool {
         guard !wholeDocument else { return false }
-        return Self.repeats(Data(text.utf8[context]), in: text, excluding: context.lowerBound,
-                            clipped: clipped, includingEarlier: includingEarlier)
+        return Self.repeats(context, in: text, clipped: clipped, includingEarlier: includingEarlier)
     }
 }
 
@@ -99,7 +117,7 @@ public extension RemoteFolderSearch {
     }
 
     /// Uses server assistance when available, otherwise reads candidate UTF-8 files one at a time.
-    /// Rich-document extraction and custom matching use bounded SFTP reads. Canonical reads stay within root.
+    /// Rich-document extraction uses bounded SFTP reads. Canonical reads stay within root.
     static func contents(matching query: String, below root: String, profile: ConnectionProfile,
                          service: any RemoteFileService, includeHidden: Bool,
                          limits: Limits = Limits(), contentLimits: ContentLimits = ContentLimits(),
@@ -407,7 +425,8 @@ extension RemoteFolderSearch {
                     guard remainingText > 0 else { progress.stop = .byteLimit; return }
                     boundedExtraction.maxTextBytes = min(extraction.maxTextBytes, remainingText)
                     let extracted = try await SearchDocumentExtractor.extract(data, filename: entry.name,
-                        options: boundedExtraction, deadline: deadline)
+                        options: boundedExtraction, deadline: deadline,
+                        priority: collect != nil ? .background : .interactive)
                     try Task.checkCancellation()
                     progress.extractedBytes += extracted.segments.reduce(0) { $0 + $1.text.utf8.count }
                     if extracted.isTruncated { progress.truncatedFiles += 1 }

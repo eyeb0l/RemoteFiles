@@ -68,6 +68,40 @@ final class FolderSearchTests: XCTestCase {
         return (paths, try XCTUnwrap(final))
     }
 
+    func testIndexUsesItsOwnTimeBudgetAndRecordsPartialCoverage() async throws {
+        XCTAssertEqual(RemoteFolderSearch.Limits().timeLimit, .seconds(30))
+        XCTAssertEqual(RemoteFolderSearch.indexLimits.timeLimit, .seconds(180))
+        let service = TreeService(["/r": [folder("/r/locked"), file("/r/clip.mp4")]], failures: ["/r/locked": .permissionDenied])
+        let partial = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: service, includeHidden: false)
+        XCTAssertTrue(partial.isPartial)
+        XCTAssertEqual(partial.partialSummary?.unreadableFolders, 1)
+        XCTAssertEqual(partial.partialSummary?.skippedFiles, 1)
+        XCTAssertNil(partial.partialSummary?.stop)
+        let expired = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: service,
+                                                              includeHidden: false, limits: .init(timeLimit: .zero))
+        XCTAssertEqual(expired.partialSummary?.stop, .timeLimit)
+        let complete = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: TreeService(["/r": []]), includeHidden: false)
+        XCTAssertNil(complete.partialSummary)
+        XCTAssertFalse(complete.isPartial)
+    }
+
+    func testPhraseRejectionAgreesWithLiteralMatchingAcrossScriptsAndOptions() throws {
+        let texts = ["A café cat", "a cafe\u{301} cat", "a cafe cat!", "a cafe cats", "A CAFE CAT", "Kelvin\t東京",
+                     "go ﬁsh", "go fish", "go fishy", "go\u{0} fish", "x\r\nneedle", "a Straße!", "a STRASSE", "東京 needle"]
+        let documents = texts.enumerated().map { SearchIndexDocument(entry: file("/r/\($0).txt"), segments: [.init(text: $1)]) }
+        let snapshot = SearchIndexSnapshot(documents: documents, includeHidden: false, extraction: .init(), isPartial: false)
+        for query in ["a café cat", "a cafe cat", "kelvin\t東京", "go fish", "x\r\nneedle", "a strasse", "東京 needle"] {
+            for sensitive in [true, false] {
+                for whole in [true, false] {
+                    let options = SearchQueryOptions(caseSensitive: sensitive, wholeWord: whole)
+                    let expected = documents.filter { options.range(in: $0.segments[0].text, query: query) != nil }
+                    let found = try RemoteFolderSearch.indexedContents(matching: query, snapshot: snapshot, includeHidden: false, options: options)
+                    XCTAssertEqual(found.contentMatches.map(\.entry.name), expected.map(\.entry.name), "\(query), \(options)")
+                }
+            }
+        }
+    }
+
     func testFindsNamesAtEveryDepthWithoutFollowingLinksOrHiddenFolders() async throws {
         let service = TreeService([
             "/r": [file("/r/Needle.md"), folder("/r/a"), folder("/r/.cache"), file("/r/notes.txt"),

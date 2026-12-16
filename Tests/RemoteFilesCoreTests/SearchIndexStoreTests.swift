@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import Crypto
 @testable import RemoteFilesCore
 
 final class SearchIndexStoreTests: XCTestCase {
@@ -45,7 +46,130 @@ final class SearchIndexStoreTests: XCTestCase {
               extraction: .init(includePDF: true, includeOCR: true), isPartial: partial)
     }
     private func files() throws -> [URL] {
-        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).filter { $0.pathExtension == "json" }
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).filter { $0.pathExtension == "json" && $0.lastPathComponent.count == 69 }
+    }
+
+    private let magic = Data("RFIDX1\n".utf8)
+    private var manifest: URL { directory.appendingPathComponent("index-headers-v1.json") }
+
+    /// Inspect the actual JSON so compression alone cannot make a redaction assertion pass.
+    private func payload(_ file: URL) throws -> Data {
+        let bytes = try Data(contentsOf: file)
+        guard bytes.starts(with: magic) else { return bytes }
+        return try (bytes.dropFirst(magic.count).dropLast(SHA256.byteCount) as NSData).decompressed(using: .lzfse) as Data
+    }
+
+    func testCompressedSnapshotAndLegacyJSONKeepCoverageAndRedactOnlyWhenNeeded() async throws {
+        var update = RemoteFolderSearch.Update()
+        update.stop = .timeLimit
+        update.unreadableFiles = 2
+        update.truncatedFiles = 1
+        let text = String(repeating: "searchable 東京\n", count: 12_000)
+        let original = SearchIndexSnapshot(documents: [document("/r/x.txt", text: text)], includeHidden: false,
+            extraction: .init(), isPartial: true, partialSummary: .init(update))
+        let store = SearchIndexStore(directory: directory)
+        try await store.save(original, profile: profile, root: "/r")
+        let file = try XCTUnwrap(files().first), bytes = try Data(contentsOf: file)
+        XCTAssertTrue(bytes.starts(with: magic))
+        XCTAssertLessThan(bytes.count, text.utf8.count)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload(file)) as? [String: Any])
+        XCTAssertEqual(json["redactedVersion"] as? Int, SearchIndexStore.currentRedactedVersion)
+        let loaded = try await store.load(profile: profile, root: "/r")
+        XCTAssertEqual(loaded?.documents.first?.segments.first?.text, text)
+        XCTAssertEqual(loaded?.partialSummary, original.partialSummary)
+        let current = await store.legacyRedactionPasses
+        XCTAssertEqual(current, 0)
+
+        json.removeValue(forKey: "partialSummary")
+        for version in [nil, 0, SearchIndexStore.currentRedactedVersion, SearchIndexStore.currentRedactedVersion + 1] as [Int?] {
+            json["redactedVersion"] = version
+            let data = try JSONSerialization.data(withJSONObject: json)
+            // Uncompressed legacy files never earn a bypass from an extra JSON field.
+            if version == nil || version == SearchIndexStore.currentRedactedVersion {
+                try data.write(to: file, options: .atomic)
+            } else {
+                try compressedPayload(data).write(to: file, options: .atomic)
+            }
+            let reopened = SearchIndexStore(directory: directory)
+            let legacy = try await reopened.load(profile: profile, root: "/r")
+            XCTAssertEqual(legacy?.documents.first?.segments.first?.text, text)
+            XCTAssertEqual(legacy?.isPartial, true)
+            XCTAssertNil(legacy?.partialSummary)
+            let passes = await reopened.legacyRedactionPasses
+            XCTAssertEqual(passes, 1)
+        }
+    }
+
+    private func compressedPayload(_ bytes: Data) throws -> Data {
+        let compressed = try (bytes as NSData).compressed(using: .lzfse) as Data
+        return magic + compressed + Data(SHA256.hash(data: compressed))
+    }
+
+    func testDecompressionRejectsOversizedValidJSONTruncationAndTrailingBytes() async throws {
+        let store = SearchIndexStore(directory: directory)
+        try await store.save(snapshot([document("/r/x.txt")]), profile: profile, root: "/r")
+        let file = try XCTUnwrap(files().first), bytes = try Data(contentsOf: file)
+        var json = try payload(file)
+        json.append(Data(repeating: 32, count: SearchIndexStore.maximumEncodedBytes + 1 - json.count))
+        let oversized = try compressedPayload(json)
+        for invalid in [oversized, bytes.dropLast(), bytes + Data([0]), magic] {
+            try invalid.write(to: file, options: .atomic)
+            do { _ = try await store.load(profile: profile, root: "/r"); XCTFail("Invalid LZFSE accepted") }
+            catch SearchIndexError.damaged {}
+        }
+    }
+
+    func testProtectedManifestAvoidsPayloadReadsAndRepairsMissingOrBrokenMetadata() async throws {
+        let store = SearchIndexStore(directory: directory)
+        try await store.save(snapshot([document("/r/secret.txt")]), profile: profile, root: "/r")
+        try await store.setUpdatesAutomatically(true, profile: profile, root: "/r")
+        let bytes = try Data(contentsOf: manifest)
+        XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("secret"))
+        XCTAssertEqual(try manifest.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: manifest.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let fresh = SearchIndexStore(directory: directory)
+        let due = try await fresh.isDueForAutomaticUpdate(profile: profile, root: "/r")
+        XCTAssertTrue(due)
+        try await fresh.remove(connectionID: UUID())
+        let reads = await fresh.payloadReads
+        XCTAssertEqual(reads, 0)
+        try FileManager.default.removeItem(at: manifest)
+        _ = try await fresh.isDueForAutomaticUpdate(profile: profile, root: "/r")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manifest.path))
+        try Data("invalid".utf8).write(to: manifest)
+        _ = try await fresh.isDueForAutomaticUpdate(profile: profile, root: "/r")
+        try await fresh.remove(connectionID: profile.id)
+        let repaired = await fresh.payloadReads
+        XCTAssertEqual(repaired, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: manifest.path))
+        XCTAssertTrue(try files().isEmpty)
+    }
+
+    func testSingleSnapshotCacheClearsAndTracksReplacementAndDeletion() async throws {
+        let store = SearchIndexStore(directory: directory)
+        for root in ["/r", "/s"] {
+            try await store.save(snapshot([document(root + "/a.txt")]), profile: profile, root: root)
+        }
+        for root in ["/r", "/r", "/s", "/r"] { _ = try await store.load(profile: profile, root: root) }
+        let reads = await store.payloadReads
+        XCTAssertEqual(reads, 3)
+        await store.clearMemoryCache()
+        _ = try await store.load(profile: profile, root: "/r")
+        let cleared = await store.payloadReads
+        XCTAssertEqual(cleared, 4)
+        for writer in [store, SearchIndexStore(directory: directory)] {
+            let text = UUID().uuidString
+            try await writer.save(snapshot([document("/r/a.txt", text: text)]), profile: profile, root: "/r")
+            let loaded = try await store.load(profile: profile, root: "/r")
+            XCTAssertEqual(loaded?.documents.first?.segments.first?.text, text)
+        }
+        try await store.remove(profile: profile, root: "/r")
+        let removed = try await store.load(profile: profile, root: "/r")
+        XCTAssertNil(removed)
+        _ = try await store.load(profile: profile, root: "/s")
+        try await store.remove(connectionID: profile.id)
+        let forgotten = try await store.load(profile: profile, root: "/s")
+        XCTAssertNil(forgotten)
     }
 
     /// Writes what an older version would have saved, which `save` no longer writes.
@@ -54,7 +178,10 @@ final class SearchIndexStoreTests: XCTestCase {
         try await store.save(snapshot([document(path, text: stand)], hidden: true), profile: profile, root: "/r")
         let file = try XCTUnwrap(files().first)
         let encoded = String(decoding: try JSONEncoder().encode(text), as: UTF8.self).dropFirst().dropLast()
-        let json = String(decoding: try Data(contentsOf: file), as: UTF8.self).replacingOccurrences(of: stand, with: encoded)
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: payload(file)) as? [String: Any])
+        envelope.removeValue(forKey: "redactedVersion")
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: envelope), as: UTF8.self)
+            .replacingOccurrences(of: stand, with: encoded)
         try Data(json.utf8).write(to: file)
         XCTAssertTrue(String(decoding: try Data(contentsOf: file), as: UTF8.self).contains(encoded.prefix(80)))
     }
@@ -69,7 +196,7 @@ final class SearchIndexStoreTests: XCTestCase {
             let snapshot = try XCTUnwrap(loaded)
             let held = snapshot.documents.flatMap(\.segments).map(\.text).joined()
             for fragment in fragments { XCTAssertFalse(held.contains(fragment)) }
-            let onDisk = String(decoding: try Data(contentsOf: try XCTUnwrap(files().first)), as: UTF8.self)
+            let onDisk = String(decoding: try payload(XCTUnwrap(files().first)), as: UTF8.self)
             for fragment in fragments {
                 XCTAssertFalse(onDisk.contains(fragment.replacingOccurrences(of: "/", with: "\\/")), "Rewritten as soon as it was read")
             }
@@ -113,7 +240,7 @@ final class SearchIndexStoreTests: XCTestCase {
         let store = SearchIndexStore(directory: directory)
         let key = SyntheticKey.pem()
         try await store.save(snapshot([document("/r/notes.txt", text: "first\n" + key)]), profile: profile, root: "/r")
-        let onDisk = String(decoding: try Data(contentsOf: try XCTUnwrap(files().first)), as: UTF8.self)
+        let onDisk = String(decoding: try payload(XCTUnwrap(files().first)), as: UTF8.self)
         for fragment in SyntheticKey.fragments(of: key) {
             XCTAssertFalse(onDisk.contains(fragment.replacingOccurrences(of: "/", with: "\\/")))
         }
@@ -159,7 +286,7 @@ final class SearchIndexStoreTests: XCTestCase {
         XCTAssertEqual(saved?.documents.map(\.isTruncated), [false, true])
         // An index written before truncation was recorded has no such key and must still load.
         let file = try XCTUnwrap(files().first)
-        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload(file)) as? [String: Any])
         let documents = try XCTUnwrap(json["documents"] as? [[String: Any]])
         json["documents"] = documents.map { $0.filter { $0.key != "isTruncated" } }
         try JSONSerialization.data(withJSONObject: json).write(to: file)
@@ -263,7 +390,7 @@ final class SearchIndexStoreTests: XCTestCase {
         try await store.save(snapshot([document("/r/a.txt"), document(hidden)], hidden: true), profile: profile, root: "/r")
         var edited = false
         for file in try files() where file.lastPathComponent.count == 69 {
-            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: payload(file)) as? [String: Any])
             guard object["root"] as? String == "/r" else { continue }
             object["includeHidden"] = false; edited = true
             try JSONSerialization.data(withJSONObject: object).write(to: file)
@@ -303,7 +430,7 @@ final class SearchIndexStoreTests: XCTestCase {
         do { _ = try await store.load(profile: profile, root: "/r"); XCTFail("Corruption accepted") }
         catch SearchIndexError.damaged {}
         try await store.save(valid, profile: profile, root: "/r")
-        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload(file)) as? [String: Any])
         json["version"] = 999
         try JSONSerialization.data(withJSONObject: json).write(to: file)
         do { _ = try await store.load(profile: profile, root: "/r"); XCTFail("Unknown version accepted") }
@@ -335,13 +462,15 @@ final class SearchIndexStoreTests: XCTestCase {
         }
         // Make write order deterministic even on filesystems with coarse timestamp resolution.
         for file in try files() {
-            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload(file)) as? [String: Any])
             let root = try XCTUnwrap(json["root"] as? String)
             let number = try XCTUnwrap(Int(root.dropFirst(2)))
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: TimeInterval(number))], ofItemAtPath: file.path)
         }
         try await store.save(snapshot([document("/new/file.txt")]), profile: profile, root: "/new")
         XCTAssertEqual(try files().count, SearchIndexStore.maximumIndexes)
+        let headers = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any])
+        XCTAssertEqual(Set(headers.keys), Set(try files().map { $0.deletingPathExtension().lastPathComponent }))
         let oldest = try await store.load(profile: profile, root: "/r0")
         XCTAssertNil(oldest)
         let second = try await store.load(profile: profile, root: "/r1")
@@ -633,7 +762,7 @@ final class SearchIndexStoreTests: XCTestCase {
             try await store.save(snapshot([document("/r\(number)/file.txt")]), profile: profile, root: "/r\(number)")
         }
         for file in try files() {
-            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload(file)) as? [String: Any])
             let isOther = (json["connectionID"] as? String) == other.id.uuidString
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: isOther ? 0 : 100)], ofItemAtPath: file.path)
         }

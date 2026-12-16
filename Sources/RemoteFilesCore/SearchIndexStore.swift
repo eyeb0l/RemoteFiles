@@ -1,5 +1,6 @@
 import Foundation
 import Crypto
+import Compression
 import Darwin
 
 public struct SearchIndexDocument: Sendable {
@@ -19,10 +20,29 @@ public struct SearchIndexSnapshot: Sendable {
     public let includeHidden: Bool
     public let extraction: SearchExtractionOptions
     public let isPartial: Bool
+    /// Absent for complete builds and for snapshots predating coverage details.
+    public let partialSummary: PartialSummary?
+
+    public struct PartialSummary: Codable, Equatable, Sendable {
+        public let stop: RemoteFolderSearch.Stop?
+        public let skippedFiles, unreadableFiles, truncatedFiles, unreadableFolders, skippedDeepFolders: Int
+
+        init?(_ update: RemoteFolderSearch.Update) {
+            guard update.stop != nil || update.skippedFiles > 0 || update.unreadableFiles > 0 ||
+                  update.truncatedFiles > 0 || update.unreadableFolders > 0 || update.skippedDeepFolders > 0 else { return nil }
+            stop = update.stop
+            skippedFiles = update.skippedFiles
+            unreadableFiles = update.unreadableFiles
+            truncatedFiles = update.truncatedFiles
+            unreadableFolders = update.unreadableFolders
+            skippedDeepFolders = update.skippedDeepFolders
+        }
+    }
+
     public init(createdAt: Date = Date(), documents: [SearchIndexDocument], includeHidden: Bool,
-                extraction: SearchExtractionOptions, isPartial: Bool) {
+                extraction: SearchExtractionOptions, isPartial: Bool, partialSummary: PartialSummary? = nil) {
         self.createdAt = createdAt; self.documents = documents; self.includeHidden = includeHidden
-        self.extraction = extraction; self.isPartial = isPartial
+        self.extraction = extraction; self.isPartial = isPartial; self.partialSummary = partialSummary
     }
 
     /// How old an index set to update automatically must be before opening its folder updates it.
@@ -86,10 +106,31 @@ public actor SearchIndexStore {
     /// How long a manual build's reservation holds automatic updates off if it was never ended.
     /// A build ends its reservation by saving, failing or being cancelled; this covers one that couldn't.
     static let manualBuildAllowance: TimeInterval = 10 * 60
-    /// When each saved index was made, so asking whether it is due doesn't read it again. An entry
-    /// holds for as long as the file's size and modification date do.
-    private struct Freshness { let createdAt: Date; let size: Int; let modified: Date }
-    private var freshness: [String: Freshness] = [:]
+    private struct Stamp: Codable, Equatable {
+        let size: Int
+        let modified: Date
+        let inode: UInt64
+    }
+    private struct Metadata: Codable, Equatable {
+        let connectionID: UUID
+        let createdAt: Date
+        let stamp: Stamp
+    }
+    private var manifestURL: URL { directory.appendingPathComponent("index-headers-v1.json") }
+    // One validated snapshot is bounded by maximumTextBytes. A replacement from another
+    // store changes its inode even when size and modification time happen to coincide.
+    private var cached: (key: String, stamp: Stamp, snapshot: SearchIndexSnapshot)?
+    /// Counts of expensive work, without retaining paths or document data.
+    private(set) var payloadReads = 0
+    private(set) var legacyRedactionPasses = 0
+
+    public func clearMemoryCache() { cached = nil }
+    private func invalidate(_ key: String) {
+        if cached?.key == key { clearMemoryCache() }
+    }
+    private static let magic = Data("RFIDX1\n".utf8)
+    // Bump whenever the rules for private-key screening change.
+    static let currentRedactedVersion = 1
     /// Temporary files this old were left by a process that ended part-way through a save.
     static let abandonedWriteAge: TimeInterval = 10 * 60
     /// Index keys set to update automatically, with their connection so removal can find them.
@@ -133,13 +174,19 @@ public actor SearchIndexStore {
         try Task.checkCancellation()
         let key = try Self.key(profile: profile, root: root)
         if let generation, builds[key]?.generation != generation { throw SearchIndexError.superseded }
-        let snapshot = Self.withoutPrivateKeys(snapshot) ?? snapshot
+        let snapshot = try Self.withoutPrivateKeys(snapshot) ?? snapshot
         try Self.validate(snapshot, root: root)
         let envelope = Envelope(version: 1, key: key, connectionID: profile.id, root: root,
                                 createdAt: snapshot.createdAt, includeHidden: snapshot.includeHidden,
                                 extraction: snapshot.extraction, isPartial: snapshot.isPartial,
+                                partialSummary: snapshot.partialSummary, redactedVersion: Self.currentRedactedVersion,
                                 documents: snapshot.documents.map(Record.init))
-        let bytes = try JSONEncoder().encode(envelope)
+        let json = try JSONEncoder().encode(envelope)
+        guard json.count <= Self.maximumEncodedBytes else { throw SearchIndexError.tooLarge }
+        try Task.checkCancellation()
+        let compressed = try (json as NSData).compressed(using: .lzfse) as Data
+        var bytes = Self.magic + compressed
+        bytes.append(contentsOf: SHA256.hash(data: compressed))
         guard bytes.count <= Self.maximumEncodedBytes else { throw SearchIndexError.tooLarge }
         try Task.checkCancellation()
         try prepareDirectory()
@@ -165,7 +212,7 @@ public actor SearchIndexStore {
             try FileManager.default.removeItem(at: oldest.url)
             total -= oldest.size
             let evicted = oldest.url.deletingPathExtension().lastPathComponent
-            freshness.removeValue(forKey: evicted)
+            forget(evicted)
             changed(evicted)
             try forgetAutomatic { $0.key == evicted }
         }
@@ -174,7 +221,10 @@ public actor SearchIndexStore {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         builds.removeValue(forKey: key)
-        remember(createdAt: snapshot.createdAt, key: key, stamp: try? Self.stamp(of: destination))
+        invalidate(key)
+        if let stamp = try? Self.stamp(of: destination) {
+            remember(Metadata(connectionID: profile.id, createdAt: snapshot.createdAt, stamp: stamp), key: key)
+        }
         changed(key)
     }
 
@@ -190,15 +240,66 @@ public actor SearchIndexStore {
         }
     }
 
-    private static func stamp(of file: URL) throws -> (size: Int, modified: Date) {
+    private static func stamp(of file: URL) throws -> Stamp {
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular, let size = attributes[.size] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber,
               let modified = attributes[.modificationDate] as? Date else { throw SearchIndexError.damaged }
-        return (size.intValue, modified)
+        return Stamp(size: size.intValue, modified: modified, inode: inode.uint64Value)
     }
-    private func remember(createdAt: Date, key: String, stamp: (size: Int, modified: Date)?) {
-        if let stamp { freshness[key] = Freshness(createdAt: createdAt, size: stamp.size, modified: stamp.modified) }
-        else { freshness.removeValue(forKey: key) }
+
+    /// A disposable accelerator. A failed write after an atomic replacement cannot undo that
+    /// replacement. Missing, damaged or stale entries are rebuilt from the payload on demand.
+    private func manifest() -> [String: Metadata] {
+        guard let stamp = try? Self.stamp(of: manifestURL), stamp.size <= 65_536,
+              let bytes = try? Data(contentsOf: manifestURL),
+              let entries = try? JSONDecoder().decode([String: Metadata].self, from: bytes),
+              entries.count <= Self.maximumIndexes,
+              entries.keys.allSatisfy({ $0.utf8.count == 64 && $0.allSatisfy(\.isHexDigit) }) else { return [:] }
+        return entries
+    }
+
+    private func writeManifest(_ entries: [String: Metadata]) throws {
+        var file = manifestURL
+        if entries.isEmpty {
+            try FileManager.default.removeItem(at: file)
+            return
+        }
+        let bytes = try JSONEncoder().encode(entries)
+        #if os(iOS)
+        try bytes.write(to: file, options: [.atomic, .completeFileProtection])
+        #else
+        try bytes.write(to: file, options: .atomic)
+        #endif
+        try OfflineFileStore.protectFile(file)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try file.setResourceValues(values)
+    }
+
+    private func remember(_ metadata: Metadata, key: String) {
+        var entries = manifest()
+        if entries.count >= Self.maximumIndexes, entries[key] == nil {
+            entries = entries.filter { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.key + ".json").path) }
+        }
+        entries[key] = metadata
+        try? writeManifest(entries)
+    }
+
+    private func forget(_ key: String) {
+        invalidate(key)
+        var entries = manifest()
+        if entries.removeValue(forKey: key) != nil { try? writeManifest(entries) }
+    }
+
+    private func metadata(for file: URL, key: String, known: Metadata?, root: String? = nil) throws -> Metadata {
+        let stamp = try Self.stamp(of: file)
+        if let known, known.stamp == stamp { return known }
+        let header = try readHeader(file)
+        guard header.version == 1, header.key == key, root.map({ header.root.utf8.elementsEqual($0.utf8) }) ?? true else {
+            throw SearchIndexError.damaged
+        }
+        return Metadata(connectionID: header.connectionID, createdAt: header.createdAt, stamp: stamp)
     }
 
     /// Whether the index for this folder is set to update automatically and is old enough to. Reads
@@ -209,18 +310,11 @@ public actor SearchIndexStore {
         guard try updatesAutomatically(profile: profile, root: root) else { return false }
         let key = try Self.key(profile: profile, root: root)
         let file = directory.appendingPathComponent(key + ".json")
-        let stamp = try Self.stamp(of: file)
-        let createdAt: Date
-        if let known = freshness[key], known.size == stamp.size, known.modified == stamp.modified {
-            createdAt = known.createdAt
-        } else {
-            let header = try readHeader(file)
-            guard header.version == 1, header.key == key, header.connectionID == profile.id,
-                  header.root.utf8.elementsEqual(root.utf8) else { throw SearchIndexError.damaged }
-            createdAt = header.createdAt
-            remember(createdAt: createdAt, key: key, stamp: stamp)
-        }
-        return SearchIndexSnapshot.isDueForAutomaticUpdate(createdAt: createdAt, at: now, interval: interval)
+        let known = manifest()[key]
+        let header = try metadata(for: file, key: key, known: known, root: root)
+        guard header.connectionID == profile.id else { throw SearchIndexError.damaged }
+        if header != known { remember(header, key: key) }
+        return SearchIndexSnapshot.isDueForAutomaticUpdate(createdAt: header.createdAt, at: now, interval: interval)
     }
 
     public func load(profile: ConnectionProfile, root: String) throws -> SearchIndexSnapshot? {
@@ -229,9 +323,15 @@ public actor SearchIndexStore {
         guard try existingDirectory() else { return nil }
         let key = try Self.key(profile: profile, root: root)
         let file = directory.appendingPathComponent(key + ".json")
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        let stamp = try? Self.stamp(of: file)
-        let envelope = try read(file)
+        guard FileManager.default.fileExists(atPath: file.path) else { invalidate(key); return nil }
+        let stamp = try Self.stamp(of: file)
+        if let cached, cached.key == key, cached.stamp == stamp {
+            // Complete protection still applies while a snapshot is in memory.
+            try FileHandle(forReadingFrom: file).close()
+            return cached.snapshot
+        }
+        invalidate(key)
+        let (envelope, compressed) = try read(file)
         guard envelope.version == 1, envelope.key == key, envelope.connectionID == profile.id,
               envelope.root.utf8.elementsEqual(root.utf8) else { throw SearchIndexError.damaged }
         let snapshot = Self.withoutNamesNowHidden(envelope.snapshot, root: root)
@@ -239,8 +339,19 @@ public actor SearchIndexStore {
         catch is CancellationError { throw CancellationError() }
         catch { throw SearchIndexError.damaged }
         try Task.checkCancellation()
-        remember(createdAt: snapshot.createdAt, key: key, stamp: stamp)
-        guard let cleaned = Self.withoutPrivateKeys(snapshot) else { return snapshot }
+        let header = Metadata(connectionID: profile.id, createdAt: snapshot.createdAt, stamp: stamp)
+        if manifest()[key] != header { remember(header, key: key) }
+        let cleaned: SearchIndexSnapshot?
+        if compressed, envelope.redactedVersion == Self.currentRedactedVersion {
+            cleaned = nil
+        } else {
+            legacyRedactionPasses += 1
+            cleaned = try Self.withoutPrivateKeys(snapshot)
+        }
+        guard let cleaned else {
+            cached = (key, stamp, snapshot)
+            return snapshot
+        }
         // An index saved before keys were hidden holds them on disk, and an update would keep that
         // text for as long as the key's file didn't change, so it's rewritten as soon as it's read.
         // A build under way keeps its reservation, which a save would otherwise clear.
@@ -266,15 +377,16 @@ public actor SearchIndexStore {
         }
         guard visible.count != snapshot.documents.count else { return snapshot }
         return SearchIndexSnapshot(createdAt: snapshot.createdAt, documents: visible, includeHidden: false,
-                                   extraction: snapshot.extraction, isPartial: snapshot.isPartial)
+                                   extraction: snapshot.extraction, isPartial: snapshot.isPartial, partialSummary: snapshot.partialSummary)
     }
 
     /// The same snapshot with any private keys hidden, or nil when it holds none.
-    private static func withoutPrivateKeys(_ snapshot: SearchIndexSnapshot) -> SearchIndexSnapshot? {
+    private static func withoutPrivateKeys(_ snapshot: SearchIndexSnapshot) throws -> SearchIndexSnapshot? {
         var changed = false
-        let documents = snapshot.documents.map { document -> SearchIndexDocument in
+        let documents = try snapshot.documents.map { document -> SearchIndexDocument in
             var segments: [SearchTextSegment] = [], hid = false
             for segment in document.segments {
+                try Task.checkCancellation()
                 let result = PrivateKeyRedaction.redact(segment.text)
                 hid = hid || result.hiddenKeys > 0
                 if !result.isOnlyKeys { segments.append(.init(text: result.text, page: segment.page)) }
@@ -285,7 +397,7 @@ public actor SearchIndexStore {
         }
         guard changed else { return nil }
         return SearchIndexSnapshot(createdAt: snapshot.createdAt, documents: documents, includeHidden: snapshot.includeHidden,
-                                   extraction: snapshot.extraction, isPartial: snapshot.isPartial)
+                                   extraction: snapshot.extraction, isPartial: snapshot.isPartial, partialSummary: snapshot.partialSummary)
     }
 
     public func remove(profile: ConnectionProfile, root: String) throws {
@@ -293,10 +405,11 @@ public actor SearchIndexStore {
         guard Self.validPath(root) else { throw SearchIndexError.invalidSnapshot }
         let key = try Self.key(profile: profile, root: root)
         builds.removeValue(forKey: key)
-        freshness.removeValue(forKey: key)
+        invalidate(key)
         guard try existingDirectory() else { changed(key); return }
         let file = directory.appendingPathComponent(key + ".json")
         if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        forget(key)
         changed(key)
         try forgetAutomatic { $0.key == key }
     }
@@ -334,22 +447,29 @@ public actor SearchIndexStore {
     public func remove(connectionID: UUID) throws {
         try Task.checkCancellation()
         builds = builds.filter { $0.value.connectionID != connectionID }
-        freshness.removeAll()
+        clearMemoryCache()
         guard try existingDirectory() else { return }
         removeAbandonedWrites()
+        let existing = manifest()
+        var entries = existing
+        defer { if entries != existing { try? writeManifest(entries) } }
         for file in try storedFiles() {
             try Task.checkCancellation()
-            // Whose it is takes only the fields before its text, not the megabytes of text themselves.
+            let key = file.url.deletingPathExtension().lastPathComponent
             // A corrupt file cannot be associated safely; remove it as unusable cached data.
-            let header: Header?
-            do { header = try readHeader(file.url) }
+            let header: Metadata?
+            do { header = try metadata(for: file.url, key: key, known: existing[key]) }
             catch is CancellationError { throw CancellationError() }
             catch { header = nil }
-            if header == nil || header?.connectionID == connectionID {
+            if let header, header.connectionID != connectionID {
+                entries[key] = header
+            } else {
                 try FileManager.default.removeItem(at: file.url)
-                changed(file.url.deletingPathExtension().lastPathComponent)
+                entries.removeValue(forKey: key)
+                changed(key)
             }
         }
+        entries = entries.filter { $0.value.connectionID != connectionID }
         try forgetAutomatic { $0.value == connectionID }
     }
 
@@ -378,10 +498,12 @@ public actor SearchIndexStore {
         let includeHidden: Bool
         let extraction: SearchExtractionOptions
         let isPartial: Bool
+        let partialSummary: SearchIndexSnapshot.PartialSummary?
+        let redactedVersion: Int?
         let documents: [Record]
         var snapshot: SearchIndexSnapshot {
             .init(createdAt: createdAt, documents: documents.map(\.document), includeHidden: includeHidden,
-                  extraction: extraction, isPartial: isPartial)
+                  extraction: extraction, isPartial: isPartial, partialSummary: partialSummary)
         }
     }
 
@@ -490,17 +612,18 @@ public actor SearchIndexStore {
         }
         automaticKeys = keys
     }
-    private func read(_ file: URL) throws -> Envelope {
-        let bytes = try readBytes(file)
-        do { return try JSONDecoder().decode(Envelope.self, from: bytes) }
+    private func read(_ file: URL) throws -> (Envelope, Bool) {
+        let (bytes, compressed) = try readBytes(file)
+        do { return (try JSONDecoder().decode(Envelope.self, from: bytes), compressed) }
         catch { throw SearchIndexError.damaged }
     }
     private func readHeader(_ file: URL) throws -> Header {
-        let bytes = try readBytes(file)
+        let (bytes, _) = try readBytes(file)
         do { return try JSONDecoder().decode(Header.self, from: bytes) }
         catch { throw SearchIndexError.damaged }
     }
-    private func readBytes(_ file: URL) throws -> Data {
+    private func readBytes(_ file: URL) throws -> (json: Data, compressed: Bool) {
+        payloadReads += 1
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular,
               let size = attributes[.size] as? NSNumber, size.uint64Value <= UInt64(Self.maximumEncodedBytes) else {
@@ -514,7 +637,48 @@ public actor SearchIndexStore {
             guard chunk.count <= Self.maximumEncodedBytes - bytes.count else { throw SearchIndexError.damaged }
             bytes.append(chunk)
         }
-        return bytes
+        guard bytes.starts(with: Self.magic) else { return (bytes, false) } // Original uncompressed JSON.
+        // Compression can consume trailing garbage (even a second complete stream) while
+        // reporting success. Check the exact compressed payload before trusting its contents.
+        let payload = bytes.dropFirst(Self.magic.count).dropLast(SHA256.byteCount)
+        guard !payload.isEmpty, SHA256.hash(data: payload).elementsEqual(bytes.suffix(SHA256.byteCount)) else {
+            throw SearchIndexError.damaged
+        }
+        return (try Self.decompress(payload), true)
+    }
+
+    /// Decode in fixed chunks. The declared file size bounds input only. Never allocate
+    /// output based on the stream's claims. Allow one sentinel byte to detect overflow.
+    private static func decompress(_ data: Data) throws -> Data {
+        return try data.withUnsafeBytes { (source: UnsafeRawBufferPointer) in
+            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 65_536) { chunk in
+                let input = source.bindMemory(to: UInt8.self).baseAddress!
+                var stream = compression_stream(dst_ptr: chunk.baseAddress!, dst_size: chunk.count,
+                                                src_ptr: input, src_size: source.count, state: nil)
+                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else {
+                    throw SearchIndexError.damaged
+                }
+                defer { compression_stream_destroy(&stream) }
+                stream.src_ptr = input
+                stream.src_size = source.count
+                var output = Data()
+                while true {
+                    try Task.checkCancellation()
+                    stream.dst_ptr = chunk.baseAddress!
+                    let capacity = min(chunk.count, maximumEncodedBytes - output.count + 1)
+                    stream.dst_size = capacity
+                    let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    let count = capacity - stream.dst_size
+                    guard count <= maximumEncodedBytes - output.count else { throw SearchIndexError.damaged }
+                    output.append(chunk.baseAddress!, count: count)
+                    if status == COMPRESSION_STATUS_END, stream.src_size == 0 { return output }
+                    guard status == COMPRESSION_STATUS_OK, count > 0 else { throw SearchIndexError.damaged }
+                }
+            }
+        }
+    }
+    public static func clearAllMemoryCaches() async {
+        await SearchIndexStores.shared.clearAllMemoryCaches()
     }
 }
 
@@ -527,5 +691,8 @@ private actor SearchIndexStores {
         let store = SearchIndexStore(directory: URL(fileURLWithPath: key, isDirectory: true))
         stores[key] = store
         return store
+    }
+    func clearAllMemoryCaches() async {
+        for store in stores.values { await store.clearMemoryCache() }
     }
 }

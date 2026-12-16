@@ -85,7 +85,10 @@ public struct RemoteFilesRootView: View {
             } catch { startupError = error.localizedDescription }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { ReaderWarmUp.cancel() }
+            if phase == .background {
+                ReaderWarmUp.cancel()
+                Task { await SearchIndexStore.clearAllMemoryCaches() }
+            }
             lifecycle.changed(to: phase, model: model)
         }
         #if canImport(UIKit)
@@ -95,6 +98,7 @@ public struct RemoteFilesRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             model?.clearCaches()
             Task {
+                await SearchIndexStore.clearAllMemoryCaches()
                 await RemoteImageDecoder.shared.clear()
                 await MarkdownRendererAssets.shared.clear()
                 await SourceHighlighting.shared.clear()

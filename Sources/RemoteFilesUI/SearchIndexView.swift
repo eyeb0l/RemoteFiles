@@ -33,6 +33,30 @@ struct SearchOptionsControls: View {
     }
 }
 
+extension SearchIndexSnapshot {
+    var partialExplanation: String {
+        guard let summary = partialSummary else { return "Some files were skipped or a limit was reached." }
+        var reasons: [String] = []
+        switch summary.stop {
+        case .timeLimit: reasons.append("The build ran out of time. Update the index to continue.")
+        case .byteLimit: reasons.append("The build reached its byte limit. Update the index or build from a smaller folder.")
+        case .folderLimit: reasons.append("The build reached its folder limit. Build from a subfolder.")
+        case .fileLimit: reasons.append("The build reached its file limit. Build from a smaller folder.")
+        case .matchLimit, .serverLimit: reasons.append("The search stopped early. Build from a smaller folder.")
+        case nil: break
+        }
+        func count(_ number: Int, _ singular: String, _ plural: String) {
+            if number > 0 { reasons.append("\(number.formatted()) \(number == 1 ? singular : plural).") }
+        }
+        count(summary.skippedFiles, "file skipped", "files skipped")
+        count(summary.unreadableFiles, "file couldn’t be read", "files couldn’t be read")
+        count(summary.truncatedFiles, "file only partly indexed", "files only partly indexed")
+        count(summary.unreadableFolders, "folder couldn’t be read", "folders couldn’t be read")
+        count(summary.skippedDeepFolders, "folder beyond the depth limit", "folders beyond the depth limit")
+        return reasons.isEmpty ? "Some files were skipped or a limit was reached." : reasons.joined(separator: " ")
+    }
+}
+
 /// An explicit local snapshot, separate from live folder search and its freshness guarantees.
 struct SearchIndexView: View {
     let model: AppModel
@@ -69,7 +93,7 @@ struct SearchIndexView: View {
                         Text("Saved \(snapshot.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(snapshot.documents.count) files")
                             .accessibilityIdentifier("saved-search-index-date")
                         if snapshot.isPartial {
-                            Text("Some files were skipped or a limit was reached.").font(.footnote).foregroundStyle(.secondary)
+                            Text(snapshot.partialExplanation).font(.footnote).foregroundStyle(.secondary)
                         }
                     } else {
                         Text("Build an index to search the text in this folder’s files without reading them all again.")

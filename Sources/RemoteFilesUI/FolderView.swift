@@ -90,11 +90,15 @@ struct FolderSearchState {
             if progress.truncatedFiles > 0 { parts.append("\(progress.truncatedFiles) files had extraction limits; matches may be missing.") }
             if progress.unreadableFiles > 0 { parts.append("\(progress.unreadableFiles.formatted()) files couldn’t be read.") }
         }
+        if key?.scope != .contents, progress.skippedFiles > 0 {
+            parts.append("Skipped \(progress.skippedFiles.formatted()) entries with unreadable names.")
+        }
         if progress.unreadableFolders > 0 {
             parts.append("\(progress.unreadableFolders.formatted()) couldn’t be read.")
         }
         switch progress.stop {
         case .matchLimit: parts.append("Showing the first \(rows.count.formatted()) matches. Type more to narrow the search.")
+        case .serverLimit: parts.append("Reached the server search limit. Search from a subfolder to go further.")
         case .folderLimit: parts.append("Stopped after \(limits.maxFolders.formatted()) folders. Search from a subfolder to go further.")
         case .timeLimit: parts.append("Stopped after \(limits.timeLimit.components.seconds) seconds. Search from a subfolder to go further.")
         case .fileLimit: parts.append("Stopped after \(RemoteFolderSearch.ContentLimits().maxFiles.formatted()) files. Search from a subfolder to go further.")
