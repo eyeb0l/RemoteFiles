@@ -504,7 +504,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     func testPausingAnUploadReleasesBackgroundTimeAndResumeUsesTheWindow() async throws {
         let service = HostService(), model = try await makeModel(service)
         await service.hold("pause.txt")
-        model.enqueueUploads([try file("pause.txt")], to: first, directory: "/srv")
+        await model.enqueueUploads([try file("pause.txt")], to: first, directory: "/srv")
         try await wait { await service.waiting == ["pause.txt"] }
         let queue = try XCTUnwrap(model.transfers)
         let id = try XCTUnwrap(queue.activeID)
