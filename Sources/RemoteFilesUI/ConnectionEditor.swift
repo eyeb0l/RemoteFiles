@@ -114,7 +114,7 @@ struct ConnectionEditor: View {
         let problems = Self.problems(name: name, host: host, username: username, identityID: identityID, port: port,
                                     useJumpHost: useJumpHost, jumpHost: jumpHost, jumpUsername: jumpUsername,
                                     jumpIdentityID: jumpIdentityID, jumpPort: jumpPort, identities: model.metadata.identities)
-        let showHints = edited || existing != nil || useJumpHost || installWhenSaving || requirePostQuantum
+        let showHints = edited || existing != nil || installWhenSaving
         Form {
             Section {
                 TextField("Display name", text: $name).textContentType(.nickname).focused($nameFocused)
