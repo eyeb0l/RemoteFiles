@@ -845,12 +845,31 @@ final class RemoteFilesUITests: XCTestCase {
         }
         attachScreenshot("SVG rendered image")
         XCTAssertGreaterThan(purple, 5_000, "Wait for visible SVG pixels, not just a WebKit accessibility element")
+        let canvas = app.buttons["svg-canvas-toggle"]
+        XCTAssertTrue(canvas.waitForExistence(timeout: 5))
+        XCTAssertEqual(canvas.label, "Switch to dark canvas")
+        canvas.tap()
+        XCTAssertEqual(canvas.label, "Switch to light canvas")
+        XCTAssertTrue(image.isHittable)
+        attachScreenshot("SVG on dark canvas")
+        canvas.tap()
+        XCTAssertEqual(canvas.label, "Switch to dark canvas")
         app.buttons["Source"].tap()
         let xml = app.textViews["Bounded source text"]
         XCTAssertTrue(xml.waitForExistence(timeout: 10))
         XCTAssertTrue((xml.value as? String ?? "").hasPrefix("<svg xmlns="))
         attachScreenshot("SVG original source")
+        app.buttons["Find in Source"].tap()
+        let query = app.textFields["reader-find-query"]
+        XCTAssertTrue(query.waitForExistence(timeout: 5))
+        query.tap()
+        query.typeText("xmlns")
+        let status = app.staticTexts["reader-find-status"]
+        wait(for: [expectation(for: NSPredicate(format: "label == %@", "1 of 1"), evaluatedWith: status)], timeout: 10)
+        app.buttons["Next result"].tap() // Keep Find open and uncover the mode picker below the keyboard.
+        waitUntilHittable(app.buttons["Rendered"])
         app.buttons["Rendered"].tap()
+        XCTAssertTrue(query.waitForNonExistence(timeout: 5))
         XCTAssertTrue(image.waitForExistence(timeout: 10))
     }
     func testRecentSwipeRemovesOnlyEntryAndReaderDisconnectReturnsHome() throws {
@@ -1335,6 +1354,34 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(build.waitForExistence(timeout: 5))
         XCTAssertFalse(automatic.exists)
         closeIndex()
+    }
+
+    func testPDFPageIndicatorJumpsAndFindCloses() {
+        continueAfterFailure = false
+        let app = launchDemoSearchSamples()
+        let file = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Text sample.pdf,")).firstMatch
+        waitUntilHittable(file)
+        file.tap()
+        let indicator = app.staticTexts["PDF page indicator"]
+        XCTAssertTrue(indicator.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertEqual(indicator.label, "Page 1 of 2")
+        app.buttons["Go to Page"].tap()
+        let alert = app.alerts["Go to Page"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        let field = alert.textFields.firstMatch
+        field.tap()
+        field.typeText("2")
+        alert.buttons["Go"].tap()
+        wait(for: [expectation(for: NSPredicate(format: "label == %@", "Page 2 of 2"), evaluatedWith: indicator)], timeout: 10)
+        app.buttons["Find in PDF"].tap()
+        let query = app.textFields["reader-find-query"]
+        XCTAssertTrue(query.waitForExistence(timeout: 5))
+        query.tap()
+        query.typeText("invoice")
+        let status = app.staticTexts["reader-find-status"]
+        wait(for: [expectation(for: NSPredicate(format: "label == %@", "1 of 1"), evaluatedWith: status)], timeout: 10)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(query.waitForNonExistence(timeout: 5))
     }
 
     func testLivePDFAndOCRSearchFindsPagesWithExplicitOptions() throws {

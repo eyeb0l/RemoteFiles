@@ -181,6 +181,101 @@ private actor CachedPlaybackService: RemoteFileService {
     func testMOVVideoPlayback() async throws {
         try await checkPlayback("Sample video.mov", mediaType: .video)
     }
+    func testRapidSkipsAccumulateAndOnlyTheLastPreciseSeekWins() async throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000 * 45))
+        silence.frameLength = silence.frameCapacity
+        do {
+            let file = try AVAudioFile(forWriting: source, settings: format.settings)
+            try file.write(from: silence)
+        }
+        let playback = RemotePlaybackController()
+        defer { playback.stop() }
+        try await playback.prepare(source, filename: "fixture.wav")
+        let player = try XCTUnwrap(playback.player)
+        try await waitUntil { player.currentItem?.status == .readyToPlay }
+        for expected in [10.0, 20, 30] {
+            playback.seek(to: playback.elapsed + 10)
+            XCTAssertEqual(playback.elapsed, expected)
+        }
+        playback.seek(to: playback.elapsed - 10)
+        XCTAssertEqual(playback.elapsed, 20)
+        playback.seek(to: 12.375)
+        XCTAssertTrue(playback.seeking)
+        XCTAssertEqual(playback.elapsed, 12.375)
+        try await waitUntil { !playback.seeking }
+        XCTAssertEqual(player.currentTime().seconds, 12.375, accuracy: 1.0 / 600)
+        XCTAssertEqual(playback.elapsed, 12.375, accuracy: 1.0 / 600)
+        XCTAssertEqual(playback.resumeTime, playback.elapsed)
+        playback.seek(to: 60)
+        XCTAssertEqual(playback.elapsed, playback.duration)
+        XCTAssertNil(playback.resumeTime)
+        playback.seek(to: -1)
+        XCTAssertEqual(playback.elapsed, 0)
+        XCTAssertNil(playback.resumeTime)
+    }
+
+    func testInterruptionResumeRequiresPermissionAndRouteLossOrManualPauseCancelsIt() async throws {
+        let source = try await downloaded("Sample audio.m4a")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let playback = RemotePlaybackController()
+        defer { playback.stop() }
+        try await playback.prepare(source, filename: "audio.m4a")
+        let player = try XCTUnwrap(playback.player)
+        playback.togglePlayback()
+        try await waitUntil { playback.isPlaying }
+        // Own-app deactivation is ignored; system deactivation pauses and resumes only when recommended.
+        playback.handleAudioSessionDeactivation(source: .app)
+        XCTAssertGreaterThan(player.rate, 0)
+        // Ordering A: system interruption arrives before scene inactivity.
+        playback.handleAudioSessionDeactivation(source: .system)
+        playback.pauseForInactivity()
+        XCTAssertEqual(player.rate, 0)
+        try await waitUntil { !playback.isPlaying }
+        playback.noteSceneActive()
+        playback.handleAudioResumption(recommendation: .shouldResume)
+        try await waitUntil { playback.isPlaying && player.rate > 0 }
+        // Ordering B: scene inactivity arrives before system interruption (e.g. incoming call or Siri).
+        playback.pauseForInactivity()
+        XCTAssertEqual(player.rate, 0)
+        playback.handleAudioSessionDeactivation(source: .system)
+        playback.noteSceneActive()
+        playback.handleAudioResumption(recommendation: .shouldResume)
+        try await waitUntil { playback.isPlaying && player.rate > 0 }
+        // Plain scene inactivity (Control Centre) without an interruption stays paused on return.
+        playback.pauseForInactivity()
+        XCTAssertEqual(player.rate, 0)
+        playback.noteSceneActive()
+        playback.handleAudioResumption(recommendation: .shouldResume)
+        XCTAssertEqual(player.rate, 0)
+        // Route changes: new output keeps playing; losing headphones pauses.
+        playback.togglePlayback()
+        try await waitUntil { playback.isPlaying && player.rate > 0 }
+        playback.handleRouteChange(reason: .newDeviceAvailable)
+        XCTAssertGreaterThan(player.rate, 0)
+        playback.handleRouteChange(reason: .oldDeviceUnavailable)
+        XCTAssertEqual(player.rate, 0)
+        try await waitUntil { !playback.isPlaying }
+        for manualPause in [false, true] {
+            playback.togglePlayback()
+            try await waitUntil { playback.isPlaying }
+            playback.handleAudioSessionDeactivation(source: .system)
+            try await waitUntil { !playback.isPlaying }
+            if manualPause { playback.pause() }
+            playback.handleAudioResumption(recommendation: manualPause ? .shouldResume : .shouldNotResume)
+            XCTAssertEqual(player.rate, 0)
+        }
+        playback.togglePlayback()
+        try await waitUntil { playback.isPlaying }
+        playback.handleAudioSessionDeactivation(source: .system)
+        playback.stop()
+        playback.handleAudioResumption(recommendation: .shouldResume)
+        XCTAssertEqual(player.rate, 0)
+        XCTAssertNil(player.currentItem)
+    }
+
     func testAudioControlsPublishTimeSeekPauseAndReplay() async throws {
         let source = try await downloaded("Sample audio.m4a")
         defer { try? FileManager.default.removeItem(at: source) }
@@ -362,6 +457,59 @@ private actor CachedPlaybackService: RemoteFileService {
         model.isForeground = false
         await model.disconnect()
     }
+    func testConnectedAndOfflineReadersRestorePausedPlaybackAfterBackground() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let service = DemoRemoteFileService(delayNanoseconds: 0)
+        let model = try AppModel(directory: directory, fileService: service)
+        let profile = ConnectionProfile(name: "Playback", host: "fixture.invalid", username: "fixture", identityID: UUID())
+        let entry = RemoteEntry(name: "Sample video.mp4", path: "/Projects/Sample video.mp4", kind: .file)
+        let store = try OfflineFileStore(directory: directory.appendingPathComponent("saved"))
+        let pin = try await store.pin(profile: profile, entry: entry, allowedRoot: "/Projects", service: service)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }, window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        func mountedPlayer(_ controller: UIViewController) -> AVPlayer? {
+            if let video = controller as? AVPlayerViewController, video.viewIfLoaded?.window === window,
+               let player = video.player, player.currentItem?.status == .readyToPlay { return player }
+            return controller.children.lazy.compactMap { mountedPlayer($0) }.first
+        }
+        func offline(_ phase: ScenePhase) -> some View {
+            OfflineReaderView(pin: pin, store: store, initialFragment: nil, openDocument: { _ in })
+                .environment(\.scenePhase, phase)
+        }
+        for saved in [false, true] {
+            let local = UIHostingController(rootView: offline(.active))
+            let remote = UIHostingController(rootView: RemoteMediaView(model: model, profile: profile, entry: entry,
+                kind: .video, refreshID: 0).environment(\.scenePhase, .active))
+            let host: UIViewController = saved ? local : remote
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            try await waitUntil { mountedPlayer(host) != nil }
+            let original = try XCTUnwrap(mountedPlayer(host))
+            original.play()
+            try await waitUntil { original.currentTime().seconds >= 1 }
+            if saved {
+                local.rootView = offline(.inactive)
+                try await waitUntil { original.rate == 0 }
+                XCTAssertNotNil(original.currentItem)
+            } else { original.pause() }
+            let stoppedAt = original.currentTime().seconds
+            if saved { local.rootView = offline(.background) }
+            else { model.isForeground = false }
+            try await waitUntil { original.currentItem == nil && original.rate == 0 }
+            if saved { local.rootView = offline(.active) }
+            else { model.isForeground = true }
+            try await waitUntil {
+                guard let replacement = mountedPlayer(host), replacement !== original else { return false }
+                return abs(replacement.currentTime().seconds - stoppedAt) < 0.35
+            }
+            XCTAssertEqual(mountedPlayer(host)?.rate, 0, "Restoration must never autoplay")
+            window.rootViewController = nil
+        }
+        await model.disconnect()
+    }
+
     func testMediaViewStopsWhenAppBackgrounds() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

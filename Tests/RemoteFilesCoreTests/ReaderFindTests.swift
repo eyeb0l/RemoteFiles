@@ -115,6 +115,19 @@ private struct FindFixture: View {
         }.joined(separator: "\n\n")
     }
 
+    func testReturningToRenderedClosesSourceOnlyFindAndPreservesMarkdownFind() {
+        for kind in [DocumentKind.html, .svg, .markdown] {
+            let navigation = ReaderNavigationState()
+            navigation.startFind()
+            navigation.query = "example"
+            navigation.readingModeChanged(source: true, kind: kind)
+            XCTAssertTrue(navigation.isFinding)
+            navigation.readingModeChanged(source: false, kind: kind)
+            XCTAssertEqual(navigation.isFinding, kind == .markdown)
+            XCTAssertEqual(navigation.query, kind == .markdown ? "example" : "")
+        }
+    }
+
     /// A document the renderer refuses can only be read as source, so Find has to work there.
     func testSwitchingModesDoesNotSelectAnUnrelatedRenderedOccurrence() async throws {
         let navigation = ReaderNavigationState()

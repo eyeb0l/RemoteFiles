@@ -427,6 +427,42 @@ import RemoteFilesCore
         view.stopLoading(); view.navigationDelegate = nil
         config.userContentController.removeScriptMessageHandler(forName: "securityProbe")
     }
+    func testIsolatedHTMLLinkHandlerForwardsOnlyRelativeDocumentReferences() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }, window = UIWindow(windowScene: scene)
+        var links: [URL] = []
+        let text = """
+        <script>document.title='ran'</script><script src="fixture://blocked/script"></script>
+        <a href="javascript:document.title='ran'">Script</a>
+        <a href="file:///private/test">File</a><a href="//example.com">Network</a>
+        <a href="%2Fetc/passwd">Absolute</a><a href="#here">Here</a>
+        <a href="../notes%20file.md#part"><strong>Open</strong></a><p id="here">Destination</p>
+        """
+        window.rootViewController = UIHostingController(rootView: DocumentContentView(text: text, markdown: false,
+            source: false, filename: "index.html", openDocumentLink: { links.append($0) }))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        func web(_ root: UIView) -> WKWebView? {
+            if let view = root as? WKWebView { return view }
+            return root.subviews.lazy.compactMap { web($0) }.first
+        }
+        try await wait("link handler ready", failure: { nil }) {
+            (web(window)?.navigationDelegate as? StaticHTMLWebView.Coordinator)?.finishedLoading == true
+        }
+        let view = try XCTUnwrap(web(window))
+        XCTAssertFalse(view.configuration.defaultWebpagePreferences.allowsContentJavaScript)
+        let privateHandler = try await view.evaluateJavaScript("typeof window.webkit?.messageHandlers?.htmlLink", in: nil, contentWorld: .page)
+        XCTAssertEqual(privateHandler as? String, "undefined")
+        _ = try await view.evaluateJavaScript("""
+            for (const a of document.querySelectorAll('a')) (a.firstElementChild || a).click();
+            true
+            """, in: nil, contentWorld: .defaultClient)
+        try await wait("relative link", failure: { nil }) { !links.isEmpty }
+        XCTAssertEqual(links.map(\.absoluteString), ["../notes%20file.md#part"])
+        XCTAssertNotEqual(view.title, "ran")
+        XCTAssertEqual(view.url?.scheme, "about")
+    }
+
     func testScriptOnlyEntryExplainsEmptyPreview() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previous = scene.windows.first { $0.isKeyWindow }

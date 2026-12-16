@@ -9,6 +9,7 @@ private let svgRenderingLog = Logger(subsystem: "dev.iris.RemoteFiles", category
 struct SVGContentView: View {
     let text: String
     let filename: String
+    @AppStorage("svgDarkCanvas") private var darkCanvas = false
     @State private var prepared: String?
     @State private var revision = 0
     @State private var rules: WKContentRuleList?
@@ -28,6 +29,21 @@ struct SVGContentView: View {
             } else if let prepared, let rules {
                 StaticSVGWebView(svg: prepared, revision: revision, rules: rules, filename: filename,
                                  onFinish: { loaded = true }, onFailure: { error = $0 })
+                    // Keep the navigation title and status bar on the system background.
+                    .background(darkCanvas ? Color(white: 0.1) : Color.white, ignoresSafeAreaEdges: [])
+                    .overlay(alignment: .bottomTrailing) {
+                        Button { darkCanvas.toggle() } label: {
+                            Image(systemName: darkCanvas ? "sun.max" : "moon")
+                                .frame(width: 44, height: 44)
+                                .glassEffect(.regular, in: .circle)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .environment(\.colorScheme, darkCanvas ? .dark : .light)
+                        .accessibilityLabel(darkCanvas ? "Switch to light canvas" : "Switch to dark canvas")
+                        .accessibilityIdentifier("svg-canvas-toggle")
+                        .padding(12)
+                    }
                     .opacity(loaded ? 1 : 0)
                     .accessibilityHidden(!loaded)
                 if !loaded { LoadingPlaceholder(label: "Preparing image…", shape: .plain) }

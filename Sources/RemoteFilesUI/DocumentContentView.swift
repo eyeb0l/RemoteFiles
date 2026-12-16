@@ -47,7 +47,7 @@ public struct DocumentContentView: View {
         Group {
             #if os(iOS)
             if !source, let filename, DocumentPolicy.kind(filename: filename) == .html {
-                HTMLContentView(text: text, filename: filename, readingPosition: position)
+                HTMLContentView(text: text, filename: filename, readingPosition: position, openDocumentLink: openDocumentLink)
             } else if !source, let filename, DocumentPolicy.kind(filename: filename) == .svg {
                 SVGContentView(text: text, filename: filename)
             } else if markdown, !source, enhancedRendering {

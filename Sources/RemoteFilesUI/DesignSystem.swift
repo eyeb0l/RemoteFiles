@@ -303,14 +303,39 @@ struct LoadingPlaceholder: View {
 struct PDFPageBadge: View {
     let page: Int
     let count: Int
+    var onJump: ((Int) -> Void)? = nil
+    @State private var jumping = false
+    @State private var input = ""
+
+    static func pageIndex(_ input: String, count: Int) -> Int? {
+        guard let number = Int(input), number > 0, number <= count else { return nil }
+        return number - 1
+    }
+
     var body: some View {
         Text("Page \(page) of \(count)")
             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             .padding(.horizontal, 12).padding(.vertical, 7)
             .glassEffect(.regular, in: .capsule)
-            .padding(12)
-            .allowsHitTesting(false)
             .accessibilityIdentifier("PDF page indicator")
+            .overlay {
+                if count > 1, let onJump {
+                    Button { input = ""; jumping = true } label: {
+                        Color.clear.contentShape(Capsule())
+                    }
+                    .accessibilityLabel("Go to Page")
+                    .accessibilityHint("Jump to a page")
+                    .alert("Go to Page", isPresented: $jumping) {
+                        TextField("1…\(count)", text: $input).keyboardType(.numberPad)
+                        Button("Go") {
+                            if let index = Self.pageIndex(input, count: count) { onJump(index) }
+                        }.disabled(Self.pageIndex(input, count: count) == nil)
+                        Button("Cancel", role: .cancel) {}
+                    }
+                }
+            }
+            .padding(12)
+            .allowsHitTesting(count > 1 && onJump != nil)
     }
 }
 

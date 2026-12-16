@@ -165,6 +165,29 @@ private struct RootPhaseFixture: View {
         // 2400 x 1029: larger than the window both ways, so no empty space remains to pan into.
         XCTAssertEqual(scroll.contentInset, .zero)
     }
+    func testPanoramaKeepsZoomAndOffsetAcrossRoundedDecodeDimensions() {
+        // 1600x101 (15.8416) vs 4000x253 (15.8103): 0.031 absolute aspect difference (> 0.01), 0.2% relative.
+        let scroll = zoomView(image: CGSize(width: 1600, height: 101), bounds: CGSize(width: 400, height: 800))
+        scroll.setZoomScale(3, animated: false)
+        scroll.contentOffset.x = 250
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        scroll.show(UIGraphicsImageRenderer(size: CGSize(width: 4000, height: 253), format: format).image { _ in })
+        scroll.layoutIfNeeded()
+        XCTAssertEqual(scroll.zoomScale, 3, accuracy: 0.01)
+        XCTAssertEqual(scroll.contentOffset.x, 250, accuracy: 0.5)
+        scroll.show(UIGraphicsImageRenderer(size: CGSize(width: 4000, height: 280), format: format).image { _ in })
+        scroll.layoutIfNeeded()
+        XCTAssertEqual(scroll.zoomScale, 1, accuracy: 0.01)
+
+        // Tall, narrow image: 1-pixel rounding on 60px width (1.7%) still preserves zoom.
+        let tall = zoomView(image: CGSize(width: 60, height: 1600), bounds: CGSize(width: 400, height: 800))
+        tall.setZoomScale(2.5, animated: false)
+        tall.show(UIGraphicsImageRenderer(size: CGSize(width: 117, height: 3072), format: format).image { _ in })
+        tall.layoutIfNeeded()
+        XCTAssertEqual(tall.zoomScale, 2.5, accuracy: 0.01)
+    }
+
     func testSharperCopyOfTheSamePictureKeepsZoomAndADifferentPictureRefits() {
         let scroll = zoomView(image: CGSize(width: 1400, height: 600), bounds: CGSize(width: 400, height: 800))
         scroll.setZoomScale(3, animated: false)

@@ -6,6 +6,8 @@ import RemoteFilesCore
 /// numeric geometry leave that world; document text, IDs and URLs never do.
 @MainActor enum HTMLReadingAnchor {
     static func capture(in view: WKWebView) async throws -> SavedReadingPosition.Anchor? {
+        let scroll = view.scrollView
+        let nativeY = scroll.contentOffset.y + scroll.adjustedContentInset.top
         let result = try await evaluate(common + captureScript, in: view)
         guard let value = result as? [String: Any],
               let kind = value["kind"] as? String,
@@ -13,6 +15,16 @@ import RemoteFilesCore
               let character = value["character"] as? Int,
               let fraction = value["fraction"] as? Double,
               let viewportY = value["viewportY"] as? Double else { return nil }
+        // A native jump can finish before WebKit has moved its hit-testing viewport.
+        // At 1:1 scale, reject that stale passage and let the coordinator keep the
+        // coordinate fallback until its bounded inspection catches up. Compare against
+        // WebKit's own scrollable range so rubber-banding or a bottom edge inset past the
+        // end of the document never looks stale.
+        if let pageY = value["pageY"] as? Double, let maxPageY = value["maxPageY"] as? Double,
+           let width = value["viewportWidth"] as? Double, abs(view.bounds.width - width) < 1 {
+            let expectedPageY = min(max(0, Double(nativeY)), max(0, maxPageY))
+            if abs(pageY - expectedPageY) > 2 { throw EvaluationError.staleViewport }
+        }
         let anchor = SavedReadingPosition.Anchor(kind: kind, ordinal: ordinal, character: character,
                                                 fraction: fraction, viewportY: viewportY)
         return valid(anchor) ? anchor : nil
@@ -68,7 +80,7 @@ import RemoteFilesCore
             }
         }
     }
-    private enum EvaluationError: Error { case timedOut }
+    private enum EvaluationError: Error { case timedOut, staleViewport }
     private final class Evaluation {
         var continuation: CheckedContinuation<Any, Error>?
         var timeout: Task<Void, Never>?
@@ -186,8 +198,11 @@ import RemoteFilesCore
     const selected = bestText && (!bestBlock || bestText.score <= bestBlock.score + (bestBlock.special ? 0 : 24))
         ? bestText : bestBlock;
     if (!selected) return null;
+    const scrolling = document.scrollingElement || document.documentElement;
+    const maxPageY = Math.max(0, scrolling.scrollHeight - window.innerHeight);
     return { kind: selected.kind, ordinal: selected.ordinal, character: selected.character,
-        fraction: selected.fraction, viewportY: selected.viewportY };
+        fraction: selected.fraction, viewportY: selected.viewportY, pageY: window.scrollY,
+        maxPageY, viewportWidth: window.visualViewport?.width ?? width };
     """#
 
     private static let restoreScript = #"""

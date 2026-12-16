@@ -18,6 +18,7 @@ struct ReaderCommandActions: Equatable {
     var findNext: (() -> Void)?
     var findPrevious: (() -> Void)?
     var headings: (() -> Void)?
+    var headingsTitle = "Headings…"
     var toggleSource: (() -> Void)?
     /// Closes an open Find bar, whether or not its field has focus.
     var closeFind: (() -> Void)?
@@ -30,7 +31,7 @@ struct ReaderCommandActions: Equatable {
     /// What Escape does: closes Find if it is open, and otherwise leaves full screen.
     var escape: (() -> Void)? { closeFind ?? (isFullScreen ? toggleFullScreen : nil) }
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.context == rhs.context && lhs.showsSource == rhs.showsSource && lhs.isFullScreen == rhs.isFullScreen
+        lhs.context == rhs.context && lhs.headingsTitle == rhs.headingsTitle && lhs.showsSource == rhs.showsSource && lhs.isFullScreen == rhs.isFullScreen
             && available([lhs.refresh, lhs.find, lhs.findNext, lhs.findPrevious, lhs.headings, lhs.toggleSource, lhs.closeFind, lhs.edit, lhs.toggleFullScreen])
             == available([rhs.refresh, rhs.find, rhs.findNext, rhs.findPrevious, rhs.headings, rhs.toggleSource, rhs.closeFind, rhs.edit, rhs.toggleFullScreen])
     }
@@ -166,7 +167,7 @@ public struct RemoteFilesCommands: Commands {
             Button("Enclosing Folder", systemImage: "arrow.up") { folder?.enclosingFolder?() }
                 .keyboardShortcut(.upArrow)
                 .disabled(folder?.enclosingFolder == nil)
-            Button("Headings…", systemImage: "list.bullet.indent") { reader?.headings?() }
+            Button(reader?.headingsTitle ?? "Headings…", systemImage: "list.bullet.indent") { reader?.headings?() }
                 .keyboardShortcut("j", modifiers: [.command, .shift])
                 .disabled(reader?.headings == nil)
             Divider()
@@ -256,6 +257,9 @@ public struct RemoteFilesCommands: Commands {
         for key in offlineKeys { controller.removeKeyCommand(key) }
     }
     private func installOnOfflineFiles() {
+        for (key, _) in sheetReader where key.input == "j" {
+            key.title = offlineReader?.headingsTitle ?? "Headings…"
+        }
         for (key, _) in sheetReader where key.input == "u" {
             key.title = offlineReader?.showsSource == true ? "Show Rendered" : "Show Source"
         }

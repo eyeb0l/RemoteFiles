@@ -169,6 +169,72 @@ import WebKit
         XCTAssertFalse(view.configuration.websiteDataStore.isPersistent)
         XCTAssertEqual(probe?.resources, 0)
     }
+    func testRevealSeparatesAdjacentBlocksAndKeepsInlineUnicodeRanges() async throws {
+        let view = try await renderer()
+        _ = try await render("<div><p>first</p><p>second</p><p>caf<strong>é</strong> 🌍</p></div>", in: view)
+        try await assertScript("RemoteFilesMarkdown.reveal('firstsecond',0,null)", in: view, equals: false)
+        try await assertScript("RemoteFilesMarkdown.reveal('second',0,null)", in: view, equals: true)
+        try await assertScript("window.getSelection().toString()", in: view, equals: "second")
+        try await assertScript("RemoteFilesMarkdown.reveal('CAFE 🌍',0,null)", in: view, equals: true)
+        try await assertScript("window.getSelection().toString()", in: view, equals: "café 🌍")
+        try await assertScript("RemoteFilesMarkdown.clearSelection(); window.getSelection().rangeCount", in: view, equals: 0)
+    }
+
+    func testThemeChangeReplacesOnlyTheDiagramAndClosingFindClearsSelection() async throws {
+        let rules = try await SVGResourceBlocker.rules()
+        let scripts = try EnhancedMarkdownPolicy.rendererScripts()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene); self.window = window
+        let source = "Find needle here.\n\n![Sample](fixture.png)\n\n```mermaid\ngraph TD\nA --> B\n```"
+        let navigation = ReaderNavigationState(), position = DocumentReadingPosition()
+        await navigation.prepare(text: source, markdown: true)
+        var loads = 0
+        func content(_ scheme: ColorScheme) -> some View {
+            EnhancedMarkdownWebView(text: source, scripts: scripts, rules: rules, diagrams: true,
+                readingPosition: position, navigation: navigation, location: nil, resolver: nil, active: true,
+                onFinish: { loads += 1 }, onFailure: { XCTFail($0) }, openExternalLink: { _ in },
+                openDocumentLink: nil, openImage: { _, _ in })
+                .environment(\.colorScheme, scheme)
+        }
+        let controller = UIHostingController(rootView: content(.light))
+        window.rootViewController = controller; window.makeKeyAndVisible()
+        func wait(_ condition: () async throws -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(20)
+            while ContinuousClock.now < deadline {
+                if try await condition() { return }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTFail("Timed out waiting for Markdown rendering, theme or selection")
+        }
+        func web(_ root: UIView) -> WKWebView? {
+            if let view = root as? WKWebView { return view }
+            return root.subviews.lazy.compactMap { web($0) }.first
+        }
+        try await wait { loads == 1 }
+        let view = try XCTUnwrap(web(window))
+        _ = try await inspect("""
+            window.firstDiagram = document.querySelector('.rf-diagram svg');
+            window.firstImage = document.querySelector('.rf-image');
+            window.firstParagraph = document.querySelector('p');
+            window.firstFill = getComputedStyle(firstDiagram.querySelector('.node rect')).fill; true
+            """, in: view)
+        controller.rootView = content(.dark)
+        try await wait {
+            try await self.inspect("document.querySelector('.rf-diagram svg') !== firstDiagram", in: view) as? Bool == true
+        }
+        try await assertScript("getComputedStyle(document.querySelector('.rf-diagram svg .node rect')).fill !== firstFill", in: view, equals: true)
+        try await assertScript("firstImage.isConnected && firstParagraph.isConnected", in: view, equals: true)
+        try await assertScript("document.querySelectorAll('.rf-diagram :is(foreignObject,image,a,[href])').length", in: view, equals: 0)
+        XCTAssertEqual(loads, 1)
+        navigation.startFind()
+        navigation.query = "needle"
+        await navigation.search(inSource: false)
+        try await wait { try await self.inspect("getSelection().toString()", in: view) as? String == "needle" }
+        navigation.closeFind()
+        try await wait { try await self.inspect("getSelection().rangeCount", in: view) as? Int == 0 }
+    }
+
     func testDisplayMathWithinParagraphPreservesSurroundingProse() async throws {
         let view = try await renderer()
         let paragraphs = [
@@ -483,10 +549,16 @@ import WebKit
         }
         let host = UIHostingController(rootView: content(.large, width: 360))
         window.rootViewController = host; window.makeKeyAndVisible()
-        func wait(_ ready: () -> Bool) async throws {
+        func wait(_ stage: String, _ ready: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(20)
             while !ready() {
-                guard ContinuousClock.now < deadline else { throw CocoaError(.fileReadUnknown) }
+                guard ContinuousClock.now < deadline else {
+                    let scroll = web(window)?.scrollView
+                    let details = "Timed out at \(stage), loads=\(loads), failures=\(failures), position=\(position.rendered)"
+                        + ", anchor=\(String(describing: position.htmlAnchor)), native=\(String(describing: scroll?.contentOffset))"
+                        + ", size=\(String(describing: scroll?.contentSize))"
+                    throw NSError(domain: "MarkdownRecovery", code: 1, userInfo: [NSLocalizedDescriptionKey: details])
+                }
                 try await Task.sleep(for: .milliseconds(25))
             }
         }
@@ -494,7 +566,7 @@ import WebKit
             if let view = root as? WKWebView { return view }
             return root.subviews.lazy.compactMap { web($0) }.first
         }
-        try await wait { loads == 1 }
+        try await wait("initial render") { loads == 1 }
         let view = try XCTUnwrap(web(window)), scroll = view.scrollView
         let coordinator = try XCTUnwrap(scroll.delegate as? EnhancedMarkdownWebView.Coordinator)
         XCTAssertEqual(scroll.contentInsetAdjustmentBehavior, .never)
@@ -505,19 +577,28 @@ import WebKit
         XCTAssertEqual(position.rendered, .zero)
         scroll.setContentOffset(CGPoint(x: 0, y: 1300), animated: false)
         coordinator.scrollViewDidEndDecelerating(scroll)
-        try await wait { position.htmlAnchor != nil && abs(position.rendered.y - 1300) < 2 }
+        try await wait("scroll capture") { position.htmlAnchor != nil && abs(position.rendered.y - 1300) < 2 }
         let original = try XCTUnwrap(position.htmlAnchor)
+        XCTAssertGreaterThan(original.ordinal, 0, "A scroll of 1,300 points cannot still be in the first paragraph. Captured \(original) at \(scroll.contentOffset)")
         host.rootView = content(.large, width: 230)
-        try await wait { position.rendered.y > 1400 && position.htmlAnchor != nil }
+        try await wait("width reflow") { position.rendered.y > 1400 && position.htmlAnchor != nil }
         let afterWidth = position.rendered.y
         host.rootView = content(.xxxLarge, width: 230)
-        try await wait { position.rendered.y > afterWidth + 100 && position.htmlAnchor != nil }
+        try await wait("font reflow") { position.rendered.y > afterWidth + 100 && position.htmlAnchor != nil }
         let target = try await HTMLReadingAnchor.target(for: original, in: view)
         XCTAssertEqual(try XCTUnwrap(target).y, scroll.contentOffset.y, accuracy: 5)
         let before = scroll.contentOffset.y
         coordinator.webViewWebContentProcessDidTerminate(view)
-        try await wait { loads == 2 && abs(scroll.contentOffset.y - before) < 3 }
+        try await wait("process recovery") { loads == 2 && abs(scroll.contentOffset.y - before) < 3 }
         XCTAssertEqual(failures, 0)
+        // Capturing at the very bottom with a bottom edge inset (native offset past WebKit's scrollY max) must still succeed.
+        (view as? BottomEdgeWebView)?.bottomEdgeInset = 64
+        scroll.contentInset.bottom = 64
+        let bottomOffset = scroll.maximumReadingOffset.y
+        scroll.setContentOffset(CGPoint(x: 0, y: bottomOffset), animated: false)
+        position.htmlAnchor = nil
+        coordinator.scrollViewDidEndDecelerating(scroll)
+        try await wait("bottom capture with edge inset") { position.htmlAnchor != nil }
         coordinator.webViewWebContentProcessDidTerminate(view)
         XCTAssertEqual(failures, 1)
     }
