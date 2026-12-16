@@ -229,11 +229,10 @@ final class SearchDocumentExtractorTests: XCTestCase {
         XCTAssertEqual(cache.languages(for: .accurate) { XCTFail("Repeated query"); return [] }, ["en-US", "ja-JP"])
         XCTAssertEqual(cache.languages(for: .fast) { XCTFail("Repeated query"); return [] }, ["en-US"])
         XCTAssertTrue(SearchDocumentExtractor.prefersCPU(.fast))
-        #if os(iOS) && !targetEnvironment(simulator)
-        XCTAssertFalse(SearchDocumentExtractor.prefersCPU(.accurate))
-        #else
-        XCTAssertTrue(SearchDocumentExtractor.prefersCPU(.accurate))
-        #endif
+        XCTAssertEqual(SearchDocumentExtractor.prefersCPU(.accurate), !SearchDocumentExtractor.runsOnPhysicalIOSDevice)
+        XCTAssertFalse(SearchDocumentExtractor.prefersCPU(.accurate, onPhysicalIOSDevice: true))
+        XCTAssertTrue(SearchDocumentExtractor.prefersCPU(.fast, onPhysicalIOSDevice: true))
+        XCTAssertTrue(SearchDocumentExtractor.prefersCPU(.accurate, onPhysicalIOSDevice: false))
     }
 
     func testDispatchWorkReceivesTaskCancellationBeforeFallbackOrPublication() async throws {

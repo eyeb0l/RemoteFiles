@@ -313,12 +313,16 @@ public enum SearchDocumentExtractor {
     }
     private static let languageCache = LanguageCache()
 
-    static func prefersCPU(_ level: VNRequestTextRecognitionLevel) -> Bool {
+    static let runsOnPhysicalIOSDevice: Bool = {
         #if os(iOS) && !targetEnvironment(simulator)
-        return level != .accurate
-        #else
         return true
+        #else
+        return false
         #endif
+    }()
+
+    static func prefersCPU(_ level: VNRequestTextRecognitionLevel, onPhysicalIOSDevice: Bool = runsOnPhysicalIOSDevice) -> Bool {
+        onPhysicalIOSDevice ? level != .accurate : true
     }
 
     static func recognize(_ image: CGImage, textLimit: Int, job: Job,
