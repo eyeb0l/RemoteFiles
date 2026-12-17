@@ -91,7 +91,13 @@ import RemoteFilesCore
         await model.disconnect()
     }
     func testPreviewLimitIsContentForAnyFileButOnlyLogsOfferTailing() {
-        XCTAssertEqual(ReaderView.previewForReadError(RemoteFileError.tooLarge(DocumentPolicy.previewByteLimit)), .tooLarge)
+        let tooLarge = RemoteFileError.tooLarge(DocumentPolicy.previewByteLimit)
+        XCTAssertEqual(ReaderView.previewForReadError(tooLarge), .tooLarge)
+        XCTAssertNil(ReaderView.previewForReadError(tooLarge, filename: "notes.md", hasTextPreview: true, allowLogTail: true),
+                     "Refreshing a cached non-log document that grew past the preview limit must keep the cached copy with a status banner")
+        XCTAssertEqual(ReaderView.previewForReadError(tooLarge, filename: "events.log", hasTextPreview: true, allowLogTail: true), .tooLarge,
+                       "Refreshing a cached log that grew past the preview limit switches to the Large Log tail view")
+        XCTAssertNil(ReaderView.previewForReadError(tooLarge, filename: "events.log", hasTextPreview: true, allowLogTail: false))
         XCTAssertNil(ReaderView.previewForReadError(RemoteFileError.connectionEnded))
         XCTAssertNil(ReaderView.previewForReadError(CancellationError()))
         XCTAssertTrue(ReaderView.largeDocumentMessage(size: 3 << 20).contains("Save Original to Files"))
