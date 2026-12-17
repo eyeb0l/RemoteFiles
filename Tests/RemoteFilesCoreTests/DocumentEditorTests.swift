@@ -32,11 +32,13 @@ private struct SnapshotReadFixture: RemoteFileService {
             do {
                 _ = try await EditorLines.comparison(service: service, profile: profile, entry: file, draft: "draft")
                 XCTFail("Replacement must not be offered for an unverified comparison")
-            } catch RemoteFileError.unavailable {}
+            } catch RemoteFileError.operationFailed {
+                XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(RemoteFileError.operationFailed("changed")))
+            }
             do {
                 _ = try await LogWindow.read(service: service, profile: profile, entry: file)
                 XCTFail("A snapshot from a different handle must not be displayed")
-            } catch RemoteFileError.unavailable {}
+            } catch RemoteFileError.operationFailed {}
         }
         let expected = try XCTUnwrap(RemoteFileVersion(size: file.size, modifiedAt: file.modifiedAt))
         let service = CoalescingFileService(base: SnapshotReadFixture(file: file, opened: expected))

@@ -11,6 +11,12 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
         let server = try await connected(name: "Create")
         let parent = server.folder + "/New"
         try await server.service.createFolder(profile: server.profile, directory: server.folder, name: "New")
+        do {
+            try await server.service.createFolder(profile: server.profile, directory: server.folder, name: "New")
+            XCTFail("Reused an occupied folder")
+        } catch RemoteFileError.operationFailed(let message) {
+            XCTAssertTrue(message.contains("already exists"))
+        }
         let copy = parent + "/copy.txt", original = Data("initial".utf8)
         _ = try await server.service.saveFile(profile: server.profile, path: copy, contents: original, expecting: .absent, limit: 128)
         do {

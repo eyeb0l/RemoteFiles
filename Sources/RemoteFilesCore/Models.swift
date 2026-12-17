@@ -60,9 +60,25 @@ public extension ConnectionProfile {
         Self.validEndpoint(host: host, port: port, username: username) &&
         (jumpHost.map { Self.validEndpoint(host: $0.host, port: $0.port, username: $0.username) } ?? true)
     }
+    /// A bare host, never a URL or an SSH destination with an account or port attached.
+    /// Accept unbracketed IPv6, including an interface scope for a link-local address.
+    static func isValidSSHHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.utf8.count <= 253, !host.contains("\0") else { return false }
+        if host.contains(":") {
+            let parts = host.split(separator: "%", omittingEmptySubsequences: false)
+            guard parts.count == 1 || (parts.count == 2 && !parts[1].isEmpty &&
+                parts[1].allSatisfy({ $0.isLetter || $0.isNumber || "._-".contains($0) })) else { return false }
+            var address = in6_addr()
+            return inet_pton(AF_INET6, String(parts[0]), &address) == 1
+        }
+        let name = host.hasSuffix(".") ? host.dropLast() : host[...]
+        return name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
+            (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-" &&
+            label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        }
+    }
     private static func validEndpoint(host: String, port: Int, username: String) -> Bool {
-        (1...65535).contains(port) && !host.isEmpty && !host.contains(where: { $0.isWhitespace || $0.isNewline }) &&
-        !host.contains("/") && !host.contains("\0") && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        (1...65535).contains(port) && isValidSSHHost(host) && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !username.contains("\0")
     }
 }
@@ -291,7 +307,7 @@ public extension RemoteFileService {
             let target = try await resolveEntry(profile: profile, path: path)
             guard target.kind == .file, target.path.utf8.elementsEqual(path.utf8),
                   let version = RemoteFileVersion(size: target.size, modifiedAt: target.modifiedAt) else {
-                throw RemoteFileError.unavailable("The file moved or its version can’t be verified.")
+                throw RemoteFileError.operationFailed("The file moved or its version can’t be verified.")
             }
             return version
         }
@@ -305,7 +321,7 @@ public extension RemoteFileService {
         let after = try await version(at: entry.path)
         try Task.checkCancellation()
         guard let actual = opened.version, actual == before, actual == after, actual.size == UInt64(opened.data.count) else {
-            throw RemoteFileError.unavailable("The file changed or its version couldn’t be verified. Try again.")
+            throw RemoteFileError.operationFailed("The file changed or its version couldn’t be verified. Try again.")
         }
         return (opened.data, actual)
     }
@@ -330,10 +346,12 @@ public enum RemoteFileError: LocalizedError, Sendable {
     case tooLarge(Int), unavailable(String), notFound, permissionDenied, connectionEnded, timedOut, invalidPath, unsupportedFile, authenticationFailed
     /// A folder whose names are longer, or together larger, than a listing may keep in memory.
     case listingTooLarge
+    /// Neither a file refusal nor a failed security check permits offline playback.
+    case operationFailed(String), securityFailure(String)
     public var errorDescription: String? {
         switch self {
         case .tooLarge(let limit): return "Too Large to Preview. The limit is \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file))."
-        case .unavailable(let message): return message
+        case .unavailable(let message), .operationFailed(let message), .securityFailure(let message): return message
         case .notFound: return "This file or folder no longer exists at that path. Refresh the folder and try again."
         case .authenticationFailed: return "SSH authentication failed. Check the account and its public key on the server."
         case .permissionDenied: return "Permission denied. This account cannot read that location on the server."

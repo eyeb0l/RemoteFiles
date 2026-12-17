@@ -1059,7 +1059,18 @@ extension SFTPRemoteFileService: RemoteFolderCreating {
             guard actual.utf8.elementsEqual(directory.utf8) else { throw RemoteMoveError.locationMoved }
             try Task.checkCancellation()
             // MKDIR is exclusive. Never remove, reuse or replace a conflicting item.
-            try await sftp.createDirectory(atPath: path)
+            do { try await sftp.createDirectory(atPath: path) }
+            catch let status as SFTPMessage.Status where status.errorCode == .permissionDenied {
+                throw RemoteMoveError.permissionDenied
+            } catch let status as SFTPMessage.Status where status.errorCode == .failure {
+                // SFTP v3 has no "already exists" status. LSTAT also sees a dangling link.
+                try Task.checkCancellation()
+                do { _ = try await sftp.sendLinkAttributes(at: path).get() }
+                catch let lookup as SFTPMessage.Status where !Self.endsConnection(lookup) {
+                    throw RemoteFileError.operationFailed("The server couldn’t create the folder. Check write permissions and free space.")
+                }
+                throw RemoteFileError.operationFailed("An item with this name already exists. Choose another name.")
+            }
         }
     }
 }

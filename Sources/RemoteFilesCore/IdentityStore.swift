@@ -197,6 +197,11 @@ public struct KeychainBiometricKeyStore: BiometricKeyStore {
 }
 
 public actor IdentityStore {
+    private static let stores = SharedFileStores<IdentityStore>()
+    public static func shared(directory: URL) -> IdentityStore {
+        stores.store(at: directory) { _ in IdentityStore() }
+    }
+
     private struct StoredSecret: Codable {
         enum Format: String, Codable { case generatedEd25519, importedOpenSSH, biometricSigningKey, secureEnclaveP256 }
         let version: Int
@@ -217,6 +222,13 @@ public actor IdentityStore {
     private var identityGenerations: [UUID: UInt64] = [:]
     /// Unlocks that have begun and not finished, per identity, so a selective clear knows to end them.
     private var unlocking: [UUID: Int] = [:]
+    private struct SharedBiometricPrompt {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<Result<Data, Error>, Never>]
+    }
+    /// Windows displaying the unlock sheet together share one Keychain prompt and its outcome.
+    private var biometricPrompts: [UUID: SharedBiometricPrompt] = [:]
     /// The Secure Enclave confirmation in progress for each key, so that connections unlocking it together,
     /// such as several servers reconnecting in the foreground, ask once. Only unlocks in the same session
     /// share one; clearing the session cancels it.
@@ -359,7 +371,7 @@ public actor IdentityStore {
         // The unlocked copy goes first: a failure must not leave it behind after its identity is gone.
         try biometricStore?.delete(reference: metadata.keychainReference)
         try secretStore.delete(reference: metadata.keychainReference)
-        unlocked.removeValue(forKey: metadata.id)
+        lockIdentity(metadata.id)
     }
 
     /// Explicit export only. Callers must obtain user confirmation and device authentication.
@@ -419,10 +431,36 @@ public actor IdentityStore {
         let generation = sessionGeneration, identityGeneration = identityGenerations[metadata.id, default: 0]
         unlocking[metadata.id, default: 0] += 1
         defer { finishedUnlocking(metadata.id) }
-        let data = try await biometricStore.load(reference: metadata.keychainReference, reason: reason)
+        let waiterID = UUID()
+        let identityID = metadata.id
+        let reference = metadata.keychainReference
+        let result: Result<Data, Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: .failure(CancellationError()))
+                    return
+                }
+                registerBiometricWaiter(
+                    identityID: identityID,
+                    biometricStore: biometricStore,
+                    reference: reference,
+                    reason: reason,
+                    waiterID: waiterID,
+                    continuation: continuation
+                )
+            }
+        } onCancel: {
+            Task { await self.cancelBiometricWaiter(identityID: identityID, waiterID: waiterID) }
+        }
         try Task.checkCancellation()
         guard generation == sessionGeneration, identityGeneration == identityGenerations[metadata.id, default: 0] else {
             throw IdentityError.sessionEnded
+        }
+        let data: Data
+        do {
+            data = try result.get()
+        } catch is CancellationError {
+            throw IdentityError.biometricsDeclined
         }
         guard let secret = try? JSONDecoder().decode(StoredSecret.self, from: data), secret.version == 1,
               (secret.format == .biometricSigningKey || secret.format == .generatedEd25519 && metadata.algorithm == "ssh-ed25519"),
@@ -442,6 +480,14 @@ public actor IdentityStore {
         unlocked.removeAll(keepingCapacity: false)
         for pending in confirming.values { pending.task.cancel() }
         confirming.removeAll()
+        let activePrompts = Array(biometricPrompts.values)
+        biometricPrompts.removeAll()
+        for prompt in activePrompts {
+            prompt.task.cancel()
+            for continuation in prompt.waiters.values {
+                continuation.resume(returning: .failure(IdentityError.sessionEnded))
+            }
+        }
     }
 
     /// Locks every unlocked key except those in `retained`, and ends any unlock of one of them that is still
@@ -459,6 +505,50 @@ public actor IdentityStore {
         identityGenerations[id, default: 0] &+= 1
         unlocked.removeValue(forKey: id)
         confirming.removeValue(forKey: id)?.task.cancel()
+        if let prompt = biometricPrompts.removeValue(forKey: id) {
+            prompt.task.cancel()
+            for continuation in prompt.waiters.values {
+                continuation.resume(returning: .failure(IdentityError.sessionEnded))
+            }
+        }
+    }
+
+    private func registerBiometricWaiter(identityID: UUID, biometricStore: any BiometricKeyStore, reference: String,
+                                         reason: String, waiterID: UUID,
+                                         continuation: CheckedContinuation<Result<Data, Error>, Never>) {
+        if var existing = biometricPrompts[identityID] {
+            existing.waiters[waiterID] = continuation
+            biometricPrompts[identityID] = existing
+            return
+        }
+        let promptID = UUID()
+        let task = Task {
+            let outcome: Result<Data, Error>
+            do { outcome = .success(try await biometricStore.load(reference: reference, reason: reason)) }
+            catch { outcome = .failure(error) }
+            self.finishBiometricPrompt(identityID: identityID, promptID: promptID, outcome: outcome)
+        }
+        biometricPrompts[identityID] = SharedBiometricPrompt(id: promptID, task: task, waiters: [waiterID: continuation])
+    }
+
+    private func finishBiometricPrompt(identityID: UUID, promptID: UUID, outcome: Result<Data, Error>) {
+        guard let prompt = biometricPrompts[identityID], prompt.id == promptID else { return }
+        biometricPrompts.removeValue(forKey: identityID)
+        for continuation in prompt.waiters.values {
+            continuation.resume(returning: outcome)
+        }
+    }
+
+    private func cancelBiometricWaiter(identityID: UUID, waiterID: UUID) {
+        guard var prompt = biometricPrompts[identityID],
+              let continuation = prompt.waiters.removeValue(forKey: waiterID) else { return }
+        if prompt.waiters.isEmpty {
+            biometricPrompts.removeValue(forKey: identityID)
+            prompt.task.cancel()
+        } else {
+            biometricPrompts[identityID] = prompt
+        }
+        continuation.resume(returning: .failure(CancellationError()))
     }
 
     private func finishedUnlocking(_ id: UUID) {
@@ -535,7 +625,7 @@ enum OpenSSHIdentityParser {
             let salt = try kdfReader.field()
             let rounds = try kdfReader.integer()
             guard !salt.isEmpty, kdfReader.remaining == 0, rounds > 0, rounds < 32 else {
-                throw IdentityError.unsupportedFormat("Citadel supports bcrypt round counts from 1 through 31. Keep your existing key protected; generate a dedicated app identity instead.")
+                throw IdentityError.unsupportedFormat("Citadel supports bcrypt round counts from 1 through 31. Re-encrypt a copy with ssh-keygen -p -a 16 -f <key>, or generate a dedicated app identity instead.")
             }
         } else {
             guard kdf == "none", options.isEmpty else { throw IdentityError.malformedKey }

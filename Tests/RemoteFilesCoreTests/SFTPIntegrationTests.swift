@@ -319,7 +319,7 @@ final class SFTPIntegrationTests: XCTestCase {
         do {
             _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
             XCTFail("A classical-only server must be refused")
-        } catch RemoteFileError.unavailable(let message) {
+        } catch RemoteFileError.securityFailure(let message) {
             XCTAssertEqual(message, SFTPRemoteFileService.noPostQuantumKeyExchange(jumpHost: false))
         }
         try await waitForLog(server, containing: "no matching key exchange method found")
@@ -349,7 +349,7 @@ final class SFTPIntegrationTests: XCTestCase {
         do {
             _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
             XCTFail("A server without AES-GCM must not connect")
-        } catch RemoteFileError.unavailable(let message) {
+        } catch RemoteFileError.securityFailure(let message) {
             XCTAssertEqual(message, SFTPRemoteFileService.noCommonAlgorithms(jumpHost: false))
         }
     }
@@ -382,7 +382,7 @@ final class SFTPIntegrationTests: XCTestCase {
         do {
             _ = try await server.service.listDirectory(profile: server.profile, path: server.fixture.files)
             XCTFail("A server with no algorithms in common must not connect")
-        } catch RemoteFileError.unavailable(let message) {
+        } catch RemoteFileError.securityFailure(let message) {
             XCTAssertEqual(message, SFTPRemoteFileService.noCommonAlgorithms(jumpHost: false))
         }
         // The client fails as soon as it reads the server's offer, which can be before sshd has read the
@@ -874,7 +874,7 @@ final class SFTPIntegrationTests: XCTestCase {
                 XCTFail("A closed silent destination cannot authenticate")
             } catch { }
             XCTAssertLessThan(ContinuousClock.now - started, .seconds(2),
-                              "Closing a retained handshake must not wait for Citadel's ten-second login timer")
+                              "Closing a retained handshake must not wait for Citadel's login timer")
             await fulfillment(of: [exposed], timeout: 1)
             let path = try await sftp.getRealPath(atPath: fixture.files)
             XCTAssertFalse(path.isEmpty, "The parent SSH connection must remain usable")

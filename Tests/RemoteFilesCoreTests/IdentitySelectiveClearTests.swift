@@ -8,7 +8,17 @@ private final class GatedBiometrics: BiometricKeyStore, @unchecked Sendable {
     private var storage: [String: Data] = [:]
     private var held: [CheckedContinuation<Void, Never>] = []
     private var pausing = false
-    func pause() { lock.lock(); pausing = true; lock.unlock() }
+    private var prompts = 0
+    private var failWithCancellation = false
+    private var checkTaskCancellation = false
+    var promptCount: Int { lock.withLock { prompts } }
+    func pause(failWithCancellation: Bool = false, checkTaskCancellation: Bool = false) {
+        lock.withLock {
+            pausing = true
+            self.failWithCancellation = failWithCancellation
+            self.checkTaskCancellation = checkTaskCancellation
+        }
+    }
     func resume() {
         lock.lock(); pausing = false; let waiting = held; held = []; lock.unlock()
         waiting.forEach { $0.resume() }
@@ -16,12 +26,15 @@ private final class GatedBiometrics: BiometricKeyStore, @unchecked Sendable {
     var heldLoads: Int { lock.lock(); defer { lock.unlock() }; return held.count }
     func save(_ data: Data, reference: String) throws { lock.lock(); storage[reference] = data; lock.unlock() }
     func load(reference: String, reason: String) async throws -> Data {
+        // An in-flight Keychain read may already have its bytes when the identity is deleted.
+        guard let data = lock.withLock({ prompts += 1; return storage[reference] }) else { throw IdentityError.biometricsUnavailable }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             lock.lock()
             if pausing { held.append(continuation); lock.unlock() } else { lock.unlock(); continuation.resume() }
         }
-        lock.lock(); defer { lock.unlock() }
-        guard let data = storage[reference] else { throw IdentityError.biometricsUnavailable }
+        let (shouldFail, shouldCheck) = lock.withLock { (failWithCancellation, checkTaskCancellation) }
+        if shouldCheck { try Task.checkCancellation() }
+        if shouldFail { throw CancellationError() }
         return data
     }
     func contains(reference: String) -> Bool { lock.lock(); defer { lock.unlock() }; return storage[reference] != nil }
@@ -30,6 +43,57 @@ private final class GatedBiometrics: BiometricKeyStore, @unchecked Sendable {
 
 /// A connection change closes the connection but not the session: keys other connections use stay unlocked.
 final class IdentitySelectiveClearTests: XCTestCase {
+    func testSharedIdentityStoreIsScopedToItsLibraryAndHeldWeakly() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        weak var observed: IdentityStore?
+        do {
+            let store = IdentityStore.shared(directory: directory)
+            observed = store
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            XCTAssertTrue(store === IdentityStore.shared(directory: directory.appendingPathComponent(".")))
+            XCTAssertFalse(store === IdentityStore.shared(directory: directory.appendingPathComponent("Other")))
+        }
+        XCTAssertNil(observed)
+    }
+
+    func testConcurrentBiometricUnlocksShareOnePrompt() async throws {
+        let biometrics = GatedBiometrics()
+        let store = EncryptedKeyFixture.makeStore(biometrics: biometrics)
+        let key = try await EncryptedKeyFixture.importKey(into: store)
+        try await EncryptedKeyFixture.unlock(key, in: store)
+        try await store.enableBiometricUnlock(key)
+        await store.clearSession()
+        biometrics.pause()
+        defer { biometrics.resume() }
+        let windows = (0..<8).map { _ in Task { try await store.unlockWithBiometrics(key, reason: "Test") } }
+        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(biometrics.heldLoads, 1)
+        biometrics.resume()
+        for window in windows { _ = try await window.value }
+        XCTAssertEqual(biometrics.promptCount, 1)
+    }
+
+    func testDeletingAnIdentityInvalidatesAnUnlockAlreadyInFlight() async throws {
+        let biometrics = GatedBiometrics()
+        let store = EncryptedKeyFixture.makeStore(biometrics: biometrics)
+        let key = try await EncryptedKeyFixture.importKey(into: store)
+        try await EncryptedKeyFixture.unlock(key, in: store)
+        try await store.enableBiometricUnlock(key)
+        await store.clearSession()
+        biometrics.pause()
+        defer { biometrics.resume() }
+        let unlock = Task { try await store.unlockWithBiometrics(key, reason: "Test") }
+        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(biometrics.heldLoads, 1)
+        try await store.delete(key, referencedBy: [])
+        biometrics.resume()
+        do { _ = try await unlock.value; XCTFail("Deleted identity unlocked") }
+        catch IdentityError.sessionEnded {}
+        do { _ = try await store.unlock(key); XCTFail("Deleted identity cached") }
+        catch IdentityError.missingSecret {}
+    }
+
     func testClearingKeepingSomeKeysLocksOnlyTheOthers() async throws {
         let store = EncryptedKeyFixture.makeStore()
         let kept = try await EncryptedKeyFixture.importKey(into: store, name: "Kept")
@@ -120,5 +184,46 @@ final class IdentitySelectiveClearTests: XCTestCase {
         try await EncryptedKeyFixture.unlock(identity, in: store)
         let unlocked = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
         XCTAssertTrue(unlocked, "A clear before the unlock does not stop a later one")
+    }
+
+    func testCancellingFirstBiometricWaiterLeavesSharedPromptRunningForSecondWaiter() async throws {
+        let biometrics = GatedBiometrics()
+        let store = EncryptedKeyFixture.makeStore(biometrics: biometrics)
+        let key = try await EncryptedKeyFixture.importKey(into: store)
+        try await EncryptedKeyFixture.unlock(key, in: store)
+        try await store.enableBiometricUnlock(key)
+        await store.clearSession()
+        biometrics.pause(checkTaskCancellation: true)
+        defer { biometrics.resume() }
+        let first = Task { try await store.unlockWithBiometrics(key, reason: "Window 1") }
+        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        let second = Task { try await store.unlockWithBiometrics(key, reason: "Window 2") }
+        // Let second attach as a waiter on the shared prompt before first cancels.
+        try await Task.sleep(for: .milliseconds(25))
+        first.cancel()
+        // Cancelled waiter returns immediately without waiting for Face ID to finish.
+        do { _ = try await first.value; XCTFail("Cancelled waiter must not succeed") }
+        catch is CancellationError {}
+        biometrics.resume()
+        _ = try await second.value
+        XCTAssertEqual(biometrics.promptCount, 1)
+        let unlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+        XCTAssertTrue(unlocked)
+    }
+
+    func testSharedBiometricPromptCancellationMapsToBiometricsDeclinedForUncancelledWaiters() async throws {
+        let biometrics = GatedBiometrics()
+        let store = EncryptedKeyFixture.makeStore(biometrics: biometrics)
+        let key = try await EncryptedKeyFixture.importKey(into: store)
+        try await EncryptedKeyFixture.unlock(key, in: store)
+        try await store.enableBiometricUnlock(key)
+        await store.clearSession()
+        biometrics.pause(failWithCancellation: true)
+        defer { biometrics.resume() }
+        let waiter = Task { try await store.unlockWithBiometrics(key, reason: "Window 1") }
+        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        biometrics.resume()
+        do { _ = try await waiter.value; XCTFail("Cancelled prompt must not unlock") }
+        catch IdentityError.biometricsDeclined {}
     }
 }
