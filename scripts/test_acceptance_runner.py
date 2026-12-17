@@ -592,11 +592,11 @@ class LaneSelectionTests(unittest.TestCase):
 
     def test_only_ui_and_voiceover_test_execution_receive_longer_deadlines(self):
         ui = self.run_lane("simulator-ui")
-        self.assertEqual(ui.deadlines, {"simulator-ui-build": None, "simulator-ui": 3600})
+        self.assertEqual(ui.deadlines, {"simulator-ui-build": None, "simulator-ui": 4800})
         self.assertEqual(self.run_lane("voiceover").deadlines, {"voiceover-build": None, "voiceover": 2700})
         self.assertEqual(self.run_lane("simulator-core").deadlines, {"simulator-core-build": None, "simulator-core": None})
         self.assertEqual(self.run_lane("simulator").deadlines, {"simulator": None})
-        self.assertEqual(self.run_lane("simulator-ui", 1).deadlines["simulator-ui-shard-1"], 3600)
+        self.assertEqual(self.run_lane("simulator-ui", 1).deadlines["simulator-ui-shard-1"], 4800)
 
     def test_ui_journeys_keep_their_per_method_allowances_inventory_and_skips(self):
         run = self.run_lane("simulator-ui")
@@ -620,7 +620,7 @@ class LaneSelectionTests(unittest.TestCase):
         self.assertEqual(calls, [(command_seconds, overrides)])
 
     def test_default_timeouts_are_thirty_minutes_with_the_ui_and_voiceover_overrides(self):
-        self.check_main_deadlines([], 30 * 60, {"simulator-ui": 60 * 60, "voiceover": 45 * 60})
+        self.check_main_deadlines([], 30 * 60, {"simulator-ui": 80 * 60, "voiceover": 45 * 60})
 
     def test_explicit_timeout_bounds_ui_execution_as_well(self):
         self.check_main_deadlines(["--timeout-minutes", "5"], 5 * 60, {})
