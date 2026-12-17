@@ -46,7 +46,8 @@ STAGED_LANES = ("simulator-core", "simulator-ui", "voiceover")
 DEFAULT_COMMAND_MINUTES = 30
 # Test execution that outgrows the default; an explicit --timeout-minutes still bounds every command.
 # VoiceOver's took 1,736 seconds on runner image 20261119.0378 (docs/CI_HISTORY.md, 20 November 2026).
-EXECUTION_DEADLINE_SECONDS = {"simulator-ui": 60 * 60, "voiceover": 45 * 60}
+# After the UI inventory grew to 67 journeys, hosted runs reached 61-64 passing tests at 3,600 seconds.
+EXECUTION_DEADLINE_SECONDS = {"simulator-ui": 80 * 60, "voiceover": 45 * 60}
 # A new device's first boot on a hosted runner. Of 266 boots from 3 to 9 November the median took
 # 104 seconds, 20 took over three minutes and the slowest that finished took 298, counting both
 # commands. One was stopped at the old 300-second bound while the load was still 512, so it was
@@ -610,7 +611,7 @@ def main():
     parser.add_argument("--swift-scratch", type=Path, help="Optional reusable Swift build directory")
     parser.add_argument("--derived-data", type=Path, help="Optional reusable Xcode DerivedData directory")
     parser.add_argument("--port", type=int, default=22222, help="Disposable loopback sshd port (default 22222)")
-    parser.add_argument("--timeout-minutes", type=int, help="Deadline for every command, including build/test startup (default 30, and 60 for the UI lane's test execution)")
+    parser.add_argument("--timeout-minutes", type=int, help="Deadline for every command, including build/test startup (default 30, 45 for VoiceOver, and 80 for the UI lane's test execution)")
     args = parser.parse_args()
     try:
         lanes = selected_lanes(args.lane)

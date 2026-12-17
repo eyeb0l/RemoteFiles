@@ -506,8 +506,14 @@ struct ReaderView: View {
         return limit + " Use Save Original to Files to open it in another app."
     }
 
-    static func previewForReadError(_ error: Error) -> DocumentPreview? {
-        if case RemoteFileError.tooLarge = error { return .tooLarge }
+    static func previewForReadError(
+        _ error: Error, filename: String = "", hasTextPreview: Bool = false, allowLogTail: Bool = false
+    ) -> DocumentPreview? {
+        if case RemoteFileError.tooLarge = error {
+            if !hasTextPreview || (allowLogTail && LogWindow.supports(filename)) {
+                return .tooLarge
+            }
+        }
         return nil
     }
     private func infoView(_ title: String, detail: String) -> some View {
@@ -699,7 +705,10 @@ struct ReaderView: View {
             await applyInitialFragment()
         } catch {
             guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
-            if !Task.isCancelled, let refusal = Self.previewForReadError(error) {
+            let hasTextPreview: Bool = if case .text = preview { true } else { false }
+            if !Task.isCancelled, let refusal = Self.previewForReadError(
+                error, filename: entry.name, hasTextPreview: hasTextPreview, allowLogTail: entry.navigationRoot == nil
+            ) {
                 guard isCurrent() else { return }
                 preview = refusal; navigation.clear(); displayedVersion = nil; loading = false
                 return
