@@ -43,19 +43,57 @@ def capture(*command, env=None):
         raise ReleaseError(" ".join(command) + " failed: " + error.stderr.strip()) from error
 
 
+def actions_runs(check_runs):
+    return [run for run in check_runs if run.get("app", {}).get("id") == GITHUB_ACTIONS_APP_ID]
+
+
+def is_completed(run):
+    return run.get("status") == "completed" or run.get("conclusion") is not None
+
+
+def latest_check(check_runs, name):
+    """The newest completed GitHub Actions run of `name`, or the newest running one if none completed."""
+    runs = [run for run in actions_runs(check_runs) if run.get("name") == name]
+    completed = [run for run in runs if is_completed(run)]
+    return max(completed or runs, key=lambda run: (run.get("started_at") or "", run.get("id") or 0), default=None)
+
+
 def unmet_checks(check_runs, names=REQUIRED_CHECKS):
-    """Name each of the given checks whose newest GitHub Actions run did not succeed."""
+    """Name each of the given checks whose newest completed GitHub Actions run did not succeed."""
     unmet = []
     for name in names:
-        # A nightly run or a rerun can report the same check twice on one commit.
-        runs = [run for run in check_runs
-                if run.get("name") == name and run.get("app", {}).get("id") == GITHUB_ACTIONS_APP_ID]
-        newest = max(runs, key=lambda run: run.get("started_at") or "", default=None)
+        # A nightly run or a rerun can report the same check twice on one commit; an in-progress
+        # run does not erase an earlier completed pass until it finishes.
+        newest = latest_check(check_runs, name)
         if newest is None:
             unmet.append(name + ": missing")
         elif newest.get("conclusion") != "success":
             unmet.append(name + ": " + str(newest.get("conclusion") or newest.get("status")))
     return unmet
+
+
+def failed_checks(check_runs, names):
+    """Name each of the given checks whose newest completed GitHub Actions run neither succeeded nor skipped."""
+    failed = []
+    for name in names:
+        newest = latest_check(check_runs, name)
+        if newest and is_completed(newest) and newest.get("conclusion") not in ("success", "skipped"):
+            failed.append(name + ": " + str(newest.get("conclusion") or newest.get("status")))
+    return failed
+
+
+def suites(check_runs):
+    """Group GitHub Actions check runs by check suite."""
+    grouped = {}
+    for run in actions_runs(check_runs):
+        suite = (run.get("check_suite") or {}).get("id")
+        grouped.setdefault(suite, []).append(run)
+    return list(grouped.values())
+
+
+def suite_skipped_quick(suite_runs):
+    code = [run for run in suite_runs if run.get("name") in CODE_CHECKS + (SKIPPED_QUICK_CHECK,)]
+    return not unmet_checks(suite_runs) and bool(code) and all(run.get("conclusion") == "skipped" for run in code)
 
 
 def marketing_version(project):
@@ -115,13 +153,13 @@ def check_runs(commit):
 def skipped_on_evidence(commit, runs):
     """Whether a push to main skipped both Quick lanes because a pull request run passed them on this tree.
 
-    Only a passing run that skipped them counts: one that failed or was cancelled says nothing more,
-    whatever an earlier pull request run found. The evidence is looked up again, as CI did, around
-    the time of the merge.
+    Only a passing suite that skipped them counts, and a newer completed failure or cancellation
+    cancels that credit whatever an earlier pull request run found. An in-progress nightly run on
+    the same commit is in its own suite and does not erase the passing push run while it runs.
+    The evidence is looked up again, as CI did, around the time of the merge.
     """
-    code = [run for run in runs if run.get("name") in CODE_CHECKS + (SKIPPED_QUICK_CHECK,)
-            and run.get("app", {}).get("id") == GITHUB_ACTIONS_APP_ID]
-    if unmet_checks(runs) or not code or any(run.get("conclusion") != "skipped" for run in code):
+    if unmet_checks(runs) or failed_checks(runs, CODE_CHECKS + (SKIPPED_QUICK_CHECK,)) \
+            or not any(suite_skipped_quick(group) for group in suites(runs)):
         return False
     parent = capture("git", "rev-parse", "--verify", commit + "^1").strip()
     merged = datetime.fromtimestamp(int(capture("git", "show", "-s", "--format=%ct", commit)), timezone.utc)
@@ -169,7 +207,7 @@ def main(arguments=None):
         if subprocess.run(["git", "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"]).returncode != 0:
             raise ReleaseError(commit + " is not on main")
         runs = check_runs(commit)
-        unmet = unmet_checks(runs)
+        unmet = unmet_checks(runs) + failed_checks(runs, CODE_CHECKS + (SKIPPED_QUICK_CHECK,))
         if unmet:
             raise ReleaseError("CI has not passed on " + commit + ": " + "; ".join(unmet))
         tested = tested_commit(commit, runs)
