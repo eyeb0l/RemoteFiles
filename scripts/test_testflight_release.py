@@ -17,8 +17,12 @@ ROOT = Path(__file__).resolve().parent.parent
 GUARD = ROOT / "ci_scripts" / "ci_post_clone.sh"
 
 
-def check(name, conclusion="success", started="2026-11-04T01:00:00Z", app=release.GITHUB_ACTIONS_APP_ID):
-    return {"name": name, "status": "completed", "conclusion": conclusion, "started_at": started, "app": {"id": app}}
+def check(name, conclusion="success", started="2026-11-04T01:00:00Z", app=release.GITHUB_ACTIONS_APP_ID,
+          status="completed", suite=None):
+    run = {"name": name, "status": status, "conclusion": conclusion, "started_at": started, "app": {"id": app}}
+    if suite is not None:
+        run["check_suite"] = {"id": suite}
+    return run
 
 
 class CheckGateTests(unittest.TestCase):
@@ -41,6 +45,28 @@ class CheckGateTests(unittest.TestCase):
         failed_later = [check("Repository checks"), check("CI gate", "success", older), check("CI gate", "failure", newer)]
         self.assertEqual(release.unmet_checks(passed_later), [])
         self.assertEqual(release.unmet_checks(failed_later), ["CI gate: failure"])
+
+    def test_in_progress_run_does_not_override_an_earlier_completed_result(self):
+        older, newer = "2026-11-04T01:00:00Z", "2026-11-04T02:00:00Z"
+        passing_then_running = [
+            check("Repository checks", "success", older, suite=1),
+            check("CI gate", "success", older, suite=1),
+            check("Repository checks", None, newer, status="in_progress", suite=2),
+        ]
+        failed_then_running = [
+            check("Repository checks", "success", older, suite=1),
+            check("CI gate", "failure", older, suite=1),
+            check("CI gate", None, newer, status="in_progress", suite=2),
+        ]
+        self.assertEqual(release.unmet_checks(passing_then_running), [])
+        self.assertEqual(release.unmet_checks(failed_then_running), ["CI gate: failure"])
+        quick_passing_then_running = [
+            check(release.CODE_CHECKS[0], "success", older, suite=1),
+            check(release.CODE_CHECKS[1], "success", older, suite=1),
+            check(release.CODE_CHECKS[0], None, newer, status="in_progress", suite=2),
+            check(release.CODE_CHECKS[1], None, newer, status="in_progress", suite=2),
+        ]
+        self.assertEqual(release.unmet_checks(quick_passing_then_running, release.CODE_CHECKS), [])
 
 
 class QuickEvidenceTests(unittest.TestCase):
@@ -97,6 +123,41 @@ class QuickEvidenceTests(unittest.TestCase):
 
     def test_a_commit_whose_own_required_checks_failed_never_counts(self):
         runs = [check("Repository checks"), check("CI gate", conclusion="failure")] + self.SKIPPED
+        self.assertFalse(self.skipped(runs, evidence={"id": 7}))
+        self.assertEqual(self.calls, [])
+
+    def test_in_progress_nightly_suite_does_not_erase_passing_push_evidence(self):
+        older, newer = "2026-11-04T01:00:00Z", "2026-11-04T02:00:00Z"
+        push_suite = [check(name, "success", older, suite=1) for name in release.REQUIRED_CHECKS] + [
+            check(release.SKIPPED_QUICK_CHECK, "skipped", older, suite=1),
+        ]
+        for nightly_quick in (
+            [check(name, None, newer, status="in_progress", suite=2) for name in release.CODE_CHECKS],
+            [check(release.CODE_CHECKS[0], "success", newer, suite=2),
+             check(release.CODE_CHECKS[1], None, newer, status="in_progress", suite=2)],
+        ):
+            nightly_suite = [check("Repository checks", "success", newer, suite=2)] + nightly_quick
+            with self.subTest(nightly_quick=nightly_quick):
+                self.assertTrue(self.skipped(push_suite + nightly_suite, evidence={"id": 7}))
+                self.assertEqual(len(self.calls), 1)
+
+    def test_failed_or_cancelled_quick_lane_in_newer_suite_blocks_push_evidence(self):
+        older, newer = "2026-11-04T01:00:00Z", "2026-11-04T02:00:00Z"
+        push_suite = [check(name, "success", older, suite=1) for name in release.REQUIRED_CHECKS] + [
+            check(release.SKIPPED_QUICK_CHECK, "skipped", older, suite=1),
+        ]
+        for conclusion in ("failure", "cancelled"):
+            nightly_suite = [
+                check("Repository checks", "success", newer, suite=2),
+                check(release.CODE_CHECKS[0], conclusion, newer, suite=2),
+                check(release.CODE_CHECKS[1], None, newer, status="in_progress", suite=2),
+            ]
+            with self.subTest(conclusion=conclusion):
+                self.assertFalse(self.skipped(push_suite + nightly_suite, evidence={"id": 7}))
+                self.assertEqual(self.calls, [])
+
+    def test_in_progress_quick_lane_in_the_same_suite_does_not_count_as_skipped(self):
+        runs = self.PASSED + self.SKIPPED + [check(release.CODE_CHECKS[0], None, status="in_progress")]
         self.assertFalse(self.skipped(runs, evidence={"id": 7}))
         self.assertEqual(self.calls, [])
 
@@ -200,7 +261,8 @@ class ReleaseFlowTests(unittest.TestCase):
         """What `gh` reports for one commit; any other commit gets the default."""
         folder = self.root / "checks"
         folder.mkdir(exist_ok=True)
-        (folder / (commit + ".json")).write_text(json.dumps({"check_runs": [check(name) for name in names]}))
+        runs = [name if isinstance(name, dict) else check(name) for name in names]
+        (folder / (commit + ".json")).write_text(json.dumps({"check_runs": runs}))
 
     def release_command(self, *arguments, checks=release.REQUIRED_CHECKS + release.CODE_CHECKS):
         """Run the real command against the local origin, with `gh` replaced by recorded check runs.
@@ -336,6 +398,23 @@ class ReleaseFlowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.origin_tags(), ["testflight/0.1.0-1", "testflight/0.1.0-2"])
+
+    def test_failed_quick_lane_in_newer_suite_blocks_release_before_ci_gate_finishes(self):
+        self.deploy_key()
+        docs = self.commit_on_main("docs/NOTES.md", "notes")
+        older, newer = "2026-11-04T01:00:00Z", "2026-11-04T02:00:00Z"
+        self.record_checks(docs, [
+            check("Repository checks", "success", older, suite=1),
+            check("CI gate", "success", older, suite=1),
+            check(release.SKIPPED_QUICK_CHECK, "skipped", older, suite=1),
+            check("Repository checks", "success", newer, suite=2),
+            check(release.CODE_CHECKS[0], "failure", newer, suite=2),
+            check(release.CODE_CHECKS[1], None, newer, status="in_progress", suite=2),
+        ])
+        result = self.release_command("--push")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(release.CODE_CHECKS[0] + ": failure", result.stderr)
+        self.assertEqual(self.origin_tags(), ["testflight/0.1.0-1", "testflight/0.1.0-2"])
 
 
 class ReleaseConfigurationTests(unittest.TestCase):
