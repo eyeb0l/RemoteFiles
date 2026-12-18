@@ -333,7 +333,15 @@ private final class SuspendedFindDocument: PDFDocument {
         let restored = try XCTUnwrap(view.readingAnchor())
         XCTAssertEqual(restored.ordinal, 3, "\(restored)")
         XCTAssertEqual(restored.fraction, 0.5, accuracy: 0.05, "\(restored)")
-        XCTAssertEqual(state.page, 3, "The page indicator follows the restored page")
+        // The indicator shows the page PDFKit calls current, and PDFKit has two answers here. Going
+        // to a destination makes its page current: page 4. Within 200 ms, with no scroll, PDFKit
+        // changes that to page 5, which fills more of the screen: the restored position leaves only
+        // the lower half of page 4 at the top. This line can run on either side of that change, so
+        // the indicator is held to PDFKit's answer and to having left the first layout's page 1
+        // (docs/CI_HISTORY.md, 18 December 2026).
+        let current = try XCTUnwrap(view.currentPage.map { state.document.index(for: $0) })
+        XCTAssertEqual(state.page, current, "The page indicator follows PDFKit's current page after restoration")
+        XCTAssertTrue(state.page == 3 || state.page == 4, "The page indicator left the first layout's page for the restored one: \(state.page)")
 
         // A user scroll back to page 2 is captured when the reader flushes.
         view.restore(.init(kind: "pdf-page", ordinal: 1, fraction: 0.25))

@@ -10,6 +10,159 @@ VoiceOver and Release lanes no longer run on every escalated PR, build caches ar
 saved only from `main`, CI no longer shards the UI journeys, and the VoiceOver lane
 no longer builds a disposable project copy.
 
+## 18 December 2026: Gate guard had not run since 2 December
+
+Every **Gate guard** run from 2 December 23:05 UTC to 17 December, 72 of them, ended as a
+startup failure. The last to pass was at 16:54 UTC that day, and neither the workflow nor
+`scripts/gate_guard.py` had changed since 14 November. The run page's one annotation gives the
+cause:
+
+> GitHub restricts `pull_request_target` on public repositories by default. To allow the event
+> trigger, configure an Actions policy.
+
+The repository had no Actions policy. A blocked run has no job, so the pull request showed no
+**Gate unchanged** check, failed or otherwise, and GitHub did not report it as unstable. Of the 30
+pull requests merged in that time, two changed gate files without the guard saying so: #188
+(`.github/workflows/ci.yml`, `scripts/ci_scope.py`, `scripts/test-acceptance.py`) and #213
+(`.github/workflows/ci.yml`, `scripts/test-acceptance.py`).
+
+**Change.** A repository policy, **Allow Gate guard on pull_request_target** (id 35488), created
+on 18 December: active, for `.github/workflows/gate-guard.yml` alone, with one
+`restrict_action_events` rule whose only allowed event is `pull_request_target`. No workflow file
+changed. [Gate guard](CI.md#gate-guard) records the dependency.
+
+**Limits.** A blocked run cannot be re-run ("This workflow run cannot be retried"), and the event
+fires only for a pull request, so the first evidence that the policy lifts the block is the
+**Gate unchanged** check on the pull request that adds this entry. Nothing yet tells anyone if the
+check stops appearing again: it is not required, and `CI gate` does not look for it.
+
+## 18 December 2026: a ⌘F in full screen taken by SpringBoard
+
+`FileManagementUITests/testControlCommandFTogglesFullScreenInTheReaderAndTheEditor` failed at
+`⌘F opens Find in full screen` on 9 December (run 48237583507, attempt 1) and 17 December (run
+49985782251, attempt 1), and passed when each job was run again. In the second, the lane log has
+the app answering every step within half a second: ⌘R at 18.8 s, ⌃⌘F at 19.5 s and full screen
+by 21.4 s, ⌘F synthesised at 22.6 s, then ten seconds of polling in which Find never appeared and
+the reader stayed in full screen. The chord was lost, not slow. It was the third after launch, and
+[A ⌘F taken by SpringBoard](#a-f-taken-by-springboard) found that UIKit registers the app's
+shortcuts after one of the first few chords, not always the first, with SpringBoard taking ⌘F until
+then. The test sent ⌘R first, as [CI policy](CI.md) asks, but pressed ⌘F once.
+
+**Change.** `openFindWithShortcut`, which repeats a ⌘F that did nothing and logs `UI SHORTCUT`
+for each one lost, is now a method of `XCUIApplication`, and this test opens Find with it. With
+Find open ⌘F only focuses its field, in full screen as elsewhere, so a repeat cannot undo a chord
+that worked.
+
+**Local checks.** On a new iPhone 18 Pro simulator, iOS 27.0 (24A434), the changed test and
+`testReaderShortcutsDriveAnOfflineCopy` each passed 4 of 4 and lost no ⌘F. With the test changed
+for the purpose to enter full screen from Document actions, so that ⌘F was the first chord after
+launch, the first ⌘F was lost and its repeat opened Find in full screen in 4 of 4 runs.
+
+**Limits.** The hosted artefacts hold no `backboardd` log, so SpringBoard taking the third chord
+on the runner is inferred from the earlier diagnosis and from the app being idle; a `UI SHORTCUT`
+line in a later lane log would confirm it. Six retained lane logs have none from the offline
+journey. The same test failed once at `and goes back in` (run 49870796317,
+attempt 2, 16 December): a ⌃⌘F sent 2.5 seconds after the one that left full screen in the editor
+did nothing for five seconds, again with the app answering promptly. SpringBoard has no ⌃⌘F, so
+that is a different loss, seen once and not explained.
+
+## 18 December 2026: the PDF page indicator was asserted between PDFKit's two answers
+
+`PDFReadingPositionTests/testSavedPageRestoresAfterLayoutAndLaterScrollIsPersisted` failed three
+times on hosted `simulator-core` with `("4") is not equal to ("3") - The page indicator follows
+the restored page`: 13 December (run 49134324071), 16 December (run 49756501790, attempt 2) and
+17 December (run 49940874809, attempt 1), at 1-minute loads peaking between 221 and 406. Its
+other assertions, on the restored anchor, passed each time.
+
+**Cause.** The indicator reports `PDFView.currentPage`, and after a restoration to halfway down
+page 4 PDFKit gives two answers. `go(to:)` makes the destination's page current at once. PDFKit
+then changes it to page 5 by itself, with no scroll: on a 402 by 778 point view that position
+shows the lower half of page 4 above the whole of page 5. A probe on an iPhone 18 Pro simulator,
+iOS 27.0 (24A434), read index 3 when restoration finished and index 4 at the next sample, 200 ms
+later, and at every one after it; the indicator followed both times and the reading anchor stayed
+at page 4, fraction 0.50. The assertion ran straight after restoration and so usually saw the
+first answer. A runner slow enough to let PDFKit's change in first saw the second.
+
+**Change.** The test holds the indicator to `currentPage`, whichever answer that is, and to
+being index 3 or 4 rather than the first layout's page 1. Nothing in the reader changed.
+`PDFReadingPositionTests` then passed 25 of 25 on that simulator.
+
+**Limits.** The indicator settling on the page below the one a reader was returned to is PDFKit's
+choice of current page, and was left alone. Showing the page at the top edge, as the saved anchor
+does, would be a change to the reader.
+
+## 18 December 2026: three different VoiceOver failures
+
+**The cached copy actually disappeared.** In [16 December's nightly](https://github.com/eyeb0l/RemoteFiles/actions/runs/49810092749)
+at `660e538` and [attempts 2](https://github.com/eyeb0l/RemoteFiles/actions/runs/49940874809/attempts/2)
+and [3](https://github.com/eyeb0l/RemoteFiles/actions/runs/49940874809/attempts/3) of #213 at merge
+`dd04aef`, the recording and hierarchy show the cached report and Updating, then the full
+Too Large to Preview screen. All three passes read the refusal and its 2 MiB explanation.
+The wait for a label containing "Too Large to Preview" matched either screen. Unlike the
+[November skip](#22-november-2026-voiceover-stepped-past-a-document-whose-contents-had-just-been-replaced),
+there was no banner or document left to read.
+
+`c709c4d` (#205) extended the log-tail refusal to every too-large read, replacing even an
+existing Markdown preview. The demo service always throws that error for Too large.md.
+`fe82314` (#213) already fixed this by retaining cached text except when offering a log tail,
+with coverage in ReaderCancellationTests. The journey now reports a spoken standalone
+refusal with a missing document immediately. It still requires both parts of the banner in
+one utterance and keeps the November handling for a traversal that skips the document.
+
+On an erased iPhone 18 Pro (iOS 27.0, 24A434), temporarily returning `.tooLarge` for
+every too-large read reproduced the CI sequence from the title through Save Original,
+Document actions, the standalone refusal and its explanation. The new check failed on
+pass one. The first attempt at this probe failed earlier, as described below. For the
+second, the simulator was booted separately and the runner's settling function sampled
+load for 180 s before testing. Load fell to 155.8, still above the probe's target of 50.
+This comparison does not establish a load threshold for VoiceOver.
+
+**The demo report opened on its first heading.** In attempt 3, after the Weekly review.md
+double tap, the focus recorder saw Back at 03:48:57.450 UTC, then the header "A little closer
+to home" 242 ms later. The recording shows the cursor staying on that heading through the
+settling interval, before any traversal. There was no title event. Attempt 2 reached the
+title 766 ms after the placeholder. This is a missed [title hand-off](READER.md), not a
+stale speech read. The recording cannot say whether the app posted the title request.
+The fixture now logs that decision separately from focus events. On another failure,
+compare its time with the actual events before changing the one-shot post. Accepting the
+first content heading would conceal the missing title and leave Document actions behind
+the cursor. No landing assertion or focus behaviour changed.
+
+**No first speech.** [5 December](https://github.com/eyeb0l/RemoteFiles/actions/runs/47512343117)
+failed both journeys in the first speech read, before either later failure was possible.
+The other ten passed. The job log reports a one-minute load averaging 311.7 and peaking
+at 563.7, with `vot` among the busiest processes. That is consistent with runner starvation,
+but the run had no remaining artefacts on 18 December. Without the per-sample load log
+and recordings we cannot establish a stall during either 30-second window. The cached refusal and the missed title above both had speech and are separate.
+
+On [17 December, attempt 2](https://github.com/eyeb0l/RemoteFiles/actions/runs/50013041060/attempts/2)
+the same two methods and the slow JSON journey got no first speech. The recordings show
+the intact cached report with its banner, and Home, neither with a visible cursor. The
+demo focus log is empty. The slow fixture **does** show a cursor on its title before
+teardown. No row was activated. `vot` used 100% at 11:33:56 UTC and 24% at 11:39:29.
+Its absence from the busiest eight between those samples does not establish that it exited.
+Document actions got "VoiceOver on" after 14 s. The next two successful starts took 8.6 and
+17.8 s. [Attempt 3](https://github.com/eyeb0l/RemoteFiles/actions/runs/50013041060/attempts/3)
+got all six first phrases within 0.1 s. Both attempts exhausted the 480 s settling budget.
+The failed lane peaked at 650.9, but load alone does not distinguish a stuck service from
+a late or missing speech reply.
+
+A fresh local iPhone 18 Pro on iOS 27.0 (24A434) also failed with VoiceOverNeverSpoke
+while testing the old refusal. The recording shows no cursor even before the refusal.
+testmanagerd logged "no settled VoiceOver speech within 5.0s" before launch. A one-second
+sample near teardown found the main thread of `vot` in a dispatch group wait throughout.
+It does not show where it was during the whole read window or prove a common underlying
+stall in CI. The error now includes the read count, elapsed and longest read times and
+last recorded focus where available. The startup bound is unchanged.
+
+**Local checks.** The original cached and demo journeys both passed on `917c4fa`.
+After restoring #213's logic and erasing the simulator again, the three affected methods
+passed with the diagnostics. The first pass spoke the combined banner, Retry, Dismiss
+and the cached heading. The demo title received focus 1.086 s after the recorded post.
+All three first reads succeeded immediately. This verifies the passing path and the
+separation of requests from focus events. It does not reproduce the missed title or
+establish that the intermittent startup failure is fixed.
+
 ## 23 November 2026: a lane that stopped with an I/O error, and four reader tests on a loaded Mac
 
 Two local lanes for the uploads work failed one after the other on a MacBook Air (M3), an iPhone 18

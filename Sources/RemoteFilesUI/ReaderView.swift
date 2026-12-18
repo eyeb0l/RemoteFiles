@@ -5,6 +5,10 @@ import UIKit
 import Textual
 
 struct ReaderView: View {
+    /// Set only by the accessibility fixture, which records the request separately from actual
+    /// cursor events. Not behind `#if DEBUG`: the lanes' test inventory accepts only `os()`
+    /// conditionals in the fixture's sources.
+    static var observeTitleFocusRequest: (@MainActor (Bool) -> Void)?
     @Environment(\.workspaceNavigation) private var workspaceNavigate
     @Bindable var model: AppModel
     let profile: ConnectionProfile
@@ -736,8 +740,9 @@ struct ReaderView: View {
               let label, label.window != nil, !label.bounds.isEmpty else { return }
         // Decide once even in touch mode; enabling VoiceOver later must not hijack reading.
         delivered = true
-        guard UIAccessibility.isVoiceOverRunning else { return }
-        UIAccessibility.post(notification: .screenChanged, argument: label)
+        let running = UIAccessibility.isVoiceOverRunning
+        if running { UIAccessibility.post(notification: .screenChanged, argument: label) }
+        ReaderView.observeTitleFocusRequest?(running)
     }
 }
 

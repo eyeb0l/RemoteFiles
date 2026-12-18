@@ -84,6 +84,7 @@ extension XCUIApplication {
     }
     private var originalVoiceOver = false
     private var awaitingFirstSpeech = false
+    private var focusLogPath: String?
     /// Budgeted for vot at full CPU on a loaded runner; see "First VoiceOver speech" in docs/CI_HISTORY.md.
     private let firstSpeechTimeout: TimeInterval = 30
     private var service: XCUIVoiceOverService { XCUIDevice.shared.voiceOverService }
@@ -118,7 +119,13 @@ extension XCUIApplication {
     private func recordFocus(of app: XCUIApplication) -> String {
         let path = "/private/tmp/remotefiles-voiceover-focus-\(UUID().uuidString).log"
         app.launchEnvironment["VOICEOVER_FOCUS_LOG"] = path
-        addTeardownBlock { try? FileManager.default.removeItem(atPath: path) }
+        focusLogPath = path
+        addTeardownBlock {
+            let requests = path + ".requests"
+            if let log = try? String(contentsOfFile: requests, encoding: .utf8), !log.isEmpty { print(log) }
+            try? FileManager.default.removeItem(atPath: requests)
+            try? FileManager.default.removeItem(atPath: path)
+        }
         return path
     }
     /// A reader moves slower than this test can. Traversing while the reader still names where
@@ -213,14 +220,25 @@ extension XCUIApplication {
         guard awaitingFirstSpeech else { return try service.currentSpeech().utterance }
         awaitingFirstSpeech = false
         let start = Date()
+        var reads = 0, longestRead: TimeInterval = 0
         while true {
+            let requested = Date()
+            reads += 1
             do {
                 let utterance = try service.currentSpeech().utterance
                 print("VO FIRST SPEECH after \(String(format: "%.1f", Date().timeIntervalSince(start))) s: \(utterance)")
                 return utterance
             } catch XCUIVoiceOverService.Error.noSpeech {
-                if Date().timeIntervalSince(start) >= firstSpeechTimeout {
-                    throw NSError(domain: "VoiceOverNeverSpoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "VoiceOver gave no speech within \(Int(firstSpeechTimeout)) s of starting: \(service.debugDescription)"])
+                let now = Date()
+                longestRead = max(longestRead, now.timeIntervalSince(requested))
+                if now.timeIntervalSince(start) >= firstSpeechTimeout {
+                    let focus = focusLogPath.map { path in
+                        (try? String(contentsOfFile: path, encoding: .utf8))?
+                            .split(separator: "\n").last.map(String.init) ?? "no recorded focus"
+                    } ?? "focus not recorded for this fixture"
+                    let timing = String(format: "%d reads over %.1f s, longest %.1f s", reads, now.timeIntervalSince(start), longestRead)
+                    let message = "VoiceOver gave no speech within \(Int(firstSpeechTimeout)) s of starting: \(service.debugDescription), \(timing), last focus: \(focus)"
+                    throw NSError(domain: "VoiceOverNeverSpoke", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
                 }
                 Thread.sleep(forTimeInterval: 0.25)
             }
@@ -559,6 +577,7 @@ extension XCUIApplication {
     func testCachedRefreshingAndFailureSpeech() throws {
         let app = XCUIApplication.underTest()
         app.launchArguments = ["--voiceover-stale-fixture", "--voiceover-delayed-fixture"]
+        _ = recordFocus(of: app)
         try withVoiceOver {
             app.launch()
             XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 10))
@@ -578,11 +597,17 @@ extension XCUIApplication {
                 for _ in 0..<8 { _ = try service.moveBackward() }
                 failed = try speech("REFRESH FAILED", limit: 9)
                 if failed.contains(where: { $0.contains("Previously loaded") || $0.contains("Cached local report") }) { break }
+                if failed.contains("Too Large to Preview"), !app.scrollViews["Rendered Markdown document"].exists {
+                    capture("VoiceOver cached refresh replaced the document", app)
+                    XCTFail("Refresh replaced the cached copy with the full preview refusal: \(failed)")
+                    return
+                }
                 print("VO STEPPED PAST THE DOCUMENT \(pass): \(failed)")
                 if pass < 3 { sleep(3) }
             }
             capture("VoiceOver cached refresh failed", app)
-            XCTAssertTrue(failed.contains { $0.contains("Previously loaded copy") && $0.contains("Too Large") })
+            XCTAssertTrue(failed.contains { $0.contains("Previously loaded copy") && $0.contains("Too Large") },
+                          "Expected the cached-copy failure banner in speech: \(failed)")
         }
     }
     func testRecentRemovalVoiceOverActionDiscoveryAndSwipeControlKeepHomeAccessible() throws {

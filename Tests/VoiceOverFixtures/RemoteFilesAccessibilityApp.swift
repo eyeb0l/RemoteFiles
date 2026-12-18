@@ -161,6 +161,16 @@ private enum VoiceOverFocusLog {
     @MainActor static func start() {
         guard let path = ProcessInfo.processInfo.environment["VOICEOVER_FOCUS_LOG"] else { return }
         FileManager.default.createFile(atPath: path, contents: nil)
+        // A request must never count as a focus event or reset the quiet interval.
+        let requests = path + ".requests"
+        FileManager.default.createFile(atPath: requests, contents: nil)
+        ReaderView.observeTitleFocusRequest = { posted in
+            guard let file = FileHandle(forWritingAtPath: requests) else { return }
+            defer { try? file.close() }
+            let event = posted ? "posted screenChanged" : "skipped with VoiceOver off"
+            file.seekToEndOfFile()
+            file.write(Data("VO READER TITLE \(Date().timeIntervalSince1970) \(event)\n".utf8))
+        }
         NotificationCenter.default.addObserver(forName: UIAccessibility.elementFocusedNotification, object: nil, queue: .main) { notification in
             guard let element = notification.userInfo?[UIAccessibility.focusedElementUserInfoKey] as? NSObject,
                   let file = FileHandle(forWritingAtPath: path) else { return }
