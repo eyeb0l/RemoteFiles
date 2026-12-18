@@ -5,10 +5,10 @@ import UIKit
 import Textual
 
 struct ReaderView: View {
-    #if DEBUG
-    // The accessibility fixture records the request separately from actual cursor events.
+    /// Set only by the accessibility fixture, which records the request separately from actual
+    /// cursor events. Not behind `#if DEBUG`: the lanes' test inventory accepts only `os()`
+    /// conditionals in the fixture's sources.
     static var observeTitleFocusRequest: (@MainActor (Bool) -> Void)?
-    #endif
     @Environment(\.workspaceNavigation) private var workspaceNavigate
     @Bindable var model: AppModel
     let profile: ConnectionProfile
@@ -742,9 +742,7 @@ struct ReaderView: View {
         delivered = true
         let running = UIAccessibility.isVoiceOverRunning
         if running { UIAccessibility.post(notification: .screenChanged, argument: label) }
-        #if DEBUG
         ReaderView.observeTitleFocusRequest?(running)
-        #endif
     }
 }
 

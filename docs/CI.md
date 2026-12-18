@@ -354,7 +354,7 @@ SVG, demo Markdown and focused row-opening journeys print the elements VoiceOver
 from `UIAccessibility.elementFocusedNotification`. The Markdown and image-file row checks
 record the initial cursor and assert the completed, settled hand-off before traversal; a stale
 row or persistent bottom control fails as `VoiceOverReaderLanding`. The focused Markdown check also runs on an iPad workspace.
-Compare `VO READER TITLE` in teardown (the Debug app's decision to post or skip the title
+Compare `VO READER TITLE` in teardown (the fixture app's record of the reader's decision to post or skip the title
 request) with the timestamps in the focus log. A post does not prove focus reached the title.
 JSON/SVG and the slow-load fixture use that recorder for the opening helper too: speech can
 still name the old row after the title has actually received focus. Their preview speech

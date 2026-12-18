@@ -123,7 +123,7 @@ to home" 242 ms later. The recording shows the cursor staying on that heading th
 settling interval, before any traversal. There was no title event. Attempt 2 reached the
 title 766 ms after the placeholder. This is a missed [title hand-off](READER.md), not a
 stale speech read. The recording cannot say whether the app posted the title request.
-The Debug fixture now logs that decision separately from focus events. On another failure,
+The fixture now logs that decision separately from focus events. On another failure,
 compare its time with the actual events before changing the one-shot post. Accepting the
 first content heading would conceal the missing title and leave Document actions behind
 the cursor. No landing assertion or focus behaviour changed.
