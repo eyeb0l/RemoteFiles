@@ -300,9 +300,11 @@ fails with `No speech available` within about a second if `vot` has not spoken o
 busy to reply. So the first read after each enable waits up to 30 seconds and prints
 `VO FIRST SPEECH after N s`. Classify a failure by its message:
 
-- `VoiceOverNeverSpoke`: `vot` stayed silent for 30 seconds. Check `vot` in
-  `voiceover-load.log` and the method's screen recording. Treat it as runner
-  infrastructure only if they show `vot` stalled or missing.
+- `VoiceOverNeverSpoke`: no first speech was returned within 30 seconds. Compare the
+  read count and durations and last focus in the error with the screen recording and
+  `voiceover-load.log`. A cursor can appear without a speech reply. The load log lists
+  only the busiest processes. Treat it as runner infrastructure only with evidence
+  that `vot` stalled or was missing.
 - `No speech available`, or `Failed to send moveForward command` (the same error code
   from `moveForward()`), after a `VO FIRST SPEECH` line: not this startup race. Investigate
   it as a mid-journey failure.
@@ -329,6 +331,10 @@ cached-refresh journey reads again when a pass meets nothing of the document, an
 `VO STEPPED PAST THE DOCUMENT`; see
 [22 November 2026](CI_HISTORY.md#22-november-2026-voiceover-stepped-past-a-document-whose-contents-had-just-been-replaced).
 
+If speech instead reads the standalone refusal and the rendered document is gone, the
+cached copy was replaced. Check the hierarchy and recording before investigating traversal.
+See [18 December 2026](CI_HISTORY.md#18-december-2026-three-different-voiceover-failures).
+
 The lane's first launch is cold and, made just after VoiceOver starts, has taken 18 to 73 seconds
 and once timed out. `setUpWithError` therefore launches the lightest fixture once per runner
 process with VoiceOver off and prints `VO WARM LAUNCH took N s`.
@@ -338,6 +344,8 @@ SVG, demo Markdown and focused row-opening journeys print the elements VoiceOver
 from `UIAccessibility.elementFocusedNotification`. The Markdown and image-file row checks
 record the initial cursor and assert the completed, settled hand-off before traversal; a stale
 row or persistent bottom control fails as `VoiceOverReaderLanding`. The focused Markdown check also runs on an iPad workspace.
+Compare `VO READER TITLE` in teardown (the Debug app's decision to post or skip the title
+request) with the timestamps in the focus log. A post does not prove focus reached the title.
 JSON/SVG and the slow-load fixture use that recorder for the opening helper too: speech can
 still name the old row after the title has actually received focus. Their preview speech
 assertions remain unchanged.

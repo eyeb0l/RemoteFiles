@@ -10,6 +10,78 @@ VoiceOver and Release lanes no longer run on every escalated PR, build caches ar
 saved only from `main`, CI no longer shards the UI journeys, and the VoiceOver lane
 no longer builds a disposable project copy.
 
+## 18 December 2026: three different VoiceOver failures
+
+**The cached copy actually disappeared.** In [16 December's nightly](https://github.com/eyeb0l/RemoteFiles/actions/runs/49810092749)
+at `660e538` and [attempts 2](https://github.com/eyeb0l/RemoteFiles/actions/runs/49940874809/attempts/2)
+and [3](https://github.com/eyeb0l/RemoteFiles/actions/runs/49940874809/attempts/3) of #213 at merge
+`dd04aef`, the recording and hierarchy show the cached report and Updating, then the full
+Too Large to Preview screen. All three passes read the refusal and its 2 MiB explanation.
+The wait for a label containing "Too Large to Preview" matched either screen. Unlike the
+[November skip](#22-november-2026-voiceover-stepped-past-a-document-whose-contents-had-just-been-replaced),
+there was no banner or document left to read.
+
+`c709c4d` (#205) extended the log-tail refusal to every too-large read, replacing even an
+existing Markdown preview. The demo service always throws that error for Too large.md.
+`fe82314` (#213) already fixed this by retaining cached text except when offering a log tail,
+with coverage in ReaderCancellationTests. The journey now reports a spoken standalone
+refusal with a missing document immediately. It still requires both parts of the banner in
+one utterance and keeps the November handling for a traversal that skips the document.
+
+On an erased iPhone 18 Pro (iOS 27.0, 24A434), temporarily returning `.tooLarge` for
+every too-large read reproduced the CI sequence from the title through Save Original,
+Document actions, the standalone refusal and its explanation. The new check failed on
+pass one. The first attempt at this probe failed earlier, as described below. For the
+second, the simulator was booted separately and the runner's settling function sampled
+load for 180 s before testing. Load fell to 155.8, still above the probe's target of 50.
+This comparison does not establish a load threshold for VoiceOver.
+
+**The demo report opened on its first heading.** In attempt 3, after the Weekly review.md
+double tap, the focus recorder saw Back at 03:48:57.450 UTC, then the header "A little closer
+to home" 242 ms later. The recording shows the cursor staying on that heading through the
+settling interval, before any traversal. There was no title event. Attempt 2 reached the
+title 766 ms after the placeholder. This is a missed [title hand-off](READER.md), not a
+stale speech read. The recording cannot say whether the app posted the title request.
+The Debug fixture now logs that decision separately from focus events. On another failure,
+compare its time with the actual events before changing the one-shot post. Accepting the
+first content heading would conceal the missing title and leave Document actions behind
+the cursor. No landing assertion or focus behaviour changed.
+
+**No first speech.** [5 December](https://github.com/eyeb0l/RemoteFiles/actions/runs/47512343117)
+failed both journeys in the first speech read, before either later failure was possible.
+The other ten passed. The job log reports a one-minute load averaging 311.7 and peaking
+at 563.7, with `vot` among the busiest processes. That is consistent with runner starvation,
+but the run had no remaining artefacts on 18 December. Without the per-sample load log
+and recordings we cannot establish a stall during either 30-second window. The cached refusal and the missed title above both had speech and are separate.
+
+On [17 December, attempt 2](https://github.com/eyeb0l/RemoteFiles/actions/runs/50013041060/attempts/2)
+the same two methods and the slow JSON journey got no first speech. The recordings show
+the intact cached report with its banner, and Home, neither with a visible cursor. The
+demo focus log is empty. The slow fixture **does** show a cursor on its title before
+teardown. No row was activated. `vot` used 100% at 11:33:56 UTC and 24% at 11:39:29.
+Its absence from the busiest eight between those samples does not establish that it exited.
+Document actions got "VoiceOver on" after 14 s. The next two successful starts took 8.6 and
+17.8 s. [Attempt 3](https://github.com/eyeb0l/RemoteFiles/actions/runs/50013041060/attempts/3)
+got all six first phrases within 0.1 s. Both attempts exhausted the 480 s settling budget.
+The failed lane peaked at 650.9, but load alone does not distinguish a stuck service from
+a late or missing speech reply.
+
+A fresh local iPhone 18 Pro on iOS 27.0 (24A434) also failed with VoiceOverNeverSpoke
+while testing the old refusal. The recording shows no cursor even before the refusal.
+testmanagerd logged "no settled VoiceOver speech within 5.0s" before launch. A one-second
+sample near teardown found the main thread of `vot` in a dispatch group wait throughout.
+It does not show where it was during the whole read window or prove a common underlying
+stall in CI. The error now includes the read count, elapsed and longest read times and
+last recorded focus where available. The startup bound is unchanged.
+
+**Local checks.** The original cached and demo journeys both passed on `917c4fa`.
+After restoring #213's logic and erasing the simulator again, the three affected methods
+passed with the diagnostics. The first pass spoke the combined banner, Retry, Dismiss
+and the cached heading. The demo title received focus 1.086 s after the recorded post.
+All three first reads succeeded immediately. This verifies the passing path and the
+separation of requests from focus events. It does not reproduce the missed title or
+establish that the intermittent startup failure is fixed.
+
 ## 23 November 2026: a lane that stopped with an I/O error, and four reader tests on a loaded Mac
 
 Two local lanes for the uploads work failed one after the other on a MacBook Air (M3), an iPhone 18
