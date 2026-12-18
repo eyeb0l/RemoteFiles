@@ -36,6 +36,22 @@ extension XCUIApplication {
         XCTAssertTrue(advanced.exists && advanced.isHittable, debugDescription)
         advanced.tap()
     }
+
+    /// Opens Find with ⌘F and returns whether `query`, its field, appeared.
+    ///
+    /// SpringBoard registers ⌘F too, and takes it until UIKit has registered the app's shortcuts.
+    /// That follows one of the first chords after launch, not always the first, and a ⌘F sent
+    /// before it does nothing. With Find open ⌘F only focuses its field, so the chord is repeated
+    /// until Find opens, and each loss is logged. See "A ⌘F taken by SpringBoard" in
+    /// docs/CI_HISTORY.md.
+    @discardableResult func openFindWithShortcut(expecting query: XCUIElement) -> Bool {
+        for press in 1...3 {
+            typeKey("f", modifierFlags: .command)
+            if query.waitForExistence(timeout: 10) { return true }
+            print("UI SHORTCUT ⌘F did not open Find on press \(press)")
+        }
+        return false
+    }
 }
 
 @MainActor
@@ -232,8 +248,8 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(rendered.waitForExistence(timeout: 20), "⌥⌘U shows the rendered offline copy again")
 
         // ⌘F finds; ⌘G and ⇧⌘G move between results.
-        let query = openFindWithShortcut(in: app)
-        XCTAssertTrue(query.exists, "⌘F opens Find in an offline copy")
+        let query = app.textFields["reader-find-query"]
+        XCTAssertTrue(app.openFindWithShortcut(expecting: query), "⌘F opens Find in an offline copy")
         wait(for: [expectation(for: NSPredicate(format: "hasKeyboardFocus == true"), evaluatedWith: query)], timeout: 20)
         query.typeText("Reading marker 2")
         let status = app.staticTexts["reader-find-status"]
@@ -2039,21 +2055,6 @@ final class RemoteFilesUITests: XCTestCase {
                       "Expected a live background app, got \(state)", file: file, line: line)
     }
 
-    /// SpringBoard registers ⌘F too, and takes it until UIKit has registered the app's shortcuts.
-    /// That follows one of the first chords after launch, not always the first, and a ⌘F sent
-    /// before it does nothing. With Find open ⌘F only focuses its field, so the chord is repeated
-    /// until Find opens, and each loss is logged. See "A ⌘F taken by SpringBoard" in
-    /// docs/CI_HISTORY.md.
-    private func openFindWithShortcut(in app: XCUIApplication) -> XCUIElement {
-        let query = app.textFields["reader-find-query"]
-        for press in 1...3 {
-            app.typeKey("f", modifierFlags: .command)
-            if query.waitForExistence(timeout: 10) { break }
-            print("UI SHORTCUT ⌘F did not open Find on press \(press)")
-        }
-        return query
-    }
-
     /// SwiftUI exposes the entire labelled row as the switch, so this aims for its actual thumb. A
     /// switch acts only if a 10 ms timer fires between touch-down and touch-up, and it can't while
     /// the main thread is too busy to handle them apart. Holding gives it half a second, and a press
@@ -2437,10 +2438,10 @@ final class FileManagementUITests: XCTestCase {
         app.typeKey("f", modifierFlags: [.command, .control])
         XCTAssertTrue(exit.waitForExistence(timeout: 5), "⌃⌘F enters full screen: " + app.debugDescription)
         XCTAssertTrue(edit.waitForNonExistence(timeout: 5), app.debugDescription)
-        // Find still opens, above the text, and leaves the full-screen controls reachable.
-        app.typeKey("f", modifierFlags: .command)
+        // Find still opens, above the text, and leaves the full-screen controls reachable. This ⌘F is
+        // the third chord after launch, which SpringBoard can still take.
         let query = app.descendants(matching: .any).matching(identifier: "reader-find-query").firstMatch
-        XCTAssertTrue(query.waitForExistence(timeout: 10), "⌘F opens Find in full screen: " + app.debugDescription)
+        XCTAssertTrue(app.openFindWithShortcut(expecting: query), "⌘F opens Find in full screen: " + app.debugDescription)
         XCTAssertTrue(exit.isHittable, app.debugDescription)
         let finding = XCTAttachment(screenshot: app.screenshot()); finding.name = "Find in a full-screen reader"; finding.lifetime = .keepAlways; add(finding)
         app.buttons["Done"].tap()

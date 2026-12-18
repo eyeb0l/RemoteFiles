@@ -10,6 +10,87 @@ VoiceOver and Release lanes no longer run on every escalated PR, build caches ar
 saved only from `main`, CI no longer shards the UI journeys, and the VoiceOver lane
 no longer builds a disposable project copy.
 
+## 18 December 2026: Gate guard had not run since 2 December
+
+Every **Gate guard** run from 2 December 23:05 UTC to 17 December, 72 of them, ended as a
+startup failure. The last to pass was at 16:54 UTC that day, and neither the workflow nor
+`scripts/gate_guard.py` had changed since 14 November. The run page's one annotation gives the
+cause:
+
+> GitHub restricts `pull_request_target` on public repositories by default. To allow the event
+> trigger, configure an Actions policy.
+
+The repository had no Actions policy. A blocked run has no job, so the pull request showed no
+**Gate unchanged** check, failed or otherwise, and GitHub did not report it as unstable. Of the 30
+pull requests merged in that time, two changed gate files without the guard saying so: #188
+(`.github/workflows/ci.yml`, `scripts/ci_scope.py`, `scripts/test-acceptance.py`) and #213
+(`.github/workflows/ci.yml`, `scripts/test-acceptance.py`).
+
+**Change.** A repository policy, **Allow Gate guard on pull_request_target** (id 35488), created
+on 18 December: active, for `.github/workflows/gate-guard.yml` alone, with one
+`restrict_action_events` rule whose only allowed event is `pull_request_target`. No workflow file
+changed. [Gate guard](CI.md#gate-guard) records the dependency.
+
+**Limits.** A blocked run cannot be re-run ("This workflow run cannot be retried"), and the event
+fires only for a pull request, so the first evidence that the policy lifts the block is the
+**Gate unchanged** check on the pull request that adds this entry. Nothing yet tells anyone if the
+check stops appearing again: it is not required, and `CI gate` does not look for it.
+
+## 18 December 2026: a ⌘F in full screen taken by SpringBoard
+
+`FileManagementUITests/testControlCommandFTogglesFullScreenInTheReaderAndTheEditor` failed at
+`⌘F opens Find in full screen` on 9 December (run 48237583507, attempt 1) and 17 December (run
+49985782251, attempt 1), and passed when each job was run again. In the second, the lane log has
+the app answering every step within half a second: ⌘R at 18.8 s, ⌃⌘F at 19.5 s and full screen
+by 21.4 s, ⌘F synthesised at 22.6 s, then ten seconds of polling in which Find never appeared and
+the reader stayed in full screen. The chord was lost, not slow. It was the third after launch, and
+[A ⌘F taken by SpringBoard](#a-f-taken-by-springboard) found that UIKit registers the app's
+shortcuts after one of the first few chords, not always the first, with SpringBoard taking ⌘F until
+then. The test sent ⌘R first, as [CI policy](CI.md) asks, but pressed ⌘F once.
+
+**Change.** `openFindWithShortcut`, which repeats a ⌘F that did nothing and logs `UI SHORTCUT`
+for each one lost, is now a method of `XCUIApplication`, and this test opens Find with it. With
+Find open ⌘F only focuses its field, in full screen as elsewhere, so a repeat cannot undo a chord
+that worked.
+
+**Local checks.** On a new iPhone 18 Pro simulator, iOS 27.0 (24A434), the changed test and
+`testReaderShortcutsDriveAnOfflineCopy` each passed 4 of 4 and lost no ⌘F. With the test changed
+for the purpose to enter full screen from Document actions, so that ⌘F was the first chord after
+launch, the first ⌘F was lost and its repeat opened Find in full screen in 4 of 4 runs.
+
+**Limits.** The hosted artefacts hold no `backboardd` log, so SpringBoard taking the third chord
+on the runner is inferred from the earlier diagnosis and from the app being idle; a `UI SHORTCUT`
+line in a later lane log would confirm it. Six retained lane logs have none from the offline
+journey. The same test failed once at `and goes back in` (run 49870796317,
+attempt 2, 16 December): a ⌃⌘F sent 2.5 seconds after the one that left full screen in the editor
+did nothing for five seconds, again with the app answering promptly. SpringBoard has no ⌃⌘F, so
+that is a different loss, seen once and not explained.
+
+## 18 December 2026: the PDF page indicator was asserted between PDFKit's two answers
+
+`PDFReadingPositionTests/testSavedPageRestoresAfterLayoutAndLaterScrollIsPersisted` failed three
+times on hosted `simulator-core` with `("4") is not equal to ("3") - The page indicator follows
+the restored page`: 13 December (run 49134324071), 16 December (run 49756501790, attempt 2) and
+17 December (run 49940874809, attempt 1), at 1-minute loads peaking between 221 and 406. Its
+other assertions, on the restored anchor, passed each time.
+
+**Cause.** The indicator reports `PDFView.currentPage`, and after a restoration to halfway down
+page 4 PDFKit gives two answers. `go(to:)` makes the destination's page current at once. PDFKit
+then changes it to page 5 by itself, with no scroll: on a 402 by 778 point view that position
+shows the lower half of page 4 above the whole of page 5. A probe on an iPhone 18 Pro simulator,
+iOS 27.0 (24A434), read index 3 when restoration finished and index 4 at the next sample, 200 ms
+later, and at every one after it; the indicator followed both times and the reading anchor stayed
+at page 4, fraction 0.50. The assertion ran straight after restoration and so usually saw the
+first answer. A runner slow enough to let PDFKit's change in first saw the second.
+
+**Change.** The test holds the indicator to `currentPage`, whichever answer that is, and to
+being index 3 or 4 rather than the first layout's page 1. Nothing in the reader changed.
+`PDFReadingPositionTests` then passed 25 of 25 on that simulator.
+
+**Limits.** The indicator settling on the page below the one a reader was returned to is PDFKit's
+choice of current page, and was left alone. Showing the page at the top edge, as the saved anchor
+does, would be a change to the reader.
+
 ## 18 December 2026: three different VoiceOver failures
 
 **The cached copy actually disappeared.** In [16 December's nightly](https://github.com/eyeb0l/RemoteFiles/actions/runs/49810092749)

@@ -122,6 +122,16 @@ only clean pull requests. Run `python3 -B -m unittest discover -s scripts -p 'te
 for its regressions. Because the workflow is read from the base branch, a change to it takes
 effect only after it merges, and cannot be tried on the pull request that makes it.
 
+GitHub blocks `pull_request_target` in public repositories unless an Actions policy allows it, so
+the check depends on a repository setting as well as on these files. The policy is **Allow Gate
+guard on pull_request_target** under Settings → Actions → Policies: active, for
+`.github/workflows/gate-guard.yml` alone, with one event rule that allows `pull_request_target`.
+`gh api repos/eyeb0l/RemoteFiles/actions/policies` lists it. Without it every run ends as a
+startup failure with no job, so a pull request shows no **Gate unchanged** check at all rather
+than a failed one, and nothing marks it unstable. A pull request with no such check has not been
+looked at by the guard; see
+[18 December 2026](CI_HISTORY.md#18-december-2026-gate-guard-had-not-run-since-2-december).
+
 ## Lanes
 
 Each Mac job runs one `scripts/test-acceptance.py --lane` against its dedicated
