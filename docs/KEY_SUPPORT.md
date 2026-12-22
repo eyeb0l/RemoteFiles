@@ -66,7 +66,7 @@ Importing, unlocking and exporting a key leave copies of it in memory for a mome
 
 Some copies are outside the app's control and are not wiped:
 
-- **Text.** A Swift `String` can't be wiped. That covers the passphrase as typed, the text of a pasted or chosen key file, and the text of an unencrypted imported key, which is read from Keychain at each unlock and export. The app drops these as soon as it can.
+- **Text.** A Swift `String` can't be wiped. That covers the passphrase as typed, and the text of a pasted or chosen key file. The app drops these as soon as it can. A key read back from Keychain to unlock or export it is handled as bytes, except for a file with white space outside ASCII in it.
 - **System frameworks.** Keychain's results and Foundation's JSON coding hold the stored form of a key. For a key with a passphrase that is still encrypted. For one without, and for a Face ID copy, it is the private key.
 - **Cryptography libraries.** CryptoKit, Swift Crypto and BoringSSL manage the memory of the keys they hold and of their own working. An unlocked key stays in memory for the foreground session, as above.
 

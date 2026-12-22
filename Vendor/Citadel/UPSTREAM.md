@@ -176,7 +176,8 @@ RemoteFiles uses it for its own copies too, so it is public.
   in place, because anything it copies out is its own to wipe. The derived key and IV are one wiped allocation
   passed as pointers. AES-CTR decrypts in place, not through a block on the stack.
 - **Text:** the initialiser reads the key text without copying it, since a `String` can't be wiped, and skips all
-  white space, where upstream removed only line feeds. The comment is checked and no longer kept.
+  white space, where upstream removed only line feeds. The comment is checked and no longer kept. Each key type
+  can also be read from a decoded container (`openSSHContainer`), so RemoteFiles decodes a stored key from bytes.
 - **`makeSSHRepresentationData`** writes a generated key's file to wiped memory. `makeSSHRepresentation` returns
   the same text as a `String`.
 - **`ModernIdentityKeys.swift`:** RSA components are read in place. The checks on p, q and iqmp use BoringSSL

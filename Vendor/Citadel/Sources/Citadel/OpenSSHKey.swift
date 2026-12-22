@@ -333,8 +333,12 @@ extension OpenSSH.PrivateKey {
         guard let data = SecretMemory.data(base64Encoded: text.dropFirst(begin.count).dropLast(end.count)) else {
             throw InvalidOpenSSHKey.invalidBase64Payload
         }
-        
-        var buffer = ByteBuffer(data: data)
+        try self.init(container: data, decryptionKey: decryptionKey)
+    }
+
+    /// RemoteFiles: `container` is a key file without its armour, which the caller wipes.
+    init(container: Data, decryptionKey: Data? = nil) throws {
+        var buffer = ByteBuffer(data: container)
         // Every way out of this initialiser, thrown errors included. Slices read from it share its storage.
         defer { buffer.wipeStorage() }
         
