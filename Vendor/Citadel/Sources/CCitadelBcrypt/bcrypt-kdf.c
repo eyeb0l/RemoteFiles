@@ -152,6 +152,9 @@ citadel_bcrypt_pbkdf(const unsigned char *pass, size_t passlen, const uint8_t *s
     free(countsalt);
     explicit_bzero(out, sizeof(out));
     explicit_bzero(tmpout, sizeof(tmpout));
+    /* RemoteFiles: the hashed password, and the last round's salt, which is a hash of its output */
+    explicit_bzero(sha2pass, sizeof(sha2pass));
+    explicit_bzero(sha2salt, sizeof(sha2salt));
     
     return 0;
     

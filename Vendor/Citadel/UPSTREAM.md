@@ -164,6 +164,32 @@ Generated Ed25519 identities, cipher/KDF limits and host-key defaults are unchan
 Runtime `ssh-keygen` import/fingerprint tests and independent OpenSSH authentication
 cover every supported curve, encrypted/unencrypted originals and RSA SHA-2 fallback.
 
+### Decrypted key material is wiped
+
+Upstream frees the decoded key file, the decrypted private section, the passphrase's hash and the derived
+AES key and IV with their contents in place. `SecretMemory.swift` adds memory that is cleansed with
+`OPENSSL_cleanse` before it is freed, as a `Data` whose deallocator does it, and `ByteBuffer.wipeStorage()`.
+RemoteFiles uses it for its own copies too, so it is public.
+
+- **`OpenSSHKey.swift`:** `OpenSSH.PrivateKey.init` wipes the container and the decrypted section by `defer`, so
+  on every exit, for whatever key type reads them. A key type's `read(consuming:)` should take slices or read
+  in place, because anything it copies out is its own to wipe. The derived key and IV are one wiped allocation
+  passed as pointers. AES-CTR decrypts in place, not through a block on the stack.
+- **Text:** the initialiser reads the key text without copying it, since a `String` can't be wiped, and skips all
+  white space, where upstream removed only line feeds. The comment is checked and no longer kept.
+- **`makeSSHRepresentationData`** writes a generated key's file to wiped memory. `makeSSHRepresentation` returns
+  the same text as a `String`.
+- **`ModernIdentityKeys.swift`:** RSA components are read in place. The checks on p, q and iqmp use BoringSSL
+  numbers, which are wiped when freed, in place of `BigUInt`. ECDSA scalars are padded in wiped memory.
+- **`bcrypt-kdf.c`** also zeroes `sha2pass` and `sha2salt`, and `BCrypt.swift` hashes with a heap context, which
+  BoringSSL cleanses, because `EVP_Digest` leaves one holding the passphrase on the stack.
+
+Two Foundation and CryptoKit behaviours shape this. `Data` keeps 14 bytes or fewer inside its own value, so a
+short secret is returned as a slice that does not start at zero, which stays in the wiped allocation. And a CryptoKit
+key's `rawRepresentation` points into the key's own memory: it must not be wiped, and CryptoKit does that itself.
+Accepted and refused files are unchanged for RemoteFiles; `SecretMemoryTests` compares base64 decoding with
+Foundation's, and `SecretWipingTests` observes the wipes through a hook that only a Debug build has.
+
 ### Jump-host channel lifecycle
 
 `SSHClient.jump(to:)` now calls `SSHClientSettings.onChannelCreated` before adding the nested

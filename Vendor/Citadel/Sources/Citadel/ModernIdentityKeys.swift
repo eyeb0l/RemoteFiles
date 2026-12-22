@@ -1,3 +1,4 @@
+import CCryptoBoringSSL
 import Foundation
 import Crypto
 import _CryptoExtras
@@ -22,7 +23,11 @@ public struct RSASHA2PrivateKey: NIOSSHPrivateKeyProtocol, Sendable {
     }
 
     init(key: _RSA.Signing.PrivateKey, sha256: Bool = false) { self.key = key; self.sha256 = sha256 }
-    public var derRepresentation: Data { key.derRepresentation }
+    /// RemoteFiles: wiped when released. Swift Crypto returns an ordinary copy.
+    public var derRepresentation: Data {
+        var der = key.derRepresentation
+        return SecretMemory.data(moving: &der)
+    }
     public var usingSHA256: Self { Self(key: key, sha256: true) }
     public var publicKey: NIOSSHPublicKeyProtocol { RSASHA2PublicKey(key: key.publicKey, sha256: sha256) }
 
@@ -97,23 +102,41 @@ extension RSASHA2PrivateKey: OpenSSHPrivateKey {
         let iqmp = try buffer.readIdentityMPInt(maximum: 1025)
         let p = try buffer.readIdentityMPInt(maximum: 1025)
         let q = try buffer.readIdentityMPInt(maximum: 1025)
-        let bp = BigUInt(p), bq = BigUInt(q), bn = BigUInt(n), be = BigUInt(e)
-        guard bp > 1, bq > 1, bp != bq, bp * bq == bn,
-              bq * BigUInt(iqmp) % bp == 1, be >= 3, be % 2 == 1,
+        let bn = BigUInt(Data(n)), be = BigUInt(Data(e))
+        guard factorsAreConsistent(n: n, p: p, q: q, iqmp: iqmp), be >= 3, be % 2 == 1,
               (2048...8192).contains(bn.bitWidth) else { throw InvalidOpenSSHKey.invalidLayout }
         return Self(key: try _RSA.Signing.PrivateKey(n: n, e: e, d: d, p: p, q: q))
     }
     func write(to buffer: inout ByteBuffer) -> Int { 0 } // Import-only; DER is used for protected biometric copies.
 }
 
+/// Whether p and q are distinct, both above 1, p·q = n and q·iqmp mod p = 1. The secrets are held in
+/// BoringSSL numbers, whose memory is wiped when freed. A `BigUInt`'s is not.
+private func factorsAreConsistent(n: ByteBufferView, p: ByteBufferView, q: ByteBufferView, iqmp: ByteBufferView) -> Bool {
+    func number(_ bytes: ByteBufferView) -> UnsafeMutablePointer<BIGNUM>? {
+        bytes.withUnsafeBytes { CCryptoBoringSSL_BN_bin2bn($0.bindMemory(to: UInt8.self).baseAddress, $0.count, nil) }
+    }
+    let n = number(n), p = number(p), q = number(q), iqmp = number(iqmp)
+    let result = CCryptoBoringSSL_BN_new(), context = CCryptoBoringSSL_BN_CTX_new()
+    defer {
+        for value in [n, p, q, iqmp, result] { CCryptoBoringSSL_BN_clear_free(value) }
+        CCryptoBoringSSL_BN_CTX_free(context)
+    }
+    guard let n, let p, let q, let iqmp, let result, let context, let one = CCryptoBoringSSL_BN_value_one() else { return false }
+    return CCryptoBoringSSL_BN_cmp(p, one) > 0 && CCryptoBoringSSL_BN_cmp(q, one) > 0 && CCryptoBoringSSL_BN_cmp(p, q) != 0
+        && CCryptoBoringSSL_BN_mul(result, p, q, context) == 1 && CCryptoBoringSSL_BN_cmp(result, n) == 0
+        && CCryptoBoringSSL_BN_mod_mul(result, q, iqmp, p, context) == 1 && CCryptoBoringSSL_BN_is_one(result) == 1
+}
+
 private extension ByteBuffer {
-    mutating func readIdentityMPInt(maximum: Int) throws -> Data {
+    /// The number's bytes without a leading zero, still in this buffer's storage rather than copied.
+    mutating func readIdentityMPInt(maximum: Int) throws -> ByteBufferView {
         guard let size = readInteger(as: UInt32.self), size > 0, size <= maximum,
-              let bytes = readData(length: Int(size)), let first = bytes.first,
+              let bytes = readSlice(length: Int(size))?.readableBytesView, let first = bytes.first,
               first < 0x80, first != 0 || (bytes.count > 1 && bytes[bytes.startIndex + 1] >= 0x80) else {
             throw InvalidOpenSSHKey.invalidLayout
         }
-        return first == 0 ? Data(bytes.dropFirst()) : bytes
+        return first == 0 ? bytes.dropFirst() : bytes
     }
 }
 
@@ -121,9 +144,12 @@ private extension ByteBuffer {
 // copies against the derived key, and reject negative, oversized or non-canonical scalars.
 private func readECDSA(_ buffer: inout ByteBuffer, curve: String, size: Int) throws -> (Data, Data) {
     guard buffer.readSSHString() == curve, let point = buffer.readSSHBuffer() else { throw InvalidOpenSSHKey.invalidLayout }
-    var scalar = try buffer.readIdentityMPInt(maximum: size + 1)
-    guard scalar.count <= size else { throw InvalidOpenSSHKey.invalidLayout }
-    scalar = Data(repeating: 0, count: size - scalar.count) + scalar
+    let digits = try buffer.readIdentityMPInt(maximum: size + 1)
+    guard digits.count <= size else { throw InvalidOpenSSHKey.invalidLayout }
+    // Padded to the curve's size in memory that is wiped when the caller is done with it.
+    let scalar = SecretMemory.data(count: size) {
+        UnsafeMutableRawBufferPointer(rebasing: $0[(size - digits.count)...]).copyBytes(from: digits)
+    }
     return (Data(point.readableBytesView), scalar)
 }
 
