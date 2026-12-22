@@ -2,16 +2,16 @@
 
 RemoteFiles generates dedicated Ed25519 keys with Swift Crypto, or ECDSA P-256 keys in the [Secure Enclave](#secure-enclave-keys), and imports single-key OpenSSH Ed25519, RSA and ECDSA private files. Private-key decryption uses Citadel; the app's small container-header reader only identifies formats and rejects unsupported configurations before decryption. File extensions are not used to identify keys.
 
-The implementation extends [Citadel's pinned OpenSSH parser](https://github.com/orlandos-nl/Citadel/blob/ae8562f895de06ccb86fdb1cbb65fd99c8976e12/Sources/Citadel/OpenSSHKey.swift). Its bcrypt restriction is a dependency limit, not a recommendation for choosing protection on existing keys.
+The implementation extends [Citadel's pinned OpenSSH parser](https://github.com/orlandos-nl/Citadel/blob/ae8562f895de06ccb86fdb1cbb65fd99c8976e12/Sources/Citadel/OpenSSHKey.swift). Encrypted keys are read with 1 to 32 bcrypt rounds, which takes in what `ssh-keygen` writes by default (32 in OpenSSH 10.6, fewer in earlier releases). The upper bound is the app's limit on the work an imported file can ask for, not a recommendation for choosing protection on existing keys.
 
 | Identity format | Preview behaviour |
 | --- | --- |
 | Generated Ed25519 | Supported; private seed stored only in Keychain |
 | Generated Secure Enclave ECDSA P-256 | Supported where the device has a Secure Enclave (not the Simulator); the private key never leaves it, and Keychain holds only its device-bound handle |
 | OpenSSH Ed25519, RSA 2048–8192 bits, ECDSA P-256/P-384/P-521, unencrypted (`none`) | Supported; original private representation stored only in Keychain |
-| Any supported OpenSSH key above, AES-256-CTR + bcrypt 1–31 rounds | Supported. Check the round count, as some `ssh-keygen` versions default to 32 (re-encrypt with `ssh-keygen -p -a 16 -f <key>` if needed) |
-| Any supported OpenSSH key above, AES-128-CTR + bcrypt 1–31 rounds | Supported |
-| bcrypt rounds 32 or greater | Rejected with an unsupported-configuration message |
+| Any supported OpenSSH key above, AES-256-CTR + bcrypt 1–32 rounds | Supported, including a key encrypted by `ssh-keygen` with its default rounds |
+| Any supported OpenSSH key above, AES-128-CTR + bcrypt 1–32 rounds | Supported |
+| bcrypt rounds 0, or 33 or greater | Rejected with an unsupported-configuration message before any key is derived (re-encrypt a copy with `ssh-keygen -p -a 16 -f <key>` if needed) |
 | AES-CBC, other encryption/KDF formats | Rejected |
 | RSA below 2048 or above 8192 bits, DSA, security-key identities, PEM/PKCS#8, multiple keys | Rejected |
 | OpenSSH `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519, OpenSSH 10.6) | Rejected with a message that these keys aren't supported in this build. A [prototype](#composite-post-quantum-identity-prototype) exists behind a switch only tests can reach |
@@ -20,7 +20,7 @@ The implementation extends [Citadel's pinned OpenSSH parser](https://github.com/
 
 RSA authentication uses [RFC 8332](https://www.rfc-editor.org/rfc/rfc8332) `rsa-sha2-512`, then `rsa-sha2-256` if the first offer is rejected; SHA-1 `ssh-rsa` signatures are never offered. Its public key still starts with `ssh-rsa`, so existing authorized keys and fingerprints stay valid. The exact pinned NIOSSH source is vendored with a narrow authentication-algorithm patch; see [provenance](../Vendor/swift-nio-ssh/UPSTREAM.md). Ed25519 remains the only generated key type; RSA/ECDSA support imports existing OpenSSH files.
 
-The host's installed `ssh-keygen` generates temporary test keys at runtime. Tests cover RSA 2048/4096, each ECDSA curve, unencrypted import, encrypted import with 16 bcrypt rounds, AES-128-CTR, missing/wrong passphrases, unsupported bcrypt-32 and AES-CBC, malformed/public-only input, public-key/fingerprint parity with `ssh-keygen`, encrypted representation preservation, and foreground session clearing. Portable ECDSA regressions reject mismatched curves/points, non-canonical scalars, extra public data and damaged padding. RSA component corruption is also rejected. The isolated OpenSSH fixture authenticates every imported algorithm and reads a document, with SHA-1 RSA explicitly disabled. Set `REMOTEFILES_TEST_PUBKEY_ALGORITHMS=ssh-ed25519,rsa-sha2-256,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521` to exercise SHA-256 fallback. See `PREVIEW_STATUS.md` for actual execution results and SDK/device limitations.
+The host's installed `ssh-keygen` generates temporary test keys at runtime. Tests cover RSA 2048/4096, each ECDSA curve, unencrypted import, encrypted import with 1, 16, 31 and 32 bcrypt rounds and with the installed release's default, AES-128-CTR, missing/wrong passphrases, a cancelled unlock, unsupported round counts (0, 33 and far larger, refused by the app's check and by Citadel's parser alike) and AES-CBC, malformed/public-only input, public-key/fingerprint parity with `ssh-keygen`, encrypted representation preservation, and foreground session clearing. Portable ECDSA regressions reject mismatched curves/points, non-canonical scalars, extra public data and damaged padding. RSA component corruption is also rejected. The isolated OpenSSH fixture authenticates every imported algorithm and reads a document, with SHA-1 RSA explicitly disabled. Set `REMOTEFILES_TEST_PUBKEY_ALGORITHMS=ssh-ed25519,rsa-sha2-256,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521` to exercise SHA-256 fallback. See `PREVIEW_STATUS.md` for actual execution results and SDK/device limitations.
 
 The preview does not ask users to remove protection from existing keys or silently substitute account passwords. If an existing encrypted key is unsupported, generate a dedicated app identity and manually authorise its public key instead.
 

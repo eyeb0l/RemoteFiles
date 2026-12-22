@@ -635,7 +635,7 @@ enum OpenSSHIdentityParser {
         let kdf = try reader.string()
         let options = try reader.field()
         guard ["none", "aes128-ctr", "aes256-ctr"].contains(cipher) else {
-            throw IdentityError.unsupportedFormat("Supported encryption is AES-128-CTR or AES-256-CTR with bcrypt rounds below 32.")
+            throw IdentityError.unsupportedFormat("Supported encryption is AES-128-CTR or AES-256-CTR with 1 to 32 bcrypt rounds.")
         }
         let encrypted = cipher != "none"
         if encrypted {
@@ -643,8 +643,9 @@ enum OpenSSHIdentityParser {
             var kdfReader = SSHContainerReader(data: options)
             let salt = try kdfReader.field()
             let rounds = try kdfReader.integer()
-            guard !salt.isEmpty, kdfReader.remaining == 0, rounds > 0, rounds < 32 else {
-                throw IdentityError.unsupportedFormat("Citadel supports bcrypt round counts from 1 through 31. Re-encrypt a copy with ssh-keygen -p -a 16 -f <key>, or generate a dedicated app identity instead.")
+            // The same range as Citadel's parser. OpenSSH 10.6p2 encrypts with 32 rounds by default.
+            guard !salt.isEmpty, kdfReader.remaining == 0, (1...32).contains(rounds) else {
+                throw IdentityError.unsupportedFormat("Encrypted keys are supported with 1 to 32 bcrypt rounds. Re-encrypt a copy with ssh-keygen -p -a 16 -f <key>, or generate a dedicated app identity instead.")
             }
         } else {
             guard kdf == "none", options.isEmpty else { throw IdentityError.malformedKey }

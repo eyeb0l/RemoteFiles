@@ -453,10 +453,12 @@ extension OpenSSH.KDF {
             
             self = .none
         case .bcrypt:
+            // RemoteFiles: 1 to 32 rounds, where upstream took 0 to 31. OpenSSH 10.6p2 writes 32 by
+            // default; zero is an error to bcrypt_pbkdf and is refused here instead.
             guard
                 let salt = options.readSSHBuffer(),
                 let rounds: UInt32 = options.readInteger(),
-                rounds < 32
+                (1...32).contains(rounds)
             else {
                 throw InvalidOpenSSHKey.invalidOrUnsupportedBCryptConfig
             }

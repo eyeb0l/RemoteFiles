@@ -224,6 +224,49 @@ final class CompositeIdentityOpenSSHTests: XCTestCase {
             + "accepted \(Self.accepted(try Self.text(server.logURL))[0].redactingFingerprints)")
     }
 
+    /// The composite key this release encrypted with no round count given, so with its default of 32, unlocks
+    /// and signs in; the fixture's 33-round key is refused before a passphrase could matter.
+    func testACompositeIdentityEncryptedWithTheReleasesDefaultRoundsUnlocksAndSignsIn() async throws {
+        let suite = try Suite(), stores = try Stores(suite: suite)
+        let server = try await startLimitedSSHD(sessions: 10, options: Self.compositeOnly(suite) + ["LogLevel=DEBUG1"])
+        let file = "composite-encrypted", passphrase = "fixture-passphrase"
+        let header = try EncryptedContainer.header(of: try suite.text(file))
+        XCTAssertEqual(header.cipher, "aes256-ctr"); XCTAssertEqual(header.kdf, "bcrypt")
+        XCTAssertEqual(header.rounds, 32, "OpenSSH 10.6p2's default")
+        do { _ = try await stores.importIdentity(file, passphrase: "not-the-passphrase"); XCTFail("A wrong passphrase must not import") }
+        catch { XCTAssertEqual(error as? IdentityError, .decryptionFailed) }
+        XCTAssertTrue(stores.secrets.isEmpty)
+        let identity = try await stores.importIdentity(file, passphrase: passphrase)
+        XCTAssertTrue(identity.requiresPassphrase)
+        XCTAssertEqual(identity.publicKey, try suite.publicLine(file))
+        XCTAssertEqual(identity.fingerprint, try suite.fingerprint(file))
+        let exported = try await stores.identities.exportOpenSSH(identity)
+        XCTAssertTrue(exported == Data(try suite.text(file).utf8), "The stored original is the encrypted file, byte for byte")
+        await stores.identities.clearSession()
+
+        let profile = try await stores.profile(identity: identity, port: server.port)
+        try await stores.pin(port: server.port)
+        let service = stores.service()
+        addTeardownBlock { await service.disconnect() }
+        do {
+            _ = try await service.readFile(profile: profile, path: suite.files + "/report.md", limit: 4096)
+            XCTFail("A locked identity must be asked for")
+        } catch let error as ConnectionIdentityUnlockRequired { XCTAssertEqual(error.identity.id, identity.id) }
+        XCTAssertEqual(Self.clients(try Self.text(server.logURL)), 0, "The passphrase is asked for before any socket opens")
+        _ = try await stores.identities.unlock(identity, passphrase: passphrase)
+        let bytes = try await service.readFile(profile: profile, path: suite.files + "/report.md", limit: 4096)
+        XCTAssertEqual(bytes, Self.report)
+        XCTAssertEqual(Self.accepted(try Self.text(server.logURL)), ["\(suite.username) MLDSA44-ED25519 \(identity.fingerprint)"])
+
+        XCTAssertEqual(try EncryptedContainer.header(of: try suite.text("unsupported")).rounds, 33)
+        for refused in [passphrase, nil] {
+            do { _ = try await stores.importIdentity("unsupported", passphrase: refused); XCTFail("33 rounds must be refused") }
+            catch { guard case IdentityError.unsupportedFormat = error else { return XCTFail("33 rounds: \(error)") } }
+        }
+        Self.record("passphrase (default, \(header.rounds ?? 0) rounds): accepted \(Self.accepted(try Self.text(server.logURL))[0].redactingFingerprints); "
+            + "33-round key refused")
+    }
+
     // MARK: Refusals
 
     /// A server that leaves the composite algorithm out refuses the login, and the app sends it nothing else:
@@ -671,7 +714,7 @@ private struct Suite {
         guard (version.error + version.output).hasPrefix("OpenSSH_10.6p2,") else {
             throw MissingPrerequisite("\(OpenSSHTools.sshd) reports \(version.error + version.output)")
         }
-        for name in ["composite-plain", "composite-plain.pub", "composite-rounds-16", "composite-jump", "composite-unauthorised", "composite_authorized_keys",
+        for name in ["composite-plain", "composite-plain.pub", "composite-rounds-16", "composite-encrypted", "unsupported", "composite-jump", "composite-unauthorised", "composite_authorized_keys",
                      "host-pinned.pub", "jump-host-pinned.pub", "jump_config"] {
             guard FileManager.default.fileExists(atPath: path(name)) else { throw MissingPrerequisite("the fixture has no \(name).") }
         }

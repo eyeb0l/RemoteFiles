@@ -357,7 +357,7 @@ final class IdentityTests: XCTestCase {
             XCTAssertEqual(metadata.fingerprint, fingerprint)
             _ = try await store.unlock(metadata)
         }
-        // Recent ssh-keygen defaults to 32 rounds, the unsupported case tested below.
+        // Sixteen rounds whatever this ssh-keygen's default; BcryptRoundLimitTests covers the defaults and the limits.
         try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "16"]) { text, publicKey, fingerprint in
             let secrets = MemorySecrets()
             let store = IdentityStore(secretStore: secrets)
@@ -391,6 +391,10 @@ final class IdentityTests: XCTestCase {
             XCTAssertTrue(result.encrypted)
         }
         try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "32"]) { text, _, _ in
+            let result = try OpenSSHIdentityParser.parse(text, passphrase: "fixture-only-passphrase")
+            XCTAssertTrue(result.encrypted, "32 rounds, OpenSSH 10.6p2's default, is supported")
+        }
+        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "33"]) { text, _, _ in
             XCTAssertThrowsError(try OpenSSHIdentityParser.parse(text, passphrase: "fixture-only-passphrase")) {
                 guard case IdentityError.unsupportedFormat = $0 else { return XCTFail("Expected unsupported bcrypt configuration") }
             }

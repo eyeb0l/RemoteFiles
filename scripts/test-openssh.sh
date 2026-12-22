@@ -116,7 +116,8 @@ fi
 "$keygen" -q -t ed25519 -N '' -f "$fixture/jump-key"
 "$keygen" -q -t ed25519 -N '' -f "$fixture/plain"
 "$keygen" -q -t ed25519 -N 'fixture-passphrase' -f "$fixture/encrypted"
-"$keygen" -q -t ed25519 -a 32 -N 'fixture-passphrase' -f "$fixture/unsupported"
+# One round more than the app accepts; `encrypted` above has whatever this ssh-keygen writes by default.
+"$keygen" -q -t ed25519 -a 33 -N 'fixture-passphrase' -f "$fixture/unsupported"
 cat "$fixture/plain.pub" "$fixture/encrypted.pub" > "$fixture/authorized_keys"
 # Runtime-only identities exercise every imported algorithm without checking private fixtures in.
 for spec in rsa:2048 ecdsa:256 ecdsa:384 ecdsa:521; do

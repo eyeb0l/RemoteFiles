@@ -173,7 +173,8 @@ Verified against this OpenSSH server:
 | Malformed input | Specific malformed-key error |
 
 The supported parser policy is single-key OpenSSH Ed25519, RSA (2048–8192 bits) and ECDSA
-(P-256/P-384/P-521), with no encryption or AES-128/256-CTR and bcrypt rounds 1–31.
+(P-256/P-384/P-521), with no encryption or AES-128/256-CTR and bcrypt rounds 1–31 (1–32 since
+December 2026, so the `bcrypt rounds 32` row above records the policy at the time of the spike).
 The table distinguishes tested values from that permitted range; every round count and RSA
 size was not tested. PEM/PKCS#8 and hardware security keys remain unsupported. The app never
 recommends removing protection from an existing key. See [key support](KEY_SUPPORT.md).

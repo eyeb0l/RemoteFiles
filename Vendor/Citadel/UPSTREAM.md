@@ -139,6 +139,14 @@ It also refuses a cipher named without a key derivation, which had AES read its 
 from empty arrays, and an empty passphrase, whose bytes were force-unwrapped as a pointer that empty data need not have. The
 app's own container check already rejects both before the parser sees them.
 
+`OpenSSH.KDF` accepts 1 to 32 bcrypt rounds where upstream accepts 0 to 31. OpenSSH 10.6 encrypts a
+new key with 32 rounds by default, and upstream's bound, a limit on work rather than on what
+`bcrypt-kdf.c` can compute, refused it. That file, Citadel's copy of OpenBSD's `bcrypt_pbkdf`, takes any
+count of one or more and repeats its inner loop that many times, so 32 needs no change to it. Zero rounds,
+which it answers with an error and random output, are now refused by the parser before it is called.
+The app's container check applies the same 1 to 32. `BcryptRoundLimitTests` covers 0, 1, 31, 32, 33 and
+far larger counts against both layers, both AES-CTR modes, and files `ssh-keygen` wrote with its default.
+
 `SSHAuthenticationMethod.rsaSHA2` offers SHA-512 then SHA-256, never SHA-1.
 Citadel's pre-existing legacy RSA implementation is not used for identity signing.
 Its manifest now uses the local, pinned `../swift-nio-ssh` source because RSA SHA-2
