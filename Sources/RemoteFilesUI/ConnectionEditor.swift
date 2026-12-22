@@ -142,7 +142,7 @@ struct ConnectionEditor: View {
                 }
                 if showHints { hint(problems[.identity]) }
                 NavigationLink("Generate or Import Key", destination: KeyManagerView(model: model))
-                if !useJumpHost {
+                if !useJumpHost, model.metadata.identities.first(where: { $0.id == identityID })?.supportsPublicKeyInstallation != false {
                     Toggle("Install Public Key When Saving", isOn: $installWhenSaving)
                     if installWhenSaving {
                         Text("You’ll enter the account’s password once to add the key to the server. The connection is saved after that.")
@@ -217,7 +217,8 @@ struct ConnectionEditor: View {
                 Button("Save") {
                     guard let value = connection, valid else { return }
                     if installWhenSaving && !useJumpHost,
-                       let identity = model.metadata.identities.first(where: { $0.id == value.identityID }) {
+                       let identity = model.metadata.identities.first(where: { $0.id == value.identityID }),
+                       identity.supportsPublicKeyInstallation {
                         installation = ConnectionKeySetup(profile: value, identity: identity)
                     } else {
                         save(value)

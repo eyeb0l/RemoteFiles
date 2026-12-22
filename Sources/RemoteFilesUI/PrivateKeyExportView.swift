@@ -42,7 +42,7 @@ struct PrivateKeyExportView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { clear(); dismiss() } } }
         .fileExporter(isPresented: $exporting, document: document, contentType: .data,
-                      defaultFilename: "id_" + (identity.algorithm == "ssh-ed25519" ? "ed25519" : identity.algorithm == "ssh-rsa" ? "rsa" : "ecdsa")) { result in
+                      defaultFilename: identity.exportFilename) { result in
             document = nil
             confirmed = false
             switch result {

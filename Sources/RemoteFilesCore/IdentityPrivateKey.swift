@@ -12,6 +12,8 @@ public enum IdentityPrivateKey: Sendable {
     case p521(P521.Signing.PrivateKey)
     /// Held in the Secure Enclave, which signs; the private key never leaves it.
     case secureEnclaveP256(SecureEnclave.P256.Signing.PrivateKey)
+    /// OpenSSH 10.6 `ssh-mldsa44-ed25519`. Import-only and not offered in the app: see `CompositeIdentityPolicy`.
+    case mldsa44Ed25519(MLDSA44Ed25519PrivateKey)
 
     public var nioPrivateKey: NIOSSHPrivateKey {
         switch self {
@@ -21,11 +23,22 @@ public enum IdentityPrivateKey: Sendable {
         case .p384(let key): return .init(p384Key: key)
         case .p521(let key): return .init(p521Key: key)
         case .secureEnclaveP256(let key): return .init(secureEnclaveP256Key: key)
+        // A custom NIOSSH key, used directly. It is never registered with `NIOSSHAlgorithms`: that list
+        // also feeds the host-key algorithms the client proposes, which a user identity must not change.
+        case .mldsa44Ed25519(let key): return .init(custom: key)
         }
+    }
+
+    /// Whether `rawRepresentation` can stand in for this key in a second protected store, as a Face ID
+    /// copy does. A composite identity is unlocked only from its imported original.
+    var hasStorableRepresentation: Bool {
+        if case .mldsa44Ed25519 = self { return false }
+        return true
     }
 
     /// This representation belongs only in a protected secret store, never in metadata or logs. For a
     /// Secure Enclave key it is the device-bound handle, which `init(algorithm:bytes:)` does not accept.
+    /// A composite identity has none and gives no bytes: check `hasStorableRepresentation` first.
     public var rawRepresentation: Data {
         switch self {
         case .ed25519(let key): return key.rawRepresentation
@@ -34,6 +47,7 @@ public enum IdentityPrivateKey: Sendable {
         case .p384(let key): return key.rawRepresentation
         case .p521(let key): return key.rawRepresentation
         case .secureEnclaveP256(let key): return key.dataRepresentation
+        case .mldsa44Ed25519: return Data()
         }
     }
 
@@ -55,7 +69,9 @@ public enum IdentityPrivateKey: Sendable {
         case .p256(let key): return .p256(username: username, privateKey: key)
         case .p384(let key): return .p384(username: username, privateKey: key)
         case .p521(let key): return .p521(username: username, privateKey: key)
-        case .secureEnclaveP256: return .privateKey(username: username, privateKey: nioPrivateKey)
+        // One offer of this exact key under its own algorithm name. A refusal ends authentication:
+        // neither component, another key nor a password is offered in its place.
+        case .secureEnclaveP256, .mldsa44Ed25519: return .privateKey(username: username, privateKey: nioPrivateKey)
         }
     }
 }
@@ -74,6 +90,24 @@ public extension IdentityMetadata {
         return requiresPassphrase ? "Passphrase protected" : "Device Keychain"
     }
 
+    /// Whether an unlocked copy can be kept behind Face ID or Touch ID.
+    var supportsBiometricUnlock: Bool {
+        requiresPassphrase && !isHardwareBacked && algorithm != CompositeIdentityPolicy.algorithm
+    }
+
+    /// Whether the app can add this public key to a server account itself. It cannot for a composite key.
+    var supportsPublicKeyInstallation: Bool { algorithm != CompositeIdentityPolicy.algorithm }
+
+    /// OpenSSH's own default file name for this kind of key.
+    var exportFilename: String {
+        switch algorithm {
+        case "ssh-ed25519": return "id_ed25519"
+        case "ssh-rsa": return "id_rsa"
+        case CompositeIdentityPolicy.algorithm: return "id_mldsa44_ed25519"
+        default: return "id_ecdsa"
+        }
+    }
+
     var algorithmName: String {
         switch algorithm {
         case "ssh-ed25519": return "Ed25519"
@@ -81,7 +115,23 @@ public extension IdentityMetadata {
         case "ecdsa-sha2-nistp256": return "ECDSA P-256"
         case "ecdsa-sha2-nistp384": return "ECDSA P-384"
         case "ecdsa-sha2-nistp521": return "ECDSA P-521"
+        case CompositeIdentityPolicy.algorithm: return "ML-DSA-44 + Ed25519"
         default: return algorithm
         }
     }
+}
+
+/// The hybrid post-quantum `ssh-mldsa44-ed25519` user identity of OpenSSH 10.6
+/// (draft-ietf-sshm-composite-sigs-01). A prototype pending security review: the code is built and
+/// linked, but no identity store the app creates accepts such a key. See `docs/KEY_SUPPORT.md`.
+enum CompositeIdentityPolicy {
+    static let algorithm = "ssh-mldsa44-ed25519"
+    /// OpenSSH 10.4 and 10.5 wrote an experimental key under this name. It is a different key type to
+    /// a server and is never read as, or relabelled to, the current one.
+    static let supersededAlgorithm = "ssh-mldsa44-ed25519@openssh.com"
+    static let supersededMessage = "This ML-DSA-44 + Ed25519 key was made by OpenSSH 10.4 or 10.5, whose experimental "
+        + "format OpenSSH 10.6 replaced. Generate a new key with OpenSSH 10.6 or later (ssh-keygen -t mldsa44-ed25519) "
+        + "and authorise its public key instead."
+    static let disabledMessage = "ML-DSA-44 + Ed25519 keys are not supported in this version. "
+        + "Use an Ed25519, RSA or ECDSA key, or generate a dedicated app identity."
 }

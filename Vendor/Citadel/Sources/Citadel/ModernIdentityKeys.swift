@@ -187,3 +187,172 @@ extension P521.Signing.PrivateKey: OpenSSHPrivateKey {
     func write(to buffer: inout ByteBuffer) -> Int { 0 }
     public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey).privateKey }
 }
+
+// MARK: - ssh-mldsa44-ed25519
+
+/// The composite signature scheme of draft-ietf-sshm-composite-sigs-01 section 4, as OpenSSH 10.6
+/// implements it (`ssh-mldsa-eddsa.c`). Both component signatures cover the same message
+/// representative, and a signature is valid only if both verify.
+enum MLDSA44Ed25519 {
+    static let algorithmName = "ssh-mldsa44-ed25519"
+    static let prefix = Array("CompositeAlgorithmSignatures2025".utf8)
+    /// Part of the message representative, and also the ML-DSA context string.
+    static let label = Array("COMPSIG-MLDSA44-Ed25519-SHA512".utf8)
+    static let ed25519KeyByteCount = 32
+    static let ed25519SignatureByteCount = 64
+    static let publicKeyByteCount = MLDSA44.publicKeyByteCount + ed25519KeyByteCount
+    static let seedsByteCount = MLDSA44.seedByteCount + ed25519KeyByteCount
+    static let signatureByteCount = MLDSA44.signatureByteCount + ed25519SignatureByteCount
+
+    /// M' = Prefix || Label || len(ctx) || ctx || SHA-512(M). SSH always uses the empty context;
+    /// the parameter exists so the scheme can be checked against RFC 10073's vectors.
+    static func messageRepresentative<Message: DataProtocol>(for message: Message, context: [UInt8] = []) throws -> [UInt8] {
+        guard context.count <= 255 else { throw MLDSA44.Failure.invalidContext }
+        return prefix + label + [UInt8(context.count)] + context + Array(SHA512.hash(data: message))
+    }
+}
+
+/// Import-only: an OpenSSH `ssh-mldsa44-ed25519` user identity. The private half is the two
+/// 32-byte seeds OpenSSH stores; nothing here writes them out again.
+public struct MLDSA44Ed25519PrivateKey: NIOSSHPrivateKeyProtocol, Sendable {
+    public static let keyPrefix = MLDSA44Ed25519.algorithmName
+    let mldsa: MLDSA44.PrivateKey
+    let ed25519: Curve25519.Signing.PrivateKey
+    let compositePublicKey: MLDSA44Ed25519PublicKey
+
+    public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws {
+        let parsed = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey)
+        // The container's outer public key must be the one both seeds derive.
+        guard parsed.publicKey == parsed.privateKey.compositePublicKey else { throw InvalidOpenSSHKey.invalidPublicKeyInPrivateKey }
+        self = parsed.privateKey
+    }
+
+    /// `seeds` is the ML-DSA-44 seed followed by the Ed25519 seed. Both public keys are derived here.
+    init(seeds: UnsafeRawBufferPointer) throws {
+        guard seeds.count == MLDSA44Ed25519.seedsByteCount else { throw InvalidOpenSSHKey.invalidLayout }
+        mldsa = try MLDSA44.PrivateKey(seed: UnsafeRawBufferPointer(rebasing: seeds[..<MLDSA44.seedByteCount]))
+        ed25519 = try Curve25519.Signing.PrivateKey(
+            rawRepresentation: UnsafeRawBufferPointer(rebasing: seeds[MLDSA44.seedByteCount...]))
+        compositePublicKey = MLDSA44Ed25519PublicKey(mldsa: mldsa.publicKey, ed25519: ed25519.publicKey.rawRepresentation)
+    }
+
+    public var publicKey: NIOSSHPublicKeyProtocol { compositePublicKey }
+
+    public func signature<D: DataProtocol>(for data: D) throws -> NIOSSHSignatureProtocol {
+        try signature(for: data, context: [])
+    }
+
+    func signature<D: DataProtocol>(for data: D, context: [UInt8]) throws -> MLDSA44Ed25519Signature {
+        let representative = try MLDSA44Ed25519.messageRepresentative(for: data, context: context)
+        var signature = try representative.withUnsafeBytes { message in
+            try MLDSA44Ed25519.label.withUnsafeBytes { label in try mldsa.signature(for: message, context: label) }
+        }
+        signature.append(try ed25519.signature(for: representative))
+        return try MLDSA44Ed25519Signature(rawRepresentation: signature)
+    }
+}
+
+public struct MLDSA44Ed25519PublicKey: NIOSSHPublicKeyProtocol, Sendable, Hashable {
+    public static let publicKeyPrefix = MLDSA44Ed25519.algorithmName
+    let mldsa: MLDSA44.PublicKey
+    let ed25519: Data
+
+    init(mldsa: MLDSA44.PublicKey, ed25519: Data) { self.mldsa = mldsa; self.ed25519 = ed25519 }
+
+    /// The 1,344-byte composite key: the ML-DSA-44 public key, then the Ed25519 public key.
+    public init(rawRepresentation: Data) throws {
+        guard rawRepresentation.count == MLDSA44Ed25519.publicKeyByteCount else { throw InvalidOpenSSHKey.invalidLayout }
+        let split = rawRepresentation.startIndex + MLDSA44.publicKeyByteCount
+        mldsa = try MLDSA44.PublicKey(rawRepresentation: rawRepresentation[..<split])
+        ed25519 = Data(rawRepresentation[split...])
+        _ = try Curve25519.Signing.PublicKey(rawRepresentation: ed25519)
+    }
+
+    /// The whole SSH public-key blob, as base64 in a `.pub` file: the name, one string, and nothing after.
+    public init(sshWireRepresentation: Data) throws {
+        var buffer = ByteBuffer(data: sshWireRepresentation)
+        guard buffer.readSSHString() == Self.publicKeyPrefix else { throw InvalidOpenSSHKey.invalidPublicKeyPrefix }
+        self = try Self.read(from: &buffer)
+        guard buffer.readableBytes == 0 else { throw InvalidOpenSSHKey.invalidLayout }
+    }
+
+    public var rawRepresentation: Data { mldsa.rawRepresentation + ed25519 }
+    public func write(to buffer: inout ByteBuffer) -> Int { buffer.writeSSHString(rawRepresentation) }
+    public static func read(from buffer: inout ByteBuffer) throws -> Self {
+        guard let bytes = buffer.readSSHBuffer(), bytes.readableBytes == MLDSA44Ed25519.publicKeyByteCount else {
+            throw InvalidOpenSSHKey.invalidLayout
+        }
+        return try Self(rawRepresentation: Data(bytes.readableBytesView))
+    }
+
+    public func isValidSignature<D: DataProtocol>(_ signature: NIOSSHSignatureProtocol, for data: D) -> Bool {
+        guard let signature = signature as? MLDSA44Ed25519Signature else { return false }
+        return isValidSignature(signature, for: data, context: [])
+    }
+
+    /// Both halves must verify over the same message representative.
+    func isValidSignature<D: DataProtocol>(_ signature: MLDSA44Ed25519Signature, for data: D, context: [UInt8]) -> Bool {
+        let bytes = signature.rawRepresentation
+        guard bytes.count == MLDSA44Ed25519.signatureByteCount,
+              let representative = try? MLDSA44Ed25519.messageRepresentative(for: data, context: context),
+              let ed25519Key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519) else { return false }
+        let split = bytes.startIndex + MLDSA44.signatureByteCount
+        let mldsaValid = bytes[..<split].withUnsafeBytes { mldsaSignature in
+            representative.withUnsafeBytes { message in
+                MLDSA44Ed25519.label.withUnsafeBytes { label in
+                    mldsa.isValidSignature(mldsaSignature, for: message, context: label)
+                }
+            }
+        }
+        let ed25519Valid = ed25519Key.isValidSignature(bytes[split...], for: representative)
+        return mldsaValid && ed25519Valid
+    }
+}
+
+public struct MLDSA44Ed25519Signature: NIOSSHSignatureProtocol, Sendable {
+    public static let signaturePrefix = MLDSA44Ed25519.algorithmName
+    /// 2,484 bytes: the ML-DSA-44 signature, then the Ed25519 signature.
+    public let rawRepresentation: Data
+
+    public init(rawRepresentation: Data) throws {
+        guard rawRepresentation.count == MLDSA44Ed25519.signatureByteCount else { throw InvalidOpenSSHKey.invalidLayout }
+        self.rawRepresentation = rawRepresentation
+    }
+
+    /// The whole SSH signature blob: the name, one string, and nothing after.
+    public init(sshWireRepresentation: Data) throws {
+        var buffer = ByteBuffer(data: sshWireRepresentation)
+        guard buffer.readSSHString() == Self.signaturePrefix else { throw InvalidOpenSSHKey.invalidLayout }
+        self = try Self.read(from: &buffer)
+        guard buffer.readableBytes == 0 else { throw InvalidOpenSSHKey.invalidLayout }
+    }
+
+    public func write(to buffer: inout ByteBuffer) -> Int { buffer.writeSSHString(rawRepresentation) }
+    public static func read(from buffer: inout ByteBuffer) throws -> Self {
+        guard let bytes = buffer.readSSHBuffer(), bytes.readableBytes == MLDSA44Ed25519.signatureByteCount else {
+            throw InvalidOpenSSHKey.invalidLayout
+        }
+        return try Self(rawRepresentation: Data(bytes.readableBytesView))
+    }
+}
+
+extension MLDSA44Ed25519PublicKey: ByteBufferConvertible {
+    static func read(consuming buffer: inout ByteBuffer) throws -> Self { try read(from: &buffer) }
+}
+extension MLDSA44Ed25519PrivateKey: OpenSSHPrivateKey {
+    typealias PublicKey = MLDSA44Ed25519PublicKey
+    static var publicKeyPrefix: String { MLDSA44Ed25519.algorithmName }
+    static var privateKeyPrefix: String { MLDSA44Ed25519.algorithmName }
+    static var keyType: OpenSSH.KeyType { .mldsa44Ed25519 }
+    /// The private record repeats the public key, then holds one string with both seeds.
+    static func read(consuming buffer: inout ByteBuffer) throws -> Self {
+        let repeated = try MLDSA44Ed25519PublicKey.read(from: &buffer)
+        guard let seeds = buffer.readSSHBuffer(), seeds.readableBytes == MLDSA44Ed25519.seedsByteCount else {
+            throw InvalidOpenSSHKey.invalidLayout
+        }
+        let key = try seeds.withUnsafeReadableBytes { try Self(seeds: $0) }
+        guard key.compositePublicKey == repeated else { throw InvalidOpenSSHKey.invalidPublicKeyInPrivateKey }
+        return key
+    }
+    func write(to buffer: inout ByteBuffer) -> Int { 0 } // Import-only.
+}

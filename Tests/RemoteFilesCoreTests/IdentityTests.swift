@@ -495,7 +495,7 @@ final class IdentityTests: XCTestCase {
 
     private func runSSHKeygen(_ arguments: [String]) throws -> String {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+        process.executableURL = URL(fileURLWithPath: OpenSSHTools.keygen)
         process.arguments = arguments
         let output = Pipe()
         process.standardOutput = output

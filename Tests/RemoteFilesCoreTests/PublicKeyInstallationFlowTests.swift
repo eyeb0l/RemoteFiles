@@ -72,6 +72,34 @@ private actor ControlledKeyInstaller: PublicKeyInstalling {
         XCTAssertEqual(savedConnections, 1)
     }
 
+    /// A composite identity stops at review, so no installer, this spy or the real one, is asked to write it.
+    /// An ordinary key from the same screen still reaches the installer, with the requirement it was given.
+    func testACompositeIdentityStopsAtReviewAndNeverReachesTheInstaller() async throws {
+        let installer = ControlledKeyInstaller(); let flow = PublicKeyInstallationFlow(installer: installer)
+        let composite = IdentityMetadata(name: "Composite", algorithm: CompositeIdentityFixture.algorithm,
+                                         publicKey: CompositeIdentityFixture().publicLine, fingerprint: "SHA256:fixture",
+                                         requiresPassphrase: false, keychainReference: "never-read")
+        XCTAssertFalse(composite.supportsPublicKeyInstallation)
+        flow.prepare(host: "fixture.invalid", port: 22, username: "fixture", identity: composite, requiresPostQuantumKeyExchange: true)
+        XCTAssertNil(flow.review)
+        XCTAssertEqual(flow.message, PublicKeyInstallationError.invalidPublicKey.localizedDescription)
+        flow.confirm(password: "fixture password")
+        XCTAssertFalse(flow.isWorking)
+        await Task.yield()
+        let refused = await installer.requests
+        XCTAssertTrue(refused.isEmpty)
+
+        let ordinary = try identity()
+        XCTAssertTrue(ordinary.supportsPublicKeyInstallation)
+        flow.prepare(host: "fixture.invalid", port: 22, username: "fixture", identity: ordinary, requiresPostQuantumKeyExchange: true)
+        flow.confirm(password: "fixture password")
+        try await wait { await installer.waiting(1) }
+        let sent = await installer.requests
+        XCTAssertEqual(sent.map(\.requiresPostQuantumKeyExchange), [true])
+        XCTAssertEqual(sent.first?.publicKey, ordinary.publicKey)
+        await installer.finish(1, result: .success(.alreadyInstalled))
+    }
+
     private func identity() throws -> IdentityMetadata {
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 7, count: 32))
         return .init(name: "Fixture public identity", publicKey: String(openSSHPublicKey: NIOSSHPrivateKey(ed25519Key: key).publicKey),

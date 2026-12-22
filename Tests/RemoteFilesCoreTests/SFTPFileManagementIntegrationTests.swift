@@ -100,7 +100,7 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
     /// three descriptors. A wide deletion asks for far more at once and is refused most of them; every
     /// folder is still emptied, and nothing is reported as failed.
     func testAServerThatRunsOutOfHandlesStillHasEveryFolderEmptied() async throws {
-        let program = "/usr/libexec/sftp-server"
+        let program = OpenSSHTools.sftpServer
         guard files.isExecutableFile(atPath: program) else { throw XCTSkip("No sftp-server to start with a limit") }
         let fixture = try ManagementFixture()
         for handles in [1, 3, 9] {

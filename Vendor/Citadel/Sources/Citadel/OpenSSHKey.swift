@@ -294,6 +294,9 @@ enum OpenSSH {
         case ecdsaP256 = "ecdsa-sha2-nistp256"
         case ecdsaP384 = "ecdsa-sha2-nistp384"
         case ecdsaP521 = "ecdsa-sha2-nistp521"
+        // RemoteFiles: OpenSSH 10.6's name. The 10.4/10.5 "@openssh.com" name is a different,
+        // unsupported key type and is deliberately not an alias.
+        case mldsa44Ed25519 = "ssh-mldsa44-ed25519"
     }
     
     struct PrivateKey<SSHKey: OpenSSHPrivateKey> {
@@ -366,6 +369,8 @@ extension OpenSSH.PrivateKey {
         guard var privateKeyBuffer = buffer.readSSHBuffer() else {
             throw InvalidOpenSSHKey.missingPrivateKeyBuffer
         }
+        // RemoteFiles: the private section is the container's last field.
+        guard buffer.readableBytes == 0 else { throw InvalidOpenSSHKey.invalidLayout }
         
         try kdf.withKeyAndIV(
             cipher: cipher,

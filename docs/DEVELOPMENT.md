@@ -95,6 +95,24 @@ Use the signed simulator test command for the actual Keychain tests: an unsigned
 
 The OpenSSH fixture binds loopback port 22222 (override `REMOTEFILES_TEST_PORT`) and starts a separate bastion on the next port (override `REMOTEFILES_TEST_JUMP_PORT`). Reserve both ports. Each server authorises only its own generated test keys in a temporary file, uses its own host keys/config, disables passwords/PAM, and cleans up on exit. It does not edit the Mac’s SSH configuration or existing keys. It runs under the current account, so tests intentionally touch only its generated fixture directory. Starting this fixture requires permission to run local loopback networking in restricted environments.
 
+### Matched OpenSSH suite
+
+The fixture above uses the system's OpenSSH. Tests of the disabled [composite identity prototype](KEY_SUPPORT.md#composite-post-quantum-identity-prototype) need one exact release for every OpenSSH program, so they have their own opt-in mode:
+
+```sh
+scripts/build-openssh-suite.sh 10.6p2   # once: builds into .build/openssh-suite/10.6p2, installs nothing system-wide
+REMOTEFILES_OPENSSH_SUITE=10.6p2 scripts/test-openssh.sh \
+  swift test --disable-sandbox --filter CompositeIdentityOpenSSHTests
+```
+
+- **The build** downloads the release tarball, or takes `REMOTEFILES_OPENSSH_TARBALL`, and refuses one whose SHA-256 is not the pinned value. It links Homebrew's `openssl@3` and writes what it built to `PROVENANCE` beside the programs.
+- **The run** starts `ssh-keygen`, `sshd` and `sftp-server` from that build only, and stops with exit status 2 if any is missing or reports another version; it never falls back to the system's. It then re-runs itself, and so the given command, under `sandbox-exec` with no network beyond loopback and no name lookups, checks that egress is refused, gives OpenSSH an empty home, unsets the agent variables and takes two free private ports. SwiftPM cannot start its own sandbox inside that one, hence `--disable-sandbox`.
+- **Keys** are generated for the run and deleted with it, composite ones included. Tests pin the host keys from `host-pinned.pub` and `jump-host-pinned.pub`, which are derived from the private halves rather than taken from a listener.
+- **`REMOTEFILES_TEST_USER_AUTH`** sets what the launcher's own destination listener accepts: `conventional` (the default, the usual allowlist), `upstream-defaults` (no `PubkeyAcceptedAlgorithms` line) or `composite-only`. The bastion always keeps the conventional allowlist and its own Ed25519 key. Most tests start their own servers with the policy they name, so one run covers all three; the setting matters to `testTheLaunchersOwnListenerFollowsItsRecordedPolicy`.
+- **Evidence:** the versions, `sshd -T` policy for the fixture's user and the bound ports are printed with an `[openssh-suite]` prefix and copied to `REMOTEFILES_OPENSSH_EVIDENCE` if set; `REMOTEFILES_SSHD_LOG` keeps the server logs as before. Tests print one `[composite-evidence]` line each, with fingerprints shortened.
+
+Without `REMOTEFILES_OPENSSH_SUITE` those tests are skipped, which is not a pass. Tests that start their own `sshd`, `ssh-keygen` or `sftp-server` take the suite's when it is set and the system's otherwise.
+
 ### Latency benchmark
 
 Loopback has almost no latency, so it hides round-trip costs. `scripts/benchmark-latency.sh` starts the same isolated fixture and puts `scripts/latency_proxy.py`, a loopback TCP proxy that delays each direction by half the RTT, in front of it. It then times cold connect, listings, a symlink lookup, small and large reads, an unchanged reopen, a 3 MiB download, and [saving an edit, renaming, moving and deleting](FILE_MANAGEMENT.md#how-fast). Arguments are RTT in milliseconds (default 40), per-direction Mbit/s (default 0, unlimited) and runs (default 5); each `BENCH` line reports the median and fastest run.

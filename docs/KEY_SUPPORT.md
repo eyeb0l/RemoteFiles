@@ -14,6 +14,8 @@ The implementation extends [Citadel's pinned OpenSSH parser](https://github.com/
 | bcrypt rounds 32 or greater | Rejected with an unsupported-configuration message |
 | AES-CBC, other encryption/KDF formats | Rejected |
 | RSA below 2048 or above 8192 bits, DSA, security-key identities, PEM/PKCS#8, multiple keys | Rejected |
+| OpenSSH `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519, OpenSSH 10.6) | Rejected with a message that these keys aren't supported in this build. A [prototype](#composite-post-quantum-identity-prototype) exists behind a switch only tests can reach |
+| OpenSSH `ssh-mldsa44-ed25519@openssh.com` (OpenSSH 10.4 and 10.5) | Rejected with a message to generate the key again with OpenSSH 10.6 or later; never relabelled |
 | Public key only | Explicitly identified; cannot authenticate without its private identity |
 
 RSA authentication uses [RFC 8332](https://www.rfc-editor.org/rfc/rfc8332) `rsa-sha2-512`, then `rsa-sha2-256` if the first offer is rejected; SHA-1 `ssh-rsa` signatures are never offered. Its public key still starts with `ssh-rsa`, so existing authorized keys and fingerprints stay valid. The exact pinned NIOSSH source is vendored with a narrow authentication-algorithm patch; see [provenance](../Vendor/swift-nio-ssh/UPSTREAM.md). Ed25519 remains the only generated key type; RSA/ECDSA support imports existing OpenSSH files.
@@ -107,6 +109,24 @@ This covers keys held by the device itself. Security keys such as a YubiKey (`sk
 The [Secure Enclave acceptance](../Tests/SecureEnclaveAcceptance/README.md) suite uses the real Secure Enclave. It signs in to the isolated OpenSSH fixture with a new key, checks that sshd accepted that key, and checks that export is refused. It then opens the key again from a new store and deletes it. A second test verifies signatures after a person confirms and observes the system prompt. Both passed on a Mac mini on 1 December 2026. The same night, on an iPhone 17 Pro, a Secure Enclave key generated in the app signed in to OpenSSH 10.2. Face ID was asked once per foreground session, as described above.
 
 The [2 December M5 iPad Pro hardware result](SECURE_ENCLAVE_IPAD_ACCEPTANCE.md#2-december-2026-hardware-result) covers Keychain persistence, per-window confirmation, backgrounding, export refusal and replacement after revocation. The [3 December retest](SECURE_ENCLAVE_IPAD_ACCEPTANCE.md#3-december-2026-cancellation-retest) verified that one dismissal ends the attempt and **Try Again** starts a fresh confirmation.
+
+## Composite post-quantum identity (prototype)
+
+OpenSSH 10.6 added a user key that is two keys used together: `ssh-mldsa44-ed25519`, an ML-DSA-44 key ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)) and an Ed25519 key. A signature is valid only if both halves are, so forging one needs both schemes broken. The [key exchange](#key-exchange) already protects a recorded session against a future quantum computer; this would protect the sign-in itself.
+
+RemoteFiles has a private prototype that imports one such key and signs in with it. **It is switched off in every build of the app, Release and Debug, pending a security review.** `IdentityStore`'s public initialiser, the only one the app can call, leaves it off; importing such a file says the key type isn't supported in this build and saves nothing, and a store without the switch cannot unlock one either. Tests turn it on through an initialiser that only `@testable` code can see. Ed25519 remains what **Generate Key** makes.
+
+What the prototype does when switched on:
+
+- **Imports** a single unencrypted or passphrase-protected OpenSSH `ssh-mldsa44-ed25519` private key. Both public halves are derived from the file's two seeds and must equal both copies the file carries before anything is saved. The original file is kept in Keychain as for other imports, and the metadata holds only the public key, 1,371 bytes on the wire, and its fingerprint.
+- **Signs in** with that key and no other: one offer, and a refusal ends the attempt. Nothing falls back to one half of the key, another identity or a password.
+- **Changes nothing else it offers a server.** The key type is not registered with the SSH stack, so the host-key algorithms, ciphers and key exchanges the app proposes are the same before and after.
+
+What it leaves out, each refused rather than half-working: generating such a key, certificates, agents, host keys of this type, a Face ID copy (the toggle isn't offered, and a stored copy is never read), Secure Enclave storage, installing the public key on a server (the action isn't offered and the request can't be made), and any export other than the original file. A key written by OpenSSH 10.4 or 10.5 under the earlier `ssh-mldsa44-ed25519@openssh.com` name is refused with a message to generate it again; it is never relabelled.
+
+The ML-DSA-44 arithmetic is BoringSSL's, from the pinned Swift Crypto package; the app adds only a thin adapter and the composite construction. Neither has an independent audit RemoteFiles has verified. [Provenance and the wire format](../Vendor/Citadel/UPSTREAM.md#composite-ml-dsa-44--ed25519-user-identity-prototype-disabled-in-the-app) are in the vendor notes.
+
+Tests check the arithmetic and the construction against RFC 10073's published vectors, the importer against malformed and mismatched files, and the whole path against a privately built OpenSSH 10.6p2 in a sandbox with no network beyond loopback: the release's default policy, a server that accepts only this key type, a server that excludes it, jump hosts, a required post-quantum key exchange, a changed host key and re-keying during a read. OpenSSH and the app also verify each other's detached signatures. See the [matched OpenSSH suite](DEVELOPMENT.md#matched-openssh-suite). No physical device has run it.
 
 ## Public keys and host trust
 
