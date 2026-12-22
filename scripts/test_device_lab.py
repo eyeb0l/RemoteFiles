@@ -848,6 +848,48 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
                 self.assertEqual(lab.running_fixture()["port"], 22370)
                 start.assert_not_called()
 
+    def test_a_composite_run_restarts_a_fixture_without_its_server(self):
+        plain = {"address": "100.64.0.1", "port": 22360, "started": "then"}
+        for state, restarted in ((plain, True), ({**plain, "composite_port": 22364}, False)):
+            with patch.object(lab, "read_json", return_value=state), patch.object(lab, "fixture_alive", return_value=True), \
+                    patch.object(lab, "stop_fixture") as stop, patch.object(lab, "start_fixture") as start, \
+                    patch.object(lab, "server_state", return_value={}), contextlib.redirect_stdout(open(os.devnull, "w")):
+                lab.running_fixture(composite=True)
+            self.assertEqual(start.called, restarted)
+            self.assertEqual(stop.called, restarted)
+            if restarted:
+                self.assertTrue(start.call_args.args[1].composite)
+
+    def test_the_composite_suite_needs_the_pinned_openssh(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "ROOT", Path(directory)):
+            with self.assertRaisesRegex(lab.LabError, "build-openssh-suite.sh 10.6p2"):
+                lab.composite_tools()
+            prefix = Path(directory) / ".build/openssh-suite/10.6p2"
+            for tool in ("sbin/sshd", "bin/ssh-keygen"):
+                (prefix / tool).parent.mkdir(parents=True)
+                (prefix / tool).write_text("#!/bin/sh\necho 'OpenSSH_10.6p1, LibreSSL' >&2\n")
+                (prefix / tool).chmod(0o755)
+            with self.assertRaisesRegex(lab.LabError, "reports OpenSSH_10.6p1"):
+                lab.composite_tools()
+
+    def test_the_composite_servers_log_must_name_the_labs_keys_and_a_hybrid_exchange(self):
+        keys = {"composite": "SHA256:one", "composite-encrypted": "SHA256:two"}
+        line = "Accepted publickey for user from 127.0.0.1 port 50001 ssh2: {} {}\n"
+        exchange = "debug1: kex: algorithm: mlkem768x25519-sha256 [preauth]\n"
+        both = exchange + line.format("MLDSA44-ED25519", "SHA256:one") + exchange + line.format("MLDSA44-ED25519", "SHA256:two")
+        result = lab.verify_composite(both, keys)
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["key_exchanges"], ["mlkem768x25519-sha256"])
+        self.assertEqual(lab.verify_composite(exchange + line.format("MLDSA44-ED25519", "SHA256:one"), keys)["problems"],
+                         ["never accepted the composite-encrypted key"])
+        self.assertIn("not one of the lab's", lab.verify_composite(both + line.format("ED25519", "SHA256:one"), keys)["problems"][0])
+        self.assertIn("curve25519-sha256", lab.verify_composite(both + "debug1: kex: algorithm: curve25519-sha256 [preauth]\n", keys)["problems"][0])
+        self.assertEqual(len(lab.verify_composite("", keys)["problems"]), 3)
+
+    def test_the_composite_suite_holds_the_fixture(self):
+        args = type("Args", (), {"suite": ["composite"], "only": []})()
+        self.assertEqual(lab.selection(args), (["RemoteFilesTests/DeviceCompositeIdentityAcceptanceTests"], False, False, True))
+
     def test_driving_a_device_waits_for_no_run_using_it(self):
         device = {"udid": "TEST", "name": "Test iPhone"}
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "HOME", Path(directory)), \

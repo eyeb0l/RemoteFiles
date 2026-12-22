@@ -15,6 +15,9 @@ this Mac, with a user-space fault proxy in place of `tc`, and keep the evidence
 instead of the server helper's. Use the Linux setup below for the helper, for packet loss and for kernel-level
 shaping.
 
+`DeviceCompositeIdentityAcceptanceTests` is a separate suite for the disabled composite identity prototype. It needs the
+lab: `scripts/device-lab.py test --suite composite`.
+
 ## Server
 
 On a Linux host you administer, set up the [network fault fixture](../NetworkFaultAcceptance/README.md)

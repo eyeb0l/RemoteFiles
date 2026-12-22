@@ -59,6 +59,8 @@ PYTHON = "/usr/bin/python3"  # Little Snitch on the shared Mac allows this one f
 BASE_PORT = 22360
 SUITES = {
     "channel": ["RemoteFilesTests/DeviceChannelAcceptanceTests"],
+    # The disabled ssh-mldsa44-ed25519 prototype (docs/KEY_SUPPORT.md), signing in from the device to OpenSSH 10.6p2.
+    "composite": ["RemoteFilesTests/DeviceCompositeIdentityAcceptanceTests"],
     "ui": ["RemoteFilesUITests/RemoteFilesUITests"],
     # The real-server transfer journeys (docs/REAL_SERVER_ACCEPTANCE.md, 21 November 2026), with the Mac doing what a
     # person and a hand-written watcher did then: authorising the app's key, cutting the network mid-copy, comparing
@@ -77,6 +79,9 @@ TRANSFER_RATE = "16mbit"  # long enough to interrupt a 96 MiB copy, as on 21 Nov
 TRANSFER_CUT_AT = 25 << 20  # bytes of the partial copy on the server when the network is cut
 TRANSFER_CUT_SECONDS = 25
 UPLOAD_NAME = "lab-upload.bin"
+COMPOSITE_SUITE = "10.6p2"  # scripts/build-openssh-suite.sh; macOS's own OpenSSH is another release
+COMPOSITE_KEYS = ("composite", "composite-encrypted")
+COMPOSITE_PASSPHRASE = "fixture-passphrase"
 # Appearance variants for `test --look` and `look --preset`. Keys are devicectl's own option names.
 LOOKS = {
     "default": {"mode": "light", "text-size": "large", "larger-accessibility-sizes": "off", "reduce-motion": "off",
@@ -603,7 +608,7 @@ def write_fixture(root, seed=2026):
     (root / "manifest.sha256").write_text("\n".join(lines) + "\n")
 
 
-def sshd_config(server, name, port, keys, extra="", sftp="internal-sftp"):
+def sshd_config(server, name, port, keys, extra="", sftp="internal-sftp", log="VERBOSE"):
     user = os.environ.get("USER") or run(["id", "-un"]).stdout.strip()
     text = f"""Port {port}
 ListenAddress 127.0.0.1
@@ -618,7 +623,7 @@ UsePAM no
 PermitRootLogin no
 AllowUsers {user}
 Subsystem sftp {sftp}
-LogLevel VERBOSE
+LogLevel {log}
 MaxStartups 50
 {extra}PerSourcePenalties no
 """
@@ -684,11 +689,51 @@ def sftp_only(server):
     return command, f"ForceCommand {command}\nDisableForwarding yes\nPermitTTY no\n"
 
 
+def composite_tools():
+    """The pinned OpenSSH's sshd and ssh-keygen. Nothing stands in for a missing build."""
+    prefix = ROOT / ".build/openssh-suite" / COMPOSITE_SUITE
+    tools = prefix / "sbin/sshd", prefix / "bin/ssh-keygen"
+    if not all(os.access(tool, os.X_OK) for tool in tools):
+        raise LabError(f"OpenSSH {COMPOSITE_SUITE} is not built in {prefix}: run scripts/build-openssh-suite.sh {COMPOSITE_SUITE}.")
+    version = subprocess.run([str(tools[0]), "-V"], capture_output=True, text=True).stderr.split(",")[0]
+    if version != f"OpenSSH_{COMPOSITE_SUITE}":
+        raise LabError(f"{tools[0]} reports {version}, not OpenSSH_{COMPOSITE_SUITE}.")
+    return tools
+
+
+def composite_daemon(server, port, sftp, only):
+    """The config of a server accepting ssh-mldsa44-ed25519 alone, and its two disposable keys: one plain, one
+    encrypted with this release's default rounds. DEBUG1 logs the key exchange each connection agreed."""
+    _, keygen = composite_tools()
+    for name, passphrase in zip(COMPOSITE_KEYS, ("", COMPOSITE_PASSPHRASE)):
+        if not (server / name).exists():
+            run([str(keygen), "-q", "-t", "mldsa44-ed25519", "-N", passphrase, "-C", f"remotefiles-device-lab-{name}",
+                 "-f", str(server / name)])
+    (server / "composite_keys").write_text("".join("restrict " + (server / f"{name}.pub").read_text() for name in COMPOSITE_KEYS))
+    return sshd_config(server, "composite", port, f"{server}/composite_keys",
+                       only + "PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519\n", sftp, log="DEBUG1")
+
+
+def verify_composite(log_text, fingerprints):
+    """What the composite server's own log says of a run. The device's tests can't see it, and a pass there means
+    little unless this server accepted these keys, and only these, after a hybrid key exchange."""
+    accepted = re.findall(r"Accepted publickey for \S+ from \S+ port \d+ ssh2: (\S+) (SHA256:\S+)", log_text)
+    exchanges = sorted(set(re.findall(r"kex: algorithm: (\S+)", log_text)))
+    problems = [f"accepted {kind} {fingerprint}, which is not one of the lab's composite keys" for kind, fingerprint in accepted
+                if kind != "MLDSA44-ED25519" or fingerprint not in fingerprints.values()]
+    problems += [f"never accepted the {name} key" for name, fingerprint in fingerprints.items()
+                 if fingerprint not in [found for _, found in accepted]]
+    if exchanges != ["mlkem768x25519-sha256"]:
+        problems.append(f"key exchanges agreed: {', '.join(exchanges) or 'none'}")
+    return {"server": f"OpenSSH_{COMPOSITE_SUITE}", "accepted": [" ".join(pair) for pair in accepted], "key_exchanges": exchanges,
+            "problems": problems}
+
+
 def server_start(args):
     server = HOME / "server"
     with exclusive("fixture", wait=getattr(args, "wait_lock", 0)):
         state = read_json(server / "state.json")
-        if state and fixture_alive(state):
+        if state and fixture_alive(state) and (state.get("composite_port") or not getattr(args, "composite", False)):
             print(f"Fixture already running on {state['address']}:{state['port']}.")
             return 0
         if " " in str(server) or '"' in str(server):
@@ -700,6 +745,9 @@ def server_start(args):
 def start_fixture(server, args):
     address = args.address or tailnet_address()
     port = args.port
+    composite = getattr(args, "composite", False)
+    if composite:
+        composite_tools()
     (server / "run").mkdir(parents=True, exist_ok=True)
     (server / "logs").mkdir(exist_ok=True)
     os.chmod(server, 0o700)
@@ -731,12 +779,20 @@ def start_fixture(server, args):
     configs = {"main": sshd_config(server, "main", port + 100, keys, only, sftp),
                "one-channel": sshd_config(server, "one-channel", port + 102, keys, only + "MaxSessions 1\n", sftp),
                "control": sshd_config(server, "control", port + 103, f"{server}/control_keys", "DisableForwarding yes\n")}
+    offsets = [0, 2, 3]
+    if composite:
+        configs["composite"] = composite_daemon(server, port + 104, sftp, only)
+        offsets.append(4)
     env = daemon_environment(TZ="")  # UTC: macOS otherwise reloads zoneinfo for every listed entry
     state = {"address": address, "port": port, "one_channel_port": port + 2, "control_port": port + 3, "pids": {}, "starts": {},
              "user": os.environ.get("USER"), "root": str(files / "device"), "search_root": str(files / "search"),
              "reader_root": str(files / "reader"), "host_key": (server / "host_ed25519.pub").read_text().strip(),
              "fingerprint": run(["ssh-keygen", "-lf", str(server / "host_ed25519.pub")]).stdout.split()[1],
              "started": datetime.datetime.now().isoformat(timespec="seconds")}
+    if composite:
+        state["composite_port"] = port + 4
+        state["composite_fingerprints"] = {name: run([str(composite_tools()[1]), "-lf", str(server / f"{name}.pub")]).stdout.split()[1]
+                                           for name in COMPOSITE_KEYS}
 
     children = []
 
@@ -753,20 +809,22 @@ def start_fixture(server, args):
 
     try:
         for name, config in configs.items():
-            started(name, ["/usr/sbin/sshd", "-D", "-e", "-f", str(config)], server / "logs" / f"{name}-sshd.log", env)
-        for offset in (100, 102, 103):
-            wait_banner("127.0.0.1", port + offset)
+            daemon = str(composite_tools()[0]) if name == "composite" else "/usr/sbin/sshd"
+            started(name, [daemon, "-D", "-e", "-f", str(config)], server / "logs" / f"{name}-sshd.log", env)
+        for n in offsets:
+            wait_banner("127.0.0.1", port + 100 + n)
         command = [PYTHON, "-I", "-B", str(server / "device_lab_proxy.py"), "serve", "--control", str(server / "run/proxy.sock")]
-        for n in (0, 2, 3):
+        for n in offsets:
             command += ["--listen", f"{address}:{port + n}=127.0.0.1:{port + 100 + n}"]
         started("proxy", command, server / "logs" / "proxy.log")
-        for n in (0, 2, 3):
+        for n in offsets:
             wait_banner(address, port + n)
     except BaseException:
         end_children(children)
         stop_fixture(server, quiet=True, state=state)
         raise
-    print(f"Fixture on {address}: SFTP {port}, one-channel {port + 2}, fault control {port + 3}; host key {state['fingerprint']}.")
+    print(f"Fixture on {address}: SFTP {port}, one-channel {port + 2}, fault control {port + 3}"
+          + (f", composite keys only {port + 4}" if composite else "") + f"; host key {state['fingerprint']}.")
     print(f"Logs in {server / 'logs'}. Stop with `server stop`; suites that need it start it again if it has gone.")
     return 0
 
@@ -883,20 +941,26 @@ def stop_fixture(server, purge=False, quiet=False, state=None):
     return 0
 
 
-def running_fixture():
+def running_fixture(composite=False):
     """The fixture's state, starting it again if it has gone. On 7 December 2026 its processes were killed outright
     (SIGKILL, nothing logged) several times on the shared Mac by something not identified, so a run does not depend on
-    a fixture started earlier. The caller holds the fixture lock. App keys go with a restart; the transfer runs
-    authorise theirs again."""
+    a fixture started earlier. A `composite` run also restarts one that lacks the composite-key server. The caller holds
+    the fixture lock. App keys go with a restart; the transfer runs authorise theirs again."""
     server = HOME / "server"
     state = read_json(server / "state.json")
-    if state and fixture_alive(state):
+    alive = bool(state) and fixture_alive(state)
+    if alive and (state.get("composite_port") or not composite):
         return state
-    print("device-lab: " + (f"the fixture started {state.get('started')} has stopped without `server stop`; starting it again."
-                            if state else "starting the fixture."), flush=True)
+    if alive:
+        reason = "starting the fixture again with the composite-key server."
+    elif state:
+        reason = f"the fixture started {state.get('started')} has stopped without `server stop`; starting it again."
+    else:
+        reason = "starting the fixture."
+    print("device-lab: " + reason, flush=True)
     stop_fixture(server, quiet=True)
     start_fixture(server, argparse.Namespace(address=(state or {}).get("address"), port=(state or {}).get("port", BASE_PORT),
-                                             fresh=False))
+                                             fresh=False, composite=composite or bool((state or {}).get("composite_port"))))
     return server_state()
 
 
@@ -916,6 +980,15 @@ def suite_environment(state):
             "DEVICE_MANIFEST": fixture_text("manifest.sha256"),
             # This fixture is macOS: no procfs, so the app searches over SFTP instead of running its server helper.
             "DEVICE_SERVER_HELPER": "0"}
+
+
+def composite_environment(state):
+    server = HOME / "server"
+    return {"DEVICE_COMPOSITE_PORT": str(state["composite_port"]), "DEVICE_COMPOSITE_KEY": (server / "composite").read_text(),
+            "DEVICE_COMPOSITE_ENCRYPTED_KEY": (server / "composite-encrypted").read_text(),
+            "DEVICE_COMPOSITE_PASSPHRASE": COMPOSITE_PASSPHRASE,
+            "DEVICE_COMPOSITE_FINGERPRINT": state["composite_fingerprints"]["composite"],
+            "DEVICE_COMPOSITE_ENCRYPTED_FINGERPRINT": state["composite_fingerprints"]["composite-encrypted"]}
 
 
 def fixture_text(name):
@@ -1662,6 +1735,10 @@ def configured_xctestrun(xctestrun, environment, label):
             copy.unlink()
 
 
+def uses_composite(targets):
+    return any("DeviceCompositeIdentity" in target for target in targets)
+
+
 def selection(args):
     """The tests to run, and what they need: (targets, channel, transfers, fixture)."""
     targets = [t for suite in args.suite for t in SUITES[suite]] + args.only
@@ -1680,7 +1757,7 @@ def selection(args):
         # chosen on its own needs it too. It sorts before every journey.
         targets.insert(0, identity)
     # Anything that may use the fixture's keys, faults or files holds it for the whole run.
-    fixture = channel or transfers or any("RealServerUITests" in t for t in targets)
+    fixture = channel or transfers or uses_composite(targets) or any("RealServerUITests" in t for t in targets)
     return targets, channel, transfers, fixture
 
 
@@ -1707,11 +1784,14 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
     xctestrun = manifest.get("xctestrun")
     if not xctestrun or not Path(xctestrun).exists():
         raise LabError("The lab build has no xctestrun; rebuild.")
-    state = running_fixture() if channel or transfers else None
+    composite = uses_composite(targets)
+    state = running_fixture(composite) if channel or transfers or composite else None
     faulted = ([state["port"], state["one_channel_port"]] if channel else []) + ([state["port"]] if transfers and not channel else [])
     environment = {"REMOTEFILES_DEVICE_LAB": "1"}
-    if channel:
+    if channel or composite:
         environment.update(suite_environment(state))
+    if composite:
+        environment.update(composite_environment(state))
     for item in args.env:
         key, _, value = item.partition("=")
         environment[key] = value
@@ -1760,6 +1840,8 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                 # Every variant starts with an empty inbox: the journeys expect their copies and upload to be new.
                 environment.update(transfer_fixture(state, device, evidence))
                 print("Shaping: " + proxy(f"{transfer_port} shape 0ms 0ms 0% {TRANSFER_RATE}"), flush=True)
+            composite_log = HOME / "server/logs/composite-sshd.log"
+            composite_from = composite_log.stat().st_size if composite else 0
             result_bundle = evidence / f"{label}.xcresult"
             with configured_xctestrun(xctestrun, environment, label) as plan:
                 command = ["xcodebuild", "test-without-building", "-xctestrun", str(plan), "-destination", f"id={device['udid']}",
@@ -1802,8 +1884,21 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                     print(f"  inbox: {item['name']} {item['bytes']} bytes, {'source unknown (photo)' if item['identical'] is None else 'identical to its source' if item['identical'] else 'DIFFERENT'}")
                 for problem in run["transfers"]["problems"]:
                     print("  transfer problem: " + problem)
+            if composite:
+                with open(composite_log, "rb") as handle:
+                    handle.seek(composite_from)
+                    server_log = handle.read().decode(errors="replace")
+                (evidence / f"{label}-composite-sshd.log").write_text(server_log)
+                # A test chosen alone may use one key only.
+                wanted = state["composite_fingerprints"] if SUITES["composite"][0] in [t.rstrip("/") for t in targets] else {}
+                run["composite"] = verify_composite(server_log, wanted) if wanted else None
+                for line in (run["composite"] or {}).get("accepted", []):
+                    print("  composite server accepted " + line)
+                for problem in (run["composite"] or {}).get("problems", []):
+                    print("  composite server: " + problem)
             run["status"] = ("passed" if code == 0 and not missing and not failed and not timed_out
-                             and not (run.get("transfers") or {}).get("problems") else "failed")
+                             and not (run.get("transfers") or {}).get("problems")
+                             and not (run.get("composite") or {}).get("problems") else "failed")
             summary["runs"].append(run)
             print(f"{label}: {run['status']} - {run['passed']} passed, {len(failed)} failed, {len(run['skipped'])} skipped"
                   + (f", nothing passed for {', '.join(missing)}" if missing else "") + (" (timed out)" if timed_out else ""), flush=True)
@@ -1863,6 +1958,7 @@ def main(argv=None):
     sub.add_argument("--address", help="address the device reaches (default: this Mac's tailnet IPv4)")
     sub.add_argument("--port", type=int, default=BASE_PORT)
     sub.add_argument("--fresh", action="store_true", help="regenerate the fixture files")
+    sub.add_argument("--composite", action="store_true", help=f"also run OpenSSH {COMPOSITE_SUITE} accepting composite keys only")
     sub.set_defaults(func=server_start)
     sub = server.add_parser("stop")
     sub.add_argument("--purge", action="store_true", help="also delete keys and files")
