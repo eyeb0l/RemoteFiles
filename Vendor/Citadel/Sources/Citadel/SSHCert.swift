@@ -74,6 +74,11 @@ extension Curve25519.Signing.PrivateKey: OpenSSHPrivateKey {
     public init(sshEd25519 key: String, decryptionKey: Data? = nil) throws {
         self = try OpenSSH.PrivateKey<Curve25519.Signing.PrivateKey>.init(string: key, decryptionKey: decryptionKey).privateKey
     }
+
+    /// RemoteFiles: from a decoded key file, so that the caller need not hold its text in a `String`.
+    public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws {
+        self = try OpenSSH.PrivateKey<Curve25519.Signing.PrivateKey>.init(container: container, decryptionKey: decryptionKey).privateKey
+    }
 }
 
 extension Insecure.RSA.PublicKey: ByteBufferConvertible {

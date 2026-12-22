@@ -16,6 +16,11 @@ public struct RSASHA2PrivateKey: NIOSSHPrivateKeyProtocol, Sendable {
         self = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey).privateKey
     }
 
+    /// From a decoded key file, so that the caller need not hold its text in a `String`.
+    public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws {
+        self = try OpenSSH.PrivateKey<Self>(container: container, decryptionKey: decryptionKey).privateKey
+    }
+
     public init(derRepresentation: Data) throws {
         key = try _RSA.Signing.PrivateKey(derRepresentation: derRepresentation)
         guard (2048...8192).contains(key.keySizeInBits) else { throw InvalidOpenSSHKey.invalidLayout }
@@ -172,6 +177,7 @@ extension P256.Signing.PrivateKey: OpenSSHPrivateKey {
     }
     func write(to buffer: inout ByteBuffer) -> Int { 0 }
     public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey).privateKey }
+    public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(container: container, decryptionKey: decryptionKey).privateKey }
 }
 extension P384.Signing.PublicKey: ByteBufferConvertible {
     static func read(consuming buffer: inout ByteBuffer) throws -> Self {
@@ -192,6 +198,7 @@ extension P384.Signing.PrivateKey: OpenSSHPrivateKey {
     }
     func write(to buffer: inout ByteBuffer) -> Int { 0 }
     public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey).privateKey }
+    public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(container: container, decryptionKey: decryptionKey).privateKey }
 }
 extension P521.Signing.PublicKey: ByteBufferConvertible {
     static func read(consuming buffer: inout ByteBuffer) throws -> Self {
@@ -212,6 +219,7 @@ extension P521.Signing.PrivateKey: OpenSSHPrivateKey {
     }
     func write(to buffer: inout ByteBuffer) -> Int { 0 }
     public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey).privateKey }
+    public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(container: container, decryptionKey: decryptionKey).privateKey }
 }
 
 // MARK: - ssh-mldsa44-ed25519
@@ -246,10 +254,18 @@ public struct MLDSA44Ed25519PrivateKey: NIOSSHPrivateKeyProtocol, Sendable {
     let ed25519: Curve25519.Signing.PrivateKey
     let compositePublicKey: MLDSA44Ed25519PublicKey
 
-    /// The only way in from outside this module, and SPI so that a plain `import Citadel` cannot use it:
+    /// With the initialiser after it, the only way in from outside this module, and SPI so that a plain `import Citadel` cannot use it:
     /// RemoteFiles reads such a key only through `IdentityStore`, which refuses it in the app.
     @_spi(CompositeIdentity) public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws {
-        let parsed = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey)
+        try self.init(OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey))
+    }
+
+    /// The same from a decoded key file, as for the other key types.
+    @_spi(CompositeIdentity) public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws {
+        try self.init(OpenSSH.PrivateKey<Self>(container: container, decryptionKey: decryptionKey))
+    }
+
+    private init(_ parsed: OpenSSH.PrivateKey<Self>) throws {
         // The container's outer public key must be the one both seeds derive.
         guard parsed.publicKey == parsed.privateKey.compositePublicKey else { throw InvalidOpenSSHKey.invalidPublicKeyInPrivateKey }
         self = parsed.privateKey

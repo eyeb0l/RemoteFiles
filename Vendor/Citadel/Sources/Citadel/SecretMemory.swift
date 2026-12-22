@@ -46,12 +46,30 @@ public enum SecretMemory {
 
     /// Decodes base64 as `Data(base64Encoded:)` does, ignoring white space, without copying `text`.
     public static func data(base64Encoded text: some StringProtocol) -> Data? {
-        var length = 0
-        let encoded = data(count: text.utf8.count) { bytes in
+        decoded(capacity: text.utf8.count) { bytes in
+            var length = 0
             for character in text where !character.isWhitespace {
                 for byte in character.utf8 { bytes[length] = byte; length += 1 }
             }
+            return length
         }
+    }
+
+    /// The same for text held as bytes, of which only ASCII white space is ignored.
+    public static func data(base64Encoded text: Data) -> Data? {
+        decoded(capacity: text.count) { bytes in
+            var length = 0
+            for byte in text where !isWhitespace(byte) { bytes[length] = byte; length += 1 }
+            return length
+        }
+    }
+
+    public static func isWhitespace(_ byte: UInt8) -> Bool { byte == 0x20 || (0x09...0x0D).contains(byte) }
+
+    /// `fill` writes base64 without white space, and returns its length.
+    private static func decoded(capacity: Int, _ fill: (UnsafeMutableRawBufferPointer) -> Int) -> Data? {
+        var length = 0
+        let encoded = data(count: capacity) { length = fill($0) }
         let symbols = encoded.prefix(length)
         // Foundation frees what it had decoded, unwiped, when it meets a bad character. BoringSSL decodes
         // into memory of ours, but is stricter about padding. So it takes all but the last whole group

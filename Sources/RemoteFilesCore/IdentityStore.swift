@@ -381,8 +381,7 @@ public actor IdentityStore {
                 case .generatedEd25519:
                     return IdentityPrivateKey.ed25519(try Curve25519.Signing.PrivateKey(rawRepresentation: secret.bytes))
                 case .importedOpenSSH:
-                    guard let text = String(data: secret.bytes, encoding: .utf8) else { throw IdentityError.malformedKey }
-                    return try OpenSSHIdentityParser.parse(text, passphrase: passphrase, allowingComposite: composite).key
+                    return try OpenSSHIdentityParser.parse(stored: secret.bytes, passphrase: passphrase, allowingComposite: composite).key
                 case .biometricSigningKey, .secureEnclaveP256:
                     throw IdentityError.malformedKey // Never stored as the primary secret, or handled above.
                 }
@@ -635,15 +634,7 @@ enum OpenSSHIdentityParser {
 
     /// Checks the public envelope without decrypting an imported original for export.
     static func validateExport(_ bytes: Data, metadata: IdentityMetadata) throws {
-        guard bytes.count <= 256 * 1024, let input = String(data: bytes, encoding: .utf8) else {
-            throw IdentityError.malformedKey
-        }
-        let text = SecretMemory.trimmed(input)
-        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----", end = "-----END OPENSSH PRIVATE KEY-----"
-        guard text.hasPrefix(begin), text.hasSuffix(end),
-              let data = SecretMemory.data(base64Encoded: text.dropFirst(begin.count).dropLast(end.count)) else {
-            throw IdentityError.malformedKey
-        }
+        let data = try container(stored: bytes)
         var reader = SSHContainerReader(data: data)
         guard try reader.take(15) == Data("openssh-key-v1\0".utf8) else { throw IdentityError.malformedKey }
         let cipher = try reader.string(), kdf = try reader.string(), options = try reader.field()
@@ -658,23 +649,58 @@ enum OpenSSHIdentityParser {
               try reader.skipField() > 0, reader.remaining == 0 else { throw IdentityError.malformedKey }
     }
 
+    private static let begin = "-----BEGIN OPENSSH PRIVATE KEY-----", end = "-----END OPENSSH PRIVATE KEY-----"
+
+    /// Decodes a stored key file. For an unencrypted key it is secret, so it is read as bytes: a String can't
+    /// be wiped. Only a file with other than ASCII white space around or within it still takes one.
+    private static func container(stored bytes: Data) throws -> Data {
+        guard bytes.count <= 256 * 1024 else { throw IdentityError.malformedKey }
+        let decoded: Data?
+        if bytes.allSatisfy({ $0 < 0x80 }) {
+            let text = bytes.drop(while: SecretMemory.isWhitespace)
+            let length = (text.lastIndex { !SecretMemory.isWhitespace($0) } ?? text.startIndex - 1) + 1 - text.startIndex
+            decoded = container(text.prefix(length))
+        } else {
+            guard let input = String(data: bytes, encoding: .utf8) else { throw IdentityError.malformedKey }
+            decoded = container(SecretMemory.trimmed(input))
+        }
+        guard let decoded else { throw IdentityError.malformedKey }
+        return decoded
+    }
+
+    private static func container(_ text: Data) -> Data? {
+        guard text.starts(with: begin.utf8), text.suffix(end.utf8.count).elementsEqual(end.utf8) else { return nil }
+        return SecretMemory.data(base64Encoded: text.dropFirst(begin.utf8.count).dropLast(end.utf8.count))
+    }
+
+    private static func container(_ text: Substring) -> Data? {
+        guard text.hasPrefix(begin), text.hasSuffix(end) else { return nil }
+        return SecretMemory.data(base64Encoded: text.dropFirst(begin.count).dropLast(end.count))
+    }
+
+    /// Reads a key file this app has stored. It passed `parse(_:)` when it was imported.
+    static func parse(stored bytes: Data, passphrase: String?, allowingComposite: Bool = false) throws -> Parsed {
+        try parse(container: container(stored: bytes), passphrase: passphrase, allowingComposite: allowingComposite)
+    }
+
     static func parse(_ input: String, passphrase: String?, allowingComposite: Bool = false) throws -> Parsed {
         guard input.utf8.count <= 256 * 1024 else { throw IdentityError.malformedKey }
-        // For an unencrypted key the text and the decoded container are secret. The text is read where it is,
-        // since a String can't be wiped, and the container's memory is wiped when it is released.
+        // The text of an unencrypted key is secret, and is read where it is, since a String can't be wiped.
         let text = SecretMemory.trimmed(input)
         if text.hasPrefix("ssh-") || text.hasPrefix("ecdsa-") || text.hasPrefix("sk-") ||
             text.hasPrefix("-----BEGIN PUBLIC KEY-----") || text.hasPrefix("---- BEGIN SSH2 PUBLIC KEY ----") {
             throw IdentityError.publicKeyOnly
         }
-        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----"
-        let end = "-----END OPENSSH PRIVATE KEY-----"
         guard text.hasPrefix(begin) else {
             if text.hasPrefix("-----BEGIN") { throw IdentityError.unsupportedFormat("Use an OpenSSH Ed25519, RSA or ECDSA private key.") }
             throw IdentityError.malformedKey
         }
-        guard text.hasSuffix(end) else { throw IdentityError.malformedKey }
-        guard let data = SecretMemory.data(base64Encoded: text.dropFirst(begin.count).dropLast(end.count)) else { throw IdentityError.malformedKey }
+        guard let data = container(text) else { throw IdentityError.malformedKey }
+        return try parse(container: data, passphrase: passphrase, allowingComposite: allowingComposite)
+    }
+
+    /// `data` is the decoded key file, in memory that is wiped when it is released.
+    private static func parse(container data: Data, passphrase: String?, allowingComposite: Bool) throws -> Parsed {
         var reader = SSHContainerReader(data: data)
         guard try reader.take(15) == Data("openssh-key-v1\0".utf8) else { throw IdentityError.malformedKey }
         let cipher = try reader.string()
@@ -715,19 +741,17 @@ enum OpenSSHIdentityParser {
             throw IdentityError.malformedKey
         }
         if encrypted && (passphrase == nil || passphrase?.isEmpty == true) { throw IdentityError.missingPassphrase }
-        // Citadel skips the same white space, so it reads the original text: a normalised copy couldn't be wiped.
-        let normalised = input
         let key: IdentityPrivateKey
         let decryptionKey = encrypted ? passphrase.map { SecretMemory.data(copying: $0.utf8) } : nil
         do {
             switch algorithm {
-            case "ssh-ed25519": key = .ed25519(try .init(sshEd25519: normalised, decryptionKey: decryptionKey))
-            case "ssh-rsa": key = .rsa(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
-            case "ecdsa-sha2-nistp256": key = .p256(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
-            case "ecdsa-sha2-nistp384": key = .p384(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
-            case "ecdsa-sha2-nistp521": key = .p521(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
+            case "ssh-ed25519": key = .ed25519(try .init(openSSHContainer: data, decryptionKey: decryptionKey))
+            case "ssh-rsa": key = .rsa(try .init(openSSHContainer: data, decryptionKey: decryptionKey))
+            case "ecdsa-sha2-nistp256": key = .p256(try .init(openSSHContainer: data, decryptionKey: decryptionKey))
+            case "ecdsa-sha2-nistp384": key = .p384(try .init(openSSHContainer: data, decryptionKey: decryptionKey))
+            case "ecdsa-sha2-nistp521": key = .p521(try .init(openSSHContainer: data, decryptionKey: decryptionKey))
             case CompositeIdentityPolicy.algorithm where allowingComposite:
-                key = .mldsa44Ed25519(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
+                key = .mldsa44Ed25519(try .init(openSSHContainer: data, decryptionKey: decryptionKey))
             default: throw IdentityError.malformedKey
             }
         } catch {

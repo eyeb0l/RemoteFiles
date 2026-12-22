@@ -35,6 +35,7 @@ final class VendoredKeyParserTests: XCTestCase {
 final class SecretMemoryTests: XCTestCase {
     func testBase64DecodesExactlyAsFoundationDoes() {
         XCTAssertEqual(SecretMemory.data(base64Encoded: " QUJD\r\n\tREVG\u{2028}R0g=\u{a0}\n"), Data("ABCDEFGH".utf8), "White space is skipped")
+        XCTAssertEqual(SecretMemory.data(base64Encoded: Data(" QUJD\r\n\tREVG\u{b}\u{c}R0g=\n".utf8)), Data("ABCDEFGH".utf8), "In bytes too")
         var texts = ["", "=", "====", "QQ", "QQ=", "QQ==", "QQ===", "QUJD=", "QUJD====", "QQ=Q", "QUJD=QUJD", "QUJDQQ==QUJD", "QUJD!UJD", "QUJDQUJDé"]
         // Each length of good base64, then the same damaged at every position.
         for count in 0..<20 {
@@ -48,7 +49,36 @@ final class SecretMemoryTests: XCTestCase {
         }
         for text in texts {
             XCTAssertEqual(SecretMemory.data(base64Encoded: text), Data(base64Encoded: text), "\(text.debugDescription)")
+            XCTAssertEqual(SecretMemory.data(base64Encoded: Data(text.utf8)), Data(base64Encoded: text), "\(text.debugDescription) as bytes")
         }
+    }
+
+    /// Unlocking reads stored bytes and importing reads text; both must take and refuse the same files.
+    func testAStoredKeyFileReadsAsItsTextDoes() throws {
+        let label = "OPENSSH " + "PRIVATE " + "KEY", begin = "-----BEGIN \(label)-----", end = "-----END \(label)-----"
+        let key = Curve25519.Signing.PrivateKey(), text = key.makeSSHRepresentation()
+        let body = text.split(separator: "\n").dropFirst().dropLast().joined()
+        let spread = body.map { "\($0)\n" }.joined(), tooLong = text + String(repeating: " ", count: 256 * 1024)
+        let good: [String] = [
+            text, " \r\n\u{b}\u{c}\t\(text)\r\n ", text.replacingOccurrences(of: "\n", with: "\r\n"), "\(begin)\(body)\(end)",
+            "\(begin) \t\(spread)\(end)", "\u{2028}\u{a0}\(text)\u{85}", "\(begin)\u{a0}\(body)\u{2028}\(end)",
+        ]
+        let bad: [String] = [
+            "", " \n", "é", begin, end, "\(begin)\(end)", "\(begin)\(end.dropFirst(5))", "\(begin)\(body)", "\(body)\(end)",
+            "\(text).", ".\(text)", "\(begin)\(body.dropLast(5))\(end)", "\(begin)é\(body)\(end)", "\(begin)\0\(body)\(end)",
+            "\u{1c}\(text)", tooLong,
+        ]
+        for file in good + bad {
+            func parse(_ read: () throws -> OpenSSHIdentityParser.Parsed) -> Data? { (try? read()).map { Data(Array($0.key.rawRepresentation)) } }
+            let fromText = parse { try OpenSSHIdentityParser.parse(file, passphrase: nil) }
+            let fromBytes = parse { try OpenSSHIdentityParser.parse(stored: Data(file.utf8), passphrase: nil) }
+            XCTAssertTrue(fromText == fromBytes, String(file.debugDescription.prefix(80)))
+            XCTAssertTrue(fromText == (good.contains(file) ? key.rawRepresentation : nil), String(file.debugDescription.prefix(80)))
+        }
+        // A Data need not start at index zero.
+        let slice = (Data(repeating: 65, count: 40) + Data(text.utf8)).dropFirst(40)
+        XCTAssertNoThrow(try OpenSSHIdentityParser.parse(stored: slice, passphrase: nil))
+        XCTAssertThrowsError(try OpenSSHIdentityParser.parse(stored: Data([0xff, 0xfe]), passphrase: nil)) { XCTAssertEqual($0 as? IdentityError, .malformedKey) }
     }
 
     func testTrimmingMatchesFoundation() {
@@ -130,12 +160,12 @@ final class SecretWipingTests: XCTestCase {
     }
 
     func testDecryptedKeysDerivedKeysAndPassphrasesAreWipedOnSuccessAndFailure() throws {
-        for key in try WipedKeyFixture.all() {
+        for key in try WipedKeyFixture.all(includingComposite: true) {
             let passphrase = "short", wrong = "a longer passphrase, and the wrong one"
             let right = try key.encrypted(with: passphrase)
             var publicKey: String?
             let success = try observing {
-                let parsed = try OpenSSHIdentityParser.parse(right.text, passphrase: passphrase)
+                let parsed = try OpenSSHIdentityParser.parse(right.text, passphrase: passphrase, allowingComposite: true)
                 publicKey = String(openSSHPublicKey: parsed.key.nioPrivateKey.publicKey)
             }
             XCTAssertEqual(publicKey, key.publicKey)
@@ -146,7 +176,7 @@ final class SecretWipingTests: XCTestCase {
             // With the wrong key AES still produces a section: noise here, but wiped by the same route.
             let noise = try right.decrypted(with: wrong)
             let failure = try observing {
-                XCTAssertThrowsError(try OpenSSHIdentityParser.parse(right.text, passphrase: wrong)) { XCTAssertEqual($0 as? IdentityError, .decryptionFailed) }
+                XCTAssertThrowsError(try OpenSSHIdentityParser.parse(right.text, passphrase: wrong, allowingComposite: true)) { XCTAssertEqual($0 as? IdentityError, .decryptionFailed) }
             }
             XCTAssertTrue(failure.included(Data(wrong.utf8)), "\(key.name): wrong passphrase")
             XCTAssertTrue(failure.included(noise.derived), "\(key.name): key derived from it")
@@ -155,7 +185,7 @@ final class SecretWipingTests: XCTestCase {
             // The right passphrase, but a section whose last padding byte is wrong: found after the key is read.
             let damaged = try key.encrypted(with: passphrase, damaged: true)
             let malformed = try observing {
-                XCTAssertThrowsError(try OpenSSHIdentityParser.parse(damaged.text, passphrase: passphrase)) { XCTAssertEqual($0 as? IdentityError, .decryptionFailed) }
+                XCTAssertThrowsError(try OpenSSHIdentityParser.parse(damaged.text, passphrase: passphrase, allowingComposite: true)) { XCTAssertEqual($0 as? IdentityError, .decryptionFailed) }
             }
             XCTAssertTrue(malformed.included(damaged.section), "\(key.name): damaged section")
             XCTAssertTrue(malformed.included(damaged.derived), "\(key.name): its derived key")
@@ -164,14 +194,16 @@ final class SecretWipingTests: XCTestCase {
     }
 
     func testUnencryptedKeyFilesAreWipedOnSuccessAndFailure() throws {
-        for key in try WipedKeyFixture.all() {
-            let success = try observing { _ = try OpenSSHIdentityParser.parse(key.text, passphrase: nil) }
+        for key in try WipedKeyFixture.all(includingComposite: true) {
+            let success = try observing { _ = try OpenSSHIdentityParser.parse(key.text, passphrase: nil, allowingComposite: true) }
             XCTAssertTrue(success.included(key.container), "\(key.name): decoded file")
+            let stored = try observing { _ = try OpenSSHIdentityParser.parse(stored: Data(key.text.utf8), passphrase: nil, allowingComposite: true) }
+            XCTAssertTrue(stored.included(key.container), "\(key.name): decoded from storage")
 
             var damaged = key.container
             damaged[damaged.count - 1] ^= 1
             let failure = try observing {
-                XCTAssertThrowsError(try OpenSSHIdentityParser.parse(WipedKeyFixture.file(damaged), passphrase: nil)) { XCTAssertEqual($0 as? IdentityError, .malformedKey) }
+                XCTAssertThrowsError(try OpenSSHIdentityParser.parse(WipedKeyFixture.file(damaged), passphrase: nil, allowingComposite: true)) { XCTAssertEqual($0 as? IdentityError, .malformedKey) }
             }
             XCTAssertTrue(failure.included(damaged), "\(key.name): damaged file")
         }
@@ -254,11 +286,13 @@ private struct WipedKeyFixture {
     let container: Data
     var text: String { Self.file(container) }
 
-    static func all() throws -> [Self] {
+    /// The composite key is left out by default because an ordinary store refuses it.
+    static func all(includingComposite: Bool = false) throws -> [Self] {
         let ed25519 = Curve25519.Signing.PrivateKey()
         return [Self(name: "Ed25519", publicKey: String(openSSHPublicKey: NIOSSHPrivateKey(ed25519Key: ed25519).publicKey), text: ed25519.makeSSHRepresentation())]
             + (try ImportedIdentityUIFixture.make()).map { Self(name: $0.name, publicKey: $0.publicKey, text: $0.privateText) }
             + ECDSAIdentityFixture.all().map { Self(name: $0.algorithm, publicKey: $0.publicKey, text: $0.text()) }
+            + (includingComposite ? [Self(name: "Composite", publicKey: CompositeIdentityFixture().publicLine, text: CompositeIdentityFixture().text())] : [])
     }
 
     init(name: String, publicKey: String, text: String) {
