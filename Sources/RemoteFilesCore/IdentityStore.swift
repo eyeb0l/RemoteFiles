@@ -206,7 +206,25 @@ public actor IdentityStore {
         enum Format: String, Codable { case generatedEd25519, importedOpenSSH, biometricSigningKey, secureEnclaveP256 }
         let version: Int
         let format: Format
+        /// Wiped when released, as `encoded()` is: for a key without a passphrase this is the private key.
         let bytes: Data
+
+        init(version: Int, format: Format, bytes: Data) {
+            self.version = version; self.format = format; self.bytes = bytes
+        }
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            version = try values.decode(Int.self, forKey: .version)
+            format = try values.decode(Format.self, forKey: .format)
+            var decoded = try values.decode(Data.self, forKey: .bytes)
+            bytes = SecretMemory.data(moving: &decoded)
+        }
+
+        func encoded() throws -> Data {
+            var json = try JSONEncoder().encode(self)
+            return SecretMemory.data(moving: &json)
+        }
     }
 
     private let secretStore: any IdentitySecretStore
@@ -257,7 +275,7 @@ public actor IdentityStore {
         let key = Curve25519.Signing.PrivateKey()
         let metadata = try makeMetadata(name: name, key: .ed25519(key), requiresPassphrase: false)
         let secret = StoredSecret(version: 1, format: .generatedEd25519, bytes: key.rawRepresentation)
-        try secretStore.save(JSONEncoder().encode(secret), reference: metadata.keychainReference)
+        try secretStore.save(secret.encoded(), reference: metadata.keychainReference)
         return metadata
     }
 
@@ -273,7 +291,7 @@ public actor IdentityStore {
                                         fingerprint: details.fingerprint, requiresPassphrase: false, keychainReference: id.uuidString,
                                         secureEnclave: SecureEnclaveIdentity(requiresUserPresence: requiringUserPresence))
         let secret = StoredSecret(version: 1, format: .secureEnclaveP256, bytes: created.handle)
-        try secretStore.save(JSONEncoder().encode(secret), reference: metadata.keychainReference)
+        try secretStore.save(secret.encoded(), reference: metadata.keychainReference)
         return metadata
     }
 
@@ -286,8 +304,8 @@ public actor IdentityStore {
         try Task.checkCancellation()
         guard generation == sessionGeneration else { throw IdentityError.sessionEnded }
         let metadata = try makeMetadata(name: name, key: parsed.key, requiresPassphrase: parsed.encrypted)
-        let secret = StoredSecret(version: 1, format: .importedOpenSSH, bytes: Data(openSSH.utf8))
-        try secretStore.save(JSONEncoder().encode(secret), reference: metadata.keychainReference)
+        let secret = StoredSecret(version: 1, format: .importedOpenSSH, bytes: SecretMemory.data(copying: openSSH.utf8))
+        try secretStore.save(secret.encoded(), reference: metadata.keychainReference)
         // Import validation must not create a long-lived unlocked session.
         return metadata
     }
@@ -391,7 +409,7 @@ public actor IdentityStore {
                   String(openSSHPublicKey: NIOSSHPrivateKey(ed25519Key: key).publicKey) == metadata.publicKey else {
                 throw IdentityError.malformedKey
             }
-            exported = Data(key.makeSSHRepresentation().utf8)
+            exported = key.makeSSHRepresentationData()
         case .importedOpenSSH:
             try OpenSSHIdentityParser.validateExport(secret.bytes, metadata: metadata)
             exported = secret.bytes
@@ -415,7 +433,7 @@ public actor IdentityStore {
         guard metadata.requiresPassphrase, !metadata.isHardwareBacked, let key = unlocked[metadata.id] else { throw IdentityError.missingPassphrase }
         guard let biometricStore else { throw IdentityError.biometricsUnavailable }
         let secret = StoredSecret(version: 1, format: .biometricSigningKey, bytes: key.rawRepresentation)
-        try biometricStore.save(JSONEncoder().encode(secret), reference: metadata.keychainReference)
+        try biometricStore.save(secret.encoded(), reference: metadata.keychainReference)
     }
 
     public func disableBiometricUnlock(_ metadata: IdentityMetadata) throws {
@@ -564,6 +582,33 @@ public actor IdentityStore {
     }
 }
 
+/// Reads a private-key file chosen for import.
+public enum PrivateKeyFile {
+    /// The text of a regular file up to 256 KiB. The bytes read are wiped; the text is a String, which can't be.
+    public static func readText(_ url: URL) throws -> String {
+        let limit = 256 * 1024
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, (values.fileSize ?? 0) <= limit else { throw IdentityError.malformedKey }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        // Room for one extra byte enforces the bound even if the file grows after the size check.
+        var length = 0
+        let bytes = try SecretMemory.data(count: limit + 1) { buffer in
+            while length < buffer.count {
+                let count = Darwin.read(handle.fileDescriptor, buffer.baseAddress! + length, buffer.count - length)
+                if count < 0 && errno == EINTR { continue }
+                guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                if count == 0 { break }
+                length += count
+            }
+        }
+        guard length <= limit, let text = String(data: bytes.prefix(length), encoding: .utf8) else { throw IdentityError.malformedKey }
+        return text
+    }
+}
+
 /// Reads only the bounded OpenSSH container header to give useful errors and constrain the
 /// supported matrix. Citadel performs all private-key parsing, KDF work, and decryption.
 enum OpenSSHIdentityParser {
@@ -574,10 +619,10 @@ enum OpenSSHIdentityParser {
         guard bytes.count <= 256 * 1024, let input = String(data: bytes, encoding: .utf8) else {
             throw IdentityError.malformedKey
         }
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = SecretMemory.trimmed(input)
         let begin = "-----BEGIN OPENSSH PRIVATE KEY-----", end = "-----END OPENSSH PRIVATE KEY-----"
         guard text.hasPrefix(begin), text.hasSuffix(end),
-              let data = Data(base64Encoded: String(text.dropFirst(begin.count).dropLast(end.count).filter { !$0.isWhitespace })) else {
+              let data = SecretMemory.data(base64Encoded: text.dropFirst(begin.count).dropLast(end.count)) else {
             throw IdentityError.malformedKey
         }
         var reader = SSHContainerReader(data: data)
@@ -591,12 +636,14 @@ enum OpenSSHIdentityParser {
         let fields = metadata.publicKey.split(separator: " ")
         guard fields.count == 2, fields[0] == Substring(metadata.algorithm),
               Data(base64Encoded: String(fields[1])) == publicBytes,
-              !(try reader.field()).isEmpty, reader.remaining == 0 else { throw IdentityError.malformedKey }
+              try reader.skipField() > 0, reader.remaining == 0 else { throw IdentityError.malformedKey }
     }
 
     static func parse(_ input: String, passphrase: String?) throws -> Parsed {
         guard input.utf8.count <= 256 * 1024 else { throw IdentityError.malformedKey }
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        // For an unencrypted key the text and the decoded container are secret. The text is read where it is,
+        // since a String can't be wiped, and the container's memory is wiped when it is released.
+        let text = SecretMemory.trimmed(input)
         if text.hasPrefix("ssh-") || text.hasPrefix("ecdsa-") || text.hasPrefix("sk-") ||
             text.hasPrefix("-----BEGIN PUBLIC KEY-----") || text.hasPrefix("---- BEGIN SSH2 PUBLIC KEY ----") {
             throw IdentityError.publicKeyOnly
@@ -608,8 +655,7 @@ enum OpenSSHIdentityParser {
             throw IdentityError.malformedKey
         }
         guard text.hasSuffix(end) else { throw IdentityError.malformedKey }
-        let body = text.dropFirst(begin.count).dropLast(end.count).filter { !$0.isWhitespace }
-        guard let data = Data(base64Encoded: String(body)) else { throw IdentityError.malformedKey }
+        guard let data = SecretMemory.data(base64Encoded: text.dropFirst(begin.count).dropLast(end.count)) else { throw IdentityError.malformedKey }
         var reader = SSHContainerReader(data: data)
         guard try reader.take(15) == Data("openssh-key-v1\0".utf8) else { throw IdentityError.malformedKey }
         let cipher = try reader.string()
@@ -637,15 +683,15 @@ enum OpenSSHIdentityParser {
         guard ["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"].contains(algorithm) else {
             throw IdentityError.unsupportedFormat("Supported identities are Ed25519, RSA (2048–8192 bits) and ECDSA (P-256, P-384 or P-521).")
         }
-        let privateBytes = try reader.field()
-        guard !privateBytes.isEmpty, reader.remaining == 0, privateBytes.count % (encrypted ? 16 : 8) == 0 else {
+        let privateByteCount = try reader.skipField()
+        guard privateByteCount > 0, reader.remaining == 0, privateByteCount % (encrypted ? 16 : 8) == 0 else {
             throw IdentityError.malformedKey
         }
         if encrypted && (passphrase == nil || passphrase?.isEmpty == true) { throw IdentityError.missingPassphrase }
-        // Citadel accepts LF wrapping; normalise container whitespace only for parsing.
-        let normalised = begin + "\n" + body + "\n" + end + "\n"
+        // Citadel skips the same white space, so it reads the original text: a normalised copy couldn't be wiped.
+        let normalised = input
         let key: IdentityPrivateKey
-        let decryptionKey = encrypted ? passphrase.map { Data($0.utf8) } : nil
+        let decryptionKey = encrypted ? passphrase.map { SecretMemory.data(copying: $0.utf8) } : nil
         do {
             switch algorithm {
             case "ssh-ed25519": key = .ed25519(try .init(sshEd25519: normalised, decryptionKey: decryptionKey))
@@ -671,12 +717,20 @@ private struct SSHContainerReader {
     mutating func take(_ length: Int) throws -> Data {
         guard length >= 0, length <= remaining else { throw IdentityError.malformedKey }
         defer { offset += length }
-        return data.subdata(in: offset..<(offset + length))
+        let start = data.startIndex + offset
+        return data.subdata(in: start..<(start + length))
     }
     mutating func integer() throws -> UInt32 {
         try take(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
     }
     mutating func field() throws -> Data { try take(Int(integer())) }
+    /// Passes over a field without copying it, and returns its length.
+    mutating func skipField() throws -> Int {
+        let length = try Int(integer())
+        guard length <= remaining else { throw IdentityError.malformedKey }
+        offset += length
+        return length
+    }
     mutating func string() throws -> String {
         guard let value = String(data: try field(), encoding: .utf8) else { throw IdentityError.malformedKey }
         return value

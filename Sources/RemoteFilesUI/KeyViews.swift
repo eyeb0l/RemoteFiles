@@ -257,7 +257,7 @@ private struct KeyCreationView: View {
         isWorking = true; message = nil
         operation = Task {
             do {
-                let text = try await Task.detached(priority: .userInitiated) { try KeyFileReader.read(url) }.value
+                let text = try await Task.detached(priority: .userInitiated) { try PrivateKeyFile.readText(url) }.value
                 try Task.checkCancellation()
                 privateText = text; selectedSource = url.lastPathComponent
                 if name.isEmpty { name = url.lastPathComponent }
@@ -299,21 +299,6 @@ private struct KeyCreationView: View {
 
     private func clearSecrets() { privateText = ""; passphrase = ""; selectedSource = nil }
     private func cancel() { operation?.cancel(); clearSecrets(); dismiss() }
-}
-
-private enum KeyFileReader {
-    static func read(_ url: URL) throws -> String {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard values.isRegularFile == true, (values.fileSize ?? 0) <= 256 * 1024 else { throw IdentityError.malformedKey }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        // Read one extra byte to enforce the bound even if the file grows after the size check.
-        let data = try handle.read(upToCount: 256 * 1024 + 1) ?? Data()
-        guard data.count <= 256 * 1024, let text = String(data: data, encoding: .utf8) else { throw IdentityError.malformedKey }
-        return text
-    }
 }
 
 struct TrustView: View {

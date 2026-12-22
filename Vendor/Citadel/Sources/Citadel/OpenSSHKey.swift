@@ -29,19 +29,18 @@ extension Insecure.RSA.PrivateKey: ByteBufferConvertible {
             let nBytes = buffer.readBytes(length: Int(nBytesLength)),
             let eBytesLength = buffer.readInteger(as: UInt32.self),
             let eBytes = buffer.readBytes(length: Int(eBytesLength)),
-            let dLength = buffer.readInteger(as: UInt32.self),
-            let dBytes = buffer.readBytes(length: Int(dLength)),
-            let iqmpLength = buffer.readInteger(as: UInt32.self),
-            let _ = buffer.readData(length: Int(iqmpLength)),
-            let pLength = buffer.readInteger(as: UInt32.self),
-            let _ = buffer.readData(length: Int(pLength)),
-            let qLength = buffer.readInteger(as: UInt32.self),
-            let _ = buffer.readData(length: Int(qLength))
+            // RemoteFiles: slices, which copy nothing out of the private section.
+            let d = buffer.readSSHBuffer(),
+            buffer.readSSHBuffer() != nil, // iqmp
+            buffer.readSSHBuffer() != nil, // p
+            buffer.readSSHBuffer() != nil // q
         else {
             throw InvalidOpenSSHKey.invalidLayout
         }
         
-        let privateExponent = CCryptoBoringSSL_BN_bin2bn(dBytes, dBytes.count, nil)!
+        let privateExponent = d.withUnsafeReadableBytes {
+            CCryptoBoringSSL_BN_bin2bn($0.bindMemory(to: UInt8.self).baseAddress, $0.count, nil)!
+        }
         let publicExponent = CCryptoBoringSSL_BN_bin2bn(eBytes, eBytes.count, nil)!
         let modulus = CCryptoBoringSSL_BN_bin2bn(nBytes, nBytes.count, nil)!
 
@@ -64,7 +63,7 @@ extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
         }
         
         guard
-            let privateKeyBytes = privateKey.readBytes(length: 32),
+            let seed = privateKey.readSlice(length: 32),
             let publicKeyBytes = privateKey.readSlice(length: privateKey.readableBytes)
         else {
             throw InvalidOpenSSHKey.missingPublicKeyInPrivateKey
@@ -74,7 +73,8 @@ extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
             throw InvalidOpenSSHKey.invalidPublicKeyInPrivateKey
         }
         
-        return try Self.init(rawRepresentation: privateKeyBytes)
+        // RemoteFiles: read in place, so the seed is not copied out of the private section.
+        return try seed.withUnsafeReadableBytes { try Self.init(rawRepresentation: $0) }
     }
     
     @discardableResult
@@ -88,10 +88,16 @@ extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
     
     /// Creates a new OpenSSH formatted private key
     public func makeSSHRepresentation(comment: String = "") -> String {
+        String(decoding: makeSSHRepresentationData(comment: comment), as: UTF8.self)
+    }
+
+    /// RemoteFiles: the same file as bytes that are wiped when released. A `String` can't be.
+    public func makeSSHRepresentationData(comment: String = "") -> Data {
         let allocator = ByteBufferAllocator()
         
-        var buffer = allocator.buffer(capacity: Int(UInt16.max))
-        buffer.reserveCapacity(Int(UInt16.max))
+        // Room for everything from the start: growing would free the smaller allocation unwiped.
+        var buffer = allocator.buffer(capacity: Int(UInt16.max) + comment.utf8.count)
+        defer { buffer.wipeStorage() }
         
         buffer.writeString("openssh-key-v1")
         buffer.writeInteger(0x00 as UInt8)
@@ -109,7 +115,8 @@ extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
         }
         buffer.writeSSHString(&publicKeyBuffer)
         
-        var privateKeyBuffer = allocator.buffer(capacity: Int(UInt8.max))
+        var privateKeyBuffer = allocator.buffer(capacity: Int(UInt8.max) + comment.utf8.count)
+        defer { privateKeyBuffer.wipeStorage() }
         
         // checksum
         let checksum = UInt32.random(in: .min ... .max)
@@ -127,22 +134,29 @@ extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
         }
         buffer.writeSSHString(&privateKeyBuffer)
         
-        let base64 = buffer.readData(length: buffer.readableBytes)!.base64EncodedString()
-        
-        var string = "-----BEGIN OPENSSH PRIVATE KEY-----\n"
-        string += base64
-        string += "\n"
-        string += "-----END OPENSSH PRIVATE KEY-----\n"
-        
-        return string
+        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----\n".utf8
+        let end = "\n-----END OPENSSH PRIVATE KEY-----\n".utf8
+        let bodyEnd = begin.count + (buffer.readableBytes + 2) / 3 * 4
+        return SecretMemory.data(count: bodyEnd + end.count) { file in
+            file.copyBytes(from: begin)
+            buffer.withUnsafeReadableBytes { container in
+                // Also writes a NUL after the base64, which `end` replaces.
+                _ = CCryptoBoringSSL_EVP_EncodeBlock(
+                    file.baseAddress!.assumingMemoryBound(to: UInt8.self) + begin.count,
+                    container.bindMemory(to: UInt8.self).baseAddress!,
+                    container.count
+                )
+            }
+            UnsafeMutableRawBufferPointer(rebasing: file[bodyEnd...]).copyBytes(from: end)
+        }
     }
 }
 
 extension ByteBuffer {
     mutating func decryptAES(
         cipher: OpaquePointer,
-        key: [UInt8],
-        iv: [UInt8]
+        key: UnsafeRawBufferPointer,
+        iv: UnsafeRawBufferPointer
     ) throws {
         guard self.readableBytes % 16 == 0 else {
             throw InvalidOpenSSHKey.invalidPadding
@@ -154,30 +168,18 @@ extension ByteBuffer {
         guard CCryptoBoringSSL_EVP_CipherInit(
             context,
             cipher,
-            key,
-            iv,
+            key.bindMemory(to: UInt8.self).baseAddress,
+            iv.bindMemory(to: UInt8.self).baseAddress,
             0
         ) == 1 else {
             throw OpenSSH.KeyError.cryptoError
         }
         
+        // RemoteFiles: in place, which CTR mode allows, so no plaintext block is left on the stack.
         try self.withUnsafeMutableReadableBytes { buffer in
-            var byteBufferPointer = buffer.bindMemory(to: UInt8.self).baseAddress!
-            try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16) { decryptedBuffer in
-                for _ in 0..<buffer.count / 16 {
-                    guard CCryptoBoringSSL_EVP_Cipher(
-                        context,
-                        decryptedBuffer.baseAddress!,
-                        byteBufferPointer,
-                        16
-                    ) == 1 else {
-                        throw CitadelError.cryptographicError
-                    }
-                    
-                    byteBufferPointer.update(from: decryptedBuffer.baseAddress!, count: 16)
-                    // Move the pointer forward to the next block
-                    byteBufferPointer += 16
-                }
+            let bytes = buffer.bindMemory(to: UInt8.self).baseAddress
+            guard buffer.isEmpty || CCryptoBoringSSL_EVP_Cipher(context, bytes, bytes, buffer.count) == 1 else {
+                throw CitadelError.cryptographicError
             }
         }
     }
@@ -224,8 +226,8 @@ enum OpenSSH {
         
         func decryptBuffer(
             _ buffer: inout ByteBuffer,
-            key: [UInt8],
-            iv: [UInt8]
+            key: UnsafeRawBufferPointer,
+            iv: UnsafeRawBufferPointer
         ) throws {
             switch self {
             case .none:
@@ -249,14 +251,14 @@ enum OpenSSH {
         func withKeyAndIV<T>(
             cipher: Cipher,
             basedOnDecryptionKey decryptionKey: Data?,
-            perform: (_ key: [UInt8], _ iv: [UInt8]) throws -> T
+            perform: (_ key: UnsafeRawBufferPointer, _ iv: UnsafeRawBufferPointer) throws -> T
         ) throws -> T {
             switch self {
             case .none:
                 // RemoteFiles: a cipher needs a key, and no derivation gives none. Handing AES the
                 // empty arrays made BoringSSL read its key and IV from past their ends.
                 guard cipher.keyLength == 0 else { throw KeyError.missingDecryptionKey }
-                return try perform([], [])
+                return try perform(UnsafeRawBufferPointer(start: nil, count: 0), UnsafeRawBufferPointer(start: nil, count: 0))
             case .bcrypt(var salt, let iterations):
                 // RemoteFiles: empty data has no base address, which is force-unwrapped below.
                 guard let decryptionKey = decryptionKey, !decryptionKey.isEmpty else {
@@ -269,20 +271,25 @@ enum OpenSSH {
                 
                 return try decryptionKey.withUnsafeBytes { decryptionKey in
                     let salt = salt.readBytes(length: salt.readableBytes)!
-                    var key = [UInt8](repeating: 0, count: cipher.keyLength + cipher.ivLength)
-                    guard citadel_bcrypt_pbkdf(
-                        decryptionKey.baseAddress!,
-                        decryptionKey.count,
-                        salt,
-                        salt.count,
-                        &key,
-                        cipher.keyLength + cipher.ivLength,
-                        iterations
-                    ) == 0 else {
-                        throw KeyError.cryptoError
+                    // RemoteFiles: the key and IV exist only here, and are wiped when this returns or throws.
+                    let derived = try SecretMemory.data(count: cipher.keyLength + cipher.ivLength) { key in
+                        guard citadel_bcrypt_pbkdf(
+                            decryptionKey.bindMemory(to: UInt8.self).baseAddress!,
+                            decryptionKey.count,
+                            salt,
+                            salt.count,
+                            key.bindMemory(to: UInt8.self).baseAddress,
+                            key.count,
+                            iterations
+                        ) == 0 else {
+                            throw KeyError.cryptoError
+                        }
                     }
                     
-                    return try perform(Array(key[..<cipher.keyLength]), Array(key[cipher.keyLength...]))
+                    return try derived.withUnsafeBytes { derived in
+                        try perform(UnsafeRawBufferPointer(rebasing: derived[..<cipher.keyLength]),
+                                    UnsafeRawBufferPointer(rebasing: derived[cipher.keyLength...]))
+                    }
                 }
             }
         }
@@ -302,7 +309,6 @@ enum OpenSSH {
         let numberOfKeys: Int
         let publicKey: SSHKey.PublicKey
         let privateKey: SSHKey
-        let comment: String
         
         var keyType: KeyType {
             SSHKey.keyType
@@ -312,23 +318,22 @@ enum OpenSSH {
 
 extension OpenSSH.PrivateKey {
     init(string key: String, decryptionKey: Data? = nil) throws {
-        var key = key.replacingOccurrences(of: "\n", with: "")
+        // RemoteFiles: the text of an unencrypted key is itself secret, and a String can't be wiped. It is
+        // read where it is, and white space is skipped here so that callers need no tidied copy.
+        let text = SecretMemory.trimmed(key)
+        let begin = "-----BEGIN OPENSSH PRIVATE KEY-----", end = "-----END OPENSSH PRIVATE KEY-----"
         
-        guard
-            key.hasPrefix("-----BEGIN OPENSSH PRIVATE KEY-----"),
-            key.hasSuffix("-----END OPENSSH PRIVATE KEY-----")
-        else {
+        guard text.hasPrefix(begin), text.hasSuffix(end) else {
             throw InvalidOpenSSHKey.invalidOpenSSHBoundary
         }
         
-        key.removeLast("-----END OPENSSH PRIVATE KEY-----".utf8.count)
-        key.removeFirst("-----BEGIN OPENSSH PRIVATE KEY-----".utf8.count)
-        
-        guard let data = Data(base64Encoded: key) else {
+        guard let data = SecretMemory.data(base64Encoded: text.dropFirst(begin.count).dropLast(end.count)) else {
             throw InvalidOpenSSHKey.invalidBase64Payload
         }
         
         var buffer = ByteBuffer(data: data)
+        // Every way out of this initialiser, thrown errors included. Slices read from it share its storage.
+        defer { buffer.wipeStorage() }
         
         guard
             buffer.readString(length: "openssh-key-v1".utf8.count) == "openssh-key-v1",
@@ -367,6 +372,8 @@ extension OpenSSH.PrivateKey {
             throw InvalidOpenSSHKey.missingPrivateKeyBuffer
         }
         
+        // RemoteFiles: decrypting gives this slice storage of its own, which then holds the plaintext.
+        defer { privateKeyBuffer.wipeStorage() }
         try kdf.withKeyAndIV(
             cipher: cipher,
             basedOnDecryptionKey: decryptionKey
@@ -392,10 +399,10 @@ extension OpenSSH.PrivateKey {
         
         self.privateKey = try SSHKey.read(consuming: &privateKeyBuffer)
         
-        guard let comment = privateKeyBuffer.readSSHString() else {
+        // RemoteFiles: checked but not kept, as nothing uses it and a String copy could not be wiped.
+        guard privateKeyBuffer.readSSHBuffer() != nil else {
             throw InvalidOpenSSHKey.missingComment
         }
-        self.comment = comment
         
         let paddingLength = privateKeyBuffer.readableBytes
         
