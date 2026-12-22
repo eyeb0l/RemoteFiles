@@ -309,6 +309,55 @@ final class CompositeIdentityOpenSSHTests: XCTestCase {
             + "0 accepted; control accepted \(Self.accepted(try Self.text(server.logURL))[0].redactingFingerprints)")
     }
 
+    /// OpenSSH 10.5 knows only the experimental name, so its defaults refuse the composite identity even when
+    /// `authorized_keys` lists it. The app offers it once and nothing else.
+    func testTheReleaseBeforeRefusesTheCompositeIdentityAndIsOfferedNothingElse() async throws {
+        let suite = try Suite(), stores = try Stores(suite: suite), sshd = try suite.previousSSHD()
+        let authorised = try suite.write(try suite.text("composite-plain.pub") + suite.text("plain.pub"), named: "previous_authorized_keys")
+        let config = try suite.configuration(without: "PubkeyAcceptedAlgorithms")
+        let server = try await startLimitedSSHD(sessions: 10, options: ["AuthorizedKeysFile=" + authorised, "LogLevel=DEBUG2"],
+                                                config: config, sshd: sshd)
+        let composite = try await stores.importIdentity("composite-plain"), ordinary = try await stores.importIdentity("plain")
+        let profile = try await stores.profile(identity: composite, port: server.port, alsoHolding: [ordinary])
+        try await stores.pin(port: server.port)
+        let service = stores.service()
+        addTeardownBlock { await service.disconnect() }
+        do {
+            _ = try await service.readFile(profile: profile, path: suite.files + "/report.md", limit: 4096)
+            XCTFail("OpenSSH 10.5 has no ssh-mldsa44-ed25519")
+        } catch RemoteFileError.authenticationFailed {}
+        try await waitForLog(server.logURL, containing: "Connection closed by authenticating user")
+        let log = try Self.text(server.logURL)
+        XCTAssertTrue(log.contains("OpenSSH_10.5"), "The refusal must come from the previous release")
+        XCTAssertTrue(log.contains("unsupported public key algorithm: \(Self.composite)"), log)
+        XCTAssertTrue(Self.accepted(log).isEmpty)
+        XCTAssertEqual(Self.requests(log, method: "publickey"), 1, "The composite key is offered once")
+        XCTAssertEqual(Self.requests(log, method: "password"), 0)
+        XCTAssertEqual(Self.requests(log, method: "keyboard-interactive"), 0)
+        XCTAssertFalse(log.contains(ordinary.fingerprint), "The other key in the store is never offered")
+
+        let control = try await stores.profile(identity: ordinary, port: server.port, alsoHolding: [composite])
+        let bytes = try await service.readFile(profile: control, path: suite.files + "/report.md", limit: 4096)
+        XCTAssertEqual(bytes, Self.report)
+        XCTAssertEqual(Self.accepted(try Self.text(server.logURL)), ["\(suite.username) ED25519 \(ordinary.fingerprint)"])
+        Self.record("OpenSSH 10.5p1 defaults: 1 publickey request, 0 password, 0 keyboard-interactive, 0 accepted; "
+            + "control accepted \(Self.accepted(try Self.text(server.logURL))[0].redactingFingerprints)")
+    }
+
+    /// A key OpenSSH 10.5 itself generated is refused with advice to generate it again, with or without its
+    /// passphrase, and nothing of it is kept.
+    func testAKeyTheReleaseBeforeGeneratedIsRefusedWithAdviceToGenerateItAgain() async throws {
+        let suite = try Suite(), stores = try Stores(suite: suite)
+        _ = try suite.previousSSHD()
+        for (file, passphrase) in [("superseded-plain", nil), ("superseded-encrypted", nil), ("superseded-encrypted", "fixture-passphrase")] as [(String, String?)] {
+            XCTAssertTrue(try suite.text(file + ".pub").hasPrefix(CompositeIdentityPolicy.supersededAlgorithm + " "))
+            do { _ = try await stores.importIdentity(file, passphrase: passphrase); XCTFail("\(file) must be refused") }
+            catch { XCTAssertEqual(error as? IdentityError, .unsupportedFormat(CompositeIdentityPolicy.supersededMessage)) }
+        }
+        XCTAssertTrue(stores.secrets.isEmpty)
+        Self.record("OpenSSH 10.5p1's own key: refused as superseded, plain and encrypted")
+    }
+
     /// A composite key the server does not list is refused after its one offer, and the listed one still works.
     func testAnUnauthorisedCompositeKeyIsRefusedAfterItsOneOffer() async throws {
         let suite = try Suite(), stores = try Stores(suite: suite)
@@ -718,6 +767,17 @@ private struct Suite {
                      "host-pinned.pub", "jump-host-pinned.pub", "jump_config"] {
             guard FileManager.default.fileExists(atPath: path(name)) else { throw MissingPrerequisite("the fixture has no \(name).") }
         }
+    }
+
+    /// The previous release's `sshd`, for the tests that need one. They skip in a run that did not ask for it.
+    func previousSSHD() throws -> String {
+        guard let sshd = OpenSSHTools.previousSSHD else {
+            throw XCTSkip("Add REMOTEFILES_OPENSSH_PREVIOUS=10.5p1 for the release before the suite's.")
+        }
+        for name in ["superseded-plain", "superseded-encrypted"] where !FileManager.default.fileExists(atPath: path(name)) {
+            throw MissingPrerequisite("the fixture has no \(name).")
+        }
+        return sshd
     }
 
     func path(_ name: String) -> String { directory + "/" + name }

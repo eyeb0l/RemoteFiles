@@ -2,14 +2,36 @@
 # Runs an independent, loopback-only OpenSSH fixture. Never reads existing SSH keys/config.
 #
 # By default the fixture is the system's OpenSSH on fixed ports. REMOTEFILES_OPENSSH_SUITE=10.6p2
-# instead uses one privately built release (scripts/build-openssh-suite.sh) for every OpenSSH
+# instead uses one privately built release (docs/DEVELOPMENT.md) for every OpenSSH
 # program, and runs the fixture and the given command in a sandbox with no network beyond loopback.
 # That mode fails, rather than falling back to the system's OpenSSH, when the suite is missing.
+# REMOTEFILES_OPENSSH_PREVIOUS=10.5p1 adds the release before it, for tests of what an older server
+# refuses and of the superseded key it generates. The fixture's own servers stay on the suite.
 set -euo pipefail
 umask 077
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 suite="${REMOTEFILES_OPENSSH_SUITE:-}"
+previous="${REMOTEFILES_OPENSSH_PREVIOUS:-}"
 policy="${REMOTEFILES_TEST_USER_AUTH:-conventional}"
+if [ -n "$previous" ]; then
+  if [ -z "$suite" ]; then echo "REMOTEFILES_OPENSSH_PREVIOUS needs REMOTEFILES_OPENSSH_SUITE=10.6p2." >&2; exit 2; fi
+  case "$previous" in
+    10.5p1) ;;
+    *) echo "REMOTEFILES_OPENSSH_PREVIOUS=$previous is not a pinned OpenSSH release. Supported: 10.5p1." >&2; exit 2 ;;
+  esac
+  previous_prefix="${REMOTEFILES_OPENSSH_PREVIOUS_PREFIX:-$repo/.build/openssh-suite/$previous}"
+  for tool in bin/ssh-keygen sbin/sshd libexec/sshd-session libexec/sshd-auth; do
+    if [ ! -x "$previous_prefix/$tool" ]; then
+      echo "OpenSSH $previous was requested, but $previous_prefix/$tool is missing. Build $previous first: see 'Matched OpenSSH suite' in docs/DEVELOPMENT.md." >&2
+      exit 2
+    fi
+  done
+  version="$("$previous_prefix/sbin/sshd" -V 2>&1 | head -n 1)"
+  case "$version" in
+    "OpenSSH_$previous,"*) ;;
+    *) echo "OpenSSH $previous was requested, but $previous_prefix/sbin/sshd reports: $version" >&2; exit 2 ;;
+  esac
+fi
 keygen=ssh-keygen
 sshd=/usr/sbin/sshd
 sftp_server=/usr/libexec/sftp-server
@@ -22,7 +44,7 @@ if [ -n "$suite" ]; then
   keygen="$prefix/bin/ssh-keygen"; sshd="$prefix/sbin/sshd"; sftp_server="$prefix/libexec/sftp-server"
   for tool in "$keygen" "$sshd" "$sftp_server" "$prefix/bin/ssh" "$prefix/libexec/sshd-session" "$prefix/libexec/sshd-auth"; do
     if [ ! -x "$tool" ]; then
-      echo "OpenSSH $suite was requested, but $tool is missing. Build the suite with scripts/build-openssh-suite.sh $suite." >&2
+      echo "OpenSSH $suite was requested, but $tool is missing. Build $suite first: see 'Matched OpenSSH suite' in docs/DEVELOPMENT.md." >&2
       exit 2
     fi
   done
@@ -147,6 +169,11 @@ if [ -n "$suite" ]; then
   else
     cat "$fixture/composite_authorized_keys" >> "$fixture/authorized_keys"
   fi
+  if [ -n "$previous" ]; then
+    # What `-t mldsa44-ed25519` meant before 10.6: the experimental ssh-mldsa44-ed25519@openssh.com.
+    "$previous_prefix/bin/ssh-keygen" -q -t mldsa44-ed25519 -N '' -C 'fixture superseded' -f "$fixture/superseded-plain"
+    "$previous_prefix/bin/ssh-keygen" -q -t mldsa44-ed25519 -N 'fixture-passphrase' -C 'fixture superseded encrypted' -f "$fixture/superseded-encrypted"
+  fi
   # The host keys tests pin come from the private halves, not from what a listener presents.
   "$keygen" -y -f "$fixture/host" > "$fixture/host-pinned.pub"
   "$keygen" -y -f "$fixture/jump-host" > "$fixture/jump-host-pinned.pub"
@@ -226,6 +253,10 @@ if [ -n "$suite" ]; then
     echo "ssh-keygen: $keygen"
     echo "sftp-server: $sftp_server"
     if [ -f "$prefix/PROVENANCE" ]; then sed 's/^/provenance: /' "$prefix/PROVENANCE"; fi
+    if [ -n "$previous" ]; then
+      echo "previous release: $("$previous_prefix/sbin/sshd" -V 2>&1 | head -n 1) at $previous_prefix"
+      if [ -f "$previous_prefix/PROVENANCE" ]; then sed 's/^/previous provenance: /' "$previous_prefix/PROVENANCE"; fi
+    fi
     echo "sandbox: network limited to loopback; egress check passed"
     echo "user authentication policy: $policy"
     echo "requested ports: destination $port, bastion $jump_port"
@@ -290,6 +321,7 @@ if [ -n "$suite" ]; then
   export REMOTEFILES_OPENSSH_KEYGEN="$keygen"
   export REMOTEFILES_OPENSSH_SFTP_SERVER="$sftp_server"
   export REMOTEFILES_TEST_USER_AUTH="$policy"
+  if [ -n "$previous" ]; then export REMOTEFILES_OPENSSH_PREVIOUS_SSHD="$previous_prefix/sbin/sshd"; fi
 fi
 export REMOTEFILES_SFTP_FIXTURE="$fixture"
 export REMOTEFILES_SFTP_PORT="$port"

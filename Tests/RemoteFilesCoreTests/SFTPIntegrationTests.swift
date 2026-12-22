@@ -2754,7 +2754,8 @@ private struct HookedOfflineService: RemoteFileService, SnapshotBatchDownloading
 extension XCTestCase {
     /// Starts a disposable sshd on the loopback fixture with this test's channel limit and options.
     /// `config` names the fixture's configuration to start from: the destination's, or the bastion's.
-    func startLimitedSSHD(sessions: Int, options: [String] = [], config: String = "sshd_config") async throws -> (port: Int, logURL: URL) {
+    func startLimitedSSHD(sessions: Int, options: [String] = [], config: String = "sshd_config",
+                          sshd: String = OpenSSHTools.sshd) async throws -> (port: Int, logURL: URL) {
         let original = try Fixture()
         let reservation = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .bind(host: "127.0.0.1", port: 0).get()
@@ -2765,7 +2766,7 @@ extension XCTestCase {
         _ = FileManager.default.createFile(atPath: logURL.path, contents: nil)
         let log = try FileHandle(forWritingTo: logURL)
         let server = Process()
-        server.executableURL = URL(fileURLWithPath: OpenSSHTools.sshd)
+        server.executableURL = URL(fileURLWithPath: sshd)
         server.arguments = ["-D", "-e", "-f", original.directory + "/" + config, "-p", String(port),
                             "-o", "MaxSessions=\(sessions)", "-o", "PidFile=" + original.directory + "/\(name).pid"]
             + options.flatMap { ["-o", $0] }
