@@ -860,31 +860,33 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
             if restarted:
                 self.assertTrue(start.call_args.args[1].composite)
 
-    def test_the_composite_suite_needs_the_pinned_openssh(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "ROOT", Path(directory)):
-            with self.assertRaisesRegex(lab.LabError, "build-openssh-suite.sh 10.6p2"):
-                lab.composite_tools()
-            prefix = Path(directory) / ".build/openssh-suite/10.6p2"
-            for tool in ("sbin/sshd", "bin/ssh-keygen"):
-                (prefix / tool).parent.mkdir(parents=True)
-                (prefix / tool).write_text("#!/bin/sh\necho 'OpenSSH_10.6p1, LibreSSL' >&2\n")
-                (prefix / tool).chmod(0o755)
-            with self.assertRaisesRegex(lab.LabError, "reports OpenSSH_10.6p1"):
-                lab.composite_tools()
+    def test_the_composite_server_is_the_systems_sandboxed_openssh(self):
+        def answers(kinds):
+            return lambda command, **options: type("Result", (), {"stdout": kinds, "stderr": "OpenSSH_10.5p1, LibreSSL 3.3.6\n"})()
+        with patch.object(lab.subprocess, "run", answers("ssh-ed25519\nssh-mldsa44-ed25519@openssh.com\n")):
+            with self.assertRaisesRegex(lab.LabError, "OpenSSH_10.5p1 has no ssh-mldsa44-ed25519"):
+                lab.composite_openssh()
+        with patch.object(lab.subprocess, "run", answers("ssh-ed25519\nssh-mldsa44-ed25519\n")):
+            self.assertEqual(lab.composite_openssh(), "OpenSSH_10.5p1")
+        # The pinned builds have no pre-authentication sandbox and must stay off the tailnet.
+        source = Path(lab.__file__).read_text()
+        self.assertNotIn(".build/openssh-suite", source)
+        self.assertEqual(source.count('/sshd", "-D"'), 1)
+        self.assertIn('["/usr/sbin/sshd", "-D"', source)
 
     def test_the_composite_servers_log_must_name_the_labs_keys_and_a_hybrid_exchange(self):
         keys = {"composite": "SHA256:one", "composite-encrypted": "SHA256:two"}
         line = "Accepted publickey for user from 127.0.0.1 port 50001 ssh2: {} {}\n"
         exchange = "debug1: kex: algorithm: mlkem768x25519-sha256 [preauth]\n"
         both = exchange + line.format("MLDSA44-ED25519", "SHA256:one") + exchange + line.format("MLDSA44-ED25519", "SHA256:two")
-        result = lab.verify_composite(both, keys)
+        result = lab.verify_composite(both, keys, "OpenSSH_10.6p1")
         self.assertEqual(result["problems"], [])
         self.assertEqual(result["key_exchanges"], ["mlkem768x25519-sha256"])
-        self.assertEqual(lab.verify_composite(exchange + line.format("MLDSA44-ED25519", "SHA256:one"), keys)["problems"],
+        self.assertEqual(lab.verify_composite(exchange + line.format("MLDSA44-ED25519", "SHA256:one"), keys, "OpenSSH_10.6p1")["problems"],
                          ["never accepted the composite-encrypted key"])
-        self.assertIn("not one of the lab's", lab.verify_composite(both + line.format("ED25519", "SHA256:one"), keys)["problems"][0])
-        self.assertIn("curve25519-sha256", lab.verify_composite(both + "debug1: kex: algorithm: curve25519-sha256 [preauth]\n", keys)["problems"][0])
-        self.assertEqual(len(lab.verify_composite("", keys)["problems"]), 3)
+        self.assertIn("not one of the lab's", lab.verify_composite(both + line.format("ED25519", "SHA256:one"), keys, "OpenSSH_10.6p1")["problems"][0])
+        self.assertIn("curve25519-sha256", lab.verify_composite(both + "debug1: kex: algorithm: curve25519-sha256 [preauth]\n", keys, "OpenSSH_10.6p1")["problems"][0])
+        self.assertEqual(len(lab.verify_composite("", keys, "OpenSSH_10.6p1")["problems"]), 3)
 
     def test_the_composite_suite_holds_the_fixture(self):
         args = type("Args", (), {"suite": ["composite"], "only": []})()

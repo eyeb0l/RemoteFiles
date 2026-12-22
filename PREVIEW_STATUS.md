@@ -332,7 +332,7 @@ Exact repeatable commands are in [Build and test](docs/DEVELOPMENT.md#reproducib
 | bcrypt 32; AES-256-CBC | Explicit unsupported-configuration rejection passed |
 | Missing/wrong passphrase; public-only; malformed | Specific rejection paths passed |
 
-This initial matrix covered Ed25519. RSA and ECDSA support was added on 21 October; security-key identities, PEM/PKCS#8 and other encryption/KDF formats remain unsupported. The parser permits AES-128/256-CTR with bcrypt rounds **1–31**, but every round count has not been tested. [KEY_SUPPORT.md](docs/KEY_SUPPORT.md) records the exact policy and secret lifecycle.
+This initial matrix covered Ed25519. RSA and ECDSA support was added on 21 October; security-key identities, PEM/PKCS#8 and other encryption/KDF formats remain unsupported. The parser permits AES-128/256-CTR with bcrypt rounds **1–32**, but every round count has not been tested. [KEY_SUPPORT.md](docs/KEY_SUPPORT.md) records the exact policy and secret lifecycle.
 
 ## Measurements and visual evidence
 

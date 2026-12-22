@@ -4,8 +4,8 @@ import Crypto
 import NIOSSH
 @testable import RemoteFilesCore
 
-/// Opt-in physical-device acceptance of the disabled `ssh-mldsa44-ed25519` prototype: the phone imports keys
-/// OpenSSH 10.6p2 generated, signs with them and reads over SFTP from that release, reached over its own network.
+/// Opt-in physical-device acceptance of the disabled `ssh-mldsa44-ed25519` prototype: the device imports keys
+/// the Mac's own OpenSSH (10.6 or later) generated, signs with them and reads over SFTP from it, over its own network.
 /// The server accepts composite keys alone. The lab checks its log afterwards, which these tests cannot see:
 /// `scripts/device-lab.py test --suite composite`. Kept outside the default target, like the channel suite.
 final class DeviceCompositeIdentityAcceptanceTests: XCTestCase {

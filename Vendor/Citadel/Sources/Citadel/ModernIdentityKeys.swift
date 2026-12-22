@@ -220,7 +220,9 @@ public struct MLDSA44Ed25519PrivateKey: NIOSSHPrivateKeyProtocol, Sendable {
     let ed25519: Curve25519.Signing.PrivateKey
     let compositePublicKey: MLDSA44Ed25519PublicKey
 
-    public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws {
+    /// The only way in from outside this module, and SPI so that a plain `import Citadel` cannot use it:
+    /// RemoteFiles reads such a key only through `IdentityStore`, which refuses it in the app.
+    @_spi(CompositeIdentity) public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws {
         let parsed = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey)
         // The container's outer public key must be the one both seeds derive.
         guard parsed.publicKey == parsed.privateKey.compositePublicKey else { throw InvalidOpenSSHKey.invalidPublicKeyInPrivateKey }

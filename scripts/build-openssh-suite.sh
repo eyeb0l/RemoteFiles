@@ -28,6 +28,10 @@ fi
 if [ -x "$prefix/sbin/sshd" ] && [ "$("$prefix/sbin/sshd" -V 2>&1 | cut -d, -f1)" = "OpenSSH_$version" ]; then
   echo "OpenSSH $version is already built in $prefix"; exit 0
 fi
+# The install below replaces the whole prefix, so it must be one this script made, or empty.
+if [ -e "$prefix" ] && [ ! -f "$prefix/PROVENANCE" ] && [ -n "$(ls -A "$prefix" 2>/dev/null || echo unreadable)" ]; then
+  echo "$prefix exists and has no PROVENANCE, so this script did not make it. Nothing was built or deleted." >&2; exit 2
+fi
 work="$(mktemp -d /private/tmp/remotefiles-openssh-build.XXXXXX)"
 trap 'rm -rf "$work"' EXIT INT TERM
 tarball="$work/openssh-$version.tar.gz"
@@ -52,6 +56,7 @@ make -j"$(sysctl -n hw.ncpu)" > "$work/make.log" 2>&1 || { tail -n 40 "$work/mak
 # install-nokeys: no host keys are generated and the installed configuration is never used.
 rm -rf "$prefix"
 mkdir -p "$prefix/run"
+: > "$prefix/PROVENANCE"  # marks an interrupted install as replaceable; filled in below
 make install-nokeys >> "$work/make.log" 2>&1 || { tail -n 40 "$work/make.log" >&2; exit 1; }
 built="$("$prefix/sbin/sshd" -V 2>&1 | cut -d, -f1)"
 if [ "$built" != "OpenSSH_$version" ]; then echo "Built $built, expected OpenSSH_$version." >&2; exit 1; fi

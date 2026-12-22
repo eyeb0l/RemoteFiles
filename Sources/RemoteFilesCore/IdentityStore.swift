@@ -2,7 +2,7 @@ import Foundation
 import Security
 import LocalAuthentication
 import Crypto
-import Citadel
+@_spi(CompositeIdentity) import Citadel
 import NIOSSH
 
 /// Safe to persist with connection metadata. This value never contains private material.
@@ -645,7 +645,7 @@ enum OpenSSHIdentityParser {
             let rounds = try kdfReader.integer()
             // The same range as Citadel's parser. OpenSSH 10.6p2 encrypts with 32 rounds by default.
             guard !salt.isEmpty, kdfReader.remaining == 0, (1...32).contains(rounds) else {
-                throw IdentityError.unsupportedFormat("Encrypted keys are supported with 1 to 32 bcrypt rounds. Re-encrypt a copy with ssh-keygen -p -a 16 -f <key>, or generate a dedicated app identity instead.")
+                throw IdentityError.unsupportedFormat("Encrypted keys are supported with 1 to 32 bcrypt rounds. Re-encrypt a copy with ssh-keygen -p -a 32 -f <key>, or generate a dedicated app identity instead.")
             }
         } else {
             guard kdf == "none", options.isEmpty else { throw IdentityError.malformedKey }

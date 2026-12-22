@@ -61,9 +61,10 @@ markers the tests printed, what the lab did). Nothing goes to `/private/tmp`, wh
   `testPreparePublicIdentity`, which the lab adds.
 - **composite** — `DeviceCompositeIdentityAcceptanceTests`, for the disabled
   [composite identity prototype](KEY_SUPPORT.md#composite-post-quantum-identity-prototype). The fixture gains a server
-  on port 22364 (`server start --composite`, which the suite does itself) from the pinned OpenSSH 10.6p2 of
-  [the matched suite](DEVELOPMENT.md#matched-openssh-suite), which must be built first. It accepts composite keys only,
-  and that release's `ssh-keygen` makes the two it lists. The device imports them, signs in and compares what it reads
+  on port 22364 (`server start --composite`, which the suite does itself) running macOS's own OpenSSH,
+  which must be 10.6 or later. The pinned builds of [the matched suite](DEVELOPMENT.md#matched-openssh-suite) have no
+  pre-authentication sandbox on macOS, so they stay on loopback and never serve the tailnet. It accepts composite keys
+  only, and the system's `ssh-keygen` makes the two it lists. The device imports them, signs in and compares what it reads
   over SFTP; the ordinary server, which doesn't list them, must refuse. Afterwards the lab reads the composite server's
   own log and fails the run unless it accepted both keys, nothing else, and only after a hybrid key exchange.
 - **ui** — `RemoteFilesUITests`, the demo-mode journeys. Long on a device; prefer `--only`.

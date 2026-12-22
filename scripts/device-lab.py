@@ -59,7 +59,7 @@ PYTHON = "/usr/bin/python3"  # Little Snitch on the shared Mac allows this one f
 BASE_PORT = 22360
 SUITES = {
     "channel": ["RemoteFilesTests/DeviceChannelAcceptanceTests"],
-    # The disabled ssh-mldsa44-ed25519 prototype (docs/KEY_SUPPORT.md), signing in from the device to OpenSSH 10.6p2.
+    # The disabled ssh-mldsa44-ed25519 prototype (docs/KEY_SUPPORT.md), signing in from the device to macOS's own OpenSSH.
     "composite": ["RemoteFilesTests/DeviceCompositeIdentityAcceptanceTests"],
     "ui": ["RemoteFilesUITests/RemoteFilesUITests"],
     # The real-server transfer journeys (docs/REAL_SERVER_ACCEPTANCE.md, 21 November 2026), with the Mac doing what a
@@ -79,7 +79,6 @@ TRANSFER_RATE = "16mbit"  # long enough to interrupt a 96 MiB copy, as on 21 Nov
 TRANSFER_CUT_AT = 25 << 20  # bytes of the partial copy on the server when the network is cut
 TRANSFER_CUT_SECONDS = 25
 UPLOAD_NAME = "lab-upload.bin"
-COMPOSITE_SUITE = "10.6p2"  # scripts/build-openssh-suite.sh; macOS's own OpenSSH is another release
 COMPOSITE_KEYS = ("composite", "composite-encrypted")
 COMPOSITE_PASSPHRASE = "fixture-passphrase"
 # Appearance variants for `test --look` and `look --preset`. Keys are devicectl's own option names.
@@ -689,32 +688,30 @@ def sftp_only(server):
     return command, f"ForceCommand {command}\nDisableForwarding yes\nPermitTTY no\n"
 
 
-def composite_tools():
-    """The pinned OpenSSH's sshd and ssh-keygen. Nothing stands in for a missing build."""
-    prefix = ROOT / ".build/openssh-suite" / COMPOSITE_SUITE
-    tools = prefix / "sbin/sshd", prefix / "bin/ssh-keygen"
-    if not all(os.access(tool, os.X_OK) for tool in tools):
-        raise LabError(f"OpenSSH {COMPOSITE_SUITE} is not built in {prefix}: run scripts/build-openssh-suite.sh {COMPOSITE_SUITE}.")
-    version = subprocess.run([str(tools[0]), "-V"], capture_output=True, text=True).stderr.split(",")[0]
-    if version != f"OpenSSH_{COMPOSITE_SUITE}":
-        raise LabError(f"{tools[0]} reports {version}, not OpenSSH_{COMPOSITE_SUITE}.")
-    return tools
+def composite_openssh():
+    """The version of macOS's own OpenSSH, once it is known to have composite keys (10.6 and later). The pinned builds
+    of scripts/build-openssh-suite.sh have no pre-authentication sandbox, so they never listen on the tailnet."""
+    kinds = subprocess.run(["/usr/bin/ssh", "-Q", "key"], capture_output=True, text=True).stdout.split()
+    version = subprocess.run(["/usr/bin/ssh", "-V"], capture_output=True, text=True).stderr.split(",")[0].strip()
+    if "ssh-mldsa44-ed25519" not in kinds:
+        raise LabError(f"This Mac's {version or 'OpenSSH'} has no ssh-mldsa44-ed25519 keys; the composite suite needs macOS with OpenSSH 10.6 or later.")
+    return version
 
 
 def composite_daemon(server, port, sftp, only):
     """The config of a server accepting ssh-mldsa44-ed25519 alone, and its two disposable keys: one plain, one
     encrypted with this release's default rounds. DEBUG1 logs the key exchange each connection agreed."""
-    _, keygen = composite_tools()
+    composite_openssh()
     for name, passphrase in zip(COMPOSITE_KEYS, ("", COMPOSITE_PASSPHRASE)):
         if not (server / name).exists():
-            run([str(keygen), "-q", "-t", "mldsa44-ed25519", "-N", passphrase, "-C", f"remotefiles-device-lab-{name}",
+            run(["/usr/bin/ssh-keygen", "-q", "-t", "mldsa44-ed25519", "-N", passphrase, "-C", f"remotefiles-device-lab-{name}",
                  "-f", str(server / name)])
     (server / "composite_keys").write_text("".join("restrict " + (server / f"{name}.pub").read_text() for name in COMPOSITE_KEYS))
     return sshd_config(server, "composite", port, f"{server}/composite_keys",
                        only + "PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519\n", sftp, log="DEBUG1")
 
 
-def verify_composite(log_text, fingerprints):
+def verify_composite(log_text, fingerprints, server):
     """What the composite server's own log says of a run. The device's tests can't see it, and a pass there means
     little unless this server accepted these keys, and only these, after a hybrid key exchange."""
     accepted = re.findall(r"Accepted publickey for \S+ from \S+ port \d+ ssh2: (\S+) (SHA256:\S+)", log_text)
@@ -725,7 +722,7 @@ def verify_composite(log_text, fingerprints):
                  if fingerprint not in [found for _, found in accepted]]
     if exchanges != ["mlkem768x25519-sha256"]:
         problems.append(f"key exchanges agreed: {', '.join(exchanges) or 'none'}")
-    return {"server": f"OpenSSH_{COMPOSITE_SUITE}", "accepted": [" ".join(pair) for pair in accepted], "key_exchanges": exchanges,
+    return {"server": server, "accepted": [" ".join(pair) for pair in accepted], "key_exchanges": exchanges,
             "problems": problems}
 
 
@@ -747,7 +744,7 @@ def start_fixture(server, args):
     port = args.port
     composite = getattr(args, "composite", False)
     if composite:
-        composite_tools()
+        openssh = composite_openssh()
     (server / "run").mkdir(parents=True, exist_ok=True)
     (server / "logs").mkdir(exist_ok=True)
     os.chmod(server, 0o700)
@@ -790,8 +787,8 @@ def start_fixture(server, args):
              "fingerprint": run(["ssh-keygen", "-lf", str(server / "host_ed25519.pub")]).stdout.split()[1],
              "started": datetime.datetime.now().isoformat(timespec="seconds")}
     if composite:
-        state["composite_port"] = port + 4
-        state["composite_fingerprints"] = {name: run([str(composite_tools()[1]), "-lf", str(server / f"{name}.pub")]).stdout.split()[1]
+        state["composite_port"], state["composite_openssh"] = port + 4, openssh
+        state["composite_fingerprints"] = {name: run(["/usr/bin/ssh-keygen", "-lf", str(server / f"{name}.pub")]).stdout.split()[1]
                                            for name in COMPOSITE_KEYS}
 
     children = []
@@ -809,8 +806,7 @@ def start_fixture(server, args):
 
     try:
         for name, config in configs.items():
-            daemon = str(composite_tools()[0]) if name == "composite" else "/usr/sbin/sshd"
-            started(name, [daemon, "-D", "-e", "-f", str(config)], server / "logs" / f"{name}-sshd.log", env)
+            started(name, ["/usr/sbin/sshd", "-D", "-e", "-f", str(config)], server / "logs" / f"{name}-sshd.log", env)
         for n in offsets:
             wait_banner("127.0.0.1", port + 100 + n)
         command = [PYTHON, "-I", "-B", str(server / "device_lab_proxy.py"), "serve", "--control", str(server / "run/proxy.sock")]
@@ -1891,7 +1887,7 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                 (evidence / f"{label}-composite-sshd.log").write_text(server_log)
                 # A test chosen alone may use one key only.
                 wanted = state["composite_fingerprints"] if SUITES["composite"][0] in [t.rstrip("/") for t in targets] else {}
-                run["composite"] = verify_composite(server_log, wanted) if wanted else None
+                run["composite"] = verify_composite(server_log, wanted, state["composite_openssh"]) if wanted else None
                 for line in (run["composite"] or {}).get("accepted", []):
                     print("  composite server accepted " + line)
                 for problem in (run["composite"] or {}).get("problems", []):
@@ -1958,7 +1954,7 @@ def main(argv=None):
     sub.add_argument("--address", help="address the device reaches (default: this Mac's tailnet IPv4)")
     sub.add_argument("--port", type=int, default=BASE_PORT)
     sub.add_argument("--fresh", action="store_true", help="regenerate the fixture files")
-    sub.add_argument("--composite", action="store_true", help=f"also run OpenSSH {COMPOSITE_SUITE} accepting composite keys only")
+    sub.add_argument("--composite", action="store_true", help="also run a server accepting composite keys only")
     sub.set_defaults(func=server_start)
     sub = server.add_parser("stop")
     sub.add_argument("--purge", action="store_true", help="also delete keys and files")

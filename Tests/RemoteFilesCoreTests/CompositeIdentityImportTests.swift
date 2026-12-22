@@ -3,7 +3,7 @@ import Foundation
 import Crypto
 import NIOCore
 import NIOPosix
-import Citadel
+@_spi(CompositeIdentity) import Citadel
 @testable import NIOSSH
 @testable import RemoteFilesCore
 

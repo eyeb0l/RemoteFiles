@@ -304,6 +304,10 @@ registered public key joins `SSHKeyExchangeStateMachine.supportedServerHostKeyAl
 identity must not widen the host keys the app proposes. NIOSSH needs no registration to sign with a custom
 key, and its source is unchanged. Authentication reuses `SSHAuthenticationMethod.privateKey`, a single offer.
 
+`MLDSA44Ed25519PrivateKey`'s only public initialiser is `@_spi(CompositeIdentity)`, so code that plainly
+imports Citadel cannot read such a key. `IdentityStore.swift` alone imports that SPI, which
+`scripts/test_repository_contracts.py` checks.
+
 `OpenSSHKey.swift` gains the key-type name and one check that applies to every key type: nothing may
 follow the private section of an `openssh-key-v1` container. The app's own container check already
 refused such a file.

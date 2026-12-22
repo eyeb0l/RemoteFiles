@@ -11,7 +11,7 @@ The implementation extends [Citadel's pinned OpenSSH parser](https://github.com/
 | OpenSSH Ed25519, RSA 2048–8192 bits, ECDSA P-256/P-384/P-521, unencrypted (`none`) | Supported; original private representation stored only in Keychain |
 | Any supported OpenSSH key above, AES-256-CTR + bcrypt 1–32 rounds | Supported, including a key encrypted by `ssh-keygen` with its default rounds |
 | Any supported OpenSSH key above, AES-128-CTR + bcrypt 1–32 rounds | Supported |
-| bcrypt rounds 0, or 33 or greater | Rejected with an unsupported-configuration message before any key is derived (re-encrypt a copy with `ssh-keygen -p -a 16 -f <key>` if needed) |
+| bcrypt rounds 0, or 33 or greater | Rejected with an unsupported-configuration message before any key is derived (re-encrypt a copy with `ssh-keygen -p -a 32 -f <key>` if needed) |
 | AES-CBC, other encryption/KDF formats | Rejected |
 | RSA below 2048 or above 8192 bits, DSA, security-key identities, PEM/PKCS#8, multiple keys | Rejected |
 | OpenSSH `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519, OpenSSH 10.6) | Rejected with a message that these keys aren't supported in this build. A [prototype](#composite-post-quantum-identity-prototype) exists behind a switch only tests can reach |
