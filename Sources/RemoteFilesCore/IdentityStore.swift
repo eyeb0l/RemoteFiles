@@ -2,7 +2,7 @@ import Foundation
 import Security
 import LocalAuthentication
 import Crypto
-import Citadel
+@_spi(CompositeIdentity) import Citadel
 import NIOSSH
 
 /// Safe to persist with connection metadata. This value never contains private material.
@@ -214,6 +214,9 @@ public actor IdentityStore {
     private let biometricStore: (any BiometricKeyStore)?
     /// Nil where there is no Secure Enclave to use.
     private let secureEnclave: (any SecureEnclaveKeyStore)?
+    /// Whether this store imports and unlocks `ssh-mldsa44-ed25519` identities. False for every store
+    /// the app creates; only the internal initialiser below can set it.
+    private let compositeIdentities: Bool
     private var unlocked: [UUID: IdentityPrivateKey] = [:]
     private var sessionGeneration: UInt64 = 0
     /// Counts the times a selective clear locked or discarded one identity. An unlock that began before
@@ -240,6 +243,17 @@ public actor IdentityStore {
         self.secretStore = secretStore
         self.biometricStore = biometricStore
         self.secureEnclave = secureEnclave
+        self.compositeIdentities = false
+    }
+
+    /// The internal opt-in for the composite-identity prototype. Not public, so nothing outside this
+    /// module's own tests (`@testable import`) can reach it, and an app build has no caller.
+    init(secretStore: any IdentitySecretStore, biometricStore: (any BiometricKeyStore)? = nil,
+         secureEnclave: (any SecureEnclaveKeyStore)? = nil, experimentalCompositeIdentities: Bool) {
+        self.secretStore = secretStore
+        self.biometricStore = biometricStore
+        self.secureEnclave = secureEnclave
+        self.compositeIdentities = experimentalCompositeIdentities
     }
 
     /// Whether `generateSecureEnclaveKey` can work here. False in the Simulator.
@@ -279,9 +293,9 @@ public actor IdentityStore {
 
     /// Validates before saving. In particular, encrypted imports retain their encrypted original bytes.
     public func importKey(name: String, openSSH: String, passphrase: String? = nil) async throws -> IdentityMetadata {
-        let generation = sessionGeneration
+        let generation = sessionGeneration, composite = compositeIdentities
         let parsed = try await Task.detached(priority: .userInitiated) {
-            try OpenSSHIdentityParser.parse(openSSH, passphrase: passphrase)
+            try OpenSSHIdentityParser.parse(openSSH, passphrase: passphrase, allowingComposite: composite)
         }.value
         try Task.checkCancellation()
         guard generation == sessionGeneration else { throw IdentityError.sessionEnded }
@@ -301,6 +315,7 @@ public actor IdentityStore {
             throw IdentityError.malformedKey
         }
         let generation = sessionGeneration, identityGeneration = identityGenerations[metadata.id, default: 0]
+        let composite = compositeIdentities
         unlocking[metadata.id, default: 0] += 1
         defer { finishedUnlocking(metadata.id) }
         let key: IdentityPrivateKey
@@ -349,7 +364,7 @@ public actor IdentityStore {
                     return IdentityPrivateKey.ed25519(try Curve25519.Signing.PrivateKey(rawRepresentation: secret.bytes))
                 case .importedOpenSSH:
                     guard let text = String(data: secret.bytes, encoding: .utf8) else { throw IdentityError.malformedKey }
-                    return try OpenSSHIdentityParser.parse(text, passphrase: passphrase).key
+                    return try OpenSSHIdentityParser.parse(text, passphrase: passphrase, allowingComposite: composite).key
                 case .biometricSigningKey, .secureEnclaveP256:
                     throw IdentityError.malformedKey // Never stored as the primary secret, or handled above.
                 }
@@ -413,6 +428,10 @@ public actor IdentityStore {
     /// already be unlocked with its passphrase in this session; the passphrase itself is never stored.
     public func enableBiometricUnlock(_ metadata: IdentityMetadata) throws {
         guard metadata.requiresPassphrase, !metadata.isHardwareBacked, let key = unlocked[metadata.id] else { throw IdentityError.missingPassphrase }
+        // No stored form of a composite key's seeds exists apart from its imported original.
+        guard metadata.supportsBiometricUnlock, key.hasStorableRepresentation else {
+            throw IdentityError.unsupportedFormat("\(metadata.algorithmName) keys can't be unlocked with Face ID.")
+        }
         guard let biometricStore else { throw IdentityError.biometricsUnavailable }
         let secret = StoredSecret(version: 1, format: .biometricSigningKey, bytes: key.rawRepresentation)
         try biometricStore.save(JSONEncoder().encode(secret), reference: metadata.keychainReference)
@@ -594,7 +613,7 @@ enum OpenSSHIdentityParser {
               !(try reader.field()).isEmpty, reader.remaining == 0 else { throw IdentityError.malformedKey }
     }
 
-    static func parse(_ input: String, passphrase: String?) throws -> Parsed {
+    static func parse(_ input: String, passphrase: String?, allowingComposite: Bool = false) throws -> Parsed {
         guard input.utf8.count <= 256 * 1024 else { throw IdentityError.malformedKey }
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasPrefix("ssh-") || text.hasPrefix("ecdsa-") || text.hasPrefix("sk-") ||
@@ -616,7 +635,7 @@ enum OpenSSHIdentityParser {
         let kdf = try reader.string()
         let options = try reader.field()
         guard ["none", "aes128-ctr", "aes256-ctr"].contains(cipher) else {
-            throw IdentityError.unsupportedFormat("Supported encryption is AES-128-CTR or AES-256-CTR with bcrypt rounds below 32.")
+            throw IdentityError.unsupportedFormat("Supported encryption is AES-128-CTR or AES-256-CTR with 1 to 32 bcrypt rounds.")
         }
         let encrypted = cipher != "none"
         if encrypted {
@@ -624,8 +643,9 @@ enum OpenSSHIdentityParser {
             var kdfReader = SSHContainerReader(data: options)
             let salt = try kdfReader.field()
             let rounds = try kdfReader.integer()
-            guard !salt.isEmpty, kdfReader.remaining == 0, rounds > 0, rounds < 32 else {
-                throw IdentityError.unsupportedFormat("Citadel supports bcrypt round counts from 1 through 31. Re-encrypt a copy with ssh-keygen -p -a 16 -f <key>, or generate a dedicated app identity instead.")
+            // The same range as Citadel's parser. OpenSSH 10.6p2 encrypts with 32 rounds by default.
+            guard !salt.isEmpty, kdfReader.remaining == 0, (1...32).contains(rounds) else {
+                throw IdentityError.unsupportedFormat("Encrypted keys are supported with 1 to 32 bcrypt rounds. Re-encrypt a copy with ssh-keygen -p -a 32 -f <key>, or generate a dedicated app identity instead.")
             }
         } else {
             guard kdf == "none", options.isEmpty else { throw IdentityError.malformedKey }
@@ -634,7 +654,14 @@ enum OpenSSHIdentityParser {
         let publicBytes = try reader.field()
         var publicReader = SSHContainerReader(data: publicBytes)
         let algorithm = try publicReader.string()
-        guard ["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"].contains(algorithm) else {
+        if algorithm == CompositeIdentityPolicy.supersededAlgorithm {
+            throw IdentityError.unsupportedFormat(CompositeIdentityPolicy.supersededMessage)
+        }
+        if algorithm == CompositeIdentityPolicy.algorithm {
+            guard allowingComposite else { throw IdentityError.unsupportedFormat(CompositeIdentityPolicy.disabledMessage) }
+            // One string holding the ML-DSA-44 public key and then the Ed25519 public key, 1,312 + 32 bytes.
+            guard try publicReader.field().count == 1344, publicReader.remaining == 0 else { throw IdentityError.malformedKey }
+        } else if !["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"].contains(algorithm) {
             throw IdentityError.unsupportedFormat("Supported identities are Ed25519, RSA (2048–8192 bits) and ECDSA (P-256, P-384 or P-521).")
         }
         let privateBytes = try reader.field()
@@ -653,6 +680,8 @@ enum OpenSSHIdentityParser {
             case "ecdsa-sha2-nistp256": key = .p256(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
             case "ecdsa-sha2-nistp384": key = .p384(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
             case "ecdsa-sha2-nistp521": key = .p521(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
+            case CompositeIdentityPolicy.algorithm where allowingComposite:
+                key = .mldsa44Ed25519(try .init(sshOpenSSH: normalised, decryptionKey: decryptionKey))
             default: throw IdentityError.malformedKey
             }
         } catch {

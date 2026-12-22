@@ -69,7 +69,9 @@ private struct IdentityDetailsView: View {
                     copied = true
                 } label: { Label(copied ? "Public Key Copied" : "Copy Public Key", systemImage: copied ? "checkmark" : "doc.on.doc") }
                 ShareLink(item: identity.publicKey) { Label("Share Public Key", systemImage: "square.and.arrow.up") }
-                Button("Install Public Key on Server", systemImage: "server.rack") { showInstallation = true }.disabled(model.demo)
+                if identity.supportsPublicKeyInstallation {
+                    Button("Install Public Key on Server", systemImage: "server.rack") { showInstallation = true }.disabled(model.demo)
+                }
             } header: { Text("Public identity") } footer: {
                 Text("Add this public key to the server account's ~/.ssh/authorized_keys file. "
                      + (identity.isHardwareBacked ? "The private key stays in this device's Secure Enclave." : "The private key remains in this device's Keychain."))
@@ -84,7 +86,7 @@ private struct IdentityDetailsView: View {
                          + (secureEnclave.requiresUserPresence ? " \(BiometricUnlock.orPasscode) is asked for before the key is first used after RemoteFiles returns to the foreground." : ""))
                 }
             }
-            if identity.requiresPassphrase, biometricUnlock || BiometricUnlock.name != nil {
+            if identity.supportsBiometricUnlock, biometricUnlock || BiometricUnlock.name != nil {
                 Section {
                     LabeledContent("\(biometryName) Unlock", value: biometricUnlock ? "On" : "Off")
                     if biometricUnlock {
@@ -441,7 +443,7 @@ struct UnlockKeyView: View {
             } header: { Text(identity.name) } footer: {
                 Text("The identity stays unlocked only for this foreground connection session. The passphrase is never saved.")
             }
-            if !hasBiometricUnlock, let biometryName, identity.requiresPassphrase {
+            if !hasBiometricUnlock, let biometryName, identity.supportsBiometricUnlock {
                 Section {
                     Toggle("Use \(biometryName) next time", isOn: $rememberWithBiometrics)
                 } footer: {
