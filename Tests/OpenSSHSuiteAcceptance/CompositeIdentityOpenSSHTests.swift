@@ -11,8 +11,8 @@ import Citadel
 /// An `ssh-mldsa44-ed25519` identity made by OpenSSH 10.6p2, imported by the app's own importer and
 /// used by its own transport against that release's server.
 ///
-/// Run with `REMOTEFILES_OPENSSH_SUITE=10.6p2 scripts/test-openssh.sh`. Without the suite every test
-/// here is skipped, and a skip is not a login. With it, a missing prerequisite is a failure.
+/// Run with `REMOTEFILES_OPENSSH_SUITE=10.6p2 scripts/test-openssh.sh`. Package.swift compiles this folder
+/// only for such a run, so CI has nothing here to skip, and a missing prerequisite is a failure.
 ///
 /// Each test starts its own server with the policy it names, so one run covers every policy whatever
 /// the launcher's own listener accepts; `testTheLaunchersOwnListenerFollowsItsRecordedPolicy` covers that one.
@@ -747,7 +747,7 @@ private struct Suite {
     init() throws {
         let environment = ProcessInfo.processInfo.environment
         guard let suite = OpenSSHTools.suite else {
-            throw XCTSkip("Run REMOTEFILES_OPENSSH_SUITE=10.6p2 scripts/test-openssh.sh for the matched OpenSSH 10.6p2 fixture.")
+            throw MissingPrerequisite("REMOTEFILES_OPENSSH_SUITE is not set. Use scripts/test-openssh.sh.")
         }
         guard suite == "10.6p2" else { throw MissingPrerequisite("REMOTEFILES_OPENSSH_SUITE is \(suite).") }
         guard let directory = environment["REMOTEFILES_SFTP_FIXTURE"], let port = Int(environment["REMOTEFILES_SFTP_PORT"] ?? ""),

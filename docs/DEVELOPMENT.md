@@ -112,7 +112,7 @@ REMOTEFILES_OPENSSH_SUITE=10.6p2 scripts/test-openssh.sh \
 - **`REMOTEFILES_TEST_USER_AUTH`** sets what the launcher's own destination listener accepts: `conventional` (the default, the usual allowlist), `upstream-defaults` (no `PubkeyAcceptedAlgorithms` line) or `composite-only`. The bastion always keeps the conventional allowlist and its own Ed25519 key. Most tests start their own servers with the policy they name, so one run covers all three; the setting matters to `testTheLaunchersOwnListenerFollowsItsRecordedPolicy`.
 - **Evidence:** the versions, `sshd -T` policy for the fixture's user and the bound ports are printed with an `[openssh-suite]` prefix and copied to `REMOTEFILES_OPENSSH_EVIDENCE` if set; `REMOTEFILES_SSHD_LOG` keeps the server logs as before. Tests print one `[composite-evidence]` line each, with fingerprints shortened.
 
-Without `REMOTEFILES_OPENSSH_SUITE` those tests are skipped, which is not a pass. Tests that start their own `sshd`, `ssh-keygen` or `sftp-server` take the suite's when it is set and the system's otherwise.
+Those tests live in `Tests/OpenSSHSuiteAcceptance`, which `Package.swift` compiles only when `REMOTEFILES_OPENSSH_SUITE` is set. An ordinary run and CI don't include them, so a green CI run says nothing about them. Tests that start their own `sshd`, `ssh-keygen` or `sftp-server` take the suite's when it is set and the system's otherwise.
 
 ### Latency benchmark
 
