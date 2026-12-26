@@ -148,8 +148,9 @@ A failed build never boots the device or executes cached products. Each command 
 deadline, except test execution in the VoiceOver lane, which receives 45 minutes, and in the UI
 lane, which receives 80 minutes for the whole
 journey inventory. Job ceilings are 95 minutes for the quick lanes, 45 for Release, 110 for
-VoiceOver and 145 for UI, each longer than its phases may take together, so that the runner stops a slow phase
-and keeps its evidence before GitHub ends the job; methods receive 180/360-second allowances, and the Document actions
+VoiceOver and 145 for UI, each longer than its phases may take together. GitHub keeps no log or evidence from
+a job it ends itself, so the runner also stops whatever is still running 15 minutes before the ceiling, however
+the time was spent, and reports it as a failure; methods receive 180/360-second allowances, and the Document actions
 VoiceOver journey asks for the 360-second maximum. The OpenSSH
 fixture surrounds core and UI test execution.
 

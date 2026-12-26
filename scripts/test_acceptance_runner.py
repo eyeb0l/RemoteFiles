@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -115,7 +116,7 @@ class SimulatorSettleTests(unittest.TestCase):
         loads = iter([520.0, 300.0, 110.0, 90.0])
         sleeps = []
         result = acceptance.settle_after_boot(threshold=120, limit=480, interval=15,
-                                              load=lambda: (next(loads), 0, 0), sleep=sleeps.append)
+                                              load=lambda: (next(loads), 0, 0), sleep=sleeps.append, clock=lambda: sum(sleeps))
         self.assertTrue(result["settled"])
         self.assertEqual(result["waited_seconds"], 30)
         self.assertEqual(sleeps, [15, 15])
@@ -124,10 +125,17 @@ class SimulatorSettleTests(unittest.TestCase):
     def test_gives_up_at_the_limit_without_failing(self):
         sleeps = []
         result = acceptance.settle_after_boot(threshold=120, limit=45, interval=15,
-                                              load=lambda: (400.0, 0, 0), sleep=sleeps.append)
+                                              load=lambda: (400.0, 0, 0), sleep=sleeps.append, clock=lambda: sum(sleeps))
         self.assertFalse(result["settled"])
         self.assertEqual(result["waited_seconds"], 45)
         self.assertEqual(len(sleeps), 3)
+
+    def test_the_limit_is_real_time_when_every_pause_overruns(self):
+        sleeps = []
+        result = acceptance.settle_after_boot(threshold=120, limit=45, interval=15,
+                                              load=lambda: (400.0, 0, 0), sleep=sleeps.append, clock=lambda: 2 * sum(sleeps))
+        self.assertEqual(result["waited_seconds"], 60)
+        self.assertEqual(len(sleeps), 2)
 
     def test_boot_allows_for_the_slowest_healthy_first_boots(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -645,6 +653,21 @@ class LaneSelectionTests(unittest.TestCase):
             self.assertIn("exceeded 1 seconds", lane["errors"][0])
             self.assertEqual(run.command("default", ["true"])["deadline_seconds"], 1800)
 
+    def test_a_command_stops_in_time_for_the_job_to_report(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            run = acceptance.Run(root, root, {"commit": "fixture", "mode": "test", "source_tree_sha256": "fixture"})
+            run.finish_by = time.time() + 3600
+            self.assertEqual(run.command("in-time", ["true"], timeout=60)["deadline_seconds"], 60)
+            for name, left in (("cut-short", 1), ("too-late", -60)):
+                with self.subTest(name):
+                    run.finish_by = time.time() + left
+                    lane = run.command(name, ["sleep", "30"], timeout=60)
+                    self.assertEqual(lane["status"], "failed")
+                    self.assertEqual(lane["deadline_seconds"], max(0, left))
+                    self.assertIn("running out of time", lane["errors"][0])
+                    self.assertIn("running out of time", (root / "SUMMARY.md").read_text())
+
     def test_boot_flag_accepts_each_staged_lane_alone_before_creating_evidence(self):
         script = Path(__file__).with_name("test-acceptance.py")
         with tempfile.TemporaryDirectory() as directory:
@@ -697,6 +720,15 @@ class WorkflowShapeTests(unittest.TestCase):
                 needed = build + boot + settle + acceptance.EXECUTION_DEADLINE_SECONDS.get(lane, build)
                 ceiling = int(re.search(r"timeout-minutes: (\d+)", self.job(name))[1]) * 60
                 self.assertGreater(ceiling - needed, 5 * 60, "Leave time for checkout, caches and evidence upload")
+
+    def test_every_mac_job_tells_the_runner_its_real_limit(self):
+        for name in ("quick", "simulator-ui", "voiceover", "release-device-compile"):
+            with self.subTest(job=name):
+                job = self.job(name)
+                self.assertEqual(re.findall(r"job-minutes: (\d+)", job), re.findall(r"timeout-minutes: (\d+)", job))
+        action = (self.root / ".github/actions/validate/action.yml").read_text()
+        self.assertLess(action.index("Note when the job started"), action.index("Restore dependency and build caches"))
+        self.assertIn('--finish-by "$finish_by"', action)
 
     def test_every_ci_simulator_lane_boots_inside_the_runner_after_building(self):
         action = (self.root / ".github/actions/validate/action.yml").read_text()

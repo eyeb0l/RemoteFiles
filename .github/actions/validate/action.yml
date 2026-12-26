@@ -4,9 +4,16 @@ inputs:
   lane:
     description: Lane from scripts/test-acceptance.py
     required: true
+  job-minutes:
+    description: The job's own timeout-minutes, which an action cannot read
+    required: true
 runs:
   using: composite
   steps:
+    - name: Note when the job started
+      id: started
+      shell: bash
+      run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
     - name: Identify toolchain and cache family
       id: build
       shell: bash
@@ -50,12 +57,17 @@ runs:
       env:
         LANE: ${{ inputs.lane }}
         SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+        JOB_STARTED_AT: ${{ steps.started.outputs.at }}
+        JOB_MINUTES: ${{ inputs.job-minutes }}
       run: |
         simulator_options=()
         if [[ -n "$SIMULATOR_UDID" ]]; then simulator_options=(--simulator "$SIMULATOR_UDID" --boot-simulator); fi
         export REMOTEFILES_RUNNER_LAUNCHED_AT=$(date +%s)
+        # GitHub keeps no log or evidence from a job it stops at the limit. The last 15 minutes are for
+        # stopping the tests, exporting results (up to 6), removing the simulator and uploading.
+        finish_by=$((JOB_STARTED_AT + (JOB_MINUTES - 15) * 60))
         python3 -B scripts/test-acceptance.py --use-checkout --lane "$LANE" "${simulator_options[@]}" \
-          --output "$EVIDENCE" --source-packages "$CI_CACHE/SourcePackages" \
+          --finish-by "$finish_by" --output "$EVIDENCE" --source-packages "$CI_CACHE/SourcePackages" \
           --swift-scratch "$CI_CACHE/SwiftBuild" --derived-data "$CI_CACHE/DerivedData" \
           --ci-compilation-cache "$CI_CACHE/CompilationCache"
     - name: Publish lane summary

@@ -93,6 +93,7 @@ jobs:
       - uses: ./.github/actions/validate
         with:
           lane: ${{ matrix.lane }}
+          job-minutes: 95
 
   simulator-ui:
     name: Acceptance / simulator-ui
@@ -114,6 +115,7 @@ jobs:
       - uses: ./.github/actions/validate
         with:
           lane: simulator-ui
+          job-minutes: 145
 
   voiceover:
     name: Acceptance / voiceover
@@ -138,6 +140,7 @@ jobs:
       - uses: ./.github/actions/validate
         with:
           lane: voiceover
+          job-minutes: 110
 
   release-device-compile:
     name: Acceptance / release-device-compile
@@ -161,6 +164,7 @@ jobs:
       - uses: ./.github/actions/validate
         with:
           lane: release-device-compile
+          job-minutes: 45
 
   ci-gate:
     # Require this stable check, rather than conditionally skipped Mac jobs.

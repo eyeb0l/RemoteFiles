@@ -115,7 +115,7 @@ def collect_svg_diagnostics(output, simulator):
         print("SVG lifecycle log collection failed: " + str(error), flush=True)
 
 
-def settle_after_boot(threshold=None, limit=480, interval=15, load=os.getloadavg, sleep=time.sleep):
+def settle_after_boot(threshold=None, limit=480, interval=15, load=os.getloadavg, sleep=time.sleep, clock=time.monotonic):
     """A freshly booted simulator starts its widgets and system services for several minutes.
     On a three-CPU hosted runner the 1-minute load then sits at 400-600 and falls to about
     100 within 10-15 minutes. Tests launched into that start under several times the later
@@ -123,15 +123,15 @@ def settle_after_boot(threshold=None, limit=480, interval=15, load=os.getloadavg
     tried on 3 November: the load was still rising at 530 when the UI journeys started and
     the first long journey exceeded its allowance (docs/CI_HISTORY.md). Never fails the lane."""
     threshold = threshold or 40 * (os.cpu_count() or 1)
-    samples, waited = [], 0
+    samples, started = [], clock()
     while True:
-        current = load()[0]
+        # By the clock: adding up the pauses let this take 12 minutes on an overloaded runner.
+        current, waited = load()[0], round(clock() - started)
         samples.append([waited, round(current, 1)])
         if current <= threshold or waited >= limit:
             return {"threshold": threshold, "limit_seconds": limit, "waited_seconds": waited,
                     "settled": current <= threshold, "samples": samples}
         sleep(interval)
-        waited += interval
 
 
 def selected_lanes(requested):
@@ -377,6 +377,8 @@ class Run:
     def __init__(self, root, output, metadata, timeout=1800):
         self.root, self.output, self.metadata = root, output, metadata
         self.timeout = timeout
+        # When, in seconds since 1970, the last command must stop so that the job can still report.
+        self.finish_by = None
         self.lanes = []
         self.complete = False
         self.measure_resources = False
@@ -396,6 +398,10 @@ class Run:
 
     def command(self, name, command, cwd=None, log=None, timeout=None):
         deadline = self.timeout if timeout is None else timeout
+        exceeded = "Command exceeded " + str(deadline) + " seconds"
+        if self.finish_by is not None and self.finish_by - time.time() < deadline:
+            deadline = max(0, round(self.finish_by - time.time()))
+            exceeded = "The job was running out of time, so this was stopped after " + str(deadline) + " seconds"
         path = log or self.output / (name + ".log")
         print("Starting " + name + ": " + shlex.join(map(str, command)), flush=True)
         started = time.monotonic()
@@ -413,7 +419,7 @@ class Run:
             try:
                 exit_code = process.wait(timeout=deadline)
             except subprocess.TimeoutExpired:
-                errors.append("Command exceeded " + str(deadline) + " seconds; its process group was interrupted")
+                errors.append(exceeded + "; its process group was interrupted")
                 # Only this stage's process group is affected. Give the fixture's
                 # EXIT/INT trap time to retire sshd and its generated keys/files.
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
@@ -620,6 +626,7 @@ def main():
     parser.add_argument("--derived-data", type=Path, help="Optional reusable Xcode DerivedData directory")
     parser.add_argument("--port", type=int, default=22222, help="Disposable loopback sshd port (default 22222)")
     parser.add_argument("--timeout-minutes", type=int, help="Deadline for every command, including build/test startup (default 30, 45 for VoiceOver, and 80 for the UI lane's test execution)")
+    parser.add_argument("--finish-by", type=int, metavar="EPOCH", help="Stop any command still running at this time, in seconds since 1970, so that a CI job can report before its own limit")
     args = parser.parse_args()
     try:
         lanes = selected_lanes(args.lane)
@@ -670,6 +677,7 @@ def main():
             write_json(output / "simulator-runtimes.json", runtimes)
         run = Run(root, output, metadata, timeout=(args.timeout_minutes or DEFAULT_COMMAND_MINUTES) * 60)
         run.env["REMOTEFILES_TEST_PORT"] = str(args.port)
+        run.finish_by = args.finish_by
         run.measure_resources = args.ci_compilation_cache is not None
         compilation_cache = args.ci_compilation_cache.expanduser().resolve() if args.ci_compilation_cache else None
         if compilation_cache and compilation_cache.is_relative_to(root):
