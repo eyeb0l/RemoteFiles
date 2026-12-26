@@ -258,12 +258,6 @@ Other choices are `voiceover`, `release-device-compile`, and the combined
 combined Simulator lane cannot be mixed with its core/UI subsets. Omit `--lane`
 to retain the complete local acceptance run. Use `--allow-dirty` only when the
 report should identify a working-tree snapshot rather than an exact commit.
-`--ui-shard 1` or `--ui-shard 2` requires exactly `--lane simulator-ui` and runs a
-shorter local check: shards alternate the sorted method identifiers, include new
-methods automatically and each build the complete UI target, and a shard report is
-explicitly partial UI evidence. CI no longer shards. Run both shards for full UI
-evidence, using separate fresh output directories and never running two jobs on one
-device.
 
 ## Investigating a failure
 
