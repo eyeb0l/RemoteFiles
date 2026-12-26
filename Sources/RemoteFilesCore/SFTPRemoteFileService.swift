@@ -17,9 +17,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private let metadataStore: MetadataStore
     private let timeoutSeconds: UInt64
     private var active: LiveSession?
-    private var pending: Task<LiveSession, Error>?
-    private var pendingProfile: ConnectionProfile?
-    private var pendingControl: SocketControl?
+    private var pending: ConnectionAttempt?
     private var generation: UInt64 = 0
     private var measurements = TransportMetrics()
     /// Managed transfers fail after this long without receiving file bytes.
@@ -43,6 +41,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     public func metrics() -> TransportMetrics { measurements }
+    /// Lets a test wait for requests to join a connection being opened before cancelling one.
+    var connectionWaiterCount: Int { pending?.waiterCount ?? 0 }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -879,11 +879,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     private func closeTransport() {
         generation &+= 1
-        pending?.cancel()
-        pendingControl?.close()
+        pending?.abandon()
         pending = nil
-        pendingControl = nil
-        pendingProfile = nil
         let old = active
         active = nil
         old?.control.close()
@@ -895,46 +892,21 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             throw RemoteFileError.operationFailed("Enter a valid hostname, username, and port from 1 to 65535 for both endpoints.")
         }
         if let active, active.profile == profile, !active.control.isCancelled, active.client.isConnected { return active }
-        if let pending, pendingProfile == profile, !pending.isCancelled {
-            let joinedGeneration = generation
-            let joinedControl = pendingControl
-            let session: LiveSession
-            do {
-                session = try await withTaskCancellationHandler { try await pending.value } onCancel: {
-                    pending.cancel()
-                    joinedControl?.close()
-                }
-            } catch {
-                // Cancelled if this caller was, or if the attempt it joined was given up, as by Disconnect.
-                // A newer attempt started since by another request doesn't make this one's failure any
-                // less a failure.
-                if Task.isCancelled || pending.isCancelled { throw CancellationError() }
-                // The same failure as the caller that started this connection reports, in the same words.
-                throw Self.connectionFailure(error, profile: profile)
-            }
-            guard generation == joinedGeneration, !Task.isCancelled else { throw CancellationError() }
-            return session
-        }
+        if let pending, pending.profile == profile, pending.join() { return try await session(from: pending) }
         // Retire a previous endpoint without clearing an identity the UI has just
         // unlocked for this attempt. Explicit disconnect/backgrounding clears it.
         generation &+= 1
-        pending?.cancel()
-        pendingControl?.close()
+        pending?.abandon()
         active?.control.close()
         active = nil
-        pending = nil
-        pendingProfile = nil
-        pendingControl = nil
-        let requestGeneration = generation
         let control = SocketControl()
         let identityStore = self.identityStore
         let metadataStore = self.metadataStore
         let trustStore = self.trustStore
         let timeout = timeoutSeconds
-        let started = Date()
         let destinationKey = VerifiedHostKey(), jumpHostKey = profile.jumpHost == nil ? nil : VerifiedHostKey()
         let destinationExchange = AgreedKeyExchange(), jumpExchange = profile.jumpHost == nil ? nil : AgreedKeyExchange()
-        let task = Task<LiveSession, Error> {
+        let connecting = Task<LiveSession, Error> {
             // Unlock both keys before opening sockets. Each error carries the identity needing UI.
             func key(_ id: UUID) async throws -> IdentityPrivateKey {
                 let metadata = try await metadataStore.identity(id: id)
@@ -994,30 +966,48 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
         }
 
-        pending = task
-        pendingProfile = profile
-        pendingControl = control
+        let attempt = ConnectionAttempt(profile: profile, control: control, connecting: connecting)
+        pending = attempt
+        return try await session(from: attempt)
+    }
+
+    /// Waits for `attempt`, which the caller has already joined. Giving up returns at once and leaves the
+    /// attempt running for the other requests waiting on it.
+    private func session(from attempt: ConnectionAttempt) async throws -> LiveSession {
+        let joinedGeneration = generation
+        let outcome = FirstOutcome<LiveSession>()
+        Task { outcome.resolve(await settle(attempt)) }
         do {
-            let session = try await withTaskCancellationHandler { try await task.value } onCancel: {
-                task.cancel()
-                control.close()
+            let session = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { outcome.install($0) }
+            } onCancel: {
+                if outcome.resolve(.failure(CancellationError())) { attempt.leave() }
             }
-            guard generation == requestGeneration, !Task.isCancelled else {
-                control.close()
-                throw CancellationError()
-            }
-            active = session
-            pending = nil; pendingProfile = nil; pendingControl = nil
-            measurements.connections += 1
-            measurements.lastConnectionSeconds = Date().timeIntervalSince(started)
+            // Disconnect, or a request for another endpoint, may have closed it since.
+            guard generation == joinedGeneration, !Task.isCancelled else { throw CancellationError() }
             return session
         } catch {
-            control.close()
-            if generation == requestGeneration {
-                pending = nil; pendingProfile = nil; pendingControl = nil
-            }
             if Task.isCancelled { throw CancellationError() }
-            throw Self.connectionFailure(error, profile: profile)
+            throw error
+        }
+    }
+
+    /// How `attempt` ended, in the same words for every request. The first to ask puts the connection to use.
+    private func settle(_ attempt: ConnectionAttempt) async -> Result<LiveSession, Error> {
+        let result = await attempt.connecting.result
+        let isFirst = pending === attempt
+        if isFirst { pending = nil }
+        guard attempt.finish() else { return .failure(CancellationError()) }
+        switch result {
+        case .success(let session):
+            if isFirst {
+                active = session
+                measurements.connections += 1
+                measurements.lastConnectionSeconds = Date().timeIntervalSince(attempt.started)
+            }
+            return result
+        case .failure(let error):
+            return .failure(Self.connectionFailure(error, profile: attempt.profile))
         }
     }
 
@@ -2819,6 +2809,47 @@ final class SocketControl: @unchecked Sendable {
         channels.removeAll()
         lock.unlock()
         for channel in old.reversed() { channel.close(promise: nil) }
+    }
+}
+
+/// A connection being opened, and the number of requests waiting for it. It is given up when the last of them
+/// leaves, or for all of them at once by `abandon()`.
+private final class ConnectionAttempt: @unchecked Sendable {
+    let profile: ConnectionProfile
+    let connecting: Task<LiveSession, Error>
+    let started = Date()
+    private let control: SocketControl
+    private let lock = NSLock()
+    private var waiters = 1
+    private var finished = false
+    private var abandoned = false
+    init(profile: ConnectionProfile, control: SocketControl, connecting: Task<LiveSession, Error>) {
+        self.profile = profile; self.control = control; self.connecting = connecting
+    }
+    var waiterCount: Int { lock.withLock { waiters } }
+    /// False once it has been given up. The caller then needs an attempt of its own.
+    func join() -> Bool {
+        lock.withLock {
+            if !abandoned { waiters += 1 }
+            return !abandoned
+        }
+    }
+    func leave() { giveUp { waiters -= 1; return waiters == 0 } }
+    func abandon() { giveUp { true } }
+    /// False if it was given up first. Afterwards, neither `leave` nor `abandon` closes the connection.
+    func finish() -> Bool {
+        lock.withLock {
+            finished = !abandoned
+            return finished
+        }
+    }
+    private func giveUp(if condition: () -> Bool) {
+        let ends = lock.withLock {
+            guard condition(), !finished, !abandoned else { return false }
+            abandoned = true
+            return true
+        }
+        if ends { connecting.cancel(); control.close() }
     }
 }
 

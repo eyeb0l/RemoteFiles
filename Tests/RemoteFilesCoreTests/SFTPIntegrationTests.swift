@@ -2403,9 +2403,87 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(refreshed.entries.map(\.name), ["needle.txt"], "Foreground browsing works after recovery")
     }
 
+    func testCancellingOneRequestLeavesTheConnectionToTheOthers() async throws {
+        for cancelled in [0, 1] {
+            let (fixture, proxy, service, profile) = try await connectingThroughProxy(name: "Shared attempt \(cancelled)")
+            var requests: [Task<DirectorySnapshot, Error>] = []
+            for index in 0..<2 {
+                requests.append(Task { try await service.listDirectory(profile: profile, path: fixture.files) })
+                try await waitForConnectionWaiters(index + 1, service: service)
+            }
+            requests[cancelled].cancel()
+            // The server still hasn't answered, so this returns only if cancelling doesn't wait for it.
+            do { _ = try await requests[cancelled].value; XCTFail("A cancelled request must not succeed") }
+            catch { XCTAssertTrue(error is CancellationError, "Expected cancellation, got \(error)") }
+            try await waitForConnectionWaiters(1, service: service)
+            XCTAssertTrue(proxy.hasConnectedClient, "The other request still needs the connection")
+            proxy.resumeReplies()
+            let listing = try await requests[1 - cancelled].value
+            XCTAssertFalse(listing.entries.isEmpty)
+            _ = try await service.listDirectory(profile: profile, path: fixture.files)
+            let metrics = await service.metrics()
+            XCTAssertEqual(metrics.connections, 1, "One connection serves both requests and the next one")
+        }
+    }
+
+    func testCancellingEveryRequestClosesTheConnectionBeingOpened() async throws {
+        let (fixture, proxy, service, profile) = try await connectingThroughProxy(name: "Abandoned attempt")
+        var requests: [Task<DirectorySnapshot, Error>] = []
+        for index in 0..<2 {
+            requests.append(Task { try await service.listDirectory(profile: profile, path: fixture.files) })
+            try await waitForConnectionWaiters(index + 1, service: service)
+        }
+        try await proxy.waitForHeldReplies()
+        requests.forEach { $0.cancel() }
+        for request in requests {
+            do { _ = try await request.value; XCTFail("A cancelled request must not succeed") }
+            catch { XCTAssertTrue(error is CancellationError, "Expected cancellation, got \(error)") }
+        }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while proxy.hasConnectedClient, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(proxy.hasConnectedClient, "Nobody is waiting, so the socket must close")
+        proxy.resumeReplies()
+        _ = try await service.listDirectory(profile: profile, path: fixture.files)
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1, "The next request opens its own connection")
+    }
+
+    func testDisconnectEndsAConnectionAttemptForEveryRequest() async throws {
+        let (fixture, _, service, profile) = try await connectingThroughProxy(name: "Disconnected attempt")
+        var requests: [Task<DirectorySnapshot, Error>] = []
+        for index in 0..<2 {
+            requests.append(Task { try await service.listDirectory(profile: profile, path: fixture.files) })
+            try await waitForConnectionWaiters(index + 1, service: service)
+        }
+        await service.disconnect()
+        for request in requests {
+            do { _ = try await request.value; XCTFail("Disconnect must end the attempt") }
+            catch { XCTAssertTrue(error is CancellationError, "Expected cancellation, got \(error)") }
+        }
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 0)
+    }
+
+    private func waitForConnectionWaiters(_ count: Int, service: SFTPRemoteFileService) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while await service.connectionWaiterCount != count {
+            guard ContinuousClock.now < deadline else { throw RemoteFileError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     /// A service already connected through a `ReplyStallingProxy`, with a deadline long enough for a
     /// loaded runner's handshake; only the stalled operations should reach it.
     private func connectedThroughProxy(name: String) async throws
+        -> (Fixture, ReplyStallingProxy, SFTPRemoteFileService, ConnectionProfile) {
+        let (fixture, proxy, service, profile) = try await connectingThroughProxy(name: name, timeoutSeconds: 10)
+        proxy.resumeReplies()
+        _ = try await service.listDirectory(profile: profile, path: fixture.files)
+        return (fixture, proxy, service, profile)
+    }
+
+    /// Not connected yet: the server's replies are held, so a connection attempt lasts until they are resumed.
+    private func connectingThroughProxy(name: String, timeoutSeconds: UInt64 = 60) async throws
         -> (Fixture, ReplyStallingProxy, SFTPRemoteFileService, ConnectionProfile) {
         let fixture = try Fixture()
         let stores = try Stores(fixture: fixture)
@@ -2416,9 +2494,9 @@ final class SFTPIntegrationTests: XCTestCase {
         var profile = try await stores.profile(identity: key)
         profile.port = proxy.port
         try await stores.trustFixtureHost(port: proxy.port)
-        let service = stores.service(timeoutSeconds: 10)
+        proxy.stallReplies()
+        let service = stores.service(timeoutSeconds: timeoutSeconds)
         addTeardownBlock { await service.disconnect() }
-        _ = try await service.listDirectory(profile: profile, path: fixture.files)
         return (fixture, proxy, service, profile)
     }
 
