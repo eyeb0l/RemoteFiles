@@ -171,7 +171,7 @@ extension ByteBuffer {
         writtenBytes += self.writeBytes(trimmed)
         return writtenBytes
     }
-    
+
     /// Writes the given bytes as an SSH string at the writer index. Moves the writer index forward.
     @discardableResult
     mutating func writeSSHString<Buffer: Collection>(_ value: Buffer) -> Int where Buffer.Element == UInt8 {
@@ -179,7 +179,7 @@ extension ByteBuffer {
         self.moveWriterIndex(forwardBy: writtenBytes)
         return writtenBytes
     }
-    
+
     /// Sets the given bytes as an SSH string at the given offset. Does not mutate the writer index.
     @discardableResult
     mutating func setSSHString<Buffer: Collection>(_ value: Buffer, at offset: Int) -> Int where Buffer.Element == UInt8 {
@@ -195,7 +195,7 @@ extension ByteBuffer {
         let valueLength = self.setBytes(value, at: offset + lengthLength)
         return lengthLength + valueLength
     }
-    
+
     /// Sets the readable bytes of a ByteBuffer as an SSH string at the given offset. Does not mutate the writer index.
     @discardableResult
     mutating func setSSHString(_ value: ByteBuffer, at offset: Int) -> Int {
@@ -220,7 +220,7 @@ extension ByteBuffer {
         // Reserve 4 bytes for the length.
         let originalWriterIndex = self.writerIndex
         self.moveWriterIndex(forwardBy: 4)
-        
+
         var writtenLength: Int
         do {
             writtenLength = try compositeFunction(&self)
@@ -229,7 +229,7 @@ extension ByteBuffer {
             self.moveWriterIndex(to: originalWriterIndex)
             throw error
         }
-        
+
         // Ok, now we're going to write the length.
         writtenLength += self.setInteger(UInt32(writtenLength), at: originalWriterIndex)
         return writtenLength

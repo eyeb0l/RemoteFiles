@@ -18,4 +18,3 @@ typedef uint64_t u_int64_t;
 #endif
 
 #define explicit_bzero(s,n) memset(s, 0, n)
-

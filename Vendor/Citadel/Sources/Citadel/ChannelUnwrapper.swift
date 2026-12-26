@@ -36,4 +36,3 @@ final class SSHOutboundChannelDataWrapper: ChannelOutboundHandler {
         context.write(self.wrapOutboundOut(SSHChannelData(type: .channel, data: .byteBuffer(data))), promise: promise)
     }
 }
-

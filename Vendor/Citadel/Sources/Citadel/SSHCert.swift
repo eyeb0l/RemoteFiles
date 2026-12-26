@@ -79,4 +79,3 @@ extension Curve25519.Signing.PrivateKey: OpenSSHPrivateKey {
         self = try OpenSSH.PrivateKey<Curve25519.Signing.PrivateKey>.init(container: container, decryptionKey: decryptionKey).privateKey
     }
 }
-
