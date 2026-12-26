@@ -147,8 +147,9 @@ five simulator-core jobs failed ([settle experiment](CI_HISTORY.md#17-november-2
 A failed build never boots the device or executes cached products. Each command receives a 30-minute
 deadline, except test execution in the VoiceOver lane, which receives 45 minutes, and in the UI
 lane, which receives 80 minutes for the whole
-journey inventory. Job ceilings are 60 minutes for the quick lanes, 45 for Release, 90 for
-VoiceOver and 140 for UI; methods receive 180/360-second allowances, and the Document actions
+journey inventory. Job ceilings are 95 minutes for the quick lanes, 45 for Release, 110 for
+VoiceOver and 145 for UI, each longer than its phases may take together, so that the runner stops a slow phase
+and keeps its evidence before GitHub ends the job; methods receive 180/360-second allowances, and the Document actions
 VoiceOver journey asks for the 360-second maximum. The OpenSSH
 fixture surrounds core and UI test execution.
 
