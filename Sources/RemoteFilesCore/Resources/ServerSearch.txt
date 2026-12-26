@@ -203,7 +203,7 @@ def scan_file(fd, name, path):
 
 try:
     # POSIX descriptor-relative operations are required. Windows/older runtimes fall back to SFTP.
-    if sys.version_info < (3, 7) or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd or os.scandir not in os.supports_fd:
+    if os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd or os.scandir not in os.supports_fd:
         raise Unsupported()
     if not hasattr(os, 'O_NOFOLLOW') or not hasattr(signal, 'setitimer'):
         raise Unsupported()
@@ -299,6 +299,8 @@ try:
                     else:
                         result['deepFolders'] += 1
                 send_progress()
+            except BrokenPipeError:
+                raise
             except OSError as error:
                 if depth == 0:
                     result['error'] = 'permissionDenied' if error.errno == errno.EACCES else 'notFound' if error.errno == errno.ENOENT else 'outsideRoot'
@@ -315,8 +317,6 @@ except ResourceLimit:
     result['error'] = 'resourceLimit'
 except BrokenPipeError:
     os._exit(0) # The app stopped listening, so there's no one to finish for.
-except (AttributeError, NotImplementedError):
-    result['error'] = 'unsupported'
 finally:
     try:
         scanning = False
