@@ -174,9 +174,11 @@ far larger counts against both layers, both AES-CTR modes, and files `ssh-keygen
 Citadel's older RSA implementation, which signs with SHA-1, is not vendored.
 Its manifest now uses the local, pinned `../swift-nio-ssh` source because RSA SHA-2
 needs distinct authentication and public-key-format identifiers (RFC 8332).
-The manifest requires swift-crypto 5.1.1 or later where upstream requires 3.12.3. Citadel still
-imports `CCryptoBoringSSL` and `_CryptoExtras` directly; both are still shipped, and no source
-change was needed.
+The manifest requires swift-crypto 5.1.1 up to, but not including, 5.3.0, where upstream requires 3.12.3
+or later. Citadel imports `_CryptoExtras` and also `CCryptoBoringSSL`, an internal module of swift-crypto that no
+version promises to keep usable. 5.1.1, 5.1.2 and 5.2.0 build unchanged; with 5.3.0 and 5.4.0 Citadel no longer
+finds its functions (`cannot find 'CCryptoBoringSSL_EVP_sha512' in scope`). The app's manifest has the same limit.
+Raising it means moving Citadel off that module first.
 `SSHAuthenticationMethod.privateKey(username:privateKey:)` offers any `NIOSSHPrivateKey`; RemoteFiles uses it
 for Secure Enclave P-256 identities, which NIOSSH signs with directly. It shares the private initialiser that
 `rsaSHA2` uses, so the offer and its failures behave as for the other keys.
