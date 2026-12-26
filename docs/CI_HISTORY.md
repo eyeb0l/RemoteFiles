@@ -2513,8 +2513,8 @@ and cache save. With the journeys now running on `main` rather than on most PRs,
 time matters more than wall clock, so one `Acceptance / simulator-ui` job runs the whole
 inventory. Its test execution has a 60-minute command deadline and the job a 120-minute
 ceiling; the 180/240-second method allowances, inventory checks and no-retry policy are
-unchanged. Expect about 45 minutes in place of two jobs of about 25. `--ui-shard` stays
-for local use. One job also means one failure point: a stalled journey now holds up the
+unchanged. Expect about 45 minutes in place of two jobs of about 25. `--ui-shard` stayed
+for local use until 26 December. One job also means one failure point: a stalled journey now holds up the
 whole inventory rather than half of it, within the same per-method allowances.
 
 ## First VoiceOver speech

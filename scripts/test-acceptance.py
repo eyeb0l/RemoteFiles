@@ -133,15 +133,6 @@ def selected_lanes(requested):
     return lanes
 
 
-def ui_shard_tests(expected, shard):
-    if shard not in (1, 2):
-        raise ValueError("UI shard must be 1 or 2")
-    selected = set(sorted(expected)[shard - 1::2])
-    if not selected:
-        raise ValueError("UI shard inventory is empty")
-    return selected
-
-
 def capture(command, cwd=None):
     return subprocess.check_output(command, cwd=cwd, text=True).strip()
 
@@ -509,8 +500,6 @@ class Run:
                  "Source: `" + self.metadata["commit"] + "` (" + self.metadata["mode"] + ")",
                  "Source manifest SHA-256: `" + self.metadata["source_tree_sha256"] + "`", "",
                  "| Lane | Result | Passed | Failed | Skipped |", "|---|---|---:|---:|---:|"]
-        if self.metadata.get("ui_shard"):
-            lines[3:3] = ["", "UI shard: " + str(self.metadata["ui_shard"]) + " of 2 (partial UI inventory)"]
         for lane in self.lanes:
             counts = lane.get("counts", {})
             lines.append("| " + lane["name"] + " | " + lane["status"] + " | " + " | ".join(str(counts.get(k, "—")) for k in ("passed", "failed", "skipped")) + " |")
@@ -542,9 +531,7 @@ def reserve_simulator(udid, directory):
         yield
 
 
-def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_simulator=False, compilation_cache=None, ui_shard=None, execution_deadlines=EXECUTION_DEADLINE_SECONDS):
-    if ui_shard is not None and tuple(lanes) != ("simulator-ui",):
-        raise ValueError("--ui-shard requires exactly --lane simulator-ui")
+def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_simulator=False, compilation_cache=None, execution_deadlines=EXECUTION_DEADLINE_SECONDS):
     root, output = run.root, run.output
     base = ["xcodebuild", "-jobs", "2", "-project", "RemoteFiles.xcodeproj", "-scheme", "RemoteFiles",
             "-clonedSourcePackagesDirPath", packages, "-onlyUsePackageVersionsFromResolvedFile", "-derivedDataPath", derived] + ci_build_settings(compilation_cache)
@@ -555,19 +542,13 @@ def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_s
         if lane not in lanes:
             continue
         expected = expected_tests(root, "iOS", directories)
-        execution_selection = selection
-        execution_name = lane
-        if ui_shard is not None:
-            expected = ui_shard_tests(expected, ui_shard)
-            execution_selection = ["-only-testing:RemoteFilesUITests/" + identifier for identifier in sorted(expected)]
-            execution_name += "-shard-" + str(ui_shard)
         # VoiceOver journeys use only local fixtures: no server wrapper, and no method may skip.
         wrapper = [] if lane == "voiceover" else ["scripts/test-openssh.sh"]
         ordinary_skips = {} if lane == "voiceover" else {
             **SIMULATOR_ALLOWED_SKIPS,
             **dict.fromkeys((name for name in expected if name.startswith("RealServerUITests/")), "Requires an opt-in real server."),
         }
-        sim_result = output / (execution_name + ".xcresult")
+        sim_result = output / (lane + ".xcresult")
         simulator_base = list(base)
         simulator_base[simulator_base.index("-scheme") + 1] = scheme
         action = "test"
@@ -581,13 +562,10 @@ def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_s
             if boot_simulator:
                 boot_selected_simulator(run, simulator)
             action = "test-without-building"
-        sim = run.command(execution_name, wrapper + simulator_base + ["-configuration", "Debug", "-destination", "platform=iOS Simulator,id=" + simulator,
+        sim = run.command(lane, wrapper + simulator_base + ["-configuration", "Debug", "-destination", "platform=iOS Simulator,id=" + simulator,
             "-resultBundlePath", sim_result, "-parallel-testing-enabled", "NO", "-collect-test-diagnostics", "never",
             "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "180", "-maximum-test-execution-time-allowance", "360",
-            "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-"] + execution_selection + [action], timeout=execution_deadlines.get(lane))
-        if ui_shard is not None:
-            sim["ui_shard"] = ui_shard
-            sim["selected_tests"] = sorted(expected)
+            "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-"] + selection + [action], timeout=execution_deadlines.get(lane))
         run.tests(sim, expected, ordinary_skips, sim_result)
         if lane == "voiceover" and sim["status"] != "passed":
             collect_svg_diagnostics(output, simulator)
@@ -600,8 +578,6 @@ def main():
     parser.add_argument("--simulator", help="Available iOS 27 simulator UDID; required for Simulator/VoiceOver lanes")
     parser.add_argument("--lane", choices=AVAILABLE_LANES, action="append",
                         help="Run only this lane (repeatable); default is all four acceptance lanes")
-    parser.add_argument("--ui-shard", type=int, choices=(1, 2),
-                        help="Run one of two disjoint UI inventories; requires exactly --lane simulator-ui")
     parser.add_argument("--output", required=True, type=Path, help="Fresh evidence directory outside the repository")
     parser.add_argument("--use-checkout", action="store_true", help="Validate a dedicated clean checkout directly (CI), with source hashes checked before/after")
     parser.add_argument("--boot-simulator", action="store_true", help="Boot the selected disposable device after building; requires a single core, UI or VoiceOver lane")
@@ -617,8 +593,6 @@ def main():
         lanes = selected_lanes(args.lane)
     except ValueError as error:
         parser.error(str(error))
-    if args.ui_shard is not None and lanes != ("simulator-ui",):
-        parser.error("--ui-shard requires exactly --lane simulator-ui")
     if args.boot_simulator and not (len(lanes) == 1 and lanes[0] in STAGED_LANES):
         parser.error("--boot-simulator requires exactly one of --lane " + ", ".join(STAGED_LANES))
     needs_simulator = any(lane.startswith("simulator") or lane == "voiceover" for lane in lanes)
@@ -647,9 +621,6 @@ def main():
         metadata["xcode"] = timed(phases, "xcode-version", lambda: capture(["xcodebuild", "-version"]))
         metadata["swift"] = timed(phases, "swift-version", lambda: capture(["swift", "--version"]))
         metadata["requested_lanes"] = list(lanes)
-        if args.ui_shard is not None:
-            metadata["ui_shard"] = args.ui_shard
-            metadata["ui_shard_count"] = 2
         metadata["full_acceptance"] = set(DEFAULT_LANES).issubset(lanes)
         if needs_simulator:
             inventory = timed(phases, "simulator-inventory", lambda: json.loads(capture(["xcrun", "simctl", "list", "devices", "available", "-j"])))
@@ -674,7 +645,7 @@ def main():
         reservation = (reserve_simulator(device[0][1]["udid"], Path.home() / "Library/Caches/RemoteFilesAcceptance/simulators")
                        if needs_simulator else contextlib.nullcontext())
         with reservation:
-            execute_lanes(run, lanes, packages, scratch, derived, args.simulator, args.boot_simulator, compilation_cache, args.ui_shard,
+            execute_lanes(run, lanes, packages, scratch, derived, args.simulator, args.boot_simulator, compilation_cache,
                           {} if args.timeout_minutes else EXECUTION_DEADLINE_SECONDS)
         verified_at = time.monotonic()
         frozen_manifest = json.loads((output / "source-manifest.json").read_text())
