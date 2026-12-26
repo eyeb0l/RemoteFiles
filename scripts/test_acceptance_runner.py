@@ -160,8 +160,63 @@ class SimulatorSettleTests(unittest.TestCase):
                 run.measure_resources = True
                 acceptance.boot_selected_simulator(run, "UDID")
             self.assertEqual(calls, [1])
+            self.assertEqual(run.metadata["simulator_settle"], {"settled": True})
             self.assertEqual([phase["name"] for phase in run.metadata["phases"]],
                              ["simulator-boot", "simulator-after-boot", "simulator-boot", "simulator-after-boot", "simulator-settle"])
+
+    def boot_on_a_host(self, *responds, settled=False, shutdown=None):
+        """Boots with one answer from the host per boot; returns the simctl commands and the run."""
+        with tempfile.TemporaryDirectory() as directory:
+            run = acceptance.Run(Path(directory), Path(directory), {"phases": []})
+            run.measure_resources = True
+            commands = []
+            def simctl(command, **options):
+                commands.append(command[2])
+                if command[2] == "shutdown" and shutdown:
+                    raise shutdown
+            with patch.object(acceptance.subprocess, "run", side_effect=simctl), \
+                 patch.object(acceptance, "capture", return_value='{"devices": {}}'), \
+                 patch.object(acceptance, "memory_use", return_value={}), \
+                 patch.object(acceptance, "settle_after_boot", return_value={"settled": settled}), \
+                 patch.object(acceptance, "host_responds", side_effect=responds) as checks:
+                error = None
+                try:
+                    acceptance.boot_selected_simulator(run, "UDID")
+                except RuntimeError as raised:
+                    error = str(raised)
+            self.assertEqual(checks.call_count, len(responds))
+            self.assertEqual([phase["status"] == "passed" for phase in run.metadata["phases"] if phase["name"] == "host-check"],
+                             list(responds))
+            return commands, error
+
+    def test_a_host_that_settles_or_still_responds_keeps_its_simulator(self):
+        self.assertEqual(self.boot_on_a_host(settled=True), (["boot", "bootstatus"], None))
+        self.assertEqual(self.boot_on_a_host(True), (["boot", "bootstatus"], None))
+
+    def test_a_host_that_stops_responding_gets_one_simulator_restart(self):
+        restarted = ["boot", "bootstatus", "shutdown", "boot", "bootstatus"]
+        self.assertEqual(self.boot_on_a_host(False, True), (restarted, None))
+        self.assertEqual(self.boot_on_a_host(False, False), (restarted, acceptance.RUNNER_UNRESPONSIVE))
+
+    def test_a_restart_that_hangs_reports_the_unresponsive_host(self):
+        commands, error = self.boot_on_a_host(False, shutdown=subprocess.TimeoutExpired("simctl", 180))
+        self.assertEqual(commands, ["boot", "bootstatus", "shutdown"])
+        self.assertIn(acceptance.RUNNER_UNRESPONSIVE, error)
+        self.assertIn("timed out after 180 seconds", error)
+
+    def test_a_host_responds_if_any_check_lists_its_processes(self):
+        slow = subprocess.TimeoutExpired("ps", 10)
+        for answers, responds, waits in ((["1.0 launchd\n"], True, 0), ([slow, OSError("fork"), "", "1.0 launchd\n"], True, 3),
+                                         ([slow] * 4, False, 3)):
+            with self.subTest(answers=answers):
+                sleeps, remaining = [], iter(answers)
+                def read():
+                    answer = next(remaining)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                self.assertEqual(acceptance.host_responds(read=read, sleep=sleeps.append), responds)
+                self.assertEqual(sleeps, [15] * waits)
 
     def test_a_slow_device_list_after_the_boot_does_not_fail_the_lane(self):
         with tempfile.TemporaryDirectory() as directory:

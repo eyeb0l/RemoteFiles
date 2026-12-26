@@ -144,6 +144,10 @@ wait up to eight minutes for the 1-minute load average to fall below 40 per logi
 CPU, then run the same products with `test-without-building`. The wait costs almost no
 wall-clock time: without it the boot's load spike lengthens the tests instead, and two of
 five simulator-core jobs failed ([settle experiment](CI_HISTORY.md#17-november-2026-the-post-boot-settle-wait-is-not-dead-time)).
+If the load has not fallen by then, the runner checks that the host can still list its processes within ten
+seconds. After four failed checks in a row it restarts the simulator once, waits again, and if the host still
+does not answer it fails the lane without starting a test
+([why](CI_HISTORY.md#26-december-2026-some-runners-stop-answering-once-the-simulator-boots)).
 A failed build never boots the device or executes cached products. Each command receives a 30-minute
 deadline, except test execution in the VoiceOver lane, which receives 45 minutes, and in the UI
 lane, which receives 80 minutes for the whole
@@ -165,7 +169,7 @@ they share DerivedData and the compilation cache with the app and UI targets. It
 journeys use local fixtures only, so no OpenSSH fixture runs and no method may skip;
 when the lane fails it also retains `svg-rendering.log`, the SVG preview's lifecycle
 log. The Release lane compiles the app for `generic/platform=iOS` without signing.
-There are no automatic retries anywhere.
+No test, build or lane is retried automatically; only the simulator's boot can be repeated, before any test has started.
 
 ## Runner timing budgets
 

@@ -10,6 +10,33 @@ VoiceOver and Release lanes no longer run on every escalated PR, build caches ar
 saved only from `main`, CI no longer shards the UI journeys, and the VoiceOver lane
 no longer builds a disposable project copy.
 
+## 26 December 2026: some runners stop answering once the simulator boots
+
+On 25 and 26 December, 16 of 37 simulator jobs reached their time limit or lost contact with GitHub, on
+several pull requests and on unchanged `main`. Good and bad jobs used the same runner image.
+
+**What the evidence shows.** The build ran normally on the bad runners, and the load rose when the simulator
+booted, as it always does. There it never fell. The load sampler runs `ps` every 15 seconds with a
+10-second limit, and on most bad runners `ps` never answered. The retained artifacts from 20 to 26 December
+hold 54 lanes that settled and then started their tests:
+
+| `ps` at the start of the tests | Lanes | Lanes in which any test finished |
+|---|---|---|
+| No answer at the first four samples or more | 7 | 0 |
+| An answer within the first four | 47 | 43 |
+
+No lane whose tests ran went without an answer for more than one sample at the start. The other four lanes
+in which nothing finished answered at first. Load does not separate them as well: lanes completed their tests
+after settling at 318, 323 and 461, and in November one did at 608.
+
+**Change.** When the load has not fallen by the end of the settle wait, the runner makes the same check up to
+four times. If none is answered it shuts the simulator down, boots it again, which skips the work of a first
+boot, and settles and checks once more. If the host still does not answer, the lane fails at once and says so.
+A lane that would have passed is not affected, and one that cannot run still fails.
+
+**Not known.** Why the load stays up. A shortage of memory on these 7 GiB machines is a guess, so
+`summary.json` now records swap, memory pressure and free pages before the boot and after each settle wait.
+
 ## 18 December 2026: Gate guard had not run since 2 December
 
 Every **Gate guard** run from 2 December 23:05 UTC to 17 December, 72 of them, ended as a
