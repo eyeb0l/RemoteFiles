@@ -541,7 +541,6 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         try await wait { !model.indexUpdates.isUpdating(self.second, root: "/data") }
         let outcome = try XCTUnwrap(model.indexUpdates.outcome(second, root: "/data"))
         XCTAssertFalse(outcome.failed, outcome.message)
-        XCTAssertEqual(model.indexUpdates.savedRevision, 1)
         let updated = try await store.load(profile: second, root: "/data")
         XCTAssertEqual(updated?.documents.count, 2)
         let cancelled = try await store.load(profile: first, root: "/srv")

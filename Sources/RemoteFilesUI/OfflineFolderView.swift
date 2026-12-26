@@ -97,7 +97,7 @@ struct OfflineFolderView: View {
                     }
                 }
                 .listStyle(.plain)
-                .navigationTitle(route.path.utf8.elementsEqual(folder.path.utf8) ? folder.name : RemotePath.name(of: route.path))
+                .navigationTitle(RemotePath.displayName(route.path.utf8.elementsEqual(folder.path.utf8) ? folder.name : RemotePath.name(of: route.path)))
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
                         Menu { OfflineFolderLibraryActions(model: model, folder: folder) }

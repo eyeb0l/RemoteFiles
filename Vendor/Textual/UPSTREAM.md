@@ -51,6 +51,10 @@ Local changes:
   bridge results fall back to one plain token containing the exact source. This
   applies the app's existing source-highlighting budget to rendered Markdown
   fences and prevents token amplification from growing an unbounded Swift array.
+- `Prism/prism-bundle.js`, `CodeTokenizer.swift`: the SPARQL grammar is removed. It extends Turtle, which
+  upstream's bundle leaves out, so it threw while loading and none of the grammars after it existed: diff,
+  git, HTTP, regex, Docker and nginx. They are now supported, and a load failure is logged. Flattening gives
+  each changed line of a diff its `inserted` or `deleted` type, which Prism records only as an alias.
 - `BlockContent.swift`: type erase at the existing heterogeneous block boundary
   with explicit `AnyView` returns. This avoids a nested `ConditionalContent`
   metadata tree spanning all Markdown block implementations on first display;

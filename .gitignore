@@ -15,3 +15,5 @@ xcuserdata/
 .env.*
 # Test result bundles are large and can hold screenshots and logs of a real device.
 *.xcresult
+# Benchmark samples stay local; docs/PERFORMANCE.md holds the results.
+*.jsonl
