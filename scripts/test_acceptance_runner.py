@@ -153,7 +153,17 @@ class SimulatorSettleTests(unittest.TestCase):
                 acceptance.boot_selected_simulator(run, "UDID")
             self.assertEqual(calls, [1])
             self.assertEqual([phase["name"] for phase in run.metadata["phases"]],
-                             ["simulator-boot", "simulator-boot", "simulator-settle"])
+                             ["simulator-boot", "simulator-after-boot", "simulator-boot", "simulator-after-boot", "simulator-settle"])
+
+    def test_a_slow_device_list_after_the_boot_does_not_fail_the_lane(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = acceptance.Run(Path(directory), Path(directory), {"phases": []})
+            slow = subprocess.TimeoutExpired("simctl", 360)
+            with patch.object(acceptance.subprocess, "run"), patch.object(acceptance.subprocess, "check_output", side_effect=slow) as listing:
+                acceptance.boot_selected_simulator(run, "UDID")
+            self.assertEqual(listing.call_args.kwargs["timeout"], acceptance.AFTER_BOOT_INVENTORY_SECONDS)
+            self.assertFalse((Path(directory) / "simulator-after-boot.json").exists())
+            self.assertEqual([phase["status"] for phase in run.metadata["phases"]], ["passed", "passed"])
 
 
 class LogResultTests(unittest.TestCase):
@@ -665,7 +675,7 @@ class WorkflowShapeTests(unittest.TestCase):
         workflow = (self.root / ".github/workflows/ci.yml").read_text()
         return workflow.split("\n  " + name + ":\n", 1)[1].split("\n\n  ", 1)[0]
 
-    def test_ui_journeys_run_in_one_job_that_fits_their_deadlines(self):
+    def test_ui_journeys_run_in_one_job(self):
         workflow = (self.root / ".github/workflows/ci.yml").read_text()
         action = (self.root / ".github/actions/validate/action.yml").read_text()
         job = self.job("simulator-ui")
@@ -676,11 +686,17 @@ class WorkflowShapeTests(unittest.TestCase):
             self.assertNotIn("matrix.shard", text)
             self.assertNotIn("ui-shard", text)
             self.assertNotIn("UI_SHARD", text)
+
+    def test_every_simulator_job_outlasts_its_own_deadlines(self):
+        """Otherwise GitHub ends the job before the runner can stop the slow phase, report it and keep its log."""
         settle = inspect.signature(acceptance.settle_after_boot).parameters["limit"].default
-        boot = acceptance.BOOT_COMMAND_SECONDS + acceptance.BOOT_STATUS_SECONDS
-        needed = acceptance.DEFAULT_COMMAND_MINUTES * 60 + boot + settle + acceptance.EXECUTION_DEADLINE_SECONDS["simulator-ui"]
-        ceiling = int(re.search(r"timeout-minutes: (\d+)", job)[1]) * 60
-        self.assertGreater(ceiling - needed, 5 * 60, "Leave time for checkout, caches and evidence upload")
+        boot = acceptance.BOOT_COMMAND_SECONDS + acceptance.BOOT_STATUS_SECONDS + acceptance.AFTER_BOOT_INVENTORY_SECONDS
+        build = acceptance.DEFAULT_COMMAND_MINUTES * 60
+        for name, lane in (("quick", "simulator-core"), ("simulator-ui", "simulator-ui"), ("voiceover", "voiceover")):
+            with self.subTest(job=name):
+                needed = build + boot + settle + acceptance.EXECUTION_DEADLINE_SECONDS.get(lane, build)
+                ceiling = int(re.search(r"timeout-minutes: (\d+)", self.job(name))[1]) * 60
+                self.assertGreater(ceiling - needed, 5 * 60, "Leave time for checkout, caches and evidence upload")
 
     def test_every_ci_simulator_lane_boots_inside_the_runner_after_building(self):
         action = (self.root / ".github/actions/validate/action.yml").read_text()

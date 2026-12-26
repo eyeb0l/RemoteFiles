@@ -76,8 +76,8 @@ jobs:
     needs: repository-checks
     if: needs.repository-checks.outputs.quick == 'true'
     runs-on: xcode-27
-    # Build, boot, settle and simulator-core execution can exceed 45 minutes on loaded runners.
-    timeout-minutes: 60
+    # Build 30, boot 11, device list 6, settle 8 and test execution 30 minutes, plus checkout, caches and evidence upload.
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
@@ -101,8 +101,8 @@ jobs:
     needs: repository-checks
     if: needs.repository-checks.outputs.ui == 'true'
     runs-on: xcode-27
-    # Build 30, boot 11, settle 8 and test execution 80 minutes, plus checkout, caches and evidence upload.
-    timeout-minutes: 140
+    # Build 30, boot 11, device list 6, settle 8 and test execution 80 minutes, plus checkout, caches and evidence upload.
+    timeout-minutes: 145
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       EVIDENCE: /private/tmp/remotefiles-validation
@@ -125,9 +125,8 @@ jobs:
       && (needs.quick.result == 'success'
       || (needs.quick.result == 'skipped' && needs.repository-checks.outputs.quick == 'false')) }}
     runs-on: xcode-27
-    # Build, boot, settle and test execution are now separate phases inside this ceiling.
-    # A run on image 20261119.0378 took 53 minutes with test execution at 29 of the 45 it may take.
-    timeout-minutes: 90
+    # Build 30, boot 11, device list 6, settle 8 and test execution 45 minutes, plus checkout, caches and evidence upload.
+    timeout-minutes: 110
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       EVIDENCE: /private/tmp/remotefiles-validation

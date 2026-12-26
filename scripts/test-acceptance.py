@@ -54,6 +54,8 @@ EXECUTION_DEADLINE_SECONDS = {"simulator-ui": 80 * 60, "voiceover": 45 * 60}
 # slow rather than hung (docs/CI_HISTORY.md). The bound leaves that tail twice the room.
 BOOT_COMMAND_SECONDS = 60
 BOOT_STATUS_SECONDS = 600
+# Listing devices straight after a boot has taken up to 310 seconds on a hosted runner.
+AFTER_BOOT_INVENTORY_SECONDS = 360
 
 
 def timed(phases, name, operation):
@@ -89,8 +91,14 @@ def boot_selected_simulator(run, simulator):
                                      (["xcrun", "simctl", "bootstatus", simulator, "-b"], BOOT_STATUS_SECONDS)):
                 subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, check=True, timeout=timeout)
     timed(run.metadata["phases"], "simulator-boot", boot)
-    inventory = json.loads(capture(["xcrun", "simctl", "list", "devices", "available", "-j"]))
-    write_json(run.output / "simulator-after-boot.json", inventory)
+    def record_devices():
+        # Evidence only, so a slow answer never fails the lane.
+        try:
+            devices = capture(["xcrun", "simctl", "list", "devices", "available", "-j"], timeout=AFTER_BOOT_INVENTORY_SECONDS)
+            write_json(run.output / "simulator-after-boot.json", json.loads(devices))
+        except subprocess.TimeoutExpired:
+            print("Listing devices after the boot timed out", flush=True)
+    timed(run.metadata["phases"], "simulator-after-boot", record_devices)
     if run.measure_resources:
         timed(run.metadata["phases"], "simulator-settle", lambda: run.metadata.setdefault("simulator_settle", settle_after_boot()))
 
@@ -142,8 +150,8 @@ def ui_shard_tests(expected, shard):
     return selected
 
 
-def capture(command, cwd=None):
-    return subprocess.check_output(command, cwd=cwd, text=True).strip()
+def capture(command, cwd=None, timeout=300):
+    return subprocess.check_output(command, cwd=cwd, text=True, timeout=timeout).strip()
 
 
 def write_json(path, value):
@@ -466,7 +474,7 @@ class Run:
                 for kind, path in [("summary", summary_path), ("tests", tests_path)]:
                     with path.open("w") as handle:
                         subprocess.run(["xcrun", "xcresulttool", "get", "test-results", kind, "--path", str(xcresult)],
-                                       stdout=handle, stderr=subprocess.PIPE, check=True)
+                                       stdout=handle, stderr=subprocess.PIPE, check=True, timeout=180)
                 summary = json.loads(summary_path.read_text())
                 # A test timeout can kill its host before a completed-result log
                 # line. Surface the primary xcresult failure, not just the missing
