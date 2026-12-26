@@ -23,7 +23,8 @@ struct RemoteCertificateView: View {
         // One view, not a Group: a Group's lifecycle modifiers would run per branch.
         VStack(spacing: 0) {
             if let result, model.isForeground {
-                CertificateResultView(result: result, filename: entry.name, saveAction: "Save Original to Files")
+                CertificateResultView(result: result, filename: entry.name, saveAction: "Save Original to Files",
+                                      emptyHint: "Refresh after it has been updated on the server.")
             } else if loading || result != nil {
                 LoadingPlaceholder(label: "Reading certificate…", shape: .list)
             } else {
@@ -100,7 +101,7 @@ struct OfflineCertificateView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let result {
-                CertificateResultView(result: result, filename: filename, saveAction: "Share Original")
+                CertificateResultView(result: result, filename: filename, saveAction: "Share Original", emptyHint: nil)
             } else if let failure {
                 ContentUnavailableView("Couldn’t open saved copy", systemImage: "exclamationmark.doc", description: Text(failure))
             } else {
@@ -138,13 +139,14 @@ private struct CertificateResultView: View {
     let result: CertificatePreviewResult
     let filename: String
     let saveAction: String
+    let emptyHint: String?
 
     var body: some View {
         switch result {
         case .contents(let contents):
             CertificateContentView(contents: contents, saveAction: saveAction)
         case .empty:
-            ContentUnavailableView("This file is empty", systemImage: "doc", description: Text("Refresh after it has been updated on the server."))
+            ContentUnavailableView("This file is empty", systemImage: "doc", description: emptyHint.map { Text($0) })
         case .tooLarge:
             ContentUnavailableView("Too Large to Preview", systemImage: "doc",
                                    description: Text("Certificate previews are limited to 2 MiB. You can still use \(saveAction) to keep a copy of the file."))

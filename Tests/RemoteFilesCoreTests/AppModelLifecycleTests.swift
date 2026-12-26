@@ -1224,14 +1224,13 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertFalse(background, "Nothing updates in the background")
         let afterBackground = try await store.load(profile: profile, root: root)
         XCTAssertEqual(afterBackground?.createdAt, old.createdAt)
-        XCTAssertEqual(updates.savedRevision, 0); XCTAssertNil(updates.outcome(profile, root: root))
+        XCTAssertNil(updates.outcome(profile, root: root))
         model.isForeground = true
         await demo.configure(delayNanoseconds: 0, failure: nil)
 
         let resumed = await updates.updateIfDue(profile, root: root, model: model)
         XCTAssertTrue(resumed, "A cancelled update does not wait out the interval")
         try await waitUntilIdle()
-        XCTAssertEqual(updates.savedRevision, 1)
         let outcome = try XCTUnwrap(updates.outcome(profile, root: root))
         XCTAssertFalse(outcome.failed)
         XCTAssertEqual(outcome.message, "Updated automatically. Read 3 new or changed files and kept 2 unchanged.")
@@ -1251,7 +1250,6 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertTrue(failing)
         try await waitUntilIdle()
         XCTAssertEqual(updates.outcome(profile, root: root)?.failed, true)
-        XCTAssertEqual(updates.savedRevision, 1)
         let kept = try await store.load(profile: profile, root: root)
         XCTAssertEqual(kept?.createdAt, updated.createdAt)
         updates.interval = 3_600
@@ -1268,7 +1266,8 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertTrue(replaced)
         updates.cancel(profile, root: root)
         XCTAssertFalse(updates.isUpdating(profile, root: root))
-        XCTAssertEqual(updates.savedRevision, 1)
+        let notReplaced = try await store.load(profile: profile, root: root)
+        XCTAssertEqual(notReplaced?.createdAt, updated.createdAt)
 
         // Cancelling while the check is still reading the store stops it from starting afterwards.
         let suspended = Task { await updates.updateIfDue(profile, root: root, model: model) }
@@ -1310,7 +1309,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         }
         let resurrected = try await store.load(profile: profile, root: root)
         XCTAssertNil(resurrected, "An automatic update must not save an index another window deleted")
-        XCTAssertEqual(updating.indexUpdates.savedRevision, 0)
+        XCTAssertNil(updating.indexUpdates.outcome(profile, root: root))
     }
 
     private func waitForOfflineState(_ condition: () -> Bool) async throws {

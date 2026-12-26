@@ -13,8 +13,6 @@ final class AutomaticSearchIndexUpdater {
     private(set) var progress: [String: RemoteFolderSearch.Update] = [:]
     /// What the last automatic update of an index did, or why it failed.
     private(set) var outcomes: [String: Outcome] = [:]
-    /// Changes when an automatic update saves a new snapshot.
-    private(set) var savedRevision = 0
     /// How old an index must be before opening its folder updates it.
     var interval = SearchIndexSnapshot.automaticUpdateInterval
 
@@ -130,7 +128,6 @@ final class AutomaticSearchIndexUpdater {
             finish(key, token: token, outcome: .init(
                 message: "Updated automatically. Read \(read) new or changed \(read == 1 ? "file" : "files") and kept \(final.reusedFiles) unchanged.",
                 failed: false))
-            savedRevision += 1
             return
         } catch is CancellationError {
         } catch SearchIndexError.superseded {
