@@ -61,6 +61,8 @@ struct DocumentEditorView: View {
     /// A save was cut off, so the server may hold it even though it was reported as failed.
     @State private var uncertain = false
     @State private var draftTask: Task<Void, Never>?
+    /// Why the last draft couldn't be written. What was typed is then only in this editor.
+    @State private var draftFailure: String?
 
     private enum Conflict: Identifiable {
         case changed, missing
@@ -84,7 +86,8 @@ struct DocumentEditorView: View {
             EditorTextArea(session: session, numbers: numbers, wrap: wrap)
                 .id(ObjectIdentifier(session))
                 .ignoresSafeArea(.container, edges: .bottom)
-                .contentStatus(progress: saving ? "Saving…" : nil, failure: failure.map { "Not saved · \($0)" }, retry: { save() })
+                .contentStatus(progress: saving ? "Saving…" : nil, failure: statusFailure,
+                               retry: { if failure == nil { keepDraftNow() } else { save() } })
                 .textFullScreen($fullScreen, identifier: "editor-exit-full-screen") {
                     // The bar's Save and its Edited and Saved go with it, so Save stays here, greyed
                     // out while there is nothing to save. Close is in the bar, after leaving full screen.
@@ -388,6 +391,9 @@ struct DocumentEditorView: View {
 
     // MARK: Unsaved changes kept on this device
 
+    private var statusFailure: String? {
+        failure.map { "Not saved · \($0)" } ?? draftFailure.map { "Edits aren’t being kept on this device · \($0)" }
+    }
     /// Keeps what has been typed a moment after typing pauses, so that the app being ended in the
     /// background costs at most the last couple of seconds.
     private func scheduleDraft() {
@@ -407,10 +413,14 @@ struct DocumentEditorView: View {
         guard let current = model.profile(profile.id), EditorDraft.routeKey(current) == EditorDraft.routeKey(profile) else { return }
         let draft = EditorDraft(connectionID: profile.id, path: entry.path, text: session.text, baseVersion: base,
                                 routeKey: EditorDraft.routeKey(profile))
-        model.afterEarlierDraftWork { try? await drafts.keep(draft) }
+        model.afterEarlierDraftWork {
+            var problem: String?
+            do { try await drafts.keep(draft) } catch { problem = error.localizedDescription }
+            await MainActor.run { [problem] in draftFailure = problem }
+        }
     }
     private func discardDraft() {
-        draftTask?.cancel(); draftTask = nil
+        draftTask?.cancel(); draftTask = nil; draftFailure = nil
         guard let drafts = model.editorDrafts else { return }
         let id = profile.id, path = entry.path
         model.afterEarlierDraftWork { await drafts.remove(connectionID: id, path: path) }

@@ -199,7 +199,7 @@ struct ReaderView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                ReaderTitle(text: entry.name, landing: titleLanding, isActive: isFrontmost && model.isForeground)
+                ReaderTitle(text: RemotePath.displayName(entry.name), landing: titleLanding, isActive: isFrontmost && model.isForeground)
             }
             if showsText, horizontalSizeClass == .regular {
                 ToolbarItem(placement: .topBarLeading) {
