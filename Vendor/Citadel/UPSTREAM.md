@@ -207,6 +207,8 @@ RemoteFiles uses it for its own copies too, so it is public.
   numbers, which are wiped when freed, in place of `BigUInt`. ECDSA scalars are padded in wiped memory.
 - **`bcrypt-kdf.c`** also zeroes `sha2pass` and `sha2salt`, and `BCrypt.swift` hashes with a heap context, which
   BoringSSL cleanses, because `EVP_Digest` leaves one holding the passphrase on the stack.
+  Every wipe in that file goes through `memset_s`. Upstream's `explicit_bzero` was a plain `memset`, and an
+  optimised build dropped all of them, so this can't be seen in a Debug build or by `SecretWipingTests`.
 
 Two Foundation and CryptoKit behaviours shape this. `Data` keeps 14 bytes or fewer inside its own value, so a
 short secret is returned as a slice that does not start at zero, which stays in the wiped allocation. And a CryptoKit

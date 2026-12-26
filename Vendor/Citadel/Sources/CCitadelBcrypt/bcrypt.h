@@ -17,4 +17,6 @@ typedef uint64_t u_int64_t;
 #include <stdint.h>
 #endif
 
-#define explicit_bzero(s,n) memset(s, 0, n)
+/* RemoteFiles: upstream used memset, which the compiler drops for a buffer that is not read again.
+ * memset_s is never optimised away. */
+#define explicit_bzero(s,n) ((void)memset_s((s), (n), 0, (n)))
