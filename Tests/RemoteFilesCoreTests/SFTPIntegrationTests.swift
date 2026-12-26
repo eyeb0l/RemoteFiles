@@ -12,7 +12,7 @@ import Citadel
 final class SFTPIntegrationTests: XCTestCase {
     #if os(macOS)
     func testSameServerCopyStreamsWhenOpenSSHOmitsCopyData() async throws {
-        let server = try await limitedServer(sessions: 2, options: ["ForceCommand=\(OpenSSHTools.sftpServer) -P copy-data"])
+        let server = try await limitedServer(sessions: 2, options: ["ForceCommand=/usr/libexec/sftp-server -P copy-data"])
         let root = server.fixture.files, path = root + "/report.md"
         let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
         var source = RemoteFileTransferSource(service: server.service, profile: server.profile, path: path, canonicalRoot: root)
@@ -33,7 +33,7 @@ final class SFTPIntegrationTests: XCTestCase {
         let fixture = try Fixture()
         let script = fixture.directory + "/fail-first-open"
         let marker = fixture.directory + "/first-open"
-        try "#!/bin/sh\nif mkdir '\(marker)' 2>/dev/null; then exit 1; fi\nexec \(OpenSSHTools.sftpServer)\n"
+        try "#!/bin/sh\nif mkdir '\(marker)' 2>/dev/null; then exit 1; fi\nexec /usr/libexec/sftp-server\n"
             .write(toFile: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
         let server = try await limitedServer(sessions: 3, options: ["ForceCommand=" + script])
@@ -57,7 +57,7 @@ final class SFTPIntegrationTests: XCTestCase {
     func testOfflineWalkSkipsLinkLookupsInRootAndPrefetchedFolders() async throws {
         let fixture = try Fixture()
         let log = fixture.directory + "/walk-requests"
-        let server = try await limitedServer(sessions: 4, options: ["ForceCommand=\(OpenSSHTools.sftpServer) -e -l DEBUG3 2>>" + log])
+        let server = try await limitedServer(sessions: 4, options: ["ForceCommand=/usr/libexec/sftp-server -e -l DEBUG3 2>>" + log])
         let tree = try Self.offlineTree(in: fixture, folders: 1, files: 1)
         for folder in [tree, tree + "/folder 0"] {
             try FileManager.default.createSymbolicLink(atPath: folder + "/ignored-link", withDestinationPath: fixture.files + "/report.md")
@@ -201,7 +201,7 @@ final class SFTPIntegrationTests: XCTestCase {
         try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: scripts) }
         let slowExit = scripts.appendingPathComponent("sftp")
-        try "#!/bin/sh\n\(OpenSSHTools.sftpServer)\nexec </dev/null >/dev/null 2>&1\nsleep 1\n".write(to: slowExit, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n/usr/libexec/sftp-server\nexec </dev/null >/dev/null 2>&1\nsleep 1\n".write(to: slowExit, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowExit.path)
         let server = try await limitedServer(sessions: 1, options: ["ForceCommand=" + slowExit.path])
         let (service, profile, fixture) = (server.service, server.profile, server.fixture)
@@ -2753,9 +2753,7 @@ private struct HookedOfflineService: RemoteFileService, SnapshotBatchDownloading
 #if os(macOS)
 extension XCTestCase {
     /// Starts a disposable sshd on the loopback fixture with this test's channel limit and options.
-    /// `config` names the fixture's configuration to start from: the destination's, or the bastion's.
-    func startLimitedSSHD(sessions: Int, options: [String] = [], config: String = "sshd_config",
-                          sshd: String = OpenSSHTools.sshd) async throws -> (port: Int, logURL: URL) {
+    func startLimitedSSHD(sessions: Int, options: [String] = []) async throws -> (port: Int, logURL: URL) {
         let original = try Fixture()
         let reservation = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .bind(host: "127.0.0.1", port: 0).get()
@@ -2766,8 +2764,8 @@ extension XCTestCase {
         _ = FileManager.default.createFile(atPath: logURL.path, contents: nil)
         let log = try FileHandle(forWritingTo: logURL)
         let server = Process()
-        server.executableURL = URL(fileURLWithPath: sshd)
-        server.arguments = ["-D", "-e", "-f", original.directory + "/" + config, "-p", String(port),
+        server.executableURL = URL(fileURLWithPath: "/usr/sbin/sshd")
+        server.arguments = ["-D", "-e", "-f", original.directory + "/sshd_config", "-p", String(port),
                             "-o", "MaxSessions=\(sessions)", "-o", "PidFile=" + original.directory + "/\(name).pid"]
             + options.flatMap { ["-o", $0] }
         server.environment = ProcessInfo.processInfo.environment.merging(["TZ": ""]) { _, new in new }

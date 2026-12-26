@@ -1,9 +1,7 @@
 import XCTest
 import Foundation
-import Crypto
 import NIOCore
 import NIOPosix
-import NIOSSH
 @testable import RemoteFilesCore
 
 /// What the app offers a server before any key is agreed, read from its first key-exchange packet.
@@ -70,48 +68,6 @@ final class OfferedAlgorithmsTests: XCTestCase {
         assertPinned(offer)
     }
 
-    /// A composite user identity is a way to sign in, not something the app accepts from a server. Offering
-    /// one, and signing with it, leaves what every later connection in the process proposes exactly as it was.
-    func testACompositeIdentityChangesNothingTheAppOffersBeforeDuringOrAfterItsUse() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offered-\(UUID().uuidString)")
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let identities = IdentityStore(secretStore: OfferSecrets(), experimentalCompositeIdentities: true)
-        let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
-        let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-        let ordinary = try await identities.generate(name: "Ordinary")
-        let composite = try await identities.importKey(name: "Composite", openSSH: CompositeIdentityFixture().text())
-        XCTAssertEqual(composite.algorithm, "ssh-mldsa44-ed25519")
-
-        func offer(_ identity: IdentityMetadata, requiring: Bool = false) async throws -> KeyExchangeOffer {
-            let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
-            addTeardownBlock { await service.disconnect() }
-            return try await capture { port in
-                let profile = ConnectionProfile(name: "Offer", host: "127.0.0.1", port: port, username: "offer", identityID: identity.id,
-                                                startingDirectory: "/", requiresPostQuantumKeyExchange: requiring)
-                var saved = AppMetadata(); saved.identities = [ordinary, composite]; saved.connections = [profile]
-                try await metadata.save(saved)
-                _ = try? await service.listDirectory(profile: profile, path: "/")
-            }
-        }
-
-        let before = try await offer(ordinary), requiredBefore = try await offer(ordinary, requiring: true)
-        let during = try await offer(composite), requiredDuring = try await offer(composite, requiring: true)
-        // The key is used, not just selected: it signs as it would for a server.
-        let key = try await identities.unlock(composite)
-        let signature = try key.nioPrivateKey.sign(digest: SHA256.hash(data: Data("offer".utf8)))
-        XCTAssertTrue(key.nioPrivateKey.publicKey.isValidSignature(signature, for: SHA256.hash(data: Data("offer".utf8))))
-        let after = try await offer(ordinary), requiredAfter = try await offer(ordinary, requiring: true)
-
-        assertPinned(before); assertPinned(during); assertPinned(after)
-        XCTAssertEqual(during, before); XCTAssertEqual(after, before)
-        XCTAssertEqual(requiredDuring, requiredBefore); XCTAssertEqual(requiredAfter, requiredBefore)
-        XCTAssertEqual(requiredBefore.keyExchange,
-                       ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"] + Self.strictMarkers)
-        for value in [before, during, after, requiredBefore, requiredDuring, requiredAfter] {
-            XCTAssertFalse(value.hostKeys.contains { $0.contains("mldsa") }, "A user identity never widens the host keys the app accepts")
-        }
-    }
-
     private func assertPinned(_ offer: KeyExchangeOffer, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(offer.ciphersToServer, Self.ciphers, file: file, line: line)
         XCTAssertEqual(offer.ciphersToClient, Self.ciphers, file: file, line: line)
@@ -124,15 +80,9 @@ final class OfferedAlgorithmsTests: XCTestCase {
                        "No SHA-1 RSA host keys", file: file, line: line)
     }
 
-    private func capture(_ connect: (Int) async throws -> Void) async throws -> KeyExchangeOffer {
-        try await captureKeyExchangeOffer(connect)
-    }
-}
-
-extension XCTestCase {
     /// Runs `connect` against a listener that greets like an SSH server, reads the client's first
     /// packet and hangs up. The client's connection fails; what it offered first is the result.
-    func captureKeyExchangeOffer(_ connect: (Int) async throws -> Void) async throws -> KeyExchangeOffer {
+    private func capture(_ connect: (Int) async throws -> Void) async throws -> KeyExchangeOffer {
         let captured = CapturedOffer()
         let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .childChannelInitializer { channel in
@@ -147,7 +97,7 @@ extension XCTestCase {
     }
 }
 
-struct KeyExchangeOffer: Equatable {
+private struct KeyExchangeOffer: Equatable {
     var keyExchange: [String]
     var hostKeys: [String]
     var ciphersToServer: [String]

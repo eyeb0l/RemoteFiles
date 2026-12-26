@@ -1,4 +1,5 @@
 import XCTest
+import Citadel
 import Crypto
 import Foundation
 import NIOSSH
@@ -43,11 +44,23 @@ final class IdentityAlgorithmTests: XCTestCase {
         }
     }
 
-    func testUnsupportedPEMAndSecurityKeysStillFailClearly() throws {
+    func testBothParsersRefuseBytesAfterThePrivateSection() throws {
+        let fixture = ECDSAIdentityFixture.all()[0]
+        let lines = fixture.text().split(separator: "\n")
+        let container = try XCTUnwrap(Data(base64Encoded: String(lines[1])))
+        _ = try P256.Signing.PrivateKey(openSSHContainer: container)
+        XCTAssertThrowsError(try P256.Signing.PrivateKey(openSSHContainer: container + [0]))
+        let text = [String(lines[0]), (container + [0]).base64EncodedString(), String(lines[2])].joined(separator: "\n")
+        XCTAssertThrowsError(try OpenSSHIdentityParser.parse(text, passphrase: nil)) { XCTAssertEqual($0 as? IdentityError, .malformedKey) }
+    }
+
+    func testUnsupportedPEMSecurityAndPostQuantumKeysStillFailClearly() throws {
         let sample = ECDSAIdentityFixture.all()[0]
-        let securityKey = ECDSAIdentityFixture(algorithm: "sk-ecdsa-sha2-nistp256@openssh.com", curve: sample.curve, point: sample.point, scalar: sample.scalar)
-        XCTAssertThrowsError(try OpenSSHIdentityParser.parse(securityKey.text(), passphrase: nil)) {
-            guard case IdentityError.unsupportedFormat = $0 else { return XCTFail("Security-key identities remain unsupported") }
+        for algorithm in ["sk-ecdsa-sha2-nistp256@openssh.com", "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519@openssh.com"] {
+            let key = ECDSAIdentityFixture(algorithm: algorithm, curve: sample.curve, point: sample.point, scalar: sample.scalar)
+            XCTAssertThrowsError(try OpenSSHIdentityParser.parse(key.text(), passphrase: nil)) {
+                guard case IdentityError.unsupportedFormat = $0 else { return XCTFail("\(algorithm) identities remain unsupported") }
+            }
         }
         for pem in ["RSA PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY"] {
             XCTAssertThrowsError(try OpenSSHIdentityParser.parse("-----BEGIN \(pem)-----\nignored\n-----END \(pem)-----", passphrase: nil)) {

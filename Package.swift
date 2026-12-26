@@ -1,10 +1,6 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// scripts/test-openssh.sh sets this for a run against a pinned OpenSSH. Only then do the tests that need one compile,
-// so an ordinary run and CI have no such tests to skip.
-let openSSHSuite = !(Context.environment["REMOTEFILES_OPENSSH_SUITE"] ?? "").isEmpty
-
 let package = Package(
     name: "RemoteFiles",
     platforms: [.iOS("27.0"), .macOS(.v15)],
@@ -32,8 +28,7 @@ let package = Package(
             .product(name: "SwiftASN1", package: "swift-asn1")
         ], resources: [.process("Resources")]),
         .target(name: "RemoteFilesUI", dependencies: ["RemoteFilesCore", .product(name: "Textual", package: "textual")]),
-        .testTarget(name: "RemoteFilesCoreTests", dependencies: ["RemoteFilesCore", "RemoteFilesUI"], path: openSSHSuite ? "Tests" : nil,
-                    sources: openSSHSuite ? ["RemoteFilesCoreTests", "OpenSSHSuiteAcceptance"] : nil)
+        .testTarget(name: "RemoteFilesCoreTests", dependencies: ["RemoteFilesCore", "RemoteFilesUI"])
     ],
     swiftLanguageModes: [.v5]
 )
