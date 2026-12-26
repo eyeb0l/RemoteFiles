@@ -542,7 +542,10 @@ struct FolderView: View {
     /// Files dragged in from another app are uploaded to the folder whose list they are dropped on.
     private var fileDrop: FileDrop {
         FileDrop(accepts: { listing != nil && model.canTransfer }, targeted: { dropTargeted = $0 }) { providers in
-            guard listing != nil, model.canTransfer, let folder = try? model.incomingUploadDirectory() else { return }
+            guard listing != nil, model.canTransfer else { return }
+            let folder: URL
+            do { folder = try model.incomingUploadDirectory() }
+            catch { model.errorMessage = "The dropped files weren’t uploaded. \(error.localizedDescription)"; return }
             UploadDrop.load(providers, into: folder) { files, skipped, unread in
                 if let message = UploadDrop.message(skipped: skipped, unread: unread) { model.errorMessage = message }
                 beginUpload(files, staging: [folder])
