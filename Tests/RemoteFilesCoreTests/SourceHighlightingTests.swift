@@ -107,6 +107,23 @@ final class SourceHighlightingTests: XCTestCase {
         }
     }
 
+    /// These grammars come last in the bundle, so one that fails to load before them leaves them out.
+    func testDiffsDockerfilesAndTheLastGrammarsInTheBundleAreColoured() async throws {
+        let highlighter = SourceHighlighting()
+        for (language, source, coloured) in [
+            (SourceLanguage.forFilename("change.patch"), "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n", ["-old\n", "+new\n"]),
+            (SourceLanguage.forFilename("Dockerfile"), "# Base\nFROM ubuntu:24.04 AS base\n", ["# Base", "FROM", "AS"]),
+            ("nginx", "server { listen 80; }\n", ["server", "listen", " ", "80"])
+        ] {
+            let result = try await highlighter.highlight(source, language: language, dark: false)
+            let highlighted = try XCTUnwrap(result, "\(language ?? "")")
+            XCTAssertEqual(String(highlighted.characters), source)
+            XCTAssertEqual(highlighted.runs.filter { $0.foregroundColor != nil }.map { String(highlighted[$0.range].characters) }, coloured)
+        }
+        let diff = try await highlighter.highlight("-old\n+new\n", language: "diff", dark: false)
+        XCTAssertEqual(Set(try XCTUnwrap(diff).runs.compactMap(\.foregroundColor)).count, 2, "Removed and added lines differ")
+    }
+
     func testLargeComplexOrUnknownSourcesFallBackToPlainText() async throws {
         let highlighter = SourceHighlighting()
         let large = String(repeating: "a", count: SourceHighlighting.byteLimit + 1)

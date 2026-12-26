@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Build and test](DEVELOPMENT.md)
 
-What limits each operation, what was measured on 7 November 2026, and how to benchmark a change. Measured on iPhone means a physical iPhone 17 Pro; measured on Mac means the same code on a Mac, which says little about absolute speed on a phone. Raw samples are in [`performance/2026-11-07`](performance/2026-11-07), for the [follow-ups](#follow-ups-7-november) in [`performance/2026-11-07-followups`](performance/2026-11-07-followups), for [the phone's download cap](#the-phones-download-cap-not-the-client) in [`performance/2026-11-07-download-cap`](performance/2026-11-07-download-cap), for [offline folders](#offline-folders-one-channel-sixteen-files-at-a-time) and [the follow-up report](#follow-up-report-8-november) in [`performance/2026-11-08-offline`](performance/2026-11-08-offline), for [live content searches](#live-content-searches-listing-ahead-while-reading) in [`performance/2026-11-08-search`](performance/2026-11-08-search), for [read-window pacing on the phone](#read-window-pacing-on-the-phone-at-150-ms-keep-transferpacing) in [`performance/2026-11-08-phone-window`](performance/2026-11-08-phone-window), for [offline folders' listings](#offline-folders-listing-ahead-while-files-run) in [`performance/2026-11-08-offline-listing`](performance/2026-11-08-offline-listing), for [the audit of 11 November](#an-audit-of-what-was-left-11-november) in [`performance/2026-11-11`](performance/2026-11-11), and for [the carried read window](#starting-at-the-last-transfers-window-measured-not-adopted) in [`performance/2026-11-11-window-carry`](performance/2026-11-11-window-carry).
+What limits each operation, what was measured on 7 November 2026, and how to benchmark a change. Measured on iPhone means a physical iPhone 17 Pro; measured on Mac means the same code on a Mac, which says little about absolute speed on a phone. Raw samples, one-off drivers and saved experiments are no longer in the tree: links below go to commit [`44a44de`](https://github.com/eyeb0l/RemoteFiles/tree/44a44de/docs/performance/), the last to hold them.
 
 ## What limits what
 
@@ -38,7 +38,7 @@ Each entry names the bottleneck, the evidence and the cost accepted.
 
 **Search.** Walks list 8 to 64 folders at once, paced by how quickly the server answers. They skip link resolution except for matches and use their own SFTP channel, which prefetch now shares instead of opening one per folder. The screen refreshes at most ten times a second. *Cost:* a second idle `sftp-server` per session once used, and if a server stalls, more listings time out together. A sweep at a fixed 40 ms took 12.7 s at 4 folders, 6.5 s at 8, 3.4 s at 16, 1.9 s at 32 and 1.3 s at 64.
 
-**Data layout, by candidate.** Benchmarked on iPhone at 10,000 and 100,000 rows; [the experiment](performance/2026-11-07/FolderLayoutExperimentTests.swift.txt) checks each candidate's output against the current code.
+**Data layout, by candidate.** Benchmarked on iPhone at 10,000 and 100,000 rows; [the experiment](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-07/FolderLayoutExperimentTests.swift.txt) checks each candidate's output against the current code.
 
 | Step | Candidates (ms, 10,000 / 100,000 rows) | Chosen |
 |---|---|---|
@@ -53,7 +53,7 @@ Foundation still decides every name the byte check can't rule out, so results do
 
 ## Results
 
-Medians; IQRs and 95th percentiles are in the raw files. Before is `616a7a3` with the harness added; after is this change. Builds were interleaved, because run order has misled comparisons here before.
+Medians, with interquartile ranges in brackets for the phone; the Mac's, and 95th percentiles, are in the raw samples. Before is `616a7a3` with the harness added; after is this change. Builds were interleaved, because run order has misled comparisons here before.
 
 ### iPhone 17 Pro, iOS 27.2, no network
 
@@ -61,20 +61,20 @@ Release with testability enabled, two interleaved passes of five runs.
 
 | Measure | Rows | Before | After | Change |
 |---|---:|---:|---:|---:|
-| First rows on screen | 1,000 | 135 ms | 109 ms | −19% |
-| | 10,000 | 542 ms | 126 ms | −77% |
-| | 50,000 | 3,850 ms | 215 ms | −94% |
-| Longest main-thread stall meanwhile | 10,000 | 351 ms | 53 ms | −85% |
-| | 50,000 | 2,627 ms | 17 ms | −99% |
+| First rows on screen | 1,000 | 135 ms (134-137) | 109 ms (106-122) | −19% |
+| | 10,000 | 542 ms (538-545) | 126 ms (119-137) | −77% |
+| | 50,000 | 3,850 ms (3,582-4,133) | 215 ms (201-236) | −94% |
+| Longest main-thread stall meanwhile | 10,000 | 351 ms (338-354) | 53 ms (17-74) | −85% |
+| | 50,000 | 2,627 ms (2,494-2,806) | 17 ms (17-48) | −99% |
 | Memory taken by the screen, worst run | 10,000 | 149 MB | under 1 MB | |
 | | 50,000 | 677 MB | 10 MB | |
-| Preparing rows | 10,000 | 127 ms | 19 ms | −85% |
-| | 100,000 | 1,326 ms | 244 ms | −82% |
+| Preparing rows | 10,000 | 127 ms (125-150) | 19 ms (18-20) | −85% |
+| | 100,000 | 1,326 ms (1,247-1,400) | 244 ms (243-246) | −82% |
 | Row array storage, without name and path strings | 100,000 | 95 MB | 14 MB | −85% |
-| Filter, no matches | 10,000 | 12.9 ms | 2.8 ms | −78% |
-| | 100,000 | 137 ms | 30 ms | −78% |
-| Sort by date | 100,000 | 421 ms | 18 ms | −96% |
-| Sort by kind | 100,000 | 1,684 ms | 34 ms | −98% |
+| Filter, no matches | 10,000 | 12.9 ms (12.1-13.8) | 2.8 ms (2.8-2.9) | −78% |
+| | 100,000 | 137 ms (132-142) | 30 ms (29-30) | −78% |
+| Sort by date | 100,000 | 421 ms (404-436) | 18 ms (18-19) | −96% |
+| Sort by kind | 100,000 | 1,684 ms (1,622-1,736) | 34 ms (34-35) | −98% |
 
 The memory cases are the first run of each size, since later runs reuse what the first left behind; the before figures are from that same pattern.
 
@@ -84,26 +84,26 @@ Through Tailscale on a direct LAN path, about 7 ms but often worse, with nothing
 
 | Measure | Added | Before | After | Change |
 |---|---:|---:|---:|---:|
-| Open a 10-entry folder | 0 | 42 ms | 31 ms | −26% |
-| | 40 ms | 167 ms | 114 ms | −32% |
-| First rows, 9,900 entries | 0 | 1,071 ms | 150 ms | −86% |
-| | 40 ms | 1,208 ms | 256 ms | −79% |
-| List a folder of 256 links | 0 | 305 ms | 161 ms | −47% |
-| | 40 ms | 1,081 ms | 313 ms | −71% |
-| Read a 50 B file | 0 | 45 ms | 25 ms | −44% |
-| | 40 ms | 263 ms | 112 ms | −58% |
-| Read a file by document link | 0 | 86 ms | 35 ms | −59% |
-| | 40 ms | 482 ms | 221 ms | −54% |
-| Search 364 folders | 0 | 3.7 s | 0.79 s | −79% |
-| | 40 ms | 15.7 s | 1.25 s | −92% |
+| Open a 10-entry folder | 0 | 42 ms (39-46) | 31 ms (29-33) | −26% |
+| | 40 ms | 167 ms (164-170) | 114 ms (113-115) | −32% |
+| First rows, 9,900 entries | 0 | 1,071 ms (1,062-1,077) | 150 ms (144-156) | −86% |
+| | 40 ms | 1,208 ms (1,181-1,228) | 256 ms (251-256) | −79% |
+| List a folder of 256 links | 0 | 305 ms (304-308) | 161 ms (158-170) | −47% |
+| | 40 ms | 1,081 ms (1,072-1,095) | 313 ms (296-316) | −71% |
+| Read a 50 B file | 0 | 45 ms (45-48) | 25 ms (23-27) | −44% |
+| | 40 ms | 263 ms (259-271) | 112 ms (111-114) | −58% |
+| Read a file by document link | 0 | 86 ms (83-86) | 35 ms (33-39) | −59% |
+| | 40 ms | 482 ms (481-485) | 221 ms (219-226) | −54% |
+| Search 364 folders | 0 | 3.7 s (3.7-3.7) | 0.79 s (0.69-0.89) | −79% |
+| | 40 ms | 15.7 s (15.7-16.6) | 1.25 s (1.24-1.28) | −92% |
 | Search 1,000 larger folders | 0 | 13.4 s | 5.6 s | −58% |
 | | 40 ms | stopped at 648 folders, 30 s | all 1,000, 5.2 s | |
-| Open a folder during that search | 0 | 245 ms | 31 ms | −88% |
-| | 40 ms | 392 ms | 111 ms | −72% |
-| Prefetch six folders | 0 | 458 ms | 185 ms | −60% |
-| | 40 ms | 2,294 ms | 712 ms | −69% |
-| Connect and list | 0 | 165 ms | 147 ms | −11% |
-| | 40 ms | 607 ms | 537 ms | −11% |
+| Open a folder during that search | 0 | 245 ms (216-268) | 31 ms (27-36) | −88% |
+| | 40 ms | 392 ms (381-405) | 111 ms (106-115) | −72% |
+| Prefetch six folders | 0 | 458 ms (454-467) | 185 ms (175-193) | −60% |
+| | 40 ms | 2,294 ms (2,275-2,297) | 712 ms (690-830) | −69% |
+| Connect and list | 0 | 165 ms (163-167) | 147 ms (143-167) | −11% |
+| | 40 ms | 607 ms (598-607) | 537 ms (533-550) | −11% |
 | Download 64 MiB, 6 alternating pairs | 0 | 6.1 MiB/s | 6.2 MiB/s | **no measurable change** |
 
 Downloads: the link limits them here, and pairs ranged from 0.65 to 1.41 times the baseline. An earlier, less tightly paired run suggested a 22% loss at no added latency and a 40% gain at 40 ms; those differences were within what the link did between passes, so neither is claimed. Listing 1,000 entries showed +13% at no added latency while opening the same folder showed −26%: that one is noise too.
@@ -196,11 +196,11 @@ Not tried: opening the exec channel during the identity checks, about one round 
 
 ### Connection setup: nothing to adopt
 
-**The hypothesis was wrong.** Sending the subsystem request and `INIT` together saves nothing, because the app already does it: Citadel completes the request's promise when it's written, not when it's answered. Seven server implementations behaved identically either way, with every round succeeding: 80 each with nothing added and 48 each at 40 ms ([probe](performance/2026-11-07-followups/SFTPServerCompatibilityProbeTests.swift.txt)): about 92 ms to open a channel on all but OpenSSH, and 137 ms on OpenSSH. OpenSSH's extra round trip is its own: it opens a session channel with a window of zero and widens it only once the subsystem has started, so `INIT` can't go sooner ([each server's window](performance/2026-11-07-followups/session-channel-initial-window.txt)). The fear that a server might hang on early `INIT` isn't new risk, then: the app has always sent it early.
+**The hypothesis was wrong.** Sending the subsystem request and `INIT` together saves nothing, because the app already does it: Citadel completes the request's promise when it's written, not when it's answered. Seven server implementations behaved identically either way, with every round succeeding: 80 each with nothing added and 48 each at 40 ms ([probe](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-07-followups/SFTPServerCompatibilityProbeTests.swift.txt)): about 92 ms to open a channel on all but OpenSSH, and 137 ms on OpenSSH. OpenSSH's extra round trip is its own: it opens a session channel with a window of zero and widens it only once the subsystem has started, so `INIT` can't go sooner (the others open with 24 KiB on Dropbear, 2 MiB on AsyncSSH, SFTPGo and MINA, and 4 GiB on ProFTPD). The fear that a server might hang on early `INIT` isn't new risk, then: the app has always sent it early.
 
-The servers were OpenSSH's `sftp-server` and `internal-sftp`, Dropbear 2022.83 with `sftp-server`, ProFTPD 1.3.8b `mod_sftp`, Paramiko 2.12, AsyncSSH 2.10, SFTPGo 2.7.6 and Apache MINA SSHD 2.15. Dropbear and Paramiko can't be reached with the app's algorithms (Paramiko has no AES-GCM), so they were probed with Citadel's wider set.
+The servers were OpenSSH's `sftp-server` and `internal-sftp`, Dropbear 2022.83 with `sftp-server`, ProFTPD 1.3.8b `mod_sftp`, Paramiko 2.12, AsyncSSH 2.10, SFTPGo 2.7.6 and Apache MINA SSHD 2.15. Dropbear and Paramiko can't be reached with the app's algorithms (Paramiko has no AES-GCM), so they were probed with Citadel's wider set, which is no longer vendored.
 
-<a id="connection-setup"></a>Where a cold open's time goes, counted from a [trace](performance/2026-11-07-followups/connect-and-list-trace-40ms.txt) at 40 ms (the proxy hides TCP's handshake, one more):
+<a id="connection-setup"></a>Where a cold open's time goes, counted from a [trace](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-07-followups/connect-and-list-trace-40ms.txt) at 40 ms (the proxy hides TCP's handshake, one more):
 
 | Round trip | What | Can the app save it? |
 |---|---|---|
@@ -213,7 +213,7 @@ The servers were OpenSSH's `sftp-server` and `internal-sftp`, Dropbear 2022.83 w
 | 7 | `INIT` and the server's version | See below |
 | 8-9 | The folder: REALPATH and OPENDIR, then reads | Already together |
 
-**Measured, not adopted: the first requests with `INIT`.** Letting a channel's first requests follow `INIT` without waiting for the server's version saves a round trip on every implementation above, and every one of 320 rounds with nothing added and 192 at 40 ms succeeded ([0 ms](performance/2026-11-07-followups/probe-first-requests-0ms.txt), [40 ms](performance/2026-11-07-followups/probe-first-requests-40ms.txt)): a channel and its first listing took 271 ms instead of 316 ms on OpenSSH, and about 230 ms instead of 278 ms on the others. It was left out because the app reads a failed subsystem or version as a failed *open*, and decides on that whether to fall back from server search and whether to share a channel; with requests in flight, the failure would surface as a failed listing instead. It's also one round trip in nine on a cold open, for servers no one here can test, like Bitvise or Synology's. *Would reverse it:* a version check that runs before any reply is used, with the same fallbacks, and evidence from a closed-source server.
+**Measured, not adopted: the first requests with `INIT`.** Letting a channel's first requests follow `INIT` without waiting for the server's version saves a round trip on every implementation above, and every one of 320 rounds with nothing added and 192 at 40 ms succeeded ([0 ms](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-07-followups/probe-first-requests-0ms.txt), [40 ms](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-07-followups/probe-first-requests-40ms.txt)): a channel and its first listing took 271 ms instead of 316 ms on OpenSSH, and about 230 ms instead of 278 ms on the others. It was left out because the app reads a failed subsystem or version as a failed *open*, and decides on that whether to fall back from server search and whether to share a channel; with requests in flight, the failure would surface as a failed listing instead. It's also one round trip in nine on a cold open, for servers no one here can test, like Bitvise or Synology's. *Would reverse it:* a version check that runs before any reply is used, with the same fallbacks, and evidence from a closed-source server.
 
 ### Offline folders and saved indexes: `FolderWalking` rejected, reads overlapped instead
 
@@ -235,7 +235,7 @@ The servers were OpenSSH's `sftp-server` and `internal-sftp`, Dropbear 2022.83 w
 | Offered as listed | 30.1 s, stopped | 26.9 s | 20.6 s | 5.4 s | 2.2 s |
 | Offered in the order wanted | 25.3 s | 12.3 s | 6.4 s | 3.5 s | 2.1 s |
 
-Name searches, which read nothing, didn't change. A first version offered files as folders arrived and charged reads only when used, which a review showed could exceed the limits; offering them in the walk's order and charging at once [measured the same](performance/2026-11-07-followups/read-ahead-limits-fix.jsonl): an index at 40 ms in 3.60 s against 3.43 s, and content searches in 13.1 s and 13.9 s against 13.6 s and 14.7 s. *Cost:* up to 32 reads and their results held at once, within the byte budget; an index shows only folder counts until its listing is done; a live search reads ahead only about a folder at a time, since its walk can't take listings while it reads. *Would reverse it:* reads timing out on a slow server that read one at a time in time, which the 2 MiB cap is there to prevent.
+Name searches, which read nothing, didn't change. A first version offered files as folders arrived and charged reads only when used, which a review showed could exceed the limits; offering them in the walk's order and charging at once [measured the same](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-07-followups/read-ahead-limits-fix.jsonl): an index at 40 ms in 3.60 s against 3.43 s, and content searches in 13.1 s and 13.9 s against 13.6 s and 14.7 s. *Cost:* up to 32 reads and their results held at once, within the byte budget; an index shows only folder counts until its listing is done; a live search reads ahead only about a folder at a time, since its walk can't take listings while it reads. *Would reverse it:* reads timing out on a slow server that read one at a time in time, which the 2 MiB cap is there to prevent.
 
 Not tried: offline folders, whose files each open their own channel for about four of their 10.7 round trips. Sharing one channel, or downloading a few at once, is the next step there. *Done on 8 November: [both](#offline-folders-one-channel-sixteen-files-at-a-time).*
 
@@ -259,7 +259,7 @@ That shows no change, and couldn't, though not for the reason first given here (
 
 **120 Hz.** An iPhone holds an app's display links to 60 Hz unless its Info.plist sets `CADisableMinimumFrameDurationOnPhone`, so no change to the test could have shown more. A benchmark build now adds it to its own host only, and the test records the median, 99th percentile and the share of frames that miss a refresh. On iPhone at 120 Hz, the median frame is 8.3 ms and the 95th and 99th percentiles 16.7 ms, at 100, 1,000, 10,000 and 50,000 rows alike: 8 to 10% of frames miss one refresh, none misses two, and the 100-row control misses as many as 50,000 rows. Asked for 60 Hz in the same build, the median is 16.7 ms. The app itself doesn't set the key; Apple documents it as lifting the limit for an app's own display links and animations, not for system scrolling.
 
-**Peak memory while listing.** The kernel keeps a peak footprint for each process that never goes down, so a fresh process that lists once can read the listing's true peak; the benchmark now records it when run with `--only list.100000` alone. Listing 100,000 entries peaks at 37 MB on iPhone, over Tailscale to the guest (the heap sampler had said 31 MB), and 39 MB on the Mac (sampler: 12 MB). Instruments' Allocations, attached on iPhone over the same three listings, recorded 1.15 GB allocated in 1.26 million allocations, nearly all short-lived: about 3.8 KB and four allocations per entry each listing, with 5 MB live at the end ([statistics](performance/2026-11-07-followups/iphone-list100000-allocations-statistics.xml)). `xctrace` can't export a peak from the command line, which is why the kernel's figure is the one reported. The churn costs no time anyone waits for: the server sets the pace of a large listing.
+**Peak memory while listing.** The kernel keeps a peak footprint for each process that never goes down, so a fresh process that lists once can read the listing's true peak; the benchmark now records it when run with `--only list.100000` alone. Listing 100,000 entries peaks at 37 MB on iPhone, over Tailscale to the guest (the heap sampler had said 31 MB), and 39 MB on the Mac (sampler: 12 MB). Instruments' Allocations, attached on iPhone over the same three listings, recorded 1.15 GB allocated in 1.26 million allocations, nearly all short-lived: about 3.8 KB and four allocations per entry each listing, with 5 MB live at the end ([statistics](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-07-followups/iphone-list100000-allocations-statistics.xml)). `xctrace` can't export a peak from the command line, which is why the kernel's figure is the one reported. The churn costs no time anyone waits for: the server sets the pace of a large listing.
 
 ### Correctness of the follow-ups
 
@@ -269,7 +269,7 @@ That shows no change, and couldn't, though not for the reason first given here (
 
 ## The phone's download cap: not the client
 
-Why phone downloads stayed below the link and, at 150 ms, below what a window of 16 allows. Each cause was a hypothesis, tested in arms that rotate within one process. The phone was on the home Wi-Fi with two servers: a throwaway OpenSSH fixture on the MacBook Air, which is also on Wi-Fi (802.11ax, 5 GHz, 80 MHz, −37 dBm), and one on the Mac mini, on gigabit Ethernet. Delays came from `latency_proxy.py`, on the Air for the Air and on the mini's loopback for the mini. Little Snitch on the mini lets `nc` take LAN connections but not the fixture, so a loop of `nc` relays the phone to it. Raw data: [`performance/2026-11-07-download-cap`](performance/2026-11-07-download-cap).
+Why phone downloads stayed below the link and, at 150 ms, below what a window of 16 allows. Each cause was a hypothesis, tested in arms that rotate within one process. The phone was on the home Wi-Fi with two servers: a throwaway OpenSSH fixture on the MacBook Air, which is also on Wi-Fi (802.11ax, 5 GHz, 80 MHz, −37 dBm), and one on the Mac mini, on gigabit Ethernet. Delays came from `latency_proxy.py`, on the Air for the Air and on the mini's loopback for the mini. Little Snitch on the mini lets `nc` take LAN connections but not the fixture, so a loop of `nc` relays the phone to it. Raw data: [`performance/2026-11-07-download-cap`](https://github.com/eyeb0l/RemoteFiles/tree/44a44de/docs/performance/2026-11-07-download-cap).
 
 **The cap is the Air-to-phone path.** A bench-only arm reads the same 64 MiB by plain TCP, rotated with SFTP in one process:
 
@@ -306,7 +306,7 @@ Nothing in the app changed. The benchmark gained the three window arms and the p
 
 ## Offline folders: one channel, sixteen files at a time
 
-8 November. Before is `e5087b4` with the new scenarios added (`a24282a`, the only commit both builds share); after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass ([driver](performance/2026-11-08-offline/paired.sh.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
+8 November. Before is `e5087b4` with the new scenarios added (`a24282a`, the only commit both builds share); after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline/paired.sh.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
 
 **What limited it.** Each file paid about 11 round trips, one file after another: opening its own channel, the subsystem and OpenSSH's window, `INIT`, the two `REALPATH`s, `OPEN`, the post-open recheck with `FSTAT`, the read, `CLOSE`, and waiting for the channel to close. Four of those are the channel. At 40 ms the 50 small files took 22.1 s, 440 ms each, and 400 tiny files 170 s; a channel per file also meant a server process per file.
 
@@ -320,7 +320,7 @@ Nothing in the app changed. The benchmark gained the three window arms and the p
 | One shared channel, four at a time | 3.8 s | 26.6 s | 5.1 s | 1 | 92-98 ms |
 | One shared channel, eight at a time | 2.2 s | 13.8 s | 4.2 s | 1 | 90-93 ms |
 
-Sharing the channel and overlapping files each help, and together they help most; B also needs as many channels as files at once, which a server that limits channels may refuse. Overlap on one channel was then swept at 4, 8 and 16 files ([raw](performance/2026-11-08-offline/sweep-files-at-once-0-5-150ms.jsonl)): at 150 ms the 400 tiny files took 87.9 s, 45.6 s and 25.5 s, and at 0 ms 588, 512 and 493 ms. Sixteen was chosen: at that point a folder listing, still one at a time, costs about as much as the files' reads, and searches already keep 32 reads open on one channel.
+Sharing the channel and overlapping files each help, and together they help most; B also needs as many channels as files at once, which a server that limits channels may refuse. Overlap on one channel was then swept at 4, 8 and 16 files ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline/sweep-files-at-once-0-5-150ms.jsonl)): at 150 ms the 400 tiny files took 87.9 s, 45.6 s and 25.5 s, and at 0 ms 588, 512 and 493 ms. Sixteen was chosen: at that point a folder listing, still one at a time, costs about as much as the files' reads, and searches already keep 32 reads open on one channel.
 
 **What changed.**
 
@@ -330,22 +330,22 @@ Sharing the channel and overlapping files each help, and together they help most
 
 ### Results
 
-Medians, 4 samples at 0, 5 and 40 ms and 2 at 150 ms; ranges in the [raw files](performance/2026-11-08-offline) ([summary script](performance/2026-11-08-offline/pair.py.txt)).
+Medians, 4 samples at 0, 5 and 40 ms and 2 at 150 ms; ranges in brackets.
 
 | Save, whole folder | Added | Before | After | Change |
 |---|---:|---:|---:|---:|
-| 50 small files, 11 folders | 0 | 222 ms | 81 ms | −64% |
-| | 5 ms | 3.96 s | 0.25 s | −94% |
+| 50 small files, 11 folders | 0 | 222 ms (219-226) | 81 ms (79-86) | −64% |
+| | 5 ms | 3.96 s (3.95-3.98) | 0.25 s (0.25-0.25) | −94% |
 | | 40 ms | 22.1 s (22.05-22.27) | 1.53 s (1.51-1.54) | −93% |
-| | 150 ms | 74.5 s | 4.97 s | −93% |
-| 400 tiny files, 25 folders | 0 | 1.55 s | 0.50 s | −68% |
-| | 5 ms | 30.5 s | 1.36 s | −96% |
+| | 150 ms | 74.5 s (74.4-74.5) | 4.97 s (4.96-4.99) | −93% |
+| 400 tiny files, 25 folders | 0 | 1.55 s (1.53-1.57) | 0.50 s (0.50-0.51) | −68% |
+| | 5 ms | 30.5 s (30.1-30.6) | 1.36 s (1.35-1.37) | −96% |
 | | 40 ms | 170 s (169.5-170.0) | 7.7 s (7.67-7.73) | −95% |
-| | 150 ms | 573 s | 25.5 s | −96% |
-| 40 small and 6 files of 0.5-12 MiB, 25.8 MiB | 0 | 252 ms | 127 ms | −50% |
-| | 5 ms | 3.69 s | 0.53 s | −86% |
-| | 40 ms | 20.6 s | 3.1 s, 8.2 MiB/s from 1.2 | −85% |
-| | 150 ms | 69.4 s | 10.2 s | −85% |
+| | 150 ms | 573 s (573-573) | 25.5 s (25.5-25.5) | −96% |
+| 40 small and 6 files of 0.5-12 MiB, 25.8 MiB | 0 | 252 ms (245-278) | 127 ms (124-132) | −50% |
+| | 5 ms | 3.69 s (3.66-3.71) | 0.53 s (0.52-0.54) | −86% |
+| | 40 ms | 20.6 s (20.6-20.7) | 3.1 s (3.1-3.1), 8.2 MiB/s from 1.2 | −85% |
+| | 150 ms | 69.4 s (69.3-69.4) | 10.2 s (10.2-10.2) | −85% |
 
 The first finished file comes no sooner, since it still takes its own round trips: within 6% either way from 5 ms up (at 40 ms 702, 1,074 and 701 ms before, 708, 1,095 and 659 after), and 7 to 16 ms later with nothing added, where 16 files share the server's queue. The 400 tiny files exceed the library's 100-file limit, so the benchmark runs that tree through `OfflineFolderDownload` directly with every other limit as shipped: the same transfers without the final move into the library.
 
@@ -368,9 +368,9 @@ The first finished file comes no sooner, since it still takes its own round trip
 
 Measured where the fixture allows, on the Mac through the proxy, with the candidate; not implemented.
 
-**1. Live content searches across folder boundaries: the largest remaining gain.** *Done: [listing ahead while reading](#live-content-searches-listing-ahead-while-reading).* A contents search over SFTP of the fixture's `tree` (500 files in 144 folders, the search's file limit) took 22.6 s at 40 ms and 3.8 s at 5 ms. An index of the same files, which lists every folder before it reads and keeps 32 reads in flight, took 3.7 s and 0.66 s ([raw](performance/2026-11-08-offline/content-search-vs-index.jsonl)), so letting the walk list ahead while it reads is worth up to six times. A folder tap during the search took 94 ms at 40 ms, as with nothing running. The design: one window of folders listed ahead (as name searches already do, 8 to 64) feeding the existing read-ahead in the walk's order, with each read charged to the limits as it starts, as now. Results and their order don't change, since matches are still handled in walk order; what changes is that a folder's reads can start while an earlier folder's are still out. *Costs:* listings and reads now compete on the walk's one channel, more work is wasted when the match limit stops a search early, and time to the first match may rise slightly if listings queue ahead of the first reads; read them first when both are ready. Time to first match wasn't measured: the fixture's files are empty.
+**1. Live content searches across folder boundaries: the largest remaining gain.** *Done: [listing ahead while reading](#live-content-searches-listing-ahead-while-reading).* A contents search over SFTP of the fixture's `tree` (500 files in 144 folders, the search's file limit) took 22.6 s at 40 ms and 3.8 s at 5 ms. An index of the same files, which lists every folder before it reads and keeps 32 reads in flight, took 3.7 s and 0.66 s ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline/content-search-vs-index.jsonl)), so letting the walk list ahead while it reads is worth up to six times. A folder tap during the search took 94 ms at 40 ms, as with nothing running. The design: one window of folders listed ahead (as name searches already do, 8 to 64) feeding the existing read-ahead in the walk's order, with each read charged to the limits as it starts, as now. Results and their order don't change, since matches are still handled in walk order; what changes is that a folder's reads can start while an earlier folder's are still out. *Costs:* listings and reads now compete on the walk's one channel, more work is wasted when the match limit stops a search early, and time to the first match may rise slightly if listings queue ahead of the first reads; read them first when both are ready. Time to first match wasn't measured: the fixture's files are empty.
 
-**2. Read-window pacing: keep `TransferPacing`.** Rotating four policies in one process, three 64 MiB downloads each, five folder taps during each ([raw](performance/2026-11-08-offline/window-policies-taps.jsonl)):
+**2. Read-window pacing: keep `TransferPacing`.** Rotating four policies in one process, three 64 MiB downloads each, five folder taps during each ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline/window-policies-taps.jsonl)):
 
 | Mac → proxy | Fixed 16 | Growing to 64 (shipped) | Fixed 64 | Growing to 128 |
 |---|---:|---:|---:|---:|
@@ -385,13 +385,13 @@ Where the link isn't full, growth reaches 64 and taps cost nothing; where it is,
 
 ## Offline folders: listing ahead while files run
 
-8 November, the offline folders' listings from [the remaining opportunities](#remaining-opportunities). Before is the offline-folder change (#94) with the new measurement added; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass, with taps, cancellation and interruption at 40 ms on both passes ([driver](performance/2026-11-08-offline-listing/paired.sh.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
+8 November, the offline folders' listings from [the remaining opportunities](#remaining-opportunities). Before is the offline-folder change (#94) with the new measurement added; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass, with taps, cancellation and interruption at 40 ms on both passes ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline-listing/paired.sh.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
 
 **What limited it.** A save listed its folders one at a time, each only once every file found so far had started, and while it waited for a listing it could neither commit a finished file nor start another. The estimate by round trips was 7.5 s of the 25.5 s that 400 tiny files in 25 folders take at 150 ms; measured, the save waited 7.9 s for its listings. Removing the wait doesn't remove the time, though: files then set the pace.
 
 **What changed.** Once a folder has been taken up, the save lists up to four of the folders queued after it, and takes each one up exactly where it would have listed it, with the same checks and limits, in the same order. Only queued folders are listed ahead, so the 16-level, 256-folder and 10,000-entry limits bound the listings too. A listing made ahead is used only if it succeeded; one that failed is listed again, alone, once every file before it has finished, so a failure among those files is reported first, as it would have been, and the error reported is the one a save listing one folder at a time reports. Listings ahead use the session's walk channel and never open a session: when the connection drops, the files in flight fail and the save says so at once, instead of waiting for an early listing to connect again. A transport that can't list that way (Demo, older adapters) lists one folder at a time, as before. They hold nothing of the save, so a save that ends cancels them without waiting.
 
-**The candidates.** How far ahead, rotating in one process with listings on the browsing channel, two passes ([raw](performance/2026-11-08-offline-listing/sweep-listings-ahead-40-150ms.jsonl)):
+**The candidates.** How far ahead, rotating in one process with listings on the browsing channel, two passes ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline-listing/sweep-listings-ahead-40-150ms.jsonl)):
 
 | Listed ahead | 0 (before) | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
@@ -401,11 +401,11 @@ Where the link isn't full, growth reaches 64 and taps cost nothing; where it is,
 | 50 small, 150 ms | 4.89 s / 3.43 s | 4.59 s / 1.55 s | 4.61 s / 0.64 s | 4.60 s / 0.63 s |
 | Mixed, 40 / 150 ms | 3.05 s / 10.2 s | 2.98 s / 10.2 s | 3.00 s / 10.2 s | 2.99 s / 10.2 s |
 
-Four takes nearly all the wait away for both trees and eight adds nothing. Which channel: the batch's own, which the opportunity suggested, was rejected without measuring, because a listing that timed out there would close the channel under every file in flight and report a file's failure instead of the listing's. On the browsing channel, two paired runs ([first](performance/2026-11-08-offline-listing/paired-browsing-channel.jsonl), [second](performance/2026-11-08-offline-listing/paired-browsing-channel-relist-fix.jsonl)) showed the gain but also a save interrupted by a dropped connection returning 1.1 to 1.2 s late in four of six `small50` samples, against 2 to 8 ms, with one baseline sample at 0.5 s: first because a failed early listing was listed again at once, which connected again, and then because a listing started ahead after the drop connected by itself. Listing again only once the files before it are done fixed the first, and listing ahead only over an open session the second.
+Four takes nearly all the wait away for both trees and eight adds nothing. Which channel: the batch's own, which the opportunity suggested, was rejected without measuring, because a listing that timed out there would close the channel under every file in flight and report a file's failure instead of the listing's. On the browsing channel, two paired runs ([first](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline-listing/paired-browsing-channel.jsonl), [second](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline-listing/paired-browsing-channel-relist-fix.jsonl)) showed the gain but also a save interrupted by a dropped connection returning 1.1 to 1.2 s late in four of six `small50` samples, against 2 to 8 ms, with one baseline sample at 0.5 s: first because a failed early listing was listed again at once, which connected again, and then because a listing started ahead after the drop connected by itself. Listing again only once the files before it are done fixed the first, and listing ahead only over an open session the second.
 
 ### Results
 
-Medians of four samples, two per process, ranges in brackets ([raw](performance/2026-11-08-offline-listing/paired-final.jsonl)).
+Medians of four samples, two per process, ranges in brackets ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline-listing/paired-final.jsonl)).
 
 | Save | Added | Before | After | Change |
 |---|---:|---:|---:|---:|
@@ -438,13 +438,13 @@ The save waited for its listings 0.95 s instead of 7.89 s for the 400 files at 1
 
 ## Live content searches: listing ahead while reading
 
-8 November, the first item of [the follow-up report](#follow-up-report-8-november). Before is the offline-folder change (#94) with the new measurements added, the only commit both builds share; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass ([driver](performance/2026-11-08-search/paired.sh.txt), [summary](performance/2026-11-08-search/pair.py.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
+8 November, the first item of [the follow-up report](#follow-up-report-8-november). Before is the offline-folder change (#94) with the new measurements added, the only commit both builds share; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/paired.sh.txt), [summary](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/pair.py.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
 
 **What limited it.** The walk took finished listings one at a time from its task group and offered the read-ahead only the files of folders it had taken. While it read a folder's files it took no listings, so folders listed meanwhile waited unseen, and reads went about a folder at a time: at 40 ms the read-ahead never held more than 10 to 24 of its 32 files, and 500 files took 22.9 s where an index of them takes 3.7 s. The fixture's `tree` holds empty files, so it can't show a first match; `pipeline` now also searches `texts`, the same 364 folders with 1 to 6 KB of text in each file, about one in six from the third level down holding "kestrel", and records time to the first match, what was examined, and the most each search had in flight.
 
 **What changed.** Listings post their results to the walk, which takes them without waiting, accepts every folder now next in queue order (its subfolders join the queue and its files are offered to the read-ahead, in the walk's order), and starts more listings. A live contents search does this before each file, and while it waits for a file's read it wakes for any listing or read that finishes, so a later folder's files start reading while an earlier one's are still out. It sends reads before new listings when both are ready, since the first match waits for reads. It lists at most 32 folders ahead of the folder it is reporting. Folders are still reported strictly in queue order, after their files have been read, and every read is still charged to the limits as it starts. Name searches and index builds keep their order exactly: a walk that isn't a live contents search starts listings only after reporting, so a limit reached in a folder starts nothing after it.
 
-**The candidates**, in one process, two passes each ([raw](performance/2026-11-08-search/lookahead-sweep.jsonl)). How far to list ahead:
+**The candidates**, in one process, two passes each ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/lookahead-sweep.jsonl)). How far to list ahead:
 
 | Folders listed ahead | 4 | 8 | 16 | 32 | 64 | 128 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -454,7 +454,7 @@ The save waited for its listings 0.95 s instead of 7.89 s for the 400 files at 1
 | `texts` "kestrel", 40 ms, first match / total | 650 ms / 6.31 s | 642 ms / 3.71 s | 658 ms / 3.27 s | 672 ms / 3.29 s | 684 ms / 3.32 s | 679 ms / 3.41 s |
 | `texts` "kestrel", 150 ms, first match / total | 2.20 s / 22.2 s | 2.21 s / 13.4 s | 2.23 s / 11.6 s | 2.25 s / 11.6 s | 2.26 s / 11.7 s | 2.25 s / 11.7 s |
 
-Thirty-two is within 5% of the best in every row and the fastest for `tree` at 150 ms, and it matches the read-ahead's 32 files, so even a tree with one readable file per folder can fill it. Then whether to take listings only between files (A) or also while waiting for a read, sending reads first (B), at 32, alternating within one process, three samples each ([raw](performance/2026-11-08-search/arms-ab.jsonl); recorded with a switch since removed):
+Thirty-two is within 5% of the best in every row and the fastest for `tree` at 150 ms, and it matches the read-ahead's 32 files, so even a tree with one readable file per folder can fill it. Then whether to take listings only between files (A) or also while waiting for a read, sending reads first (B), at 32, alternating within one process, three samples each ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/arms-ab.jsonl); recorded with a switch since removed):
 
 | | A, between files | B, also while waiting (shipped) |
 |---|---:|---:|
@@ -466,7 +466,7 @@ B brings the first match a fifth to a third sooner from 5 ms up and is a little 
 
 ### Results
 
-Medians of four samples, two per process; ranges in brackets ([raw](performance/2026-11-08-search/paired-0-5-40-150.jsonl)). A search stops at 500 files or 30 seconds.
+Medians of four samples, two per process; ranges in brackets ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/paired-0-5-40-150.jsonl)). A search stops at 500 files or 30 seconds.
 
 | Search | Added | Before | After | Change |
 |---|---:|---:|---:|---:|
@@ -485,7 +485,7 @@ Medians of four samples, two per process; ranges in brackets ([raw](performance/
 | `texts`, nothing matches | 40 ms | 12.4 s (11.7-12.7) | 3.23 s (3.22-3.27) | −74% |
 | | 150 ms | 30.6 s, stopped at 354 to 396 files | 11.3 s (11.2-11.6), all 500 | −63%, and finished |
 
-A live search now takes about as long as an index build of the same files (3.67 s at 40 ms, 12.7 s at 150 ms). Index builds didn't change: 3.69 s against 3.67 s at 40 ms, 12.67 s against 12.65 s at 150 ms; at 5 ms two outliers in the first run were noise, ten samples each giving 588 ms before and 589 ms after ([raw](performance/2026-11-08-search/index-recheck-5ms.jsonl)). With nothing added the first match came 6 ms later, within the spread; reads and listings then compete for one server process, and the walk wakes for each. Wherever both finished, the folders reported (144 and 84), files read (500), bytes read (1,680 KB) and matches (79) were identical.
+A live search now takes about as long as an index build of the same files (3.67 s at 40 ms, 12.7 s at 150 ms). Index builds didn't change: 3.69 s against 3.67 s at 40 ms, 12.67 s against 12.65 s at 150 ms; at 5 ms two outliers in the first run were noise, ten samples each giving 588 ms before and 589 ms after ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/index-recheck-5ms.jsonl)). With nothing added the first match came 6 ms later, within the spread; reads and listings then compete for one server process, and the walk wakes for each. Wherever both finished, the folders reported (144 and 84), files read (500), bytes read (1,680 KB) and matches (79) were identical.
 
 **Browsing meanwhile.** A folder tap during each search at 40 ms took 87-90 ms after against 90-95 ms before, five taps each, and 84-85 ms against 93-95 ms just after cancelling one. The search's listings and reads stay on its own channel.
 
@@ -504,9 +504,9 @@ A live search now takes about as long as an index build of the same files (3.67 
 
 ## Read-window pacing on the phone at 150 ms: keep `TransferPacing`
 
-8 November, the second item of [the follow-up report](#follow-up-report-8-november), on the physical iPhone 17 Pro (iOS 27.2, Release with testability, a separate bundle ID, uninstalled afterwards) against a throwaway OpenSSH fixture on the Mac mini's loopback. The mini is on gigabit Ethernet; the phone reached it over the home Wi-Fi through an `nc` relay on the mini's LAN address, because Little Snitch lets `nc` take LAN connections but not the fixture, and `latency_proxy.py` on loopback added the delay ([runner](performance/2026-11-08-phone-window/phone_run.py.txt)). The arms rotate within one process: fixed at 16, growing to 64 (shipped), fixed at 64 and, in `windowtaps`, growing to 128, each a 64 MiB download with five folder taps during it.
+8 November, the second item of [the follow-up report](#follow-up-report-8-november), on the physical iPhone 17 Pro (iOS 27.2, Release with testability, a separate bundle ID, uninstalled afterwards) against a throwaway OpenSSH fixture on the Mac mini's loopback. The mini is on gigabit Ethernet; the phone reached it over the home Wi-Fi through an `nc` relay on the mini's LAN address, because Little Snitch lets `nc` take LAN connections but not the fixture, and `latency_proxy.py` on loopback added the delay ([runner](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone_run.py.txt)). The arms rotate within one process: fixed at 16, growing to 64 (shipped), fixed at 64 and, in `windowtaps`, growing to 128, each a 64 MiB download with five folder taps during it.
 
-**The path first.** With nothing added, the first attempt read only 8.8 to 9.8 MiB/s, with the phone further from the Wi-Fi. Moved closer, it read 68 to 80 MiB/s ([raw](performance/2026-11-08-phone-window/relay-only.jsonl)), so at 150 ms nothing below the window limits a download. A fixed 64 can carry about 26 MiB/s there.
+**The path first.** With nothing added, the first attempt read only 8.8 to 9.8 MiB/s, with the phone further from the Wi-Fi. Moved closer, it read 68 to 80 MiB/s ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/relay-only.jsonl)), so at 150 ms nothing below the window limits a download. A fixed 64 can carry about 26 MiB/s there.
 
 | iPhone ← mini, 150 ms added | Fixed 16 | Growing to 64 (shipped) | Fixed 64 | Growing to 128 |
 |---|---:|---:|---:|---:|
@@ -516,7 +516,7 @@ A live search now takes about as long as an index build of the same files (3.67 
 | Capped at 100 Mbit/s, 4 each | 5.24 MiB/s | 8.99 MiB/s, grew to 48-63 | 9.34 MiB/s | 9.00 MiB/s |
 | A folder tap meanwhile, 20 each | 339 ms (325-372) | 400 ms (334-577) | 674 ms (334-739) | 379 ms (328-515) |
 
-([free link](performance/2026-11-08-phone-window/phone-150ms.jsonl), [capped](performance/2026-11-08-phone-window/phone-150ms-100mbit.jsonl).) On the free link a fixed 64 is 15% faster and taps don't notice, since nothing queues. The growing window does reach 64, but it holds 57 reads in flight on average against 62: what it loses is the climb from 16 at the start of every transfer, which on a 64 MiB file at 150 ms is about four round trips. A limit of 128 doesn't help, for the same reason. On a full link a fixed 64 gains 4% and makes taps wait 1.7 times as long, as on the Mac. The first, weak-signal pass said the same in one sample: fixed 64 at 6.7 MiB/s with taps at 979 ms, growing at 5.9 MiB/s with taps at 411 ms ([raw](performance/2026-11-08-phone-window/phone-150ms-weak-wifi-smoke.jsonl)).
+([free link](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone-150ms.jsonl), [capped](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone-150ms-100mbit.jsonl).) On the free link a fixed 64 is 15% faster and taps don't notice, since nothing queues. The growing window does reach 64, but it holds 57 reads in flight on average against 62: what it loses is the climb from 16 at the start of every transfer, which on a 64 MiB file at 150 ms is about four round trips. A limit of 128 doesn't help, for the same reason. On a full link a fixed 64 gains 4% and makes taps wait 1.7 times as long, as on the Mac. The first, weak-signal pass said the same in one sample: fixed 64 at 6.7 MiB/s with taps at 979 ms, growing at 5.9 MiB/s with taps at 411 ms ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone-150ms-weak-wifi-smoke.jsonl)).
 
 **Decision.** Nothing changed. The phone shows a real gain for a fixed 64 only where the link has room to spare, and the same setting costs browsing wherever the link is full. Which of the two a person is on can't be known before the transfer starts, and the growing window keeps taps fast on both. *Would reverse it:* a rule that starts nearer 64 where the link has room, without queueing more where it is full; carrying the last settled window between transfers on one connection was the candidate, since [measured and not adopted](#starting-at-the-last-transfers-window-measured-not-adopted).
 
@@ -524,7 +524,7 @@ A live search now takes about as long as an index build of the same files (3.67 
 
 Four read-only audits of the transport, storage, search and interface code, each finding checked against the code before anything changed. Only link resolution was timed against a baseline, on a MacBook Air (M3, 16 GB, macOS 27.2.1) against the loopback OpenSSH fixture through `latency_proxy.py`; no phone was used. Where the rest says what a change avoids, that is counted from the code or by a test, and no time is claimed for it.
 
-**Following a link: half the round trips.** Tapping a link row, checking a media file before previewing it and starting an export each asked for the canonical path and then, one round trip later, for what was there. They now go together. A link inside a document took four requests in turn: the starting folder, the document, the target, and what the target is. The first two now go together, and so do the last two. Every answer is judged in the order it was before, the boundary first. Five runs a line, in the order after, before, before, after ([raw](performance/2026-11-11/resolve-40-150ms.txt)):
+**Following a link: half the round trips.** Tapping a link row, checking a media file before previewing it and starting an export each asked for the canonical path and then, one round trip later, for what was there. They now go together. A link inside a document took four requests in turn: the starting folder, the document, the target, and what the target is. The first two now go together, and so do the last two. Every answer is judged in the order it was before, the boundary first. Five runs a line, in the order after, before, before, after ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11/resolve-40-150ms.txt)):
 
 | Mac → fixture through the proxy | Added | Before | After |
 |---|---:|---:|---:|
@@ -559,13 +559,13 @@ Four read-only audits of the transport, storage, search and interface code, each
 
 11 November, the third of the remaining opportunities as they stood. A transfer starts its read window at 16 and climbs, which left the phone at 87% of a fixed 64 at 150 ms on a free link. The candidate starts a transfer where the last one on the same connection settled. Measured on a MacBook Air (M3, 16 GB, macOS 27.2.1) and on the physical iPhone 17 Pro (iOS 27.2, Release with testability, a separate bundle ID, uninstalled afterwards). The Mac figures are through the proxy on loopback and say nothing about a phone; the phone's are given apart.
 
-**The candidate.** `TransferWindowCarry`, off unless a benchmark sets it. A connection remembers the window a growing transfer had when it issued its last new range with a full window outstanding, once the pacing had judged the link. A file's tail always shrinks the window, so its final value is no use. The next growing transfer on that connection starts there. The floor stays 16 and the limit 64, so a carried window shrinks as far as 16 when the link carries less than it did. Files that overlap in an offline folder keep their fixed window and neither take nor leave one, and a new connection starts at 16. A variant, *held*, doesn't shrink until as many replies as the starting window have come back.
+**The candidate.** `TransferWindowCarry`, off unless a benchmark set it. A connection remembers the window a growing transfer had when it issued its last new range with a full window outstanding, once the pacing had judged the link. A file's tail always shrinks the window, so its final value is no use. The next growing transfer on that connection starts there. The floor stays 16 and the limit 64, so a carried window shrinks as far as 16 when the link carries less than it did. Files that overlap in an offline folder keep their fixed window and neither take nor leave one, and a new connection starts at 16. A variant, *held*, doesn't shrink until as many replies as the starting window have come back.
 
 `windowcarry` gives each arm a connection, downloads 64 MiB twice on it, and lists a ten-entry folder every 100 ms from 500 ms into the second download until it ends. The arms rotate within a process, and a second process runs them in reverse order: growing (shipped), carry, held, a fixed 64 and, on a capped link, *stale*, whose second transfer is made to start at 64 as if the link had been free before. Figures are the second transfer's, as median and range.
 
 **Where it could apply.** At the time of the experiment, each download opened its own connection, costing about nine round trips. [Adjacent downloads](#adjacent-downloads-11-december) now share a connection. Each still starts with a fresh read window. An offline folder overlaps files up to 1 MiB at a fixed window; only its larger files, saved one at a time, grow. That leaves those, exports and previews on the browsing connection.
 
-**Through the proxy.** `latency_proxy.py` adds its delay above TCP, on the server's host. The phone reached OpenSSH 9.6 in a container on a wired Linux host (Ubuntu 26.04, kernel 7.0) over the home Wi-Fi, and read 50 to 88 MiB/s from it with nothing added. The Mac mini of the earlier runs came first, and through its `nc` relay the phone read 62 to 95 MiB/s with nothing added ([raw](performance/2026-11-11-window-carry/phone-path-nothing-added.jsonl)), but another job's simulators took its load average from 3 to 83 during the first process. Its first two passes agree with what follows (growing 13.41 and 13.25 MiB/s, carry 15.52 and 15.42); the later ones are in [the raw file](performance/2026-11-11-window-carry/phone-proxy-150ms-mini-loaded.jsonl) and aren't used.
+**Through the proxy.** `latency_proxy.py` adds its delay above TCP, on the server's host. The phone reached OpenSSH 9.6 in a container on a wired Linux host (Ubuntu 26.04, kernel 7.0) over the home Wi-Fi, and read 50 to 88 MiB/s from it with nothing added. The Mac mini of the earlier runs came first, and through its `nc` relay the phone read 62 to 95 MiB/s with nothing added ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-path-nothing-added.jsonl)), but another job's simulators took its load average from 3 to 83 during the first process. Its first two passes agree with what follows (growing 13.41 and 13.25 MiB/s, carry 15.52 and 15.42); the later ones are in [the raw file](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-proxy-150ms-mini-loaded.jsonl) and aren't used.
 
 | iPhone ← Linux host, 150 ms added, 8 each | Growing (shipped) | Carry | Held | Fixed 64 |
 |---|---:|---:|---:|---:|
@@ -582,11 +582,11 @@ Four read-only audits of the transport, storage, search and interface code, each
 | 40 ms, free link | 52.5 MiB/s (50.2-53.0) | 58.9 MiB/s (58.4-59.7) | 58.9 MiB/s | 58.8 MiB/s |
 | 40 ms, 100 Mbit/s | 11.1 MiB/s, taps 169 ms | 11.1 MiB/s, taps 170 ms | 11.1 MiB/s, taps 168 ms | 11.1 MiB/s, taps 672 ms |
 
-([Phone](performance/2026-11-11-window-carry/phone-proxy-150ms.jsonl), [Mac](performance/2026-11-11-window-carry/mac-proxy-40-150ms.jsonl), [run log](performance/2026-11-11-window-carry/phone-runs.log).) Through the proxy the carry does what it was meant to. On the free link it takes all of a fixed 64's gain, 13% on the phone, and taps don't notice. On the capped link it starts where the growing window ends, gains 4%, and taps wait as long as they do behind the growing window once that has climbed: 500 ms against 482 ms over the whole transfer. The first five are 124 ms slower, because the growing window is still climbing during them. The hold buys nothing anywhere.
+([Phone](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-proxy-150ms.jsonl), [Mac](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/mac-proxy-40-150ms.jsonl), [run log](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-runs.log).) Through the proxy the carry does what it was meant to. On the free link it takes all of a fixed 64's gain, 13% on the phone, and taps don't notice. On the capped link it starts where the growing window ends, gains 4%, and taps wait as long as they do behind the growing window once that has climbed: 500 ms against 482 ms over the whole transfer. The first five are 124 ms slower, because the growing window is still climbing during them. The hold buys nothing anywhere.
 
 A link that has slowed since costs little without the hold. Started at 64 on the capped link, the phone's worst tap was 527 ms (516-672) against 497 ms (492-502) for growing. On the Mac it was 558 ms (498-730) against 483 ms at 150 ms, and 281 ms (267-292) against 180 ms at 40 ms. With the hold the Mac's worst tap was 724 ms (500-817) and 490 ms (477-509), against a fixed 64's 687 and 677 ms; on the phone the hold made no difference (527 ms, 499-537).
 
-**Against a Linux server, with the delay on the packets.** The proxy can't show what a distant server's TCP does, because that TCP sees only the LAN's round trip. The same container with `tc netem delay 150ms` on its interface puts the delay under TCP (CUBIC), and `net.ipv4.tcp_slow_start_after_idle` is set per container; Linux's default is on. `REMOTEFILES_BENCHMARK_CARRY_IDLE_MS` pauses between the two transfers. Phone only ([raw](performance/2026-11-11-window-carry/phone-linux-packet-delay-150ms.jsonl), [container](performance/2026-11-11-window-carry/linux-server.Dockerfile.txt)).
+**Against a Linux server, with the delay on the packets.** The proxy can't show what a distant server's TCP does, because that TCP sees only the LAN's round trip. The same container with `tc netem delay 150ms` on its interface puts the delay under TCP (CUBIC), and `net.ipv4.tcp_slow_start_after_idle` is set per container; Linux's default is on. `REMOTEFILES_BENCHMARK_CARRY_IDLE_MS` pauses between the two transfers. Phone only ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-linux-packet-delay-150ms.jsonl), [container](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/linux-server.Dockerfile.txt)).
 
 | iPhone ← Linux, 150 ms on the packets | Growing (shipped) | Carry | Fixed 64 |
 |---|---:|---:|---:|
@@ -609,7 +609,7 @@ Two things in the server's TCP take the gain away.
 
 **Decision.** Not adopted; a transfer still starts at 16. Through the proxy the phone meets what was asked of it beforehand: 13% on the second transfer, and taps on the capped link near the growing window's except while that is still climbing. But the proxy is the wrong model for the case that decides. Most servers are Linux with slow start after idle on and the default send buffer, and a person's exports and previews are seconds or minutes apart. There the carry gains nothing and the worst tap takes 0.3 s longer. Where transfers follow without a pause it gains 7 to 9%, and the queue that moves the largest files never reuses a connection. The earlier phone figures for a fixed 64 came through the proxy too: against this server with defaults a fixed 64 is 7% ahead of growing on a connection's first transfer (12.4 against 11.6 MiB/s), not 15%.
 
-*Cost of what stays:* the switch, a floor apart from the starting window in `TransferPacing` and a settled window out of `BoundedPreviewReader.stream`, all inert while the switch is off and covered by unit tests. *Would reverse it:* transfers that follow one another without a pause on one connection becoming the common case, such as a Downloads queue that kept its connection between files, and 10% there against a Linux server with defaults and the delay on the packets, not through the proxy.
+*The code:* the switch and its benchmark are no longer in the app. Commit [`b0aebed`](https://github.com/eyeb0l/RemoteFiles/commit/b0aebed8a91719fd1ca317b20f19dd6bde045cc7) (#113) added them, and is the place to start from to measure this again. *Would reverse it:* transfers that follow one another without a pause on one connection becoming the common case, such as a Downloads queue that kept its connection between files, and 10% there against a Linux server with defaults and the delay on the packets, not through the proxy.
 
 ## Remaining opportunities
 
@@ -665,7 +665,7 @@ Uploads, and copies from one server to another, are new ([what they do](TRANSFER
 
 The queue keeps each server's connection open until it has nothing left for it, so only the first file pays for the handshake. Downloads gained [their own reuse policy](#adjacent-downloads-11-december) on 11 December.
 
-**On a phone.** An iPhone 17 Pro (Debug build, separate bundle ID) ran the `upload`, `copy` and `download` scenarios against the fixture on this Mac over Tailscale, three runs each ([samples](performance/2026-11-21-transfers/iphone-17-pro-tailscale.jsonl)). Each upload and copy was read back over SFTP and compared.
+**On a phone.** An iPhone 17 Pro (Debug build, separate bundle ID) ran the `upload`, `copy` and `download` scenarios against the fixture on this Mac over Tailscale, three runs each ([samples](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-21-transfers/iphone-17-pro-tailscale.jsonl)). Each upload and copy was read back over SFTP and compared.
 
 | | Network's own delay | +40 ms |
 | --- | ---: | ---: |
@@ -677,7 +677,7 @@ The queue keeps each server's connection open until it has nothing left for it, 
 
 An upload ran at about two thirds of a download's rate in that session, which left open whether the phone's uplink or the client was slower. Two further measurements say it is the path.
 
-**Against the link itself, on an iPad.** The plain TCP baseline (`linkbaseline`) gained the other direction: a sink that reads a stream to its end, and an upload of the same 64 MiB beside each download. On an iPad Pro 11-inch (M5) over Tailscale to the fixture on this Mac, the same wireless-to-wireless path [measured on 7 November](#the-phones-download-cap-not-the-client), four rotations in one process ([samples](performance/2026-11-21-transfers/ipad-link-baseline.jsonl)):
+**Against the link itself, on an iPad.** The plain TCP baseline (`linkbaseline`) gained the other direction: a sink that reads a stream to its end, and an upload of the same 64 MiB beside each download. On an iPad Pro 11-inch (M5) over Tailscale to the fixture on this Mac, the same wireless-to-wireless path [measured on 7 November](#the-phones-download-cap-not-the-client), four rotations in one process ([samples](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-21-transfers/ipad-link-baseline.jsonl)):
 
 | iPad ↔ MacBook Air | Median | Each rotation |
 | --- | ---: | --- |
@@ -690,7 +690,7 @@ An upload ran at about two thirds of a download's rate in that session, which le
 
 An upload moved more than a single plain TCP stream did in either direction, and within about a tenth of a download in each rotation after the first. Nothing above TCP is holding it back on this path.
 
-**With no link, on the Mac.** Over loopback with nothing added, three runs ([samples](performance/2026-11-21-transfers/mac-loopback-updown.jsonl)): downloads of 64 MiB ran at 952 MiB/s, uploads at 803 MiB/s and copies between two connections at 631 MiB/s, with 0.9, 0.6 and 2.2 MB of memory above idle. The client's own ceiling is some seventy times what the wireless path carried, in both directions. An upload is about a sixth slower than a download there, which no link in ordinary use would show.
+**With no link, on the Mac.** Over loopback with nothing added, three runs ([samples](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-21-transfers/mac-loopback-updown.jsonl)): downloads of 64 MiB ran at 952 MiB/s, uploads at 803 MiB/s and copies between two connections at 631 MiB/s, with 0.9, 0.6 and 2.2 MB of memory above idle. The client's own ceiling is some seventy times what the wireless path carried, in both directions. An upload is about a sixth slower than a download there, which no link in ordinary use would show.
 
 *Not measured:* cellular, a wired or otherwise fast path to a device (the Mac mini of 7 November was not set up again), a capped link, or a server other than OpenSSH. The plain TCP ends were a few lines of Python on the Mac, so their single-stream figures are a floor for the path, not its limit. The proxy adds a fixed delay and nothing else.
 
@@ -706,7 +706,7 @@ python3 -B scripts/benchmark_performance.py run --output after.jsonl --label aft
 python3 -B scripts/benchmark_performance.py compare before.jsonl after.jsonl
 
 # Offline folders, alternating a baseline worktree with this checkout, as on 8 November.
-CAND=. BASE=../baseline bash docs/performance/2026-11-08-offline/paired.sh.txt offline.jsonl 0,5,40 2 22502
+CAND=. BASE=../baseline scripts/benchmark-paired.sh offline.jsonl 0,5,40 2 22502
 ```
 
 To compare fairly, `git worktree add` the baseline, build both, and alternate `run --skip-build --checkout PATH` between them. `--only download,search` narrows the scenarios, `--mbit 100` caps the rate. `--only upload,copy` sends a 64 MiB file to the fixture's `uploads` folder and copies it between two connections, as a queue would, reads both back over SFTP to compare, and records time, throughput and peak memory; it runs on a device as well.
@@ -735,7 +735,7 @@ python3 -B scripts/benchmark_performance.py server --output linux.jsonl --checko
   --port 22401 --user ubuntu --key KEY --host-key HOST_KEY.pub --root /srv/rf/bench --only assisted,bulk --rtt 0,40,150
 ```
 
-The `assisted` scenarios search the guest's `tree`, `big` and `docs` folders with the helper and with the walk; `REMOTEFILES_BENCHMARK_ASSISTED_MODE=helper` or `walk` runs one. `bulk` builds an index and saves an offline folder of `REMOTEFILES_BENCHMARK_BULK_ROOT`. `--cold-command` empties the server's caches before each search sample. `windowpairs` rotates a read window fixed at 16, a growing one and one fixed at 64 in one process, and records how far each grew. `linkbaseline` rotates SFTP with a plain TCP read of the same file: `REMOTEFILES_BENCHMARK_RAW_PORTS` lists ports on the server's host, or `HOST:PORT` elsewhere, that send `big-64m.bin` and close, such as a loop of `nc -l`; the two-stream arm also reads from the next port up, and `REMOTEFILES_BENCHMARK_SFTP_PORTS` lists other ports of the same server, such as one without the proxy. `REMOTEFILES_BENCHMARK_RAW_SINK_PORTS` lists ports that read a stream to its end and then close, for the other direction, and adds an upload of 64 MiB beside each download; on a device these are passed as `TEST_RUNNER_…`. For 120 Hz frames, give the benchmark host an Info.plist with `CADisableMinimumFrameDurationOnPhone`; `REMOTEFILES_BENCHMARK_FRAME_RATE=60` asks for 60 Hz in the same build. `REMOTEFILES_BENCHMARK_SCROLL_START=0.7` starts `testFolderScreen`'s steady scroll 70% of the way down, where `List`'s work for each cell is largest, and `testFolderScreenFiltering` narrows, clears and widens a filter on the folder screen. `offline` saves the generated `offline` trees (`small50`, `tiny400`, `mixed`; `REMOTEFILES_BENCHMARK_OFFLINE_TREES` narrows them), then times folder taps during a save and cancelling or dropping one; `REMOTEFILES_BENCHMARK_OFFLINE_EXTRAS=0` skips those, `REMOTEFILES_BENCHMARK_OFFLINE_SAVES=0` keeps only them, and `REMOTEFILES_BENCHMARK_OFFLINE_ARMS=dedicated1,shared1,shared16` rotates transfer policies in one process. `windowtaps` rotates read-window policies with folder taps during each download; give it `--mbit`. `windowcarry` runs only when named: each arm downloads `REMOTEFILES_BENCHMARK_CARRY_FILE` (`big-64m.bin`) twice on one connection, `REMOTEFILES_BENCHMARK_CARRY_IDLE_MS` apart, with folder taps during the second. `REMOTEFILES_BENCHMARK_CARRY_ARMS` chooses and orders the arms from `growing`, `carry`, `carryhold`, `fixed64`, `stale64` and `stale64hold`; the default is the first four. `pipeline` runs a live contents search and an index build of the same tree.
+The `assisted` scenarios search the guest's `tree`, `big` and `docs` folders with the helper and with the walk; `REMOTEFILES_BENCHMARK_ASSISTED_MODE=helper` or `walk` runs one. `bulk` builds an index and saves an offline folder of `REMOTEFILES_BENCHMARK_BULK_ROOT`. `--cold-command` empties the server's caches before each search sample. `windowpairs` rotates a read window fixed at 16, a growing one and one fixed at 64 in one process, and records how far each grew. `linkbaseline` rotates SFTP with a plain TCP read of the same file: `REMOTEFILES_BENCHMARK_RAW_PORTS` lists ports on the server's host, or `HOST:PORT` elsewhere, that send `big-64m.bin` and close, such as a loop of `nc -l`; the two-stream arm also reads from the next port up, and `REMOTEFILES_BENCHMARK_SFTP_PORTS` lists other ports of the same server, such as one without the proxy. `REMOTEFILES_BENCHMARK_RAW_SINK_PORTS` lists ports that read a stream to its end and then close, for the other direction, and adds an upload of 64 MiB beside each download; on a device these are passed as `TEST_RUNNER_…`. For 120 Hz frames, give the benchmark host an Info.plist with `CADisableMinimumFrameDurationOnPhone`; `REMOTEFILES_BENCHMARK_FRAME_RATE=60` asks for 60 Hz in the same build. `REMOTEFILES_BENCHMARK_SCROLL_START=0.7` starts `testFolderScreen`'s steady scroll 70% of the way down, where `List`'s work for each cell is largest, and `testFolderScreenFiltering` narrows, clears and widens a filter on the folder screen. `offline` saves the generated `offline` trees (`small50`, `tiny400`, `mixed`; `REMOTEFILES_BENCHMARK_OFFLINE_TREES` narrows them), then times folder taps during a save and cancelling or dropping one; `REMOTEFILES_BENCHMARK_OFFLINE_EXTRAS=0` skips those, `REMOTEFILES_BENCHMARK_OFFLINE_SAVES=0` keeps only them, and `REMOTEFILES_BENCHMARK_OFFLINE_ARMS=dedicated1,shared1,shared16` rotates transfer policies in one process. `windowtaps` rotates read-window policies with folder taps during each download; give it `--mbit`. `pipeline` runs a live contents search and an index build of the same tree.
 
 Keep the phone unlocked and allow Local Network on first run. Links vary, so alternate short runs and compare pairs, as for downloads above. Remove the host afterwards with `xcrun devicectl device uninstall app`; it is `dev.iris.RemoteFilesBenchTestHost`.
 
@@ -764,7 +764,7 @@ visible rows gives the sections new identities, so SwiftUI replaces them rather 
 between them. `FolderView.swift` explains both choices.
 
 Simulator, Release, alternating builds of one binary, medians of six runs
-([samples](performance/2026-11-18-folder-sections)):
+([samples](https://github.com/eyeb0l/RemoteFiles/tree/44a44de/docs/performance/2026-11-18-folder-sections)):
 
 | | Entries | One section | Sections |
 |---|---|---|---|

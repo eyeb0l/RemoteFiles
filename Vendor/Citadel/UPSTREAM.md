@@ -16,6 +16,27 @@ including every other local patch described below or a verified replacement.
 `SFTPIntegrationTests.testCitadelJumpChannelCloseFinishesHandshakeWithoutClosingParent`
 guards prompt completion for immediate/delayed child closure and continued parent SFTP use.
 
+## What is not vendored
+
+RemoteFiles is a client that opens SFTP and exec channels, so the vendored copy leaves out what it never
+calls. All of it is in the pinned upstream commit.
+
+- The SSH and SFTP server, with its exec, shell and forwarding delegates, and the example server.
+- Remote port forwarding, PTY and TTY sessions, automatic reconnecting, connection pool settings and key
+  type detection. `SSHClient.connect(to:)` and `jump(to:)` are the only ways to connect.
+- `SSHAlgorithms`, with the `diffie-hellman-group14` key exchanges, the `aes128-ctr` cipher and the
+  SHA-1 RSA keys it could switch on. None was ever enabled: a server without AES-GCM is refused. The cipher
+  also compared packet MACs with `==`, which isn't constant-time, so restore it only with that fixed.
+- `bcrypt.c`, the password hash. `bcrypt-kdf.c` derives from it and now carries its licence notice.
+
+Upstream refused a channel the server opened unless a forwarding handler was registered for it. The client's
+NIOSSH handler now refuses every one. It must keep an initializer that fails, because NIOSSH accepts a
+channel when there is none.
+`SFTPDirectoryReadTests.testChannelsTheServerOpensAreRefusedAndTheConnectionStaysUsable` covers each type.
+
+`writeSSHString`, `writePositiveMPInt` and `writeCompositeSSHString` moved from the removed algorithm files to
+`ByteBufferHelpers.swift`, and what is left of `Server.swift` is in `SSHProtocolOption.swift`.
+
 ## Local changes
 
 `Sources/Citadel/ClientSession.swift` uses the configured `SSHClientSettings.connectTimeout` for login on direct and
@@ -46,8 +67,10 @@ operations off the event loop. The unmodified source crashed the independent Ope
 with `NIOCore/ChannelPipeline.swift:1208: Precondition failed`. The normal `connect(to:)` flow initializes
 its pipeline on the proper event loop but otherwise hides the socket until authentication has finished.
 
+That alternative is no longer vendored: see [What is not vendored](#what-is-not-vendored).
+
 The package manifest removes only the example executable, its ColorizeSwift dependency, and the
-upstream test target. Production Citadel targets and dependencies remain the same. The application
+upstream test target. The remaining targets and their dependencies are the same. The application
 and Xcode `Package.resolved` files pin all resolved transitive dependencies. No cryptography or
 algorithm defaults were changed. See `docs/SSH_SPIKE.md` for local integration evidence.
 
@@ -94,7 +117,7 @@ a one-channel server lent to a transfer, and before falling back after its Linux
 channels. Nothing else about the channel or its pipeline is exposed.
 
 The vendored SFTP decoder rejects a zero-length frame and any frame larger than 1 MiB as soon as its
-four-byte length prefix arrives. Both client and server `ByteToMessageHandler` instances use the matching
+four-byte length prefix arrives. The `ByteToMessageHandler` uses the matching
 1 MiB-plus-prefix cumulation cap. SFTP v3 has no negotiated maximum; RemoteFiles requests file data in
 64 KiB chunks, so the cap preserves its normal transfers while bounding memory committed to an
 attacker-controlled incomplete frame.
@@ -148,7 +171,7 @@ The app's container check applies the same 1 to 32. `BcryptRoundLimitTests` cove
 far larger counts against both layers, both AES-CTR modes, and files `ssh-keygen` wrote with its default.
 
 `SSHAuthenticationMethod.rsaSHA2` offers SHA-512 then SHA-256, never SHA-1.
-Citadel's pre-existing legacy RSA implementation is not used for identity signing.
+Citadel's older RSA implementation, which signs with SHA-1, is not vendored.
 Its manifest now uses the local, pinned `../swift-nio-ssh` source because RSA SHA-2
 needs distinct authentication and public-key-format identifiers (RFC 8332).
 The manifest requires swift-crypto 5.1.1 up to, but not including, 5.3.0, where upstream requires 3.12.3
@@ -161,7 +184,7 @@ for Secure Enclave P-256 identities, which NIOSSH signs with directly. It shares
 `rsaSHA2` uses, so the offer and its failures behave as for the other keys.
 `SSHClientSettings` gains `onKeyExchangeAgreed` and `requiresPostQuantumKeyExchange`, which both client
 configuration paths (`connect` and `addHandlers`, used for jump hosts) pass to NIOSSH's local
-`keyExchangeAgreed` and `requirePostQuantumKeyExchange()` after applying `algorithms`.
+`keyExchangeAgreed` and `requirePostQuantumKeyExchange()`.
 Generated Ed25519 identities, cipher/KDF limits and host-key defaults are unchanged.
 Runtime `ssh-keygen` import/fingerprint tests and independent OpenSSH authentication
 cover every supported curve, encrypted/unencrypted originals and RSA SHA-2 fallback.
@@ -206,7 +229,7 @@ host-key validators and authentication methods.
 
 `SSHClient.executeBoundedCommand` exposes child-channel creation before the exec request,
 so RemoteFiles can close only that channel on cancellation or deadline, including a late
-channel-open completion. The existing buffered exec method delegates to it. `TTYHandler`
+channel-open completion. `TTYHandler`
 bounds stdout and stderr together and closes the child on overflow; previously stderr was
 unbounded and overflowing stdout left the channel open. The existing exit-status behavior
 is retained. Isolated OpenSSH tests exercise both output streams, cancellation, deadlines,
@@ -256,15 +279,13 @@ modification time goes out with the `CLOSE` that follows it. Both fail unless th
 `SFTPMessage.PosixRename` (whose `request` says which) and its serializer case. RemoteFiles names
 an uploaded file with the hard link, which refuses an existing name in one step whatever the server's RENAME does, and replaces one, when asked, with the
 rename. A server without either answers `SSH_FX_OP_UNSUPPORTED`, and RemoteFiles then looks and renames,
-or moves the old file aside. The message parser still rejects extended packets, so the bundled server
-never receives them, and its inbound switch lists the new case with the other messages a client cannot
-send it.
+or moves the old file aside. The message parser still rejects extended packets.
 
 `SSH_FXP_RENAME` is sent as version 3 defines it, the two paths and nothing after them. Upstream appends a
 `flags` word, which belongs to version 5, though it only ever negotiates version 3. OpenSSH ignores the
 extra word; a server that checks the length of each request, such as AsyncSSH's, answers
 `SSH_FX_BAD_MESSAGE`, which stopped a file being named wherever the extensions above weren't used. The
-message parser reads a rename with or without the word, so the bundled server takes both.
+message parser reads a rename with or without the word.
 `SFTPClient.rename(at:to:flags:)` keeps its parameter and throws `unsupportedVersion(.v3)` for any flags
 but zero, before sending anything: a plain rename must not pass for a flagged one.
 
@@ -272,8 +293,7 @@ but zero, before sending anything: a plain rename must not pass for a flagged on
 through as success, and upstream discarded the response, so a request that changes the server could
 count an `eof` as done. RemoteFiles uses `createDirectory` for New Folder.
 
-`SFTPMessage` gains `lstat` as a request the client can send (the parser already read it for the bundled
-server), and `SFTPClient` gains `sendLinkAttributes`, `sendRemove`, `sendRemoveDirectory`, `sendRename`,
+`SFTPMessage` gains `lstat` as a request the client can send, and `SFTPClient` gains `sendLinkAttributes`, `sendRemove`, `sendRemoveDirectory`, `sendRename`,
 `sendPosixRename`, `sendOpenDirectory`, `sendReadDirectory` and `sendCloseDirectory`. Each queues one
 request and returns its future without waiting, so that RemoteFiles can send many removals, renames and
 directory reads in one round trip when deleting, moving and saving. `sendOpenFile` takes the attributes
