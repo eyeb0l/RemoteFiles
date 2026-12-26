@@ -164,45 +164,19 @@ class SimulatorSettleTests(unittest.TestCase):
             self.assertEqual([phase["name"] for phase in run.metadata["phases"]],
                              ["simulator-boot", "simulator-after-boot", "simulator-boot", "simulator-after-boot", "simulator-settle"])
 
-    def boot_on_a_host(self, *responds, settled=False, shutdown=None):
-        """Boots with one answer from the host per boot; returns the simctl commands and the run."""
-        with tempfile.TemporaryDirectory() as directory:
-            run = acceptance.Run(Path(directory), Path(directory), {"phases": []})
-            run.measure_resources = True
-            commands = []
-            def simctl(command, **options):
-                commands.append(command[2])
-                if command[2] == "shutdown" and shutdown:
-                    raise shutdown
-            with patch.object(acceptance.subprocess, "run", side_effect=simctl), \
-                 patch.object(acceptance, "capture", return_value='{"devices": {}}'), \
-                 patch.object(acceptance, "memory_use", return_value={}), \
-                 patch.object(acceptance, "settle_after_boot", return_value={"settled": settled}), \
-                 patch.object(acceptance, "host_responds", side_effect=responds) as checks:
-                error = None
-                try:
-                    acceptance.boot_selected_simulator(run, "UDID")
-                except RuntimeError as raised:
-                    error = str(raised)
-            self.assertEqual(checks.call_count, len(responds))
-            self.assertEqual([phase["status"] == "passed" for phase in run.metadata["phases"] if phase["name"] == "host-check"],
-                             list(responds))
-            return commands, error
-
-    def test_a_host_that_settles_or_still_responds_keeps_its_simulator(self):
-        self.assertEqual(self.boot_on_a_host(settled=True), (["boot", "bootstatus"], None))
-        self.assertEqual(self.boot_on_a_host(True), (["boot", "bootstatus"], None))
-
-    def test_a_host_that_stops_responding_gets_one_simulator_restart(self):
-        restarted = ["boot", "bootstatus", "shutdown", "boot", "bootstatus"]
-        self.assertEqual(self.boot_on_a_host(False, True), (restarted, None))
-        self.assertEqual(self.boot_on_a_host(False, False), (restarted, acceptance.RUNNER_UNRESPONSIVE))
-
-    def test_a_restart_that_hangs_reports_the_unresponsive_host(self):
-        commands, error = self.boot_on_a_host(False, shutdown=subprocess.TimeoutExpired("simctl", 180))
-        self.assertEqual(commands, ["boot", "bootstatus", "shutdown"])
-        self.assertIn(acceptance.RUNNER_UNRESPONSIVE, error)
-        self.assertIn("timed out after 180 seconds", error)
+    def test_tests_start_only_on_a_host_that_settled_or_still_responds(self):
+        for settled, responds, phase in ((True, None, "simulator-settle"), (False, True, "host-check"), (False, False, "host-check")):
+            with self.subTest(settled=settled, responds=responds), tempfile.TemporaryDirectory() as directory:
+                run = acceptance.Run(Path(directory), Path(directory), {"phases": []})
+                run.measure_resources = True
+                with patch.object(acceptance.subprocess, "run"), patch.object(acceptance, "capture", return_value='{"devices": {}}'), \
+                     patch.object(acceptance, "settle_after_boot", return_value={"settled": settled}), \
+                     patch.object(acceptance, "host_responds", return_value=responds):
+                    stopped = self.assertRaisesRegex(RuntimeError, "stopped answering") if responds is False else contextlib.nullcontext()
+                    with stopped:
+                        acceptance.boot_selected_simulator(run, "UDID")
+                last = run.metadata["phases"][-1]
+                self.assertEqual((last["name"], last["status"]), (phase, "failed" if responds is False else "passed"))
 
     def test_a_host_responds_if_it_lists_its_processes_twice_in_a_row(self):
         slow, listed = subprocess.TimeoutExpired("ps", 10), "1.0 launchd\n"

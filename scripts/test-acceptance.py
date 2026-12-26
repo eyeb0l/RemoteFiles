@@ -56,7 +56,6 @@ BOOT_COMMAND_SECONDS = 60
 BOOT_STATUS_SECONDS = 600
 # Listing devices straight after a boot has taken up to 310 seconds on a hosted runner.
 AFTER_BOOT_INVENTORY_SECONDS = 360
-SHUTDOWN_SECONDS = 180
 
 
 def timed(phases, name, operation):
@@ -88,22 +87,10 @@ def boot_selected_simulator(run, simulator):
     log = run.output / "simulator-boot.log"
     phases = run.metadata["phases"]
     def boot():
-        with log.open("a") as handle:
+        with log.open("w") as handle:
             for command, timeout in ((["xcrun", "simctl", "boot", simulator], BOOT_COMMAND_SECONDS),
                                      (["xcrun", "simctl", "bootstatus", simulator, "-b"], BOOT_STATUS_SECONDS)):
                 subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, check=True, timeout=timeout)
-    def settle(name):
-        run.metadata[name] = result = timed(phases, "simulator-settle", lambda: settle_after_boot())
-        try:
-            if not result["settled"]:
-                timed(phases, "host-check", require_host)
-            return True
-        except HostUnresponsive:
-            return False
-        finally:
-            run.metadata[name + "_memory"] = memory_use()
-    if run.measure_resources:
-        run.metadata["before_boot_memory"] = memory_use()
     timed(phases, "simulator-boot", boot)
     def record_devices():
         # Evidence only, so a slow answer never fails the lane.
@@ -113,18 +100,10 @@ def boot_selected_simulator(run, simulator):
         except subprocess.TimeoutExpired:
             print("Listing devices after the boot timed out", flush=True)
     timed(phases, "simulator-after-boot", record_devices)
-    if not run.measure_resources or settle("simulator_settle"):
-        return
-    print("The runner stopped answering after the simulator booted, so the simulator is being restarted", flush=True)
-    try:
-        timed(phases, "simulator-shutdown", lambda: subprocess.run(
-            ["xcrun", "simctl", "shutdown", simulator], check=True, timeout=SHUTDOWN_SECONDS))
-        timed(phases, "simulator-boot", boot)
-        responds = settle("simulator_settle_after_restart")
-    except subprocess.SubprocessError as error:
-        raise RuntimeError(RUNNER_UNRESPONSIVE + " (" + str(error) + ")") from error
-    if not responds:
-        raise RuntimeError(RUNNER_UNRESPONSIVE)
+    if run.measure_resources:
+        settle = run.metadata["simulator_settle"] = timed(phases, "simulator-settle", settle_after_boot)
+        if not settle["settled"]:
+            timed(phases, "host-check", require_host)
 
 
 def collect_svg_diagnostics(output, simulator):
@@ -158,10 +137,6 @@ def settle_after_boot(threshold=None, limit=480, interval=15, load=os.getloadavg
         sleep(interval)
 
 
-RUNNER_UNRESPONSIVE = ("The runner stopped answering after the simulator booted, and restarting the simulator did not help. "
-                       "No test was started, so this says nothing about the code. Run the job again.")
-
-
 def read_ps():
     return subprocess.run(["ps", "-Aro", "pcpu=,comm="], capture_output=True, text=True, timeout=10).stdout
 
@@ -183,22 +158,10 @@ def host_responds(interval=15, read=read_ps, sleep=time.sleep):
         sleep(interval)
 
 
-class HostUnresponsive(Exception):
-    pass
-
-
 def require_host():
     if not host_responds():
-        raise HostUnresponsive()
-
-
-def memory_use():
-    """Evidence only: whether an overloaded runner is short of memory."""
-    names = ("vm.swapusage", "kern.memorystatus_vm_pressure_level", "vm.page_free_count")
-    try:
-        return dict(zip(names, capture(["sysctl", "-n", *names], timeout=10).splitlines()))
-    except (OSError, subprocess.SubprocessError) as error:
-        return {"error": str(error)}
+        raise RuntimeError("The runner stopped answering after the simulator booted. No test was started, "
+                           "so this says nothing about the code. Run the job again.")
 
 
 def selected_lanes(requested):

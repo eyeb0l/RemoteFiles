@@ -29,13 +29,34 @@ No lane whose tests ran went without an answer for more than one sample at the s
 in which nothing finished answered at first. Load does not separate them as well: lanes completed their tests
 after settling at 318, 323 and 461, and in November one did at 608.
 
-**Change.** When the load has not fallen by the end of the settle wait, the runner makes the same check up to
-four times. If none is answered it shuts the simulator down, boots it again, which skips the work of a first
-boot, and settles and checks once more. If the host still does not answer, the lane fails at once and says so.
-A lane that would have passed is not affected, and one that cannot run still fails.
+**What a stuck runner is doing.** Run [52010764255](https://github.com/eyeb0l/RemoteFiles/actions/runs/52010764255),
+from the unmerged branch `experiment/stuck-runner`, recorded one with a load of about 710. All CPU time went to
+the kernel, `/usr/bin/true` took 17 seconds and `ps` a minute. About 840 processes were running, and those
+waiting for a CPU were mostly the simulator's own services: Weather, Home, Wallet, Reminders, Siri suggestions.
+Restarting the simulator there did not help enough to keep: its shutdown timed out after three minutes and the
+load then stayed near 430.
 
-**Not known.** Why the load stays up. A shortage of memory on these 7 GiB machines is a guess, so
-`summary.json` now records swap, memory pressure and free pages before the boot and after each settle wait.
+**Change.** `simslim` 0.19.0 turns off the services the tests don't use, by writing them to the new simulator's
+launchd overrides before its first boot. Search, photos, speech and the accessibility assets stay on. On one
+Mac it took an iPhone 18 Pro simulator from 230 processes and 2.19 GB to 129 and 1.05 GB.
+
+Run [52019925822](https://github.com/eyeb0l/RemoteFiles/actions/runs/52019925822) passed every lane that way,
+with the usual methods skipped. Against the lanes that passed on 26 December without it:
+
+| | Stock | Slimmed |
+|---|---|---|
+| Settle wait | 345 s to the 480 s limit | 106–121 s |
+| Mean load during simulator-core | 50–127 | 31 |
+| Mean load during simulator-ui | 51–94 | 12 |
+| simulator-core job | 33–40 min | 22 min |
+| simulator-ui job | 79–88 min | 63 min |
+
+**When a runner still sticks.** If the load has not fallen by the end of the settle wait, the runner now makes
+the `ps` check itself, and three misses before two answers in a row fail the lane at once, with that reason. The
+first version accepted a single answer, and a stuck runner gave one. Replayed on the 54 lanes, the rule stops
+the seven and none in which a test finished.
+
+**Not known.** Why the kernel takes all the CPU time on some runners and not others.
 
 ## 18 December 2026: Gate guard had not run since 2 December
 
