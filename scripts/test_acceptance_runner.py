@@ -204,10 +204,11 @@ class SimulatorSettleTests(unittest.TestCase):
         self.assertIn(acceptance.RUNNER_UNRESPONSIVE, error)
         self.assertIn("timed out after 180 seconds", error)
 
-    def test_a_host_responds_if_any_check_lists_its_processes(self):
-        slow = subprocess.TimeoutExpired("ps", 10)
-        for answers, responds, waits in ((["1.0 launchd\n"], True, 0), ([slow, OSError("fork"), "", "1.0 launchd\n"], True, 3),
-                                         ([slow] * 4, False, 3)):
+    def test_a_host_responds_if_it_lists_its_processes_twice_in_a_row(self):
+        slow, listed = subprocess.TimeoutExpired("ps", 10), "1.0 launchd\n"
+        for answers, responds, waits in (([listed, listed], True, 1), ([slow, listed, listed], True, 2),
+                                         ([slow, OSError("fork"), ""], False, 2), ([slow, listed, slow, slow], False, 3),
+                                         ([slow, slow, listed, listed], True, 3)):
             with self.subTest(answers=answers):
                 sleeps, remaining = [], iter(answers)
                 def read():

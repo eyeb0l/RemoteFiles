@@ -166,19 +166,21 @@ def read_ps():
     return subprocess.run(["ps", "-Aro", "pcpu=,comm="], capture_output=True, text=True, timeout=10).stdout
 
 
-def host_responds(checks=4, interval=15, read=read_ps, sleep=time.sleep):
-    """Whether the host lists its processes within ten seconds, at any of several checks.
-    When it could not, no test ever finished; load alone does not tell, because lanes have
-    passed after settling at 600 (docs/CI_HISTORY.md, 26 December 2026)."""
-    for check in range(checks):
-        if check:
-            sleep(interval)
+def host_responds(interval=15, read=read_ps, sleep=time.sleep):
+    """Whether the host lists its processes within ten seconds twice in a row, before failing to
+    three times. One answer is not enough: a runner gave one and then none for 30 minutes. Load
+    alone does not tell, because lanes have passed after settling at 600 (docs/CI_HISTORY.md,
+    26 December 2026)."""
+    answered = missed = 0
+    while True:
         try:
-            if parse_ps_cpu(read()):
-                return True
+            answers = bool(parse_ps_cpu(read()))
         except (OSError, subprocess.SubprocessError):
-            pass
-    return False
+            answers = False
+        answered, missed = (answered + 1, missed) if answers else (0, missed + 1)
+        if answered == 2 or missed == 3:
+            return answered == 2
+        sleep(interval)
 
 
 class HostUnresponsive(Exception):
