@@ -2411,6 +2411,7 @@ final class SFTPIntegrationTests: XCTestCase {
                 requests.append(Task { try await service.listDirectory(profile: profile, path: fixture.files) })
                 try await waitForConnectionWaiters(index + 1, service: service)
             }
+            try await proxy.waitForHeldReplies()
             requests[cancelled].cancel()
             // The server still hasn't answered, so this returns only if cancelling doesn't wait for it.
             do { _ = try await requests[cancelled].value; XCTFail("A cancelled request must not succeed") }
