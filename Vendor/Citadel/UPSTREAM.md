@@ -308,62 +308,7 @@ the reply, so a directory the server refused to remove counted as removed.
 `SFTPUploadIntegrationTests` exercises all of these against real OpenSSH, including replacement with
 `posix-rename` and, through a test switch, without it.
 
-## Composite ML-DSA-44 + Ed25519 user identity (prototype, disabled in the app)
+## Bytes after the private section
 
-A private prototype of OpenSSH 10.6's `ssh-mldsa44-ed25519` user keys. RemoteFiles can read such a key
-only through a switch that tests alone can reach; see
-[key support](../../docs/KEY_SUPPORT.md#composite-post-quantum-identity-prototype). It is import and
-sign only: no generation, certificates, agent, host keys or export format.
-
-`MLDSA44.swift` is a thin adapter over the ML-DSA-44 functions of `CCryptoBoringSSL`, the BoringSSL copy
-that Swift Crypto ships and that Citadel already imports. No ML-DSA arithmetic is written here. On Apple
-platforms Swift Crypto's `Crypto` module re-exports CryptoKit, which has ML-DSA-65 and ML-DSA-87 but not
-ML-DSA-44, so the adapter calls the C functions directly:
-`MLDSA44_private_key_from_seed`, `MLDSA44_public_from_private`, `MLDSA44_marshal_public_key`,
-`MLDSA44_parse_public_key`, `MLDSA44_sign` and `MLDSA44_verify`. Every return value is checked. Signing
-randomness is the provider's own. The expanded private key lives in one heap allocation that is cleansed
-with `OPENSSL_cleanse` when released or when expansion fails; the 32-byte seed is read from the caller's
-buffer and not copied.
-
-- **Provider:** swift-crypto 5.1.1, revision `f8fad2f95ad67b45f6340c0960e2396094d67e07`, pinned by both
-  `Package.resolved` files. Its `CCryptoBoringSSL` is BoringSSL revision
-  `0226f30467f540a3f62ef48d453f93927da199b6`.
-- **Review status:** neither this BoringSSL ML-DSA code nor the adapter has an independent audit that
-  RemoteFiles has verified. That, and a review of the composite construction below, are what the switch
-  waits for. mldsa-native 2.1.0 was the fallback had the C interface been unusable from Swift; it was
-  not needed and is not vendored.
-
-`ModernIdentityKeys.swift` adds `MLDSA44Ed25519PrivateKey`, `MLDSA44Ed25519PublicKey` and
-`MLDSA44Ed25519Signature`, which follow the RSA types' custom-key pattern:
-
-- **Names:** `ssh-mldsa44-ed25519` for the key, the authentication algorithm and the signature. The
-  `ssh-mldsa44-ed25519@openssh.com` name of OpenSSH 10.4 and 10.5 is a different key type and is not
-  an alias.
-- **Public key:** one SSH string of 1,344 bytes, the 1,312-byte ML-DSA-44 key then the 32-byte Ed25519 key.
-- **Private record:** the public string again, then one SSH string of 64 bytes, the ML-DSA-44 seed then the
-  Ed25519 seed. Both public halves are derived from the seeds and must equal the record's copy and the
-  container's outer copy.
-- **Signature:** over `M' = "CompositeAlgorithmSignatures2025" ‖ "COMPSIG-MLDSA44-Ed25519-SHA512" ‖ 0x00 ‖
-  SHA-512(M)`. Pure ML-DSA-44 signs `M'` with that label as its context; ordinary Ed25519 signs `M'` too.
-  The signature is one SSH string of 2,484 bytes, 2,420 then 64. Verification needs both halves.
-
-This matches section 4 of draft-ietf-sshm-composite-sigs-01, RFC 10073 and `ssh-mldsa-eddsa.c` at
-OpenSSH tag `V_10_6_P2` (`d449e662b6b8b8cb20e852d8084c269af1c5e8f1`); the three agree.
-
-The types are never passed to `NIOSSHAlgorithms.register(publicKey:signature:)`. In the vendored NIOSSH a
-registered public key joins `SSHKeyExchangeStateMachine.supportedServerHostKeyAlgorithms`, and a user
-identity must not widen the host keys the app proposes. NIOSSH needs no registration to sign with a custom
-key, and its source is unchanged. Authentication reuses `SSHAuthenticationMethod.privateKey`, a single offer.
-
-`MLDSA44Ed25519PrivateKey`'s only public initialiser is `@_spi(CompositeIdentity)`, so code that plainly
-imports Citadel cannot read such a key. `IdentityStore.swift` alone imports that SPI, which
-`scripts/test_repository_contracts.py` checks.
-
-`OpenSSHKey.swift` gains the key-type name and one check that applies to every key type: nothing may
-follow the private section of an `openssh-key-v1` container. The app's own container check already
-refused such a file.
-
-`CompositeSignatureVectorTests` checks the adapter and the composite types against RFC 10073's published
-ML-DSA-44 and composite vectors, including a non-empty ML-DSA context. `CompositeIdentityImportTests` covers
-the importer and the switch. `CompositeIdentityOpenSSHTests` signs in to, and exchanges detached signatures
-with, a privately built OpenSSH 10.6p2 ([development notes](../../docs/DEVELOPMENT.md#matched-openssh-suite)).
+`OpenSSHKey.swift` refuses an `openssh-key-v1` container with anything after its private section. The app's
+own container check already refused such a file.
