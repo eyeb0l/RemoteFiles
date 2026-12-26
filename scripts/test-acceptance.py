@@ -113,8 +113,11 @@ def boot_selected_simulator(run, simulator):
         except subprocess.TimeoutExpired:
             print("Listing devices after the boot timed out", flush=True)
     timed(phases, "simulator-after-boot", record_devices)
-    if not run.measure_resources or settle("simulator_settle"):
+    if not run.measure_resources:
         return
+    if settle("simulator_settle"):
+        raise RuntimeError("TRIAL: healthy runner, stopped before the tests")
+    timed(phases, "trial-snapshot", lambda: trial_snapshot(run.output))
     print("The runner stopped answering after the simulator booted, so the simulator is being restarted", flush=True)
     try:
         timed(phases, "simulator-shutdown", lambda: subprocess.run(
@@ -190,6 +193,23 @@ class HostUnresponsive(Exception):
 def require_host():
     if not host_responds():
         raise HostUnresponsive()
+
+
+def trial_snapshot(output):
+    """Experiment only: what a stuck host is waiting for."""
+    target = output / "trial-spindump.log"
+    for name, command, limit in (("states", ["ps", "-axo", "state,wchan,pid,ppid,etime,comm"], 120),
+                                 ("vm", ["vm_stat"], 30), ("io", ["iostat", "-w", "2", "-c", "5"], 60),
+                                 ("top", ["top", "-l", "2", "-n", "25", "-o", "cpu"], 120),
+                                 ("spindump-run", ["sudo", "-n", "spindump", "-notarget", "5", "50", "-o", str(target)], 420),
+                                 ("chmod", ["sudo", "-n", "chmod", "644", str(target)], 30)):
+        began = time.monotonic()
+        with (output / ("trial-" + name + ".log")).open("w") as handle:
+            try:
+                subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, timeout=limit)
+            except (OSError, subprocess.SubprocessError) as error:
+                handle.write(str(error))
+        print("TRIAL " + name + " took " + str(round(time.monotonic() - began, 1)) + " s", flush=True)
 
 
 def memory_use():
