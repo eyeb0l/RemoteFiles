@@ -1434,10 +1434,6 @@ final class AppModel {
         if case .file = routes.last { return routes.last }
         return nil
     }
-    func openSearchResult(_ route: Route) {
-        workspaceSelection &+= 1
-        openInWorkspace(route)
-    }
     func openInWorkspace(_ route: Route) {
         let currentFolder = workspaceFolder
         // A compact reader may have several linked-file routes when the window widens.

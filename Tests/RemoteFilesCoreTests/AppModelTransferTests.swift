@@ -403,10 +403,6 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             model.reveal(first, entry: bad)
             XCTAssertNil(model.revealRequest)
         }
-        let before = model.workspaceSelection
-        model.openSearchResult(.file(first.id, file))
-        XCTAssertNotEqual(model.workspaceSelection, before)
-        XCTAssertEqual(model.workspaceFile, .file(first.id, file))
     }
 
     func testRemovingAStaleFavouriteNeverTogglesItBackOn() async throws {
