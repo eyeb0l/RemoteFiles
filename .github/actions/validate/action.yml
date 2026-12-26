@@ -52,6 +52,20 @@ runs:
           com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro \
           com.apple.CoreSimulator.SimRuntime.iOS-27-0)
         echo "udid=$simulator" >> "$GITHUB_OUTPUT"
+    - name: Turn off simulator services the tests don't use
+      if: steps.simulator.outputs.udid != ''
+      shell: bash
+      env:
+        SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+        SIMSLIM: https://github.com/MobAI-App/simslim/releases/download/v0.19.0/simslim-v0.19.0-macos-arm64.tar.gz
+        SIMSLIM_SHA256: 62df7aab1f5800688a030920f208265832a15face4f1ee230b1d4b0dfb45b92f
+      run: |
+        # A stock simulator starts over 200 processes at once, and some runners never recover from it.
+        # This writes the services to leave off before the first boot, so it adds no boot of its own.
+        curl --fail --silent --show-error --location --retry 5 --output "$RUNNER_TEMP/simslim.tar.gz" "$SIMSLIM"
+        echo "$SIMSLIM_SHA256  $RUNNER_TEMP/simslim.tar.gz" | shasum -a 256 --check
+        tar -xzf "$RUNNER_TEMP/simslim.tar.gz" -C "$RUNNER_TEMP" simslim
+        "$RUNNER_TEMP/simslim" on "$SIMULATOR_UDID" --no-boot --profile .github/simulator-services.json
     - name: Run selected validation lane
       shell: bash
       env:

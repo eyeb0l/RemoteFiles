@@ -793,6 +793,13 @@ class WorkflowShapeTests(unittest.TestCase):
         self.assertNotIn("${{ env.EVIDENCE }}/voiceover/", action)
         self.assertEqual(acceptance.STAGED_LANES, ("simulator-core", "simulator-ui", "voiceover"))
 
+    def test_the_simulator_is_slimmed_by_a_verified_tool_before_the_runner_boots_it(self):
+        action = (self.root / ".github/actions/validate/action.yml").read_text()
+        steps = [action.index(text) for text in ("xcrun simctl create", "shasum -a 256 --check", "tar -xzf",
+                                                 "--no-boot --profile .github/simulator-services.json", "python3 -B scripts/test-acceptance.py")]
+        self.assertEqual(steps, sorted(steps))
+        json.loads((self.root / ".github/simulator-services.json").read_text())
+
     def test_ui_voiceover_and_release_are_gated_on_their_own_selector_outputs(self):
         workflow = (self.root / ".github/workflows/ci.yml").read_text()
         for name, lane in (("simulator-ui", "ui"), ("voiceover", "voiceover"), ("release-device-compile", "release")):
