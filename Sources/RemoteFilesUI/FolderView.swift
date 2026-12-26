@@ -211,7 +211,6 @@ struct FolderView: View {
     @State private var resolveTask: Task<Void, Never>?
     @State private var searchScope = FolderSearchScope.folder
     @State private var contentIndex = FolderContentIndex()
-    @State private var pendingSearchSelection: RemotePathKey?
     @State private var pendingFolderSelection: RemotePathKey?
     @State private var editingTypes = false
     @State private var newFolder = false
@@ -502,14 +501,7 @@ struct FolderView: View {
             await model.indexUpdates.updateIfDue(profile, root: listing.path, model: model)
         }
         .sheet(isPresented: $showingSearchIndex) {
-            SearchIndexView(model: model, profile: profile, root: path, includeHidden: showHidden) { snapshot, query, options, selected in
-                contentIndex.choice = .saved
-                contentIndex.receive(snapshot, for: indexKey(path))
-                searchOptions = options
-                filter = query; searchScope = .contents; searchPresented = true
-                // Restore the manager's results inside the folder on Back, at the opened file.
-                pendingSearchSelection = selected
-            }.coversKeyboardCommands()
+            SearchIndexView(model: model, profile: profile, root: path, includeHidden: showHidden).coversKeyboardCommands()
         }
         .alert("File Extensions", isPresented: $editingTypes) {
             TextField("md, txt, swift", text: $types).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -1161,12 +1153,6 @@ struct FolderView: View {
                     try Task.checkCancellation()
                     guard revision == model.sessionRevision else { return }
                     search.apply(batch, for: key)
-                    if let pendingSearchSelection, batch.isFinished {
-                        if let i = search.rows.firstIndex(where: { $0.row.pathKey == pendingSearchSelection }) {
-                            cursor.select(search.rows[i].row, at: i)
-                        }
-                        self.pendingSearchSelection = nil
-                    }
                 }
             } catch { if !Task.isCancelled { search.error = error.localizedDescription } }
             return
