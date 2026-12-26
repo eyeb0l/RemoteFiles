@@ -416,7 +416,8 @@ struct DocumentEditorView: View {
         model.afterEarlierDraftWork {
             var problem: String?
             do { try await drafts.keep(draft) } catch { problem = error.localizedDescription }
-            await MainActor.run { [problem] in draftFailure = problem }
+            // A save or a discard may have happened since, leaving nothing to keep.
+            await MainActor.run { [problem] in draftFailure = session.needsDraft ? problem : nil }
         }
     }
     private func discardDraft() {
