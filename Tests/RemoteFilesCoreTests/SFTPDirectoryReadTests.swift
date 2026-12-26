@@ -220,6 +220,27 @@ final class SFTPDirectoryReadTests: XCTestCase {
         XCTAssertNotNil(failure, "The request waiting on the connection fails rather than hanging")
     }
 
+    func testChannelsTheServerOpensAreRefusedAndTheConnectionStaysUsable() async throws {
+        let server = try await FakeSFTPServer.start(FakeDirectory(entries: ["a"]))
+        addTeardownBlock { try? await server.stop() }
+        let client = try await server.connect()
+        addTeardownBlock { try? await client.close() }
+        let sftp = try await client.openSFTP(logger: FakeSFTPServer.quietLogger)
+        let address = try SocketAddress(ipAddress: "127.0.0.1", port: 1)
+        for type in [SSHChannelType.session,
+                     .directTCPIP(.init(targetHost: "127.0.0.1", targetPort: 1, originatorAddress: address)),
+                     .forwardedTCPIP(.init(listeningHost: "127.0.0.1", listeningPort: 1, originatorAddress: address))] {
+            do {
+                _ = try await server.openChannel(type)
+                XCTFail("The client accepted a channel the server opened: \(type)")
+            } catch let error as NIOSSHError {
+                XCTAssertEqual(error.type, .channelSetupRejected, "\(type)")
+            }
+        }
+        let names = try await sftp.listDirectory(atPath: "/fake", resolvingPath: false).flatMap(\.components).map(\.filename)
+        XCTAssertEqual(names, ["a"])
+    }
+
     func testEntryLimitDrainsOutstandingReadsAndCloses() async throws {
         let recorder = try await list(
             FakeDirectory(entries: thousand, batch: 3, holdMilliseconds: 10),
@@ -433,6 +454,9 @@ private final class FakeSFTPServer: @unchecked Sendable {
     /// Sends every connected client a packet whose length is plausible and whose tag cannot verify.
     func corruptWire() { wire.corrupt() }
 
+    /// Opens a channel towards the connected client, as only a server that misbehaves would.
+    func openChannel(_ type: SSHChannelType) async throws -> Channel { try await wire.openChannel(type) }
+
     var port: Int { listener.localAddress?.port ?? 0 }
 
     /// The fake's socket closing at the end of a test is expected, not worth an error line.
@@ -443,9 +467,10 @@ private final class FakeSFTPServer: @unchecked Sendable {
     }
 
     func connect() async throws -> SSHClient {
-        try await SSHClient.connect(host: "127.0.0.1", port: port,
-                                    authenticationMethod: .passwordBased(username: "fake", password: "fake"),
-                                    hostKeyValidator: .acceptAnything(), reconnect: .never)
+        try await SSHClient.connect(to: SSHClientSettings(
+            host: "127.0.0.1", port: port,
+            authenticationMethod: { .passwordBased(username: "fake", password: "fake") },
+            hostKeyValidator: .acceptAnything()))
     }
 
     func stop() async throws { try await listener.close() }
@@ -481,6 +506,10 @@ private final class FakeWire: @unchecked Sendable {
         lock.lock(); let all = corruptors; lock.unlock()
         all.forEach { $0.corrupt() }
     }
+    func openChannel(_ type: SSHChannelType) async throws -> Channel {
+        let corruptor = lock.withLock { corruptors.last }
+        return try await XCTUnwrap(corruptor).openChannel(type)
+    }
 }
 
 private final class WireCorruptor: ChannelOutboundHandler, @unchecked Sendable {
@@ -498,6 +527,17 @@ private final class WireCorruptor: ChannelOutboundHandler, @unchecked Sendable {
             bytes.writeRepeatingByte(0xA5, count: 48)
             context.writeAndFlush(NIOAny(bytes), promise: nil)
         }
+    }
+    func openChannel(_ type: SSHChannelType) async throws -> Channel {
+        let context = try XCTUnwrap(context)
+        let opened = context.eventLoop.makePromise(of: Channel.self)
+        context.eventLoop.execute {
+            do {
+                try context.pipeline.syncOperations.handler(type: NIOSSHHandler.self)
+                    .createChannel(opened, channelType: type) { child, _ in child.eventLoop.makeSucceededVoidFuture() }
+            } catch { opened.fail(error) }
+        }
+        return try await opened.futureResult.get()
     }
 }
 
