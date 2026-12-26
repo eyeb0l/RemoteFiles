@@ -76,8 +76,8 @@ also relies on these changes, or verified replacements with equivalent behavior:
 - Directory-handle closure on success and failure; optional canonical-path
   resolution; pipelined `READDIR` with ordered draining, EOF/error handling and
   cancellation; retained-listing entry and metadata-byte limits.
-- Rejection of zero-length and over-1-MiB SFTP frames, with matching decoder
-  cumulation limits on both clients and servers.
+- Rejection of zero-length and over-1-MiB SFTP frames, with a matching decoder
+  cumulation limit.
 - Handle-based `FSTAT` in `SFTPFile.readAttributes()`, so checks describe the
   opened file rather than a replacement at the same path.
 - Validated OpenSSH RSA/ECDSA imports, strict public-data/padding validation,
