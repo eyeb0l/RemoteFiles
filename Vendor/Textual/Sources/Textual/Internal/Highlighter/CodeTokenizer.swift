@@ -38,15 +38,16 @@ struct CodeToken: Hashable, Sendable {
     /// `HighlighterTests`.
     static let supportedLanguages: Set<String> = [
       "atom", "bash", "c", "clike", "clojure", "context", "cpp", "crystal",
-      "cs", "csharp", "css", "dart", "dotnet", "elisp", "elixir", "emacs",
-      "emacs-lisp", "erlang", "fsharp", "go", "graphql", "groovy", "haskell",
-      "hs", "html", "java", "javascript", "js", "json", "jsx", "kotlin", "kt",
-      "kts", "latex", "less", "lisp", "lua", "markdown", "markup", "mathml",
-      "md", "objc", "objectivec", "ocaml", "perl", "php", "powershell", "py",
-      "python", "rb", "reason", "rss", "ruby", "rust", "sass", "scala",
-      "scheme", "scss", "sh", "shell", "sql", "ssml", "svg", "swift", "tex",
-      "toml", "ts", "tsx", "typescript", "wasm", "webmanifest", "wgsl", "xml",
-      "yaml", "yml", "zig",
+      "cs", "csharp", "css", "dart", "diff", "docker", "dockerfile", "dotnet",
+      "elisp", "elixir", "emacs", "emacs-lisp", "erlang", "fsharp", "git",
+      "go", "graphql", "groovy", "haskell", "hs", "html", "http", "java",
+      "javascript", "js", "json", "jsx", "kotlin", "kt", "kts", "latex",
+      "less", "lisp", "lua", "markdown", "markup", "mathml", "md", "nginx",
+      "objc", "objectivec", "ocaml", "perl", "php", "powershell", "py",
+      "python", "rb", "reason", "regex", "rss", "ruby", "rust", "sass",
+      "scala", "scheme", "scss", "sh", "shell", "sql", "ssml", "svg", "swift",
+      "tex", "toml", "ts", "tsx", "typescript", "wasm", "webmanifest", "wgsl",
+      "xml", "yaml", "yml", "zig",
     ]
 
     nonisolated static func supports(language: String?) -> Bool {
@@ -110,6 +111,11 @@ struct CodeToken: Hashable, Sendable {
       }
 
       context.evaluateScript(script)
+      if let exception = context.exception {
+        // The grammars before the failure still work.
+        logger.error("Prism JavaScript bundle failed part-way: \(exception.toString() ?? "", privacy: .public)")
+        context.exception = nil
+      }
       return context
     }
 
