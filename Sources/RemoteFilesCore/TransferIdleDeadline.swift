@@ -1,39 +1,39 @@
 import Foundation
 
-/// Managed downloads may run for longer than a preview's total time budget, while still
-/// closing their dedicated SSH channel if the server stops supplying bytes.
-public protocol ManagedRemoteFileDownloading: Sendable {
-    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String,
-                             destination: URL, limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
-    /// Saved index roots and paths must remain exact canonical names. Adapters opt in
-    /// separately; supporting ordinary managed transfers does not satisfy this contract.
-    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String,
-                                     destination: URL, limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
-}
-
-public extension ManagedRemoteFileDownloading {
-    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String,
-                                     destination: URL, limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        throw RemoteFileError.unsupportedFile
-    }
-}
-
 /// Called once a managed transfer has opened the remote file, before any bytes are written:
 /// the remote file's version (nil when the server reports no size or modification time) and
 /// the byte offset the transfer continues from (zero for a fresh transfer).
-public typealias ManagedDownloadStartHandler = @Sendable (_ version: RemoteFileVersion?, _ offset: UInt64) async -> Void
+typealias ManagedDownloadStartHandler = @Sendable (_ version: RemoteFileVersion?, _ offset: UInt64) async -> Void
 
-/// Managed transfers that can continue a partial local file. A transfer continues from the
-/// destination's current length only while the remote file still has `resumeVersion`'s size
-/// and modification time and the bytes just before that offset still match; otherwise the
-/// destination is truncated and the transfer starts at byte zero.
-public protocol ResumableManagedDownloading: ManagedRemoteFileDownloading {
+/// Managed downloads may run for longer than a preview's total time budget, while still
+/// closing their dedicated SSH channel if the server stops supplying bytes.
+///
+/// They can continue a partial local file. A transfer continues from the destination's current
+/// length only while the remote file still has `resumeVersion`'s size and modification time and the
+/// bytes just before that offset still match; otherwise the destination is truncated and the
+/// transfer starts at byte zero.
+///
+/// Adjacent downloads given the same `batch` may share one channel while keeping their own idle
+/// deadlines, version checks and canonical snapshot boundaries.
+protocol ManagedRemoteFileDownloading: Sendable {
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
+    /// Saved index roots and paths must remain exact canonical names.
     func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                     resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                                      progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) async
+}
+
+extension ManagedRemoteFileDownloading {
+    /// One file on a channel of its own.
+    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
+                             resumeVersion: RemoteFileVersion? = nil, started: @escaping ManagedDownloadStartHandler = { _, _ in },
+                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try await downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination, limit: limit,
+                                      batch: nil, resumeVersion: resumeVersion, started: started, progress: progress)
+    }
 }
 
 /// Time a transfer spends queued for a channel it may not use yet, such as a folder save's file waiting while

@@ -399,12 +399,12 @@ public final class DownloadManager {
         }
         guard let context = contexts[item.id] else { return }
         let service = context.service
+        let managed = service as? any ManagedRemoteFileDownloading
         // A job without a resumable transport, or whose kept bytes vanished, starts from zero.
-        if item.partialVersion != nil, !(service is any ResumableManagedDownloading) || partialLength(item) == nil {
+        if item.partialVersion != nil, managed == nil || partialLength(item) == nil {
             do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id); publish(); return }
         }
-        let batched = service as? any BatchedManagedDownloading
-        let batch = batched.map { _ in previousBatch ?? SnapshotTransferBatch() }
+        let batch = managed.map { _ in previousBatch ?? SnapshotTransferBatch() }
         let resumeVersion = items[index].partialVersion
         activeID = item.id; items[index].state = .downloading
         worker = Task { [weak self, service] in
@@ -420,39 +420,21 @@ public final class DownloadManager {
                     await self?.recordStart(version: version, offset: offset, id: item.id)
                 }
                 let remote: RemoteEntry
-                if let batched, let batch {
+                if let managed {
                     if let root = item.canonicalRoot {
-                        remote = try await batched.downloadManagedSnapshotFile(profile: item.profile, path: item.path,
+                        remote = try await managed.downloadManagedSnapshotFile(profile: item.profile, path: item.path,
                             canonicalRoot: root, destination: target, limit: limit, batch: batch, resumeVersion: resumeVersion,
                             started: started, progress: progress)
                     } else {
-                        remote = try await batched.downloadManagedFile(profile: item.profile, path: item.path,
+                        remote = try await managed.downloadManagedFile(profile: item.profile, path: item.path,
                             allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, batch: batch,
-                            resumeVersion: resumeVersion, started: started, progress: progress)
-                    }
-                } else if let resumable = service as? any ResumableManagedDownloading {
-                    if let root = item.canonicalRoot {
-                        remote = try await resumable.downloadManagedSnapshotFile(profile: item.profile, path: item.path,
-                            canonicalRoot: root, destination: target, limit: limit, resumeVersion: resumeVersion,
-                            started: started, progress: progress)
-                    } else {
-                        remote = try await resumable.downloadManagedFile(profile: item.profile, path: item.path,
-                            allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit,
                             resumeVersion: resumeVersion, started: started, progress: progress)
                     }
                 } else if let root = item.canonicalRoot {
                     // A saved-index result stays within the index's exact canonical root,
                     // wherever that index was built.
-                    if let managed = service as? any ManagedRemoteFileDownloading {
-                        remote = try await managed.downloadManagedSnapshotFile(profile: item.profile, path: item.path,
-                            canonicalRoot: root, destination: target, limit: limit, progress: progress)
-                    } else {
-                        remote = try await service.downloadSnapshotFile(profile: item.profile, path: item.path,
-                            canonicalRoot: root, destination: target, limit: limit, progress: progress)
-                    }
-                } else if let managed = service as? any ManagedRemoteFileDownloading {
-                    remote = try await managed.downloadManagedFile(profile: item.profile, path: item.path,
-                        allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, progress: progress)
+                    remote = try await service.downloadSnapshotFile(profile: item.profile, path: item.path,
+                        canonicalRoot: root, destination: target, limit: limit, progress: progress)
                 } else {
                     remote = try await service.downloadFile(profile: item.profile, path: item.path,
                         allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, progress: progress)
@@ -524,7 +506,7 @@ public final class DownloadManager {
                 }
             }
             self.updateStatus()
-            if let batch { await batched?.endSnapshotBatch(batch) }
+            if let batch { await managed?.endSnapshotBatch(batch) }
             // Only the finished route is ours to close on a multi-host transport.
             if self.isForeground, !self.stopped, let closer = service as? any HostSessionClosing {
                 await closer.closeSession(of: item.profile.id)

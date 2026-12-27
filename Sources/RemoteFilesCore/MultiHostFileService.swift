@@ -14,7 +14,7 @@ public protocol HostSessionClosing: Sendable {
 /// request never waits on another's actor. Requests are routed by the connection's identifier, so an edited
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
-    ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, BatchedManagedDownloading, HostKeyAttesting,
+    ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, ManagedRemoteFileDownloading, HostKeyAttesting,
     SnapshotBatchDownloading, BatchedUploading, BatchedStreaming, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
     @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
@@ -139,41 +139,19 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
         try await host(profile).downloadSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot,
                                                      destination: destination, limit: limit, progress: progress)
     }
-    public func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                                    progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await host(profile).downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination,
-                                                    limit: limit, progress: progress)
-    }
-    public func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,
-                                            limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await host(profile).downloadManagedSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot,
-                                                            destination: destination, limit: limit, progress: progress)
-    }
-    public func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                                    resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                                    progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await host(profile).downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination,
-                                                    limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
-    }
-    public func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                            resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                                            progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await host(profile).downloadManagedSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot, destination: destination,
-                                                            limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
-    }
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         let service = host(profile)
-        lock.withLock { batches[ObjectIdentifier(batch)] = service }
+        if let batch { lock.withLock { batches[ObjectIdentifier(batch)] = service } }
         return try await service.downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination,
                                                     limit: limit, batch: batch, resumeVersion: resumeVersion, started: started, progress: progress)
     }
     func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                     batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                                      progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         let service = host(profile)
-        lock.withLock { batches[ObjectIdentifier(batch)] = service }
+        if let batch { lock.withLock { batches[ObjectIdentifier(batch)] = service } }
         return try await service.downloadManagedSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot, destination: destination,
                                                             limit: limit, batch: batch, resumeVersion: resumeVersion, started: started, progress: progress)
     }

@@ -220,7 +220,7 @@ public actor RemoteOriginalExporter {
         try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: temporaryDirectory.path)
         #endif
         let file = temporaryDirectory.appendingPathComponent(entry.exportFilename ?? entry.name, isDirectory: false)
-        let managed = idleTimeout ? service as? any ResumableManagedDownloading : nil
+        let managed = idleTimeout ? service as? any ManagedRemoteFileDownloading : nil
         let remote: RemoteEntry
         if let root = entry.canonicalRoot {
             // An index may be built outside the connection's starting folder. Its
@@ -234,14 +234,14 @@ public actor RemoteOriginalExporter {
             // This also verifies that entry.path is still the exact canonical path.
             remote = if let managed {
                 try await managed.downloadManagedSnapshotFile(profile: profile, path: entry.path, canonicalRoot: root,
-                    destination: file, limit: fileLimit, resumeVersion: nil, started: { _, _ in }, progress: progress)
+                    destination: file, limit: fileLimit, batch: nil, resumeVersion: nil, started: { _, _ in }, progress: progress)
             } else {
                 try await service.downloadSnapshotFile(profile: profile, path: entry.path, canonicalRoot: root,
                     destination: file, limit: fileLimit, progress: progress)
             }
         } else if let managed {
             remote = try await managed.downloadManagedFile(profile: profile, path: entry.path, allowedRoot: allowedRoot,
-                destination: file, limit: fileLimit, resumeVersion: nil, started: { _, _ in }, progress: progress)
+                destination: file, limit: fileLimit, progress: progress)
         } else {
             remote = try await service.downloadFile(profile: profile, path: entry.path, allowedRoot: allowedRoot,
                 destination: file, limit: fileLimit, progress: progress)

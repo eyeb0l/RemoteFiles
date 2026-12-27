@@ -219,19 +219,6 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertThrowsError(try DownloadManager(directory: directory), "What was always refused still is")
     }
 
-    func testManagedAdapterWithoutCanonicalOptInFailsClosed() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let base = IndexedDownloadFixture()
-        let manager = try DownloadManager(service: OrdinaryManagedDownloadFixture(base: base), directory: directory)
-        let id = try manager.enqueue(profile: profile, entry: .init(name: "report.bin", path: "/safe/index/report.bin", kind: .file, canonicalRoot: "/safe/index"))
-        try await wait { manager.activeID == nil }
-        XCTAssertEqual(manager.items.first?.state, .failed)
-        XCTAssertThrowsError(try manager.completedURL(id))
-        let ordinary = await base.ordinaryRequests, roots = await base.snapshotRoots
-        XCTAssertEqual(ordinary, 0)
-        XCTAssertTrue(roots.isEmpty, "An unsupported managed contract must not silently select a different transport contract")
-    }
-
     /// A user-chosen saved-index result outside the starting folder downloads, bounded by its
     /// index's own canonical root and never through an ordinary redirect-following download.
     func testIndexedDownloadsOutsideTheStartingFolderUseTheirIndexBoundary() async throws {
@@ -891,14 +878,14 @@ final class DownloadManagerTests: XCTestCase {
     }
 }
 
-private actor FinishRaceDownloadFixture: RemoteFileService, ResumableManagedDownloading {
+private actor FinishRaceDownloadFixture: RemoteFileService, ManagedRemoteFileDownloading {
     let content: Data
     private(set) var atReturn = false
     private var release: CheckedContinuation<Void, Never>?
     init(content: Data) { self.content = content }
     func finishReturn() { release?.resume(); release = nil }
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         let version = RemoteFileVersion(size: UInt64(content.count), modifiedAt: Date(timeIntervalSince1970: 1_700_000_000))
         await started(version, 0)
@@ -908,16 +895,12 @@ private actor FinishRaceDownloadFixture: RemoteFileService, ResumableManagedDown
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(content.count))
     }
     func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                     resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                                      progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try await downloadManagedFile(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination,
-                                      limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
+                                      limit: limit, batch: batch, resumeVersion: resumeVersion, started: started, progress: progress)
     }
-    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
-                             limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination,
-                                      limit: limit, resumeVersion: nil, started: { _, _ in }, progress: progress)
-    }
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) {}
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
@@ -1025,44 +1008,12 @@ private actor IndexedDownloadFixture: RemoteFileService {
     func disconnect() {}
 }
 
-/// Implements ordinary managed downloads and ordinary snapshots, but intentionally
-/// does not opt into the managed snapshot requirement's fail-closed default.
-private struct OrdinaryManagedDownloadFixture: RemoteFileService, ManagedRemoteFileDownloading {
-    let base: IndexedDownloadFixture
-    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
-                             limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await base.downloadFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination, limit: limit)
-    }
-    func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,
-                              limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await base.downloadSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot, destination: destination, limit: limit, progress: progress)
-    }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { try await base.resolveEntry(profile: profile, path: path) }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func disconnect() async { await base.disconnect() }
-}
-
 /// Continues a destination only when it holds a prefix of the same version, as the SFTP transport does.
-private actor ResumableDownloadFixture: RemoteFileService, BatchedManagedDownloading, RemoteFileSessionClosing, HostSessionClosing {
+private actor ResumableDownloadFixture: RemoteFileService, ManagedRemoteFileDownloading, RemoteFileSessionClosing, HostSessionClosing {
     private(set) var batches: [SnapshotTransferBatch] = []
     private(set) var events: [String] = []
     private var hold: Int?
     func holdNext(after bytes: Int) { hold = bytes }
-    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        batches.append(batch); events.append("file")
-        return try await downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination,
-                                             limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
-    }
-    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                     batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        batches.append(batch); events.append("snapshot")
-        return try await downloadManagedSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot, destination: destination,
-                                                     limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
-    }
     func endSnapshotBatch(_ batch: SnapshotTransferBatch) { events.append("end") }
     func closeSession(of connectionID: UUID) { events.append(connectionID.uuidString) }
     private var content: Data
@@ -1075,8 +1026,21 @@ private actor ResumableDownloadFixture: RemoteFileService, BatchedManagedDownloa
     func failNext(after bytes: Int, with error: Error = RemoteFileError.timedOut) { failure = (bytes, error) }
     func replace(content: Data, modifiedAt: Date) { self.content = content; self.modifiedAt = modifiedAt }
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        if let batch { batches.append(batch) }
+        events.append("file")
+        return try await download(path: path, destination: destination, limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
+    }
+    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
+                                     batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        if let batch { batches.append(batch) }
+        events.append("snapshot")
+        return try await download(path: path, destination: destination, limit: limit, resumeVersion: resumeVersion, started: started, progress: progress)
+    }
+    private func download(path: String, destination: URL, limit: Int, resumeVersion: RemoteFileVersion?,
+                          started: ManagedDownloadStartHandler, progress: DownloadProgressHandler) async throws -> RemoteEntry {
         resumeVersions.append(resumeVersion)
         guard content.count <= limit else { throw RemoteFileError.tooLarge(limit) }
         var start = 0
@@ -1098,17 +1062,6 @@ private actor ResumableDownloadFixture: RemoteFileService, BatchedManagedDownloa
         try handle.write(contentsOf: content.subdata(in: start..<end))
         if let failure { self.failure = nil; throw failure.error }
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(content.count))
-    }
-    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                     resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await downloadManagedFile(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination, limit: limit,
-                                      resumeVersion: resumeVersion, started: started, progress: progress)
-    }
-    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
-                             limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await downloadManagedFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination, limit: limit,
-                                      resumeVersion: nil, started: { _, _ in }, progress: progress)
     }
     func closeSessionPreservingUnlockedIdentities() {}
     func disconnect() {}
