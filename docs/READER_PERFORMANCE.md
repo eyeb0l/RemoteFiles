@@ -309,7 +309,7 @@ remain to be checked on hardware.
 
 ### Follow-up: scrolling a document laid out at once (7 December 2026)
 
-**What was wrong.** `PREVIEW_STATUS.md` (110 KB, 485 lines, a table and a code block) is below both
+**What was wrong.** `PREVIEW_STATUS.md` (110 KB, 485 lines, a table and a code block; now only in Git, at `9ad353c`) is below both
 division thresholds and not eligible for the native prose renderer, so it is laid out at once with
 SwiftUI's text. Scrolling it stuttered in a way that read as flicker. Flung in the hosted reader on the
 iPhone 18 Pro simulator (iOS 27.2), Release build with testability, half the frames were late, and a

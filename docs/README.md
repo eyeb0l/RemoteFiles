@@ -27,7 +27,7 @@ For a closer look at specific behavior, see [rich Markdown](MARKDOWN_RENDERING.m
 - [Build and test](DEVELOPMENT.md): Xcode, signing, fixtures and local commands. Run shell examples from the repository root.
 - [Working on the shared Mac and reviewing merge-gate changes](../AGENTS.md).
 - [CI policy](CI.md): which lanes run, timing and how to reproduce them.
-- [CI history](CI_HISTORY.md): dated investigations of past CI failures and timing baselines.
+- [CI history](CI_HISTORY.md): known CI failures by symptom, with causes, fixes and how to reproduce them.
 - [Automated acceptance](AUTOMATED_ACCEPTANCE.md): runner usage, required results, allowed skips and evidence.
 - [Device lab](DEVICE_LAB.md): build, install and test on a paired iPhone or iPad with a fixture server, network faults and evidence, and what still needs a person.
 - [Manual acceptance](MANUAL_ACCEPTANCE.md) and [real-server acceptance](REAL_SERVER_ACCEPTANCE.md): device and network checks that automated tests do not replace, and which have passed.
@@ -36,7 +36,8 @@ For a closer look at specific behavior, see [rich Markdown](MARKDOWN_RENDERING.m
 
 ## Understand decisions and history
 
-- [Project status](../PREVIEW_STATUS.md) records dated build and acceptance results; [roadmap](../ROADMAP.md) describes deferred work.
+- [Roadmap](../ROADMAP.md): work not done yet.
+- [Security](SECURITY.md): what the app is meant to guarantee, its known limits and how to report a vulnerability.
 - [SSH transport](SSH_TRANSPORT.md): channels, deadlines, listings and reads.
 - [Performance](PERFORMANCE.md): what limits each operation, measured results and how to benchmark a change.
 - [Reader performance](READER_PERFORMANCE.md) describes measured changes in rendering and layout.
