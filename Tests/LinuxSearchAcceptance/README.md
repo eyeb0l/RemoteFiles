@@ -111,6 +111,13 @@ qemu-system-aarch64 -M virt -accel hvf -cpu host -smp 4 -m 2048 \
 Then start the fixture daemon on 22401 inside the guest as above; no tunnel is needed. A second
 drive with `throttling.iops-total=150` models a slow disk for cold-cache timings.
 
+## Recorded validation: 2026-12-27
+
+An unreadable folder no longer turns the helper off for the rest of the connection. The eight tests of
+`LinuxServerSearchAcceptanceTests` passed with no failures or skips on a disposable guest: Ubuntu 24.04, Linux
+`6.8.0-155-generic`, OpenSSH `9.6p1`, Python `3.12.3`. With the adapter as it was before, only the new test
+failed. The channel-limit class was not run; the change does not touch how channels are opened.
+
 ## Recorded validation: 2026-11-14
 
 After the helper's request moved from its command line to its standard input: the seven tests of
