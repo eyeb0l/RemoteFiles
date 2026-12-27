@@ -140,7 +140,7 @@ Each Mac job runs one `scripts/test-acceptance.py --lane` against its dedicated
 checkout, with a fresh evidence directory and shared build caches. The core, UI and
 VoiceOver lanes record source identity and toolchain/device inventory while their
 disposable simulator is still shut down, run `build-for-testing` for
-`generic/platform=iOS Simulator`, boot the device only after the build succeeds,
+`generic/platform=iOS Simulator`, compiling only for the Mac's own architecture, boot the device only after the build succeeds,
 allowing its first boot ten minutes,
 wait up to eight minutes for the 1-minute load average to fall below 40 per logical
 CPU, then run the same products with `test-without-building`. The wait costs almost no

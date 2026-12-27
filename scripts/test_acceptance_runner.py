@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+import platform
 import tempfile
 import time
 import unittest
@@ -493,6 +494,14 @@ class LaneSelectionTests(unittest.TestCase):
         self.assertIn("OverflowViewportTests/testLargeFastJumpKeepsVisibleProseAnchorAndSourceReturnRestoresSameCharacter", expected)
         self.assertIn("IdentityTests/testDeviceKeychainPersistenceAndAccessibility", expected)
         self.assertFalse(any(name.startswith(("RealServerUITests/", "RemoteFilesUITests/")) for name in expected))
+
+    def test_simulator_builds_compile_only_for_this_macs_architecture(self):
+        """The destination has no architecture of its own, so Xcode would build arm64 and x86_64."""
+        for lane in acceptance.STAGED_LANES:
+            with self.subTest(lane=lane):
+                build = self.run_lane(lane).commands[0][1]
+                self.assertIn("generic/platform=iOS Simulator", build)
+                self.assertEqual([word for word in build if str(word).startswith("ARCHS=")], ["ARCHS=" + platform.machine()])
 
     def check_failed_build_never_boots_or_runs_cached_tests(self, lane):
         class FailedBuild:

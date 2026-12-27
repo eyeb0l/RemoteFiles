@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -598,7 +599,9 @@ def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_s
             # Compilation must not consume the journeys' execution deadline.
             # CI keeps the disposable device shut down until these products exist.
             build = run.command(lane + "-build", simulator_base + ["-configuration", "Debug",
-                "-destination", "generic/platform=iOS Simulator", "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-"] + selection + ["build-for-testing"])
+                "-destination", "generic/platform=iOS Simulator",
+                # A generic destination ignores ONLY_ACTIVE_ARCH and would compile everything again for Intel.
+                "ARCHS=" + platform.machine(), "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-"] + selection + ["build-for-testing"])
             if build["status"] != "passed":
                 continue  # Never execute stale cached binaries after a failed build.
             if boot_simulator:
