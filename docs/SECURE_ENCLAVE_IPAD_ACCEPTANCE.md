@@ -5,10 +5,10 @@ and a disposable OpenSSH fixture on a private network reachable from the iPad. R
 iPadOS build, source commit and test time. The 1 December 2026 results cover the Mac mini and iPhone
 17 Pro. This procedure records a separate iPad result. [Previous results](KEY_SUPPORT.md#secure-enclave-keys)
 
-RemoteFiles shares saved profiles, public-key metadata and host trust between windows. Each window has
-its own `IdentityStore`, which caches confirmation for the foreground session of that window. Losing
-focus alone does not clear it. Backgrounding or disconnecting the window's last server clears it.
-Disconnecting one of several servers keeps the key unlocked if another connection still uses it.
+RemoteFiles shares saved profiles, public-key metadata, host trust and confirmed keys between windows
+([details](KEY_SUPPORT.md#secret-lifecycle)). A confirmation in one window serves the others.
+Losing focus alone does not clear it. Disconnecting a server or backgrounding a window clears it unless
+another connection in a foreground window still uses the key; backgrounding the last window always does.
 The transport asks for confirmation before opening the SSH socket.
 
 ## Build the isolated app and test host
@@ -173,9 +173,9 @@ prompt alongside the step.
 | Check | Physical action | Expected evidence |
 | --- | --- | --- |
 | First use and reuse | In window A open **Enclave 1**, confirm with Face ID and open `probe.txt`. Refresh or reopen the file, then open **Enclave 2** while A stays foreground and the first connection remains open. | One key-use prompt before the first socket opens, no additional prompt when signing or using the second profile. `sshd` accepts the same Confirmed fingerprint on two distinct connections. |
-| Two windows | In B, open **Enclave 1**, then alternate focus and use both visible windows. | B sees the same profiles, key and host trust. Its first use asks once and earns its own SSH acceptance. A needs no new confirmation merely on losing focus. |
-| Disconnect one window | In A, use **Disconnect All** from the connection row's context menu (or **Disconnect** if only one server is connected). In B, open **Enclave 2** for the first time. Then reopen **Enclave 1** in A. | A's connections close and its next use asks once. B can make a fresh handshake with Confirmed without a prompt, proving A's disconnect did not clear B's cached confirmation. |
-| Background A only | Minimise A with the system window controls while B stays visible. In B, disconnect only **Enclave 2** with **Enclave 1** still connected, then reopen **Enclave 2**. Restore A and let its visible route reconnect, or reopen it if needed. | A's SSH connection closes while B's Enclave 1 remains open. B's fresh Enclave 2 handshake needs no prompt. A requires a fresh confirmation after restoring. If the window arrangement sent both scenes to the background, record this row as inconclusive and repeat with B visibly foreground. |
+| Two windows | In B, open **Enclave 1**, then alternate focus and use both visible windows. | B sees the same profiles, key and host trust. Its first use needs no prompt, because A's confirmation still stands, and earns its own SSH acceptance. A needs no new confirmation merely on losing focus. |
+| Disconnect one window | In A, use **Disconnect All** from the connection row's context menu (or **Disconnect** if only one server is connected). In B, open **Enclave 2** for the first time. Then reopen **Enclave 1** in A. | A's connections close. Neither B's fresh handshake with Confirmed nor A's next use asks, because B's **Enclave 1** still uses the key. |
+| Background A only | Minimise A with the system window controls while B stays visible. In B, disconnect only **Enclave 2** with **Enclave 1** still connected, then reopen **Enclave 2**. Restore A and let its visible route reconnect, or reopen it if needed. | A's SSH connection closes while B's Enclave 1 remains open. Neither B's fresh Enclave 2 handshake nor A's reconnection after restoring needs a prompt, because B's Enclave 1 still uses the key. If the window arrangement sent both scenes to the background, record this row as inconclusive and repeat with B visibly foreground. |
 | Whole-app background and device lock | In B, disconnect its Confirmed sessions and open **Enclave Quiet**. Leave A on **Enclave 1**. Go to the Home Screen or another app so neither lab window is visible. After observing closure, return and visit each window. Lock and unlock the iPad, then visit each window again. | Old browsing connections close, with no new authentication while both scenes are backgrounded. A asks once on the next use after each transition; B reconnects with Quiet without a key-use prompt once the iPad is unlocked. Allow the visible route to retry before manually reopening it. |
 | Cancel and recover | Disconnect A fully. Before opening **Enclave 1**, keep your face away from the TrueDepth camera so Face ID cannot complete automatically. Cancel the key-use prompt. After the app reports that confirmation was declined, retry and approve. If iPadOS offers device-passcode fallback, repeat after disconnect using it. | Cancellation yields no socket or accepted public key and leaves the refusal visible until you retry. **Try Again** opens a fresh prompt, then the Confirmed fingerprint is accepted and the file opens. Record passcode fallback separately if tried. |
 | Background during confirmation | With B idle at the library, fully disconnect A and start a fresh Confirmed connection with your face away from the camera. Go Home while the confirmation is outstanding. Return and allow a fresh prompt or explicitly retry. | The pending attempt never authenticates. The resumed attempt needs fresh confirmation and succeeds only after you approve it. If iPadOS prevents leaving while the prompt is outstanding, record this case as untested. |
@@ -201,6 +201,8 @@ rm -f "$fixture_dir/host"
 ```
 
 ## 2 December 2026 hardware result
+
+This run and the next predate the shared key store, so each window asked for itself.
 
 The signed lab app used source revision `965072d8` on an iPad Pro 11-inch (M5), iPadOS 27.2.1
 (`24B156`). The hosted Secure Enclave test passed, with one passed test and zero failures or skips.
