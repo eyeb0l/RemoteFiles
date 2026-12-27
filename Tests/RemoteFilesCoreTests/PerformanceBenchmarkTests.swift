@@ -142,6 +142,31 @@ final class PerformanceBenchmarkTests: XCTestCase {
         recorder.flush()
     }
 
+    /// The Downloads queue saving `q<size>-0.bin` and on, `size` MiB each, over one new connection.
+    @MainActor private func measureQueue(size: Int, files: Int, root: String, profile: ConnectionProfile,
+                                         transport: SFTPRemoteFileService, directory: URL, recorder: BenchmarkRecorder) async throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let manager = try DownloadManager(directory: directory)
+        let started = ContinuousClock.now
+        let ids = try (0..<files).map { index in
+            try manager.enqueue(profile: profile, entry: RemoteEntry(name: "q\(size)-\(index).bin", path: root + "/q\(size)-\(index).bin", kind: .file),
+                                service: transport)
+        }
+        var first: Double?
+        try await waitUntil("The queue did not finish", within: .seconds(240), every: .milliseconds(4)) {
+            if first == nil, manager.items.first(where: { $0.id == ids[0] })?.state == .completed { first = started.elapsedMilliseconds }
+            return manager.activeID == nil
+        }
+        let total = started.elapsedMilliseconds
+        for id in ids { XCTAssertEqual(manager.items.first { $0.id == id }?.state, .completed) }
+        let metrics = await transport.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        // The first file pays for the connection and the server's TCP opening up, so it's kept apart.
+        recorder.add("queue.\(size)MiB.first", value: try XCTUnwrap(first))
+        recorder.add("queue.\(size)MiB.laterEach", value: (total - (first ?? 0)) / Double(files - 1))
+        recorder.add("queue.\(size)MiB.lastPeakWindow", value: Double(metrics.lastTransferPeakWindow), unit: "reads")
+    }
+
     // MARK: - The real transport against OpenSSH
 
     func testTransport() async throws {
@@ -350,6 +375,17 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 }
             }
             await warm.setTransferWindow(floor: low, limit: high)
+        }
+        // By name: queued downloads one after another. It needs files the script's tree doesn't have.
+        if measuring, environment["REMOTEFILES_BENCHMARK_ONLY"]?.contains("queue") == true {
+            for _ in 0..<runs {
+                for (size, files) in [(8, 5), (16, 5), (32, 3)] {
+                    let transport = SFTPRemoteFileService(identityStore: identity, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
+                    try await measureQueue(size: size, files: files, root: root, profile: profile, transport: transport,
+                                           directory: folder.appendingPathComponent(UUID().uuidString), recorder: recorder)
+                    await transport.disconnect()
+                }
+            }
         }
         // By name: live content searches over SFTP against a saved index of the same tree, whose listings all come
         // before its reads, so its reads overlap across folders. `tree` holds empty files; `texts` holds text, about

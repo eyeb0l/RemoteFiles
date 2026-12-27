@@ -667,6 +667,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let reportInterval = progressInterval, windowFloor = transferWindowFloor
         // Files that overlap keep the starting window, so together they hold no more in flight than one growing transfer.
         let windowLimit = overlapped ? transferWindowFloor : transferWindowLimit
+        // Only the download queue passes a batch with a managed transfer. Its files follow one another without a
+        // pause, so one starts where the last left off instead of climbing again from the floor.
+        let queue = managed ? batch : nil
+        let windowStart = queue?.session === session ? min(windowLimit, max(windowFloor, queue?.settledWindow ?? windowFloor)) : windowFloor
         let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (RemoteEntry, Int, WindowSample) = { sftp, activity in
             batch?.fileStarted()
             defer { batch?.fileEnded() }
@@ -724,8 +728,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 await progress(.init(receivedBytes: UInt64(start), totalBytes: attributes.size))
                 var lastReport: ContinuousClock.Instant?
                 var window = WindowSample()
-                _ = try await BoundedPreviewReader.stream(initialSize: attributes.size, limit: limit, startOffset: start, window: windowFloor,
-                                                          windowLimit: windowLimit, observe: { window.add(window: $0, inFlight: $1) }, readChunk: { offset, amount in
+                window.settled = try await BoundedPreviewReader.stream(initialSize: attributes.size, limit: limit, startOffset: start,
+                                                                       window: windowStart, windowLimit: windowLimit, windowFloor: windowFloor,
+                                                                       observe: { window.add(window: $0, inFlight: $1) }, readChunk: { offset, amount in
                     batch?.requested(Int(amount))
                     defer { batch?.answered(Int(amount)) }
                     let bytes = try await file.read(from: offset, length: amount)
@@ -741,7 +746,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                         lastReport = now
                         await progress(.init(receivedBytes: UInt64(count), totalBytes: attributes.size))
                     }
-                }
+                }.settledWindow
                 try await file.close()
                 try Task.checkCancellation()
                 await progress(.init(receivedBytes: UInt64(count), totalBytes: UInt64(count), isComplete: true))
@@ -759,6 +764,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
         measurements.fileOperations += 1; measurements.bytesReceived += result.1
         measurements.lastTransferPeakWindow = result.2.peak; measurements.lastTransferMeanInFlight = result.2.meanInFlight
+        measurements.lastTransferStartWindow = windowStart
+        // A channel borrowed from browsing goes back to it between files, so the next one starts at the floor there.
+        if let queue, queue.session === session, queue.loan == nil, let settled = result.2.settled { queue.settledWindow = settled }
         return (result.0, session.hostKeys)
     }
 
@@ -2473,7 +2481,9 @@ public struct TransportMetrics: Sendable {
     public fileprivate(set) var lastConnectionSeconds: TimeInterval = 0
     public fileprivate(set) var lastDirectorySeconds: TimeInterval = 0
     public fileprivate(set) var lastReadSeconds: TimeInterval = 0
-    /// The largest read window the last download reached, and the reads it had in flight on average when one returned.
+    /// The read window the last download began with, the largest it reached, and the reads it had in flight on
+    /// average when one returned.
+    public fileprivate(set) var lastTransferStartWindow = 0
     public fileprivate(set) var lastTransferPeakWindow = 0
     public fileprivate(set) var lastTransferMeanInFlight: Double = 0
     /// The most files, and bytes of reads, the last snapshot batch had in flight at once.
@@ -2530,6 +2540,8 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     /// Browsing's slot, when this batch's channel borrowed it, and the files using or waiting for the channel.
     fileprivate var loan: ForegroundLoan?
     fileprivate var users = 0
+    /// The read window the download queue's last file settled at on `session`, for its next file to start at.
+    var settledWindow: Int?
     private let lock = NSLock()
     private var files = 0, bytes = 0, mostFiles = 0, mostBytes = 0
     init(sharesChannel: Bool = true) { self.sharesChannel = sharesChannel }
@@ -2546,7 +2558,7 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     fileprivate func retire() {
         Self.close(control, opening: opening)
         openingID = UUID()
-        session = nil; opening = nil; control = SFTPChannelControl(); loan = nil
+        session = nil; opening = nil; control = SFTPChannelControl(); loan = nil; settledWindow = nil
     }
     private static func close(_ control: SFTPChannelControl, opening: Task<SFTPClient, Error>?) {
         control.close()
@@ -2556,6 +2568,7 @@ final class SnapshotTransferBatch: @unchecked Sendable {
 }
 
 private struct WindowSample {
+    var settled: Int?
     private(set) var peak = 0
     private var inFlightTotal = 0, samples = 0
     var meanInFlight: Double { samples == 0 ? 0 : Double(inFlightTotal) / Double(samples) }
@@ -2849,8 +2862,13 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
 /// much again so that a faster link shows itself. The shortest latency seen stands for the round trip
 /// itself, so requests queueing at a slow link don't count: the window settles at a little over the
 /// link's capacity, and browsing over the same connection doesn't wait behind a long queue.
+///
+/// A transfer may start above its floor. Its window then shrinks as far as the floor if the link carries less
+/// than it did.
 struct TransferPacing {
     private(set) var window: Int
+    /// Whether the window is what the connection was last seen to carry, and not only where it started.
+    private(set) var isJudged = false
     private let floor: Int, limit: Int
     private var chunkSize: Int
     mutating func updateChunkSize(_ size: Int) { chunkSize = max(1, size) }
@@ -2858,8 +2876,8 @@ struct TransferPacing {
     private var intervalStart: ContinuousClock.Instant?
     private var intervalBytes = 0
 
-    init(window: Int, limit: Int, chunkSize: Int) {
-        self.window = window; floor = window; self.limit = max(window, limit); self.chunkSize = chunkSize
+    init(window: Int, limit: Int, chunkSize: Int, floor: Int? = nil) {
+        self.window = window; self.floor = min(window, floor ?? window); self.limit = max(window, limit); self.chunkSize = chunkSize
     }
 
     mutating func received(bytes: Int, latency: Duration, at now: ContinuousClock.Instant) {
@@ -2873,6 +2891,7 @@ struct TransferPacing {
         let deliveredInRoundTrip = Double(intervalBytes) * (shortest / elapsed)
         let wanted = (deliveredInRoundTrip * 1.5 / Double(chunkSize)).rounded(.up)
         window = max(floor, min(limit, wanted >= Double(limit) ? limit : Int(wanted)))
+        isJudged = true
         intervalStart = now; intervalBytes = 0
     }
 }
@@ -2901,17 +2920,22 @@ enum BoundedPreviewReader {
     ///
     /// A known size shapes the requests: they end exactly where the file should, with one probe just
     /// past it, so reading a small file takes one round trip. Growth past the size carries on as without one.
-    /// With `windowLimit`, `window` grows towards it for as long as the connection delivers more.
+    /// With `windowLimit`, `window` grows towards it for as long as the connection delivers more, and with a
+    /// `windowFloor` below `window` it also shrinks towards that. `settledWindow` is the window when the last new
+    /// range went out with a whole window in flight, if the connection had been judged by then. The final window
+    /// says nothing: the end of a file always shrinks it, because fewer reads are left to ask for.
     static func stream(initialSize: UInt64?, limit: Int, startOffset: Int = 0, chunkSize: Int = 64 * 1024, window: Int = 8, windowLimit: Int? = nil,
+                       windowFloor: Int? = nil,
                        observe: (_ window: Int, _ inFlight: Int) -> Void = { _, _ in },
                        readChunk: @escaping @Sendable (UInt64, UInt32) async throws -> ByteBuffer,
-                       consume: (ByteBuffer) async throws -> Void) async throws -> (bytes: Int, requests: Int) {
+                       consume: (ByteBuffer) async throws -> Void) async throws -> (bytes: Int, requests: Int, settledWindow: Int?) {
         guard limit >= 0, limit < Int.max else { throw RemoteFileError.tooLarge(max(0, limit)) }
         guard startOffset >= 0, startOffset <= limit else { throw RemoteFileError.tooLarge(limit) }
         if let size = initialSize, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
         struct Request { let offset: Int; let amount: Int; let fillsShortRead: Int? }
         let clock = ContinuousClock()
-        var pacing = TransferPacing(window: max(1, window), limit: windowLimit ?? max(1, window), chunkSize: max(1, chunkSize))
+        var pacing = TransferPacing(window: max(1, window), limit: windowLimit ?? max(1, window), chunkSize: max(1, chunkSize), floor: windowFloor)
+        var settledWindow: Int?
         return try await withThrowingTaskGroup(of: (Int, ByteBuffer).self) { group in
             var issued: [Int: Request] = [:]
             var order: [Int] = []       // Unconsumed request IDs by ascending offset.
@@ -2944,6 +2968,7 @@ enum BoundedPreviewReader {
                     if let expectedEnd, nextOffset < expectedEnd { amount = min(amount, expectedEnd - nextOffset) }
                     send(register(Request(offset: nextOffset, amount: amount, fillsShortRead: nil), at: order.endIndex))
                     nextOffset += amount
+                    if pacing.isJudged, inFlight >= pacing.window { settledWindow = pacing.window }
                 }
                 // Every byte through the probe was requested and accepted: only growth gets here.
                 guard let (id, buffer) = try await group.next() else { throw RemoteFileError.tooLarge(limit) }
@@ -2981,7 +3006,7 @@ enum BoundedPreviewReader {
                     let request = issued.removeValue(forKey: head)!
                     if buffer.readableBytes == 0 {
                         group.cancelAll()
-                        return (consumed, sent)
+                        return (consumed, sent, settledWindow)
                     }
                     guard buffer.readableBytes <= request.amount, buffer.readableBytes <= limit - consumed else {
                         throw RemoteFileError.tooLarge(limit)

@@ -168,6 +168,23 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually exercise channel refusal")
     }
 
+    /// Where browsing has lent its only channel, the queue's files each start at the usual window.
+    func testABorrowedChannelKeepsNoReadWindow() async throws {
+        let server = try await limitedServer(sessions: 1)
+        let bytes = Data(repeating: 7, count: 8 << 20), path = server.fixture.files + "/borrowed.bin"
+        try bytes.write(to: URL(fileURLWithPath: path))
+        _ = try await server.service.listDirectory(profile: server.profile, path: server.fixture.files)
+        let queue = SnapshotTransferBatch(), destination = URL(fileURLWithPath: server.directory + "/borrowed-copy")
+        _ = try await server.service.downloadManagedFile(profile: server.profile, path: path, allowedRoot: server.fixture.files,
+                                                         destination: destination, limit: 1 << 30, batch: queue, resumeVersion: nil,
+                                                         started: { _, _ in }, progress: { _ in })
+        let loans = await server.service.metrics().foregroundLoans
+        XCTAssertEqual(loans, 1)
+        XCTAssertNil(queue.settledWindow)
+        XCTAssertEqual(try Data(contentsOf: destination), bytes)
+        await server.service.endSnapshotBatch(queue)
+    }
+
     /// Cancelling a save that borrowed browsing's only channel publishes nothing, returns the slot, and
     /// leaves the connection browsing.
     func testOneChannelServerCancelledSaveReturnsTheChannel() async throws {
@@ -1115,6 +1132,46 @@ final class SFTPIntegrationTests: XCTestCase {
         _ = try await service.listDirectory(profile: profile, path: tree)
         let later = await service.metrics()
         XCTAssertEqual(later.connections, 2, "A new request after the queue drains must start a fresh connection")
+    }
+
+    /// A queued file starts at the read window the one before it settled at, on the same connection only.
+    /// Other transfers neither start there nor change it.
+    func testAQueuedDownloadStartsAtTheWindowTheLastOneSettledAt() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Queued window")
+        let root = try await service.resolveEntry(profile: profile, path: fixture.files).path
+        let path = root + "/window-" + UUID().uuidString, bytes = Data(repeating: 3, count: 8 << 20)
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(atPath: path); try? FileManager.default.removeItem(at: destination) }
+        try bytes.write(to: URL(fileURLWithPath: path))
+        func managed(_ batch: SnapshotTransferBatch?) async throws -> Int {
+            _ = try await service.downloadManagedFile(profile: profile, path: path, allowedRoot: root, destination: destination, limit: 1 << 30,
+                                                      batch: batch, resumeVersion: nil, started: { _, _ in }, progress: { _ in })
+            XCTAssertEqual(try Data(contentsOf: destination), bytes)
+            return await service.metrics().lastTransferStartWindow
+        }
+        let queue = SnapshotTransferBatch(), floor = SFTPRemoteFileService.transferReadWindow
+        let first = try await managed(queue)
+        XCTAssertEqual(first, floor)
+        let settled = try XCTUnwrap(queue.settledWindow, "128 reads are enough to judge the connection")
+        XCTAssertTrue((floor...SFTPRemoteFileService.transferReadWindowLimit).contains(settled), "\(settled)")
+        // A loopback connection settles near the floor, so stand in for a distant one.
+        queue.settledWindow = 40
+        let second = try await managed(queue)
+        XCTAssertEqual(second, 40)
+        // Save Original has no queue behind it, and an offline folder's files aren't the queue's.
+        let alone = try await managed(nil)
+        XCTAssertEqual(alone, floor)
+        let folder = SnapshotTransferBatch()
+        _ = try await service.downloadSnapshotFile(profile: profile, path: path, canonicalRoot: root, destination: destination, limit: 1 << 30,
+                                                   batch: folder, overlapped: false, progress: { _ in })
+        XCTAssertNil(folder.settledWindow)
+        // A new connection may have another route: it starts again.
+        queue.settledWindow = 40
+        await service.closeSessionPreservingUnlockedIdentities()
+        let reconnected = try await managed(queue)
+        XCTAssertEqual(reconnected, floor)
+        await service.endSnapshotBatch(folder)
+        await service.endSnapshotBatch(queue)
     }
 
     @MainActor
@@ -2937,6 +2994,47 @@ final class BoundedPreviewReaderTests: XCTestCase {
             now += .milliseconds(1)
         }
         XCTAssertEqual(pacing.window, 8)
+    }
+
+    func testAWindowStartedAboveItsFloorShrinksToTheFloorOnALinkThatCarriesLittle() {
+        let chunk = 64 * 1024
+        var now = ContinuousClock.now
+        // The link carries 4 chunks per round trip however many are queued, as one that has slowed since would.
+        var pacing = TransferPacing(window: 64, limit: 64, chunkSize: chunk, floor: 16)
+        XCTAssertFalse(pacing.isJudged)
+        for _ in 0..<12 {
+            pacing.received(bytes: chunk, latency: .milliseconds(150), at: now)
+            now += .milliseconds(150) / 4
+        }
+        XCTAssertEqual(pacing.window, 16, "Judged after one round trip of replies, and never below the floor")
+        XCTAssertTrue(pacing.isJudged)
+        // Where the link still delivers what it did, the window grows on from where it started.
+        pacing = TransferPacing(window: 48, limit: 64, chunkSize: chunk, floor: 16)
+        for _ in 0..<4 {
+            for _ in 0..<pacing.window { pacing.received(bytes: chunk, latency: .milliseconds(150), at: now) }
+            now += .milliseconds(150)
+        }
+        XCTAssertEqual(pacing.window, 64)
+    }
+
+    func testStreamReportsASettledWindowOnlyWhenTheWindowHeldItBackAndWasJudged() async throws {
+        let chunk = 1024
+        func settled(chunks: Int, window: Int, limit: Int?) async throws -> Int? {
+            let file = PipelinedPreviewFile(Array(repeating: 5, count: chunks * chunk))
+            return try await BoundedPreviewReader.stream(initialSize: UInt64(chunks * chunk), limit: chunks * chunk, chunkSize: chunk, window: window,
+                                                         windowLimit: limit, readChunk: { offset, amount in
+                await file.read(offset: offset, length: amount)
+            }, consume: { _ in }).settledWindow
+        }
+        // No timing is asserted: only that a long file's window was judged while ranges were still going out.
+        let long = try await settled(chunks: 400, window: 4, limit: 64)
+        XCTAssertTrue((4...64).contains(try XCTUnwrap(long)))
+        // A file that fits in the window it starts with was sent whole before any reply could judge the connection.
+        let small = try await settled(chunks: 3, window: 16, limit: 64)
+        XCTAssertNil(small)
+        // Nor does a window that can't change say anything.
+        let fixed = try await settled(chunks: 400, window: 16, limit: nil)
+        XCTAssertNil(fixed)
     }
 
     func testExactLimitRequiresEOFProbeAndHandlesShortReads() async throws {
