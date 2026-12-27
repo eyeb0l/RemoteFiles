@@ -130,7 +130,7 @@ struct ReaderView: View {
                 case .unsupportedFileType: infoView("Preview not available", detail: "This file type is not supported for preview.")
                 case .unsupportedEncodingOrBinary: infoView("Can’t display this file", detail: "This file contains binary data or text that is not UTF-8.")
                 case .tooLarge:
-                    if LogWindow.supports(entry.name), entry.navigationRoot == nil {
+                    if LogWindow.canRead(entry) {
                         ContentUnavailableView {
                             Label("Large Log", systemImage: "text.alignleft")
                         } description: {

@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import RemoteFilesCore
+import Textual
 
 enum EditorLines {
     static func starts(in text: String) -> [Int] {
@@ -63,10 +64,7 @@ enum EditorLines {
         let text = try DocumentEditing.text(of: DocumentPolicy.decode(bytes, filename: filename), format: .init(data: bytes)).get()
         // Drafts can hold an unfinished key shorter than the reader's minimum
         // complete body. Don't send even these partial blocks to the diff.
-        if text.contains("----"), text.range(of: "PRIVATE KEY", options: .caseInsensitive) != nil ||
-            text.range(of: "SECRET KEY", options: .caseInsensitive) != nil {
-            throw DocumentEditing.Refusal.hiddenKeys
-        }
+        if PrivateKeyRedaction.hasKeyMarker(text) { throw DocumentEditing.Refusal.hiddenKeys }
         return text
     }
 }
@@ -146,7 +144,7 @@ struct EditorPreview: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let safe { DocumentContentView(text: safe, markdown: true, source: false, filename: filename) }
+                if let safe { DocumentContentView(text: safe, markdown: true, source: false, filename: filename).textual.structuredTextStyle(.reader) }
                 else if failed { Text("This draft can’t be previewed safely.") }
                 else { ProgressView() }
             }
