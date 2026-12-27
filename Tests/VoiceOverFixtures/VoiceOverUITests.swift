@@ -285,15 +285,17 @@ extension XCUIApplication {
             if let value = try? service.currentSpeech().utterance { spoken = value }
         }
         row.tap()
-        // Speech keeps the previous phrase until VoiceOver handles the tap.
+        // Speech keeps the previous phrase until VoiceOver handles the tap, and then can be read part
+        // way through the new one. A double tap made before it has got to "Button" opens nothing.
         var activated = ""
+        func isWhole() -> Bool { activated.localizedCaseInsensitiveContains(label) && activated.contains("Button") }
         let focused = Date().addingTimeInterval(30)
-        while !activated.localizedCaseInsensitiveContains(label) {
+        while !isWhole() {
             guard Date() < focused else {
                 throw NSError(domain: "VoiceOverTargetNotReached", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tapping \(label) left VoiceOver on \(activated)"])
             }
             if let value = try? service.currentSpeech().utterance { activated = value }
-            if !activated.localizedCaseInsensitiveContains(label) { Thread.sleep(forTimeInterval: 0.25) }
+            if !isWhole() { Thread.sleep(forTimeInterval: 0.25) }
         }
         print("VO FOCUS open \(label): \(activated)")
         let offset = (landingLog ?? focusLog).map(focusEventCount)
