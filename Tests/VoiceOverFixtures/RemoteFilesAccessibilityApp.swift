@@ -26,7 +26,6 @@ private actor LocalImageResolver: RemoteResourceResolving {
     init(file: URL) { self.file = file }
     func localFile(for reference: String, in document: RemoteDocumentLocation) async throws -> URL {
         calls += 1
-        print("VO IMAGE resolver call=\(calls)")
         if calls == 2 {
             throw NSError(domain: "VoiceOverFixture", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Local image fixture unavailable. Tap to retry."])
@@ -193,7 +192,6 @@ private enum VoiceOverFocusLog {
                 NavigationStack {
                     DocumentContentView(text: largeTableLinkFixture, markdown: true, source: false)
                         .navigationTitle("Local Markdown fixture")
-                        .onAppear { print("VO LARGE fixture bytes=\(largeTableLinkFixture.utf8.count), actual_voiceover=\(UIAccessibility.isVoiceOverRunning)") }
                 }
             }
             else { RemoteFilesRootView() }
@@ -212,7 +210,7 @@ private actor SmallFeatureKeyInstaller: PublicKeyInstalling {
         keys.append(request.publicKey); try JSONEncoder().encode(keys).write(to: file, options: .atomic)
         return .installed
     }
-    func cancelAll() { print("FEATURE MOCK key cancellation") }
+    func cancelAll() {}
 }
 
 private actor SmallFeatureFileService: RemoteFileService {
@@ -222,10 +220,7 @@ private actor SmallFeatureFileService: RemoteFileService {
     init(slow: Bool) { self.slow = slow }
     private func delay(_ path: String) async throws {
         let before = generation
-        if slow && path != "/Projects" {
-            print("FEATURE MOCK blocked nested request")
-            try await Task.sleep(for: .seconds(15))
-        }
+        if slow && path != "/Projects" { try await Task.sleep(for: .seconds(15)) }
         try Task.checkCancellation()
         guard before == generation else { throw CancellationError() }
     }
@@ -238,7 +233,7 @@ private actor SmallFeatureFileService: RemoteFileService {
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
         try await delay(path); return try await base.resolveEntry(profile: profile, path: path)
     }
-    func disconnect() { generation += 1; print("FEATURE MOCK disconnected") }
+    func disconnect() { generation += 1 }
 }
 
 private struct SmallFeatureFixture: View {
