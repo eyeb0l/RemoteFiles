@@ -63,15 +63,6 @@ private final class SuspendedFindDocument: PDFDocument {
     }
     private func views(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(views) }
     private func pdfView(_ window: UIWindow) -> RestoringPDFView? { views(window).compactMap { $0 as? RestoringPDFView }.first }
-    private func waitUntil(_ condition: () -> Bool, _ message: @autoclosure () -> String = "",
-                           file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
-        while ContinuousClock.now < deadline {
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTFail("Timed out waiting for PDF state. " + message(), file: file, line: line)
-    }
     private func host(_ state: PDFFixtureState) throws -> UIWindow {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previous = scene.windows.first { $0.isKeyWindow }
@@ -169,14 +160,14 @@ private final class SuspendedFindDocument: PDFDocument {
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
         func field() -> UITextField? { views(window).compactMap { $0 as? UITextField }.first { $0.isSecureTextEntry } }
-        try await waitUntil({ field() != nil })
+        try await waitUntil { field() != nil }
         let secure = try XCTUnwrap(field())
         XCTAssertNil(pdfView(window))
         for phase in [ScenePhase.background, .active] {
             secure.insertText("fixture")
             XCTAssertTrue(secure.hasText)
             host.rootView = reader(phase, foreground: phase == .background)
-            try await waitUntil({ !secure.hasText })
+            try await waitUntil { !secure.hasText }
             XCTAssertTrue(field() === secure)
             XCTAssertTrue(navigation.locked)
         }
@@ -188,7 +179,7 @@ private final class SuspendedFindDocument: PDFDocument {
         let document = try XCTUnwrap(PDFDocument(url: url))
         let state = PDFFixtureState(document: document, restoration: nil, position: DocumentReadingPosition())
         let window = try host(state)
-        try await waitUntil({ self.pdfView(window)?.isRestored == true })
+        try await waitUntil { self.pdfView(window)?.isRestored == true }
         let view = try XCTUnwrap(pdfView(window)), navigation = PDFNavigationState()
         navigation.load(document, position: state.position)
         navigation.attach(view)
@@ -198,7 +189,7 @@ private final class SuspendedFindDocument: PDFDocument {
         try XCTUnwrap(actions.find)()
         navigation.query = "absent"
         navigation.query = "CAFE"
-        try await waitUntil({ !navigation.searching })
+        try await waitUntil { !navigation.searching }
         XCTAssertEqual(navigation.status, "1 of 8")
         XCTAssertEqual(view.highlightedSelections?.count, 1)
         navigation.configure(&actions)
@@ -211,7 +202,7 @@ private final class SuspendedFindDocument: PDFDocument {
         XCTAssertTrue(view.highlightedSelections?.isEmpty ?? true)
         XCTAssertNil(view.currentSelection)
         navigation.query = "absent"
-        try await waitUntil({ !navigation.searching })
+        try await waitUntil { !navigation.searching }
         XCTAssertEqual(navigation.status, "No results")
         navigation.query = "Café"
         try XCTUnwrap(actions.closeFind)()
@@ -228,17 +219,17 @@ private final class SuspendedFindDocument: PDFDocument {
         navigation.load(document, position: nil)
         navigation.startFind()
         navigation.query = "first"
-        try await waitUntil({ document.isFinding })
+        try await waitUntil { document.isFinding }
         let previous = try XCTUnwrap(document.delegate)
         navigation.query = "second"
         XCTAssertEqual(document.cancellations, 1)
         XCTAssertNil(document.delegate)
-        try await waitUntil({ document.isFinding })
+        try await waitUntil { document.isFinding }
         let current = try XCTUnwrap(document.delegate)
         previous.didMatchString?(PDFSelection(document: document))
         previous.documentDidEndDocumentFind?(Notification(name: .PDFDocumentDidEndFind, object: document))
         current.didMatchString?(PDFSelection(document: document))
-        try await waitUntil({ !navigation.matches.isEmpty })
+        try await waitUntil { !navigation.matches.isEmpty }
         XCTAssertEqual(navigation.matches.count, 1)
         XCTAssertTrue(navigation.searching)
         navigation.clear()
@@ -254,7 +245,7 @@ private final class SuspendedFindDocument: PDFDocument {
         navigation.load(document, position: nil)
         navigation.startFind()
         navigation.query = "x"
-        try await waitUntil({ !navigation.searching })
+        try await waitUntil { !navigation.searching }
         XCTAssertEqual(navigation.status, "1 of 500+")
         XCTAssertEqual(navigation.matches.count, 500)
         XCTAssertNil(document.delegate)
@@ -291,7 +282,7 @@ private final class SuspendedFindDocument: PDFDocument {
             .environment(\.openURL, OpenURLAction { opened.append($0); return .handled }))
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        try await waitUntil({ self.pdfView(window)?.isRestored == true })
+        try await waitUntil { self.pdfView(window)?.isRestored == true }
         let view = try XCTUnwrap(pdfView(window))
         let http = try XCTUnwrap(URL(string: "http://example.com/")), https = try XCTUnwrap(URL(string: "https://example.com/"))
         for link in [http, https, URL(fileURLWithPath: "/private")] {
@@ -302,7 +293,7 @@ private final class SuspendedFindDocument: PDFDocument {
         for invalid in ["", "0", "-1", "13", "abc"] { XCTAssertNil(PDFPageBadge.pageIndex(invalid, count: 12)) }
         XCTAssertEqual(PDFPageBadge.pageIndex("12", count: 12), 11)
         navigation.jump(to: try XCTUnwrap(PDFPageBadge.pageIndex("4", count: 12)))
-        try await waitUntil({ view.currentPage === document.page(at: 3) })
+        try await waitUntil { view.currentPage === document.page(at: 3) }
         XCTAssertEqual(navigation.page, 3)
         XCTAssertEqual(position.pdfAnchor?.ordinal, 3)
         var commands = ReaderCommandActions(context: "pdf")
@@ -311,7 +302,7 @@ private final class SuspendedFindDocument: PDFDocument {
         XCTAssertTrue(navigation.outlinePresented)
         navigation.jump(to: try XCTUnwrap(navigation.outline.last))
         XCTAssertFalse(navigation.outlinePresented)
-        try await waitUntil({ view.currentPage === document.page(at: 6) && position.pdfAnchor?.ordinal == 6 })
+        try await waitUntil { view.currentPage === document.page(at: 6) && position.pdfAnchor?.ordinal == 6 }
         XCTAssertEqual(navigation.page, 6)
     }
 
@@ -328,7 +319,7 @@ private final class SuspendedFindDocument: PDFDocument {
         let state = PDFFixtureState(document: try XCTUnwrap(PDFDocument(url: pdfURL)), restoration: saved, position: first)
         first.pdfAnchor = saved
         let window = try host(state)
-        try await waitUntil({ self.pdfView(window)?.isRestored == true })
+        try await waitUntil { self.pdfView(window)?.isRestored == true }
         let view = try XCTUnwrap(pdfView(window))
         let restored = try XCTUnwrap(view.readingAnchor())
         XCTAssertEqual(restored.ordinal, 3, "\(restored)")
@@ -345,7 +336,7 @@ private final class SuspendedFindDocument: PDFDocument {
 
         // A user scroll back to page 2 is captured when the reader flushes.
         view.restore(.init(kind: "pdf-page", ordinal: 1, fraction: 0.25))
-        try await waitUntil({ view.readingAnchor()?.ordinal == 1 }, "\(String(describing: view.readingAnchor()))")
+        try await waitUntil("\(String(describing: view.readingAnchor()))") { view.readingAnchor()?.ordinal == 1 }
         await first.flush()
         XCTAssertEqual(first.pdfAnchor?.ordinal, 1)
         XCTAssertEqual(first.pdfAnchor?.fraction ?? -1, 0.25, accuracy: 0.05)
@@ -369,13 +360,12 @@ private final class SuspendedFindDocument: PDFDocument {
         let position = DocumentReadingPosition(), saved = SavedReadingPosition.Anchor(kind: "pdf-page", ordinal: 3, fraction: 0.5)
         let state = PDFFixtureState(document: try XCTUnwrap(PDFDocument(url: pdfURL)), restoration: saved, position: position)
         let window = try host(state)
-        try await waitUntil({ self.pdfView(window)?.isRestored == true })
+        try await waitUntil { self.pdfView(window)?.isRestored == true }
         let view = try XCTUnwrap(pdfView(window))
         // Narrower, as in rotation or a smaller iPad window, then back to full width.
         for width in [window.bounds.width * 0.55, nil] {
             state.width = width
-            try await waitUntil({ abs(view.bounds.width - (width ?? window.bounds.width)) < 1 && !view.isAdjustingLayout },
-                                "width=\(view.bounds.width)")
+            try await waitUntil("width=\(view.bounds.width)") { abs(view.bounds.width - (width ?? window.bounds.width)) < 1 && !view.isAdjustingLayout }
             let anchor = try XCTUnwrap(view.readingAnchor())
             XCTAssertEqual(anchor.ordinal, 3, "\(String(describing: width)): \(anchor)")
             XCTAssertEqual(anchor.fraction, 0.5, accuracy: 0.05, "\(String(describing: width)): \(anchor)")
@@ -396,7 +386,7 @@ private final class SuspendedFindDocument: PDFDocument {
         // Capturing before the asynchronous restoration must not record page 1.
         position.capturePDFPosition?()
         XCTAssertEqual(position.pdfAnchor, saved)
-        try await waitUntil({ self.pdfView(window)?.isRestored == true })
+        try await waitUntil { self.pdfView(window)?.isRestored == true }
         position.capturePDFPosition?()
         XCTAssertEqual(position.pdfAnchor?.ordinal, 2)
 
@@ -404,7 +394,7 @@ private final class SuspendedFindDocument: PDFDocument {
         try writePDF(pages: 3, label: "Other", to: pdfURL)
         state.restoration = nil
         state.document = try XCTUnwrap(PDFDocument(url: pdfURL))
-        try await waitUntil({ self.pdfView(window).map { $0.isRestored && $0.document === state.document } == true })
+        try await waitUntil { self.pdfView(window).map { $0.isRestored && $0.document === state.document } == true }
         XCTAssertEqual(pdfView(window)?.readingAnchor()?.ordinal, 0)
     }
 
@@ -417,7 +407,7 @@ private final class SuspendedFindDocument: PDFDocument {
         let state = PDFFixtureState(document: try XCTUnwrap(PDFDocument(url: pdfURL)), restoration: nil,
                                     position: DocumentReadingPosition())
         let window = try host(state)
-        try await waitUntil({ self.pdfView(window)?.isRestored == true })
+        try await waitUntil { self.pdfView(window)?.isRestored == true }
         let view = try XCTUnwrap(pdfView(window))
         let delegate = try XCTUnwrap(view.delegate, "Without a delegate PDFKit opens a link of any scheme")
         XCTAssertTrue(delegate.responds(to: #selector(PDFViewDelegate.pdfViewWillClick(onLink:with:))))

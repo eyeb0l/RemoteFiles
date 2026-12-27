@@ -44,29 +44,22 @@ final class RemoteResourceTests: XCTestCase {
         let gate = PixelGate(), file = URL(fileURLWithPath: "/fixture.png")
         let decoder = RemoteImageDecoder { _, size in try await gate.read(size) }
         defer { Task { await gate.releaseAll() } }
-        func wait(_ condition: () async -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(5)
-            while !(await condition()) {
-                guard ContinuousClock.now < deadline else { throw CocoaError(.fileReadUnknown) }
-                try await Task.sleep(for: .milliseconds(5))
-            }
-        }
         func request(_ size: Int) -> Task<DisplayImage, Error> {
             Task { try await decoder.decode(file, maxPixel: size) }
         }
         let first = request(101), second = request(102)
-        try await wait { await gate.started.count == 2 }
+        try await waitUntil { await gate.started.count == 2 }
         let cancelled = request(104)
-        try await wait { await decoder.queuedCount == 1 }
+        try await waitUntil { await decoder.queuedCount == 1 }
         cancelled.cancel()
         do { _ = try await cancelled.value; XCTFail("A cancelled waiter must leave the queue") } catch is CancellationError {}
         let third = request(103)
-        try await wait { await decoder.queuedCount == 1 }
+        try await waitUntil { await decoder.queuedCount == 1 }
         let viewer = request(3072)
-        try await wait { await decoder.queuedCount == 2 }
+        try await waitUntil { await decoder.queuedCount == 2 }
         await gate.release(101)
         _ = try await first.value
-        try await wait { await gate.started.count == 3 }
+        try await waitUntil { await gate.started.count == 3 }
         let order = await gate.started
         XCTAssertEqual(order.last, 3072)
         await decoder.invalidate(files: [file])
@@ -75,7 +68,7 @@ final class RemoteResourceTests: XCTestCase {
             do { _ = try await work.value; XCTFail("Invalidated decode returned pixels") } catch is RemoteImageDecoder.Invalidated {}
         }
         let fresh = request(102)
-        try await wait { await gate.started.count == 4 }
+        try await waitUntil { await gate.started.count == 4 }
         await decoder.clear()
         await gate.releaseAll()
         let clearedPixels = try await fresh.value
@@ -940,8 +933,7 @@ final class RemoteResourceTests: XCTestCase {
         let doc = location
         _ = try await resolver.localFile(for: "a.mp4", in: doc)
         let task = Task { try await resolver.localFileForPreview(for: "a.mp4", in: doc) }
-        let deadline = ContinuousClock.now + .seconds(30)
-        while await service.lookups.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { await !service.lookups.isEmpty }
         task.cancel()
         do { _ = try await task.value; XCTFail("Cancellation must not become offline playback") } catch is CancellationError { }
     }
@@ -1489,11 +1481,7 @@ private actor ScopedResourceTransportMock: RemoteFileService {
     init(blockDownloads: Bool = false) { self.blockDownloads = blockDownloads }
     func setBytes(_ value: Data) { bytes = value }
     func waitForDownloads(_ count: Int) async throws {
-        for _ in 0..<200 {
-            if downloads.count >= count { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        throw RemoteFileError.unavailable("Timed out waiting for controlled resource transfers")
+        try await waitUntil("\(downloads.count) of \(count) transfers started") { downloads.count >= count }
     }
     func release(path: String, occurrence: Int) { gates.removeValue(forKey: path + ":" + String(occurrence))?.resume() }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {

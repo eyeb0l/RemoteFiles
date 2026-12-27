@@ -251,15 +251,5 @@ private struct OfflineHistoryFixture: View {
             (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         } ?? []
     }
-    private func waitUntil(timeout: Duration = .seconds(15), file: StaticString = #filePath, line: UInt = #line,
-                           _ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if try await condition() { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTFail("Offline reader history did not settle", file: file, line: line)
-        throw OfflineFileError.timedOut
-    }
 }
 #endif

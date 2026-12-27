@@ -178,7 +178,7 @@ final class OfflineFolderTests: XCTestCase {
             defer { returned.fulfill() }
             return try await store.estimateUpdate(profile: self.profile, folder: folder, service: service)
         }
-        try await waitFor { await service.waiting() }
+        try await waitUntil { await service.waiting() }
         await store.cancelAll()
         await fulfillment(of: [returned], timeout: 3)
         await service.release()
@@ -201,7 +201,7 @@ final class OfflineFolderTests: XCTestCase {
                 defer { returned.fulfill() }
                 return try await store.pinFolder(profile: self.profile, path: self.path, service: service)
             }
-            try await waitFor { await service.waiting() }
+            try await waitUntil { await service.waiting() }
             if removing { try await store.removeFolder(folder.id) }
             else { await store.cancelAll() }
             await fulfillment(of: [returned], timeout: 3)
@@ -220,9 +220,9 @@ final class OfflineFolderTests: XCTestCase {
         await service.configure(holdListing: true)
         let coalesced = CoalescingFileService(base: service)
         let foreground = Task { try await coalesced.listDirectory(profile: self.profile, path: self.path) }
-        try await waitFor { await service.lists.count == 1 }
+        try await waitUntil { await service.lists.count == 1 }
         let saving = Task { try await store.pinFolder(profile: self.profile, path: self.path, service: coalesced) }
-        try await waitFor { await service.lists.count == 2 }
+        try await waitUntil { await service.lists.count == 2 }
         saving.cancel()
         do { _ = try await saving.value; XCTFail("Snapshot cancellation must return") } catch is CancellationError { }
         await service.release()
@@ -371,12 +371,6 @@ final class OfflineFolderTests: XCTestCase {
         addTeardownBlock { await service.release(); await store.cancelAndDrain(); try? FileManager.default.removeItem(at: dir) }
         return (dir, store, service)
     }
-    private func waitFor(_ condition: () async -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(3)
-        while !(await condition()), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
-        let matched = await condition()
-        XCTAssertTrue(matched)
-    }
     func testTheServersRootIsSavedUnderANameOfItsOwn() async throws {
         let (_, store, service) = try setup()
         await service.set("/", entries: [.init(name: "one.txt", path: "/one.txt", kind: .file)])
@@ -459,7 +453,7 @@ final class OfflineFolderTests: XCTestCase {
         await service.configure(holdFile: true)
         let id = UUID(), other = UUID()
         let saving = Task { try await store.pinFolder(profile: self.profile, path: self.path, service: service, operationID: id) }
-        try await waitFor { await service.waiting() }
+        try await waitUntil { await service.waiting() }
         saving.cancel()
         do { _ = try await saving.value; XCTFail("Cancellation must return promptly") } catch is CancellationError { }
         do { _ = try await store.pinFolder(profile: profile, path: path, service: service, operationID: other); XCTFail("Late worker owns slot") }
@@ -474,7 +468,7 @@ final class OfflineFolderTests: XCTestCase {
         let (_, store, service) = try setup()
         await service.configure(holdListing: true)
         let saving = Task { try await store.pinFolder(profile: self.profile, path: self.path, service: service, limits: .init(seconds: 1)) }
-        try await waitFor { await service.waiting() }
+        try await waitUntil { await service.waiting() }
         do { _ = try await saving.value; XCTFail("Whole snapshot needs a deadline") }
         catch OfflineFileError.folderLimit { }
         await service.release(); await store.cancelAndDrain()
@@ -512,7 +506,7 @@ final class OfflineFolderTests: XCTestCase {
         let old = try await store.lease(try XCTUnwrap(folder.fileIDs.first))
         await service.configure(holdFile: true)
         let update = Task { try await store.pinFolder(profile: self.profile, path: self.path, service: service) }
-        try await waitFor { await service.waiting() }
+        try await waitUntil { await service.waiting() }
         try await store.removeAll()
         await service.release()
         do { _ = try await update.value; XCTFail("A cleared folder must not return") } catch is CancellationError {}
@@ -532,7 +526,7 @@ final class OfflineFolderTests: XCTestCase {
         let old = try await store.lease(try XCTUnwrap(folder.fileIDs.first))
         await service.configure(holdFile: true)
         let saving = Task { try await store.pinFolder(profile: self.profile, path: self.path, service: service) }
-        try await waitFor { await service.waiting() }
+        try await waitUntil { await service.waiting() }
         try await store.removeFolder(folder.id)
         do { _ = try await saving.value; XCTFail("Removed folder must not return") } catch is CancellationError { }
         await service.release(); await store.cancelAndDrain()

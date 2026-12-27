@@ -127,15 +127,6 @@ private actor CachedPlaybackService: RemoteFileService {
             path: "/Projects/" + name, allowedRoot: "/Projects", destination: url, limit: 128 * 1024 * 1024)
         return url
     }
-    private func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while ContinuousClock.now < deadline {
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTFail("Timed out waiting for playback state", file: file, line: line)
-        throw NSError(domain: "PlaybackTests", code: 1)
-    }
     private func checkPlayback(_ name: String, mediaType: AVMediaType) async throws {
         let source = try await downloaded(name)
         defer { try? FileManager.default.removeItem(at: source) }

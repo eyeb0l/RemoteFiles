@@ -35,9 +35,7 @@ private actor FixedTextService: RemoteFileService {
         window.rootViewController = UIHostingController(rootView: NavigationStack { ReaderView(model: model, profile: profile, entry: entry) })
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        let deadline = ContinuousClock.now + .seconds(120)
-        while model.metadata.recents.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
-        XCTAssertFalse(model.metadata.recents.isEmpty, "\(name) was never published")
+        try await waitUntil("\(name) was never published", within: .seconds(120)) { !model.metadata.recents.isEmpty }
         try await check(model, window)
     }
 
@@ -56,8 +54,7 @@ private actor FixedTextService: RemoteFileService {
         let key = SyntheticKey.pem()
         try await open("notes.txt", text: "first\n\n" + key + "\nneedle after the key\n") { model, window in
             XCTAssertNil(model.cachedDocument(profile.id, path: "/notes.txt"))
-            let deadline = ContinuousClock.now + .seconds(120)
-            while !sourceText(window).contains("needle after the key"), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+            try await waitUntil(within: .seconds(120)) { sourceText(window).contains("needle after the key") }
             let shown = sourceText(window)
             XCTAssertTrue(shown.contains("needle after the key"), "The document should open")
             for fragment in SyntheticKey.fragments(of: key) { XCTAssertFalse(shown.contains(fragment)) }

@@ -51,17 +51,6 @@ final class FolderRowSectionTests: XCTestCase {
             let before = (0..<path.section).reduce(0) { $0 + list.numberOfItems(inSection: $1) }
             return (before + path.item, frame.minY - list.contentOffset.y)
         }
-        // Hosted runners are slow; these bounds only end a failing run.
-        func wait(_ what: String, _ condition: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(60)
-            while !condition() {
-                guard ContinuousClock.now < deadline else {
-                    XCTFail("Timed out waiting for \(what)")
-                    throw CancellationError()
-                }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-        }
         /// Waits for the layout to stop moving the top row.
         func settledTop(_ list: UICollectionView) async throws -> (row: Int, y: CGFloat) {
             var last = top(list), stableSince = ContinuousClock.now
@@ -79,7 +68,7 @@ final class FolderRowSectionTests: XCTestCase {
         }
 
         var list: UICollectionView?
-        try await wait("rows") { list = find(window); return list.map { total($0) == 1_000 && !$0.visibleCells.isEmpty } ?? false }
+        try await waitUntil("rows") { list = find(window); return list.map { total($0) == 1_000 && !$0.visibleCells.isEmpty } ?? false }
         let rows = try XCTUnwrap(list)
         XCTAssertGreaterThan(rows.numberOfSections, 1, "A thousand rows are split into sections")
         rows.setContentOffset(CGPoint(x: 0, y: (rows.contentSize.height - rows.bounds.height) / 2), animated: false)
@@ -88,7 +77,7 @@ final class FolderRowSectionTests: XCTestCase {
 
         try XCTUnwrap(rows.refreshControl).sendActions(for: .valueChanged)
         // Find the list again, so a list rebuilt by the refresh is measured rather than waited on.
-        try await wait("refreshed rows") { list = find(window); return list.map { total($0) == 1_001 } ?? false }
+        try await waitUntil("refreshed rows") { list = find(window); return list.map { total($0) == 1_001 } ?? false }
         let after = try await settledTop(try XCTUnwrap(list))
         XCTAssertEqual(after.row, before.row, "The same row stays at the top")
         XCTAssertEqual(after.y, before.y, accuracy: 1, "at the same height")

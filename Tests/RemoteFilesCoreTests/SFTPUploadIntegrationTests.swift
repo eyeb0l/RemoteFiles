@@ -601,15 +601,6 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
     }
 
-    private func waitUntil(_ what: String, _ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(30)
-        while ContinuousClock.now < deadline {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTFail("Timed out waiting until " + what)
-    }
-
     func testAFolderThatLeadsElsewhereIsRefusedAndOnlyItsOwnPartialNamesAreRemoved() async throws {
         let server = try await connected(name: "Upload boundary")
         let local = try stage(Self.pattern(10_000), modified: .now)

@@ -33,17 +33,6 @@ private struct FindFixture: View {
 @MainActor final class ReaderFindTests: XCTestCase {
     private let needle = "farneedle 👩🏽‍💻 cafe\u{301}"
     private func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
-    private func waitUntil(_ condition: () -> Bool, diagnostics: @escaping () -> String = { "" },
-                           file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while ContinuousClock.now < deadline {
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTFail("Timed out waiting for real Find viewport: \(diagnostics())", file: file, line: line)
-        throw NSError(domain: "ReaderFindTests", code: 1,
-                      userInfo: [NSLocalizedDescriptionKey: diagnostics()])
-    }
     private func host(_ state: FindFixtureState) async throws -> UIWindow {
         await state.navigation.prepare(text: state.text, markdown: state.markdown)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -100,11 +89,11 @@ private struct FindFixture: View {
     }
     private func assertRenderedVisible(_ query: String, occurrence: Int, in window: UIWindow,
                                        file: StaticString = #filePath, line: UInt = #line) async throws {
-        try await waitUntil({
+        try await waitUntil("query=\(query), occurrence=\(occurrence), rects=\(self.renderedRects(query, in: window))\n\(self.diagnostics(window))", file: file, line: line) {
             guard let scroll = self.renderedScroll(window) else { return false }
             let rects = self.renderedRects(query, in: window)
             return rects.indices.contains(occurrence) && self.targetIsVisible(rects[occurrence], scroll: scroll, window: window)
-        }, diagnostics: { "query=\(query), occurrence=\(occurrence), rects=\(self.renderedRects(query, in: window))\n\(self.diagnostics(window))" }, file: file, line: line)
+        }
     }
     private var renderedDocument: String {
         (0..<60).map { section in
@@ -209,14 +198,14 @@ private struct FindFixture: View {
         state.navigation.query = "needle"
         await state.navigation.search(inSource: true)
         XCTAssertEqual(state.navigation.matches.count, 2)
-        try await waitUntil({ self.sourceView(window) != nil }, diagnostics: { self.diagnostics(window) })
+        try await waitUntil(self.diagnostics(window)) { self.sourceView(window) != nil }
     }
 
     func testRenderedFindRevealsActualFarMatchesNextPreviousWrapAndNoResults() async throws {
         let state = FindFixtureState(text: renderedDocument), previous = previousWindow()
         let window = try await host(state)
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        try await waitUntil({ self.renderedScroll(window) != nil }, diagnostics: { self.diagnostics(window) })
+        try await waitUntil(self.diagnostics(window)) { self.renderedScroll(window) != nil }
         state.navigation.isFinding = true; state.navigation.query = needle
         await state.navigation.search(inSource: false)
         XCTAssertEqual(state.navigation.matches.count, 2)
@@ -282,10 +271,10 @@ private struct FindFixture: View {
     private func assertSourceTarget(_ state: FindFixtureState, in window: UIWindow,
                                     file: StaticString = #filePath, line: UInt = #line) async throws {
         let reveal = try XCTUnwrap(state.navigation.reveal, file: file, line: line)
-        try await waitUntil({
+        try await waitUntil(self.diagnostics(window), file: file, line: line) {
             guard let view = self.sourceView(window) else { return false }
             return self.sourceTargetVisible(reveal.target.range, view: view, window: window)
-        }, diagnostics: { self.diagnostics(window) }, file: file, line: line)
+        }
         let view = try XCTUnwrap(sourceView(window), file: file, line: line)
         XCTAssertEqual(Data(view.attributedText.string.utf8), Data(state.text.utf8), "Finding must preserve literal source bytes", file: file, line: line)
         let substring = (view.attributedText.string as NSString).substring(with: reveal.target.range)
@@ -307,6 +296,15 @@ private struct FindFixture: View {
         await state.navigation.search(inSource: true)
         let target = try XCTUnwrap(state.navigation.reveal).target.range
         try await waitUntil({
+            var result = self.diagnostics(window)
+            if let view = self.sourceView(window),
+               let lower = view.position(from: view.beginningOfDocument, offset: target.location),
+               let upper = view.position(from: lower, offset: target.length),
+               let range = view.textRange(from: lower, to: upper) {
+                result += " target=\(target) rect=\(view.firstRect(for: range)) caret=\(view.caretRect(for: lower))"
+            }
+            return result
+        }()) {
             guard let view = self.sourceView(window),
                   let lower = view.position(from: view.beginningOfDocument, offset: target.location),
                   let upper = view.position(from: lower, offset: target.length),
@@ -316,26 +314,17 @@ private struct FindFixture: View {
             let intersection = rect.intersection(viewport)
             return !view.textContainer.widthTracksTextView && view.contentOffset.x > 100 &&
                 intersection.width >= min(rect.width, 30) && intersection.height >= min(rect.height, 8)
-        }, diagnostics: {
-            var result = self.diagnostics(window)
-            if let view = self.sourceView(window),
-               let lower = view.position(from: view.beginningOfDocument, offset: target.location),
-               let upper = view.position(from: lower, offset: target.length),
-               let range = view.textRange(from: lower, to: upper) {
-                result += " target=\(target) rect=\(view.firstRect(for: range)) caret=\(view.caretRect(for: lower))"
-            }
-            return result
-        })
+        }
         try await assertSourceTarget(state, in: window)
         let native = try XCTUnwrap(sourceView(window)), offset = try XCTUnwrap(sourceView(window)).contentOffset
         XCTAssertFalse(native.textContainer.widthTracksTextView)
         XCTAssertGreaterThan(native.contentSize.width, native.bounds.width * 2)
         state.navigation.query = ""
         await state.navigation.search(inSource: true)
-        try await waitUntil({
+        try await waitUntil(self.diagnostics(window)) {
             guard let current = self.sourceView(window), current === native else { return false }
             return current.attributedText.attribute(.backgroundColor, at: target.location, effectiveRange: nil) == nil
-        }, diagnostics: { self.diagnostics(window) })
+        }
         XCTAssertEqual(native.contentOffset.x, offset.x, accuracy: 2, "Clearing Find must retain horizontal reading position")
         XCTAssertEqual(native.contentOffset.y, offset.y, accuracy: 2)
         state.navigation.closeFind()

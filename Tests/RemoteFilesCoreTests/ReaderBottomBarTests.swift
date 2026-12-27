@@ -54,15 +54,6 @@ private struct BottomBarFixture: View {
 
 @MainActor final class ReaderBottomBarTests: XCTestCase {
     private func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
-    private func waitUntil(_ what: String, _ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now + .seconds(30)
-        while ContinuousClock.now < deadline {
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTFail("Timed out waiting for \(what)", file: file, line: line)
-        throw NSError(domain: "ReaderBottomBarTests", code: 1)
-    }
 
     /// UIKit changes a segmented control's selection when the touch ends, and sends its action only
     /// after the next Core Animation commit. A reader update in between must not put the old mode

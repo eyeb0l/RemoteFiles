@@ -32,8 +32,7 @@ final class DirectionCharacterNoticeTests: XCTestCase {
     func testANoticeAppearsAboveTextThatHasAReorderingCharacter() async throws {
         let probe = try show(Self.hidden)
         // The count is taken off the main actor; a loaded hosted runner can take seconds to come back.
-        let deadline = ContinuousClock.now + .seconds(60)
-        while probe.height <= 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try await waitUntil { probe.height > 0 }
         XCTAssertGreaterThan(probe.height, 40, "The notice has a title and a line of explanation")
     }
 

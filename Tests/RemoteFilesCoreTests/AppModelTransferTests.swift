@@ -223,19 +223,19 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertFalse(TransferStatusButton.isShown(model, whenListed: true))
         await service.hold("/srv/in.txt")
         try downloads.enqueue(profile: first, entry: .init(name: "in.txt", path: "/srv/in.txt", kind: .file, size: 10), service: service)
-        try await wait { await service.waiting.contains("/srv/in.txt") }
+        try await waitUntil { await service.waiting.contains("/srv/in.txt") }
         let downloading = observeVisibility()
         await service.reportBytes()
         XCTAssertEqual(downloads.items.first?.receivedBytes, 3)
         XCTAssertFalse(downloading.withLock { $0 })
         await service.release("/srv/in.txt")
-        try await wait { downloads.activeID == nil }
+        try await waitUntil { downloads.activeID == nil }
         XCTAssertTrue(downloading.withLock { $0 })
         XCTAssertFalse(TransferStatusButton.isShown(model, whenListed: true))
 
         await service.hold("out.txt")
         await model.enqueueUploads([try file("out.txt")], to: first, directory: "/srv")
-        try await wait { await service.waiting.contains("out.txt") }
+        try await waitUntil { await service.waiting.contains("out.txt") }
         let uploading = observeVisibility()
         await service.reportBytes()
         XCTAssertEqual(transfers.items.first?.sentBytes, 3)
@@ -264,12 +264,12 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let window = try window(showing: UIHostingController(rootView: NavigationStack {
             FolderView(model: model, profile: profile, requestedPath: root)
         }))
-        try await wait(for: "the folder search bar", within: Self.hostedView) {
+        try await waitUntil("the folder search bar") {
             model.cachedListing(profile.id, path: root) != nil && !self.views(UISearchBar.self, in: window).isEmpty
         }
         let bar = try XCTUnwrap(views(UISearchBar.self, in: window).first)
         bar.searchTextField.becomeFirstResponder()
-        try await wait(for: "the Contents scope") { bar.scopeButtonTitles?.contains("Contents") == true }
+        try await waitUntil("the Contents scope") { bar.scopeButtonTitles?.contains("Contents") == true }
         let indexOfContents = try XCTUnwrap(bar.scopeButtonTitles?.firstIndex(of: "Contents"))
         bar.selectedScopeButtonIndex = indexOfContents
         bar.delegate?.searchBar?(bar, selectedScopeButtonIndexDidChange: indexOfContents)
@@ -281,9 +281,9 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             views(UICollectionView.self, in: window).contains { self.rows($0) == count }
         }
         enter("saved")
-        try await wait(for: "the summary and one saved result") { shows(2) }
+        try await waitUntil("the summary and one saved result") { shows(2) }
         try await other.searchIndexStore().remove(profile: profile, root: root)
-        try await wait(for: "the unavailable message without a result") { shows(1) && !shows(2) }
+        try await waitUntil("the unavailable message without a result") { shows(1) && !shows(2) }
         enter("only")
         XCTAssertTrue(shows(1)); XCTAssertFalse(shows(2))
         // A rebuild in that window should restore the local query, too.
@@ -292,7 +292,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let replacement = SearchIndexSnapshot(createdAt: index.createdAt, documents: [document, second],
                                               includeHidden: false, extraction: .init(), isPartial: false)
         try await other.searchIndexStore().save(replacement, profile: profile, root: root)
-        try await wait(for: "the restored query and both new snapshot results") { shows(3) }
+        try await waitUntil("the restored query and both new snapshot results") { shows(3) }
         let listed = await service.listed
         XCTAssertEqual(listed, [root], "Only the initial folder should have been opened")
         XCTAssertEqual(bar.text, "only")
@@ -317,8 +317,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let window = try window(showing: UIHostingController(rootView: NavigationStack {
             FolderView(model: model, profile: profile, requestedPath: "/srv")
         }.background { FolderCommandsProbe(record: record) }))
-        try await wait(for: "the first uncached request", within: Self.hostedView) { await service.waiting.contains("/srv") }
-        try await wait(for: "the folder search bar", within: Self.hostedView) {
+        try await waitUntil("the first uncached request") { await service.waiting.contains("/srv") }
+        try await waitUntil("the folder search bar") {
             !self.views(UISearchBar.self, in: window).isEmpty
         }
         let bar = try XCTUnwrap(views(UISearchBar.self, in: window).first)
@@ -332,7 +332,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         bar.text = "keep"
         bar.delegate?.searchBar?(bar, textDidChange: "keep")
         await service.release("/srv")
-        try await wait(for: "the filtered remote listing", within: Self.hostedView) {
+        try await waitUntil("the filtered remote listing") {
             model.cachedListing(profile.id, path: "/srv") != nil &&
                 self.views(UICollectionView.self, in: window).contains { self.rows($0) == 1 }
         }
@@ -343,7 +343,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         var commands: FolderCommandActions?
         let (service, model, window, _) = try await heldReveal { commands = $0 }
         await service.release("/srv")
-        try await wait(for: "the revealed row to accept Return", within: Self.hostedView) {
+        try await waitUntil("the revealed row to accept Return") {
             commands?.openSelection != nil && self.views(UICollectionView.self, in: window).contains { self.rows($0) == 2 }
         }
         try XCTUnwrap(commands?.openSelection)()
@@ -358,13 +358,13 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             bar.delegate?.searchBar?(bar, textDidChange: value)
         }
         await service.release("/srv")
-        try await wait(for: "both rows and the folder’s keyboard commands", within: Self.hostedView) {
+        try await waitUntil("both rows and the folder’s keyboard commands") {
             commands?.moveSelection != nil && self.views(UICollectionView.self, in: window).contains { self.rows($0) == 2 }
         }
         XCTAssertEqual(bar.text, "")
         XCTAssertNil(commands?.openSelection, "Clearing a new filter must not select either row")
         try XCTUnwrap(commands?.moveSelection)(1)
-        try await wait(for: "a selection after pressing Down") { commands?.openSelection != nil }
+        try await waitUntil("a selection after pressing Down") { commands?.openSelection != nil }
         try XCTUnwrap(commands?.openSelection)()
         XCTAssertEqual(model.routes.last, .file(first.id, .init(name: "keep.txt", path: "/srv/keep.txt", kind: .file)))
     }
@@ -440,17 +440,6 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let url = folder.appendingPathComponent(name)
         try Data("contents of \(name)".utf8).write(to: url)
         return url
-    }
-    /// A list drawn for the first time just after a simulator boots can take many seconds on a loaded
-    /// runner, so the tests that host one wait as long as a UI journey would (docs/CI.md).
-    private static let hostedView = Duration.seconds(60)
-    private func wait(for what: String = "the condition", within limit: Duration = .seconds(10), _ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + limit
-        while ContinuousClock.now < deadline {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTFail("Timed out waiting for \(what)")
     }
 
     func testOpeningAnotherServerKeepsTheFirstConnectedAndItsRowReturnsToItsPlace() async throws {
@@ -531,14 +520,14 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             let started = await model.indexUpdates.updateIfDue(profile, root: root, model: model)
             XCTAssertTrue(started)
         }
-        try await wait { await service.waiting.count == 2 }
+        try await waitUntil { await service.waiting.count == 2 }
         await model.disconnect(first)
         XCTAssertFalse(model.indexUpdates.isUpdating(first, root: "/srv"))
         XCTAssertTrue(model.indexUpdates.isUpdating(second, root: "/data"))
         let restartedAfterDisconnect = await model.indexUpdates.updateIfDue(first, root: "/srv", model: model)
         XCTAssertFalse(restartedAfterDisconnect, "A disconnected server must not start an automatic index update")
         await service.release("/srv"); await service.release("/data")
-        try await wait { !model.indexUpdates.isUpdating(self.second, root: "/data") }
+        try await waitUntil { !model.indexUpdates.isUpdating(self.second, root: "/data") }
         let outcome = try XCTUnwrap(model.indexUpdates.outcome(second, root: "/data"))
         XCTAssertFalse(outcome.failed, outcome.message)
         let updated = try await store.load(profile: second, root: "/data")
@@ -551,17 +540,17 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let service = HostService(), model = try await makeModel(service)
         await service.hold("pause.txt")
         await model.enqueueUploads([try file("pause.txt")], to: first, directory: "/srv")
-        try await wait { await service.waiting == ["pause.txt"] }
+        try await waitUntil { await service.waiting == ["pause.txt"] }
         let queue = try XCTUnwrap(model.transfers)
         let id = try XCTUnwrap(queue.activeID)
         model.pauseTransfer(id)
         XCTAssertFalse(model.backgroundTransfers.canContinue)
-        try await wait { queue.activeID == nil }
+        try await waitUntil { queue.activeID == nil }
         let paused = try XCTUnwrap(queue.items.first)
         XCTAssertEqual(paused.state, .paused)
         await service.release("pause.txt")
         model.resumeTransfer(paused)
-        try await wait { queue.activeID == nil }
+        try await waitUntil { queue.activeID == nil }
         XCTAssertEqual(queue.items.first?.state, .completed)
         XCTAssertEqual(model.folderChangeCount(first.id, path: "/srv"), 1)
     }
@@ -607,7 +596,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         // The first is used again, so the second is now the one used longest ago.
         connect(model, profiles[0])
         connect(model, profiles[AppModel.liveHostLimit])
-        try await wait { await service.closedHosts.count == 1 }
+        try await waitUntil { await service.closedHosts.count == 1 }
         closed = await service.closedHosts
         XCTAssertEqual(closed, [profiles[1].id])
         XCTAssertNil(model.connectionStates[profiles[1].id])
@@ -623,7 +612,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let beside = try await makeModel(service, directory: directory)
         XCTAssertTrue(window.transfers === beside.transfers)
         await window.enqueueUploads([try file("sent.txt")], to: first, directory: "/srv")
-        try await wait { window.transfers?.items.allSatisfy { $0.state == .completed } == true }
+        try await waitUntil { window.transfers?.items.allSatisfy { $0.state == .completed } == true }
         XCTAssertEqual(window.folderChangeCount(first.id, path: "/srv"), 1)
         XCTAssertEqual(beside.folderChangeCount(first.id, path: "/srv"), 1)
         XCTAssertEqual(beside.folderChangeCount(first.id, path: "/data"), 0)
@@ -660,7 +649,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         await model.enqueueUploads([kept, taken], to: first, directory: "/srv", taken: ["taken.txt"], answer: nil)
         XCTAssertEqual(model.transfers?.items.map(\.filename), ["kept.txt"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: taken.path), "A copy that isn't sent isn't kept")
-        try await wait { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
+        try await waitUntil { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
         XCTAssertEqual(model.folderChangeCount(first.id, path: "/srv"), 1)
         XCTAssertEqual(model.transferNotice, "Uploaded kept.txt to srv")
         XCTAssertNil(model.sheet, "Starting an upload doesn't take the folder away")
@@ -668,7 +657,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         // An answer goes with the taken name only, and two files of one name are kept beside each other.
         let again = try file("taken.txt"), one = try file("same.txt"), two = try file("same.txt")
         await model.enqueueUploads([again, one, two], to: first, directory: "/srv", taken: ["taken.txt"], answer: .replace)
-        try await wait { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
+        try await waitUntil { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
         let conflicts = await service.uploads.suffix(3).map(\.request.conflict)
         XCTAssertEqual(conflicts, [.replace, .fail, .keepBoth])
         XCTAssertEqual(model.folderChangeCount(first.id, path: "/srv"), 4)
@@ -679,7 +668,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let accent = try file(composed)
         XCTAssertFalse(accent.lastPathComponent.utf8.elementsEqual(composed.utf8))
         await model.enqueueUploads([accent], to: first, directory: "/srv", taken: [composed], answer: .replace)
-        try await wait { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
+        try await waitUntil { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
         let sent = await service.uploads.last?.request
         XCTAssertEqual(sent.map { Array($0.name.utf8) }, Array(composed.utf8))
         XCTAssertEqual(sent?.conflict, .replace)
@@ -790,7 +779,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let drop = FileDrop(accepts: { accepts }, targeted: { targeted.append($0) }) { dropped += $0 }
         let window = try window(showing: UIHostingController(rootView: List { Text("row") }.background(FileDropTarget(drop: drop))))
         var found: UICollectionView?
-        try await wait(for: "the list's drop target", within: Self.hostedView) {
+        try await waitUntil("the list's drop target") {
             found = views(UICollectionView.self, in: window).first { self.target(on: $0) != nil }
             return found != nil
         }
@@ -879,7 +868,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         }
         let window = try window(showing: container)
         var marker: FileDropTarget.Marker?, list: UICollectionView?
-        try await wait(for: "both screens to be laid out", within: Self.hostedView) {
+        try await waitUntil("both screens to be laid out") {
             marker = views(FileDropTarget.Marker.self, in: alone.view).first { $0.bounds.width > 0 }
             list = views(UICollectionView.self, in: other.view).first { $0.bounds.width > 0 }
             return marker != nil && list != nil
@@ -947,12 +936,12 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             }
             return nil
         }
-        try await wait(for: "the first folder's drop target", within: Self.hostedView) { visibleTarget(rows: 3) != nil }
+        try await waitUntil("the first folder's drop target") { visibleTarget(rows: 3) != nil }
         let firstScreen = try XCTUnwrap(visibleTarget(rows: 3)?.coordinator.marker?.screen)
         checkOwnership()
 
         path.pushed = true
-        try await wait(for: "the pushed folder's drop target", within: Self.hostedView) { checkOwnership(); return visibleTarget(rows: 7) != nil }
+        try await waitUntil("the pushed folder's drop target") { checkOwnership(); return visibleTarget(rows: 7) != nil }
         for _ in 0..<40 { checkOwnership(); try await Task.sleep(for: .milliseconds(25)) }
         let second = try XCTUnwrap(visibleTarget(rows: 7))
         XCTAssertFalse(try XCTUnwrap(second.coordinator.marker?.screen) === firstScreen, "A pushed folder is a screen of its own, which is what bounds each target's search")
@@ -966,7 +955,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
 
         path.pushed = false
         for _ in 0..<40 { checkOwnership(); try await Task.sleep(for: .milliseconds(25)) }
-        try await wait(for: "the first folder to take drops again after going back", within: Self.hostedView) {
+        try await waitUntil("the first folder to take drops again after going back") {
             visibleTarget(rows: 3).map { $0.coordinator.takes(session, on: $0.list) } == true
         }
         let first = try XCTUnwrap(visibleTarget(rows: 3))
@@ -1024,12 +1013,12 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
                           arrive: { log.append("arrived \(name)") })
         }
         func open(_ name: String) async throws {
-            try await wait(for: "\(name) to be closing") { gates[name] != nil }
+            try await waitUntil("\(name) to be closing") { gates[name] != nil }
             gates.removeValue(forKey: name)?.resume()
         }
         let firstLeaving = change(.background, "1"), firstReturn = change(.active, "1")
         let secondLeaving = change(.background, "2"), secondReturn = change(.active, "2")
-        try await wait(for: "1 to be closing") { gates["1"] != nil }
+        try await waitUntil("1 to be closing") { gates["1"] != nil }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertNil(gates["2"], "The second closing does not begin while the first is under way.")
         XCTAssertEqual(log, ["left 1", "left 2"], "Both leavings were marked at once.")
@@ -1270,7 +1259,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         var unlocked = false
         manager.protectedDataAvailable = { unlocked }
         let id = try manager.enqueue(profile: first, entry: .init(name: "received.bin", path: "/srv/received.bin", kind: .file, size: 3))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .pendingFinalization)
         XCTAssertTrue(manager.transferSucceeded(id), "Every byte has arrived: the transfer did what its task was for.")
         unlocked = true
@@ -1280,7 +1269,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         // One that failed is still a failure.
         await service.failNext()
         let failed = try manager.enqueue(profile: first, entry: .init(name: "lost.bin", path: "/srv/lost.bin", kind: .file, size: 3))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertNotEqual(manager.items.first { $0.id == failed }?.state, .completed)
         XCTAssertFalse(manager.transferSucceeded(failed))
         XCTAssertFalse(manager.transferSucceeded(UUID()), "Nor is one the queue has never heard of.")
@@ -1299,8 +1288,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         coordinator.endShortTime = { _ in MainActor.assumeIsolated { given = model.transfers?.items.map(\.state) } }
         await service.hold("slow.txt")
         await model.enqueueUploads([try file("slow.txt")], to: first, directory: "/srv")
-        try await wait { await service.waiting == ["slow.txt"] }
-        try await wait { model.transfers?.items.first?.state == .transferring }
+        try await waitUntil { await service.waiting == ["slow.txt"] }
+        try await waitUntil { model.transfers?.items.first?.state == .transferring }
         XCTAssertTrue(coordinator.canContinue, "A few bytes to send: the short time is held.")
         XCTAssertNotNil(expired)
         model.isForeground = false
@@ -1309,7 +1298,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(model.transfers?.items.first?.message, "iOS stopped this background transfer. Retry to continue.")
         XCTAssertFalse(coordinator.canContinue)
         await service.release("slow.txt")
-        try await wait { model.transfers?.activeID == nil }
+        try await waitUntil { model.transfers?.activeID == nil }
         XCTAssertEqual(model.transfers?.items.map(\.state), [.interrupted])
     }
 
@@ -1355,14 +1344,14 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         await service.hold("held.bin")
         await model.enqueueUploads([try file("held.bin")], to: first, directory: "/srv")
         await model.enqueueUploads([try file("other.bin")], to: second, directory: "/data")
-        try await wait { await service.waiting == ["held.bin"] }
+        try await waitUntil { await service.waiting == ["held.bin"] }
 
         var edited = first; edited.host = "moved.invalid"
         await model.saveConnection(edited)
         let stopped = try XCTUnwrap(model.transfers?.items.first)
         XCTAssertEqual(stopped.state, .interrupted)
         XCTAssertEqual(stopped.message, AppModel.changedConnectionTransferMessage)
-        try await wait { model.transfers?.items.last?.state == .completed }
+        try await waitUntil { model.transfers?.items.last?.state == .completed }
         // Made for the connection as it was, it can't be sent over the connection as it is.
         model.retryTransfer(stopped)
         XCTAssertNotNil(model.errorMessage)
@@ -1372,7 +1361,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         // A removed connection takes its transfers with it; the other's stay.
         await model.removeConnection(second)
         // The queue lets go of a transfer it has just finished a moment after marking it finished.
-        try await wait(for: "the removed connection's transfer to go") { model.transfers?.items.map(\.filename) == ["held.bin"] }
+        try await waitUntil("the removed connection's transfer to go") { model.transfers?.items.map(\.filename) == ["held.bin"] }
         XCTAssertEqual(model.transfers(using: edited).count, 1)
     }
 }

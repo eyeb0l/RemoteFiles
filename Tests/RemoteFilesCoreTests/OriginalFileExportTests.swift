@@ -11,14 +11,6 @@ final class OriginalFileExportTests: XCTestCase {
                        size: UInt64? = nil) -> RemoteEntry {
         .init(name: name, path: "/fixture/" + name, kind: kind, size: size)
     }
-    private func waitUntil(_ condition: () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while ContinuousClock.now < deadline {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTFail("Timed out waiting for export state", file: file, line: line)
-    }
     private func prepareAfterDrain(_ exporter: RemoteOriginalExporter, entry: RemoteEntry) async throws -> PreparedOriginalFile {
         let deadline = ContinuousClock.now + .seconds(3)
         while true {

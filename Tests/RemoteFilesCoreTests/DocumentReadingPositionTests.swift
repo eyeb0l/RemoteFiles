@@ -87,7 +87,7 @@ private struct ReadingPositionFixture: View {
         await next.position.prepare(text: next.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
         let nextWindow = try host(next)
         defer { nextWindow.isHidden = true; nextWindow.rootViewController = nil }
-        try await waitUntil({
+        try await waitUntil(self.describeScrollViews(nextWindow)) {
             guard let scroll = self.scrollView(nextWindow) else { return false }
             let overlays = self.views(scroll).compactMap { $0 as? UITextInteractionView }
             guard overlays.indices.contains(anchor.ordinal) else { return false }
@@ -96,12 +96,12 @@ private struct ReadingPositionFixture: View {
             let rect = overlay.convert(overlay.model.caretRect(for: position), to: nextWindow)
             let viewport = scroll.convert(scroll.bounds, to: nextWindow)
             return abs(rect.minY - viewport.minY - anchor.viewportY) < 4
-        }, diagnostics: { self.describeScrollViews(nextWindow) })
+        }
         try await waitUntil { !next.position.overflowGeometry.isRestoringReadingAnchor }
         XCTAssertNotEqual(next.position.rendered.y, 980, "The passage, rather than its old pixel coordinate, must be restored")
         let liveAnchor = try XCTUnwrap(next.position.overflowGeometry.snapshot)
         next.width = 320; next.typeSize = .large
-        try await waitUntil({
+        try await waitUntil(self.describeScrollViews(nextWindow)) {
             guard let scroll = self.scrollView(nextWindow) else { return false }
             let overlays = self.views(scroll).compactMap { $0 as? UITextInteractionView }
             guard overlays.indices.contains(liveAnchor.ordinal) else { return false }
@@ -110,7 +110,7 @@ private struct ReadingPositionFixture: View {
             let rect = overlay.convert(overlay.model.caretRect(for: position), to: nextWindow)
             let viewport = scroll.convert(scroll.bounds, to: nextWindow)
             return abs(scroll.bounds.width - 320) < 1 && abs(rect.minY - viewport.minY - liveAnchor.viewportY) < 4
-        }, diagnostics: { self.describeScrollViews(nextWindow) })
+        }
     }
 
     func testPersistedSourceAnchorRestoresCharacterAtDifferentWidth() async throws {
@@ -129,19 +129,19 @@ private struct ReadingPositionFixture: View {
         await next.position.prepare(text: next.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
         let nextWindow = try host(next)
         defer { nextWindow.isHidden = true; nextWindow.rootViewController = nil }
-        try await waitUntil({
+        try await waitUntil(self.describeScrollViews(nextWindow)) {
             guard let view = self.scrollView(nextWindow) as? SourceTextView, !view.restoreAnchor,
                   let position = view.position(from: view.beginningOfDocument, offset: anchor.character) else { return false }
             return abs(view.caretRect(for: position).minY - view.contentOffset.y - anchor.viewportY) < 4
-        }, diagnostics: { self.describeScrollViews(nextWindow) })
+        }
         XCTAssertNotEqual(next.position.source.y, 980)
         let liveAnchor = try XCTUnwrap(next.position.sourceAnchor)
         next.width = 320; next.typeSize = .large
-        try await waitUntil({
+        try await waitUntil(self.describeScrollViews(nextWindow)) {
             guard let view = self.scrollView(nextWindow) as? SourceTextView, !view.restoreAnchor,
                   let position = view.position(from: view.beginningOfDocument, offset: liveAnchor.character) else { return false }
             return abs(view.bounds.width - 320) < 1 && abs(view.caretRect(for: position).minY - view.contentOffset.y - liveAnchor.viewportY) < 4
-        }, diagnostics: { self.describeScrollViews(nextWindow) })
+        }
     }
 
     func testNonTouchSourceScrollIsSavedAndRestoredAcrossModeSwitch() async throws {
@@ -180,10 +180,10 @@ private struct ReadingPositionFixture: View {
         try await waitUntil { abs(state.position.source.y - end(view)) < 2 }
         try await switchMode(state, toSource: false, in: window)
         try await switchMode(state, toSource: true, in: window)
-        try await waitUntil({
+        try await waitUntil(self.describeScrollViews(window)) {
             guard let restored = self.scrollView(window) as? SourceTextView, restored !== view else { return false }
             return !restored.restoreAnchor && abs(restored.contentOffset.y - end(restored)) < 2
-        }, diagnostics: { self.describeScrollViews(window) })
+        }
     }
 
     func testUnwrappedSourceAnchorClampsHorizontalOffsetAfterLayoutShrinks() async throws {
@@ -226,7 +226,7 @@ private struct ReadingPositionFixture: View {
         state.text = String(repeating: "A readable paragraph without asynchronous code highlighting.\n\n", count: 80)
         let window = try host(state)
         defer { window.isHidden = true; window.rootViewController = nil }
-        try await waitUntil({ self.scrollView(window) != nil }, diagnostics: { self.describeScrollViews(window) })
+        try await waitUntil(self.describeScrollViews(window)) { self.scrollView(window) != nil }
         let cache = state.position.overflowGeometry
         // This test exercises cleanup, not asynchronous overflow measurement.
         // Distinct real keys also exercise the count bound; repeated code blocks
@@ -291,15 +291,6 @@ private struct ReadingPositionFixture: View {
             "label=\($0.accessibilityLabel ?? "nil")"
         }.joined(separator: "\n")
     }
-    private func waitUntil(_ condition: () -> Bool, diagnostics: (() -> String)? = nil,
-                           file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
-        while ContinuousClock.now < deadline {
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTFail("Timed out waiting for reader scroll state\n" + (diagnostics?() ?? ""), file: file, line: line)
-    }
     private func host(_ state: ReadingFixtureState) throws -> UIWindow {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -318,15 +309,13 @@ private struct ReadingPositionFixture: View {
         native.setContentOffset(.init(x: value.x - native.adjustedContentInset.left,
                                      y: value.y - native.adjustedContentInset.top), animated: false)
         (native as? SourceTextView)?.captureReadingAnchor()
-        try await waitUntil({ abs(saved().y - value.y) < 2 }, diagnostics: {
-            "Expected saved=\(value), actual=\(saved())\n" + self.describeScrollViews(window)
-        })
+        try await waitUntil("Expected saved=\(value), actual=\(saved())\n" + self.describeScrollViews(window)) { abs(saved().y - value.y) < 2 }
     }
     private func assertRestored(_ window: UIWindow, to expected: CGPoint) async throws {
-        try await waitUntil({
+        try await waitUntil("Expected restored=\(expected)\n" + self.describeScrollViews(window)) {
             guard let scroll = self.scrollView(window) else { return false }
             return abs(self.offset(scroll).y - expected.y) < 2 && abs(self.offset(scroll).x - expected.x) < 2
-        }, diagnostics: { "Expected restored=\(expected)\n" + self.describeScrollViews(window) })
+        }
     }
     private func switchMode(_ state: ReadingFixtureState, toSource source: Bool,
                             in window: UIWindow) async throws {
@@ -334,8 +323,7 @@ private struct ReadingPositionFixture: View {
         state.source = source
         // Wait for the conditional branch to mount its own viewport. The old rendered
         // scroll view can remain in the hierarchy during the source mode transition.
-        try await waitUntil({ self.scrollView(window).map { $0 !== previous } ?? false },
-                            diagnostics: { self.describeScrollViews(window) })
+        try await waitUntil(self.describeScrollViews(window)) { self.scrollView(window).map { $0 !== previous } ?? false }
     }
 
     func testRecreatedReaderRestoresActualRenderedAndSourceViewportsFromDisk() async throws {
@@ -367,12 +355,10 @@ private struct ReadingPositionFixture: View {
             firstWindow.isHidden = true; firstWindow.rootViewController = nil
             secondWindow.isHidden = true; secondWindow.rootViewController = nil; previousWindow?.makeKey()
         }
-        try await waitUntil({
+        try await waitUntil("Cold restore expected=\(rendered), saved=\(recreated.position.rendered)\n" + self.describeScrollViews(secondWindow)) {
             guard let scroll = self.scrollView(secondWindow) else { return false }
             return abs(self.offset(scroll).y - rendered.y) < 2
-        }, diagnostics: {
-            "Cold restore expected=\(rendered), saved=\(recreated.position.rendered)\n" + self.describeScrollViews(secondWindow)
-        })
+        }
         XCTAssertEqual(recreated.position.rendered.y, rendered.y, accuracy: 2)
         try await switchMode(recreated, toSource: true, in: secondWindow)
         try await assertRestored(secondWindow, to: source)
@@ -392,10 +378,10 @@ private struct ReadingPositionFixture: View {
         let firstWindow = try host(first)
         defer { firstWindow.isHidden = true; firstWindow.rootViewController = nil; previousWindow?.makeKey() }
         let expected = CGPoint(x: 900, y: 600)
-        try await waitUntil({
+        try await waitUntil(self.describeScrollViews(firstWindow)) {
             guard let scroll = self.scrollView(firstWindow) else { return false }
             return scroll.contentSize.width > expected.x + scroll.bounds.width
-        }, diagnostics: { self.describeScrollViews(firstWindow) })
+        }
         try await scroll(firstWindow, to: expected, saved: { first.position.source })
         XCTAssertEqual(first.position.source.x, expected.x, accuracy: 2)
         await first.position.flush()
@@ -450,10 +436,10 @@ private struct ReadingPositionFixture: View {
     }
     private func assertParentLinkHitMap(_ window: UIWindow) async throws {
         let reference = "../Navigation%20guide.md"
-        try await waitUntil({
+        try await waitUntil("The short rendered document's actual native overlay has no parent-link hit map") {
             guard let overlay = self.textInteractionOverlay(window) else { return false }
             return self.linkPoint(in: overlay, reference: reference) != nil
-        }, diagnostics: { "The short rendered document's actual native overlay has no parent-link hit map" })
+        }
         let overlay = try XCTUnwrap(textInteractionOverlay(window))
         let point = try XCTUnwrap(linkPoint(in: overlay, reference: reference))
         XCTAssertEqual(overlay.model.url(for: point)?.absoluteString, reference)
@@ -494,14 +480,12 @@ private struct ReadingPositionFixture: View {
         state.paragraphGap = 48
         // Two paragraph boxes gain 48 points each. Their text/layout anchors persist;
         // the parent link's actual position must move while the same model stays alive.
-        try await waitUntil({
+        try await waitUntil("Expected parent hit point to move96pt from \(oldPoint); actual=\(String(describing: self.linkPoint(in: overlay, reference: reference))) bounds=\(overlay.bounds)") {
             guard let current = self.textInteractionOverlay(window), current === overlay,
                   current.bounds.height >= oldHeight + 90,
                   let point = self.linkPoint(in: current, reference: reference) else { return false }
             return abs(point.y - oldPoint.y - 96) <= 4
-        }, diagnostics: {
-            "Expected parent hit point to move96pt from \(oldPoint); actual=\(String(describing: self.linkPoint(in: overlay, reference: reference))) bounds=\(overlay.bounds)"
-        })
+        }
         XCTAssertTrue(textInteractionOverlay(window) === overlay, "Layout changes must update the existing selection overlay")
         let newPoint = try XCTUnwrap(linkPoint(in: overlay, reference: reference))
         XCTAssertEqual(newPoint.y, oldPoint.y + 96, accuracy: 4)

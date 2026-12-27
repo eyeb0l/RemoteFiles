@@ -2,13 +2,6 @@ import XCTest
 @testable import RemoteFilesCore
 
 final class TransferIdleDeadlineTests: XCTestCase {
-    private func wait(_ condition: @escaping () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while !(await condition()) {
-            guard ContinuousClock.now < deadline else { throw TestFailure.waitTimedOut }
-            await Task.yield()
-        }
-    }
 
     func testPositiveProgressAllowsTransferBeyondOriginalTotalBudget() async throws {
         let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = TestCounter()
@@ -17,7 +10,7 @@ final class TransferIdleDeadlineTests: XCTestCase {
                 try await transfer.run($0)
             }
         }
-        try await wait { await transfer.isWaiting && clock.pendingSleeps > 0 }
+        try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
         // Five real byte receipts over 250 virtual seconds exceed the old180-second total
         // budget. No wall-clock waiting and no periodic UI event can keep this timer alive.
         for _ in 0..<5 {
@@ -41,9 +34,9 @@ final class TransferIdleDeadlineTests: XCTestCase {
                 try await transfer.run($0)
             }
         }
-        try await wait { await transfer.isWaiting && clock.pendingSleeps > 0 }
+        try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
         clock.advance(by: .seconds(60))
-        try await wait { closed.value == 1 }
+        try await waitUntil { closed.value == 1 }
         XCTAssertEqual(returned.value, 0, "The caller must retain its transfer slot while cancelled work drains")
         await transfer.finish(.failure(TestFailure.channelClosed))
         do { _ = try await task.value; XCTFail("Idle transfer must time out") }
@@ -59,13 +52,13 @@ final class TransferIdleDeadlineTests: XCTestCase {
                 try await transfer.run($0)
             }
         }
-        try await wait { await transfer.isWaiting && clock.pendingSleeps > 0 }
+        try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
         clock.advance(by: .seconds(50))
         await transfer.receive(0)
         await transfer.receive(-1)
         clock.advance(by: .seconds(10))
         await transfer.receive(1024)
-        try await wait { closed.value == 1 }
+        try await waitUntil { closed.value == 1 }
         await transfer.finish(.success(1024))
         do { _ = try await task.value; XCTFail("Empty reads and late data cannot revive the transfer") }
         catch { guard case RemoteFileError.timedOut = error else { return XCTFail("Expected idle timeout, got \(error)") } }
@@ -78,12 +71,12 @@ final class TransferIdleDeadlineTests: XCTestCase {
                 try await transfer.run($0)
             }
         }
-        try await wait { await transfer.isWaiting && clock.pendingSleeps > 0 }
+        try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
         clock.advance(by: .seconds(50)); await transfer.receive(1)
         clock.advance(by: .seconds(50))
         XCTAssertEqual(closed.value, 0)
         clock.advance(by: .seconds(10))
-        try await wait { closed.value == 1 }
+        try await waitUntil { closed.value == 1 }
         await transfer.finish(.failure(TestFailure.channelClosed))
         do { _ = try await task.value; XCTFail("A stalled transfer must expire after its last byte") }
         catch { guard case RemoteFileError.timedOut = error else { return XCTFail("Expected idle timeout, got \(error)") } }
@@ -97,9 +90,9 @@ final class TransferIdleDeadlineTests: XCTestCase {
                 try await transfer.run($0)
             }
         }
-        try await wait { await transfer.isWaiting && clock.pendingSleeps > 0 }
+        try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
         task.cancel()
-        try await wait { closed.value == 1 }
+        try await waitUntil { closed.value == 1 }
         XCTAssertEqual(returned.value, 0)
         await transfer.finish(.success(1))
         do { _ = try await task.value; XCTFail("Cancellation must not publish late success") }

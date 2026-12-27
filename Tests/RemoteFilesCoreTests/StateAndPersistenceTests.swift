@@ -279,8 +279,7 @@ final class StateAndPersistenceTests: XCTestCase {
         let first = Task { try await service.readFile(profile: connection, path: "/report.md", limit: 100) }
         try await waitForStarts(base, reads: 1)
         let second = Task { try await service.readFile(profile: connection, path: "/report.md", limit: 100) }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while await service.readWaiterCount < 2, ContinuousClock.now < deadline { await Task.yield() }
+        try await waitUntil { await service.readWaiterCount >= 2 }
         let joined = await service.readWaiterCount
         XCTAssertEqual(joined, 2)
         first.cancel()
@@ -300,8 +299,7 @@ final class StateAndPersistenceTests: XCTestCase {
         try await waitForStarts(base, reads: 1)
         request.cancel()
         do { _ = try await request.value; XCTFail("Cancelled waiter returned bytes") } catch is CancellationError {}
-        let deadline = ContinuousClock.now + .seconds(5)
-        while await base.counts().cancellations == 0, ContinuousClock.now < deadline { await Task.yield() }
+        try await waitUntil { await base.counts().cancellations > 0 }
         let cancelled = await base.counts()
         XCTAssertEqual(cancelled.cancellations, 1)
         await base.release()
@@ -401,13 +399,10 @@ final class StateAndPersistenceTests: XCTestCase {
     }
 
     private func waitForStarts(_ service: ControlledFileService, reads: Int, lists: Int = 0) async throws {
-        for _ in 0..<1_000 {
+        try await waitUntil("The controlled requests did not start") {
             let counts = await service.counts()
-            if counts.reads >= reads && counts.lists >= lists { return }
-            try await Task.sleep(nanoseconds: 1_000_000)
+            return counts.reads >= reads && counts.lists >= lists
         }
-        XCTFail("Controlled requests did not start")
-        throw ControlledFileService.FixtureError.unavailable
     }
 }
 

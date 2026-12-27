@@ -9,14 +9,9 @@ import RemoteFilesCore
         await withCheckedContinuation { self.continuation = $0 }
     }
     func waitUntilSuspended() async throws {
-        let deadline = ContinuousClock.now + .seconds(2)
-        while continuation == nil {
-            guard ContinuousClock.now < deadline else { throw GateTimeout() }
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await waitUntil { continuation != nil }
     }
     func resume() { continuation?.resume(); continuation = nil }
-    private struct GateTimeout: Error {}
 }
 
 @MainActor final class ReaderCancellationTests: XCTestCase {
@@ -29,8 +24,7 @@ import RemoteFilesCore
             }
         }
         try await gate.waitUntilSuspended()
-        let deadline = ContinuousClock.now + .seconds(5)
-        while navigation.index == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { navigation.index != nil }
         XCTAssertEqual(navigation.index?.headings.first?.title, "Heading")
         gate.resume()
         await work.value

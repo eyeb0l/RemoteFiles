@@ -15,14 +15,6 @@ final class TransferManagerTests: XCTestCase {
         try bytes.write(to: url)
         return url
     }
-    private func wait(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while ContinuousClock.now < deadline {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTFail("Timed out waiting for transfers")
-    }
 
     func testCopyFallbackStagesOffMainAndHonoursInterruptionsDuringTheCopy() async throws {
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
@@ -35,7 +27,7 @@ final class TransferManagerTests: XCTestCase {
         }
         let source = try file("other-volume.txt")
         try await manager.enqueueUpload(consuming: source, named: "other-volume.txt", to: profile, directory: "/srv", service: service)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let received = await service.received["other-volume.txt"]
         XCTAssertEqual(received, try Data(contentsOf: source))
 
@@ -80,7 +72,7 @@ final class TransferManagerTests: XCTestCase {
         let source = try file("large.bin", Data(repeating: 7, count: 4_000))
         try await manager.enqueueUpload(consuming: source, named: "large.bin", to: profile, directory: "/srv", service: service)
         await fulfillment(of: [writing], timeout: 5)
-        try await wait { await service.waiting == ["large.bin"] }
+        try await waitUntil { await service.waiting == ["large.bin"] }
         resume.signal()
         let draining = manager.interruptNow(reason: "Suspending")
         let list = directory.appendingPathComponent(TransferManager.listName)
@@ -101,9 +93,9 @@ final class TransferManagerTests: XCTestCase {
         let queued = try await manager.enqueueUpload(consuming: file("b"), named: "b", to: profile, directory: "/srv", service: service)
         try await manager.enqueueUpload(consuming: file("c"), named: "c", to: profile, directory: "/srv", service: service)
         manager.pause(queued)
-        try await wait { await service.waiting == ["a"] }
+        try await waitUntil { await service.waiting == ["a"] }
         manager.pause(id)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.paused, .paused, .completed])
         let version = try XCTUnwrap(manager.items.first?.partialVersion)
         XCTAssertTrue(manager.items[0].keepsPartialBytes)
@@ -116,7 +108,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertNil(restored.activeID)
         await service.release("a")
         restored.setForeground(true)
-        try await wait { restored.activeID == nil }
+        try await waitUntil { restored.activeID == nil }
         let resumed = await service.requests.last?.request.resumeVersion, removed = await service.removedPartials
         XCTAssertEqual(resumed, version)
         XCTAssertTrue(removed.isEmpty)
@@ -128,10 +120,10 @@ final class TransferManagerTests: XCTestCase {
         let service = UploadFixture(held: ["a"], confirmsBeforeHolding: true)
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: file("a"), named: "a", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["a"] }
+        try await waitUntil { await service.waiting == ["a"] }
         manager.pause(id)
         manager.remove(id, service: service)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let removed = await service.removedPartials
         XCTAssertEqual(removed, [UploadRequest.partialName(for: id)])
         XCTAssertTrue(manager.items.isEmpty)
@@ -146,16 +138,16 @@ final class TransferManagerTests: XCTestCase {
             let manager = try TransferManager(directory: directory)
             for name in ["a", "b"] {
                 let id = try await manager.enqueueUpload(consuming: file(name), named: name, to: profile, directory: "/srv", service: service)
-                try await wait { await service.waiting.contains(name) }
+                try await waitUntil { await service.waiting.contains(name) }
                 manager.pause(id)
-                try await wait { manager.activeID == nil }
+                try await waitUntil { manager.activeID == nil }
             }
             manager.removeAll(service: service)
-            try await wait { await service.removedPartials.count == 1 }
+            try await waitUntil { await service.removedPartials.count == 1 }
             if scoped { await manager.interrupt(reason: "Edited", where: { $0.destination.id == self.profile.id }) }
             else { await manager.interrupt(reason: "Disconnected") }
-            try await wait { await service.cancelledCleanup }
-            try await wait { await service.sessionCloses + service.disconnects >= 3 }
+            try await waitUntil { await service.cancelledCleanup }
+            try await waitUntil { await service.sessionCloses + service.disconnects >= 3 }
             let removed = await service.removedPartials
             XCTAssertEqual(removed.count, 1)
         }
@@ -172,7 +164,7 @@ final class TransferManagerTests: XCTestCase {
                                            service: service, onCompletion: { completed.append($0) })
         XCTAssertFalse(FileManager.default.fileExists(atPath: picked.path), "The queue takes the copy it was given")
         XCTAssertEqual(manager.items.first?.expectedBytes, UInt64(bytes.count))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.completed])
         XCTAssertEqual(manager.items.first?.sentBytes, UInt64(bytes.count))
         XCTAssertNil(manager.items.first?.partialVersion)
@@ -187,7 +179,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(request.request.partialName, UploadRequest.partialName(for: id))
         XCTAssertEqual(request.request.limit, TransferManager.maximumUploadBytes)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path), "The staged copy goes once it has been sent")
-        try await wait { await service.sessionCloses == 1 }
+        try await waitUntil { await service.sessionCloses == 1 }
         let disconnects = await service.disconnects
         XCTAssertEqual(disconnects, 0, "Finishing must not lock keys browsing still uses")
     }
@@ -199,13 +191,13 @@ final class TransferManagerTests: XCTestCase {
         for name in ["a.txt", "b.txt", "c.txt"] {
             try await manager.enqueueUpload(consuming: try file(name), named: name, to: profile, directory: "/srv", service: service)
         }
-        try await wait { await service.waiting == ["c.txt"] }
+        try await waitUntil { await service.waiting == ["c.txt"] }
         XCTAssertEqual(manager.items.map(\.state), [.completed, .completed, .transferring])
         var closes = await service.sessionCloses
         XCTAssertEqual(closes, 0, "A connection with more work queued for it stays open between files")
         await service.release("c.txt")
-        try await wait { manager.activeID == nil }
-        try await wait { await service.sessionCloses == 1 }
+        try await waitUntil { manager.activeID == nil }
+        try await waitUntil { await service.sessionCloses == 1 }
         closes = await service.sessionCloses
         XCTAssertEqual(closes, 1)
     }
@@ -217,14 +209,14 @@ final class TransferManagerTests: XCTestCase {
         let service = UploadFixture(holdsClose: true)
         let manager = try TransferManager(directory: directory)
         try await manager.enqueueUpload(consuming: try file("first.txt"), named: "first.txt", to: profile, directory: "/srv", service: service)
-        try await wait { await service.closing }
+        try await waitUntil { await service.closing }
         try await manager.enqueueUpload(consuming: try file("second.txt"), named: "second.txt", to: profile, directory: "/srv", service: service)
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(manager.items.map(\.state), [.completed, .queued])
         var started = await service.requests.count
         XCTAssertEqual(started, 1, "Nothing starts until the close has finished")
         await service.finishClose()
-        try await wait { manager.items.last?.state == .completed }
+        try await waitUntil { manager.items.last?.state == .completed }
         started = await service.requests.count
         XCTAssertEqual(started, 2)
     }
@@ -236,7 +228,7 @@ final class TransferManagerTests: XCTestCase {
         var failures: [String] = []
         let id = try await manager.enqueueUpload(consuming: try file("video.mov", Data(repeating: 9, count: 5_000)), named: "video.mov",
                                            to: profile, directory: "/srv", service: service, onFailure: { error, _ in failures.append("\(error)") })
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let failed = try XCTUnwrap(manager.items.first)
         XCTAssertEqual(failed.state, .failed)
         XCTAssertEqual(failed.message, RemoteFileError.connectionEnded.localizedDescription)
@@ -252,7 +244,7 @@ final class TransferManagerTests: XCTestCase {
         let reopened = try TransferManager(directory: directory)
         XCTAssertEqual(reopened.items.first?.partialVersion, version)
         try reopened.retry(id, profiles: [profile], service: service)
-        try await wait { reopened.activeID == nil }
+        try await waitUntil { reopened.activeID == nil }
         XCTAssertEqual(reopened.items.map(\.state), [.completed])
         let resumed = await service.requests.last?.request.resumeVersion
         XCTAssertEqual(resumed, version)
@@ -265,7 +257,7 @@ final class TransferManagerTests: XCTestCase {
         let service = UploadFixture(failures: ["notes.txt": [RemoteUploadError.destinationExists("notes.txt")]], published: ["notes.txt": "notes 2.txt"])
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: try file("notes.txt"), named: "notes.txt", to: profile, directory: "/srv", service: service)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         var item = try XCTUnwrap(manager.items.first)
         XCTAssertEqual(item.state, .failed)
         XCTAssertTrue(item.nameTaken)
@@ -274,7 +266,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(removed, [])
 
         try manager.retry(id, profiles: [profile], conflict: .keepBoth, service: service)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         item = try XCTUnwrap(manager.items.first)
         XCTAssertEqual(item.state, .completed)
         XCTAssertFalse(item.nameTaken)
@@ -293,10 +285,10 @@ final class TransferManagerTests: XCTestCase {
         let manager = try TransferManager(directory: directory)
         let held = try await manager.enqueueUpload(consuming: try file("held.bin"), named: "held.bin", to: profile, directory: "/srv", service: service)
         let denied = try await manager.enqueueUpload(consuming: try file("denied.bin"), named: "denied.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["held.bin"] }
+        try await waitUntil { await service.waiting == ["held.bin"] }
         manager.cancel(held)
         XCTAssertEqual(manager.activeID, held, "A cancelled transfer keeps its slot until it has drained")
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.cancelled, .failed])
         XCTAssertNil(manager.items[0].partialVersion)
         XCTAssertNil(manager.items[1].partialVersion, "A refusal Retry would only repeat keeps nothing")
@@ -306,14 +298,14 @@ final class TransferManagerTests: XCTestCase {
         // A cancelled upload can be sent again: its staged file is still there.
         try manager.retry(held, profiles: [profile], service: service)
         await service.release("held.bin")
-        try await wait { manager.items[0].state == .completed }
+        try await waitUntil { manager.items[0].state == .completed }
         // Removing one that kept bytes asks the server to drop them.
         let lost = UploadFixture(failures: ["lost.bin": [RemoteFileError.timedOut]])
         let id = try await manager.enqueueUpload(consuming: try file("lost.bin"), named: "lost.bin", to: profile, directory: "/srv", service: lost)
-        try await wait { manager.activeID == nil && manager.items.last?.state == .failed }
+        try await waitUntil { manager.activeID == nil && manager.items.last?.state == .failed }
         manager.remove(id, service: lost)
         XCTAssertNil(manager.items.first { $0.id == id })
-        try await wait { await lost.removedPartials == [UploadRequest.partialName(for: id)] }
+        try await waitUntil { await lost.removedPartials == [UploadRequest.partialName(for: id)] }
     }
 
     /// Clear Finished takes a cancelled transfer out of the list. One cancelled a moment ago still has the
@@ -323,11 +315,11 @@ final class TransferManagerTests: XCTestCase {
         let service = UploadFixture(held: ["held.bin"])
         let manager = try TransferManager(directory: directory)
         let held = try await manager.enqueueUpload(consuming: try file("held.bin"), named: "held.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["held.bin"] }
+        try await waitUntil { await service.waiting == ["held.bin"] }
         manager.cancel(held)
         XCTAssertEqual(manager.activeID, held)
         manager.removeFinished()
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.id), [], "It goes from the list once it has stopped")
         let removed = await service.removedPartials
         XCTAssertEqual(removed, [UploadRequest.partialName(for: held)])
@@ -336,13 +328,13 @@ final class TransferManagerTests: XCTestCase {
         // One that has finished and is closing its connection goes too, and the transfer after it stays.
         let slow = UploadFixture(holdsClose: true)
         let done = try await manager.enqueueUpload(consuming: try file("done.bin"), named: "done.bin", to: profile, directory: "/srv", service: slow)
-        try await wait { await slow.closing }
+        try await waitUntil { await slow.closing }
         XCTAssertEqual(manager.items.map(\.state), [.completed])
         XCTAssertEqual(manager.activeID, done)
         manager.removeFinished()
         let next = try await manager.enqueueUpload(consuming: try file("next.bin"), named: "next.bin", to: profile, directory: "/srv", service: slow)
         await slow.finishClose()
-        try await wait { manager.activeID == nil && manager.items.first?.state == .completed }
+        try await waitUntil { manager.activeID == nil && manager.items.first?.state == .completed }
         XCTAssertEqual(manager.items.map(\.id), [next])
     }
 
@@ -356,7 +348,7 @@ final class TransferManagerTests: XCTestCase {
         for number in 1..<TransferManager.maximumItems {
             try await manager.enqueueUpload(consuming: try file("queued.bin"), named: "queued \(number).bin", to: profile, directory: "/srv", service: service)
         }
-        try await wait { await service.waiting == ["held.bin"] }
+        try await waitUntil { await service.waiting == ["held.bin"] }
         manager.cancel(held)
         XCTAssertEqual(manager.activeID, held)
         do {
@@ -365,7 +357,7 @@ final class TransferManagerTests: XCTestCase {
         } catch TransferManagerError.queueFull {}
         XCTAssertNotNil(manager.items.first { $0.id == held })
         manager.removeAll()
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.count, 0)
         let removed = await service.removedPartials
         XCTAssertEqual(removed, [UploadRequest.partialName(for: held)])
@@ -381,10 +373,10 @@ final class TransferManagerTests: XCTestCase {
         let listed = RemoteEntry(name: "grown.log", path: "/data/grown.log", kind: .file, size: 1_000)
         try manager.enqueueCopy(of: listed.selectedForTransfer, from: other, to: profile, directory: "/srv", service: service)
         XCTAssertEqual(manager.items.first?.expectedBytes, 1_000)
-        try await wait { await service.waiting == ["grown.log"] }
+        try await waitUntil { await service.waiting == ["grown.log"] }
         XCTAssertEqual(manager.items.first?.expectedBytes, UInt64(bytes.count))
         await service.release("grown.log")
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
         XCTAssertEqual(manager.items.first?.progress.totalBytes, UInt64(bytes.count))
     }
@@ -400,7 +392,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertTrue(queued.isCopy)
         XCTAssertEqual(queued.source, .remote(profile: other, path: "/data/exports/dump.sql", canonicalRoot: "/data/exports"))
         XCTAssertEqual(queued.profiles, [profile, other])
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
         let received = await service.received["dump.sql"]
         XCTAssertEqual(received, bytes)
@@ -429,7 +421,7 @@ final class TransferManagerTests: XCTestCase {
         let manager = try TransferManager(directory: directory)
         _ = try await manager.enqueueUpload(consuming: try file("held.bin"), named: "held.bin", to: profile, directory: "/srv", service: service)
         _ = try await manager.enqueueUpload(consuming: try file("queued.bin"), named: "queued.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["held.bin"] }
+        try await waitUntil { await service.waiting == ["held.bin"] }
         let draining = manager.interruptNow(reason: "Stopped by the test")
         // Nothing has been awaited since the call.
         XCTAssertEqual(manager.items.map(\.state), [.interrupted, .interrupted])
@@ -437,7 +429,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(saved.components(separatedBy: "Stopped by the test").count - 1, 2, "Both rows are saved as interrupted.")
         await service.release("held.bin")
         await draining.value
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.interrupted, .interrupted])
         let sent = await service.requests.map(\.request.name)
         XCTAssertEqual(sent, ["held.bin"], "The queued transfer never started.")
@@ -451,7 +443,7 @@ final class TransferManagerTests: XCTestCase {
         let running = try await manager.enqueueUpload(consuming: try file("third-held.bin"), named: "third-held.bin", to: third, directory: "/srv", service: service)
         let copy = try manager.enqueueCopy(of: .init(name: "copy.bin", path: "/data/copy.bin", kind: .file, size: 3), from: other, to: profile, directory: "/srv", service: service)
         let queued = try await manager.enqueueUpload(consuming: try file("queued.bin"), named: "queued.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["third-held.bin"] }
+        try await waitUntil { await service.waiting == ["third-held.bin"] }
 
         // A copy is stopped by its source connection as well as its destination.
         await manager.interrupt(reason: "Changed", where: { $0.profiles.contains { $0.id == self.other.id } })
@@ -466,7 +458,7 @@ final class TransferManagerTests: XCTestCase {
         closes = await service.sessionCloses
         XCTAssertGreaterThanOrEqual(closes, 1, "The active transfer's connections close so that it drains")
         // The queue isn't stopped: the next transfer starts and finishes.
-        try await wait { manager.items.first { $0.id == queued }?.state == .completed }
+        try await waitUntil { manager.items.first { $0.id == queued }?.state == .completed }
         XCTAssertEqual(manager.items.first { $0.id == copy }?.state, .interrupted)
         let disconnects = await service.disconnects
         XCTAssertEqual(disconnects, 0, "Stopping some transfers must not lock keys the others use")
@@ -476,7 +468,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertThrowsError(try manager.retry(copy, profiles: [profile, edited], service: service))
         XCTAssertThrowsError(try manager.retry(copy, profiles: [profile], service: service))
         try manager.retry(copy, profiles: [other, profile], service: service)
-        try await wait { manager.items.first { $0.id == copy }?.state == .completed }
+        try await waitUntil { manager.items.first { $0.id == copy }?.state == .completed }
     }
 
     func testDisconnectStopsEverythingAndNothingStartsInTheBackground() async throws {
@@ -487,7 +479,7 @@ final class TransferManagerTests: XCTestCase {
         manager.setForeground(true, sceneID: scene)
         let held = try await manager.enqueueUpload(consuming: try file("held.bin"), named: "held.bin", to: profile, directory: "/srv", service: service)
         let queued = try await manager.enqueueUpload(consuming: try file("queued.bin"), named: "queued.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["held.bin"] }
+        try await waitUntil { await service.waiting == ["held.bin"] }
         await manager.interrupt(reason: "Transfer interrupted. Retry to continue.")
         XCTAssertEqual(manager.items.map(\.state), [.interrupted, .interrupted])
         XCTAssertNil(manager.activeID)
@@ -501,7 +493,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(manager.items.first { $0.id == queued }?.state, .queued)
         XCTAssertNil(manager.activeID)
         manager.setForeground(true, sceneID: scene)
-        try await wait { manager.items.first { $0.id == queued }?.state == .completed }
+        try await waitUntil { manager.items.first { $0.id == queued }?.state == .completed }
         XCTAssertEqual(manager.items.first { $0.id == held }?.state, .interrupted)
     }
 
@@ -511,7 +503,7 @@ final class TransferManagerTests: XCTestCase {
         let manager = try TransferManager(directory: directory)
         let first = try await manager.enqueueUpload(consuming: try file("first.bin"), named: "first.bin", to: profile, directory: "/srv", service: service)
         let second = try await manager.enqueueUpload(consuming: try file("second.bin"), named: "second.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["first.bin"] }
+        try await waitUntil { await service.waiting == ["first.bin"] }
         try FileManager.default.removeItem(at: directory.appendingPathComponent(second.uuidString))
         let stray = directory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: stray, withIntermediateDirectories: true)
@@ -529,7 +521,7 @@ final class TransferManagerTests: XCTestCase {
                        "Nothing owns what was being copied in for an upload that was never queued")
         XCTAssertThrowsError(try reopened.retry(second, profiles: [profile], service: service))
         manager.cancel(first)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
     }
 
     /// The partial copy is on the server, so what the list shows after the app was closed mid-transfer is what
@@ -541,9 +533,9 @@ final class TransferManagerTests: XCTestCase {
         manager.progressSaveInterval = .zero
         let source = try file("large.bin", Data(repeating: 7, count: 4_000))
         let id = try await manager.enqueueUpload(consuming: source, named: "large.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["large.bin"] }
+        try await waitUntil { await service.waiting == ["large.bin"] }
         let list = directory.appendingPathComponent(TransferManager.listName)
-        try await wait { (try? TransferManager.readList(list)?.items.first?.sentBytes) == 1_000 }
+        try await waitUntil { (try? TransferManager.readList(list)?.items.first?.sentBytes) == 1_000 }
 
         // The app is closed: nothing tells the queue, and the next launch reads what was saved.
         let reopened = try TransferManager(directory: directory)
@@ -553,7 +545,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertTrue(kept.keepsPartialBytes, "Transfers says how much was sent and that Retry continues from there")
         XCTAssertNotNil(kept.partialVersion)
         manager.cancel(id)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
     }
 
     /// The saved list can't be written while the device is locked. What a transfer did then is kept in memory
@@ -564,12 +556,12 @@ final class TransferManagerTests: XCTestCase {
         let manager = try TransferManager(directory: directory)
         manager.setForeground(true)
         _ = try await manager.enqueueUpload(consuming: try file("report.txt"), named: "report.txt", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["report.txt"] }
+        try await waitUntil { await service.waiting == ["report.txt"] }
         // As while locked: nothing can be written in the queue's folder.
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
         addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
         await service.release("report.txt")
-        try await wait { manager.items.first?.state == .completed && manager.activeID == nil }
+        try await waitUntil { manager.items.first?.state == .completed && manager.activeID == nil }
         XCTAssertNotNil(manager.persistenceError)
         // Read as a file: on iOS a queue can't even be opened on a folder it can't write to.
         let manifest = directory.appendingPathComponent("transfers.json")
@@ -606,12 +598,12 @@ final class TransferManagerTests: XCTestCase {
         let manager = try TransferManager(directory: directory)
         manager.progressSaveInterval = .zero
         _ = try await manager.enqueueUpload(consuming: try file("report.txt", Data(repeating: 7, count: 4_000)), named: "report.txt", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["report.txt"] }
+        try await waitUntil { await service.waiting == ["report.txt"] }
         // The device locks: the list can no longer be rewritten.
         struct Locked: Error {}
         manager.writeList = { _, _ in throw Locked() }
         await service.release("report.txt")
-        try await wait { manager.items.first?.state == .completed && manager.activeID == nil }
+        try await waitUntil { manager.items.first?.state == .completed && manager.activeID == nil }
         XCTAssertNotNil(manager.persistenceError)
         let list = directory.appendingPathComponent(TransferManager.listName), unsaved = directory.appendingPathComponent(TransferManager.unsavedListName)
         let saved = try XCTUnwrap(TransferManager.readList(list)).items
@@ -721,7 +713,7 @@ final class TransferManagerTests: XCTestCase {
         } catch TransferManagerError.notRegularFile {}
         XCTAssertTrue(manager.items.isEmpty)
         try await manager.enqueueUpload(consuming: source, named: "fine.txt", to: profile, directory: "/srv", service: service)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         manager.removeFinished()
         XCTAssertTrue(manager.items.isEmpty)
         XCTAssertTrue(try TransferManager(directory: directory).items.isEmpty, "The cleared list is what is saved")
@@ -749,14 +741,14 @@ final class TransferManagerTests: XCTestCase {
         let service = UploadFixture(held: ["paused.bin"])
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: try file("paused.bin"), named: "paused.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["paused.bin"] }
+        try await waitUntil { await service.waiting == ["paused.bin"] }
         manager.pause(id)
-        try await wait { manager.activeID == nil && manager.items.first?.state == .paused }
+        try await waitUntil { manager.activeID == nil && manager.items.first?.state == .paused }
         await manager.interrupt(reason: "Disconnected.")
         XCTAssertEqual(manager.items.first?.state, .paused, "Paused uploads stay paused through Disconnect")
         manager.remove(id, service: service)
         XCTAssertTrue(manager.items.isEmpty)
-        try await wait { await service.removedPartials == [UploadRequest.partialName(for: id)] }
+        try await waitUntil { await service.removedPartials == [UploadRequest.partialName(for: id)] }
     }
 
     func testPausingJustAsUploadPublishesRecordsCompletionInsteadOfLeavingStalePause() async throws {
@@ -766,10 +758,10 @@ final class TransferManagerTests: XCTestCase {
         var completed = false
         let id = try await manager.enqueueUpload(consuming: try file("race.bin"), named: "race.bin", to: profile, directory: "/srv",
                                            service: published, onCompletion: { _ in completed = true })
-        try await wait { await published.inPublish }
+        try await waitUntil { await published.inPublish }
         manager.pause(id)
         await published.finishPublish()
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
         XCTAssertNil(manager.items.first?.partialVersion)
         XCTAssertTrue(completed)
@@ -781,10 +773,10 @@ final class TransferManagerTests: XCTestCase {
         let service = UploadFixture(held: ["active.bin"])
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: try file("active.bin"), named: "active.bin", to: profile, directory: "/srv", service: service)
-        try await wait { await service.waiting == ["active.bin"] }
+        try await waitUntil { await service.waiting == ["active.bin"] }
         manager.cancel(id)
         await manager.interrupt(reason: "Disconnected.")
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let removed = await service.removedPartials
         XCTAssertTrue(removed.isEmpty, "A cancel before Disconnect must not reconnect to delete the partial after Disconnect")
     }

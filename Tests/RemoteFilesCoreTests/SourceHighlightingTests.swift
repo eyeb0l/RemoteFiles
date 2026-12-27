@@ -23,14 +23,9 @@ private actor HighlightTokenizationGate {
         return tokens
     }
     func waitUntilSuspended() async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while continuation == nil {
-            guard ContinuousClock.now < deadline else { throw GateTimeout() }
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await waitUntil { continuation != nil }
     }
     func resume() { released = true; continuation?.resume(); continuation = nil }
-    private struct GateTimeout: Error {}
 }
 
 final class SourceHighlightingTests: XCTestCase {

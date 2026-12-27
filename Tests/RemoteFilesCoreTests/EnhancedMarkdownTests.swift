@@ -117,9 +117,7 @@ import WebKit
         let controller = UIViewController(); controller.view = view; window.rootViewController = controller
         window.makeKeyAndVisible()
         view.loadHTMLString(EnhancedMarkdownWebView.html, baseURL: nil)
-        let deadline = ContinuousClock.now + .seconds(20)
-        while !probe.finished, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
-        XCTAssertTrue(probe.finished, "The offline renderer must initialize")
+        try await waitUntil("The offline renderer must initialize") { probe.finished }
         return view
     }
     private func render(_ source: String, in view: WKWebView) async throws -> [String: Any] {
@@ -199,19 +197,11 @@ import WebKit
         }
         let controller = UIHostingController(rootView: content(.light))
         window.rootViewController = controller; window.makeKeyAndVisible()
-        func wait(_ condition: () async throws -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(20)
-            while ContinuousClock.now < deadline {
-                if try await condition() { return }
-                try await Task.sleep(for: .milliseconds(25))
-            }
-            XCTFail("Timed out waiting for Markdown rendering, theme or selection")
-        }
         func web(_ root: UIView) -> WKWebView? {
             if let view = root as? WKWebView { return view }
             return root.subviews.lazy.compactMap { web($0) }.first
         }
-        try await wait { loads == 1 }
+        try await waitUntil { loads == 1 }
         let view = try XCTUnwrap(web(window))
         _ = try await inspect("""
             window.firstDiagram = document.querySelector('.rf-diagram svg');
@@ -220,7 +210,7 @@ import WebKit
             window.firstFill = getComputedStyle(firstDiagram.querySelector('.node rect')).fill; true
             """, in: view)
         controller.rootView = content(.dark)
-        try await wait {
+        try await waitUntil {
             try await self.inspect("document.querySelector('.rf-diagram svg') !== firstDiagram", in: view) as? Bool == true
         }
         try await assertScript("getComputedStyle(document.querySelector('.rf-diagram svg .node rect')).fill !== firstFill", in: view, equals: true)
@@ -230,9 +220,9 @@ import WebKit
         navigation.startFind()
         navigation.query = "needle"
         await navigation.search(inSource: false)
-        try await wait { try await self.inspect("getSelection().toString()", in: view) as? String == "needle" }
+        try await waitUntil { try await self.inspect("getSelection().toString()", in: view) as? String == "needle" }
         navigation.closeFind()
-        try await wait { try await self.inspect("getSelection().rangeCount", in: view) as? Int == 0 }
+        try await waitUntil { try await self.inspect("getSelection().rangeCount", in: view) as? Int == 0 }
     }
 
     func testDisplayMathWithinParagraphPreservesSurroundingProse() async throws {
@@ -389,8 +379,7 @@ import WebKit
             openImage: { reference, _ in openedImages.append(reference) }))
         window.makeKeyAndVisible()
         let deadline = ContinuousClock.now + .seconds(20)
-        while !loaded, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
-        XCTAssertTrue(loaded)
+        try await waitUntil { loaded }
         func web(_ root: UIView) -> WKWebView? {
             if let view = root as? WKWebView { return view }
             return root.subviews.lazy.compactMap { web($0) }.first
@@ -400,10 +389,7 @@ import WebKit
         let expectedIDs = try DocumentTextIndex(text: source, markdown: true).headings.map(\.id).joined(separator: ",")
         try await assertScript("Array.from(document.querySelectorAll('h1')).map(e=>e.id).join(',')", in: view, equals: expectedIDs)
         _ = try await inspect("Array.from(document.querySelectorAll('a')).find(e=>e.textContent==='Next').click(); Array.from(document.querySelectorAll('a')).find(e=>e.textContent==='Web').click(); document.querySelector('.rf-image').click()", in: view)
-        let callbackDeadline = ContinuousClock.now + .seconds(5)
-        while (links.isEmpty || external.isEmpty || openedImages.isEmpty), ContinuousClock.now < callbackDeadline {
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        try await waitUntil { !links.isEmpty && !external.isEmpty && !openedImages.isEmpty }
         XCTAssertEqual(links.map(\.absoluteString), ["Guide.md#chapter"])
         XCTAssertEqual(external.map(\.absoluteString), ["https://example.com"])
         XCTAssertEqual(openedImages, ["picture.png"])
@@ -502,8 +488,7 @@ import WebKit
         }
         let controller = UIHostingController(rootView: content(.large))
         window.rootViewController = controller; window.makeKeyAndVisible()
-        let deadline = ContinuousClock.now + .seconds(20)
-        while loads == 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        try await waitUntil { loads > 0 }
         XCTAssertEqual(loads, 1)
         func web(_ root: UIView) -> WKWebView? {
             if let view = root as? WKWebView { return view }
@@ -626,9 +611,8 @@ import WebKit
             }, onFailure: { XCTFail($0) },
             openExternalLink: { _ in }, openDocumentLink: nil, openImage: { _, _ in }))
         window.makeKeyAndVisible()
-        let deadline = ContinuousClock.now + .seconds(20)
-        while finishedGeometry == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
-        let finished = try XCTUnwrap(finishedGeometry, "The reader must finish rendering")
+        try await waitUntil("The reader must finish rendering") { finishedGeometry != nil }
+        let finished = try XCTUnwrap(finishedGeometry)
         // Before WebKit commits the rendered layout, the native scroll view still has the empty
         // template's height and that commit can reset an applied offset to the top.
         XCTAssertGreaterThanOrEqual(finished.content - finished.viewport, 500,

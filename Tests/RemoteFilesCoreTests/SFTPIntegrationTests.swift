@@ -228,11 +228,8 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     private static func waitForLoan(_ service: SFTPRemoteFileService) async throws {
-        let deadline = ContinuousClock.now + .seconds(60)
-        while await service.metrics().foregroundLoans == 0 {
-            guard ContinuousClock.now < deadline else { XCTFail("No transfer borrowed browsing's channel"); throw RemoteFileError.timedOut }
-            try await Task.sleep(for: .milliseconds(1))
-        }
+        // Often, because the tests act while a short transfer still has the channel.
+        try await waitUntil("No transfer borrowed browsing's channel", every: .milliseconds(1)) { await service.metrics().foregroundLoans > 0 }
     }
 
     /// Stock Dropbear offers only ChaCha20-Poly1305 and AES-CTR. A server like it must be refused with a message
@@ -370,11 +367,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     private func waitForLog(_ server: LimitedServer, containing text: String) async throws {
-        let deadline = ContinuousClock.now + .seconds(60)
-        while try !server.log().contains(text) {
-            guard ContinuousClock.now < deadline else { return XCTFail("The server must have logged \"\(text)\": \(try server.log())") }
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        try await waitUntil("The server must log \"\(text)\": \((try? server.log()) ?? "no log")") { try server.log().contains(text) }
     }
 
     private func assertNoCommonAlgorithms(options: [String], serverLog: String) async throws {
@@ -387,13 +380,7 @@ final class SFTPIntegrationTests: XCTestCase {
         }
         // The client fails as soon as it reads the server's offer, which can be before sshd has read the
         // client's and logged its refusal, so wait for the line rather than reading the log once.
-        let deadline = ContinuousClock.now + .seconds(60)
-        while try !server.log().contains(serverLog) {
-            guard ContinuousClock.now < deadline else {
-                return XCTFail("The server must have refused with \"\(serverLog)\": \(try server.log())")
-            }
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        try await waitForLog(server, containing: serverLog)
     }
 
     private struct LimitedServer {
@@ -1120,9 +1107,7 @@ final class SFTPIntegrationTests: XCTestCase {
             try data.write(to: URL(fileURLWithPath: entry.path))
             jobs.append((try manager.enqueue(profile: profile, entry: entry), data))
         }
-        let deadline = ContinuousClock.now + .seconds(30)
-        while manager.activeID != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertNil(manager.activeID)
+        try await waitUntil { manager.activeID == nil }
         for (id, data) in jobs { XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), data) }
         let queued = await service.metrics()
         XCTAssertEqual(queued.connections, 1)
@@ -1153,9 +1138,7 @@ final class SFTPIntegrationTests: XCTestCase {
                 XCTAssertEqual(error as? RemoteDocumentLinkError, .outsideConnection)
                 boundaryFailures += 1
             })
-            let deadline = ContinuousClock.now + .seconds(10)
-            while manager.activeID != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertNil(manager.activeID, "Download must finish or fail without leaving a worker")
+            try await waitUntil("Download must finish or fail without leaving a worker") { manager.activeID == nil }
             return try XCTUnwrap(manager.items.first { $0.id == id })
         }
         let original = try await fetch()
@@ -1216,9 +1199,7 @@ final class SFTPIntegrationTests: XCTestCase {
             let manager = try DownloadManager(service: service, directory: local.appendingPathComponent(String(offset)))
             func run(_ entry: RemoteEntry) async throws -> UUID {
                 let id = try manager.enqueue(profile: profile, entry: entry)
-                let deadline = ContinuousClock.now + .seconds(10)
-                while manager.activeID != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-                XCTAssertNil(manager.activeID)
+                try await waitUntil { manager.activeID == nil }
                 return id
             }
             // Outside the configured starting folder, from an ancestor index and from an index
@@ -1307,9 +1288,7 @@ final class SFTPIntegrationTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: local.appendingPathComponent("downloads"))
         func download(_ entry: RemoteEntry) async throws -> UUID {
             let id = try manager.enqueue(profile: profile, entry: entry)
-            let deadline = ContinuousClock.now + .seconds(10)
-            while manager.activeID != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertNil(manager.activeID)
+            try await waitUntil { manager.activeID == nil }
             return id
         }
         let downloaded = try await download(notes.selectedForTransfer)
@@ -1734,9 +1713,7 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(elapsed, .seconds(9), "Only the deadline ends a listing that is still waiting")
         XCTAssertLessThan(elapsed, .seconds(20), "The deadline must end the listing rather than wait for the server")
         XCTAssertGreaterThan(proxy.heldReplyBytes, 0, "The server answered the listing, but its replies were held")
-        let deadline = ContinuousClock.now + .seconds(4)
-        while proxy.hasConnectedClient, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertFalse(proxy.hasConnectedClient, "The shared channel never answered CLOSE, so its socket must close locally")
+        try await waitUntil("The shared channel never answered CLOSE, so its socket must close locally", within: .seconds(4)) { !proxy.hasConnectedClient }
         proxy.resumeReplies()
         let retry = try await service.listDirectory(profile: profile, path: fixture.files + "/docs")
         XCTAssertTrue(retry.entries.contains { $0.name == "source.md" })
@@ -2291,9 +2268,7 @@ final class SFTPIntegrationTests: XCTestCase {
             do { _ = try await request.value; XCTFail("A cancelled request must not succeed") }
             catch { XCTAssertTrue(error is CancellationError, "Expected cancellation, got \(error)") }
         }
-        let deadline = ContinuousClock.now + .seconds(10)
-        while proxy.hasConnectedClient, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertFalse(proxy.hasConnectedClient, "Nobody is waiting, so the socket must close")
+        try await waitUntil("Nobody is waiting, so the socket must close", within: .seconds(10)) { !proxy.hasConnectedClient }
         proxy.resumeReplies()
         _ = try await service.listDirectory(profile: profile, path: fixture.files)
         let metrics = await service.metrics()
@@ -2317,11 +2292,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     private func waitForConnectionWaiters(_ count: Int, service: SFTPRemoteFileService) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while await service.connectionWaiterCount != count {
-            guard ContinuousClock.now < deadline else { throw RemoteFileError.timedOut }
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await waitUntil("\(count) callers waiting for a connection") { await service.connectionWaiterCount == count }
     }
 
     /// A service already connected through a `ReplyStallingProxy`, with a deadline long enough for a
@@ -2796,12 +2767,8 @@ private final class ReplyStallingProxy: @unchecked Sendable {
     }
 
     /// Waits until the server has answered requests sent after `stallReplies()`.
-    func waitForHeldReplies(timeout: Duration = .seconds(10)) async throws {
-        let deadline = ContinuousClock.now + timeout
-        while heldReplyBytes == 0 {
-            guard ContinuousClock.now < deadline else { throw RemoteFileError.timedOut }
-            try await Task.sleep(for: .milliseconds(20))
-        }
+    func waitForHeldReplies() async throws {
+        try await waitUntil("The server answered nothing") { heldReplyBytes > 0 }
     }
 
     private func hold(_ bytes: Int) -> Bool {
@@ -3258,8 +3225,7 @@ final class LinkResolutionSchedulingTests: XCTestCase {
             }
         }
         let window = SFTPRemoteFileService.linkResolutionWindow
-        let end = ContinuousClock.now + .seconds(60)
-        while await lookups.count < window, ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { await lookups.count >= window }
         task.cancel()
         // Every lookup sent then answers; one started after the cancellation would be counted too.
         await gate.open()

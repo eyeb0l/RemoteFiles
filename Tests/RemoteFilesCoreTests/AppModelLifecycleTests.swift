@@ -194,7 +194,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         defer { try? FileManager.default.removeItem(at: first.file) }
         await service.holdNextCheck()
         let check = Task { try await model.loadMediaResource(for: "a.mp4", in: location) }
-        try await wait { await service.isWaiting() }
+        try await waitUntil { await service.isWaiting() }
         let errors: [Error] = [RemoteFileError.notFound, RemoteFileError.permissionDenied, RemoteFileError.tooLarge(10),
             RemoteFileError.invalidPath, RemoteFileError.listingTooLarge, RemoteFileError.unsupportedFile,
             RemoteResourceError.notImage, RemoteResourceError.imageTooLarge, RemoteResourceError.outsideDocument,
@@ -315,7 +315,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(latest.revision, saved.revision + 1)
         XCTAssertEqual(stale.metadata, latest.metadata)
         XCTAssertEqual(stale.metadata.favourites.map(\.path), ["/saved", "/later"])
-        try await waitForOfflineState { library.model.metadata == latest.metadata }
+        try await waitUntil { library.model.metadata == latest.metadata }
     }
 
     func testFailedRouteSaveKeepsTheOldConnectionAndItsDraft() async throws {
@@ -434,10 +434,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         for error in [RemoteFileError.timedOut as Error, HostTrustError.invalidStore, RemoteFileError.authenticationFailed] {
             await service.holdNextCheck()
             let task = Task { try await model.loadMediaResource(for: "a.mp4", in: location) }
-            let deadline = ContinuousClock.now + .seconds(30)
-            while !(await service.isWaiting()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-            let waiting = await service.isWaiting()
-            XCTAssertTrue(waiting)
+            try await waitUntil { await service.isWaiting() }
             model.handle(error, profile: profile)
             await service.release()
             do { _ = try await task.value; XCTFail("An overtaken check must not publish") } catch is CancellationError { }
@@ -461,13 +458,12 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         second.metadata.identities = [identity]; second.metadata.connections = [profile]
         first.enqueueDownload(profile: profile, entry: .init(name: "file.bin", path: "/file.bin", kind: .file))
         let manager = try XCTUnwrap(first.downloads)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while manager.activeID != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(first.sheet?.id, "unlock"); XCTAssertNil(second.sheet)
         let item = try XCTUnwrap(manager.items.first)
         first.sheet = nil
         second.retryDownload(item)
-        while manager.activeID != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(second.sheet?.id, "unlock"); XCTAssertNil(first.sheet)
         let firstRequests = await firstService.downloads, secondRequests = await secondService.downloads
         XCTAssertEqual(firstRequests, 1); XCTAssertEqual(secondRequests, 1)
@@ -483,8 +479,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID())
         first.enqueueDownload(profile: profile, entry: .init(name: "file.bin", path: "/file.bin", kind: .file))
         let manager = try XCTUnwrap(first.downloads)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while !(await firstService.waiting()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { await firstService.waiting() }
         second.isForeground = false
         await second.background()
         XCTAssertTrue(manager.isForeground)
@@ -495,13 +490,6 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     private func file(_ name: String) -> RemoteEntry { .init(name: name, path: "/" + name, kind: .file) }
-    /// Waits for what must happen, with room for a loaded CI runner.
-    private func waitUntil(_ what: String, _ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(30)
-        while !(await condition()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        let met = await condition()
-        XCTAssertTrue(met, what)
-    }
     /// Checks for a while that what must not happen doesn't.
     private func holds(_ what: String, _ condition: () async -> Bool) async throws {
         let deadline = ContinuousClock.now + .milliseconds(500)
@@ -662,8 +650,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         await model.load()
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID())
         model.enqueueDownload(profile: profile, entry: .init(name: "file.bin", path: "/file.bin", kind: .file))
-        let deadline = ContinuousClock.now + .seconds(3)
-        while model.downloads?.activeID != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { model.downloads?.activeID == nil }
         XCTAssertEqual(model.sheet?.id, "trust")
     }
 
@@ -697,7 +684,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         }
         let profile = try XCTUnwrap(owner.metadata.connections.first)
         owner.pinOffline(profile: profile, entry: .init(name: "Reports", path: "/Projects/Reports", kind: .directory))
-        try await waitForOfflineState { owner.pinningName == nil && second.offlineFolders.count == 1 }
+        try await waitUntil { owner.pinningName == nil && second.offlineFolders.count == 1 }
         let folder = try XCTUnwrap(owner.offlineFolders.first)
         XCTAssertEqual(folder.fileIDs.count, 5); XCTAssertEqual(owner.offlinePins.count, 5)
         XCTAssertTrue(owner.standaloneOfflinePins.isEmpty); XCTAssertNil(owner.folderPinProgress)
@@ -719,7 +706,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let store = try XCTUnwrap(owner.offlineStore), lease = try await store.lease(try XCTUnwrap(folder.fileIDs.first))
         XCTAssertFalse(try Data(contentsOf: lease.url).isEmpty)
         await owner.removeOfflineFolder(folder)
-        try await waitForOfflineState { second.offlineFolders.isEmpty && second.offlinePins.isEmpty }
+        try await waitUntil { second.offlineFolders.isEmpty && second.offlinePins.isEmpty }
     }
 
     func testIncrementalRefreshReportsOnlyFilesActuallyDownloaded() async throws {
@@ -731,7 +718,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         await service.configure(delayNanoseconds: 0, failure: nil)
         let profile = try XCTUnwrap(model.metadata.connections.first)
         model.pinOffline(profile: profile, entry: .init(name: "Reports", path: "/Projects/Reports", kind: .directory))
-        try await waitForOfflineState { model.pinningName == nil }
+        try await waitUntil { model.pinningName == nil }
         let folder = try XCTUnwrap(model.offlineFolders.first)
         XCTAssertNil(model.offlineSummary)
         let before = model.offlinePins
@@ -741,7 +728,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(estimate.added, 0)
         XCTAssertEqual(estimate.removed, 0)
         model.refreshOfflineFolder(folder, incremental: true)
-        try await waitForOfflineState { model.pinningName == nil }
+        try await waitUntil { model.pinningName == nil }
         let downloaded = model.offlinePins.filter { !before.contains($0) }
         XCTAssertEqual(downloaded.count, estimate.downloads)
         let bytes = downloaded.reduce(0) { $0 + $1.byteCount }
@@ -915,13 +902,6 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(requested.id, identity.id)
     }
 
-    private func wait(_ predicate: @escaping () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !(await predicate()) {
-            guard ContinuousClock.now < deadline else { throw NSError(domain: "LifecycleFixtureDeadline", code: 1) }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-    }
     func testNestedDisconnectReturnsHomeBeforeDrainAndCancelsLateReadAndKeyWorkOnce() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -935,17 +915,17 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         model.routes = [.folder(profile.id, "/"), .folder(profile.id, "/nested"), .file(profile.id, entry)]
         model.sheet = .settings; model.errorMessage = "old failure"; model.cache(Data("stale".utf8), id: profile.id, path: entry.path)
         let read = Task { try await service.readFile(profile: profile, path: entry.path, limit: 1024) }
-        try await wait { await base.reading() }
+        try await waitUntil { await base.reading() }
         let revision = model.sessionRevision
         let disconnect = Task { await model.disconnectAndGoHome() }
-        try await wait { await base.closing() }
+        try await waitUntil { await base.closing() }
         XCTAssertTrue(model.routes.isEmpty, "Home appears while teardown is still suspended")
         XCTAssertNil(model.sheet); XCTAssertNil(model.errorMessage); XCTAssertTrue(model.isDisconnecting)
         XCTAssertEqual(model.sessionRevision, revision + 1); XCTAssertNil(model.cachedDocument(profile.id, path: entry.path))
         await model.disconnectAndGoHome()
         var joinedStarted = false
         let joined = Task { joinedStarted = true; await model.disconnect() }
-        try await wait { joinedStarted }
+        try await waitUntil { joinedStarted }
         await base.finishClose(); await disconnect.value; await joined.value
         do { _ = try await read.value; XCTFail("A completed late read must still be rejected after cancellation") } catch is CancellationError { }
         XCTAssertFalse(model.isDisconnecting); XCTAssertTrue(model.routes.isEmpty)
@@ -1169,16 +1149,16 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let entry = RemoteEntry(name: "copy.txt", path: "/fixture/copy.txt", kind: .file)
         let store = try XCTUnwrap(owner.offlineStore)
         let first = try await store.pin(profile: profile, entry: entry, allowedRoot: "/fixture", service: service)
-        try await waitForOfflineState { owner.offlinePins == [first] && second?.offlinePin(profile: profile, path: entry.path) == first }
+        try await waitUntil { owner.offlinePins == [first] && second?.offlinePin(profile: profile, path: entry.path) == first }
         let updated = try await store.pin(profile: profile, entry: entry, allowedRoot: "/fixture", service: service)
-        try await waitForOfflineState { second?.offlinePins == [updated] }
+        try await waitUntil { second?.offlinePins == [updated] }
         XCTAssertEqual(second?.offlinePins.first?.id, first.id)
         await owner.removeOfflinePin(updated)
-        try await waitForOfflineState { second?.offlinePins.isEmpty == true }
+        try await waitUntil { second?.offlinePins.isEmpty == true }
         XCTAssertNil(second?.offlinePin(profile: profile, path: entry.path))
         await second?.setDemo(true)
         _ = try await store.pin(profile: profile, entry: entry, allowedRoot: "/fixture", service: service)
-        try await waitForOfflineState { owner.offlinePins.count == 1 }
+        try await waitUntil { owner.offlinePins.count == 1 }
         XCTAssertTrue(second?.offlinePins.isEmpty == true, "An old observer must not publish real copies into Demo")
         await second?.setDemo(false)
         XCTAssertEqual(second?.offlinePins.count, 1)
@@ -1200,10 +1180,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
                                       includeHidden: built.includeHidden, extraction: built.extraction, isPartial: built.isPartial)
         try await store.save(old, profile: profile, root: root)
         func waitUntilIdle() async throws {
-            // Outlast the update's own 30-second scheduling budget on loaded hosted runners.
-            let deadline = ContinuousClock.now + .seconds(60)
-            while updates.isUpdating(profile, root: root), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertFalse(updates.isUpdating(profile, root: root), "The automatic update did not finish")
+            try await waitUntil("The automatic update did not finish") { !updates.isUpdating(profile, root: root) }
         }
 
         let whileOff = await updates.updateIfDue(profile, root: root, model: model)
@@ -1307,19 +1284,10 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertTrue(started)
         // The other window deletes the index before the update task has run and reserved its build.
         try await otherWindowStore.remove(profile: profile, root: root)
-        let deadline = ContinuousClock.now + .seconds(60)
-        while updating.indexUpdates.isUpdating(profile, root: root), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil { !updating.indexUpdates.isUpdating(profile, root: root) }
         let resurrected = try await store.load(profile: profile, root: root)
         XCTAssertNil(resurrected, "An automatic update must not save an index another window deleted")
         XCTAssertNil(updating.indexUpdates.outcome(profile, root: root))
-    }
-
-    private func waitForOfflineState(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(condition(), "Offline state did not propagate within five seconds")
     }
 
     func testFailedLivePDFOpensMatchingCopyAndQuickOpenSurvivesBackground() async throws {
@@ -1336,7 +1304,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let entry = RemoteEntry(name: "report.pdf", path: "/fixture/report.pdf", kind: .file)
         model.metadata.connections = [profile]
         model.pinOffline(profile: profile, entry: entry)
-        try await waitForOfflineState { model.pinningName == nil && !model.offlinePins.isEmpty }
+        try await waitUntil { model.pinningName == nil && !model.offlinePins.isEmpty }
         await service.failDownloads(RemoteFileError.connectionEnded)
         do {
             _ = try await model.loadMediaResource(for: entry.name, in: .init(profile: profile, path: entry.path))
@@ -1388,7 +1356,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         model.connectionStates[profile.id] = "Connected"
         model.pinOffline(profile: profile, entry: .init(name: "large.bin", path: "/fixture/large.bin", kind: .file,
             size: UInt64(OfflineFileStore.maximumFileBytes) + 1))
-        try await waitForOfflineState { model.pinningName == nil }
+        try await waitUntil { model.pinningName == nil }
         XCTAssertNotNil(model.errorMessage)
         XCTAssertEqual(model.connectionStates[profile.id], "Connected", "A local size limit is not an SSH failure")
         let downloads = await service.downloads
@@ -1396,12 +1364,12 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         await service.failDownloads(RemoteFileError.connectionEnded)
         model.errorMessage = nil
         model.pinOffline(profile: profile, entry: .init(name: "copy.txt", path: "/fixture/copy.txt", kind: .file))
-        try await waitForOfflineState { model.pinningName == nil }
+        try await waitUntil { model.pinningName == nil }
         XCTAssertEqual(model.connectionStates[profile.id], "Disconnected", "Transport failures still update connection state")
         let identity = IdentityMetadata(id: profile.identityID, name: "Locked", publicKey: "", fingerprint: "", requiresPassphrase: true, keychainReference: "fixture")
         await service.failDownloads(ConnectionIdentityUnlockRequired(identity: identity))
         model.pinOffline(profile: profile, entry: .init(name: "copy.txt", path: "/fixture/copy.txt", kind: .file))
-        try await waitForOfflineState { model.pinningName == nil }
+        try await waitUntil { model.pinningName == nil }
         XCTAssertEqual(model.sheet?.id, "unlock", "Security failures still present the unlock flow")
     }
     func testBusySaveAndBackgroundNeverWaitForAnotherWindowsDrain() async throws {
@@ -1415,8 +1383,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let profile = ConnectionProfile(name: "Other window", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
         let entry = RemoteEntry(name: "copy.txt", path: "/fixture/copy.txt", kind: .file)
         let owner = Task { try await store.pin(profile: profile, entry: entry, allowedRoot: "/fixture", service: service) }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !(await service.waiting()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { await service.waiting() }
         let waiting = await service.waiting()
         XCTAssertTrue(waiting)
         owner.cancel()
@@ -1424,12 +1391,12 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         catch is CancellationError { }
         second.connectionStates[profile.id] = "Connected"
         second.pinOffline(profile: profile, entry: entry)
-        try await waitForOfflineState { second.pinningName == nil }
+        try await waitUntil { second.pinningName == nil }
         XCTAssertNotNil(second.errorMessage)
         XCTAssertEqual(second.connectionStates[profile.id], "Connected", "Busy is local, not a connection failure")
         var backgroundFinished = false
         let background = Task { await second.background(); backgroundFinished = true }
-        try await waitForOfflineState { backgroundFinished }
+        try await waitUntil { backgroundFinished }
         let ownerStillWaiting = await service.waiting()
         XCTAssertTrue(ownerStillWaiting, "Neither rejection nor another window's background may drain/cancel the owner")
         // Always unblock the fixture, including on a failed assertion, so a regression cannot hang tests.
@@ -1447,11 +1414,9 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let profile = ConnectionProfile(name: "Shared offline", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
         let file = RemoteEntry(name: "original.txt", path: "/fixture/original.txt", kind: .file)
         owner.pinOffline(profile: profile, entry: file)
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !(await service.waiting()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { await service.waiting() }
         second.pinOffline(profile: profile, entry: file)
-        let settled = ContinuousClock.now + .seconds(5)
-        while second.pinningName != nil, ContinuousClock.now < settled { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { second.pinningName == nil }
         XCTAssertNotNil(second.errorMessage)
         let waiting = await service.waiting()
         XCTAssertTrue(waiting, "A busy caller must not cancel another window’s transfer")
@@ -1469,8 +1434,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
             await service.disconnect(); await model.load()
             let profile = ConnectionProfile(name: "Offline share", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
             model.pinOffline(profile: profile, entry: .init(name: "copy.txt", path: "/fixture/copy.txt", kind: .file))
-            let deadline = ContinuousClock.now + .seconds(5)
-            while model.pinningName != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            try await waitUntil { model.pinningName == nil }
             let store = try XCTUnwrap(model.offlineStore), pin = try XCTUnwrap(model.offlinePins.first)
             var lease: OfflineFileLease? = try await store.lease(pin.id)
             weak var retainedLease = lease
@@ -1496,9 +1460,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
             XCTAssertNotEqual(copy.0, url, "The receiving service gets a copy, not in-place access")
             XCTAssertNotNil(retainedLease)
             controller.completionWithItemsHandler?(nil, completed, nil, nil)
-            let completionDeadline = ContinuousClock.now + .seconds(5)
-            while retainedLease != nil, ContinuousClock.now < completionDeadline { try await Task.sleep(for: .milliseconds(10)) }
-            XCTAssertNil(retainedLease)
+            try await waitUntil { retainedLease == nil }
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
             // Cached completed activity controllers/providers must no longer own the file.
             withExtendedLifetime((controller, provider)) {}
@@ -1513,10 +1475,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let profile = ConnectionProfile(name: "Offline lifecycle", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
         let entry = RemoteEntry(name: "original.txt", path: "/fixture/original.txt", kind: .file)
         model.pinOffline(profile: profile, entry: entry)
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !(await service.waiting()), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        let waiting = await service.waiting()
-        XCTAssertTrue(waiting)
+        try await waitUntil { await service.waiting() }
         let partial = await service.destination
         model.isForeground = false
         await model.background()
@@ -1526,8 +1485,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(partial).path))
         model.isForeground = true
         model.pinOffline(profile: profile, entry: entry)
-        let resumed = ContinuousClock.now + .seconds(5)
-        while model.pinningName != nil, ContinuousClock.now < resumed { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { model.pinningName == nil }
         XCTAssertEqual(model.offlinePins.count, 1)
         let store = try XCTUnwrap(model.offlineStore), pin = try XCTUnwrap(model.offlinePins.first)
         let lease = try await store.lease(pin.id)
@@ -1543,8 +1501,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         var profile = ConnectionProfile(name: "Offline route", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
         model.metadata.connections = [profile]; await model.persist()
         model.pinOffline(profile: profile, entry: .init(name: "copy.txt", path: "/fixture/copy.txt", kind: .file))
-        let deadline = ContinuousClock.now + .seconds(5)
-        while model.pinningName != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { model.pinningName == nil }
         let pin = try XCTUnwrap(model.offlinePins.first)
         XCTAssertEqual(model.offlinePin(profile: profile, path: pin.path), pin)
         profile.host = "another.invalid"; model.metadata.connections = [profile]
@@ -1574,10 +1531,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         model.cache(Data("stale preview".utf8), id: profile.id, path: entry.path)
         let oldExporter = model.originalExporter
         let pending = Task { try await oldExporter.prepare(profile: profile, entry: entry, allowedRoot: "/fixture") }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !(await service.waiting()), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil { await service.waiting() }
         let waiting = await service.waiting()
         guard waiting else { pending.cancel(); await service.disconnect(); XCTFail("Export never reached transport"); return }
         let destination = await service.destination
@@ -1731,7 +1685,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         var profile = ConnectionProfile(name: "Added in one window", host: "fixture.invalid", username: "reader", identityID: identity.id)
         try await first.addIdentity(identity)
         await first.saveConnection(profile)
-        try await waitForOfflineState { second.metadata.connections == [profile] && second.metadata.identities == [identity] }
+        try await waitUntil { second.metadata.connections == [profile] && second.metadata.identities == [identity] }
         XCTAssertEqual(first.metadata.identities, [identity], "Told of its own change, a window doesn't add it twice")
 
         // Opening a file and favouriting a folder in windows that haven't heard of the connection.
@@ -1741,9 +1695,9 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(onDisk.connections, [profile], "A window's older copy must not replace a connection saved since")
         XCTAssertEqual(onDisk.identities, [identity])
         XCTAssertEqual(onDisk.recents.map(\.path), ["/docs/one.md"]); XCTAssertEqual(onDisk.favourites.map(\.path), ["/docs"])
-        try await waitForOfflineState { first.metadata == onDisk && second.metadata == onDisk }
+        try await waitUntil { first.metadata == onDisk && second.metadata == onDisk }
         await second.favourite(profile: profile, path: "/docs")
-        try await waitForOfflineState { first.metadata.favourites.isEmpty }
+        try await waitUntil { first.metadata.favourites.isEmpty }
 
         // The key is still in use by a connection another window made, whatever this window's copy says.
         await stale.deleteIdentity(identity)
@@ -1771,11 +1725,11 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         second.routes = [.folder(profile.id, "/docs")]; second.cache(listing, id: profile.id, requestedPath: "/docs")
         profile.host = "moved.invalid"
         await first.saveConnection(profile)
-        try await waitForOfflineState { second.metadata.connections == [profile] && second.routes.isEmpty }
+        try await waitUntil { second.metadata.connections == [profile] && second.routes.isEmpty }
         XCTAssertNil(second.cachedListing(profile.id, path: "/docs"), "Names read from the old server aren't shown under the new one")
         second.routes = [.folder(profile.id, "/docs")]
         await first.removeConnection(profile)
-        try await waitForOfflineState { second.metadata.connections.isEmpty && second.routes.isEmpty }
+        try await waitUntil { second.metadata.connections.isEmpty && second.routes.isEmpty }
         onDisk = try await saved()
         XCTAssertTrue(onDisk.connections.isEmpty); XCTAssertTrue(onDisk.recents.isEmpty)
 
@@ -1788,7 +1742,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         await first.favourite(profile: later, path: "/later")
         XCTAssertEqual(second.metadata.connections, demoConnections)
         await second.setDemo(false)
-        try await waitForOfflineState { second.metadata.connections == [later] && second.metadata.favourites.map(\.path) == ["/later"] }
+        try await waitUntil { second.metadata.connections == [later] && second.metadata.favourites.map(\.path) == ["/later"] }
         onDisk = try await saved()
         XCTAssertEqual(second.metadata, onDisk)
     }
@@ -1816,7 +1770,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
             XCTAssertTrue(first.editorDrafts === second.editorDrafts)
             XCTAssertFalse(first.editorDrafts === real)
         }
-        try await waitForOfflineState { released == nil }
+        try await waitUntil { released == nil }
         XCTAssertNil(released)
     }
 
@@ -1842,11 +1796,8 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         try await assertUnlocked([library.xKey], in: library.store, "One foreground window")
         weak var released = other
         other = nil
-        try await waitForOfflineState { released == nil }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while try await EncryptedKeyFixture.isUnlocked(library.xKey, in: library.store), ContinuousClock.now < deadline {
-            await Task.yield()
-        }
+        try await waitUntil { released == nil }
+        try await waitUntil { try await !EncryptedKeyFixture.isUnlocked(library.xKey, in: library.store) }
         try await assertLocked(library.all, in: library.store, "Only a background model remains")
     }
 
@@ -1858,11 +1809,8 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         other?.markConnected(library.y.id)
         weak var released = other
         other = nil
-        try await waitForOfflineState { released == nil }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while try await EncryptedKeyFixture.isUnlocked(library.yKey, in: library.store), ContinuousClock.now < deadline {
-            await Task.yield()
-        }
+        try await waitUntil { released == nil }
+        try await waitUntil { try await !EncryptedKeyFixture.isUnlocked(library.yKey, in: library.store) }
         try await assertLocked([library.yKey], in: library.store, "Discarded window's exclusive key must lock")
         try await assertUnlocked([library.xKey, library.jumpKey], in: library.store, "Surviving foreground window's keys stay unlocked")
     }
@@ -1973,7 +1921,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         await library.model.saveConnection(edited)
         try await assertLocked([library.xKey], in: other.identities, "Old key lost its last reference")
         try await assertUnlocked([library.jumpKey, library.yKey], in: other.identities, "Keys still referenced")
-        try await waitForOfflineState { other.profile(edited.id) == edited }
+        try await waitUntil { other.profile(edited.id) == edited }
     }
 
     // MARK: Keys stay unlocked through changes to connections
@@ -2105,7 +2053,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let library = try await keyedLibrary(fileService: base)
         var edited = library.x; edited.host = "moved.invalid"
         let edit = Task { await library.model.saveConnection(edited) }
-        try await wait { await base.closing() }
+        try await waitUntil { await base.closing() }
         try await assertUnlocked(library.all, in: library.store, "While the edit's close runs")
         let home = Task { await library.model.disconnectAndGoHome() }
         try await Task.sleep(for: .milliseconds(50))

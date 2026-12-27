@@ -91,9 +91,8 @@ final class OfferedAlgorithmsTests: XCTestCase {
         addTeardownBlock { try? await listener.close() }
         try await connect(try XCTUnwrap(listener.localAddress?.port))
         // The client has failed by now, but its packet may still be on its way through the listener.
-        let deadline = ContinuousClock.now + .seconds(60)
-        while captured.offer == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        return try XCTUnwrap(captured.offer, "The client sent no key-exchange packet")
+        try await waitUntil("The client sent no key-exchange packet") { captured.offer != nil }
+        return try XCTUnwrap(captured.offer)
     }
 }
 

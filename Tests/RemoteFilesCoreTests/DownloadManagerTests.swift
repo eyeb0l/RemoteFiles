@@ -8,14 +8,6 @@ final class DownloadManagerTests: XCTestCase {
         .init(name: name, path: "/safe/" + name, kind: .file, size: size)
     }
     private func directory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("downloads-tests-" + UUID().uuidString) }
-    private func wait(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while ContinuousClock.now < deadline {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTFail("Timed out waiting for downloads")
-    }
     func testPausePreservesBytesAcrossRelaunchAndResumeWaitsForForeground() async throws {
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let content = Data("abcdef".utf8), service = ResumableDownloadFixture(content: content)
@@ -25,9 +17,9 @@ final class DownloadManagerTests: XCTestCase {
         let queued = try manager.enqueue(profile: profile, entry: entry("queued.bin"))
         let next = try manager.enqueue(profile: profile, entry: entry("next.bin"))
         manager.pause(queued)
-        try await wait { manager.items.first?.receivedBytes == 3 }
+        try await waitUntil { manager.items.first?.receivedBytes == 3 }
         manager.pause(active)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.paused, .paused, .completed])
         XCTAssertTrue(manager.items[0].keepsPartialBytes)
         XCTAssertFalse(manager.items[0].isPending)
@@ -43,7 +35,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(next.uuidString).path))
         XCTAssertNil(restored.activeID)
         restored.setForeground(true)
-        try await wait { restored.activeID == nil }
+        try await waitUntil { restored.activeID == nil }
         let starts = await service.starts
         XCTAssertEqual(starts, [0, 0, 3])
         XCTAssertEqual(try Data(contentsOf: restored.completedURL(active)), content)
@@ -58,10 +50,10 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         manager.protectedDataAvailable = { false }
         try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         await service.failNext(after: 1)
         try manager.enqueue(profile: profile, entry: entry("failed"))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         manager.setForeground(false)
         try manager.enqueue(profile: profile, entry: entry("interrupted"))
         await manager.interrupt(reason: "Disconnected")
@@ -80,7 +72,7 @@ final class DownloadManagerTests: XCTestCase {
         try manager.enqueue(profile: profile, entry: entry("a"))
         try manager.enqueue(profile: profile, entry: .init(name: "b", path: "/safe/b", kind: .file, canonicalRoot: "/safe"))
         try manager.enqueue(profile: other, entry: entry("c"))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.completed, .completed, .completed])
         let events = await service.events
         XCTAssertEqual(events, ["file", "snapshot", "end", profile.id.uuidString, "file", "end", other.id.uuidString])
@@ -100,7 +92,7 @@ final class DownloadManagerTests: XCTestCase {
         let running = try manager.enqueue(profile: other, entry: entry("other-held.bin"))
         let queued = try manager.enqueue(profile: profile, entry: entry("queued.bin"))
         let next = try manager.enqueue(profile: other, entry: entry("next.bin"))
-        try await wait { await service.waiting == ["/safe/other-held.bin"] }
+        try await waitUntil { await service.waiting == ["/safe/other-held.bin"] }
 
         // A queued download of the connection is stopped; the other connection's transfer isn't touched.
         await manager.interrupt(reason: "Changed", where: { $0.profile.id == self.profile.id })
@@ -123,7 +115,7 @@ final class DownloadManagerTests: XCTestCase {
         cancellations = await service.cancellations; closes = await service.sessionCloses
         XCTAssertEqual(cancellations, 1); XCTAssertGreaterThanOrEqual(closes, 1)
         // The queue isn't stopped: the remaining download of the other connection starts and finishes.
-        try await wait { manager.items.first { $0.id == queued }?.state == .completed }
+        try await waitUntil { manager.items.first { $0.id == queued }?.state == .completed }
         XCTAssertEqual(manager.items.first { $0.id == next }?.state, .interrupted)
         XCTAssertEqual(manager.items.first { $0.id == running }?.state, .interrupted)
         let disconnects = await service.disconnects
@@ -136,7 +128,7 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         let selected = RemoteEntry(name: "report.bin", path: "/safe/index/report.bin", kind: .file, canonicalRoot: "/safe/index")
         let id = try manager.enqueue(profile: profile, entry: selected)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data("snapshot".utf8))
         let ordinary = await service.ordinaryRequests, roots = await service.snapshotRoots
@@ -149,7 +141,7 @@ final class DownloadManagerTests: XCTestCase {
         let service = IndexedDownloadFixture(supportsSnapshots: false)
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: .init(name: "report.bin", path: "/safe/index/report.bin", kind: .file, canonicalRoot: "/safe/index"))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .failed)
         XCTAssertThrowsError(try manager.completedURL(id))
         let ordinary = await service.ordinaryRequests
@@ -169,12 +161,12 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(restored.items.first?.canonicalRoot, selected.canonicalRoot)
         let unsupported = IndexedDownloadFixture(supportsSnapshots: false)
         try restored.retry(id, profile: profile, service: unsupported)
-        try await wait { restored.activeID == nil }
+        try await waitUntil { restored.activeID == nil }
         XCTAssertEqual(restored.items.first?.state, .failed)
         XCTAssertEqual(restored.items.first?.canonicalRoot, selected.canonicalRoot)
         let supported = IndexedDownloadFixture()
         try restored.retry(id, profile: profile, service: supported)
-        try await wait { restored.activeID == nil }
+        try await waitUntil { restored.activeID == nil }
         XCTAssertEqual(try Data(contentsOf: restored.completedURL(id)), Data("snapshot".utf8))
         let roots = await supported.snapshotRoots, ordinary = await supported.ordinaryRequests
         XCTAssertEqual(roots, ["/safe/index"]); XCTAssertEqual(ordinary, 0)
@@ -196,7 +188,7 @@ final class DownloadManagerTests: XCTestCase {
         let restored = try DownloadManager(service: service, directory: directory)
         XCTAssertNil(restored.items.first?.canonicalRoot)
         try restored.retry(id, profile: profile)
-        try await wait { restored.activeID == nil }
+        try await waitUntil { restored.activeID == nil }
         XCTAssertEqual(try Data(contentsOf: restored.completedURL(id)), Data([1]))
     }
 
@@ -226,7 +218,7 @@ final class DownloadManagerTests: XCTestCase {
         let service = IndexedDownloadFixture()
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: .init(name: "report.bin", path: "/outside/report.bin", kind: .file, canonicalRoot: "/outside"))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data("snapshot".utf8))
         let ordinary = await service.ordinaryRequests, roots = await service.snapshotRoots
@@ -239,7 +231,7 @@ final class DownloadManagerTests: XCTestCase {
         let service = DownloadFixture(bytes: Data([7]))
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: .init(name: "notes.txt", path: "/elsewhere/project/notes.txt", kind: .file))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data([7]))
         let requests = await service.requests
         XCTAssertEqual(requests.map(\.root), ["/elsewhere/project"])
@@ -257,7 +249,7 @@ final class DownloadManagerTests: XCTestCase {
             throw CocoaError(.fileWriteNoPermission)
         }
         let id = try manager.enqueue(profile: profile, entry: entry("one.bin", size: 3))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let original = directory.appendingPathComponent(id.uuidString).appendingPathComponent("one.bin")
         XCTAssertEqual(manager.items.first?.state, .pendingFinalization)
         XCTAssertEqual(try Data(contentsOf: original), bytes)
@@ -282,7 +274,7 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         manager.protectedDataAvailable = { false }
         let id = try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let reopened = try DownloadManager(service: service, directory: directory)
         XCTAssertEqual(reopened.items.first?.state, .pendingFinalization)
         XCTAssertThrowsError(try reopened.completedURL(id))
@@ -303,7 +295,7 @@ final class DownloadManagerTests: XCTestCase {
         manager.protectedDataAvailable = { false }
         let id = try manager.enqueue(profile: profile, entry: entry())
         manager.writeList = { _, _ in throw CocoaError(.fileWriteNoPermission) }
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertNotNil(manager.persistenceError)
         let fallback = directory.appendingPathComponent(DownloadManager.unsavedListName)
         let old = try Data(contentsOf: fallback)
@@ -325,7 +317,7 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: entry(size: 10))
         manager.writeList = { _, _ in throw CocoaError(.fileWriteNoPermission) }
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let restored = try DownloadManager(service: service, directory: directory)
         let version = await service.version
         XCTAssertEqual(restored.items.first?.partialVersion, version)
@@ -333,7 +325,7 @@ final class DownloadManagerTests: XCTestCase {
         let write = restored.writeList
         restored.writeList = manager.writeList
         try restored.retry(id, profile: profile)
-        try await wait { restored.activeID == nil }
+        try await waitUntil { restored.activeID == nil }
         XCTAssertNotNil(restored.persistenceError)
         restored.writeList = write
         restored.setForeground(true)
@@ -350,7 +342,7 @@ final class DownloadManagerTests: XCTestCase {
         manager.protectedDataAvailable = { true }
         manager.protectCompletedFile = { _ in throw CocoaError(.fileWriteNoPermission) }
         let id = try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .failed)
         XCTAssertThrowsError(try manager.completedURL(id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
@@ -361,7 +353,7 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: DownloadFixture(bytes: Data([1])), directory: directory)
         manager.protectedDataAvailable = { false }
         let id = try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let original = directory.appendingPathComponent(id.uuidString).appendingPathComponent("archive.zip")
         try Data([2, 3]).write(to: original)
         manager.protectedDataAvailable = { true }
@@ -379,11 +371,11 @@ final class DownloadManagerTests: XCTestCase {
         var failures: [String] = []
         let id = try manager.enqueue(profile: profile, entry: entry(), service: first,
                                      onFailure: { _, _ in failures.append("first") })
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(failures, ["first"])
         try manager.retry(id, profile: profile, service: second,
                           onFailure: { _, _ in failures.append("second") })
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data([2]))
         let firstRequests = await first.requests.count, secondRequests = await second.requests.count
         XCTAssertEqual(firstRequests, 1); XCTAssertEqual(secondRequests, 1)
@@ -397,11 +389,11 @@ final class DownloadManagerTests: XCTestCase {
         manager.setForeground(true, sceneID: first); manager.setForeground(true, sceneID: second)
         _ = try manager.enqueue(profile: profile, entry: entry("one.bin"))
         _ = try manager.enqueue(profile: profile, entry: entry("two.bin"))
-        try await wait { await service.requests.count == 1 }
+        try await waitUntil { await service.requests.count == 1 }
         manager.setForeground(false, sceneID: first)
         XCTAssertTrue(manager.isForeground)
         await service.resume()
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.completed, .completed])
         manager.removeScene(second)
         XCTAssertFalse(manager.isForeground)
@@ -413,7 +405,7 @@ final class DownloadManagerTests: XCTestCase {
         let service = DownloadFixture(bytes: Data([1, 2, 3]))
         let manager = try DownloadManager(service: service, directory: directory, totalLimit: 3)
         let first = try manager.enqueue(profile: profile, entry: entry("one.bin", size: 3))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         manager.removeItem = { _ in throw CocoaError(.fileWriteNoPermission) }
         XCTAssertThrowsError(try manager.remove(first))
         XCTAssertEqual(manager.items.first?.state, .completed)
@@ -430,7 +422,7 @@ final class DownloadManagerTests: XCTestCase {
         for i in 0..<20 { _ = try manager.enqueue(profile: profile, entry: entry("\(i).txt", size: 1)) }
         let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "other", identityID: UUID())
         _ = try manager.enqueue(profile: other, entry: entry("last.txt", size: 1))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let closes = await service.sessionCloses
         XCTAssertEqual(closes, 2)
         XCTAssertEqual(manager.items.filter { $0.state == .completed }.count, 21)
@@ -443,7 +435,7 @@ final class DownloadManagerTests: XCTestCase {
         let first = try manager.enqueue(profile: profile, entry: entry("first.txt", size: 1))
         let oversized = try manager.enqueue(profile: profile, entry: entry("large.txt", size: 2))
         let last = try manager.enqueue(profile: profile, entry: entry("last.txt", size: 1))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(first)), Data([7]))
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(last)), Data([7]))
         XCTAssertEqual(manager.items.first { $0.id == oversized }?.state, .failed)
@@ -457,7 +449,7 @@ final class DownloadManagerTests: XCTestCase {
         let service = DownloadFixture(bytes: Data([1]))
         let manager = try DownloadManager(service: service, directory: directory)
         _ = try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let closes = await service.sessionCloses, disconnects = await service.disconnects
         XCTAssertEqual(closes, 1); XCTAssertEqual(disconnects, 0)
     }
@@ -495,7 +487,7 @@ final class DownloadManagerTests: XCTestCase {
         // stated here and not left to whatever the machine running the test happens to have.
         manager.availableDeviceBytes = { _ in Int64(64) * 1024 * 1024 * 1024 }
         let id = try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
         let url = try manager.completedURL(id)
         XCTAssertEqual(try Data(contentsOf: url), bytes)
@@ -512,7 +504,7 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: DownloadFixture(bytes: Data([1])), directory: directory)
         let retained = try manager.enqueue(profile: profile, entry: entry("retained.bin"))
         let removed = try manager.enqueue(profile: profile, entry: entry("removed.bin"))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         manager.removeItem = { url in
             if url.lastPathComponent == retained.uuidString { throw CocoaError(.fileWriteNoPermission) }
             try FileManager.default.removeItem(at: url)
@@ -525,7 +517,7 @@ final class DownloadManagerTests: XCTestCase {
         let later = try manager.enqueue(profile: profile, entry: entry("later.bin"))
         // The item reads completed before its worker closes the session; until then it is still
         // active, and removeAll() only cancels it.
-        try await wait { manager.activeID == nil && manager.items.first(where: { $0.id == later })?.state == .completed }
+        try await waitUntil { manager.activeID == nil && manager.items.first(where: { $0.id == later })?.state == .completed }
         manager.removeItem = { try FileManager.default.removeItem(at: $0) }
         try manager.removeAll()
         XCTAssertTrue(manager.items.isEmpty)
@@ -537,13 +529,13 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         let active = try manager.enqueue(profile: profile, entry: entry("active.bin"))
         _ = try manager.enqueue(profile: profile, entry: entry("queued.bin"))
-        try await wait { await service.requests.count == 1 }
+        try await waitUntil { await service.requests.count == 1 }
         try manager.removeAll()
         XCTAssertEqual(manager.items.map(\.id), [active])
         XCTAssertEqual(manager.items.first?.state, .cancelled)
         let later = try manager.enqueue(profile: profile, entry: entry("later.bin"))
         await service.resume()
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let restored = try DownloadManager(directory: directory)
         XCTAssertEqual(restored.items.map(\.id), [later])
         XCTAssertEqual(restored.items.first?.state, .completed)
@@ -560,14 +552,14 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         let first = try manager.enqueue(profile: profile, entry: entry("first.bin"))
         _ = try manager.enqueue(profile: profile, entry: entry("second.bin"))
-        try await wait { await service.requests.count == 1 }
+        try await waitUntil { await service.requests.count == 1 }
         manager.cancel(first)
         try await Task.sleep(for: .milliseconds(30))
         let count = await service.requests.count
         XCTAssertEqual(count, 1)
         XCTAssertEqual(manager.activeID, first)
         await service.resume()
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.cancelled, .completed])
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(first.uuidString).path))
         let maximum = await service.maximumConcurrent
@@ -582,7 +574,7 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         _ = try manager.enqueue(profile: profile, entry: entry("held.bin"))
         _ = try manager.enqueue(profile: profile, entry: entry("queued.bin"))
-        try await wait { await service.requests.count == 1 }
+        try await waitUntil { await service.requests.count == 1 }
         let draining = manager.interruptNow(reason: "Stopped by the test")
         // Nothing has been awaited since the call.
         XCTAssertEqual(manager.items.map(\.state), [.interrupted, .interrupted])
@@ -590,7 +582,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(saved.components(separatedBy: "Stopped by the test").count - 1, 2, "Both rows are saved as interrupted.")
         await service.resume()
         await draining.value
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.interrupted, .interrupted])
     }
 
@@ -607,7 +599,7 @@ final class DownloadManagerTests: XCTestCase {
         let service = DownloadFixture(bytes: Data([1, 2, 3]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: entry("held.bin"))
-        try await wait { await service.requests.count == 1 }
+        try await waitUntil { await service.requests.count == 1 }
         // As on a locked device: nothing can be written beside the list, so it can't be replaced.
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
         let draining = manager.interruptNow(reason: "Stopped by the test")
@@ -620,13 +612,13 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(relaunched.items.map(\.state), [.interrupted])
         XCTAssertEqual(relaunched.items.first?.message, "The app stopped before this download finished. Retry to continue.")
         try relaunched.retry(id, profile: profile)
-        try await wait { relaunched.activeID == nil }
+        try await waitUntil { relaunched.activeID == nil }
         XCTAssertEqual(relaunched.items.map(\.state), [.completed])
 
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         await service.resume()
         await draining.value
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.interrupted])
         XCTAssertNil(manager.persistenceError, "Saved once the list could be written again.")
     }
@@ -636,14 +628,14 @@ final class DownloadManagerTests: XCTestCase {
         let service = DownloadFixture(bytes: Data([1]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
         _ = try manager.enqueue(profile: profile, entry: entry("old.bin"))
-        try await wait { await service.requests.count == 1 }
+        try await waitUntil { await service.requests.count == 1 }
         let interruption = Task { await manager.interrupt(reason: "Disconnected") }
-        try await wait { manager.items.first?.state == .interrupted }
+        try await waitUntil { manager.items.first?.state == .interrupted }
         _ = try manager.enqueue(profile: profile, entry: entry("new-one.bin"))
         _ = try manager.enqueue(profile: profile, entry: entry("new-two.bin"))
         await service.resume()
         await interruption.value
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.interrupted, .completed, .completed])
         let requests = await service.requests.count
         XCTAssertEqual(requests, 3)
@@ -655,13 +647,13 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         _ = try manager.enqueue(profile: profile, entry: entry("one.bin"))
         _ = try manager.enqueue(profile: profile, entry: entry("two.bin"))
-        try await wait { await service.requests.count == 1 }
+        try await waitUntil { await service.requests.count == 1 }
         manager.setForeground(false)
         await service.resume()
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.completed, .queued])
         manager.setForeground(true)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.completed, .completed])
     }
     func testLimitsUnsafeNamesAndUnknownSizeGrowthFailClosed() async throws {
@@ -671,7 +663,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertThrowsError(try manager.enqueue(profile: profile, entry: entry("../secret")))
         XCTAssertThrowsError(try manager.enqueue(profile: profile, entry: entry(size: 4)))
         let id = try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .failed)
         XCTAssertThrowsError(try manager.completedURL(id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
@@ -682,13 +674,13 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory, fileLimit: 4, totalLimit: 4)
         let first = try manager.enqueue(profile: profile, entry: entry("one.bin", size: 3))
         let second = try manager.enqueue(profile: profile, entry: entry("two.bin", size: 3))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.completed, .failed])
         var changed = profile; changed.host = "different.invalid"
         XCTAssertThrowsError(try manager.retry(second, profile: changed))
         try manager.remove(first)
         try manager.retry(second, profile: profile)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
     }
     func testRelaunchMarksQueuedWorkInterruptedWithoutNetwork() async throws {
@@ -710,7 +702,7 @@ final class DownloadManagerTests: XCTestCase {
         await service.failNext(after: 4)
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: entry(size: 10))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         let version = await service.version
         XCTAssertEqual(manager.items.first?.state, .failed)
         XCTAssertEqual(manager.items.first?.keepsPartialBytes, true, "A dead network keeps the received bytes")
@@ -721,7 +713,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(restored.items.first?.keepsPartialBytes, true, "Kept bytes survive relaunch")
         XCTAssertEqual(restored.items.first?.receivedBytes, 4)
         try restored.retry(id, profile: profile)
-        try await wait { restored.activeID == nil }
+        try await waitUntil { restored.activeID == nil }
         XCTAssertEqual(restored.items.first?.state, .completed)
         XCTAssertEqual(try Data(contentsOf: restored.completedURL(id)), content)
         XCTAssertNil(restored.items.first?.partialVersion)
@@ -735,12 +727,12 @@ final class DownloadManagerTests: XCTestCase {
         await service.failNext(after: 4)
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.keepsPartialBytes, true)
         let changed = Data(repeating: 2, count: 12)
         await service.replace(content: changed, modifiedAt: Date(timeIntervalSince1970: 1_800_000_000))
         try manager.retry(id, profile: profile)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), changed)
         let starts = await service.starts
         XCTAssertEqual(starts, [0, 0], "A changed file is downloaded from the beginning")
@@ -751,7 +743,7 @@ final class DownloadManagerTests: XCTestCase {
         await service.failNext(after: 4, with: RemoteFileError.permissionDenied)
         let manager = try DownloadManager(service: service, directory: directory)
         let refused = try manager.enqueue(profile: profile, entry: entry("refused.bin"))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .failed)
         XCTAssertEqual(manager.items.first?.keepsPartialBytes, false, "Retrying a refusal would only repeat it")
         XCTAssertNil(manager.items.first?.partialVersion)
@@ -759,7 +751,7 @@ final class DownloadManagerTests: XCTestCase {
 
         await service.failNext(after: 4)
         let kept = try manager.enqueue(profile: profile, entry: entry("kept.bin"))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.last?.keepsPartialBytes, true)
         manager.setForeground(false)
         try manager.retry(kept, profile: profile)
@@ -783,10 +775,10 @@ final class DownloadManagerTests: XCTestCase {
         await service.failNext(after: 6)
         let manager = try DownloadManager(service: service, directory: directory, fileLimit: 10, totalLimit: 12)
         let partial = try manager.enqueue(profile: profile, entry: entry("partial.bin", size: 10))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.receivedBytes, 6)
         let fresh = try manager.enqueue(profile: profile, entry: entry("fresh.bin", size: 10))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.last?.state, .completed, "Kept bytes must not block a new download")
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(fresh)).count, 10)
         XCTAssertEqual(manager.items.first?.state, .failed)
@@ -794,7 +786,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(manager.items.first?.receivedBytes, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(partial.uuidString).path))
         try manager.retry(partial, profile: profile)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .failed, "Without room, Retry still reports the storage limit")
         XCTAssertEqual(manager.items.first?.message, DownloadManagerError.storageFull.localizedDescription)
     }
@@ -808,7 +800,7 @@ final class DownloadManagerTests: XCTestCase {
         let large = UInt64(3) * 1024 * 1024 * 1024
         XCTAssertThrowsError(try manager.enqueue(profile: profile, entry: entry("huge.bin", size: UInt64(DownloadManager.maximumFileBytes) + 1)))
         _ = try manager.enqueue(profile: profile, entry: entry("video.mov", size: large))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.map(\.state), [.completed])
         let limits = await service.requests.map(\.limit)
         XCTAssertEqual(limits, [DownloadManager.maximumFileBytes], "The transport may receive the whole per-file limit")
@@ -820,14 +812,14 @@ final class DownloadManagerTests: XCTestCase {
         var free = Int64(DownloadManager.reservedDeviceBytes + 5)
         manager.availableDeviceBytes = { _ in free }
         let id = try manager.enqueue(profile: profile, entry: entry("big.bin", size: 10))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .failed)
         XCTAssertEqual(manager.items.first?.message, DownloadManagerError.deviceStorageFull.localizedDescription)
         let refused = await service.requests.count
         XCTAssertEqual(refused, 0, "A known-size file that cannot fit never opens a transfer")
         free = Int64(DownloadManager.reservedDeviceBytes + 10)
         try manager.retry(id, profile: profile)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
         let limits = await service.requests.map(\.limit)
         XCTAssertEqual(limits, [10])
@@ -838,7 +830,7 @@ final class DownloadManagerTests: XCTestCase {
         let manager = try DownloadManager(service: service, directory: directory)
         manager.availableDeviceBytes = { _ in Int64(DownloadManager.reservedDeviceBytes + 4) }
         let id = try manager.enqueue(profile: profile, entry: entry())
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .failed)
         XCTAssertEqual(manager.items.first?.message, DownloadManagerError.deviceStorageFull.localizedDescription)
         let limits = await service.requests.map(\.limit)
@@ -853,11 +845,11 @@ final class DownloadManagerTests: XCTestCase {
         var free = Int64(DownloadManager.reservedDeviceBytes + 10)
         manager.availableDeviceBytes = { _ in free }
         let id = try manager.enqueue(profile: profile, entry: entry("partial.bin", size: 10))
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.receivedBytes, 6)
         free = Int64(DownloadManager.reservedDeviceBytes + 4)
         try manager.retry(id, profile: profile)
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed, "Six kept bytes plus four free bytes hold the whole file")
         let starts = await service.starts
         XCTAssertEqual(starts, [0, 6])
@@ -868,10 +860,10 @@ final class DownloadManagerTests: XCTestCase {
         let service = FinishRaceDownloadFixture(content: Data("completed".utf8))
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: entry("race.bin", size: 9))
-        try await wait { await service.atReturn }
+        try await waitUntil { await service.atReturn }
         manager.pause(id)
         await service.finishReturn()
-        try await wait { manager.activeID == nil }
+        try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
         XCTAssertNil(manager.items.first?.partialVersion)
         XCTAssertEqual(try Data(contentsOf: try manager.completedURL(id)), Data("completed".utf8))
