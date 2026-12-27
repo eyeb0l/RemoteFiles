@@ -120,33 +120,12 @@ public actor EditorDraftStore {
         // Written under its new path before it leaves the old one. If that fails the draft stays where it
         // was: text that can still be found under a stale path is better than text that is gone.
         // Told apart by name: the folder's own listing and a path built here can spell one file two ways.
-        //
-        // In a chain of moves one draft's new file is another's old one. The one that is leaving that file
-        // is written first, and if it could not be, nothing is written over it: both stay where they were.
-        var written = Set<String>(), state = [Bool?](repeating: nil, count: arriving.count), visiting = Set<Int>()
-        var holder: [String: Int] = [:]
-        for (index, arrival) in arriving.enumerated() { holder[arrival.from.lastPathComponent] = index }
-        func settle(_ index: Int) -> Bool {
-            if let known = state[index] { return known }
-            let target = file(connectionID, arriving[index].draft.path).lastPathComponent
-            var clear = true
-            // A ring of moves has no first: its drafts are all in hand, and the one that closes the ring
-            // is written without waiting for the one it started from. Each is written once.
-            if let other = holder[target], other != index, !visiting.contains(other) {
-                visiting.insert(index)
-                clear = settle(other)
-                visiting.remove(index)
-            }
-            var moved = false
-            if clear, let url = try? write(arriving[index].draft) {
-                written.insert(url.lastPathComponent)
-                leaving.append(arriving[index].from)
-                moved = true
-            }
-            state[index] = moved
-            return moved
+        // One move sends everything to one other folder, or renames one item, so no draft arrives where another leaves.
+        var written = Set<String>()
+        for arrival in arriving {
+            guard let url = try? write(arrival.draft) else { continue }
+            written.insert(url.lastPathComponent); leaving.append(arrival.from)
         }
-        for index in arriving.indices { _ = settle(index) }
         for url in leaving where !written.contains(url.lastPathComponent) { try? FileManager.default.removeItem(at: url) }
     }
 

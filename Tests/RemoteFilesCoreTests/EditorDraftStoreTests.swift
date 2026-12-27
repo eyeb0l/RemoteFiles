@@ -98,8 +98,8 @@ final class EditorDraftStoreTests: XCTestCase {
     }
 
     /// A move that replaces a file leaves nothing of the replaced file's unsaved text for the one that took
-    /// its name, and names passed along a chain each keep their own.
-    func testADraftForWhatAMoveReplacedGoesAndAChainOfMovesKeepsEachDraftWithItsFile() async throws {
+    /// its name.
+    func testADraftForWhatAMoveReplacedGoes() async throws {
         let store = EditorDraftStore(directory: directory), id = UUID()
         func text(_ path: String) async -> String? { await store.draft(connectionID: id, path: path)?.text }
         try await store.keep(EditorDraft(connectionID: id, path: "/dest/notes.txt", text: "the replaced file's", baseVersion: nil))
@@ -113,15 +113,8 @@ final class EditorDraftStoreTests: XCTestCase {
         let arrived = await text("/dest/notes.txt"), left = await text("/src/notes.txt")
         XCTAssertEqual(arrived, "the moved file's")
         XCTAssertNil(left)
-
-        for name in ["a", "b"] { try await store.keep(EditorDraft(connectionID: id, path: "/chain/" + name, text: name, baseVersion: nil)) }
-        await store.follow(connectionID: id, gone: [], moved: [(from: "/chain/a", to: "/chain/b"), (from: "/chain/b", to: "/chain/c")])
-        let a = await text("/chain/a"), b = await text("/chain/b"), c = await text("/chain/c")
-        XCTAssertNil(a)
-        XCTAssertEqual(b, "a", "what was typed into a is under the name a now has")
-        XCTAssertEqual(c, "b")
         let count = await store.count
-        XCTAssertEqual(count, 3)
+        XCTAssertEqual(count, 1)
     }
 
     func testADraftThatCannotBeWrittenUnderItsNewPathStaysUnderItsOldOne() async throws {
@@ -147,61 +140,6 @@ final class EditorDraftStoreTests: XCTestCase {
         XCTAssertEqual(new?.text, "unsaved")
         let count = await store.count
         XCTAssertEqual(count, 1)
-    }
-
-    /// In a chain, one draft's new file is another's old one. If the one leaving it cannot be written
-    /// where it is going, the one arriving is not written over it.
-    func testInAChainADraftIsNotWrittenOverOneThatCouldNotMoveOn() async throws {
-        let store = EditorDraftStore(directory: directory), id = UUID()
-        func text(_ path: String) async -> String? { await store.draft(connectionID: id, path: path)?.text }
-        for name in ["a", "b"] { try await store.keep(EditorDraft(connectionID: id, path: "/chain/" + name, text: name, baseVersion: nil)) }
-        let digest = SHA256.hash(data: Data("/chain/c".utf8)).map { String(format: "%02x", $0) }.joined()
-        let inTheWay = directory.appendingPathComponent("\(id.uuidString)-\(digest).json")
-        try FileManager.default.createDirectory(at: inTheWay.appendingPathComponent("kept"), withIntermediateDirectories: true)
-        let chain = [(from: "/chain/a", to: "/chain/b"), (from: "/chain/b", to: "/chain/c")]
-
-        await store.follow(connectionID: id, gone: [], moved: chain)
-        var a = await text("/chain/a"), b = await text("/chain/b")
-        XCTAssertEqual(a, "a")
-        XCTAssertEqual(b, "b", "b's text could not go on to c, so a's was not written over it")
-
-        try FileManager.default.removeItem(at: inTheWay)
-        await store.follow(connectionID: id, gone: [], moved: chain)
-        a = await text("/chain/a"); b = await text("/chain/b")
-        let c = await text("/chain/c")
-        XCTAssertNil(a)
-        XCTAssertEqual(b, "a")
-        XCTAssertEqual(c, "b")
-
-        // Two files that change places keep each its own text.
-        await store.follow(connectionID: id, gone: [], moved: [(from: "/chain/b", to: "/chain/c"), (from: "/chain/c", to: "/chain/b")])
-        let swappedB = await text("/chain/b"), swappedC = await text("/chain/c")
-        XCTAssertEqual(swappedB, "b")
-        XCTAssertEqual(swappedC, "a")
-    }
-
-    /// Two files change places and the first draft to be written cannot be: neither is written over the
-    /// other, and both stay under the paths they were typed at.
-    func testInASwapADraftThatCannotBeWrittenLeavesBothWhereTheyWere() async throws {
-        let store = EditorDraftStore(directory: directory), id = UUID()
-        func text(_ path: String) async -> String? { await store.draft(connectionID: id, path: path)?.text }
-        for name in ["a", "b"] { try await store.keep(EditorDraft(connectionID: id, path: "/swap/" + name, text: name, baseVersion: nil)) }
-        // Nothing in the drafts' folder can be replaced, so every write fails; reading still works.
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
-        let swap = [(from: "/swap/a", to: "/swap/b"), (from: "/swap/b", to: "/swap/a")]
-        await store.follow(connectionID: id, gone: [], moved: swap)
-        var a = await text("/swap/a"), b = await text("/swap/b")
-        XCTAssertEqual(a, "a")
-        XCTAssertEqual(b, "b")
-
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        await store.follow(connectionID: id, gone: [], moved: swap)
-        a = await text("/swap/a"); b = await text("/swap/b")
-        XCTAssertEqual(a, "b")
-        XCTAssertEqual(b, "a")
-        let count = await store.count
-        XCTAssertEqual(count, 2)
     }
 
     func testDraftsFollowWhatMovedAndGoWithWhatWasDeleted() async throws {

@@ -1,3 +1,4 @@
+#if os(iOS)
 import SwiftUI
 import Textual
 import RemoteFilesCore
@@ -45,7 +46,6 @@ public struct DocumentContentView: View {
     public var body: some View {
         @Bindable var position = readingPosition ?? localReadingPosition
         Group {
-            #if os(iOS)
             if !source, let filename, DocumentPolicy.kind(filename: filename) == .html {
                 HTMLContentView(text: text, filename: filename, readingPosition: position, openDocumentLink: openDocumentLink)
             } else if !source, let filename, DocumentPolicy.kind(filename: filename) == .svg {
@@ -56,24 +56,19 @@ public struct DocumentContentView: View {
                     .safeAreaInset(edge: .top) { preparationNotice }
             } else if !markdown || source {
                 SourceCodeView(text: text, language: markdown ? "markdown" : SourceLanguage.forFilename(filename),
-                               bounded: true, readingPosition: position, reveal: navigation?.reveal,
+                               readingPosition: position, reveal: navigation?.reveal,
                                wrapLines: SourceLayout.needsBoundedLayout(text) || wrapLines,
                                revealPending: navigation?.pendingRevealID != nil,
                                onReveal: { navigation?.didReveal($0) })
             } else {
-                ordinaryContent(position: position)
+                renderedMarkdown(position: position)
             }
-            #else
-            ordinaryContent(position: position)
-            #endif
         }
-        #if os(iOS)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             position.overflowGeometry.clearLayoutCache()
             StructuredText.clearCodeHighlightCache()
             StructuredText.clearProseLayoutCache()
         }
-        #endif
         .confirmingExternalLink($linkToConfirm)
         .task(id: ExactText(text: markdown ? text : "")) {
             await prepareMarkdownIfNeeded()
@@ -86,46 +81,26 @@ public struct DocumentContentView: View {
         }
     }
 
-    @ViewBuilder private func ordinaryContent(position: DocumentReadingPosition) -> some View {
-        @Bindable var position = position
-        Group {
-            if !markdown || source {
-                ScrollView(wrapLines ? .vertical : [.horizontal, .vertical]) {
-                    SourceCodeView(text: text, language: markdown ? "markdown" : SourceLanguage.forFilename(filename))
-                }
-                .modifier(DocumentScrollPreservation(saved: Binding(
-                    get: { CGPoint(x: wrapLines ? 0 : position.source.x, y: position.source.y) },
-                    set: { position.source = $0 }), ready: true, navigationID: navigation?.pendingRevealID))
-                .scrollIndicators(.visible)
-                .scrollIndicatorsFlash(onAppear: !wrapLines)
-                .id(wrapLines)
-                .accessibilityLabel(markdown ? "Markdown source" : "Plain text document")
-            } else {
-                GeometryReader { viewport in
-                let _ = position.noteRenderedContentBuild()
-                Group {
-                    #if os(iOS)
-                    if divided, let prepared {
-                        LongDocumentView(parts: prepared, viewportHeight: viewport.size.height, position: position,
-                                         navigation: navigation) {
-                            preparationNotice
-                        } piece: { part in
-                            partView(part, viewportHeight: viewport.size.height, position: position, readingGeometry: nil)
-                        }
-                        .id(preparedRevision)
-                    } else {
-                        wholeDocument(viewport: viewport.size, position: position)
+    private func renderedMarkdown(position: DocumentReadingPosition) -> some View {
+        GeometryReader { viewport in
+            let _ = position.noteRenderedContentBuild()
+            Group {
+                if divided, let prepared {
+                    LongDocumentView(parts: prepared, viewportHeight: viewport.size.height, position: position,
+                                     navigation: navigation) {
+                        preparationNotice
+                    } piece: { part in
+                        partView(part, viewportHeight: viewport.size.height, position: position, readingGeometry: nil)
                     }
-                    #else
+                    .id(preparedRevision)
+                } else {
                     wholeDocument(viewport: viewport.size, position: position)
-                    #endif
                 }
-                .coordinateSpace(name: "readerViewport")
-                .accessibilityLabel("Rendered Markdown document")
-                .onAppear {
-                    deferInitialOverflow = text.utf8.count >= 64 * 1024 && position.rendered == .zero
-                }
-                }
+            }
+            .coordinateSpace(name: "readerViewport")
+            .accessibilityLabel("Rendered Markdown document")
+            .onAppear {
+                deferInitialOverflow = text.utf8.count >= 64 * 1024 && position.rendered == .zero
             }
         }
     }
@@ -147,21 +122,13 @@ public struct DocumentContentView: View {
                     ContentUnavailableView("Rendered Preview Unavailable", systemImage: "doc.text",
                                            description: Text("Use Source to read or copy this document."))
                 } else {
-                    #if os(iOS)
                     LoadingPlaceholder(label: "Preparing document…", shape: .document)
                         .padding(-20)
                         .frame(minHeight: 280, alignment: .top)
-                    #else
-                    ProgressView("Preparing document…")
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 32)
-                    #endif
                 }
             }
-            #if os(iOS)
             .textual.viewportOverflowRendering(in: "readerViewport", viewportHeight: viewport.height,
                 deferInitialOffscreenContent: deferInitialOverflow, geometryCache: position.overflowGeometry)
-            #endif
             .padding(20)
             // A wide iPad window keeps lines at a comfortable length.
             .frame(maxWidth: 760, alignment: .leading)
@@ -212,15 +179,11 @@ public struct DocumentContentView: View {
                 })
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .image(let reference, let alt):
-            #if os(iOS)
             if let location, let resolver {
                 RemoteInlineImage(reference: reference, alt: alt, location: location,
                                   resolver: resolver, viewportHeight: viewportHeight,
                                   readingAnchorID: "image-\(part.id)", readingGeometry: readingGeometry)
             } else { Text(alt.isEmpty ? reference : alt).foregroundStyle(.secondary) }
-            #else
-            Text(alt.isEmpty ? reference : alt).foregroundStyle(.secondary)
-            #endif
         }
     }
 
@@ -279,3 +242,4 @@ private struct BlockedImage: Attachment {
     var body: some View { Text(description) }
     func sizeThatFits(_ proposal: ProposedViewSize, in environment: TextEnvironmentValues) -> CGSize { .zero }
 }
+#endif

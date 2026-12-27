@@ -14,9 +14,6 @@ public enum LongDocument {
     /// The kind of the anchor that keeps a place in a divided document: stretch, character offset,
     /// and sub-character fraction so saved positions survive future changes to piece cuts.
     public static let placeKind = "piece-v2"
-    /// Pre-code-cut anchor kind storing a raw part ordinal (`"piece"`), still accepted on restore
-    /// and translated onto the current pieces when a document contains code blocks.
-    public static let legacyPlaceKind = "piece"
     /// The blocks a piece has before it ends at the next block that stands on its own. Giving a
     /// piece its views holds the main thread for about 2.5 ms a block in a release build, in one
     /// frame, so a piece is small enough to cost a scroll in flight one frame or two.
@@ -167,8 +164,7 @@ public enum LongDocument {
 
     /// Finds where `document` divides. Its images become views of their own and divide the text
     /// already. Throws `MarkdownLimitError.blockTooLarge` for a block that costs too much to be one piece.
-    static func plan(_ document: AttributedString, dividedAbove: Int = dividedAbove,
-                     useSoftCuts: Bool = true) throws -> Plan {
+    static func plan(_ document: AttributedString, dividedAbove: Int = dividedAbove) throws -> Plan {
         var plan = Plan()
         var previous: [PresentationIntent.IntentType]?, previousLeaf: Int?, started = false
         var proseLength = 0
@@ -226,9 +222,8 @@ public enum LongDocument {
                 let limit = shared.isEmpty ? (heading ? pieceBlocksBeforeHeading : pieceBlocks)
                     : insideList ? pieceBlocksInsideContainer : pieceBlocksInsideQuotation
                 let cut = Cut(index: run.range.lowerBound, insideList: insideList)
-                // `useSoftCuts: false` replays the plan from before either soft budget, for `"piece"` anchors.
-                let codeBudgetReached = useSoftCuts && shared.isEmpty && pieceCodeLines >= Self.pieceCodeLines
-                let proseBudgetReached = useSoftCuts && shared.isEmpty && pieceProse >= Self.pieceProseLength
+                let codeBudgetReached = shared.isEmpty && pieceCodeLines >= Self.pieceCodeLines
+                let proseBudgetReached = shared.isEmpty && pieceProse >= Self.pieceProseLength
                 // A heading stays with what it introduces.
                 if (count >= limit || codeBudgetReached || proseBudgetReached), !afterHeading || count >= pieceBlocksInsideContainer * 2 {
                     plan.cuts.append(cut)
@@ -277,100 +272,6 @@ public enum LongDocument {
         case .orderedList, .unorderedList: return true
         default: return false
         }
-    }
-
-    /// Translates a legacy `"piece"` reading-position snapshot (saved before soft code-line and
-    /// prose-length piece cuts were introduced) onto the current `parts` of the same document revision.
-    public static func legacyPlace(forLegacyPart ordinal: Int, fraction: Double, in parts: [MarkdownPart]) -> LongDocumentLayout.Place? {
-        guard ordinal >= 0 else { return nil }
-        let clamped = min(1, max(0, fraction))
-        // Without either soft cut the legacy block-count-only plan produces identical part ordinals.
-        if !parts.contains(where: { ($0.piece?.codeBlocks ?? 0) > 0 || ($0.piece?.proseLength ?? 0) >= pieceProseLength }) {
-            guard parts.indices.contains(ordinal) else { return nil }
-            return .init(piece: ordinal, fraction: CGFloat(clamped))
-        }
-
-        var legacyOrdinal = 0
-        var index = 0
-        while index < parts.count {
-            if case .image = parts[index].content {
-                if legacyOrdinal == ordinal {
-                    return .init(piece: parts[index].id, fraction: CGFloat(clamped))
-                }
-                legacyOrdinal += 1
-                index += 1
-                continue
-            }
-            // Collect one contiguous stretch of text parts between images.
-            let stretchStart = index
-            while index < parts.count {
-                if case .text = parts[index].content { index += 1 } else { break }
-            }
-            let stretchParts = parts[stretchStart..<index]
-
-            // Replay the pre-code-cut block-count-only cut rules across this stretch's runs.
-            var previous: [PresentationIntent.IntentType]?, previousLeaf: Int?, started = false
-            var count = 0, pieceCost = 0, afterHeading = false
-            var passed: (charOffset: Int, count: Int, cost: Int)?
-            var stretchChars = 0
-            var pieceStartChar = 0
-
-            func mapRange(start: Int, length: Int) -> LongDocumentLayout.Place? {
-                let exactChar = Double(start) + Double(max(1, length)) * clamped
-                let targetChar = Int(exactChar.rounded(.down))
-                let part = stretchParts.last(where: { ($0.piece?.charactersBefore ?? 0) <= targetChar }) ?? stretchParts.first
-                guard let part, let piece = part.piece else { return nil }
-                let within = (exactChar - Double(piece.charactersBefore)) / Double(max(1, piece.characters))
-                return .init(piece: part.id, fraction: CGFloat(min(1, max(0, within))))
-            }
-
-            for part in stretchParts {
-                guard case .text(let attributed) = part.content else { continue }
-                for run in attributed.runs {
-                    let components = run.presentationIntent?.components ?? []
-                    let leaf = components.first?.identity
-                    let heading: Bool = { if case .header = components.first?.kind { return true }; return false }()
-                    let runChars = attributed[run.range].characters.count
-                    if !started {
-                        count = 1; pieceCost = cost(of: components)
-                    } else if leaf != previousLeaf {
-                        if let shared = Self.shared(previous ?? [], components) {
-                            let insideList = shared.last.map(Self.isList) ?? false
-                            let limit = shared.isEmpty ? (heading ? pieceBlocksBeforeHeading : pieceBlocks)
-                                : insideList ? pieceBlocksInsideContainer : pieceBlocksInsideQuotation
-                            if count >= limit, !afterHeading || count >= pieceBlocksInsideContainer * 2 {
-                                if legacyOrdinal == ordinal {
-                                    return mapRange(start: pieceStartChar, length: stretchChars - pieceStartChar)
-                                }
-                                legacyOrdinal += 1
-                                pieceStartChar = stretchChars
-                                count = 0; pieceCost = 0; passed = nil
-                            } else {
-                                passed = (stretchChars, count, pieceCost)
-                            }
-                        }
-                        count += 1; pieceCost += cost(of: components)
-                        if pieceCost > maximumPieceCost, let earlier = passed {
-                            if legacyOrdinal == ordinal {
-                                return mapRange(start: pieceStartChar, length: earlier.charOffset - pieceStartChar)
-                            }
-                            legacyOrdinal += 1
-                            pieceStartChar = earlier.charOffset
-                            count -= earlier.count; pieceCost -= earlier.cost; passed = nil
-                        }
-                    }
-                    stretchChars += runChars
-                    previous = components; previousLeaf = leaf; started = true; afterHeading = heading
-                }
-            }
-            if started {
-                if legacyOrdinal == ordinal {
-                    return mapRange(start: pieceStartChar, length: stretchChars - pieceStartChar)
-                }
-                legacyOrdinal += 1
-            }
-        }
-        return nil
     }
 }
 

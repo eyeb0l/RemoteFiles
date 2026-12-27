@@ -101,7 +101,7 @@ private struct SourceFixture: View {
     func testSourceReactivationKeepsColoursUntilTheRequestChanges() async throws {
         let position = DocumentReadingPosition()
         func content(_ phase: ScenePhase, dark: Bool) -> some View {
-            SourceCodeView(text: "let value = 42", language: "swift", bounded: true, readingPosition: position)
+            SourceCodeView(text: "let value = 42", language: "swift", readingPosition: position)
                 .environment(\.scenePhase, phase)
                 .environment(\.colorScheme, dark ? .dark : .light)
         }

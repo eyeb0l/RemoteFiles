@@ -144,10 +144,10 @@ actor SourceHighlighting {
     }
 }
 
+#if os(iOS)
 struct SourceCodeView: View {
     let text: String
     let language: String?
-    var bounded = false
     var readingPosition: DocumentReadingPosition? = nil
     var reveal: ReaderTextReveal? = nil
     var wrapLines = true
@@ -155,72 +155,36 @@ struct SourceCodeView: View {
     var onReveal: ((UUID) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
-    @State private var highlighted: AttributedString?
     @State private var highlightedRequest: Request?
     @State private var highlightRevision = 0
-    #if os(iOS)
     @State private var highlightRuns: SourceHighlightRuns?
-    #endif
     private struct Request: Equatable {
-        let text: String; let language: String?; let dark: Bool; let bounded: Bool
+        let text: String; let language: String?; let dark: Bool
         static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.language == rhs.language && lhs.dark == rhs.dark && lhs.bounded == rhs.bounded && sameBytes(lhs.text, rhs.text)
+            lhs.language == rhs.language && lhs.dark == rhs.dark && sameBytes(lhs.text, rhs.text)
         }
     }
     private struct Work: Equatable { let request: Request; let phase: ScenePhase }
-    private var request: Request { .init(text: text, language: language, dark: colorScheme == .dark, bounded: bounded) }
+    private var request: Request { .init(text: text, language: language, dark: colorScheme == .dark) }
 
     var body: some View {
-        Group {
-            #if os(iOS)
-            if bounded {
-                BoundedSourceTextView(text: text,
-                    highlightRevision: highlightRevision, highlightRuns: highlightedRequest == request ? highlightRuns : nil,
-                    readingPosition: readingPosition, reveal: reveal, wrapLines: wrapLines,
-                    revealPending: revealPending, onReveal: onReveal)
-                .scrollsToBottomEdge()
-            } else { ordinaryText }
-            #else
-            ordinaryText
-            #endif
-        }
+        BoundedSourceTextView(text: text,
+            highlightRevision: highlightRevision, highlightRuns: highlightedRequest == request ? highlightRuns : nil,
+            readingPosition: readingPosition, reveal: reveal, wrapLines: wrapLines,
+            revealPending: revealPending, onReveal: onReveal)
+        .scrollsToBottomEdge()
         .task(id: Work(request: request, phase: scenePhase)) {
             guard scenePhase == .active, highlightedRequest != request else { return }
             let input = request
             do {
-                #if os(iOS)
-                if bounded {
-                    let runs = try await SourceHighlighting.shared.runs(input.text, language: input.language, dark: input.dark)
-                    try Task.checkCancellation()
-                    highlightRuns = runs
-                    if runs != nil { highlightRevision &+= 1 }
-                } else {
-                    try await highlightOrdinaryText(input)
-                }
-                #else
-                try await highlightOrdinaryText(input)
-                #endif
+                let runs = try await SourceHighlighting.shared.runs(input.text, language: input.language, dark: input.dark)
+                try Task.checkCancellation()
+                highlightRuns = runs
+                if runs != nil { highlightRevision &+= 1 }
                 highlightedRequest = input
                 readingPosition?.sourceHighlights += 1
-            } catch is CancellationError { }
-            catch { highlighted = nil }
+            } catch { } // Only cancellation ends up here, and a newer request follows it.
         }
-    }
-
-    private func highlightOrdinaryText(_ input: Request) async throws {
-        let result = try await SourceHighlighting.shared.highlight(input.text, language: input.language, dark: input.dark)
-        try Task.checkCancellation()
-        highlighted = result
-    }
-
-    private var ordinaryText: some View {
-        Group {
-            if let highlighted, highlightedRequest == request {
-                Text(highlighted).accessibilityIdentifier("Syntax highlighted source")
-            } else { Text(verbatim: text).accessibilityIdentifier("Source text") }
-        }
-        .font(.body.monospaced()).foregroundStyle(.primary)
-        .textSelection(.enabled).padding(20)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
+#endif

@@ -455,8 +455,7 @@ code-listing profile:
   without changing `DocumentScrollPreservation`.
 - **`LongDocument` divides by prose length too.** A document with more than 250,000 UTF-16 units of
   prose (`dividedAboveProseLength`) is divided even when its block cost is under 4,000, and a piece
-  closes once it holds 3,200 units of prose. Places saved under the previous cuts still resolve
-  through `legacyPlace`. An undivided `"prose"` place, a UTF-16 offset into the text selected
+  closes once it holds 3,200 units of prose. An undivided `"prose"` place, a UTF-16 offset into the text selected
   together (no code blocks, tables or rules; one character per `math` listing), maps to the piece
   holding it and, within that piece, by the blocks' `LongDocumentEstimate` heights, so a place after
   a tall listing lands below it. As [long documents](READER.md#long-documents) describes, a place

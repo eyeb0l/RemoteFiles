@@ -24,7 +24,7 @@ public struct SavedReadingPosition: Codable, Equatable, Sendable {
         }
         fileprivate var isValid: Bool {
             ["prose", "image", "overflow", "source", "html-text", "html-block", "pdf-page",
-             LongDocument.placeKind, LongDocument.legacyPlaceKind].contains(kind) && ordinal >= 0 && ordinal <= 2_097_152 &&
+             LongDocument.placeKind].contains(kind) && ordinal >= 0 && ordinal <= 2_097_152 &&
             character >= 0 && character <= 2_097_152 && fraction.isFinite && (0...1).contains(fraction) &&
             viewportY.isFinite && abs(viewportY) <= 100_000
         }

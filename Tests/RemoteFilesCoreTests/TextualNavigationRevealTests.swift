@@ -229,9 +229,10 @@ private struct PreparedRevealFixture: View {
 
 @MainActor final class ReaderWarmUpTests: XCTestCase {
     func testWarmUpRunsOffTheMainActorCoalescesAndRepeatsCheaply() async {
-        let first = ReaderWarmUp.start()
-        XCTAssertEqual(first, ReaderWarmUp.start(), "An in-flight warm-up must be shared, not duplicated")
-        let outcome = await first.value
+        // Once the runtime caches are warm, a run can finish between two calls, so allow several tries.
+        let shared = (0..<20).contains { _ in ReaderWarmUp.start() == ReaderWarmUp.start() }
+        XCTAssertTrue(shared, "An in-flight warm-up must be shared, not duplicated")
+        let outcome = await ReaderWarmUp.start().value
         XCTAssertFalse(outcome.ranOnMainThread)
         XCTAssertTrue(outcome.completed)
         XCTAssertGreaterThan(outcome.preparedTypes, 30)
