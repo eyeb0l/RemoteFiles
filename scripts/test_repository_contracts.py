@@ -47,24 +47,6 @@ class RepositoryContractsTests(unittest.TestCase):
                                             cwd=ROOT, text=True).split("\0")
         self.assertEqual(missing_notes(set(paths), ROOT), [], "Update each changed vendor's own UPSTREAM.md")
 
-    def test_only_the_identity_store_can_reach_the_disabled_composite_key(self):
-        """docs/KEY_SUPPORT.md: no app code can turn the ssh-mldsa44-ed25519 prototype on. The compiler hides the
-        store's switch from the app; this also catches code that would read or sign with such a key without the store."""
-        store, key = "Sources/RemoteFilesCore/IdentityStore.swift", "Sources/RemoteFilesCore/IdentityPrivateKey.swift"
-        allowed = {"@_spi(CompositeIdentity)": {store}, "experimentalCompositeIdentities": {store},
-                   "mldsa44ed25519": {store, key}}
-        found = {name: set() for name in allowed}
-        for folder in ("Sources", "App"):
-            for path in (ROOT / folder).rglob("*.swift"):
-                text = path.read_text()
-                for name in allowed:
-                    if name in (text.lower() if name.islower() else text):
-                        found[name].add(path.relative_to(ROOT).as_posix())
-        self.assertEqual(found, allowed)
-        text = (ROOT / store).read_text()
-        self.assertNotIn("experimentalCompositeIdentities: true", text)
-        self.assertNotIn("allowingComposite: true", text)
-
     def test_vendor_updates_need_the_surviving_packages_own_note(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

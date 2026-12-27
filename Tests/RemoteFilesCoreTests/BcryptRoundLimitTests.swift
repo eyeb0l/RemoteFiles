@@ -113,9 +113,8 @@ final class BcryptRoundLimitTests: XCTestCase {
             XCTAssertEqual(identity.fingerprint, key.fingerprint, type)
             _ = try await store.unlock(identity, passphrase: passphrase)
         }
-        print("[bcrypt-evidence] \(OpenSSHTools.keygen) wrote default encrypted keys with \(defaults.sorted()) bcrypt rounds; all imported")
+        print("[bcrypt-evidence] ssh-keygen wrote default encrypted keys with \(defaults.sorted()) bcrypt rounds; all imported")
         XCTAssertEqual(defaults.count, 1)
-        if OpenSSHTools.suite == "10.6p2" { XCTAssertEqual(defaults, [32], "OpenSSH 10.6p2's default") }
     }
 
     /// A wrong passphrase, a cancelled unlock, a deleted identity and a cleared session each leave no unlocked
@@ -242,7 +241,7 @@ private struct GeneratedKey {
 
     private static func keygen(_ arguments: [String]) throws -> String {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: OpenSSHTools.keygen)
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
         process.arguments = arguments
         let output = Pipe()
         process.standardOutput = output; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
