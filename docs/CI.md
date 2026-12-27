@@ -156,8 +156,8 @@ deadline, except test execution in the VoiceOver lane, which receives 45 minutes
 lane, which receives 80 minutes for the whole
 journey inventory. Job ceilings are 95 minutes for the quick lanes, 45 for Release, 110 for
 VoiceOver and 145 for UI, each longer than its phases may take together. GitHub keeps no log or evidence from
-a job it ends itself, so the runner also stops whatever is still running 15 minutes before the ceiling, however
-the time was spent, and reports it as a failure; methods receive 180/360-second allowances, and the Document actions
+a job it ends itself, so the runner also stops a build or test command still running 15 minutes before the
+ceiling, and reports it as a failure. Booting and settling keep their own limits, about 27 minutes in all; methods receive 180/360-second allowances, and the Document actions
 VoiceOver journey asks for the 360-second maximum. The OpenSSH
 fixture surrounds core and UI test execution.
 
