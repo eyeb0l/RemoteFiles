@@ -11,7 +11,7 @@ import NIOSSH
 /// (`deleteItems`, `moveItems`, `saveFile`) only reads. The SSH connection is reused, and
 /// listings, metadata and document reads share one SFTP channel per session. Streaming downloads and
 /// uploads own a child channel, so cancelling one also releases all of its remote file handles.
-public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, ResumableManagedDownloading, HostKeyAttesting {
+public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, HostKeyAttesting {
     private let identityStore: IdentityStore
     private let trustStore: HostTrustStore
     private let metadataStore: MetadataStore
@@ -625,36 +625,14 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     public func trustedHostKeys(for profile: ConnectionProfile) async -> ServerHostKeys? {
         await trustStore.trustedKeys(for: profile)
     }
-    public func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String,
-                                    destination: URL, limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await download(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination,
-                           limit: limit, progress: progress, canonicalPaths: false, managed: true).entry
-    }
-    public func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String,
-                                            destination: URL, limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination,
-                           limit: limit, progress: progress, canonicalPaths: true, managed: true).entry
-    }
-    public func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                                    resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                                    progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await download(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination, limit: limit,
-                           progress: progress, canonicalPaths: false, managed: true, resumeVersion: resumeVersion, started: started).entry
-    }
-    public func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                            resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                                            progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination, limit: limit,
-                           progress: progress, canonicalPaths: true, managed: true, resumeVersion: resumeVersion, started: started).entry
-    }
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try await download(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination, limit: limit,
                            progress: progress, canonicalPaths: false, managed: true, resumeVersion: resumeVersion, started: started, batch: batch).entry
     }
     func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                     batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                                      progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination, limit: limit,
                            progress: progress, canonicalPaths: true, managed: true, resumeVersion: resumeVersion, started: started, batch: batch).entry
@@ -2514,19 +2492,7 @@ protocol SnapshotBatchDownloading: RemoteFileService {
 
 extension SFTPRemoteFileService: SnapshotBatchDownloading {}
 
-/// Adjacent managed downloads may share one channel while keeping their individual
-/// idle deadlines, version checks and canonical snapshot boundaries.
-protocol BatchedManagedDownloading: ResumableManagedDownloading {
-    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
-    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                     batch: SnapshotTransferBatch, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
-                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
-    func endSnapshotBatch(_ batch: SnapshotTransferBatch) async
-}
-
-extension SFTPRemoteFileService: BatchedManagedDownloading {}
+extension SFTPRemoteFileService: ManagedRemoteFileDownloading {}
 
 /// Uploads a queue's files over one SFTP channel of their own. See `SnapshotTransferBatch`.
 protocol BatchedUploading: RemoteFileUploading {

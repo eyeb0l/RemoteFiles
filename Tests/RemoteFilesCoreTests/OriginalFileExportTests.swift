@@ -442,7 +442,7 @@ actor SteppedTransportMock: RemoteFileService {
 }
 
 /// Records which kind of download it was asked for.
-private actor ManagedTransportMock: RemoteFileService, ResumableManagedDownloading {
+private actor ManagedTransportMock: RemoteFileService, ManagedRemoteFileDownloading {
     private(set) var calls: [String] = []
     private let failure: RemoteFileError?
     init(failure: RemoteFileError? = nil) { self.failure = failure }
@@ -459,17 +459,14 @@ private actor ManagedTransportMock: RemoteFileService, ResumableManagedDownloadi
                               progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try save("ordinary snapshot", path, to: destination)
     }
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) {}
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try save("managed", path, to: destination)
-    }
-    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
-                             resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try save("managed", path, to: destination)
     }
     func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
-                                     resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
                                      progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try save("managed snapshot", path, to: destination)
     }
