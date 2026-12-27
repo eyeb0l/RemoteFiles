@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import RemoteFilesCore
 
-private actor FolderFixture: RemoteFileService {
+private actor FolderFixture: FakeFileService {
     var tree: [String: [RemoteEntry]] = [
         "/root": [.init(name: "Docs", path: "/root/Docs", kind: .directory)],
         "/root/Docs": [.init(name: "one.txt", path: "/root/Docs/one.txt", kind: .file),
@@ -38,7 +38,6 @@ private actor FolderFixture: RemoteFileService {
         guard let entries = tree[path] else { throw RemoteFileError.notFound }
         return .init(path: redirect == path ? "/outside" : path, entries: entries)
     }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
         guard tree[path] != nil else { throw RemoteFileError.notFound }
         return .init(name: RemotePath.name(of: path), path: path, kind: .directory)

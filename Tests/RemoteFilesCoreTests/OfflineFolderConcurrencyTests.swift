@@ -5,7 +5,7 @@ import XCTest
 /// A transport that shares one channel between a folder's files, as `SFTPRemoteFileService` does. Like the real
 /// one it refuses more bytes than the limit; it records how many files overlapped, what each was given, and how
 /// much a save had staged on disk whenever a file started.
-private actor BatchFolderFixture: RemoteFileService, SnapshotBatchDownloading, BackgroundFolderListing {
+private actor BatchFolderFixture: FakeFileService, SnapshotBatchDownloading, BackgroundFolderListing {
     struct Start: Sendable { let path: String; let limit: Int; let overlapped: Bool; let alongside: Int; let staged: Int }
     var tree: [String: [RemoteEntry]] = [:]
     var contents: [String: Data] = [:]
@@ -116,8 +116,6 @@ private actor BatchFolderFixture: RemoteFileService, SnapshotBatchDownloading, B
         return try await listDirectory(profile: profile, path: path)
     }
     func setSessionOpen(_ open: Bool) { sessionOpen = open }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unsupportedFile
     }
@@ -168,11 +166,9 @@ private actor BatchFolderFixture: RemoteFileService, SnapshotBatchDownloading, B
 }
 
 /// The same fixture without the batch protocol, as an older adapter would be.
-private struct PlainFolderService: RemoteFileService {
+private struct PlainFolderService: FakeFileService {
     let base: BatchFolderFixture
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { try await base.listDirectory(profile: profile, path: path) }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unsupportedFile
     }

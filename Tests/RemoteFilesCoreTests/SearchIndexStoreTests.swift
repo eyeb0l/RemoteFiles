@@ -776,15 +776,12 @@ final class SearchIndexStoreTests: XCTestCase {
 }
 
 /// A folder holding one file. An update that keeps a file's text mustn't read it.
-private actor NoReadsService: RemoteFileService {
+private actor NoReadsService: FakeFileService {
     let entry: RemoteEntry
     init(entry: RemoteEntry) { self.entry = entry }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { .init(path: path, entries: [entry]) }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func readSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> Data {
         XCTFail("An unchanged file should be kept")
         throw RemoteFileError.unsupportedFile
     }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }

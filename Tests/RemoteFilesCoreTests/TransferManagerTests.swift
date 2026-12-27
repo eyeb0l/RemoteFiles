@@ -804,7 +804,7 @@ private func XCTUnwrapAsync<T>(_ value: @autoclosure () async -> T?, file: Stati
 }
 
 /// A destination that takes whatever its source sends, with failures and holds a test asks for.
-private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, RemoteFileService, RemoteFileSessionClosing {
+private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileService, RemoteFileSessionClosing {
     struct Request { let profile: ConnectionProfile; let request: UploadRequest }
     struct Stream { let profile: ConnectionProfile; let path: String; let root: String }
     private(set) var requests: [Request] = []
@@ -901,9 +901,6 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, RemoteFil
         sessionCloses += 1
     }
     func disconnect() async { disconnects += 1 }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
 }
 
 /// A transport that can write and can't read a file from another server.

@@ -1276,7 +1276,7 @@ final class RemoteResourceTests: XCTestCase {
             .allSatisfy { $0.pathExtension != "partial" })
     }
 }
-private actor ImageExistenceTransportMock: RemoteFileService {
+private actor ImageExistenceTransportMock: FakeFileService {
     private var lookupError: Error?
     private let lookupDelay: Duration
     private(set) var lookups: [String] = []
@@ -1296,24 +1296,17 @@ private actor ImageExistenceTransportMock: RemoteFileService {
         try Data("image bytes".utf8).write(to: destination)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file)
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
-private actor FixedBytesTransportMock: RemoteFileService {
+private actor FixedBytesTransportMock: FakeFileService {
     let bytes: Data
     init(bytes: Data) { self.bytes = bytes }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         try bytes.write(to: destination)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(bytes.count))
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
-private actor ImageTransportMock: RemoteFileService {
+private actor ImageTransportMock: FakeFileService {
     var downloads = 0
     var listings = 0
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
@@ -1324,12 +1317,9 @@ private actor ImageTransportMock: RemoteFileService {
         return .init(name: "a.png", path: path, kind: .file, size: 11)
     }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { listings += 1; throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
-private actor ProtectedDestinationTransportMock: RemoteFileService {
+private actor ProtectedDestinationTransportMock: FakeFileService {
     private(set) var downloads = 0
     private(set) var destinationAttributes: [FileAttributeKey: Any]?
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String,
@@ -1341,13 +1331,9 @@ private actor ProtectedDestinationTransportMock: RemoteFileService {
         try handle.write(contentsOf: Data("protected image".utf8))
         return .init(name: "protected.png", path: path, kind: .file, size: 15)
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
-private actor SuspendedDestinationTransportMock: RemoteFileService {
+private actor SuspendedDestinationTransportMock: FakeFileService {
     private var started = false
     private var startedWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseContinuation: CheckedContinuation<Void, Never>?
@@ -1374,18 +1360,13 @@ private actor SuspendedDestinationTransportMock: RemoteFileService {
         try handle.write(contentsOf: Data("first image".utf8))
         return .init(name: "first.png", path: path, kind: .file, size: 11)
     }
-
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
 actor ProgressRecorder {
     var values: [DownloadProgress] = []
     func record(_ value: DownloadProgress) { values.append(value) }
 }
-private actor ProgressTransportMock: RemoteFileService {
+private actor ProgressTransportMock: FakeFileService {
     var downloads = 0
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
                       limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
@@ -1403,14 +1384,10 @@ private actor ProgressTransportMock: RemoteFileService {
         await progress(.init(receivedBytes: 12, totalBytes: 12, isComplete: true))
         return .init(name: "a.mp4", path: path, kind: .file, size: 12)
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
 /// Controlled transfers let refresh tests finish an old generation after the new one.
-private actor ScopedResourceTransportMock: RemoteFileService {
+private actor ScopedResourceTransportMock: FakeFileService {
     private var bytes = Data("original".utf8)
     private let blockDownloads: Bool
     private var gates: [String: CheckedContinuation<Void, Never>] = [:]
@@ -1432,13 +1409,9 @@ private actor ScopedResourceTransportMock: RemoteFileService {
         try snapshot.write(to: destination)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(snapshot.count))
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
-private actor VersionedResourceTransportMock: RemoteFileService {
+private actor VersionedResourceTransportMock: FakeFileService {
     private var bytes = Data("version one".utf8)
     private var modifiedAt: Date? = Date(timeIntervalSince1970: 1_000)
     private var lookupPath: String?
@@ -1456,13 +1429,10 @@ private actor VersionedResourceTransportMock: RemoteFileService {
         try bytes.write(to: destination)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(bytes.count), modifiedAt: modifiedAt)
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
 /// One window's connection: it verified `keys` when it connected, whatever is trusted since.
-private actor AttestingTransportMock: RemoteFileService, HostKeyAttesting {
+private actor AttestingTransportMock: FakeFileService, HostKeyAttesting {
     private let trust: HostTrustStore
     private var keys: ServerHostKeys?
     private var bytes: Data
@@ -1513,7 +1483,4 @@ private actor AttestingTransportMock: RemoteFileService, HostKeyAttesting {
         try bytes.write(to: destination)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(bytes.count))
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }

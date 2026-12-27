@@ -826,7 +826,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 }
 
-private actor FinishRaceDownloadFixture: RemoteFileService, ManagedRemoteFileDownloading {
+private actor FinishRaceDownloadFixture: FakeFileService, ManagedRemoteFileDownloading {
     let content: Data
     private(set) var atReturn = false
     private var release: CheckedContinuation<Void, Never>?
@@ -849,14 +849,10 @@ private actor FinishRaceDownloadFixture: RemoteFileService, ManagedRemoteFileDow
                                       limit: limit, batch: batch, resumeVersion: resumeVersion, started: started, progress: progress)
     }
     func endSnapshotBatch(_ batch: SnapshotTransferBatch) {}
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
 /// Downloads named in `held` wait until their task is cancelled, as a transfer drains when its worker is.
-private actor HeldDownloadFixture: RemoteFileService, RemoteFileSessionClosing {
+private actor HeldDownloadFixture: FakeFileService, RemoteFileSessionClosing {
     let held: Set<String>
     private(set) var waiting: [String] = []
     private(set) var cancellations = 0
@@ -875,12 +871,9 @@ private actor HeldDownloadFixture: RemoteFileService, RemoteFileSessionClosing {
     }
     func disconnect() { disconnects += 1 }
     func closeSessionPreservingUnlockedIdentities() { sessionCloses += 1 }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
 }
 
-private actor DownloadFixture: RemoteFileService, RemoteFileSessionClosing {
+private actor DownloadFixture: FakeFileService, RemoteFileSessionClosing {
     struct Request { let root: String; let limit: Int }
     let bytes: Data
     let holdFirst: Bool
@@ -908,12 +901,9 @@ private actor DownloadFixture: RemoteFileService, RemoteFileSessionClosing {
     func resume() { continuation?.resume(); continuation = nil }
     func disconnect() { disconnects += 1 }
     func closeSessionPreservingUnlockedIdentities() { sessionCloses += 1 }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
 }
 
-private actor IndexedDownloadFixture: RemoteFileService {
+private actor IndexedDownloadFixture: FakeFileService {
     let supportsSnapshots: Bool
     private(set) var ordinaryRequests = 0
     private(set) var snapshotRoots: [String] = []
@@ -933,13 +923,11 @@ private actor IndexedDownloadFixture: RemoteFileService {
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
         .init(name: "safe", path: "/safe", kind: .directory)
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func disconnect() {}
 }
 
 /// Continues a destination only when it holds a prefix of the same version, as the SFTP transport does.
-private actor ResumableDownloadFixture: RemoteFileService, ManagedRemoteFileDownloading, RemoteFileSessionClosing, HostSessionClosing {
+private actor ResumableDownloadFixture: FakeFileService, ManagedRemoteFileDownloading, RemoteFileSessionClosing, HostSessionClosing {
     private(set) var batches: [SnapshotTransferBatch] = []
     private(set) var events: [String] = []
     private var hold: Int?
@@ -995,7 +983,4 @@ private actor ResumableDownloadFixture: RemoteFileService, ManagedRemoteFileDown
     }
     func closeSessionPreservingUnlockedIdentities() {}
     func disconnect() {}
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
 }

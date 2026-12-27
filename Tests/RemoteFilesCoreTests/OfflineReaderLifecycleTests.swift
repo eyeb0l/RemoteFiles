@@ -64,12 +64,8 @@ private struct OfflineReaderFixture: View {
         let pins = await store.snapshot()
         let first = try XCTUnwrap(pins.first { $0.filename == "README.md" })
         let state = OfflineReaderFixtureState()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: OfflineReaderFixture(state: state, store: store))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKeyAndVisible() }
+        let window = try TestWindow.show(OfflineReaderFixture(state: state, store: store))
+        defer { window.close() }
 
         state.path.append(.init(pin: first))
         // The first reader also starts WebKit's GPU and networking processes. Measured cold
@@ -114,7 +110,7 @@ private struct OfflineReaderFixture: View {
         web = try await reader(in: window, named: "README.md")
         try await waitUntil("""
             Back to the first reader's place: y=\(web.scrollView.contentOffset.y) height=\(web.scrollView.contentSize.height) \
-            inWindow=\(web.window != nil) isLast=\(self.webViews(in: window).last === web) views=\(self.webViews(in: window).count)
+            inWindow=\(web.window != nil) isLast=\(window.views(WKWebView.self).last === web) views=\(window.views(WKWebView.self).count)
             """) { abs(web.scrollView.contentOffset.y - 500) < 5 }
         XCTAssertNotEqual(leaseURLs(directory).first, originalURL, "Back must acquire a new verified lease")
 
@@ -133,7 +129,7 @@ private struct OfflineReaderFixture: View {
         // Observe the protected resources, not SwiftUI's private accessibility tree.
         // A cached preview/lease must not survive a failed verification on Back.
         try await waitUntil { self.leaseURLs(directory).isEmpty }
-        XCTAssertTrue(webViews(in: window).isEmpty, "Back must not render unverified bytes")
+        XCTAssertTrue(window.views(WKWebView.self).isEmpty, "Back must not render unverified bytes")
         do {
             _ = try await store.lease(first.id)
             XCTFail("Same-length corruption must fail digest verification")
@@ -156,23 +152,19 @@ private struct OfflineReaderFixture: View {
         };
         """]
         let rules = try await SVGResourceBlocker.rules()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         var finished = false
         let text = "# README.md\n\n$x$\n\n" +
             (0..<80).map { "Paragraph \($0) of the saved document.\n\n" }.joined()
-        window.rootViewController = UIHostingController(rootView: EnhancedMarkdownWebView(text: text,
+        let window = try TestWindow.show(EnhancedMarkdownWebView(text: text,
             scripts: scripts, rules: rules, readingPosition: position, navigation: nil,
             location: nil, resolver: nil, active: true, onFinish: { finished = true },
             onFailure: { XCTFail($0) }, openExternalLink: { _ in }, openDocumentLink: nil,
             openImage: { _, _ in }))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKeyAndVisible() }
+        defer { window.close() }
 
         var candidate: WKWebView?
         try await waitUntil(within: .seconds(60)) {
-            guard let web = self.webViews(in: window).last,
+            guard let web = window.views(WKWebView.self).last,
                   web.scrollView.contentSize.height > web.bounds.height else { return false }
             let pending = try? await web.evaluateJavaScript("typeof window.finishFixtureRender === 'function'",
                 in: nil, contentWorld: .defaultClient) as? Bool
@@ -208,10 +200,6 @@ private struct OfflineReaderFixture: View {
                 (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             } ?? []
     }
-    private func webViews(in view: UIView) -> [WKWebView] {
-        if let web = view as? WKWebView { return [web] }
-        return view.subviews.flatMap { webViews(in: $0) }
-    }
     /// Returns once the reader has finished: its document is rendered, its saved position is
     /// applied and it records scrolling. Skeleton placeholders need not contain a spinner,
     /// so readiness comes from the renderer itself; an early offset would be restored away.
@@ -219,7 +207,7 @@ private struct OfflineReaderFixture: View {
                         timeout: Duration = .seconds(15), line: UInt = #line) async throws -> WKWebView {
         var result: WKWebView?
         try await waitUntil(within: timeout, line: line) {
-            guard let web = self.webViews(in: window).last, self.readerIsReady(web, in: window) else { return false }
+            guard let web = window.views(WKWebView.self).last, self.readerIsReady(web, in: window) else { return false }
             let title = try? await web.evaluateJavaScript("document.querySelector('h1')?.textContent") as? String
             guard title == name, self.readerIsReady(web, in: window) else { return false }
             result = web

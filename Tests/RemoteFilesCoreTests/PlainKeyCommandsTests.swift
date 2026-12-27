@@ -71,10 +71,8 @@ import RemoteFilesCore
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = try AppModel(directory: directory)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene), root = UIViewController()
-        window.rootViewController = root; window.makeKeyAndVisible()
-        defer { window.isHidden = true }
+        let root = UIViewController(), window = try TestWindow.show(root)
+        defer { window.close() }
         let delegate = RemoteFilesAppDelegate()
         PlainKeyCommands.shared.attach(root)
         func escape(in sheet: UIViewController) throws -> UIKeyCommand {
@@ -113,10 +111,8 @@ import RemoteFilesCore
     }
 
     func testPresentationKeysFollowTheFrontmostSheetAndYieldToFindAndAlerts() throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene), root = UIViewController(), sheet = UIViewController()
-        window.rootViewController = root; window.makeKeyAndVisible()
-        defer { window.isHidden = true }
+        let root = UIViewController(), sheet = UIViewController(), window = try TestWindow.show(root)
+        defer { window.close() }
         let keys = PlainKeyCommands(), host = PresentationKeyHost.Controller()
         keys.attach(root)
         var enabled = true, escapeAllowed = true, ran = ""
@@ -244,11 +240,10 @@ import RemoteFilesCore
 
     /// Nothing published inside the Offline Files sheet reaches the scene's commands, so its keys
     /// are key commands on the sheet, installed while it shows and declined while unavailable.
-    func testOfflineFilesSheetTakesItsKeysWhileItShows() {
+    func testOfflineFilesSheetTakesItsKeysWhileItShows() throws {
         let keys = PlainKeyCommands(), root = UIViewController(), sheet = UIViewController()
-        let window = (UIApplication.shared.connectedScenes.first as? UIWindowScene).map(UIWindow.init(windowScene:)) ?? UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = root; window.makeKeyAndVisible()
-        defer { window.isHidden = true }
+        let window = try TestWindow.show(root)
+        defer { window.close() }
         keys.attach(root)
         present(sheet, from: root)
         XCTAssertTrue(root.presentedViewController === sheet)
@@ -312,17 +307,11 @@ import RemoteFilesCore
         dismiss(sheet)
         XCTAssertNil(root.presentedViewController)
     }
-    func testOfflineCommandsFollowTheirWindowAndInstallAfterActionsArrive() {
+    func testOfflineCommandsFollowTheirWindowAndInstallAfterActionsArrive() throws {
         let keys = PlainKeyCommands()
         let first = UIViewController(), second = UIViewController()
-        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-        let windows = [first, second].map { root in
-            let window = scene.map(UIWindow.init(windowScene:)) ?? UIWindow(frame: UIScreen.main.bounds)
-            window.rootViewController = root
-            window.makeKeyAndVisible()
-            return window
-        }
-        defer { windows.forEach { $0.isHidden = true } }
+        let windows = try [first, second].map { try TestWindow.show($0) }
+        defer { windows.reversed().forEach { $0.close() } }
         let firstSheet = UIViewController(), secondSheet = UIViewController()
         present(firstSheet, from: first)
         present(secondSheet, from: second)
@@ -359,34 +348,23 @@ import RemoteFilesCore
         navigation.startFind()
         navigation.query = "paragraph"
         let host = UIHostingController(rootView: ReaderFindBar(navigation: navigation, inSource: false, isCovered: false))
-        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-        let window = scene.map(UIWindow.init(windowScene:)) ?? UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true }
-        func findField(in view: UIView) -> UITextField? {
-            if let field = view as? UITextField { return field }
-            return view.subviews.lazy.compactMap { findField(in: $0) }.first
-        }
-        func cancelResponder(in view: UIView) -> FindCancelResponder.KeyView? {
-            if let responder = view as? FindCancelResponder.KeyView { return responder }
-            return view.subviews.lazy.compactMap { cancelResponder(in: $0) }.first
-        }
+        let window = try TestWindow.show(host)
+        defer { window.close() }
         func awaitFocus(_ expected: Bool, covered: Bool = false, phase: String) {
             let started = ProcessInfo.processInfo.systemUptime
             func record(_ point: String) {
-                let field = findField(in: host.view)
+                let field = host.view.views(UITextField.self).first
                 print("Find focus \(phase) \(point): elapsed=\(ProcessInfo.processInfo.systemUptime - started), "
                       + "field=\(field != nil), attached=\(field?.window != nil), "
                       + "firstResponder=\(String(describing: field?.isFirstResponder)), "
                       + "keyWindow=\(window.isKeyWindow), request=\(navigation.findFocusRequest), "
-                      + "cancelEnabled=\(String(describing: cancelResponder(in: host.view)?.canBecomeFirstResponder))")
+                      + "cancelEnabled=\(String(describing: host.view.views(FindCancelResponder.KeyView.self).first?.canBecomeFirstResponder))")
             }
             XCTContext.runActivity(named: phase) { _ in
                 record("start")
                 let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                    findField(in: host.view)?.isFirstResponder == expected
-                        && cancelResponder(in: host.view)?.canBecomeFirstResponder == !covered
+                    host.view.views(UITextField.self).first?.isFirstResponder == expected
+                        && host.view.views(FindCancelResponder.KeyView.self).first?.canBecomeFirstResponder == !covered
                 }, object: nil)
                 changed.expectationDescription = "\(phase): Find field first responder == \(expected), covered == \(covered)"
                 wait(for: [changed], timeout: focusTimeout)
@@ -403,7 +381,7 @@ import RemoteFilesCore
         awaitFocus(false, phase: "Uncovered Find waits for an editing request")
         navigation.startFind()
         awaitFocus(true, phase: "Explicit Find request restores editing focus")
-        XCTAssertEqual(try XCTUnwrap(findField(in: host.view)).text, "paragraph")
+        XCTAssertEqual(try XCTUnwrap(host.view.views(UITextField.self).first).text, "paragraph")
     }
 
     func testFindRestoresANativeEscapeResponderAfterHeadings() throws {
@@ -411,22 +389,11 @@ import RemoteFilesCore
         navigation.startFind()
         navigation.query = "paragraph"
         let host = UIHostingController(rootView: ReaderFindBar(navigation: navigation, inSource: false, isCovered: false))
-        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-        let window = scene.map(UIWindow.init(windowScene:)) ?? UIWindow(frame: UIScreen.main.bounds)
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true }
-        func responder(in view: UIView) -> FindCancelResponder.KeyView? {
-            if let keyView = view as? FindCancelResponder.KeyView { return keyView }
-            return view.subviews.lazy.compactMap { responder(in: $0) }.first
-        }
-        func findField(in view: UIView) -> UITextField? {
-            if let field = view as? UITextField { return field }
-            return view.subviews.lazy.compactMap { findField(in: $0) }.first
-        }
+        let window = try TestWindow.show(host)
+        defer { window.close() }
         host.loadViewIfNeeded()
         let attached = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            responder(in: host.view)?.window != nil && findField(in: host.view)?.isFirstResponder == true
+            host.view.views(FindCancelResponder.KeyView.self).first?.window != nil && host.view.views(UITextField.self).first?.isFirstResponder == true
         }, object: nil)
         attached.expectationDescription = "Find is attached and its initial editing focus has arrived"
         wait(for: [attached], timeout: focusTimeout)
@@ -434,8 +401,8 @@ import RemoteFilesCore
         // Assigning rootView only schedules a SwiftUI update. Wait for that update and the
         // initial text-field focus to settle before starting the presentation lifecycle.
         let covered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            responder(in: host.view)?.canBecomeFirstResponder == false
-                && findField(in: host.view)?.isFirstResponder == false
+            host.view.views(FindCancelResponder.KeyView.self).first?.canBecomeFirstResponder == false
+                && host.view.views(UITextField.self).first?.isFirstResponder == false
         }, object: nil)
         covered.expectationDescription = "Covered Find has relinquished editing and cancel focus"
         wait(for: [covered], timeout: focusTimeout)
@@ -444,19 +411,19 @@ import RemoteFilesCore
         dismiss(headings)
         host.rootView = ReaderFindBar(navigation: navigation, inSource: false, isCovered: false)
         let uncovered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            responder(in: host.view)?.canBecomeFirstResponder == true
-                && findField(in: host.view)?.isFirstResponder == false
+            host.view.views(FindCancelResponder.KeyView.self).first?.canBecomeFirstResponder == true
+                && host.view.views(UITextField.self).first?.isFirstResponder == false
         }, object: nil)
         uncovered.expectationDescription = "Uncovered Find has applied its enabled state before restoration"
         wait(for: [uncovered], timeout: focusTimeout)
         navigation.restoreFindKeyboard()
         let restored = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            responder(in: host.view)?.isFirstResponder == true
+            host.view.views(FindCancelResponder.KeyView.self).first?.isFirstResponder == true
         }, object: nil)
         restored.expectationDescription = "Headings dismissal restores Find's native Escape responder"
         wait(for: [restored], timeout: focusTimeout)
         XCTAssertEqual(navigation.query, "paragraph")
-        let key = try XCTUnwrap(responder(in: host.view)?.keyCommands?.first)
+        let key = try XCTUnwrap(host.view.views(FindCancelResponder.KeyView.self).first?.keyCommands?.first)
         XCTAssertEqual(key.input, UIKeyCommand.inputEscape)
         let action = try XCTUnwrap(key.action)
         XCTAssertTrue(UIApplication.shared.sendAction(action, to: nil, from: key, for: nil))

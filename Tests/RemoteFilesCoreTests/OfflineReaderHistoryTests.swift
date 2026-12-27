@@ -213,19 +213,14 @@ private struct OfflineHistoryFixture: View {
         return url
     }
     private func host(state: OfflineHistoryFixtureState, store: OfflineFileStore, positions: ReadingPositionStore?) throws -> UIWindow {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: OfflineHistoryFixture(state: state, store: store, positions: positions))
-        window.makeKeyAndVisible()
-        addTeardownBlock { @MainActor in window.isHidden = true; window.rootViewController = nil; previous?.makeKeyAndVisible() }
+        let window = try TestWindow.show(OfflineHistoryFixture(state: state, store: store, positions: positions))
+        addTeardownBlock { @MainActor in window.close() }
         return window
     }
-    private func views(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(views) }
     private func restoredPDF(in window: UIWindow) async throws -> RestoringPDFView {
         var result: RestoringPDFView?
         try await waitUntil {
-            result = self.views(window).compactMap { $0 as? RestoringPDFView }.first { $0.window != nil && $0.isRestored }
+            result = window.views(RestoringPDFView.self).first { $0.window != nil && $0.isRestored }
             return result != nil
         }
         return try XCTUnwrap(result)
@@ -233,7 +228,7 @@ private struct OfflineHistoryFixture: View {
     private func sourceView(in window: UIWindow) async throws -> SourceTextView {
         var result: SourceTextView?
         try await waitUntil {
-            result = self.views(window).compactMap { $0 as? SourceTextView }
+            result = window.views(SourceTextView.self)
                 .first { $0.window != nil && $0.contentSize.height > $0.bounds.height * 2 }
             return result != nil
         }

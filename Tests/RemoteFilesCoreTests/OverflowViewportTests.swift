@@ -45,14 +45,13 @@ private struct OverflowFixtureView: View {
             """
         }.joined(separator: "\n\n")
     }
-    private func views(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(views) }
     private func outer(_ window: UIWindow) -> UIScrollView? {
-        views(window).compactMap { $0 as? UIScrollView }.filter {
+        window.views(UIScrollView.self).filter {
             $0.bounds.width > 200 && $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height * 4
         }.max { $0.bounds.height < $1.bounds.height }
     }
     private func horizontal(_ window: UIWindow) -> [UIScrollView] {
-        views(window).compactMap { $0 as? UIScrollView }.filter {
+        window.views(UIScrollView.self).filter {
             $0.bounds.width > 100 && $0.bounds.height < 600 && $0.contentSize.width > $0.bounds.width + 100
         }.sorted { $0.convert($0.bounds, to: window).minY < $1.convert($1.bounds, to: window).minY }
     }
@@ -69,25 +68,15 @@ private struct OverflowFixtureView: View {
         }
     }
     /// `width` gives the window a fixed width, wider than an iPhone's to model a full-width iPad window.
-    private func host(text: String? = nil, width: CGFloat? = nil) throws -> (UIWindow, UIWindow?, OverflowFixtureState) {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        if let width { window.frame = CGRect(x: 0, y: 0, width: width, height: scene.screen.bounds.height) }
+    private func host(text: String? = nil, width: CGFloat? = nil) throws -> (TestWindow, OverflowFixtureState) {
         let state = OverflowFixtureState(text ?? fixture())
-        window.rootViewController = UIHostingController(rootView: OverflowFixtureView(state: state))
-        window.makeKeyAndVisible()
-        return (window, previous, state)
+        return (try TestWindow.show(OverflowFixtureView(state: state), width: width), state)
     }
     private func selectedText(_ model: TextSelectionModel) -> NSAttributedString {
         model.attributedText(in: TextRange(start: model.startPosition, end: model.endPosition))
     }
-    private func cleanup(_ window: UIWindow, previous: UIWindow?) {
-        window.isHidden = true; window.rootViewController = nil; previous?.makeKey()
-    }
-
     func testRetiringOverflowPreservesGeometryHorizontalOffsetAndFullProseCopy() async throws {
-        let (window, previous, _) = try host(); defer { cleanup(window, previous: previous) }
+        let (window, _) = try host(); defer { window.close() }
         try await waitUntil { self.outer(window) != nil && self.horizontal(window).count == 48 }
         try await Task.sleep(for: .seconds(2))
         let scroll = try XCTUnwrap(outer(window))
@@ -95,7 +84,7 @@ private struct OverflowFixtureView: View {
         let initialSize = scroll.contentSize
         let innerSize = first.contentSize
         let innerBounds = first.bounds.size
-        let parent = try XCTUnwrap(views(window).compactMap { $0 as? UITextInteractionView }.first {
+        let parent = try XCTUnwrap(window.views(UITextInteractionView.self).first {
             $0.bounds.height > initialSize.height * 0.9 && $0.model.hasText
         })
         let originalCopy = selectedText(parent.model)
@@ -103,8 +92,8 @@ private struct OverflowFixtureView: View {
         first.setContentOffset(CGPoint(x: 80, y: 0), animated: false)
         XCTAssertEqual(first.contentOffset.x, 80, accuracy: 1)
         scroll.setContentOffset(CGPoint(x: 0, y: min(scroll.bounds.height * 8, scroll.contentSize.height - scroll.bounds.height)), animated: false)
-        try await waitUntil { !self.views(first).contains { $0 is UITextInteractionView } }
-        XCTAssertTrue(views(window).contains { $0 === first }, "Keep the same horizontal scroll container mounted")
+        try await waitUntil { !first.subtree.contains { $0 is UITextInteractionView } }
+        XCTAssertTrue(window.subtree.contains { $0 === first }, "Keep the same horizontal scroll container mounted")
         XCTAssertEqual(scroll.contentSize.height, initialSize.height, accuracy: 1)
         XCTAssertEqual(scroll.contentSize.width, initialSize.width, accuracy: 1)
         XCTAssertEqual(first.contentSize.width, innerSize.width, accuracy: 1)
@@ -115,43 +104,43 @@ private struct OverflowFixtureView: View {
         XCTAssertEqual(retiredCopy.string, originalCopy.string)
         XCTAssertTrue(retiredCopy.isEqual(to: originalCopy), "Preserve structured copy attributes, links and block semantics")
         scroll.setContentOffset(.zero, animated: false)
-        try await waitUntil { self.views(first).contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
+        try await waitUntil { first.subtree.contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
         XCTAssertEqual(scroll.contentSize.height, initialSize.height, accuracy: 1)
         XCTAssertEqual(first.contentOffset.x, 80, accuracy: 1)
     }
 
     func testActiveCodeSelectionRetainsItsModelAndFormattedCopyWhenScrolledOffscreen() async throws {
-        let (window, previous, _) = try host(); defer { cleanup(window, previous: previous) }
+        let (window, _) = try host(); defer { window.close() }
         try await waitUntil { self.outer(window) != nil && self.horizontal(window).count == 48 }
         try await Task.sleep(for: .seconds(2))
         let scroll = try XCTUnwrap(outer(window)); let first = try XCTUnwrap(horizontal(window).first)
-        try await waitUntil { self.views(first).contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
-        let interaction = try XCTUnwrap(views(first).compactMap { $0 as? UITextInteractionView }.first { $0.model.hasText })
+        try await waitUntil { first.subtree.contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
+        let interaction = try XCTUnwrap(first.views(UITextInteractionView.self).first { $0.model.hasText })
         let originalCopy = selectedText(interaction.model)
         XCTAssertTrue(originalCopy.string.contains("code_marker_0"))
         interaction.model.selectedRange = TextRange(start: interaction.model.startPosition, end: interaction.model.endPosition)
         scroll.setContentOffset(CGPoint(x: 0, y: scroll.bounds.height * 8), animated: false)
         try await Task.sleep(for: .seconds(1))
-        XCTAssertTrue(views(first).contains { $0 === interaction }, "Active selection must keep its native interaction model")
+        XCTAssertTrue(first.subtree.contains { $0 === interaction }, "Active selection must keep its native interaction model")
         XCTAssertNotNil(interaction.model.selectedRange)
         XCTAssertTrue(selectedText(interaction.model).isEqual(to: originalCopy))
         interaction.model.selectedRange = nil
         do {
-            try await waitUntil { !self.views(first).contains { $0 is UITextInteractionView } }
+            try await waitUntil { !first.subtree.contains { $0 is UITextInteractionView } }
         } catch {
             print("OVERFLOW SELECTION RETIREMENT offset=\(scroll.contentOffset) viewport=\(scroll.convert(scroll.bounds, to: window)) block=\(first.convert(first.bounds, to: window)) selection=\(String(describing: interaction.model.selectedRange)) attached=\(first.window === window) hasText=\(interaction.model.hasText)")
             throw error
         }
     }
     func testChangedOffscreenCodeRemeasuresBeforeRetirementAndRemount() async throws {
-        let (window, previous, state) = try host(); defer { cleanup(window, previous: previous) }
+        let (window, state) = try host(); defer { window.close() }
         try await waitUntil { self.outer(window) != nil && self.horizontal(window).count == 48 }
         try await Task.sleep(for: .seconds(2))
         let scroll = try XCTUnwrap(outer(window)); let first = try XCTUnwrap(horizontal(window).first)
         let oldHeight = scroll.contentSize.height
         let oldBlockHeight = first.bounds.height
         scroll.setContentOffset(CGPoint(x: 0, y: scroll.bounds.height * 8), animated: false)
-        try await waitUntil { !self.views(first).contains { $0 is UITextInteractionView } }
+        try await waitUntil { !first.subtree.contains { $0 is UITextInteractionView } }
         let offscreenOffset = scroll.contentOffset
         state.text = state.text.replacingOccurrences(of: "second_line_0", with:
             (0..<20).map { "updated_offscreen_code_\($0)" }.joined(separator: "\n"))
@@ -164,20 +153,20 @@ private struct OverflowFixtureView: View {
                              "The changed code block must measure its added lines before retiring")
         try await Task.sleep(for: .seconds(1))
         do {
-            try await waitUntil { !self.views(first).contains { $0 is UITextInteractionView } }
+            try await waitUntil { !first.subtree.contains { $0 is UITextInteractionView } }
         } catch {
-            let interactions = views(first).compactMap { $0 as? UITextInteractionView }.map {
+            let interactions = first.views(UITextInteractionView.self).map {
                 "frame=\($0.frame) hasText=\($0.model.hasText) selection=\(String(describing: $0.model.selectedRange))"
             }.joined(separator: "; ")
             print("OVERFLOW CHANGED RETIREMENT beforeOffset=\(offscreenOffset) currentOffset=\(scroll.contentOffset) saved=\(state.position.rendered) outerSize=\(scroll.contentSize) viewport=\(scroll.convert(scroll.bounds, to: window)) block=\(first.convert(first.bounds, to: window)) blockSize=\(first.contentSize) attached=\(first.window === window) currentFirst=\(horizontal(window).first === first) currentOuter=\(outer(window) === scroll) restoring=\(state.position.overflowGeometry.isRestoringReadingAnchor) hasAnchor=\(state.position.overflowGeometry.hasReadingAnchor) interactions=[\(interactions)]")
             throw error
         }
-        XCTAssertTrue(views(window).contains { $0 === first }, "Keep the original horizontal container mounted after retirement")
+        XCTAssertTrue(window.subtree.contains { $0 === first }, "Keep the original horizontal container mounted after retirement")
         let updatedHeight = scroll.contentSize.height
         scroll.setContentOffset(.zero, animated: false)
-        try await waitUntil { self.views(first).contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
+        try await waitUntil { first.subtree.contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
         XCTAssertTrue(horizontal(window).first === first, "Remount the changed label inside its retained horizontal container")
-        let interaction = try XCTUnwrap(views(first).compactMap { $0 as? UITextInteractionView }.first { $0.model.hasText })
+        let interaction = try XCTUnwrap(first.views(UITextInteractionView.self).first { $0.model.hasText })
         XCTAssertTrue(selectedText(interaction.model).string.contains("updated_offscreen_code_19"))
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertEqual(scroll.contentSize.height, updatedHeight, accuracy: 1)
@@ -185,7 +174,7 @@ private struct OverflowFixtureView: View {
 
     private func prose(_ window: UIWindow) -> UITextInteractionView? {
         guard let scroll = outer(window) else { return nil }
-        return views(window).compactMap { $0 as? UITextInteractionView }.first {
+        return window.views(UITextInteractionView.self).first {
             $0.model.hasText && $0.bounds.height > scroll.contentSize.height * 0.9
         }
     }
@@ -194,8 +183,8 @@ private struct OverflowFixtureView: View {
         // Observe the actual replacement, not a fixed delay that can coalesce
         // Source and Rendered into one update on a busy Simulator.
         try await waitUntil {
-            !self.views(window).contains { $0 is UITextInteractionView } &&
-                self.views(window).compactMap { $0 as? SourceTextView }.contains {
+            !window.subtree.contains { $0 is UITextInteractionView } &&
+                window.views(SourceTextView.self).contains {
                     $0.window === window && $0.bounds.width > 0 && $0.bounds.height > 0 && $0.text == state.text
                 }
         }
@@ -218,7 +207,7 @@ private struct OverflowFixtureView: View {
 
     func testLargeInitialMountDefersRegionsWithoutLosingFullProseCopyOrSelectAll() async throws {
         let text = fixture(72); XCTAssertGreaterThan(text.utf8.count, 64 * 1024)
-        let (window, previous, _) = try host(text: text); defer { cleanup(window, previous: previous) }
+        let (window, _) = try host(text: text); defer { window.close() }
         try await waitUntil { self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 71") } == true }
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertLessThan(horizontal(window).count, 144, "Do not initially construct all distant horizontal labels")
@@ -233,7 +222,7 @@ private struct OverflowFixtureView: View {
     }
 
     func testLargeFastJumpKeepsVisibleProseAnchorAndSourceReturnRestoresSameCharacter() async throws {
-        let (window, previous, state) = try host(text: fixture(72)); defer { cleanup(window, previous: previous) }
+        let (window, state) = try host(text: fixture(72)); defer { window.close() }
         try await waitUntil { self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 71") } == true }
         let scroll = try XCTUnwrap(outer(window))
         let initialHeight = scroll.contentSize.height
@@ -254,7 +243,7 @@ private struct OverflowFixtureView: View {
             do {
                 try await waitUntil { self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 71") } == true && !state.position.overflowGeometry.isRestoringReadingAnchor }
             } catch {
-                print("OVERFLOW SOURCE RETURN source=\(state.source) proseReady=\(self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 71") } == true) restoring=\(state.position.overflowGeometry.isRestoringReadingAnchor) hasAnchor=\(state.position.overflowGeometry.hasReadingAnchor) sourceViews=\(self.views(window).filter { $0 is SourceTextView }.count)")
+                print("OVERFLOW SOURCE RETURN source=\(state.source) proseReady=\(self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 71") } == true) restoring=\(state.position.overflowGeometry.isRestoringReadingAnchor) hasAnchor=\(state.position.overflowGeometry.hasReadingAnchor) sourceViews=\(window.subtree.filter { $0 is SourceTextView }.count)")
                 throw error
             }
             try await Task.sleep(for: .milliseconds(500))
@@ -266,7 +255,7 @@ private struct OverflowFixtureView: View {
     /// A full-width iPad window centres a 760-point column, so the viewport's left edge is empty margin.
     /// The anchor must still come from the text there, as on an iPhone.
     func testReadingAnchorIsFoundInACentredColumnOfAWideWindow() async throws {
-        let (window, previous, state) = try host(text: fixture(72), width: 1180); defer { cleanup(window, previous: previous) }
+        let (window, state) = try host(text: fixture(72), width: 1180); defer { window.close() }
         try await waitUntil { self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 71") } == true }
         let scroll = try XCTUnwrap(outer(window))
         let column = try XCTUnwrap(prose(window)).convert(try XCTUnwrap(prose(window)).bounds, to: window)
@@ -291,8 +280,8 @@ private struct OverflowFixtureView: View {
         let text = table + (0..<120).map {
             "Paragraph \($0) \(String(repeating: "has enough words to wrap across several lines of the reader. ", count: 4))\n\n"
         }.joined()
-        let (window, previous, _) = try host(text: text)
-        defer { cleanup(window, previous: previous) }
+        let (window, _) = try host(text: text)
+        defer { window.close() }
         try await waitUntil { self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 119") } == true }
         let scroll = try XCTUnwrap(outer(window))
         try await Task.sleep(for: .seconds(1))
@@ -313,8 +302,8 @@ private struct OverflowFixtureView: View {
         // `outer` needs content four viewports tall. Forty sections made 4,005 points in an
         // iPad Pro 11-inch's 1,210-point window, so a hundred leave room for taller iPads.
         let text = (0..<100).map { "## Heading \($0)\n\nParagraph \($0) has enough words to wrap across multiple lines in the reader.\n\n" }.joined()
-        let (window, previous, state) = try host(text: text)
-        defer { cleanup(window, previous: previous) }
+        let (window, state) = try host(text: text)
+        defer { window.close() }
         try await waitUntil { self.prose(window).map { self.selectedText($0.model).string.contains("Heading 99") } == true }
         let scroll = try XCTUnwrap(outer(window))
         let interaction = try XCTUnwrap(prose(window))
@@ -345,7 +334,7 @@ private struct OverflowFixtureView: View {
     }
 
     func testReadingAnchorRestorationWaitsForTheReplacementViewportToAttach() async throws {
-        let (window, previous, state) = try host(text: fixture(72)); defer { cleanup(window, previous: previous) }
+        let (window, state) = try host(text: fixture(72)); defer { window.close() }
         try await waitUntil { self.prose(window).map { self.selectedText($0.model).string.contains("Paragraph 71") } == true }
         let scroll = try XCTUnwrap(outer(window))
         scroll.setContentOffset(CGPoint(x: 0, y: scroll.contentSize.height * 0.73), animated: false)
@@ -354,7 +343,7 @@ private struct OverflowFixtureView: View {
         let cache = state.position.overflowGeometry
         cache.recordReadingAnchor()
         XCTAssertTrue(cache.hasReadingAnchor)
-        let probe = try XCTUnwrap(views(window).compactMap { $0 as? OverflowAnchorBridge.Probe }.first)
+        let probe = try XCTUnwrap(window.views(OverflowAnchorBridge.Probe.self).first)
         let parent = try XCTUnwrap(probe.superview)
         // Model a replacement subtree whose prepared text takes longer to attach
         // than the old five-second correction budget. Keep this independent of CPU speed.
@@ -370,12 +359,9 @@ private struct OverflowFixtureView: View {
         XCTAssertEqual(try characterY(saved.0, in: window), saved.1, accuracy: 2)
     }
 
-    private func geometryFixture() throws -> (UIWindow, UIWindow?, GeometryScrollFixture, OverflowGeometryCache, ReadingAnchorRegionBridge.Probe) {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
+    private func geometryFixture() throws -> (TestWindow, GeometryScrollFixture, OverflowGeometryCache, ReadingAnchorRegionBridge.Probe) {
         let controller = UIViewController()
-        window.rootViewController = controller
+        let window = try TestWindow.show(controller)
         let scroll = GeometryScrollFixture(frame: window.bounds)
         scroll.contentInsetAdjustmentBehavior = .never
         scroll.contentSize = CGSize(width: window.bounds.width, height: 3000)
@@ -387,14 +373,13 @@ private struct OverflowFixtureView: View {
         let region = ReadingAnchorRegionBridge.Probe(cache, id: .image("stalled-layout"), ready: true)
         region.frame = CGRect(x: 0, y: 1000, width: window.bounds.width, height: 500)
         scroll.addSubview(region)
-        window.makeKeyAndVisible()
         scroll.setContentOffset(CGPoint(x: 0, y: 1000), animated: false)
-        return (window, previous, scroll, cache, region)
+        return (window, scroll, cache, region)
     }
 
     func testGeometryCorrectionAppliesTheAccumulatedLayoutChangeAfterAMainThreadStall() throws {
-        let (window, previous, scroll, cache, region) = try geometryFixture()
-        defer { cache.cancelAnchor(); cleanup(window, previous: previous) }
+        let (window, scroll, cache, region) = try geometryFixture()
+        defer { cache.cancelAnchor(); window.close() }
         cache.captureAnchor()
         XCTAssertTrue(cache.hasReadingAnchor)
         let before = region.convert(region.bounds, to: window).minY
@@ -417,8 +402,8 @@ private struct OverflowFixtureView: View {
     }
 
     func testExpiredGeometryCorrectionYieldsToActiveTouchScrolling() throws {
-        let (window, previous, scroll, cache, region) = try geometryFixture()
-        defer { cache.cancelAnchor(); cleanup(window, previous: previous) }
+        let (window, scroll, cache, region) = try geometryFixture()
+        defer { cache.cancelAnchor(); window.close() }
         cache.captureAnchor()
         Thread.sleep(forTimeInterval: 2.1)
         region.frame.origin.y += 62
@@ -433,25 +418,8 @@ private struct OverflowFixtureView: View {
     }
 
     func testAttachedUnreadyAnchorFinishesWithinItsCorrectionBudget() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        let controller = UIViewController()
-        window.rootViewController = controller
-        let scroll = UIScrollView(frame: window.bounds)
-        scroll.contentInsetAdjustmentBehavior = .never
-        scroll.contentSize = CGSize(width: window.bounds.width, height: 3000)
-        controller.view.addSubview(scroll)
-        let cache = OverflowGeometryCache()
-        let probe = OverflowAnchorBridge.Probe(cache, deferring: true)
-        probe.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
-        scroll.addSubview(probe)
-        let region = ReadingAnchorRegionBridge.Probe(cache, id: .image("delayed-region"), ready: true)
-        region.frame = CGRect(x: 0, y: 1000, width: window.bounds.width, height: 500)
-        scroll.addSubview(region)
-        window.makeKeyAndVisible()
-        defer { cache.cancelAnchor(); cleanup(window, previous: previous) }
-        scroll.setContentOffset(CGPoint(x: 0, y: 1000), animated: false)
+        let (window, scroll, cache, region) = try geometryFixture()
+        defer { cache.cancelAnchor(); window.close() }
         cache.recordReadingAnchor()
         XCTAssertTrue(cache.hasReadingAnchor)
         region.ready = false
@@ -475,9 +443,9 @@ private struct OverflowFixtureView: View {
             (0..<40).map { "| anchor-cell-\($0) | " + String(repeating: "wide_", count: 30) + " |" }.joined(separator: "\n") +
             "\n\nClosing selectable prose."
         XCTAssertGreaterThan(text.utf8.count, 64 * 1024)
-        let (window, previous, state) = try host(text: text); defer { cleanup(window, previous: previous) }
+        let (window, state) = try host(text: text); defer { window.close() }
         func region() -> ReadingAnchorRegionBridge.Probe? {
-            views(window).compactMap { $0 as? ReadingAnchorRegionBridge.Probe }.first {
+            window.views(ReadingAnchorRegionBridge.Probe.self).first {
                 if case .overflow(let key) = $0.id { return String(key.revision.characters).contains(marker) }
                 return false
             }

@@ -49,9 +49,8 @@ private struct BottomBarFixture: View {
 }
 
 @MainActor final class ReaderBottomBarTests: XCTestCase {
-    private func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
     private func modes(in window: UIWindow) -> UISegmentedControl? {
-        descendants(window).compactMap { $0 as? UISegmentedControl }.first { $0.numberOfSegments == 2 && $0.window === window }
+        window.views(UISegmentedControl.self).first { $0.numberOfSegments == 2 && $0.window === window }
     }
 
     /// UIKit changes a segmented control's selection when the touch ends, and sends its action only
@@ -59,12 +58,8 @@ private struct BottomBarFixture: View {
     /// back; see "Source-mode tap" in docs/CI_HISTORY.md.
     func testReaderUpdateBeforeThePendingActionKeepsTheChosenReadingMode() async throws {
         let probe = BottomBarProbe()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previousWindow = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: BottomBarFixture(probe: probe))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(BottomBarFixture(probe: probe))
+        defer { window.close() }
         try await waitUntil("the reading-mode control") { modes(in: window)?.selectedSegmentIndex == 0 && probe.rendered == 0 }
         let control = try XCTUnwrap(modes(in: window))
         XCTAssertEqual(control.titleForSegment(at: 1), "Source")
@@ -101,20 +96,16 @@ private struct BottomBarFixture: View {
             model.metadata.connections = [profile]
             let entry = RemoteEntry(name: document.name, path: "/" + document.name, kind: .file)
             let probe = BottomEdgeProbe()
-            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-            let previousWindow = scene.windows.first { $0.isKeyWindow }
-            let window = UIWindow(windowScene: scene)
-            window.rootViewController = UIHostingController(rootView: NavigationStack {
+            let window = try TestWindow.show(NavigationStack {
                 ZStack {
                     // Fills only what the bar and home indicator leave uncovered.
                     Color.clear.onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { probe.uncoveredMaxY = $0 }
                     ReaderView(model: model, profile: profile, entry: entry)
                 }
             })
-            window.makeKeyAndVisible()
-            defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+            defer { window.close() }
             func scroll() -> UIScrollView? {
-                descendants(window).lazy.compactMap(document.scrollView).first { $0.window === window }
+                window.subtree.lazy.compactMap(document.scrollView).first { $0.window === window }
             }
             try await waitUntil("the \(document.name) reader") { scroll() != nil && probe.uncoveredMaxY > 0 }
             let view = try XCTUnwrap(scroll())
@@ -130,14 +121,10 @@ private struct BottomBarFixture: View {
 
     func testAModeChangedElsewhereStillMovesTheControl() async throws {
         let state = ModeState()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previousWindow = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: NavigationStack {
+        let window = try TestWindow.show(NavigationStack {
             ExternalModeFixture(state: state)
         })
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        defer { window.close() }
         try await waitUntil("the reading-mode control") { modes(in: window)?.selectedSegmentIndex == 0 }
         // The keyboard shortcut, Find in an HTML document and a heading link all set the mode.
         state.source = true
@@ -148,12 +135,9 @@ private struct BottomBarFixture: View {
 }
 
 @MainActor @Observable private final class BottomEdgeProbe { var uncoveredMaxY: CGFloat = 0 }
-private struct FixedFileService: RemoteFileService {
+private struct FixedFileService: FakeFileService {
     let text: String
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { Data(text.utf8) }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
 @MainActor @Observable private final class ModeState { var source = false }

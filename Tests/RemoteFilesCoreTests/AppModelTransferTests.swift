@@ -254,13 +254,14 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let index = SearchIndexSnapshot(documents: [document], includeHidden: false, extraction: .init(), isPartial: false)
         try await store.save(index, profile: profile, root: root)
         model.routes = [.folder(profile.id, root)]
-        let window = try window(showing: UIHostingController(rootView: NavigationStack {
+        let window = try TestWindow.show(NavigationStack {
             FolderView(model: model, profile: profile, requestedPath: root)
-        }))
+        })
+        defer { window.close() }
         try await waitUntil("the folder search bar") {
-            model.cachedListing(profile.id, path: root) != nil && !self.views(UISearchBar.self, in: window).isEmpty
+            model.cachedListing(profile.id, path: root) != nil && !window.views(UISearchBar.self).isEmpty
         }
-        let bar = try XCTUnwrap(views(UISearchBar.self, in: window).first)
+        let bar = try XCTUnwrap(window.views(UISearchBar.self).first)
         bar.searchTextField.becomeFirstResponder()
         try await waitUntil("the Contents scope") { bar.scopeButtonTitles?.contains("Contents") == true }
         let indexOfContents = try XCTUnwrap(bar.scopeButtonTitles?.firstIndex(of: "Contents"))
@@ -271,7 +272,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             bar.delegate?.searchBar?(bar, textDidChange: query)
         }
         func shows(_ count: Int) -> Bool {
-            views(UICollectionView.self, in: window).contains { self.rows($0) == count }
+            window.views(UICollectionView.self).contains { self.rows($0) == count }
         }
         enter("saved")
         try await waitUntil("the summary and one saved result") { shows(2) }
@@ -307,14 +308,15 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let entry = RemoteEntry(name: "other.txt", path: "/srv/other.txt", kind: .file, canonicalRoot: "/srv")
         model.routes = [.folder(profile.id, "/srv"), .file(profile.id, entry)]
         model.reveal(profile, entry: entry)
-        let window = try window(showing: UIHostingController(rootView: NavigationStack {
+        let window = try TestWindow.show(NavigationStack {
             FolderView(model: model, profile: profile, requestedPath: "/srv")
-        }.background { FolderCommandsProbe(record: record) }))
+        }.background { FolderCommandsProbe(record: record) })
+        addTeardownBlock { @MainActor in window.close() }
         try await waitUntil("the first uncached request") { await service.waiting.contains("/srv") }
         try await waitUntil("the folder search bar") {
-            !self.views(UISearchBar.self, in: window).isEmpty
+            !window.views(UISearchBar.self).isEmpty
         }
-        let bar = try XCTUnwrap(views(UISearchBar.self, in: window).first)
+        let bar = try XCTUnwrap(window.views(UISearchBar.self).first)
         XCTAssertNil(model.revealRequest, "The pending reveal belongs to this folder before its rows arrive")
         return (service, model, window, bar)
     }
@@ -327,7 +329,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         await service.release("/srv")
         try await waitUntil("the filtered remote listing") {
             model.cachedListing(profile.id, path: "/srv") != nil &&
-                self.views(UICollectionView.self, in: window).contains { self.rows($0) == 1 }
+                window.views(UICollectionView.self).contains { self.rows($0) == 1 }
         }
         XCTAssertEqual(bar.text, "keep")
     }
@@ -337,7 +339,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let (service, model, window, _) = try await heldReveal { commands = $0 }
         await service.release("/srv")
         try await waitUntil("the revealed row to accept Return") {
-            commands?.openSelection != nil && self.views(UICollectionView.self, in: window).contains { self.rows($0) == 2 }
+            commands?.openSelection != nil && window.views(UICollectionView.self).contains { self.rows($0) == 2 }
         }
         try XCTUnwrap(commands?.openSelection)()
         XCTAssertEqual(model.routes.last, .file(first.id, .init(name: "other.txt", path: "/srv/other.txt", kind: .file)))
@@ -352,7 +354,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         }
         await service.release("/srv")
         try await waitUntil("both rows and the folder’s keyboard commands") {
-            commands?.moveSelection != nil && self.views(UICollectionView.self, in: window).contains { self.rows($0) == 2 }
+            commands?.moveSelection != nil && window.views(UICollectionView.self).contains { self.rows($0) == 2 }
         }
         XCTAssertEqual(bar.text, "")
         XCTAssertNil(commands?.openSelection, "Clearing a new filter must not select either row")
@@ -770,10 +772,11 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     func testAFoldersListTakesFilesDroppedOnItOnlyWhileTheFolderAccepts() async throws {
         var accepts = true, targeted: [Bool] = [], dropped: [NSItemProvider] = []
         let drop = FileDrop(accepts: { accepts }, targeted: { targeted.append($0) }) { dropped += $0 }
-        let window = try window(showing: UIHostingController(rootView: List { Text("row") }.background(FileDropTarget(drop: drop))))
+        let window = try TestWindow.show(List { Text("row") }.background(FileDropTarget(drop: drop)))
+        defer { window.close() }
         var found: UICollectionView?
         try await waitUntil("the list's drop target") {
-            found = views(UICollectionView.self, in: window).first { self.target(on: $0) != nil }
+            found = window.views(UICollectionView.self).first { self.target(on: $0) != nil }
             return found != nil
         }
         let list = try XCTUnwrap(found), coordinator = try XCTUnwrap(target(on: list))
@@ -829,18 +832,6 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(dropped.count, 1, "Nothing more than the one drop made while the view was up")
         XCTAssertEqual(own.asked, ["canHandle", "update", "perform"], "Nor is anything passed on by a target that has let go")
     }
-
-    private func window(showing controller: UIViewController) throws -> UIWindow {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        addTeardownBlock { @MainActor in window.isHidden = true }
-        return window
-    }
-    private func views<Kind: UIView>(_ kind: Kind.Type, in view: UIView) -> [Kind] {
-        (view as? Kind).map { [$0] } ?? view.subviews.flatMap { views(kind, in: $0) }
-    }
     /// The drop target answering for a list, if one is.
     private func target(on list: UICollectionView) -> FileDropTarget.Coordinator? { list.dropDelegate as? FileDropTarget.Coordinator }
     private func rows(_ list: UICollectionView) -> Int { (0..<list.numberOfSections).reduce(0) { $0 + list.numberOfItems(inSection: $1) } }
@@ -859,11 +850,12 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             child.view.frame = container.view.bounds; child.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             child.didMove(toParent: container)
         }
-        let window = try window(showing: container)
+        let window = try TestWindow.show(container)
+        defer { window.close() }
         var marker: FileDropTarget.Marker?, list: UICollectionView?
         try await waitUntil("both screens to be laid out") {
-            marker = views(FileDropTarget.Marker.self, in: alone.view).first { $0.bounds.width > 0 }
-            list = views(UICollectionView.self, in: other.view).first { $0.bounds.width > 0 }
+            marker = alone.view.views(FileDropTarget.Marker.self).first { $0.bounds.width > 0 }
+            list = other.view.views(UICollectionView.self).first { $0.bounds.width > 0 }
             return marker != nil && list != nil
         }
         let own = try XCTUnwrap(marker), foreign = try XCTUnwrap(list)
@@ -913,10 +905,11 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         var asked: String?, dropped: [String] = []
         func drop(_ name: String) -> FileDrop { FileDrop(accepts: { true }, targeted: { _ in asked = name }) { _ in dropped.append(name) } }
         let path = DropTargetPath()
-        let window = try window(showing: UIHostingController(rootView: DropTargetStack(path: path, first: drop("first"), second: drop("second"))))
+        let window = try TestWindow.show(DropTargetStack(path: path, first: drop("first"), second: drop("second")))
+        defer { window.close() }
         // Every drop target on every list in the window belongs to the folder that list shows.
         func checkOwnership() {
-            for list in views(UICollectionView.self, in: window) {
+            for list in window.views(UICollectionView.self) {
                 if let target = target(on: list) {
                     asked = nil; target.drop?.targeted(true)
                     XCTAssertEqual(asked, rows(list) == 3 ? "first" : "second", "A list of \(rows(list)) rows")
@@ -924,7 +917,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
             }
         }
         func visibleTarget(rows count: Int) -> (list: UICollectionView, coordinator: FileDropTarget.Coordinator)? {
-            for list in views(UICollectionView.self, in: window) where rows(list) == count && list.window != nil {
+            for list in window.views(UICollectionView.self) where rows(list) == count && list.window != nil {
                 if let target = target(on: list) { return (list, target) }
             }
             return nil

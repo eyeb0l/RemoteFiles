@@ -1233,7 +1233,7 @@ private final class FirstRowsBox: @unchecked Sendable {
 }
 
 #if os(iOS)
-private actor BenchmarkFolderService: RemoteFileService {
+private actor BenchmarkFolderService: FakeFileService {
     private let entries: [RemoteEntry]
     init(entries: [RemoteEntry]) { self.entries = entries }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { .init(path: path, entries: entries) }
@@ -1244,11 +1244,10 @@ private actor BenchmarkFolderService: RemoteFileService {
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unavailable("Not used")
     }
-    func disconnect() async {}
 }
 
 /// Delivers a folder a hundred entries at a time, as OpenSSH does, at a pace that takes a second or two.
-private actor BenchmarkArrivingFolderService: RemoteFileService, ProgressiveFolderListing {
+private actor BenchmarkArrivingFolderService: FakeFileService, ProgressiveFolderListing {
     private let entries: [RemoteEntry]
     init(entries: [RemoteEntry]) { self.entries = entries }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { .init(path: path, entries: entries) }
@@ -1269,7 +1268,6 @@ private actor BenchmarkArrivingFolderService: RemoteFileService, ProgressiveFold
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unavailable("Not used")
     }
-    func disconnect() async {}
 }
 
 /// Records the gaps between display frames on the main run loop.
