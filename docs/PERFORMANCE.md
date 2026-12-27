@@ -2,7 +2,7 @@
 
 [Documentation](README.md) · [Build and test](DEVELOPMENT.md)
 
-What limits each operation, what was measured on 7 November 2026, and how to benchmark a change. Measured on iPhone means a physical iPhone 17 Pro; measured on Mac means the same code on a Mac, which says little about absolute speed on a phone. Raw samples, one-off drivers and saved experiments are no longer in the tree: links below go to commit [`44a44de`](https://github.com/eyeb0l/RemoteFiles/tree/44a44de/docs/performance/), the last to hold them.
+What limits each operation, what was measured from 7 November 2026 on, and how to benchmark a change. Measured on iPhone means a physical iPhone 17 Pro; measured on Mac means the same code on a Mac, which says little about absolute speed on a phone. Raw samples, one-off drivers and saved experiments are no longer in the tree: links below go to commit [`44a44de`](https://github.com/eyeb0l/RemoteFiles/tree/44a44de/docs/performance/), the last to hold them.
 
 ## What limits what
 
@@ -132,17 +132,6 @@ This is where a link fast enough to show the read window exists. The proxy model
 
 The last two rows got worse with no latency at all, a condition no phone has; by 5 ms both have turned into large gains.
 
-## Correctness
-
-- Fast paths are tested against the code they replace: name order, every sort and every filter option over awkward Unicode, numeric, width and case names, plus random printable text (`FolderListingTests`). Equality and hashing survive the hot/cold split (`RemoteEntryLayoutTests`).
-- All 461 macOS tests pass with OpenSSH, including new ones for 340 reads and listings on one channel without waiting for `CLOSE`, a failed `CLOSE` reaching the caller, partial rows, search on its own channel, deadline extension and short and wrong size hints. That a failed `CLOSE` then retires the channel is checked in parts, not end to end against a real server.
-- `ResponsivenessTests`, `FolderListingTests`, `RemoteEntryLayoutTests` and `PerformanceBenchmarkTests` pass hosted on the iOS simulator, 32 tests. A 100,000-entry listing returned exactly 100,000 entries.
-- Eight UI journeys touching folder rows pass on the iPhone simulator. The keyboard journey failed once on its Home screen under load average 27, before reaching a folder, and passed when rerun.
-
-- On an iPad Pro 11-inch simulator, `testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad` fails at "Opening a preview keeps its folder visible", because the row sits under the column's bottom edge. The unchanged baseline fails on the same line. With that one assertion bypassed in a throwaway run, the rest of the journey passes on the new rows.
-
-Not run: the whole UI inventory, VoiceOver and the Linux server helper. The rows' structure changed, so a pull request should carry `full-acceptance`.
-
 ## Follow-ups, 7 November
 
 The five opportunities this work left, each treated as a hypothesis. Before is `b9bdcd1`'s code with the follow-ups' benchmark scenarios added; after is the follow-ups. Pairs were interleaved or alternated, and the order reversed every other pass.
@@ -239,70 +228,28 @@ Name searches, which read nothing, didn't change. A first version offered files 
 
 Not tried: offline folders, whose files each open their own channel for about four of their 10.7 round trips. Sharing one channel, or downloading a few at once, is the next step there. *Done on 8 November: [both](#offline-folders-one-channel-sixteen-files-at-a-time).*
 
-### Downloads on a faster phone link: no measurable change, `TransferPacing` kept
-
-*Later this was found wrong twice over: the comparison couldn't show a difference, and a faster phone path did exist, from the wired Mac mini. The cap was the path from the Air, not the phone's Wi-Fi. See [the phone's download cap](#the-phones-download-cap-not-the-client). The figures below stand as measured.*
-
-No faster path from the phone exists here. To a MacBook Air's SSH fixture on the same LAN the phone reached 6 to 7 MiB/s, though the Mac mini downloads the same file from it at 17 MiB/s, so the phone's Wi-Fi is the limit. A cable gave no path either: an app can't reach the Mac through the device tunnel (the connection timed out). This Mac's LAN address isn't filtered by the network, as the earlier note said, but by Little Snitch, per process.
-
-On that LAN path, with the window's growth switched off and on in turn within one process, six pairs at each of three latencies:
-
-| iPhone → Air over Wi-Fi | Fixed at 16 | Growing | Growing's speed-up, median (range) |
-|---|---:|---:|---:|
-| Nothing added | 6.5 MiB/s | 6.4 MiB/s | 0.98 (0.79-1.08) |
-| 40 ms | 5.1 MiB/s | 4.7 MiB/s | 0.93 (0.86-1.10) |
-| 150 ms | 3.8 MiB/s | 3.8 MiB/s | 1.01 (0.92-1.22) |
-
-That shows no change, and couldn't, though not for the reason first given here (that something below the window held both to 3.8 MiB/s): the growing arm can't have grown, as [below](#the-phones-download-cap-not-the-client) explains. `TransferPacing` stays, because it grows only once a round trip delivers more than the window, so it does nothing on these links, and through the proxy it was worth +114 to +171%. *Would reverse it:* a phone path that delivers more than 1 MiB a round trip and still shows no gain, or shows a loss.
-
 ### Measurement gaps: closed
 
 **120 Hz.** An iPhone holds an app's display links to 60 Hz unless its Info.plist sets `CADisableMinimumFrameDurationOnPhone`, so no change to the test could have shown more. A benchmark build now adds it to its own host only, and the test records the median, 99th percentile and the share of frames that miss a refresh. On iPhone at 120 Hz, the median frame is 8.3 ms and the 95th and 99th percentiles 16.7 ms, at 100, 1,000, 10,000 and 50,000 rows alike: 8 to 10% of frames miss one refresh, none misses two, and the 100-row control misses as many as 50,000 rows. Asked for 60 Hz in the same build, the median is 16.7 ms. The app itself doesn't set the key; Apple documents it as lifting the limit for an app's own display links and animations, not for system scrolling.
 
 **Peak memory while listing.** The kernel keeps a peak footprint for each process that never goes down, so a fresh process that lists once can read the listing's true peak; the benchmark now records it when run with `--only list.100000` alone. Listing 100,000 entries peaks at 37 MB on iPhone, over Tailscale to the guest (the heap sampler had said 31 MB), and 39 MB on the Mac (sampler: 12 MB). Instruments' Allocations, attached on iPhone over the same three listings, recorded 1.15 GB allocated in 1.26 million allocations, nearly all short-lived: about 3.8 KB and four allocations per entry each listing, with 5 MB live at the end ([statistics](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-07-followups/iphone-list100000-allocations-statistics.xml)). `xctrace` can't export a peak from the command line, which is why the kernel's figure is the one reported. The churn costs no time anyone waits for: the server sets the pace of a large listing.
 
-### Correctness of the follow-ups
-
-- The Linux acceptance suite passes on the guest, 7 tests: the original five, one that results arrive before the search finishes, and one that the match limit ends the helper and browsing carries on. The two that use the production adapter also pass with `internal-sftp` as the subsystem.
-- All 478 macOS tests pass with OpenSSH on top of `b9bdcd1`, with the opt-in `LatencyBenchmarkTests` skipped as usual. New ones cover output split anywhere between chunks, a missing or trailing final line, limits and duplicates across lines, two Unicode spellings of one name, the match limit on the last line, a walk after a partial server answer, the helper's binary check against every byte value, the helper's types without stat, and reading ahead within file, byte and in-flight limits, a file that grew, cancellation, and index order.
-- Not run: the iOS simulator, the UI journeys and VoiceOver. Nothing in the follow-ups touches a view.
-
 ## The phone's download cap: not the client
 
-Why phone downloads stayed below the link and, at 150 ms, below what a window of 16 allows. Each cause was a hypothesis, tested in arms that rotate within one process. The phone was on the home Wi-Fi with two servers: a throwaway OpenSSH fixture on the MacBook Air, which is also on Wi-Fi (802.11ax, 5 GHz, 80 MHz, −37 dBm), and one on the Mac mini, on gigabit Ethernet. Delays came from `latency_proxy.py`, on the Air for the Air and on the mini's loopback for the mini. Little Snitch on the mini lets `nc` take LAN connections but not the fixture, so a loop of `nc` relays the phone to it. Raw data: [`performance/2026-11-07-download-cap`](https://github.com/eyeb0l/RemoteFiles/tree/44a44de/docs/performance/2026-11-07-download-cap).
+Why phone downloads stayed below the link. The phone was on the home Wi-Fi with two OpenSSH fixtures: one on the MacBook Air, also on Wi-Fi, and one on the Mac mini, on gigabit Ethernet, through a loop of `nc` because Little Snitch lets `nc` take LAN connections but not the fixture. A cable gives no path: an app can't reach the Mac through the device tunnel. Each figure is the median of 3 or 4 rotations of 64 MiB in one process ([raw](https://github.com/eyeb0l/RemoteFiles/tree/44a44de/docs/performance/2026-11-07-download-cap)).
 
-**The cap is the Air-to-phone path.** A bench-only arm reads the same 64 MiB by plain TCP, rotated with SFTP in one process:
-
-| iPhone ← server, 3 or 4 rotations | Median | Range |
+| iPhone ← server | Plain TCP | SFTP |
 |---|---:|---:|
-| Mini, plain TCP | 77.1 MiB/s | 8.4-80.2 |
-| Mini, plain TCP, 8 MiB `SO_RCVBUF` | 71.7 MiB/s | 36.5-72.8 |
-| Mini, two plain TCP streams at once, together | 65.5 MiB/s | 62.5-67.3 |
-| Mini, SFTP through the relay | 58.5 MiB/s | 29.7-66.6 |
-| Air, plain TCP, same rotation | 7.8 MiB/s | 7.2-11.0 |
-| Air, plain TCP, 8 MiB `SO_RCVBUF` | 12.0 MiB/s | 12.0-13.6 |
-| Air, two streams, together | 13.7 MiB/s | 12.8-14.5 |
-| *Earlier runs, Air only:* plain TCP | 7.1 and 8.7 MiB/s | 5.1-11.1 |
-| SFTP without the proxy | 8.3 and 9.9 MiB/s | 6.2-10.6 |
-| SFTP through the proxy, nothing added | 7.0 MiB/s | 5.8-9.0 |
+| Mac mini, wired | 77.1 MiB/s | 58.5 MiB/s |
+| MacBook Air, wireless | 7.1 to 8.7 MiB/s | 8.3 and 9.9 MiB/s |
 
-The phone's Wi-Fi carries 77 MiB/s and RemoteFiles takes most of it, so neither the phone nor the client sets the 7 MiB/s seen from the Air. The Air isn't slow either: it sends the mini 93 to 97 MiB/s of plain TCP and receives 82. Only traffic from one wireless device to the other is slow, and in the earlier rotations SFTP over it was never slower than plain TCP. The network is a mesh, but the router's app shows the Air, the phone and the mini's own Wi-Fi all on one node. Through that node the Air sends 256 MiB to the mini's Wi-Fi address at 17.0 and 17.5 MiB/s, and to its Ethernet address at 62.9 and 65.3 MiB/s; the mini's interface counters confirm each path. Two strong 802.11ax clients on one node and channel reach each other at well under half of what either gets alone, which no client can change. Turning off AirDrop and Handoff on the Air changed nothing (17.2 and 15.2 against 65.3 and 61.1 MiB/s, alternating), though its peer-to-peer interface (`awdl0`) still reported itself active and the mini's was left on. The first sample of an arm was sometimes low on every path; the first SFTP sample on the main port also included a new connection, since fixed, which can't account for the gaps between paths.
+**The cap is the Air-to-phone path.** Both are wireless clients of one mesh node, and traffic between two such clients is slow whatever sends it: the Air also sends the mini's Wi-Fi address 17 MiB/s and its Ethernet address 63 to 65. No client can change that. Use the mini for phone measurements.
 
-**The earlier pairs compared 16 with 16.** `TransferPacing` grows only while one and a half times what a round trip delivers exceeds the window. Through the Air at 150 ms the phone delivered about 0.6 MiB a round trip, and 1.5 × 0.6 MiB is less than the 1 MiB window, so the growing arm stayed at 16, and nothing recorded how far it grew. `windowpairs` now rotates three arms (fixed at 16, growing, fixed at 64) and records each one's largest window and mean reads in flight. From the mini, the first phone path faster than the window:
+**It isn't the proxy, the client's CPU or SSH.** OpenSSH's own `sftp -R 16 -B 65536` through the same 150 ms proxy moved 6.0 MiB/s, at the bound of a 16-read window. On the phone the NIO event loop thread, which decrypts and parses every byte, was busy 7% of one core during downloads at 7.2 to 7.6 MiB/s, and every other thread under 1%.
 
-| iPhone ← mini, 3 rotations | Fixed at 16 | Growing (largest window) | Fixed at 64 |
-|---|---:|---:|---:|
-| Nothing added, relay only | 37.0 MiB/s (25.8-39.5) | 41.1 MiB/s (36.4-53.7), 24-29 | 44.7 MiB/s (14.8-53.4) |
-| 40 ms | 13.2 MiB/s (13.1-14.2) | 25.7 MiB/s (17.7-28.7), 64 | 26.2 MiB/s (22.0-38.0) |
-| 150 ms | 5.3 MiB/s (5.2-5.3) | 11.9 MiB/s (7.1-12.8), 64 | 14.3 MiB/s (8.6-14.3) |
+**An earlier comparison on that path showed nothing.** It found no difference between a fixed window and a growing one because `TransferPacing` grows only when 1.5 × what a round trip delivers exceeds the window, and the Air's path never delivered that much: both arms ran at 16. From the mini, growing reached 41.1 MiB/s against 37.0 fixed at 16 with nothing added, and 25.7 against 13.2 at 40 ms. [At 150 ms](#read-window-pacing-on-the-phone-at-150-ms-keep-transferpacing) it was measured again with more samples.
 
-Growth doubles a fixed window's speed at 40 ms and more than doubles it at 150 ms, reaching 98% and 83% of a fixed 64. Fixed at 16, the phone gets close to the window's bound: at 150 ms, about 1 MiB per 155 ms once about 1.3 s of channel setup, path checks and `OPEN` is taken off. Through the Air the window mattered only at 150 ms (4.9 fixed at 16, 7.0 growing, 8.7 fixed at 64), and the earlier 3.8 MiB/s wasn't reproduced; it fits a slower link that day, whose queue lengthened the round trip once the window nearly filled it.
-
-**Not the proxy, the client's CPU or SSH.** From the Mac mini, OpenSSH's own `sftp -R 16 -B 65536` through the Air's 150 ms proxy moved a flat 6.0 MiB/s once connected, at the window's bound. `TCP_SENDMOREACKS` on both of the proxy's sockets changed nothing (4.5 and 4.6 MiB/s with connection setup), and NIOSSH's 8 MiB channel window, topped up at half, can't bind with at most 4 MiB in flight. On the Mac with the proxy capped at 52 Mbit/s, RemoteFiles reached the cap at every latency. On the phone, Instruments' Time Profiler found the NIO event loop thread, which decrypts and parses every byte, busy 7% of one core during downloads at 7.2 to 7.6 MiB/s, and every other thread under 1%.
-
-Nothing in the app changed. The benchmark gained the three window arms and the plain TCP baseline (`linkbaseline`), and transfers report their largest window and mean reads in flight to `TransportMetrics`, at the cost of one closure call per reply. *Would reverse it:* plain TCP over some phone path clearly beating SFTP over the same path, or two streams beating one where one SFTP connection is used.
-
-**What it leaves.** At 150 ms growth settles below a fixed 64 (11.9 against 14.3 MiB/s from the mini). By design it stops once requests wait half as long again as the shortest round trip; a fixed 64 keeps about 4 MiB in flight, which anything else on the connection waits behind. Whether the rest is worth that wait needs `contended` measured on the phone at that latency.
+*Would reverse it:* plain TCP over some phone path clearly beating SFTP over the same path, or two streams beating one where one SFTP connection is used.
 
 ## Offline folders: one channel, sixteen files at a time
 
@@ -355,33 +302,7 @@ The first finished file comes no sooner, since it still takes its own round trip
 
 **Stopping a save**, 40 ms, after its first file. Cancellation returns within 5 ms either way. Before, its slot was free 3 to 4 ms later because a file cancelled while opening its channel closed the whole connection: every cancelled sample needed a new one afterwards, about nine round trips before browsing could continue. After, the slot is free 40 to 150 ms later, once the channel's close is answered, and the connection stays up in every sample. When the connection drops, both reconnect for the next operation; before, a drop that fell between two files could also be survived by the next file reconnecting, so a save sometimes finished. With 16 files in flight one is always mid-transfer, so the save fails, as a dropped read always did.
 
-### Correctness
-
-- `OfflineFolderConcurrencyTests` runs saves on a transport that, like the real one, refuses more than its limit, and compares them with saving one file at a time: commit order with files finishing out of order; the earliest failure in folder order winning over a later one that came first and over a walk failure; storage, count and per-file limits, including storage running out exactly and part-way through a file; staging never above the byte limit; the 4 MiB pool; large and unknown-size files alone; a file that grew; cancellation keeping the slot until every overlapping transfer that ignores it stops; the folder deadline; and progress. Putting back four bugs found while writing it (space released before commit, files beside a large one, failures reported as they arrive, a grown file not retried) fails it each time.
-- Against OpenSSH: one channel per save, twice, with every file's bytes equal to the server's; a file replaced by a link after its folder was listed, and a folder before it was, each failing the save with nothing published and the connection kept; a dropped connection and a cancellation mid-transfer publishing nothing, cancellation needing no reconnection, and the next save succeeding. One version of the link test failed one run in three: a cancelled file arriving after the save ended opened a new channel and closed the connection. An ended batch now refuses files, and a cancellation before the channel is installed waits out the grace period instead of closing the socket at once.
-- All 496 macOS tests pass with OpenSSH, with `LatencyBenchmarkTests` skipped as usual.
-- Not run: the iOS simulator, the UI journeys and VoiceOver (no view changed), a physical iPhone, and servers other than OpenSSH. The security checks are the ones each file always made; their order relative to each other is unchanged. Nothing tested a server that refuses a second channel, but the count is the same as before.
-
 *Cost:* up to 16 open handles and a second server process per save; files committed in order, so a slow early file holds back the count shown; a dropped connection now always fails a save; the first file 7 to 16 ms later on a LAN; three small benchmark-only switches in `OfflineFolderDownload` and `SnapshotTransferBatch`. *Rejected:* a channel per file at several at a time (B), which beat sharing alone but lost to sharing with overlap and needs a channel per file; and a pool of channels, which nothing measured called for. *Would reverse it:* a server that mishandles several requests on one handle set at once, or limits open handles below 16; the batch then needs a smaller `concurrentFiles`.
-
-## Follow-up report, 8 November
-
-Measured where the fixture allows, on the Mac through the proxy, with the candidate; not implemented.
-
-**1. Live content searches across folder boundaries: the largest remaining gain.** *Done: [listing ahead while reading](#live-content-searches-listing-ahead-while-reading).* A contents search over SFTP of the fixture's `tree` (500 files in 144 folders, the search's file limit) took 22.6 s at 40 ms and 3.8 s at 5 ms. An index of the same files, which lists every folder before it reads and keeps 32 reads in flight, took 3.7 s and 0.66 s ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline/content-search-vs-index.jsonl)), so letting the walk list ahead while it reads is worth up to six times. A folder tap during the search took 94 ms at 40 ms, as with nothing running. The design: one window of folders listed ahead (as name searches already do, 8 to 64) feeding the existing read-ahead in the walk's order, with each read charged to the limits as it starts, as now. Results and their order don't change, since matches are still handled in walk order; what changes is that a folder's reads can start while an earlier folder's are still out. *Costs:* listings and reads now compete on the walk's one channel, more work is wasted when the match limit stops a search early, and time to the first match may rise slightly if listings queue ahead of the first reads; read them first when both are ready. Time to first match wasn't measured: the fixture's files are empty.
-
-**2. Read-window pacing: keep `TransferPacing`.** Rotating four policies in one process, three 64 MiB downloads each, five folder taps during each ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline/window-policies-taps.jsonl)):
-
-| Mac → proxy | Fixed 16 | Growing to 64 (shipped) | Fixed 64 | Growing to 128 |
-|---|---:|---:|---:|---:|
-| 40 ms | 18.7 MiB/s, tap 93 ms | 41.9 MiB/s, 94 ms | 42.1 MiB/s, 95 ms | 42.0 MiB/s, 93 ms |
-| 150 ms | 5.6 MiB/s, 316 ms | 14.5 MiB/s, 317 ms | 16.2 MiB/s, 316 ms | 15.1 MiB/s, 316 ms |
-| 40 ms, 100 Mbit/s | 11.0 MiB/s, 168 ms | 11.0 MiB/s, 170 ms | 11.0 MiB/s, 672 ms | 11.0 MiB/s, 169 ms |
-| 150 ms, 100 Mbit/s | 5.5 MiB/s, 316 ms | 9.1 MiB/s, 375 ms | 9.4 MiB/s, 671 ms | 9.1 MiB/s, 381 ms |
-
-Where the link isn't full, growth reaches 64 and taps cost nothing; where it is, a fixed 64 gains at most 3% and makes taps wait four times as long, and the growing window stops at 16 to 47. A larger limit adds 4% at 150 ms and nothing elsewhere. The one open gap, 11% below a fixed 64 at 150 ms on a free link, is the price of stopping at 1.5 times the round trip, which is what keeps the capped rows fast; it needs the phone at 150 ms from the wired mini, the only path fast enough, before changing anything. *Measured: [keep it](#read-window-pacing-on-the-phone-at-150-ms-keep-transferpacing).*
-
-**3. Keeping a verified Linux search root between searches: not recommended yet.** No Linux guest ran this session, so nothing was measured. From the 7 November trace, a repeated search of one folder spends about six of its nine round trips proving the root, 240 ms at 40 ms. Keeping that would mean holding a directory descriptor open in a helper or channel between searches, and then trusting it later: the folder can be renamed, replaced or unmounted meanwhile, and the descriptor still names the old inode, so results would come from a folder the path no longer leads to unless every search re-proves the path against the held inode, which costs most of what it saves. It also holds a server process and descriptor per folder searched, across reconnects, host-key changes and key changes, each of which would have to drop it. Re-proving only by `REALPATH` and `stat` over SFTP (two of the nine) is the variant worth measuring, on the guest, with the existing acceptance suite and a test that replaces the folder between searches.
 
 ## Offline folders: listing ahead while files run
 
@@ -428,17 +349,11 @@ The save waited for its listings 0.95 s instead of 7.89 s for the 400 files at 1
 
 **Resources.** Up to four listings in flight, from one. The 50 small files overlapped more, so their reads in flight rose from 0.66 to 1.08 MiB, within the 4 MiB pool, and the heap's peak above its start from 0.67 to 0.87 MB. Opening the walk channel, if nothing had, adds one channel to the session for as long as it lasts, as a search does.
 
-### Correctness
-
-- `OfflineFolderConcurrencyTests`, against a save listing one folder at a time: folders listed ahead while files run, at most four at once, committed in walk order with the same bytes, whatever order listings come back in; a listing that failed ahead listed again at its turn and the save succeeding; one that fails every time, with and without an earlier file failing slowly, reporting the same error as one at a time, starting nothing after it, publishing nothing, and not listed again when the earlier file's failure comes first; the directory, depth and entry limits failing the same way and listing only what the walk queued; no session, no listings ahead; and a cancelled save starting no listing after it returns. Disabling listing ahead fails the first, and listing again while files run fails the second.
-- Against OpenSSH: a member replaced by a link after its folder was listed; a folder replaced before any listing of it, ahead or not; and, new, a folder replaced after it was listed ahead and before its files start, which each file's own checks refuse; each fails the save with nothing published and the connection kept, five runs in a row. One channel per save once the session's walk channel is open. All 501 macOS tests pass with OpenSSH, with `LatencyBenchmarkTests` skipped as usual.
-- Not run: the iOS simulator, the UI journeys and VoiceOver (no view changed), a physical iPhone, and servers other than OpenSSH. A server that refuses a further channel gets the walk's usual fallback to the browsing channel; not tested here.
-
 *Cost:* up to four listings ahead on the walk channel, which a running search shares; listings ahead of a save that then fails are wasted and cancelled; with no walk channel open, the save opens it and its first file comes a few round trips later. *Rejected:* listing on the batch's channel, which would change the error a timed-out listing reports; listing ahead on the browsing channel, which after a dropped connection connected again by itself and delayed the save's failure by up to 1.2 s; eight ahead, which added nothing. *Would reverse it:* searches slowed by a save's listings on their channel, or a server that limits channels refusing the walk channel and the fallback queuing listings behind browsing.
 
 ## Live content searches: listing ahead while reading
 
-8 November, the first item of [the follow-up report](#follow-up-report-8-november). Before is the offline-folder change (#94) with the new measurements added, the only commit both builds share; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/paired.sh.txt), [summary](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/pair.py.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
+8 November, the first item of the remaining opportunities as they stood. Before is the offline-folder change (#94) with the new measurements added, the only commit both builds share; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/paired.sh.txt), [summary](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/pair.py.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
 
 **What limited it.** The walk took finished listings one at a time from its task group and offered the read-ahead only the files of folders it had taken. While it read a folder's files it took no listings, so folders listed meanwhile waited unseen, and reads went about a folder at a time: at 40 ms the read-ahead never held more than 10 to 24 of its 32 files, and 500 files took 22.9 s where an index of them takes 3.7 s. The fixture's `tree` holds empty files, so it can't show a first match; `pipeline` now also searches `texts`, the same 364 folders with 1 to 6 KB of text in each file, about one in six from the third level down holding "kestrel", and records time to the first match, what was examined, and the most each search had in flight.
 
@@ -493,18 +408,11 @@ A live search now takes about as long as an index build of the same files (3.67 
 
 **Stopping a search.** Cancelling one half a second in ends its stream within 0.2 ms either way, and a folder tap straight afterwards takes one listing's time on the same connection.
 
-### Correctness
-
-- `SearchListingAheadTests` compares live searches against a walk listing one folder at a time with no read-ahead, over a three-level tree with listing delays drawn at random so later folders often answer first, three times each: with no limits and with the match, file, folder and depth limits, an unreadable folder and a failing one. Matches and their order, the stop, files, bytes, folders, unreadable and deep folders, and the error are equal each time, and so are charged bytes when every read was used. Two gated transports show a later folder's read starting while an earlier one's is under way, between files and while the walk waits for its only read; disabling the wait fails the second, and #94's walk fails both. Another shows the walk lists no more than its lookahead ahead of the folder it is reading; ignoring the bound fails it.
-- The existing search, read-ahead and index suites pass unchanged, including `testLimitsStopTheWalkAndKeepWhatWasFound`, which caught a first version that started listings before a name search's report could stop them.
-- Against OpenSSH, the twelve search, index and saved-result integration tests pass, including links that escape, a root redirected after listing, and recovery of listings interrupted by a peer's deadline. All 500 macOS tests pass with OpenSSH, with `LatencyBenchmarkTests` skipped as usual.
-- Not run: the iOS simulator, the UI journeys and VoiceOver (no view changed), a physical iPhone, the Linux helper (server searches are unchanged and taken before the walk) and servers other than OpenSSH. Every read keeps its own confinement checks, and only files of folders inside the search root are offered; what is read, and in what order it is reported, is unchanged.
-
 *Cost:* reads and listings compete on the search's channel, so on a slow server listings may wait longer behind reads (`ListingPacing` halves the listings at once when they take over 5 s); when the match limit stops a search early, up to 32 folders' listings and 32 reads may already be under way, and those reads stay charged; with nothing added, the first match comes a few milliseconds later and the walk wakes for every finished read. *Rejected:* listing ahead by 4 or 8 folders, which left most of the gain, and by 64 or more, which only delayed the first match; taking listings only between files (A), which delayed the first match by a third. *Would reverse it:* listings timing out on a slow server that the previous walk listed in time.
 
 ## Read-window pacing on the phone at 150 ms: keep `TransferPacing`
 
-8 November, the second item of [the follow-up report](#follow-up-report-8-november), on the physical iPhone 17 Pro (iOS 27.2, Release with testability, a separate bundle ID, uninstalled afterwards) against a throwaway OpenSSH fixture on the Mac mini's loopback. The mini is on gigabit Ethernet; the phone reached it over the home Wi-Fi through an `nc` relay on the mini's LAN address, because Little Snitch lets `nc` take LAN connections but not the fixture, and `latency_proxy.py` on loopback added the delay ([runner](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone_run.py.txt)). The arms rotate within one process: fixed at 16, growing to 64 (shipped), fixed at 64 and, in `windowtaps`, growing to 128, each a 64 MiB download with five folder taps during it.
+8 November, on the physical iPhone 17 Pro (iOS 27.2, Release with testability, a separate bundle ID, uninstalled afterwards) against a throwaway OpenSSH fixture on the Mac mini's loopback. The mini is on gigabit Ethernet; the phone reached it over the home Wi-Fi through an `nc` relay on the mini's LAN address, because Little Snitch lets `nc` take LAN connections but not the fixture, and `latency_proxy.py` on loopback added the delay ([runner](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone_run.py.txt)). The arms rotate within one process: fixed at 16, growing to 64 (shipped), fixed at 64 and, in `windowtaps`, growing to 128, each a 64 MiB download with five folder taps during it.
 
 **The path first.** With nothing added, the first attempt read only 8.8 to 9.8 MiB/s, with the phone further from the Wi-Fi. Moved closer, it read 68 to 80 MiB/s ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/relay-only.jsonl)), so at 150 ms nothing below the window limits a download. A fixed 64 can carry about 26 MiB/s there.
 
@@ -522,7 +430,7 @@ A live search now takes about as long as an index build of the same files (3.67 
 
 ## An audit of what was left: 11 November
 
-Four read-only audits of the transport, storage, search and interface code, each finding checked against the code before anything changed. Only link resolution was timed against a baseline, on a MacBook Air (M3, 16 GB, macOS 27.2.1) against the loopback OpenSSH fixture through `latency_proxy.py`; no phone was used. Where the rest says what a change avoids, that is counted from the code or by a test, and no time is claimed for it.
+Four read-only audits of the transport, storage, search and interface code, each finding checked against the code before anything changed. Only link resolution was timed against a baseline, on a MacBook Air (M3, 16 GB, macOS 27.2.1) against the loopback OpenSSH fixture through `latency_proxy.py`; no phone was used. What scrolling avoids is counted by a test, and no time is claimed for it.
 
 **Following a link: half the round trips.** Tapping a link row, checking a media file before previewing it and starting an export each asked for the canonical path and then, one round trip later, for what was there. They now go together. A link inside a document took four requests in turn: the starting folder, the document, the target, and what the target is. The first two now go together, and so do the last two. Every answer is judged in the order it was before, the boundary first. Five runs a line, in the order after, before, before, after ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11/resolve-40-150ms.txt)):
 
@@ -537,17 +445,6 @@ Four read-only audits of the transport, storage, search and interface code, each
 
 **Scrolling a rendered document: its content was built again on every frame.** The scroll offset is saved as a document scrolls. It was an observed property that the rendered view read as it was made, so each frame's write had the whole document's content built again, every paragraph of it. A hosted test that scrolls a 300-section document in 40 steps counted 40 builds before and none after (iPhone 18 Pro simulator, iOS 27.2). The two offsets are no longer observed; nothing on screen shows them, and views take them when they appear and when they restore a position. No frame times were measured, on the simulator or a phone, so how much smoother a long document scrolls isn't claimed.
 
-**Becoming active is no longer a return from the background.** Control Centre, Notification Centre, a system prompt and Face ID make the app inactive and then active again with its connection open. Each time, the app started a new session as if it had been in the background: the folder on screen was listed again (about 850 ms of server time for 10,000 names on OpenSSH), a search began again from nothing, the Saved Search Index sheet closed on its build, an open document was checked with the server, and a video was reloaded from its first frame. Only a return from the background does that now. A connection that had failed is still tried again, since the prompt or setting that made the app inactive may be what it was waiting for. *Cost:* a video pauses under Control Centre where it used to stop; a folder that changed on the server during those seconds shows it at the next refresh or check, not at once.
-
-**Smaller ones, none timed.**
-
-- *Whether an index is due.* Opening the folder of an index set to update automatically read and decoded the whole index, up to 32 MiB with 16 MiB of text checked for private keys, to learn when it was made. The store now reads only the fields before the text, once, and remembers the answer for as long as the file's size and date stand. Removing a connection's indexes reads the same few fields of each.
-- *An index build's progress.* A report after every folder and file, up to about 1,500 a build, each a task on the main actor and a redraw of the sheet. The newest now goes at most ten times a second, as for search, transfers and offline folders.
-- *The newest recent.* Every load and every check of an open file recorded it again, which rewrote the library file and gave the row a new identity. Recording what is already newest does nothing.
-- *A saved PDF.* Opening one read and hashed the file twice, up to 128 MiB each time: once to verify the copy and once to find its reading position, by the same hash. The second is gone.
-- *Images in rich Markdown.* Each was encoded as PNG and then as text on the main actor as it came into view. That now happens off it.
-- *An inline image after Retry.* Once Retry had been tapped, the image was deleted from the cache and downloaded again each time it scrolled back into view or the app became active. It is discarded once for each tap.
-
 **Left alone.**
 
 - *Starting a transfer at the window the last one settled at* (the third of the remaining opportunities). Read from the code, it needs a floor apart from the starting window, the window as it was when the last new range was issued and not its final value, and no shrinking until a first full window is answered; that last is what also queues more behind a link that has since filled. A server's TCP slow start after idle may take much of the gain away. It was then [measured on the phone and not adopted](#starting-at-the-last-transfers-window-measured-not-adopted).
@@ -557,65 +454,33 @@ Four read-only audits of the transport, storage, search and interface code, each
 
 ## Starting at the last transfer's window: measured, not adopted
 
-11 November, the third of the remaining opportunities as they stood. A transfer starts its read window at 16 and climbs, which left the phone at 87% of a fixed 64 at 150 ms on a free link. The candidate starts a transfer where the last one on the same connection settled. Measured on a MacBook Air (M3, 16 GB, macOS 27.2.1) and on the physical iPhone 17 Pro (iOS 27.2, Release with testability, a separate bundle ID, uninstalled afterwards). The Mac figures are through the proxy on loopback and say nothing about a phone; the phone's are given apart.
+11 November. A transfer starts its read window at 16 and climbs, which left the phone at 87% of a fixed 64 at 150 ms on a free link. The candidate, `TransferWindowCarry`, starts a transfer at the window the last one on the same connection had when it issued its last new range with a full window outstanding; a file's tail always shrinks the window, so its final value is no use.
 
-**The candidate.** `TransferWindowCarry`, off unless a benchmark set it. A connection remembers the window a growing transfer had when it issued its last new range with a full window outstanding, once the pacing had judged the link. A file's tail always shrinks the window, so its final value is no use. The next growing transfer on that connection starts there. The floor stays 16 and the limit 64, so a carried window shrinks as far as 16 when the link carries less than it did. Files that overlap in an offline folder keep their fixed window and neither take nor leave one, and a new connection starts at 16. A variant, *held*, doesn't shrink until as many replies as the starting window have come back.
-
-`windowcarry` gives each arm a connection, downloads 64 MiB twice on it, and lists a ten-entry folder every 100 ms from 500 ms into the second download until it ends. The arms rotate within a process, and a second process runs them in reverse order: growing (shipped), carry, held, a fixed 64 and, on a capped link, *stale*, whose second transfer is made to start at 64 as if the link had been free before. Figures are the second transfer's, as median and range.
-
-**Where it could apply.** At the time of the experiment, each download opened its own connection, costing about nine round trips. [Adjacent downloads](#adjacent-downloads-11-december) now share a connection. Each still starts with a fresh read window. An offline folder overlaps files up to 1 MiB at a fixed window; only its larger files, saved one at a time, grow. That leaves those, exports and previews on the browsing connection.
-
-**Through the proxy.** `latency_proxy.py` adds its delay above TCP, on the server's host. The phone reached OpenSSH 9.6 in a container on a wired Linux host (Ubuntu 26.04, kernel 7.0) over the home Wi-Fi, and read 50 to 88 MiB/s from it with nothing added. The Mac mini of the earlier runs came first, and through its `nc` relay the phone read 62 to 95 MiB/s with nothing added ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-path-nothing-added.jsonl)), but another job's simulators took its load average from 3 to 83 during the first process. Its first two passes agree with what follows (growing 13.41 and 13.25 MiB/s, carry 15.52 and 15.42); the later ones are in [the raw file](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-proxy-150ms-mini-loaded.jsonl) and aren't used.
-
-| iPhone ← Linux host, 150 ms added, 8 each | Growing (shipped) | Carry | Held | Fixed 64 |
-|---|---:|---:|---:|---:|
-| Free link | 13.7 MiB/s (13.4-13.9) | 15.5 MiB/s (15.2-15.7) | 15.5 MiB/s (15.2-15.8) | 15.3 MiB/s (15.0-15.7) |
-| A folder tap meanwhile, 72 to 80 each | 320 ms (315-380) | 319 ms (312-410) | 320 ms (316-369) | 321 ms (315-444) |
-| Capped at 100 Mbit/s | 9.07 MiB/s (9.04-9.09), settled at 47 | 9.39 MiB/s (9.38-9.41), started at 47 | 9.40 MiB/s (9.38-9.40) | 9.39 MiB/s (9.38-9.41) |
-| The first five taps, 40 each | 371 ms (313-497) | 495 ms (315-524) | 498 ms (316-552) | 665 ms (314-673) |
-| Every tap, 80 to 104 each | 482 ms (313-502) | 500 ms (315-526) | 499 ms (315-552) | 665 ms (314-673) |
-
-| Mac, loopback, 6 each | Growing (shipped) | Carry | Held | Fixed 64 |
-|---|---:|---:|---:|---:|
-| 150 ms, free link | 14.7 MiB/s (14.6-14.8) | 16.5 MiB/s (16.5-16.6) | 16.5 MiB/s | 16.4 MiB/s |
-| 150 ms, 100 Mbit/s | 9.15 MiB/s, taps 472 ms | 9.45 MiB/s, taps 492 ms | 9.45 MiB/s, taps 493 ms | 9.45 MiB/s, taps 671 ms |
-| 40 ms, free link | 52.5 MiB/s (50.2-53.0) | 58.9 MiB/s (58.4-59.7) | 58.9 MiB/s | 58.8 MiB/s |
-| 40 ms, 100 Mbit/s | 11.1 MiB/s, taps 169 ms | 11.1 MiB/s, taps 170 ms | 11.1 MiB/s, taps 168 ms | 11.1 MiB/s, taps 672 ms |
-
-([Phone](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-proxy-150ms.jsonl), [Mac](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/mac-proxy-40-150ms.jsonl), [run log](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-runs.log).) Through the proxy the carry does what it was meant to. On the free link it takes all of a fixed 64's gain, 13% on the phone, and taps don't notice. On the capped link it starts where the growing window ends, gains 4%, and taps wait as long as they do behind the growing window once that has climbed: 500 ms against 482 ms over the whole transfer. The first five are 124 ms slower, because the growing window is still climbing during them. The hold buys nothing anywhere.
-
-A link that has slowed since costs little without the hold. Started at 64 on the capped link, the phone's worst tap was 527 ms (516-672) against 497 ms (492-502) for growing. On the Mac it was 558 ms (498-730) against 483 ms at 150 ms, and 281 ms (267-292) against 180 ms at 40 ms. With the hold the Mac's worst tap was 724 ms (500-817) and 490 ms (477-509), against a fixed 64's 687 and 677 ms; on the phone the hold made no difference (527 ms, 499-537).
-
-**Against a Linux server, with the delay on the packets.** The proxy can't show what a distant server's TCP does, because that TCP sees only the LAN's round trip. The same container with `tc netem delay 150ms` on its interface puts the delay under TCP (CUBIC), and `net.ipv4.tcp_slow_start_after_idle` is set per container; Linux's default is on. `REMOTEFILES_BENCHMARK_CARRY_IDLE_MS` pauses between the two transfers. Phone only ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-linux-packet-delay-150ms.jsonl), [container](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/linux-server.Dockerfile.txt)).
+Through the proxy it worked: on the physical iPhone 17 Pro, 15.5 against 13.7 MiB/s on a free link, as fast as a fixed 64, with folder taps unchanged. But the proxy adds its delay above TCP, so the server's TCP sees only the LAN. Against OpenSSH 9.6 in a container on a Linux host, with `tc netem delay 150ms` on its interface, the delay is on the packets. Each figure is the second of two 64 MiB downloads on one connection, median and range ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-linux-packet-delay-150ms.jsonl), [container](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/linux-server.Dockerfile.txt)); "slow start" is `net.ipv4.tcp_slow_start_after_idle`, on by default.
 
 | iPhone ← Linux, 150 ms on the packets | Growing (shipped) | Carry | Fixed 64 |
 |---|---:|---:|---:|
-| No pause, slow start after idle on, 6 each | 11.5 MiB/s (11.3-11.7) | 12.3 MiB/s (12.3-12.7) | 12.3 MiB/s (11.7-12.7) |
-| No pause, off, 6 each | 11.5 MiB/s (11.4-11.8) | 12.5 MiB/s (12.1-12.6) | 12.4 MiB/s (12.2-12.7) |
-| 1 s pause, on, 4 each | 11.4 MiB/s (11.4-11.4) | 11.8 MiB/s (11.6-12.2) | 12.0 MiB/s (11.8-12.4) |
+| No pause, slow start on, 6 each | 11.5 MiB/s (11.3-11.7) | 12.3 MiB/s (12.3-12.7) | 12.3 MiB/s (11.7-12.7) |
 | 5 s pause, on, 6 each | 10.3 MiB/s (10.1-10.5) | 10.0 MiB/s (9.9-10.2) | 10.6 MiB/s (10.3-11.0) |
-| Its worst tap | 968 ms (963-987) | 1,262 ms (1,141-1,308) | 1,263 ms (1,133-1,314) |
+| Its worst folder tap | 968 ms (963-987) | 1,262 ms (1,141-1,308) | 1,263 ms (1,133-1,314) |
 | 5 s pause, off, 6 each | 11.6 MiB/s (11.2-11.7) | 12.4 MiB/s (12.4-12.8) | 12.4 MiB/s (12.4-12.8) |
-| Its worst tap | 410 ms (396-424) | 399 ms (396-419) | 404 ms (387-474) |
-| 100 Mbit/s, 5 s pause, on, 4 each | 8.03 MiB/s (7.95-8.06) | 7.89 MiB/s (7.88-7.92) | 8.11 MiB/s (8.04-8.13) |
-| Its worst tap | 989 ms (981-1,099) | 1,261 ms (1,194-1,422) | 1,268 ms (1,244-1,340) |
-| 100 Mbit/s, 5 s pause, off, 4 each | 8.80 MiB/s (8.79-8.81) | 8.75 MiB/s (7.69-9.09) | 9.09 MiB/s (9.08-9.09) |
-| Send buffer limit 32 MiB, no pause, off, 4 each | 13.4 MiB/s (12.8-13.6) | 15.6 MiB/s (14.7-16.0) | 15.5 MiB/s (15.1-16.0) |
+| Its worst folder tap | 410 ms (396-424) | 399 ms (396-419) | 404 ms (387-474) |
+| No pause, off, send buffer limit 32 MiB, 4 each | 13.4 MiB/s (12.8-13.6) | 15.6 MiB/s (14.7-16.0) | 15.5 MiB/s (15.1-16.0) |
 
 Two things in the server's TCP take the gain away.
 
-- *Its send buffer.* Linux's default limit of 4 MiB (`tcp_wmem`) holds a window of 64 to 12.4 MiB/s at 150 ms, where the proxy showed 15.3. With the limit at 32 MiB the packet delay gives the proxy's figures. So against a server with defaults the climb costs 7 to 9%, not 13%, and a full send buffer queues as a cap does: with no cap on the link, the first five taps took about 372 ms with the carry against 317 ms with growing.
-- *A pause.* With slow start after idle on, the server's congestion window begins again. After 5 s the second transfer took 1.96 to 2.04 s to its first MiB whatever the arm, against 1.14 to 1.28 s with no pause, and was slower than the first on the same connection. What the client asks for can't hurry that, but a tap's reply waits behind all of it: 64 reads' replies and not 16, so the worst tap, one of the first five, took 1.26 s against 0.97 s. After 1 s the window has partly closed and the carry gains 4%.
+- *Its send buffer.* Linux's default limit of 4 MiB (`tcp_wmem`) holds a window of 64 to 12.4 MiB/s at 150 ms, where 32 MiB allows 15.5. So against a server with defaults a fixed 64 is 7% ahead of growing, not the 15% the proxy showed.
+- *A pause.* With slow start after idle on, the server's congestion window begins again. After 5 s the second transfer took about 0.7 s longer to its first MiB whatever the arm, and a tap's reply waits behind 64 reads' replies and not 16.
 
-**Decision.** Not adopted; a transfer still starts at 16. Through the proxy the phone meets what was asked of it beforehand: 13% on the second transfer, and taps on the capped link near the growing window's except while that is still climbing. But the proxy is the wrong model for the case that decides. Most servers are Linux with slow start after idle on and the default send buffer, and a person's exports and previews are seconds or minutes apart. There the carry gains nothing and the worst tap takes 0.3 s longer. Where transfers follow without a pause it gains 7 to 9%, and the queue that moves the largest files never reuses a connection. The earlier phone figures for a fixed 64 came through the proxy too: against this server with defaults a fixed 64 is 7% ahead of growing on a connection's first transfer (12.4 against 11.6 MiB/s), not 15%.
+**Decision.** Not adopted; a transfer still starts at 16. Most servers are Linux with these defaults, and a person's exports and previews are seconds or minutes apart: there the carry gains nothing and the worst tap takes 0.3 s longer. Without a pause it gains 7 to 9% over 64 MiB, short of the 10% asked for.
 
-*The code:* the switch and its benchmark are no longer in the app. Commit [`b0aebed`](https://github.com/eyeb0l/RemoteFiles/commit/b0aebed8a91719fd1ca317b20f19dd6bde045cc7) (#113) added them, and is the place to start from to measure this again. *Would reverse it:* transfers that follow one another without a pause on one connection becoming the common case, such as a Downloads queue that kept its connection between files, and 10% there against a Linux server with defaults and the delay on the packets, not through the proxy.
+*Would reverse it:* transfers that follow one another without a pause on one connection becoming the common case, with a 10% gain there, measured with the delay on the packets and not through the proxy. The first half has since come true: [adjacent downloads](#adjacent-downloads-11-december) share a connection, which carries no browsing for a tap to wait on. The climb is a roughly fixed cost, so smaller files should gain more: in the no-pause samples above, the second transfer reached 8 MiB in 1.60 s with the carry against 1.97 s. Queued files of 8 to 32 MiB haven't been measured. The switch and its benchmark are no longer in the app; commit [`b0aebed`](https://github.com/eyeb0l/RemoteFiles/commit/b0aebed8a91719fd1ca317b20f19dd6bde045cc7) (#113) added them, and is the place to start from.
 
 ## Remaining opportunities
 
 Theoretical until measured, most promising first.
 
-1. **Repeated server searches of one folder.** About six of nine round trips, but see the risks above before keeping anything open.
+1. **Repeated server searches of one folder.** About six of nine round trips prove the root, 240 ms at 40 ms. Keeping a verified root would hold a directory descriptor and a server process open between searches, and then trust them later: the folder can be renamed, replaced or unmounted meanwhile and the descriptor still names the old one, so every search would have to prove the path against it again, which costs most of what it saves. Proving it only by `REALPATH` and `stat` over SFTP, two of the nine, is the variant worth measuring, on a Linux guest, with a test that replaces the folder between searches.
 2. **The first requests with `INIT`.** One round trip per channel, measured on seven implementations; see [why it was left out](#connection-setup-nothing-to-adopt).
 3. **A transfer's own `CLOSE`, a walk's sorting and the rich renderer's second parse.** Each is described, with why it was left, under [the audit of 11 November](#an-audit-of-what-was-left-11-november).
 
@@ -647,17 +512,15 @@ Uploads, and copies from one server to another, are new ([what they do](TRANSFER
 
 | | 40 ms | 150 ms |
 | --- | ---: | ---: |
-| Upload 50 B, first version | 453 ms | — |
 | Upload 50 B, a channel of its own | 460 ms | 1,561 ms |
 | Upload 50 B, in a queue | 283 ms | 939 ms |
-| Upload 3 MiB, first version | 634 ms | — |
 | Upload 3 MiB, a channel of its own | 558 ms | 1,896 ms |
 | Upload 3 MiB, in a queue | 369 ms | 1,267 ms |
 | Copy 3 MiB between two connections, channels of their own | 982 ms | 3,308 ms |
 | Copy 3 MiB between two connections, in a queue | 612 ms | 2,052 ms |
 | Download 3 MiB (unchanged) | 510 ms | 1,737 ms |
 
-**What limits an upload** is round trips, as it does a download: the first version spent about eleven on a file of any size. Two changes took a queued file to about seven, one of them given back for safety.
+**What limits an upload** is round trips, as it does a download: about seven for a queued file.
 
 - *Naming a file costs two round trips, on purpose.* It first looked at the name and renamed, and for a while sent the look with the close to save a round trip (229 ms and 785 ms for the queued 50 B file). A look and a rename only refuse a taken name on a server whose rename does, so a file now takes its name by a hard link, refused in one step on any server that has the extension, and its partial name is removed afterwards: one round trip more than the fastest version. The two can't go out together: a refused link followed by a removal that succeeded would lose the bytes.
 - *A queue shares one SFTP channel on each server*, as an offline folder's files do (`SnapshotTransferBatch`): the open, subsystem, version and close of a channel are four of a small file's round trips. A copy shares one on the server it reads from as well. A file that is refused closes only its own handle; a deadline or cancellation closes the channel, and the next file opens another.
