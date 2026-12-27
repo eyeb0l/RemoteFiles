@@ -144,11 +144,20 @@ wait up to eight minutes for the 1-minute load average to fall below 40 per logi
 CPU, then run the same products with `test-without-building`. The wait costs almost no
 wall-clock time: without it the boot's load spike lengthens the tests instead, and two of
 five simulator-core jobs failed ([settle experiment](CI_HISTORY.md#17-november-2026-the-post-boot-settle-wait-is-not-dead-time)).
+If the load has not fallen by then, the host must still list its processes within ten seconds twice in a
+row. If it misses three checks first, the lane fails without starting a test.
+Before that boot, [simslim](https://github.com/MobAI-App/simslim) turns off about 130 background services
+in the disposable simulator, such as Weather, Home and Wallet
+([why](CI_HISTORY.md#26-december-2026-some-runners-stop-answering-once-the-simulator-boots)). What stays on is
+in `.github/simulator-services.json`. If a journey fails only in CI because a service is missing, add it there;
+`simslim profiles` lists them. The action pins the release and its SHA-256, so change both together.
 A failed build never boots the device or executes cached products. Each command receives a 30-minute
 deadline, except test execution in the VoiceOver lane, which receives 45 minutes, and in the UI
 lane, which receives 80 minutes for the whole
-journey inventory. Job ceilings are 60 minutes for the quick lanes, 45 for Release, 90 for
-VoiceOver and 140 for UI; methods receive 180/360-second allowances, and the Document actions
+journey inventory. Job ceilings are 95 minutes for the quick lanes, 45 for Release, 110 for
+VoiceOver and 145 for UI, each longer than its phases may take together. GitHub keeps no log or evidence from
+a job it ends itself, so the runner also stops a build or test command still running 15 minutes before the
+ceiling, and reports it as a failure. Booting and settling keep their own limits, about 27 minutes in all; methods receive 180/360-second allowances, and the Document actions
 VoiceOver journey asks for the 360-second maximum. The OpenSSH
 fixture surrounds core and UI test execution.
 

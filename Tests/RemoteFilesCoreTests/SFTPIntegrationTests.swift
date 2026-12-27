@@ -2403,9 +2403,88 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(refreshed.entries.map(\.name), ["needle.txt"], "Foreground browsing works after recovery")
     }
 
+    func testCancellingOneRequestLeavesTheConnectionToTheOthers() async throws {
+        for cancelled in [0, 1] {
+            let (fixture, proxy, service, profile) = try await connectingThroughProxy(name: "Shared attempt \(cancelled)")
+            var requests: [Task<DirectorySnapshot, Error>] = []
+            for index in 0..<2 {
+                requests.append(Task { try await service.listDirectory(profile: profile, path: fixture.files) })
+                try await waitForConnectionWaiters(index + 1, service: service)
+            }
+            try await proxy.waitForHeldReplies()
+            requests[cancelled].cancel()
+            // The server still hasn't answered, so this returns only if cancelling doesn't wait for it.
+            do { _ = try await requests[cancelled].value; XCTFail("A cancelled request must not succeed") }
+            catch { XCTAssertTrue(error is CancellationError, "Expected cancellation, got \(error)") }
+            try await waitForConnectionWaiters(1, service: service)
+            XCTAssertTrue(proxy.hasConnectedClient, "The other request still needs the connection")
+            proxy.resumeReplies()
+            let listing = try await requests[1 - cancelled].value
+            XCTAssertFalse(listing.entries.isEmpty)
+            _ = try await service.listDirectory(profile: profile, path: fixture.files)
+            let metrics = await service.metrics()
+            XCTAssertEqual(metrics.connections, 1, "One connection serves both requests and the next one")
+        }
+    }
+
+    func testCancellingEveryRequestClosesTheConnectionBeingOpened() async throws {
+        let (fixture, proxy, service, profile) = try await connectingThroughProxy(name: "Abandoned attempt")
+        var requests: [Task<DirectorySnapshot, Error>] = []
+        for index in 0..<2 {
+            requests.append(Task { try await service.listDirectory(profile: profile, path: fixture.files) })
+            try await waitForConnectionWaiters(index + 1, service: service)
+        }
+        try await proxy.waitForHeldReplies()
+        requests.forEach { $0.cancel() }
+        for request in requests {
+            do { _ = try await request.value; XCTFail("A cancelled request must not succeed") }
+            catch { XCTAssertTrue(error is CancellationError, "Expected cancellation, got \(error)") }
+        }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while proxy.hasConnectedClient, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(proxy.hasConnectedClient, "Nobody is waiting, so the socket must close")
+        proxy.resumeReplies()
+        _ = try await service.listDirectory(profile: profile, path: fixture.files)
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1, "The next request opens its own connection")
+    }
+
+    func testDisconnectEndsAConnectionAttemptForEveryRequest() async throws {
+        let (fixture, _, service, profile) = try await connectingThroughProxy(name: "Disconnected attempt")
+        var requests: [Task<DirectorySnapshot, Error>] = []
+        for index in 0..<2 {
+            requests.append(Task { try await service.listDirectory(profile: profile, path: fixture.files) })
+            try await waitForConnectionWaiters(index + 1, service: service)
+        }
+        await service.disconnect()
+        for request in requests {
+            do { _ = try await request.value; XCTFail("Disconnect must end the attempt") }
+            catch { XCTAssertTrue(error is CancellationError, "Expected cancellation, got \(error)") }
+        }
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 0)
+    }
+
+    private func waitForConnectionWaiters(_ count: Int, service: SFTPRemoteFileService) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while await service.connectionWaiterCount != count {
+            guard ContinuousClock.now < deadline else { throw RemoteFileError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     /// A service already connected through a `ReplyStallingProxy`, with a deadline long enough for a
     /// loaded runner's handshake; only the stalled operations should reach it.
     private func connectedThroughProxy(name: String) async throws
+        -> (Fixture, ReplyStallingProxy, SFTPRemoteFileService, ConnectionProfile) {
+        let (fixture, proxy, service, profile) = try await connectingThroughProxy(name: name, timeoutSeconds: 10)
+        proxy.resumeReplies()
+        _ = try await service.listDirectory(profile: profile, path: fixture.files)
+        return (fixture, proxy, service, profile)
+    }
+
+    /// Not connected yet: the server's replies are held, so a connection attempt lasts until they are resumed.
+    private func connectingThroughProxy(name: String, timeoutSeconds: UInt64 = 60) async throws
         -> (Fixture, ReplyStallingProxy, SFTPRemoteFileService, ConnectionProfile) {
         let fixture = try Fixture()
         let stores = try Stores(fixture: fixture)
@@ -2416,9 +2495,9 @@ final class SFTPIntegrationTests: XCTestCase {
         var profile = try await stores.profile(identity: key)
         profile.port = proxy.port
         try await stores.trustFixtureHost(port: proxy.port)
-        let service = stores.service(timeoutSeconds: 10)
+        proxy.stallReplies()
+        let service = stores.service(timeoutSeconds: timeoutSeconds)
         addTeardownBlock { await service.disconnect() }
-        _ = try await service.listDirectory(profile: profile, path: fixture.files)
         return (fixture, proxy, service, profile)
     }
 
@@ -3160,70 +3239,6 @@ final class BoundedPreviewReaderTests: XCTestCase {
             now += .milliseconds(1)
         }
         XCTAssertEqual(pacing.window, 8)
-    }
-
-    /// The benchmark-only carry (`TransferWindowCarry`): a transfer that starts above its floor.
-    func testAWindowStartedAboveItsFloorShrinksToTheFloorOnALinkThatCarriesLittle() {
-        let chunk = 64 * 1024, clock = ContinuousClock()
-        var now = clock.now
-        // The link carries 4 chunks per round trip however many are queued, as one that has slowed since would.
-        var pacing = TransferPacing(window: 64, limit: 64, chunkSize: chunk, floor: 16)
-        XCTAssertFalse(pacing.isJudged)
-        for _ in 0..<12 {
-            pacing.received(bytes: chunk, latency: .milliseconds(150), at: now)
-            now += .milliseconds(150) / 4
-        }
-        XCTAssertEqual(pacing.window, 16, "Judged after one round trip of replies, and never below the floor")
-        XCTAssertTrue(pacing.isJudged)
-        // Where the link still delivers what it did, the window stays.
-        pacing = TransferPacing(window: 48, limit: 64, chunkSize: chunk, floor: 16)
-        for _ in 0..<4 {
-            for _ in 0..<pacing.window { pacing.received(bytes: chunk, latency: .milliseconds(150), at: now) }
-            now += .milliseconds(150)
-        }
-        XCTAssertEqual(pacing.window, 64, "And grows on from where it started")
-        // Held, it keeps its start until that many replies have come back, then follows the link.
-        pacing = TransferPacing(window: 64, limit: 64, chunkSize: chunk, floor: 16, holdsFirstWindow: true)
-        for reply in 1...64 {
-            pacing.received(bytes: chunk, latency: .milliseconds(150), at: now)
-            now += .milliseconds(150) / 4
-            if reply < 64 { XCTAssertEqual(pacing.window, 64, "Reply \(reply)"); XCTAssertFalse(pacing.isJudged) }
-        }
-        for _ in 0..<8 {
-            pacing.received(bytes: chunk, latency: .milliseconds(150), at: now)
-            now += .milliseconds(150) / 4
-        }
-        XCTAssertEqual(pacing.window, 16)
-        XCTAssertTrue(pacing.isJudged)
-        // A floor above the start is the start: a window is never below where it began unless a floor says so.
-        pacing = TransferPacing(window: 16, limit: 64, chunkSize: chunk, floor: 32)
-        for _ in 0..<12 {
-            pacing.received(bytes: chunk, latency: .milliseconds(150), at: now)
-            now += .milliseconds(150) / 4
-        }
-        XCTAssertEqual(pacing.window, 16)
-    }
-
-    func testStreamReportsASettledWindowOnlyWhenTheWindowHeldItBackAndWasJudged() async throws {
-        let chunk = 1024, size = 400 * chunk
-        let bytes = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 13) }
-        func settled(_ count: Int, window: Int, limit: Int?) async throws -> Int? {
-            let file = PipelinedPreviewFile(Array(bytes.prefix(count)))
-            let result = try await BoundedPreviewReader.stream(initialSize: UInt64(count), limit: count, chunkSize: chunk, window: window, windowLimit: limit,
-                                                               readChunk: { offset, amount in await file.read(offset: offset, length: amount) }) { _ in }
-            XCTAssertEqual(result.bytes, count)
-            return result.settledWindow
-        }
-        // No timing is asserted: only that a long file's window was judged while ranges were still going out.
-        let judged = try await settled(size, window: 4, limit: 64)
-        let grown = try XCTUnwrap(judged)
-        XCTAssertTrue((4...64).contains(grown), "\(grown)")
-        // A file that fits in the window it starts with was sent whole before any reply could judge the connection.
-        let small = try await settled(3 * chunk, window: 16, limit: 64)
-        XCTAssertNil(small)
-        // Nor does a window that can't change say anything.
-        let fixed = try await settled(size, window: 16, limit: nil)
-        XCTAssertNil(fixed)
     }
 
     func testExactLimitRequiresEOFProbeAndHandlesShortReads() async throws {

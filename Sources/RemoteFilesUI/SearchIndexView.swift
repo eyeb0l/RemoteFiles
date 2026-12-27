@@ -3,7 +3,6 @@ import SwiftUI
 import RemoteFilesCore
 
 extension RemoteFolderSearch.ContentMatch {
-    var pathKey: RemotePathKey { RemotePathKey(entry.path) }
     func destination(query: String, options: SearchQueryOptions, savedRoot: String?) -> RemoteEntry {
         let file = savedRoot.map { root in
             RemoteEntry(name: entry.name, path: entry.path, kind: .file, size: entry.size,
@@ -57,20 +56,15 @@ extension SearchIndexSnapshot {
     }
 }
 
-/// An explicit local snapshot, separate from live folder search and its freshness guarantees.
+/// Builds, updates and deletes a folder's saved index. The folder's own Contents search reads it, as Saved.
 struct SearchIndexView: View {
     let model: AppModel
     let profile: ConnectionProfile
     let root: String
     let includeHidden: Bool
-    var onOpen: ((SearchIndexSnapshot, String, SearchQueryOptions, RemotePathKey) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var snapshot: SearchIndexSnapshot?
-    @State private var query = ""
-    @State private var pending = false
-    @State private var options = SearchQueryOptions()
     @State private var extraction = SearchExtractionOptions(includePDF: true)
-    @State private var results: [RemoteFolderSearch.ContentMatch] = []
     @State private var error: String?
     @State private var building = false
     /// Update keeps unchanged files; Rebuild reads every file again.
@@ -78,7 +72,6 @@ struct SearchIndexView: View {
     @State private var adoptedSavedOptions = false
     @State private var buildSummary: String?
     @State private var buildRevision = 0
-    @State private var indexRevision = 0
     @State private var buildSession = 0
     @State private var progress = RemoteFolderSearch.Update()
     @State private var updatesAutomatically = false
@@ -92,6 +85,8 @@ struct SearchIndexView: View {
                     if let snapshot {
                         Text("Saved \(snapshot.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(snapshot.documents.count) files")
                             .accessibilityIdentifier("saved-search-index-date")
+                        Text("To search it, search this folder, then choose Contents and Saved.")
+                            .font(.footnote).foregroundStyle(.secondary)
                         if snapshot.isPartial {
                             Text(snapshot.partialExplanation).font(.footnote).foregroundStyle(.secondary)
                         }
@@ -139,9 +134,6 @@ struct SearchIndexView: View {
                     DisclosureGroup("Options", isExpanded: $optionsExpanded) {
                         Toggle("Include PDF Text", isOn: $extraction.includePDF)
                         Toggle("Recognize Text in Images and Scans", isOn: $extraction.includeOCR)
-                        SearchOptionsControls(options: $options)
-                        TextField("Extensions, e.g. md, swift", text: $options.fileExtension)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
                     }
                 } footer: {
                     if optionsExpanded {
@@ -149,39 +141,16 @@ struct SearchIndexView: View {
                     }
                 }
                 if let error { Section { Text(error).foregroundStyle(.red) } }
-                Section("Matches in Saved Text") {
-                    if pending { ProgressView("Searching…") }
-                    else if !query.isEmpty && results.isEmpty { Text("No matches in this index.").foregroundStyle(.secondary) }
-                    ForEach(results, id: \.pathKey) { match in
-                        Button {
-                            if let snapshot { onOpen?(snapshot, query, options, match.pathKey) }
-                            dismiss()
-                            // The reader rechecks the canonical search root when fetching current bytes.
-                            let entry = match.destination(query: query, options: options, savedRoot: root)
-                            model.openSearchResult(.file(profile.id, entry))
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(RemotePath.displayName(match.entry.name))
-                                Text(match.entry.path).font(.caption).foregroundStyle(.secondary)
-                                Text((match.page.map { "Page \($0)" } ?? "Line \(match.line)") + " · " + match.snippet)
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                            }
-                        }.buttonStyle(.plain).accessibilityIdentifier("saved-search-result-" + match.entry.path)
-                    }
-                }
             }
             .accessibilityIdentifier("saved-search-index-list")
             .navigationTitle("Saved Search Index")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "Search saved contents")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .onChange(of: model.sessionRevision) { _, _ in
-                building = false; results = []; snapshot = nil; dismiss()
+                building = false; snapshot = nil; dismiss()
             }
             .task(id: model.isForeground) { await observeIndex() }
             .task(id: "\(buildRevision)-\(model.isForeground)-\(model.sessionRevision)") { await buildIndex() }
-            .task(id: QueryWork(query: query, options: options, revision: indexRevision,
-                                hidden: includeHidden, active: model.isForeground)) { await searchIndex() }
         }
     }
 
@@ -214,12 +183,12 @@ struct SearchIndexView: View {
     }
 
     private func observeIndex() async {
-        guard model.isForeground else { snapshot = nil; results = []; return }
+        guard model.isForeground else { snapshot = nil; return }
         let store = await model.searchIndexStore()
         do {
             for await _ in try await store.changes(profile: profile, root: root) {
                 guard !Task.isCancelled, model.isForeground else { return }
-                results = []; snapshot = nil; indexRevision += 1
+                snapshot = nil
                 await loadIndex(store)
             }
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
@@ -231,7 +200,7 @@ struct SearchIndexView: View {
             try Task.checkCancellation()
             let automatic = saved == nil ? false : try await store.updatesAutomatically(profile: profile, root: root)
             try Task.checkCancellation()
-            snapshot = saved; updatesAutomatically = automatic; indexRevision += 1
+            snapshot = saved; updatesAutomatically = automatic
             // Start from the saved index's choices so Update can keep its unchanged files.
             if let saved, !adoptedSavedOptions, !building { extraction = saved.extraction }
             adoptedSavedOptions = true
@@ -284,28 +253,8 @@ struct SearchIndexView: View {
         do {
             model.indexUpdates.cancel(profile, root: root); model.indexUpdates.clearOutcome(profile, root: root)
             try await model.searchIndexStore().remove(profile: profile, root: root)
-            updatesAutomatically = false; snapshot = nil; results = []; error = nil; buildSummary = nil; indexRevision += 1
+            updatesAutomatically = false; snapshot = nil; error = nil; buildSummary = nil
         } catch { self.error = error.localizedDescription }
-    }
-
-    private struct QueryWork: Equatable {
-        let query: String, options: SearchQueryOptions, revision: Int, hidden: Bool, active: Bool
-    }
-    private func searchIndex() async {
-        results = []; pending = false
-        guard model.isForeground, let snapshot, !query.isEmpty else { return }
-        let query = query, options = options, revision = indexRevision
-        pending = true
-        defer { if !Task.isCancelled { pending = false } }
-        do {
-            try await Task.sleep(for: .milliseconds(100))
-            for try await batch in RemoteFolderSearch.savedResults(matching: query, snapshot: snapshot,
-                    includeHidden: includeHidden, options: options, root: root) {
-                try Task.checkCancellation()
-                guard self.query == query, self.options == options, revision == indexRevision else { return }
-                results += batch.contentMatches
-            }
-        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 }
 #endif

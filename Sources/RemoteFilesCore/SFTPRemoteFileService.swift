@@ -17,9 +17,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private let metadataStore: MetadataStore
     private let timeoutSeconds: UInt64
     private var active: LiveSession?
-    private var pending: Task<LiveSession, Error>?
-    private var pendingProfile: ConnectionProfile?
-    private var pendingControl: SocketControl?
+    private var pending: ConnectionAttempt?
     private var generation: UInt64 = 0
     private var measurements = TransportMetrics()
     /// Managed transfers fail after this long without receiving file bytes.
@@ -31,8 +29,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private var progressInterval: Duration = .milliseconds(100)
     private var transferWindowLimit = transferReadWindowLimit
     private var transferWindowFloor = transferReadWindow
-    /// Off unless a benchmark sets it. See `TransferWindowCarry`.
-    private var transferWindowCarry: TransferWindowCarry?
 
     public init(identityStore: IdentityStore, trustStore: HostTrustStore,
                 metadataStore: MetadataStore, timeoutSeconds: UInt64 = 15) {
@@ -43,6 +39,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     public func metrics() -> TransportMetrics { measurements }
+    /// Lets a test wait for requests to join a connection being opened before cancelling one.
+    var connectionWaiterCount: Int { pending?.waiterCount ?? 0 }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -59,13 +57,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     func setUsesServerCopyData(_ value: Bool) { usesServerCopyData = value }
     /// Lets a benchmark compare fixed and growing read windows in one process.
     func setTransferWindow(floor: Int, limit: Int) { transferWindowFloor = floor; transferWindowLimit = limit }
-    /// Lets a benchmark start each transfer at the window the last one on the connection settled at, or, with
-    /// `settled`, at a window it names, as if an earlier transfer had left it. Nil turns it off. Either way
-    /// the connection forgets what it had, so one policy's transfers never start from another's.
-    func setTransferWindowCarry(_ carry: TransferWindowCarry?, settled: Int? = nil) {
-        transferWindowCarry = carry
-        active?.settledTransferWindow = carry == nil ? nil : settled
-    }
 
     func searchFolders(query: String, root: String, profile: ConnectionProfile, includeHidden: Bool,
                        limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?,
@@ -689,10 +680,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let reportInterval = progressInterval, windowFloor = transferWindowFloor
         // Files that overlap keep the starting window, so together they hold no more in flight than one growing transfer.
         let windowLimit = overlapped ? transferWindowFloor : transferWindowLimit
-        // Measured and not adopted: see `TransferWindowCarry`. Only a transfer that grows takes or leaves a window.
-        let carry = windowLimit > windowFloor ? transferWindowCarry : nil
-        let windowStart = carry == nil ? windowFloor : min(windowLimit, max(windowFloor, session.settledTransferWindow ?? windowFloor))
-        let holdsFirstWindow = carry?.holdsFirstWindow ?? false
         let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (RemoteEntry, Int, WindowSample) = { sftp, activity in
             batch?.fileStarted()
             defer { batch?.fileEnded() }
@@ -749,10 +736,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 var count = start
                 await progress(.init(receivedBytes: UInt64(start), totalBytes: attributes.size))
                 var lastReport: ContinuousClock.Instant?
-                var window = WindowSample(start: windowStart)
-                window.settled = try await BoundedPreviewReader.stream(initialSize: attributes.size, limit: limit, startOffset: start, window: windowStart,
-                                                          windowLimit: windowLimit, windowFloor: windowFloor, holdsFirstWindow: holdsFirstWindow,
-                                                          observe: { window.add(window: $0, inFlight: $1) }, readChunk: { offset, amount in
+                var window = WindowSample()
+                _ = try await BoundedPreviewReader.stream(initialSize: attributes.size, limit: limit, startOffset: start, window: windowFloor,
+                                                          windowLimit: windowLimit, observe: { window.add(window: $0, inFlight: $1) }, readChunk: { offset, amount in
                     batch?.requested(Int(amount))
                     defer { batch?.answered(Int(amount)) }
                     let bytes = try await file.read(from: offset, length: amount)
@@ -768,7 +754,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                         lastReport = now
                         await progress(.init(receivedBytes: UInt64(count), totalBytes: attributes.size))
                     }
-                }.settledWindow
+                }
                 try await file.close()
                 try Task.checkCancellation()
                 await progress(.init(receivedBytes: UInt64(count), totalBytes: UInt64(count), isComplete: true))
@@ -786,9 +772,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
         measurements.fileOperations += 1; measurements.bytesReceived += result.1
         measurements.lastTransferPeakWindow = result.2.peak; measurements.lastTransferMeanInFlight = result.2.meanInFlight
-        measurements.lastTransferStartWindow = result.2.start; measurements.lastTransferSettledWindow = result.2.settled ?? 0
-        // Only a transfer that finished, and that the window held back, says anything about the connection.
-        if carry != nil, let settled = result.2.settled { session.settledTransferWindow = settled }
         return (result.0, session.hostKeys)
     }
 
@@ -879,11 +862,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     private func closeTransport() {
         generation &+= 1
-        pending?.cancel()
-        pendingControl?.close()
+        pending?.abandon()
         pending = nil
-        pendingControl = nil
-        pendingProfile = nil
         let old = active
         active = nil
         old?.control.close()
@@ -895,46 +875,21 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             throw RemoteFileError.operationFailed("Enter a valid hostname, username, and port from 1 to 65535 for both endpoints.")
         }
         if let active, active.profile == profile, !active.control.isCancelled, active.client.isConnected { return active }
-        if let pending, pendingProfile == profile, !pending.isCancelled {
-            let joinedGeneration = generation
-            let joinedControl = pendingControl
-            let session: LiveSession
-            do {
-                session = try await withTaskCancellationHandler { try await pending.value } onCancel: {
-                    pending.cancel()
-                    joinedControl?.close()
-                }
-            } catch {
-                // Cancelled if this caller was, or if the attempt it joined was given up, as by Disconnect.
-                // A newer attempt started since by another request doesn't make this one's failure any
-                // less a failure.
-                if Task.isCancelled || pending.isCancelled { throw CancellationError() }
-                // The same failure as the caller that started this connection reports, in the same words.
-                throw Self.connectionFailure(error, profile: profile)
-            }
-            guard generation == joinedGeneration, !Task.isCancelled else { throw CancellationError() }
-            return session
-        }
+        if let pending, pending.profile == profile, pending.join() { return try await session(from: pending) }
         // Retire a previous endpoint without clearing an identity the UI has just
         // unlocked for this attempt. Explicit disconnect/backgrounding clears it.
         generation &+= 1
-        pending?.cancel()
-        pendingControl?.close()
+        pending?.abandon()
         active?.control.close()
         active = nil
-        pending = nil
-        pendingProfile = nil
-        pendingControl = nil
-        let requestGeneration = generation
         let control = SocketControl()
         let identityStore = self.identityStore
         let metadataStore = self.metadataStore
         let trustStore = self.trustStore
         let timeout = timeoutSeconds
-        let started = Date()
         let destinationKey = VerifiedHostKey(), jumpHostKey = profile.jumpHost == nil ? nil : VerifiedHostKey()
         let destinationExchange = AgreedKeyExchange(), jumpExchange = profile.jumpHost == nil ? nil : AgreedKeyExchange()
-        let task = Task<LiveSession, Error> {
+        let connecting = Task<LiveSession, Error> {
             // Unlock both keys before opening sockets. Each error carries the identity needing UI.
             func key(_ id: UUID) async throws -> IdentityPrivateKey {
                 let metadata = try await metadataStore.identity(id: id)
@@ -994,30 +949,48 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
         }
 
-        pending = task
-        pendingProfile = profile
-        pendingControl = control
+        let attempt = ConnectionAttempt(profile: profile, control: control, connecting: connecting)
+        pending = attempt
+        return try await session(from: attempt)
+    }
+
+    /// Waits for `attempt`, which the caller has already joined. Giving up returns at once and leaves the
+    /// attempt running for the other requests waiting on it.
+    private func session(from attempt: ConnectionAttempt) async throws -> LiveSession {
+        let joinedGeneration = generation
+        let outcome = FirstOutcome<LiveSession>()
+        Task { outcome.resolve(await settle(attempt)) }
         do {
-            let session = try await withTaskCancellationHandler { try await task.value } onCancel: {
-                task.cancel()
-                control.close()
+            let session = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { outcome.install($0) }
+            } onCancel: {
+                if outcome.resolve(.failure(CancellationError())) { attempt.leave() }
             }
-            guard generation == requestGeneration, !Task.isCancelled else {
-                control.close()
-                throw CancellationError()
-            }
-            active = session
-            pending = nil; pendingProfile = nil; pendingControl = nil
-            measurements.connections += 1
-            measurements.lastConnectionSeconds = Date().timeIntervalSince(started)
+            // Disconnect, or a request for another endpoint, may have closed it since.
+            guard generation == joinedGeneration, !Task.isCancelled else { throw CancellationError() }
             return session
         } catch {
-            control.close()
-            if generation == requestGeneration {
-                pending = nil; pendingProfile = nil; pendingControl = nil
-            }
             if Task.isCancelled { throw CancellationError() }
-            throw Self.connectionFailure(error, profile: profile)
+            throw error
+        }
+    }
+
+    /// How `attempt` ended, in the same words for every request. The first to ask puts the connection to use.
+    private func settle(_ attempt: ConnectionAttempt) async -> Result<LiveSession, Error> {
+        let result = await attempt.connecting.result
+        let isFirst = pending === attempt
+        if isFirst { pending = nil }
+        guard attempt.finish() else { return .failure(CancellationError()) }
+        switch result {
+        case .success(let session):
+            if isFirst {
+                active = session
+                measurements.connections += 1
+                measurements.lastConnectionSeconds = Date().timeIntervalSince(attempt.started)
+            }
+            return result
+        case .failure(let error):
+            return .failure(Self.connectionFailure(error, profile: attempt.profile))
         }
     }
 
@@ -2307,7 +2280,7 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
             let end: Int
             do {
                 end = try await BoundedPreviewReader.stream(initialSize: version.size, limit: Int(version.size), startOffset: Int(offset),
-                                                            window: windowFloor, windowLimit: windowLimit, windowFloor: windowFloor,
+                                                            window: windowFloor, windowLimit: windowLimit,
                                                             readChunk: { position, amount in
                     let bytes = try await file.read(from: position, length: amount)
                     activity.receivedBytes(bytes.readableBytes)
@@ -2514,10 +2487,6 @@ public struct TransportMetrics: Sendable {
     /// The largest read window the last download reached, and the reads it had in flight on average when one returned.
     public fileprivate(set) var lastTransferPeakWindow = 0
     public fileprivate(set) var lastTransferMeanInFlight: Double = 0
-    /// The window the last download began with, and the one it had settled at when it issued its last new range
-    /// with a whole window outstanding; zero if the window never held it back or was never judged.
-    public fileprivate(set) var lastTransferStartWindow = 0
-    public fileprivate(set) var lastTransferSettledWindow = 0
     /// The most files, and bytes of reads, the last snapshot batch had in flight at once.
     public fileprivate(set) var lastBatchPeakFiles = 0
     public fileprivate(set) var lastBatchPeakBytes = 0
@@ -2610,8 +2579,6 @@ final class SnapshotTransferBatch: @unchecked Sendable {
 }
 
 private struct WindowSample {
-    let start: Int
-    var settled: Int?
     private(set) var peak = 0
     private var inFlightTotal = 0, samples = 0
     var meanInFlight: Double { samples == 0 ? 0 : Double(inFlightTotal) / Double(samples) }
@@ -2633,8 +2600,6 @@ private final class LiveSession: @unchecked Sendable {
     /// Operations using or opening the shared channels, and the slot browsing has lent a transfer, if any.
     var foregroundUsers = 0
     var foregroundLoan: ForegroundLoan?
-    /// The read window the last growing transfer settled at, when a benchmark carries it. A new connection has none.
-    var settledTransferWindow: Int?
     /// Set once browsing has had to lend its slot: the server allows one channel.
     var lendsForeground = false
     /// Dedicated channels the server may still count: the search helper's, and transfers'.
@@ -2822,6 +2787,47 @@ final class SocketControl: @unchecked Sendable {
     }
 }
 
+/// A connection being opened, and the number of requests waiting for it. It is given up when the last of them
+/// leaves, or for all of them at once by `abandon()`.
+private final class ConnectionAttempt: @unchecked Sendable {
+    let profile: ConnectionProfile
+    let connecting: Task<LiveSession, Error>
+    let started = Date()
+    private let control: SocketControl
+    private let lock = NSLock()
+    private var waiters = 1
+    private var finished = false
+    private var abandoned = false
+    init(profile: ConnectionProfile, control: SocketControl, connecting: Task<LiveSession, Error>) {
+        self.profile = profile; self.control = control; self.connecting = connecting
+    }
+    var waiterCount: Int { lock.withLock { waiters } }
+    /// False once it has been given up. The caller then needs an attempt of its own.
+    func join() -> Bool {
+        lock.withLock {
+            if !abandoned { waiters += 1 }
+            return !abandoned
+        }
+    }
+    func leave() { giveUp { waiters -= 1; return waiters == 0 } }
+    func abandon() { giveUp { true } }
+    /// False if it was given up first. Afterwards, neither `leave` nor `abandon` closes the connection.
+    func finish() -> Bool {
+        lock.withLock {
+            finished = !abandoned
+            return finished
+        }
+    }
+    private func giveUp(if condition: () -> Bool) {
+        let ends = lock.withLock {
+            guard condition(), !finished, !abandoned else { return false }
+            abandoned = true
+            return true
+        }
+        if ends { connecting.cancel(); control.close() }
+    }
+}
+
 private final class SFTPChannelControl: @unchecked Sendable {
     private let lock = NSLock()
     private var client: SFTPClient?
@@ -2899,32 +2905,21 @@ private final class LockedBox<T: Sendable>: @unchecked Sendable {
 /// much again so that a faster link shows itself. The shortest latency seen stands for the round trip
 /// itself, so requests queueing at a slow link don't count: the window settles at a little over the
 /// link's capacity, and browsing over the same connection doesn't wait behind a long queue.
-///
-/// A transfer may start above its floor, at the window an earlier one settled at (`TransferWindowCarry`). The
-/// window then shrinks as far as the floor if the connection carries less than it did, at once or, with
-/// `holdsFirstWindow`, only after as many replies as the starting window have come back.
 struct TransferPacing {
     private(set) var window: Int
-    /// Whether the window is what the connection was last seen to carry, and not only where it started.
-    private(set) var isJudged = false
     private let floor: Int, limit: Int
     private var chunkSize: Int
     mutating func updateChunkSize(_ size: Int) { chunkSize = max(1, size) }
     private var shortestLatency: Duration?
     private var intervalStart: ContinuousClock.Instant?
     private var intervalBytes = 0
-    /// Replies still to come before the window may go below where it started.
-    private var held: Int
-    private let startWindow: Int
 
-    init(window: Int, limit: Int, chunkSize: Int, floor: Int? = nil, holdsFirstWindow: Bool = false) {
-        self.window = window; self.floor = min(window, floor ?? window); self.limit = max(window, limit); self.chunkSize = chunkSize
-        startWindow = window; held = holdsFirstWindow ? window : 0
+    init(window: Int, limit: Int, chunkSize: Int) {
+        self.window = window; floor = window; self.limit = max(window, limit); self.chunkSize = chunkSize
     }
 
     mutating func received(bytes: Int, latency: Duration, at now: ContinuousClock.Instant) {
         guard limit > floor else { return }
-        held = max(0, held - 1)
         let shortest = min(shortestLatency ?? latency, latency)
         shortestLatency = shortest
         guard let start = intervalStart else { intervalStart = now; return }
@@ -2933,19 +2928,9 @@ struct TransferPacing {
         guard elapsed >= shortest, elapsed > .zero else { return }
         let deliveredInRoundTrip = Double(intervalBytes) * (shortest / elapsed)
         let wanted = (deliveredInRoundTrip * 1.5 / Double(chunkSize)).rounded(.up)
-        window = max(held > 0 ? startWindow : floor, min(limit, wanted >= Double(limit) ? limit : Int(wanted)))
-        isJudged = isJudged || held == 0
+        window = max(floor, min(limit, wanted >= Double(limit) ? limit : Int(wanted)))
         intervalStart = now; intervalBytes = 0
     }
-}
-
-/// Benchmarks only, measured and not adopted (docs/PERFORMANCE.md, "Starting at the last transfer's window"):
-/// a transfer that grows starts at the read window the last one on the same connection settled at, with the
-/// usual starting window as its floor.
-struct TransferWindowCarry: Sendable, Equatable {
-    /// Keeps the window from shrinking until as many replies as it started with have come back, so that a
-    /// server whose TCP begins slowly again after an idle moment isn't taken for a slow link.
-    var holdsFirstWindow = false
 }
 
 /// Shared receive-time bound, independent of the server's initial size hint.
@@ -2972,23 +2957,17 @@ enum BoundedPreviewReader {
     ///
     /// A known size shapes the requests: they end exactly where the file should, with one probe just
     /// past it, so reading a small file takes one round trip. Growth past the size carries on as without one.
-    /// With `windowLimit`, `window` grows towards it for as long as the connection delivers more, and with a
-    /// `windowFloor` below `window` it also shrinks towards that. `settledWindow` is the window as the last new
-    /// range went out with a whole window outstanding, once the connection had been judged: the end of a file
-    /// always shrinks the window, because fewer reads are left to ask for, so its final value says nothing.
+    /// With `windowLimit`, `window` grows towards it for as long as the connection delivers more.
     static func stream(initialSize: UInt64?, limit: Int, startOffset: Int = 0, chunkSize: Int = 64 * 1024, window: Int = 8, windowLimit: Int? = nil,
-                       windowFloor: Int? = nil, holdsFirstWindow: Bool = false,
                        observe: (_ window: Int, _ inFlight: Int) -> Void = { _, _ in },
                        readChunk: @escaping @Sendable (UInt64, UInt32) async throws -> ByteBuffer,
-                       consume: (ByteBuffer) async throws -> Void) async throws -> (bytes: Int, requests: Int, settledWindow: Int?) {
+                       consume: (ByteBuffer) async throws -> Void) async throws -> (bytes: Int, requests: Int) {
         guard limit >= 0, limit < Int.max else { throw RemoteFileError.tooLarge(max(0, limit)) }
         guard startOffset >= 0, startOffset <= limit else { throw RemoteFileError.tooLarge(limit) }
         if let size = initialSize, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
         struct Request { let offset: Int; let amount: Int; let fillsShortRead: Int? }
         let clock = ContinuousClock()
-        var pacing = TransferPacing(window: max(1, window), limit: windowLimit ?? max(1, window), chunkSize: max(1, chunkSize),
-                                    floor: windowFloor.map { max(1, $0) }, holdsFirstWindow: holdsFirstWindow)
-        var settledWindow: Int?
+        var pacing = TransferPacing(window: max(1, window), limit: windowLimit ?? max(1, window), chunkSize: max(1, chunkSize))
         return try await withThrowingTaskGroup(of: (Int, ByteBuffer).self) { group in
             var issued: [Int: Request] = [:]
             var order: [Int] = []       // Unconsumed request IDs by ascending offset.
@@ -3021,7 +3000,6 @@ enum BoundedPreviewReader {
                     if let expectedEnd, nextOffset < expectedEnd { amount = min(amount, expectedEnd - nextOffset) }
                     send(register(Request(offset: nextOffset, amount: amount, fillsShortRead: nil), at: order.endIndex))
                     nextOffset += amount
-                    if pacing.isJudged, inFlight >= pacing.window { settledWindow = pacing.window }
                 }
                 // Every byte through the probe was requested and accepted: only growth gets here.
                 guard let (id, buffer) = try await group.next() else { throw RemoteFileError.tooLarge(limit) }
@@ -3059,7 +3037,7 @@ enum BoundedPreviewReader {
                     let request = issued.removeValue(forKey: head)!
                     if buffer.readableBytes == 0 {
                         group.cancelAll()
-                        return (consumed, sent, settledWindow)
+                        return (consumed, sent)
                     }
                     guard buffer.readableBytes <= request.amount, buffer.readableBytes <= limit - consumed else {
                         throw RemoteFileError.tooLarge(limit)

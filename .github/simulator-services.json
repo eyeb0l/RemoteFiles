@@ -1,0 +1,6 @@
+{
+  "name": "ci",
+  "description": "Services left running in the CI simulator beyond the default slim set: Recents in the document picker, the photo picker, text recognition and speech, and VoiceOver's assets.",
+  "except": ["search", "photos", "siri"],
+  "keep": ["com.apple.mobileassetd", "com.apple.accessibility.axassetsd", "com.apple.linkd"]
+}

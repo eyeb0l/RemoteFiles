@@ -54,6 +54,8 @@ EXECUTION_DEADLINE_SECONDS = {"simulator-ui": 80 * 60, "voiceover": 45 * 60}
 # slow rather than hung (docs/CI_HISTORY.md). The bound leaves that tail twice the room.
 BOOT_COMMAND_SECONDS = 60
 BOOT_STATUS_SECONDS = 600
+# Listing devices straight after a boot has taken up to 310 seconds on a hosted runner.
+AFTER_BOOT_INVENTORY_SECONDS = 360
 
 
 def timed(phases, name, operation):
@@ -83,16 +85,25 @@ def boot_selected_simulator(run, simulator):
     # CI created this specific disposable device without booting it. Never touch
     # any other Simulator, and leave retirement to the composite's always step.
     log = run.output / "simulator-boot.log"
+    phases = run.metadata["phases"]
     def boot():
         with log.open("w") as handle:
             for command, timeout in ((["xcrun", "simctl", "boot", simulator], BOOT_COMMAND_SECONDS),
                                      (["xcrun", "simctl", "bootstatus", simulator, "-b"], BOOT_STATUS_SECONDS)):
                 subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, check=True, timeout=timeout)
-    timed(run.metadata["phases"], "simulator-boot", boot)
-    inventory = json.loads(capture(["xcrun", "simctl", "list", "devices", "available", "-j"]))
-    write_json(run.output / "simulator-after-boot.json", inventory)
+    timed(phases, "simulator-boot", boot)
+    def record_devices():
+        # Evidence only, so a slow answer never fails the lane.
+        try:
+            devices = capture(["xcrun", "simctl", "list", "devices", "available", "-j"], timeout=AFTER_BOOT_INVENTORY_SECONDS)
+            write_json(run.output / "simulator-after-boot.json", json.loads(devices))
+        except subprocess.TimeoutExpired:
+            print("Listing devices after the boot timed out", flush=True)
+    timed(phases, "simulator-after-boot", record_devices)
     if run.measure_resources:
-        timed(run.metadata["phases"], "simulator-settle", lambda: run.metadata.setdefault("simulator_settle", settle_after_boot()))
+        settle = run.metadata["simulator_settle"] = timed(phases, "simulator-settle", settle_after_boot)
+        if not settle["settled"]:
+            timed(phases, "host-check", require_host)
 
 
 def collect_svg_diagnostics(output, simulator):
@@ -107,7 +118,7 @@ def collect_svg_diagnostics(output, simulator):
         print("SVG lifecycle log collection failed: " + str(error), flush=True)
 
 
-def settle_after_boot(threshold=None, limit=480, interval=15, load=os.getloadavg, sleep=time.sleep):
+def settle_after_boot(threshold=None, limit=480, interval=15, load=os.getloadavg, sleep=time.sleep, clock=time.monotonic):
     """A freshly booted simulator starts its widgets and system services for several minutes.
     On a three-CPU hosted runner the 1-minute load then sits at 400-600 and falls to about
     100 within 10-15 minutes. Tests launched into that start under several times the later
@@ -115,15 +126,42 @@ def settle_after_boot(threshold=None, limit=480, interval=15, load=os.getloadavg
     tried on 3 November: the load was still rising at 530 when the UI journeys started and
     the first long journey exceeded its allowance (docs/CI_HISTORY.md). Never fails the lane."""
     threshold = threshold or 40 * (os.cpu_count() or 1)
-    samples, waited = [], 0
+    samples, started = [], clock()
     while True:
-        current = load()[0]
+        # By the clock: adding up the pauses let this take 12 minutes on an overloaded runner.
+        current, waited = load()[0], round(clock() - started)
         samples.append([waited, round(current, 1)])
         if current <= threshold or waited >= limit:
             return {"threshold": threshold, "limit_seconds": limit, "waited_seconds": waited,
                     "settled": current <= threshold, "samples": samples}
         sleep(interval)
-        waited += interval
+
+
+def read_ps():
+    return subprocess.run(["ps", "-Aro", "pcpu=,comm="], capture_output=True, text=True, timeout=10).stdout
+
+
+def host_responds(interval=15, read=read_ps, sleep=time.sleep):
+    """Whether the host lists its processes within ten seconds twice in a row, before failing to
+    three times. One answer is not enough: a runner gave one and then none for 30 minutes. Load
+    alone does not tell, because lanes have passed after settling at 600 (docs/CI_HISTORY.md,
+    26 December 2026)."""
+    answered = missed = 0
+    while True:
+        try:
+            answers = bool(parse_ps_cpu(read()))
+        except (OSError, subprocess.SubprocessError):
+            answers = False
+        answered, missed = (answered + 1, missed) if answers else (0, missed + 1)
+        if answered == 2 or missed == 3:
+            return answered == 2
+        sleep(interval)
+
+
+def require_host():
+    if not host_responds():
+        raise RuntimeError("The runner stopped answering after the simulator booted. No test was started, "
+                           "so this says nothing about the code. Run the job again.")
 
 
 def selected_lanes(requested):
@@ -133,8 +171,8 @@ def selected_lanes(requested):
     return lanes
 
 
-def capture(command, cwd=None):
-    return subprocess.check_output(command, cwd=cwd, text=True).strip()
+def capture(command, cwd=None, timeout=300):
+    return subprocess.check_output(command, cwd=cwd, text=True, timeout=timeout).strip()
 
 
 def write_json(path, value):
@@ -314,10 +352,8 @@ def summarize_load(samples, limit=12):
 class LoadSampler:
     """Records the host load average and busiest processes while a lane runs, so a slow
     runner's CPU consumers can be read from evidence instead of guessed."""
-    def __init__(self, path, interval=15, read_ps=None):
-        self.path, self.interval = path, interval
-        self.read_ps = read_ps or (lambda: subprocess.run(["ps", "-Aro", "pcpu=,comm="], capture_output=True,
-                                                          text=True, timeout=10).stdout)
+    def __init__(self, path, interval=15, read_ps=read_ps):
+        self.path, self.interval, self.read_ps = path, interval, read_ps
         self.samples, self.loads = [], []
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -360,6 +396,8 @@ class Run:
     def __init__(self, root, output, metadata, timeout=1800):
         self.root, self.output, self.metadata = root, output, metadata
         self.timeout = timeout
+        # When, in seconds since 1970, the last command must stop so that the job can still report.
+        self.finish_by = None
         self.lanes = []
         self.complete = False
         self.measure_resources = False
@@ -379,6 +417,10 @@ class Run:
 
     def command(self, name, command, cwd=None, log=None, timeout=None):
         deadline = self.timeout if timeout is None else timeout
+        exceeded = "Command exceeded " + str(deadline) + " seconds"
+        if self.finish_by is not None and self.finish_by - time.time() < deadline:
+            deadline = max(0, round(self.finish_by - time.time()))
+            exceeded = "The job was running out of time, so this was stopped after " + str(deadline) + " seconds"
         path = log or self.output / (name + ".log")
         print("Starting " + name + ": " + shlex.join(map(str, command)), flush=True)
         started = time.monotonic()
@@ -396,7 +438,7 @@ class Run:
             try:
                 exit_code = process.wait(timeout=deadline)
             except subprocess.TimeoutExpired:
-                errors.append("Command exceeded " + str(deadline) + " seconds; its process group was interrupted")
+                errors.append(exceeded + "; its process group was interrupted")
                 # Only this stage's process group is affected. Give the fixture's
                 # EXIT/INT trap time to retire sshd and its generated keys/files.
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
@@ -457,7 +499,7 @@ class Run:
                 for kind, path in [("summary", summary_path), ("tests", tests_path)]:
                     with path.open("w") as handle:
                         subprocess.run(["xcrun", "xcresulttool", "get", "test-results", kind, "--path", str(xcresult)],
-                                       stdout=handle, stderr=subprocess.PIPE, check=True)
+                                       stdout=handle, stderr=subprocess.PIPE, check=True, timeout=180)
                 summary = json.loads(summary_path.read_text())
                 # A test timeout can kill its host before a completed-result log
                 # line. Surface the primary xcresult failure, not just the missing
@@ -588,6 +630,7 @@ def main():
     parser.add_argument("--derived-data", type=Path, help="Optional reusable Xcode DerivedData directory")
     parser.add_argument("--port", type=int, default=22222, help="Disposable loopback sshd port (default 22222)")
     parser.add_argument("--timeout-minutes", type=int, help="Deadline for every command, including build/test startup (default 30, 45 for VoiceOver, and 80 for the UI lane's test execution)")
+    parser.add_argument("--finish-by", type=int, metavar="EPOCH", help="Stop any command still running at this time, in seconds since 1970, so that a CI job can report before its own limit")
     args = parser.parse_args()
     try:
         lanes = selected_lanes(args.lane)
@@ -633,6 +676,7 @@ def main():
             write_json(output / "simulator-runtimes.json", runtimes)
         run = Run(root, output, metadata, timeout=(args.timeout_minutes or DEFAULT_COMMAND_MINUTES) * 60)
         run.env["REMOTEFILES_TEST_PORT"] = str(args.port)
+        run.finish_by = args.finish_by
         run.measure_resources = args.ci_compilation_cache is not None
         compilation_cache = args.ci_compilation_cache.expanduser().resolve() if args.ci_compilation_cache else None
         if compilation_cache and compilation_cache.is_relative_to(root):

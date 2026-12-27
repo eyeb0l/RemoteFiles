@@ -153,7 +153,7 @@ public enum CertificatePreview {
         if !found {
             guard bytes.first == 0x30 else { return .unrecognized }
             guard bytes.count <= maximumContainerBytes else { return .tooLarge }
-            reader.readDER(bytes[...], fallback: .unrecognized)
+            reader.readDER(bytes[...])
         }
         let contents = reader.contents
         return contents.certificates.isEmpty && contents.privateKeys == 0 ? .unrecognized : .contents(contents)
@@ -233,7 +233,6 @@ enum PEMScanner {
 // MARK: - File contents
 
 private struct Reader {
-    enum Fallback { case unreadable, unrecognized }
     var contents = CertificateFileContents()
     private var hasRoom: Bool { contents.certificates.count < CertificatePreview.maximumCertificates }
 
@@ -253,7 +252,7 @@ private struct Reader {
             }
             // A trusted certificate is followed by OpenSSL's own settings, which aren't DER's business.
             let element = block.label == "TRUSTED CERTIFICATE" ? DERReading.firstElement(of: der) : der[...]
-            readDER(element, fallback: .unreadable)
+            readDER(element)
         case "PKCS7", "CMS":
             guard hasRoom else { contents.omittedCertificates += 1; return }
             guard !Task.isCancelled, block.isTerminated,
@@ -261,37 +260,34 @@ private struct Reader {
                 contents.unreadableBlocks += 1
                 return
             }
-            readDER(der[...], fallback: .unreadable)
+            readDER(der[...])
         default:
             contents.otherBlocks += 1
         }
     }
 
     /// Goes by structure, so a `.crt` holding a bundle or a `.der` holding a key is still told apart.
-    mutating func readDER(_ der: ArraySlice<UInt8>, fallback: Fallback) {
-        func giveUp(_ contents: inout CertificateFileContents) {
-            if fallback == .unreadable { contents.unreadableBlocks += 1 }
-        }
-        guard der.first == 0x30 else { giveUp(&contents); return }
+    mutating func readDER(_ der: ArraySlice<UInt8>) {
         // Some tools write bundles with BER's indefinite lengths. Certificates inside are still DER.
-        guard let root = (try? DER.parse(der)) ?? (try? BER.parse(der)), let parts = root.parts else {
-            giveUp(&contents); return
+        guard der.first == 0x30, let root = (try? DER.parse(der)) ?? (try? BER.parse(der)), let parts = root.parts else {
+            contents.unreadableBlocks += 1
+            return
         }
         if DERReading.isSignedData(parts) {
-            readBundle(parts, fallback: fallback)
+            readBundle(parts)
         } else if let summary = X509Reading.summary(of: root, parts: parts, id: contents.certificates.count) {
             if hasRoom { contents.certificates.append(summary) } else { contents.omittedCertificates += 1 }
         } else if DERReading.looksLikePrivateKey(parts) {
             contents.privateKeys += 1
         } else {
-            giveUp(&contents)
+            contents.unreadableBlocks += 1
         }
     }
 
-    private mutating func readBundle(_ parts: [ASN1Node], fallback: Fallback) {
+    private mutating func readBundle(_ parts: [ASN1Node]) {
         guard parts.count >= 2, parts[1].identifier.isContext(0), let inner = parts[1].parts?.first?.parts,
               let certificates = inner.first(where: { $0.identifier.isContext(0) })?.children else {
-            if fallback == .unreadable { contents.unreadableBlocks += 1 }
+            contents.unreadableBlocks += 1
             return
         }
         for node in certificates {
@@ -392,38 +388,18 @@ private enum DERReading {
         }.joined(separator: ":")
     }
 
-    /// Dates are read by hand because `Calendar` silently rolls over impossible ones.
     static func date(_ node: ASN1Node) -> Date? {
-        guard let bytes = node.bytes, bytes.last == 0x5A else { return nil }
-        let digits = bytes.dropLast().map { Int($0) - 0x30 }
-        guard digits.allSatisfy({ (0...9).contains($0) }) else { return nil }
-        func number(_ range: Range<Int>) -> Int { digits[range].reduce(0) { $0 * 10 + $1 } }
-        let year: Int, rest: Int
-        switch (node.identifier, digits.count) {
-        case (.utcTime, 12):
-            // RFC 5280: two-digit years 50 and above are in the 1900s.
-            let short = number(0..<2)
-            year = short >= 50 ? 1900 + short : 2000 + short
-            rest = 2
-        case (.generalizedTime, 14):
-            year = number(0..<4)
-            rest = 4
-        default: return nil
-        }
-        let month = number(rest..<(rest + 2)), day = number((rest + 2)..<(rest + 4))
-        let hour = number((rest + 4)..<(rest + 6)), minute = number((rest + 6)..<(rest + 8)), second = number((rest + 8)..<(rest + 10))
-        let isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-        let lengths = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        guard (1...12).contains(month), (1...lengths[month - 1]).contains(day),
-              hour <= 23, minute <= 59, second <= 60 else { return nil }
-        // Days from the civil calendar, as Howard Hinnant's `days_from_civil`.
-        let shifted = month <= 2 ? year - 1 : year
-        let era = shifted / 400
-        let yearOfEra = shifted - era * 400
-        let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
-        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
-        let days = era * 146_097 + dayOfEra - 719_468
-        return Date(timeIntervalSince1970: TimeInterval(days * 86_400 + hour * 3_600 + minute * 60 + second))
+        // SwiftASN1 refuses impossible dates, which `Calendar` would roll over.
+        var fields: DateComponents
+        if let time = try? UTCTime(derEncoded: node) {
+            fields = DateComponents(year: time.year, month: time.month, day: time.day,
+                                    hour: time.hours, minute: time.minutes, second: time.seconds)
+        } else if let time = try? GeneralizedTime(derEncoded: node) {
+            fields = DateComponents(year: time.year, month: time.month, day: time.day,
+                                    hour: time.hours, minute: time.minutes, second: time.seconds)
+        } else { return nil }
+        fields.timeZone = .gmt
+        return Calendar(identifier: .gregorian).date(from: fields)
     }
 }
 

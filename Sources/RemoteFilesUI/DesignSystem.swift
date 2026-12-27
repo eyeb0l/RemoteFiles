@@ -115,7 +115,7 @@ struct LocationRow: View {
                     .foregroundStyle(.primary)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 if let shownSubtitle, !shownSubtitle.isEmpty {
-                    Text(shownSubtitle)
+                    Text(RemotePath.displayName(shownSubtitle))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)

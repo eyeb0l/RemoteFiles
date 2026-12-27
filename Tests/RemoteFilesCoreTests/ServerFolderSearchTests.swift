@@ -437,6 +437,37 @@ final class ServerFolderSearchTests: XCTestCase {
         XCTAssertEqual(Set(decoded.flatMap(\.candidates).map(\.path)).count, decoded.flatMap(\.candidates).count, "No candidate twice")
     }
 
+    /// The app closes the connection when a search is cancelled. The rest of the tree must not be read for nobody.
+    func testHelperStopsWalkingOnceNobodyReadsItsOutput() throws {
+        let root = try fixture()
+        for index in 0..<5 {
+            let folder = root.appendingPathComponent("later-\(index)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data().write(to: folder.appendingPathComponent("needle-\(index).txt"))
+        }
+        // The first line arrives, and the second finds the reader gone. Each folder read after that is marked.
+        // Folders take over a tenth of a second each, so that each one's matches are sent as soon as it is read.
+        let output = try helperOutput(root: root.path, query: "needle", prelude: """
+        import os, sys, time
+        class Reader:
+            lines = 0
+            def write(self, text):
+                self.lines += 1
+                if self.lines > 1: raise BrokenPipeError()
+                sys.__stdout__.write(text)
+            def flush(self): sys.__stdout__.flush()
+        sys.stdout = Reader()
+        read = os.scandir
+        def slow(fd):
+            if sys.stdout.lines > 1: os.write(1, b'READ AFTER THE READER LEFT')
+            time.sleep(0.12)
+            return read(fd)
+        os.supports_fd.add(slow); os.scandir = slow
+        """)
+        XCTAssertEqual(output.split(separator: UInt8(ascii: "\n")).count, 1)
+        XCTAssertFalse(String(decoding: output, as: UTF8.self).contains("READ AFTER"))
+    }
+
     /// Lines arrive a folder at a time, so the app's order within a folder survives streaming, and the
     /// helper walks folders in nearly the app's order: an accent or case doesn't move one past another.
     func testHelperKeepsTheAppsOrderAcrossLinesAndAtTheMatchLimit() throws {

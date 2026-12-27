@@ -97,28 +97,6 @@ final class TTYHandler: ChannelDuplexHandler {
 }
 
 extension SSHClient {
-    /// Executes a command on the remote SSH server and returns its output.
-    ///
-    /// This method establishes a new channel, executes the specified command, and collects
-    /// its output. The command execution is handled asynchronously and includes timeout protection
-    /// for channel creation.
-    ///
-    /// - Parameters:
-    ///   - command: The shell command to execute on the remote server
-    ///   - maxResponseSize: Maximum allowed size for the command's output in bytes. 
-    ///                     If exceeded, throws `CitadelError.commandOutputTooLarge`
-    ///
-    /// - Returns: A ByteBuffer containing the command's output
-    ///
-    /// - Throws:
-    ///   - `CitadelError.channelCreationFailed` if the channel cannot be created within 15 seconds
-    ///   - `CitadelError.commandOutputTooLarge` if the response exceeds maxResponseSize
-    ///   - `SSHClient.CommandFailed` if the command returns a non-zero exit status
-    ///   - `TTYSTDError` if there was output to stderr
-    public func executeCommand(_ command: String, maxResponseSize: Int = .max) async throws -> ByteBuffer {
-        try await executeBoundedCommand(command, maxResponseSize: maxResponseSize, onChannelCreated: { _ in })
-    }
-
     /// Bounded stdout and stderr, with child-channel ownership for cancellation and deadlines.
     /// The callback runs before the exec request, including for channels opened after cancellation.
     /// RemoteFiles: `standardInput` is written to the command once the server has taken the request.
