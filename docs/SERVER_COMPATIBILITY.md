@@ -89,20 +89,15 @@ The earlier connection-opening probes of Paramiko 2.12 required wider algorithms
 With the reclamation fix, all 37 selected tests passed without skips across the seven configurations
 on macOS 27.2 with the Xcode 27.2 Swift toolchain. Each ordinary configuration ran five methods;
 two-channel Paramiko also ran the two gated listing/cancellation methods. These are macOS transport
-results. The initial AsyncSSH attempt failed in fixture authentication setup (a `Path` supplied where
-AsyncSSH requires an authorised-keys filename string); correcting that fixture argument required no
-app or algorithm change.
+results.
 
 The OpenSSH version was 10.5p1 (LibreSSL 3.3.6). The ordinary macOS/OpenSSH suite also contains
 `testTwoChannelServerReclaimsTheWalkForAnOfflineSave`, which starts a second disposable daemon with
 `MaxSessions=2` using the existing fixture's temporary keys/configuration. This keeps the demonstrated
 regression covered by the usual CI lane without installing Python server packages or changing its
 launcher. There is no new simulator skip; that process-hosting test is compiled only on macOS.
-It failed with channel refusal against the original transport and passed with the fix. Eight existing
-OpenSSH channel/lifecycle/offline-transfer regressions also passed, as did 51 acceptance-runner checks
-and three regressions for the opt-in launcher's fail-closed result inventory. Project generation and
-whitespace checks passed. Those initial checks did not include simulator, full UI/VoiceOver or
-physical-device acceptance; the later hardware evidence follows.
+It failed with channel refusal against the original transport and passed with the fix. These are transport
+checks, without a simulator or a device.
 
 ## Physical iPhone acceptance: 9 November 2026
 
@@ -119,15 +114,6 @@ one skipped link, two content searches with all 12 expected matches, snapshot es
 and working browsing afterwards on the same authenticated SSH connection. Both limited servers
 logged an actual channel refusal. All local test stores, server trees and throwaway keys were removed.
 These checks exercise transport and persistence through the production APIs on hardware.
-
-The signed Debug app also built, passed strict signature verification and was installed over the
-existing RemoteFiles app without an uninstall or data reset. The first additional Demo UI smoke was
-blocked before its method started: the UI runner timed out after 60 seconds while enabling automation
-mode while a passcode authorisation prompt was waiting on the phone. After on-device authorisation,
-the unchanged `testBrowseReadRefreshAndReturn`
-passed in 26.122 seconds, with no failures or skips. It exercised folder browsing, the rendered reader,
-Source/Rendered switching, Refresh and Back. No assertion, timeout or app code changed for the retry.
-This UI smoke uses Demo; the three production transport/persistence checks above use real servers.
 
 ## One-channel lending and Linux channel limits: 9 November 2026
 
@@ -151,7 +137,7 @@ OpenSSH suite gained `testOneChannelServerLendsBrowsingToTransfersOnOneConnectio
 browsing; browsing during a 96-file save, which hands the slot back and borrows it again; a download;
 the failed-preview race) and `testOneChannelServerCancelledSaveReturnsTheChannel`. While these changes
 were developed, the first failed with `channelSetupRejected` at the search, at browsing after it and at
-the download after a failed preview; that last step fails three times in three without the settle step. All 508 package tests passed with the OpenSSH fixture (one benchmark skipped as before).
+the download after a failed preview; that last step fails three times in three without the settle step.
 
 ## Network faults: 9 November 2026
 
@@ -172,16 +158,11 @@ the final code:
 
 The lossy transfers are slow because of TCP, not the app: with a 150 ms round trip, 2% loss and the
 tailnet's 1,280-byte packets, TCP's loss-limited rate is about 70 KB/s, which predicts roughly two
-minutes for 8 MiB. Earlier runs, before a per-process firewall on the Mac allowed the test runner,
-reached the fixture through an SSH port forward with the faults on the server's loopback, where loss
-is recovered almost at once (the same download took 5–7 s); every other result matched.
+minutes for 8 MiB.
 
-A folder save's files then had a fixed 180-second deadline rather than a transfer's idle deadline, so a
-save stalled by an outage took three minutes to report failure, against about a minute for a single
-download. A folder save's file now fails after 60 seconds without receiving bytes, in the transport and in
-its exporter; `testStalledFolderSaveFailsAtTheIdleLimit` covers it in the macOS OpenSSH suite, and fails
-against the fixed deadline. Single-file offline saves and exports kept the 180-second total. Since 18 November a
-single-file save or update also fails after 60 seconds without bytes ([Offline files](OFFLINE_FILES.md)).
+Since these runs, a folder save's file and a single offline save or update each fail after 60 seconds
+without receiving bytes, as a managed download does ([Offline files](OFFLINE_FILES.md));
+`testStalledFolderSaveFailsAtTheIdleLimit` covers it in the macOS OpenSSH suite.
 
 ## Physical iPhone, channels and faults: 9 November 2026
 

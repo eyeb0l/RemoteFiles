@@ -46,13 +46,8 @@ compiler jobs to keep an 8 GB Mac responsive. The isolated sshd binds
 `127.0.0.1:22222`; pass `--port 22223` if another disposable fixture owns that
 port. A port collision fails the lane. Each fixture-backed lane keeps the
 server's complete, timestamped log as `<lane>-sshd.log` in the output folder, so
-a dropped connection can be attributed to the client or the server. The fixture
-disables OpenSSH per-source penalties: tests deliberately abandon handshakes, and
-penalised loopback connections would otherwise fail later, unrelated tests.
-sshd runs with an empty `TZ` (UTC): otherwise macOS reloads a zoneinfo file for
-the long name of every listed entry, which made the 1,000-entry folder exceed its
-deadline under a fresh simulator's boot load. The two directory-service lookups
-per entry remain, so fixture listings stay sensitive to host load. On iOS, XCTest
+a dropped connection can be attributed to the client or the server. `scripts/test-openssh.sh`
+explains the fixture's settings. On iOS, XCTest
 can report a different error than the test threw when another task throws as the
 test fails; fixture tests therefore disconnect in an async teardown block, after
 the failure has been recorded, not from `defer`.
@@ -109,24 +104,9 @@ xcodebuild test -project RemoteFiles.xcodeproj -scheme RemoteFilesAccessibility 
 
 ## UI journeys on an iPad
 
-CI runs the demo UI journeys on an iPhone simulator only. On a physical iPad in the first iPad
-session, 22 of them failed ([18 November](REAL_SERVER_ACCEPTANCE.md#18-november-2026-ipad-session)).
-Run again on an iPad Pro 11-inch (M5) Simulator (iOS 27.2, portrait) on 18 November, those 22 now
-come out as follows:
-
-- Two passed already, after the first session's fixes: the arrow-key journey and the offline copy
-  journey.
-- Six failed because the workspace's column identifiers (`workspace-library`, `workspace-folder`,
-  `workspace-reader`) replaced the identifier of every element inside their column: the reader's
-  source text reported `workspace-reader`, not `Bounded source text`. Each column is now a container
-  element that carries its own identifier, and the six pass, among them the keyboard journey whose
-  first ⌘F had seemed iPad-specific.
-- `testSearchingSubfoldersFindsNestedNamesKeepsResultsAndSwitchesBack` tapped the iPhone's Back
-  button; on the iPad that button is the folder's title, whose menu then swallowed the next tap. The
-  journey goes back only on a stack now, and passes.
-
-The other thirteen are iPhone-only. Six are written for the iPhone's stack: they tap Back or wait
-for a pushed screen's title (`testBrowseReadRefreshAndReturn`,
+CI runs the demo UI journeys on an iPhone simulator only. Thirteen of them are iPhone-only and fail
+on an iPad. Six are written for the iPhone's stack: they tap Back or wait for a pushed screen's title
+(`testBrowseReadRefreshAndReturn`,
 `testDisconnectFromNestedFolderClearsStackAndReconnectsFromHome`,
 `testHeadingOutlineAndLinkedDocumentHeadingInReader`, `testLargeFolderKeepsScrollPositionAfterOpeningFile`,
 `testLinkedFolderOpensInOneTapAndSortBySizeReordersFiles`,
@@ -140,11 +120,10 @@ Their reasons come from the step each fails at, not from investigating them one 
 that step by hand before treating an iPad failure in one of them as an app bug. The workspace
 journey, `testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad`, covers the iPad layout itself.
 
-On the same simulator the VoiceOver checks' two landing checks, `testFolderRowReaderLanding` and
-`testImageFileRowReaderLanding`, passed with and without the container change. Seven of the other
-VoiceOver journeys failed on `main` there as well, mostly unable to reach a target by traversal in
-the wider layout; with the change, five of those seven still failed and none newly did. CI runs
-VoiceOver on an iPhone.
+CI runs VoiceOver on an iPhone too. On an iPad simulator the two landing checks,
+`testFolderRowReaderLanding` and `testImageFileRowReaderLanding`, passed, but on 18 November 2026 at
+least five other VoiceOver journeys failed there on `main`, mostly unable to reach a target by
+traversal in the wider layout. Compare with `main` before calling such a failure a regression.
 
 ## Verifying search scheduling
 
@@ -154,59 +133,4 @@ When changing scheduling, run the affected suites in Debug and Release.
 swift test -c release --filter 'FolderSearchTests|FileContentSearchTests|OfflineFileTests'
 ```
 
-Run just this investigation's suites on a supported Mac with:
-
-```sh
-scripts/test-openssh.sh swift test --filter 'FolderSearchTests|SFTPIntegrationTests'
-```
-
 The loopback relay stalls encrypted replies while OpenSSH continues working. Check cellular or Tailscale interruption, backgrounding and post-recovery navigation separately on an iPhone.
-
-<a id="october-3-baseline"></a>
-## Historical baseline: October 3
-
-The initial source snapshot was copied from clean commit
-`5522b660651412d3d42fd8b05286e95f176e8d49` on
-`codex/remote-files-preview`. Toolchain: Xcode 27.0 (27A266a), Swift 6.4;
-selected destination: iPhone 18 Pro, iOS 27.0 (24A434), UDID
-`2AD111FE-5A34-4EBF-A9E4-6302E9255002`.
-
-Baseline evidence is retained locally under
-`/private/tmp/remotefiles-baseline-acceptance-5522b660` with source at
-`/private/tmp/remotefiles-baseline-5522b660.DnSr5B`. These are local run paths,
-not portable dependencies or committed test results.
-
-| Baseline lane | Passed | Failed | Skipped | Interpretation |
-|---|---:|---:|---:|---|
-| macOS without SSH fixture | 40 | 1 | 6 | Persistence write failed; real SSH was deliberately absent |
-| macOS with loopback SSH | 40 | 7 | 0 | Persistence plus all six SSH methods failed during fixture metadata creation, before authentication |
-| Signed Simulator initial attempt | 0 | — | — | Products compiled/signed; no method results during 10 minutes; explicitly interrupted |
-| Signed Simulator bounded retry | 0 | — | — | Existing signed products; no method results during six minutes; explicitly interrupted |
-| Baseline VoiceOver | — | — | — | Not run after the bounded Simulator startup attempts stalled |
-
-The host failures exposed unconditional use of iOS complete-file protection in
-`MetadataStore` on macOS. An independent disposable write probe passed plain and
-atomic writes, while complete-file-protection writes failed with `EPERM`. This
-baseline does not establish SSH or persistence success. The compatibility fix
-and feature changes require a new aggregate run of their own exact snapshot.
-
-The baseline large-image method did execute: 73,533,330 input bytes became
-1600 × 800 pixels / 5,120,000 decoded bytes. This measures the decoded thumbnail
-allocation, not peak process RSS. XCTest snapshot latency does not establish a
-sub-200 ms cached first display.
-
-## Remaining user/device participation
-
-| Check | Minimum participation |
-|---|---|
-| Repeat automated lanes | None once the Mac's checkout, Xcode and simulator are available |
-| Physical build and Keychain/network lifecycle regression | Connect and unlock the iPhone; keep it available for the device run |
-| Local Network denial and Settings recovery | Grant authorization for the controlled permission exercise and perform requested device Settings changes |
-| Changed-server refresh/background recovery | Authorize a disposable server fixture; keep the device connected/unlocked; real-server mutation remains separate authorization |
-| Touch selection/copy and original Save to Files | Perform text-selection gestures; choose a Files destination and reopen/compare the exported file |
-| VoiceOver continuous reading, focus return and rotor | Enable VoiceOver and perform the documented touch/rotor gestures on the current build |
-| Braille reading/navigation | Pair a Braille display and exercise navigation/readback |
-| Physical cached-first-display timing | Make the iPhone available for an instrumented Release measurement; no snapshot-timing proxy |
-
-Keep device tests distinct from simulator results. No unavailable physical test
-is counted as passed.
