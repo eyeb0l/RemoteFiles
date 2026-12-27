@@ -75,8 +75,8 @@ The reader parses a document once. The rendered parts, the headings list, the te
 the links it confirms before opening and the choice between the native and rich renderers all come
 from that parse, and a document refused after parsing is not parsed again to show why. Leaving the
 reader stops preparation between its steps; the parse itself runs to its end. Within the limits the
-costliest documents take about 3 to 4 seconds and up to 300 MiB to prepare on a Mac, and one refused
-only after parsing up to about 5 seconds and 460 MiB; ordinary documents take a fraction of that.
+costliest documents measured take about 2 seconds and up to 145 MiB to prepare on a Mac, and one
+refused only after parsing about 3 seconds and 325 MiB; ordinary documents take a fraction of that.
 See [Markdown preparation](READER_PERFORMANCE.md#markdown-preparation-one-parse-14-november-2026).
 
 ## Offline rendering and limits
