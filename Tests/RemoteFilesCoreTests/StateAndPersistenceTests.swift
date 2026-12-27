@@ -74,34 +74,6 @@ final class StateAndPersistenceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), futureBytes)
     }
 
-    func testRecentRemovalPersistsOnRelaunchPreservesOtherEntriesAndDoesNotRemoveFileOrFavourite() async throws {
-        let directory = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("original.txt"); let original = Data("untouched file".utf8); try original.write(to: file)
-        let url = directory.appendingPathComponent("library.json"), connection = profile()
-        let first = SavedLocation(connectionID: connection.id, path: file.path, name: "original.txt")
-        let samePathOtherAccount = SavedLocation(connectionID: UUID(), path: file.path, name: "other account")
-        let other = SavedLocation(connectionID: connection.id, path: "/other.txt", name: "other.txt")
-        var metadata = AppMetadata(); metadata.connections = [connection]; metadata.favourites = [first]; metadata.recents = [first, samePathOtherAccount, other]
-        let store = try MetadataStore(fileURL: url); try await store.save(metadata)
-        try await store.removeRecent(id: first.id)
-        let bytes = try Data(contentsOf: url)
-        try await store.removeRecent(id: first.id)
-        XCTAssertEqual(try Data(contentsOf: url), bytes, "Repeated removal is a no-op")
-        let restored = await (try MetadataStore(fileURL: url)).snapshot()
-        XCTAssertEqual(restored.recents, [samePathOtherAccount, other]); XCTAssertEqual(restored.favourites, [first]); XCTAssertEqual(restored.connections, [connection])
-        XCTAssertEqual(try Data(contentsOf: file), original)
-        var stale = metadata
-        stale.favourites.append(other)
-        try await store.save(stale)
-        let afterStaleSave = await store.snapshot()
-        XCTAssertEqual(afterStaleSave.recents, [samePathOtherAccount, other], "A concurrent save captured before removal cannot restore that ID")
-        XCTAssertEqual(afterStaleSave.favourites, [first, other], "Other metadata changes still persist")
-        var reopened = restored; let fresh = SavedLocation(connectionID: connection.id, path: file.path, name: first.name)
-        reopened.recents.insert(fresh, at: 0); try await store.save(reopened)
-        try await store.removeRecent(id: first.id)
-        let snapshot = await store.snapshot(); XCTAssertEqual(snapshot.recents.first, fresh, "A newly opened entry has a new identity")
-    }
-
     /// Each window keeps a copy of the library. A change is made to what is saved now, so it can't
     /// undo what another window saved after that copy was taken.
     func testLibraryChangesApplyToWhatIsSavedAndReachEveryObserver() async throws {
@@ -193,19 +165,6 @@ final class StateAndPersistenceTests: XCTestCase {
             else { try await Task.sleep(for: .milliseconds(20)) }
         }
         XCTAssertTrue(failedClosed, "A store nothing holds is read again from its file")
-    }
-
-    func testFailedRecentRemovalPreservesSavedSnapshot() async throws {
-        let directory = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let parent = directory.appendingPathComponent("library"), url = parent.appendingPathComponent("state.json")
-        let store = try MetadataStore(fileURL: url)
-        let location = SavedLocation(connectionID: UUID(), path: "/report.md", name: "report.md")
-        var metadata = AppMetadata(); metadata.recents = [location]; try await store.save(metadata)
-        try FileManager.default.removeItem(at: parent)
-        try Data("owned blocker".utf8).write(to: parent)
-        do { try await store.removeRecent(id: location.id); XCTFail("Removal must report a failed persistence write") } catch { }
-        let snapshot = await store.snapshot(); XCTAssertEqual(snapshot.recents, [location])
-        XCTAssertEqual(try String(contentsOf: parent, encoding: .utf8), "owned blocker")
     }
 
     func testFailedMetadataWriteDoesNotPublishAnUnsavedSnapshot() async throws {

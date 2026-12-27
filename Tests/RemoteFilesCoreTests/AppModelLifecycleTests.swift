@@ -1144,17 +1144,18 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         defer { try? FileManager.default.removeItem(at: directory) }
         let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
         let id = UUID(), recent = SavedLocation(connectionID: UUID(), path: "/report.md", name: "report.md")
-        model.metadata.recents = [recent]; model.metadata.favourites = [recent]; await model.persist()
+        let otherAccount = SavedLocation(connectionID: UUID(), path: recent.path, name: recent.name)
+        model.metadata.recents = [recent, otherAccount]; model.metadata.favourites = [recent]; await model.persist()
         model.cache(Data("cached report".utf8), id: id, path: recent.path)
         await model.removeRecent(recent); await model.removeRecent(recent)
-        XCTAssertTrue(model.metadata.recents.isEmpty); XCTAssertEqual(model.metadata.favourites, [recent])
+        XCTAssertEqual(model.metadata.recents, [otherAccount]); XCTAssertEqual(model.metadata.favourites, [recent])
         XCTAssertNotNil(model.cachedDocument(id, path: recent.path))
         let disconnects = await service.disconnects; XCTAssertEqual(disconnects, 0)
         let relaunched = try AppModel(directory: directory, fileService: service); await relaunched.load()
-        XCTAssertTrue(relaunched.metadata.recents.isEmpty); XCTAssertEqual(relaunched.metadata.favourites, [recent])
+        XCTAssertEqual(relaunched.metadata.recents, [otherAccount]); XCTAssertEqual(relaunched.metadata.favourites, [recent])
         // The two models share a store while both live, so what reached the file is read separately.
         let onDisk = await (try MetadataStore(fileURL: directory.appendingPathComponent("library-v1.json"))).snapshot()
-        XCTAssertTrue(onDisk.recents.isEmpty); XCTAssertEqual(onDisk.favourites, [recent])
+        XCTAssertEqual(onDisk.recents, [otherAccount]); XCTAssertEqual(onDisk.favourites, [recent])
     }
     func testOfflineChangesReachOtherWindowsAndDemoObserversStaySeparate() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
