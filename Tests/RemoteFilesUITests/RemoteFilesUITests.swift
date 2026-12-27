@@ -1121,30 +1121,39 @@ final class RemoteFilesUITests: XCTestCase {
         waitUntilHittable(bar.buttons["Folder actions"])
     }
 
+    /// Searches the folder on screen in its saved index, which Contents uses when there is one.
+    private func searchSavedContents(_ query: String, in app: XCUIApplication) {
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 10)); field.tap(); field.typeText(query)
+        let contents = app.buttons["Contents"]
+        XCTAssertTrue(contents.waitForExistence(timeout: 5)); contents.tap()
+        XCTAssertTrue(app.buttons["Saved"].waitForSelection(timeout: 10), app.debugDescription)
+        field.typeText("\n")
+    }
+
+    private func closeSavedSearch(in app: XCUIApplication, folder: String) {
+        if app.otherElements["workspace-folder"].firstMatch.exists { clearWorkspaceSearch(in: app, folder: folder); return }
+        let close = app.navigationBars[folder].buttons.matching(
+            NSPredicate(format: "label IN %@", ["Close", "Cancel"])).firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5)); close.tap()
+    }
+
     /// A compact reader navigates back. A workspace keeps the folder and
-    /// reader side by side, with the same result selected in Contents.
+    /// reader side by side, with the same results in Contents.
     private func closeRestoredSavedSearch(in app: XCUIApplication, folder: String, query: String,
                                           filename: String, location: String) {
         let result = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", filename + ",")).firstMatch
-        let workspace = app.otherElements["workspace-reader"].firstMatch.exists
-        if workspace {
+        if app.otherElements["workspace-reader"].firstMatch.exists {
             revealWorkspaceColumn(containing: result, in: app)
         } else {
             let back = app.navigationBars.buttons[folder]
             XCTAssertTrue(back.waitForExistence(timeout: 5)); back.tap()
         }
-        XCTAssertTrue(result.waitForSelection(timeout: 10), app.debugDescription)
+        XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(result.label.contains(location), result.label)
         XCTAssertEqual(app.searchFields.firstMatch.value as? String, query)
         XCTAssertTrue(app.buttons["Saved"].isSelected)
-        if workspace {
-            attachScreenshot("Saved result selected beside its reader")
-            clearWorkspaceSearch(in: app, folder: folder)
-            return
-        }
-        let close = app.navigationBars[folder].buttons.matching(
-            NSPredicate(format: "label IN %@", ["Close", "Cancel"])).firstMatch
-        XCTAssertTrue(close.waitForExistence(timeout: 5)); close.tap()
+        closeSavedSearch(in: app, folder: folder)
     }
 
     // Each journey creates and reopens its own snapshot. Keep the native Files picker
@@ -1165,8 +1174,7 @@ final class RemoteFilesUITests: XCTestCase {
         let build = app.buttons["Build Index"]
         let rebuild = app.buttons["Rebuild Index"]
         let delete = app.buttons["Delete Index"]
-        let search = app.searchFields.matching(NSPredicate(format: "placeholderValue == %@", "Search saved contents")).firstMatch
-        let result = app.buttons["saved-search-result-/Projects/Reports/2026/Quarterly review.md"]
+        let result = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Quarterly review.md,")).firstMatch
 
         func openIndex() {
             let actions = app.buttons["Folder actions"]
@@ -1178,29 +1186,17 @@ final class RemoteFilesUITests: XCTestCase {
         }
         func reveal(_ element: XCUIElement, down: Bool = true) {
             for _ in 0..<16 {
-                let bottom = search.exists && search.frame.minY > indexList.frame.midY
-                    ? min(indexList.frame.maxY, search.frame.minY - 12) : indexList.frame.maxY
                 if element.exists, element.isHittable,
-                   element.frame.minY >= indexList.frame.minY, element.frame.maxY <= bottom { return }
+                   element.frame.minY >= indexList.frame.minY, element.frame.maxY <= indexList.frame.maxY { return }
                 let start = indexList.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.7 : 0.3))
                 let end = indexList.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.3 : 0.7))
                 start.press(forDuration: 0.05, thenDragTo: end)
             }
-            XCTFail("Could not reveal saved-index control or result.\n" + app.debugDescription)
+            XCTFail("Could not reveal saved-index control.\n" + app.debugDescription)
         }
         func closeIndex() {
-            // iOS hides the sheet navigation bar while its search presentation is active.
-            let closeSearch = app.buttons["close"]
-            if closeSearch.exists { closeSearch.tap() }
             let done = app.navigationBars["Saved Search Index"].buttons["Done"]
             XCTAssertTrue(done.waitForExistence(timeout: 5)); done.tap()
-        }
-        func querySavedContents() {
-            XCTAssertTrue(search.waitForExistence(timeout: 5), app.debugDescription)
-            search.tap(); search.typeText("distance disappear\n")
-            reveal(result)
-            XCTAssertTrue(result.label.contains("Line 13"), result.label)
-            XCTAssertTrue(result.label.contains("Good tools make the distance disappear."), result.label)
         }
 
         openIndex()
@@ -1214,29 +1210,20 @@ final class RemoteFilesUITests: XCTestCase {
         reveal(date, down: false)
         let savedDate = date.label
         XCTAssertTrue(savedDate.hasSuffix("5 files"), savedDate)
-        querySavedContents()
-        attachScreenshot("Persistent search index with saved source matches")
         closeIndex()
 
         app.terminate(); app.launch()
         openReports()
-        if !exportOriginal {
-            let field = app.searchFields.firstMatch
-            XCTAssertTrue(field.waitForExistence(timeout: 10))
-            field.tap(); field.typeText("distance disappear")
-            app.buttons["Contents"].tap()
-            XCTAssertTrue(app.buttons["Saved"].waitForSelection(timeout: 10), app.debugDescription)
-            XCTAssertTrue(app.staticTexts["Checked 5 files."].waitForExistence(timeout: 10), app.debugDescription)
-            if app.otherElements["workspace-folder"].firstMatch.exists {
-                clearWorkspaceSearch(in: app, folder: "Reports")
-            } else {
-                app.buttons["Cancel"].tap()
-            }
-        }
         openIndex()
         XCTAssertTrue(date.waitForExistence(timeout: 10))
         XCTAssertEqual(date.label, savedDate, "Relaunching loads the saved snapshot without rebuilding it")
-        querySavedContents()
+        closeIndex()
+        searchSavedContents("distance disappear", in: app)
+        XCTAssertTrue(app.staticTexts["Checked 5 files."].waitForExistence(timeout: 10), app.debugDescription)
+        revealFolderRow(result, in: app)
+        XCTAssertTrue(result.label.contains("Line 13"), result.label)
+        XCTAssertTrue(result.label.contains("Good tools make the distance disappear."), result.label)
+        attachScreenshot("Folder contents searched in its saved index")
         result.tap()
         XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 15))
         if exportOriginal {
@@ -1268,10 +1255,8 @@ final class RemoteFilesUITests: XCTestCase {
         attachScreenshot("Updated search index keeping unchanged files")
         reveal(date, down: false)
         XCTAssertTrue(date.label.hasSuffix("5 files"), date.label)
-        querySavedContents()
-        reveal(delete, down: false); delete.tap()
+        reveal(delete); delete.tap()
         XCTAssertTrue(build.waitForExistence(timeout: 5))
-        XCTAssertFalse(result.exists, "Deleting the index clears its extracted matches")
         closeIndex()
         openIndex()
         reveal(build)
@@ -1495,18 +1480,15 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Saved Search Index"].waitForExistence(timeout: 10))
         let list = app.collectionViews["saved-search-index-list"]
         XCTAssertTrue(list.waitForExistence(timeout: 5))
-        let search = app.searchFields.matching(NSPredicate(format: "placeholderValue == %@", "Search saved contents")).firstMatch
         func reveal(_ element: XCUIElement, down: Bool = true) {
             for _ in 0..<16 {
-                let bottom = search.exists && search.frame.minY > list.frame.midY
-                    ? min(list.frame.maxY, search.frame.minY - 12) : list.frame.maxY
                 if element.exists, element.isHittable,
-                   element.frame.minY >= list.frame.minY, element.frame.maxY <= bottom { return }
+                   element.frame.minY >= list.frame.minY, element.frame.maxY <= list.frame.maxY { return }
                 let start = list.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.7 : 0.3))
                 let end = list.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.3 : 0.7))
                 start.press(forDuration: 0.05, thenDragTo: end)
             }
-            XCTFail("Could not reveal PDF/OCR index control or result.\n" + app.debugDescription)
+            XCTFail("Could not reveal PDF/OCR index control.\n" + app.debugDescription)
         }
         let date = app.staticTexts["saved-search-index-date"]
         let delete = app.buttons["Delete Index"]
@@ -1533,20 +1515,24 @@ final class RemoteFilesUITests: XCTestCase {
         reveal(build); build.tap()
         XCTAssertTrue(app.buttons["Rebuild Index"].waitForExistence(timeout: 45), "The OCR index must finish within its bounded search")
         reveal(date, down: false)
+        XCTAssertTrue(date.waitForExistence(timeout: 5) && date.label.hasSuffix("3 files"), app.debugDescription)
+        let done = app.navigationBars["Saved Search Index"].buttons["Done"]
+        done.tap()
+        func result(_ filename: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", filename + ",")).firstMatch
+        }
         func checkSavedMatches() {
-            XCTAssertTrue(date.waitForExistence(timeout: 5) && date.label.hasSuffix("3 files"), app.debugDescription)
-            XCTAssertTrue(search.waitForExistence(timeout: 5)); search.tap(); search.typeText("INVOICE\n")
-            for (filename, location) in expected.reversed() {
-                let result = app.buttons["saved-search-result-/Projects/Search samples/" + filename]
-                reveal(result)
-                XCTAssertTrue(result.label.contains(location), result.label)
-                XCTAssertTrue(result.label.localizedCaseInsensitiveContains("SEARCHABLE INVOICE"), result.label)
+            searchSavedContents("INVOICE", in: app)
+            for (filename, location) in expected {
+                let row = result(filename)
+                XCTAssertTrue(row.waitForExistence(timeout: 10), "Missing saved result: \(filename).\n" + app.debugDescription)
+                XCTAssertTrue(row.label.contains(location), row.label)
+                XCTAssertTrue(row.label.localizedCaseInsensitiveContains("SEARCHABLE INVOICE"), row.label)
             }
         }
         checkSavedMatches()
         attachScreenshot("Saved PDF and OCR search results")
-        let pdfResult = app.buttons["saved-search-result-/Projects/Search samples/Text sample.pdf"]
-        reveal(pdfResult); pdfResult.tap()
+        revealFolderRow(result("Text sample.pdf"), in: app).tap()
         let indicator = app.staticTexts["PDF page indicator"]
         XCTAssertTrue(indicator.waitForExistence(timeout: 15), "A saved PDF result opens its current remote preview")
         let onMatchPage = expectation(for: NSPredicate(format: "label == %@", "Page 2 of 2"), evaluatedWith: indicator)
@@ -1555,23 +1541,17 @@ final class RemoteFilesUITests: XCTestCase {
                                  filename: "Text sample.pdf", location: "Page 2")
         let actions = app.buttons["Folder actions"]
         waitUntilHittable(actions)
-        // Prove all three matches survive a fresh process, independent of the
-        // in-memory snapshot that restored the query on Back.
+        // Prove all three matches survive a fresh process.
         app.terminate(); app.launch()
         openSearchSamples(in: app)
+        checkSavedMatches()
+        closeSavedSearch(in: app, folder: "Search samples")
         waitUntilHittable(actions); actions.tap()
         XCTAssertTrue(saved.waitForExistence(timeout: 5)); saved.tap()
-        XCTAssertTrue(list.waitForExistence(timeout: 5))
-        checkSavedMatches()
-        reveal(delete, down: false); delete.tap()
+        XCTAssertTrue(date.waitForExistence(timeout: 10))
+        reveal(delete); delete.tap()
         XCTAssertTrue(build.waitForExistence(timeout: 5))
-        for (filename, _) in expected {
-            XCTAssertFalse(app.buttons["saved-search-result-/Projects/Search samples/" + filename].exists)
-        }
-        let close = app.buttons["close"]
-        if close.exists { close.tap() }
-        let done = app.navigationBars["Saved Search Index"].buttons["Done"]
-        XCTAssertTrue(done.waitForExistence(timeout: 5)); done.tap()
+        done.tap()
     }
 
     func testSourceSyntaxHighlightingAndMarkdownSource() throws {

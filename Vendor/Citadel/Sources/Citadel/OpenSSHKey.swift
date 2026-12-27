@@ -1,5 +1,4 @@
 import CCryptoBoringSSL
-import BigInt
 import Foundation
 import NIO
 import Crypto
@@ -22,35 +21,6 @@ protocol OpenSSHPrivateKey: ByteBufferConvertible {
     associatedtype PublicKey: ByteBufferConvertible
 }
 
-extension Insecure.RSA.PrivateKey: ByteBufferConvertible {
-    static func read(consuming buffer: inout ByteBuffer) throws -> Self {
-        guard
-            let nBytesLength = buffer.readInteger(as: UInt32.self),
-            let nBytes = buffer.readBytes(length: Int(nBytesLength)),
-            let eBytesLength = buffer.readInteger(as: UInt32.self),
-            let eBytes = buffer.readBytes(length: Int(eBytesLength)),
-            // RemoteFiles: slices, which copy nothing out of the private section.
-            let d = buffer.readSSHBuffer(),
-            buffer.readSSHBuffer() != nil, // iqmp
-            buffer.readSSHBuffer() != nil, // p
-            buffer.readSSHBuffer() != nil // q
-        else {
-            throw InvalidOpenSSHKey.invalidLayout
-        }
-        
-        let privateExponent = d.withUnsafeReadableBytes {
-            CCryptoBoringSSL_BN_bin2bn($0.bindMemory(to: UInt8.self).baseAddress, $0.count, nil)!
-        }
-        let publicExponent = CCryptoBoringSSL_BN_bin2bn(eBytes, eBytes.count, nil)!
-        let modulus = CCryptoBoringSSL_BN_bin2bn(nBytes, nBytes.count, nil)!
-
-        return self.init(privateExponent: privateExponent, publicExponent: publicExponent, modulus: modulus)
-    }
-    
-    func write(to buffer: inout ByteBuffer) -> Int {
-        0
-    }
-}
 
 extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
     static func read(consuming buffer: inout ByteBuffer) throws -> Self {

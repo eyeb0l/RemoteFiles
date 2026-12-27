@@ -33,7 +33,7 @@ The local patch adds `SSHClientSettings.onChannelCreated` to the existing event-
 initializer and makes the handshake promise fail on `channelInactive`. RemoteFiles uses
 the normal connection API, retains the socket from creation, and closes it for cancellation,
 timeouts, trust failure, disconnect, or backgrounding. No cipher, KDF, cryptography, or SSH
-algorithm defaults were changed. Deprecated algorithm collections are never enabled.
+algorithm defaults were changed. Citadel's deprecated algorithms are no longer vendored.
 The unused upstream example/test targets and example-only ColorizeSwift dependency were
 removed from the vendored package manifest.
 

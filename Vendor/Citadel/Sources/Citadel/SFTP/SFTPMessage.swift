@@ -13,14 +13,6 @@ public struct SFTPPathComponent: Sendable {
     }
 }
 
-public struct SFTPFileListing: Sendable {
-    public let path: [SFTPPathComponent]
-    
-    public init(path: [SFTPPathComponent]) {
-        self.path = path
-    }
-}
-
 enum SFTPRequest: CustomDebugStringConvertible, Sendable {
     case openFile(SFTPMessage.OpenFile)
     case closeFile(SFTPMessage.CloseFile)

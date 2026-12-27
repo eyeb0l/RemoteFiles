@@ -82,7 +82,7 @@ public actor SearchIndexStore {
     static let maximumIndexes = 8
     static let maximumDiskBytes = 128 * 1_024 * 1_024
     private let directory: URL
-    private struct Build { let generation: UUID; let connectionID: UUID; let automatic: Bool; let startedAt: Date }
+    private struct Build { let generation: UUID; let connectionID: UUID; let automatic: Bool }
     private var builds: [String: Build] = [:]
     private var observers: [UUID: (key: String, continuation: AsyncStream<Void>.Continuation)] = [:]
 
@@ -103,20 +103,11 @@ public actor SearchIndexStore {
         for observer in observers.values where observer.key == key { observer.continuation.yield(()) }
     }
 
-    /// How long a manual build's reservation holds automatic updates off if it was never ended.
-    /// A build ends its reservation by saving, failing or being cancelled; this covers one that couldn't.
-    static let manualBuildAllowance: TimeInterval = 10 * 60
-    private struct Stamp: Codable, Equatable {
+    private struct Stamp: Equatable {
         let size: Int
         let modified: Date
         let inode: UInt64
     }
-    private struct Metadata: Codable, Equatable {
-        let connectionID: UUID
-        let createdAt: Date
-        let stamp: Stamp
-    }
-    private var manifestURL: URL { directory.appendingPathComponent("index-headers-v1.json") }
     // One validated snapshot is bounded by maximumTextBytes. A replacement from another
     // store changes its inode even when size and modification time happen to coincide.
     private var cached: (key: String, stamp: Stamp, snapshot: SearchIndexSnapshot)?
@@ -150,15 +141,12 @@ public actor SearchIndexStore {
     /// actor observe the reservation; a newer build or deletion invalidates the older token.
     /// An automatic update never replaces a build someone asked for, in this window or another:
     /// it is refused as superseded, and runs when the folder is next opened if it is still due.
-    public func beginBuild(profile: ConnectionProfile, root: String, automatic: Bool = false, now: Date = Date()) throws -> UUID {
+    public func beginBuild(profile: ConnectionProfile, root: String, automatic: Bool = false) throws -> UUID {
         try Task.checkCancellation()
         guard Self.validPath(root) else { throw SearchIndexError.invalidSnapshot }
         let key = try Self.key(profile: profile, root: root), generation = UUID()
-        if automatic, let current = builds[key], !current.automatic {
-            let age = now.timeIntervalSince(current.startedAt)
-            if age >= 0, age < Self.manualBuildAllowance { throw SearchIndexError.superseded }
-        }
-        builds[key] = Build(generation: generation, connectionID: profile.id, automatic: automatic, startedAt: now)
+        if automatic, let current = builds[key], !current.automatic { throw SearchIndexError.superseded }
+        builds[key] = Build(generation: generation, connectionID: profile.id, automatic: automatic)
         return generation
     }
 
@@ -191,6 +179,7 @@ public actor SearchIndexStore {
         try Task.checkCancellation()
         try prepareDirectory()
         removeAbandonedWrites()
+        try removeUnreachableIndexes(of: profile)
         let destination = directory.appendingPathComponent(key + ".json")
         let temporary = directory.appendingPathComponent(Self.pendingPrefix + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -211,10 +200,7 @@ public actor SearchIndexStore {
             try Task.checkCancellation()
             try FileManager.default.removeItem(at: oldest.url)
             total -= oldest.size
-            let evicted = oldest.url.deletingPathExtension().lastPathComponent
-            forget(evicted)
-            changed(evicted)
-            try forgetAutomatic { $0.key == evicted }
+            try forget(oldest.key)
         }
         try Task.checkCancellation()
         guard Darwin.rename(temporary.path, destination.path) == 0 else {
@@ -222,10 +208,19 @@ public actor SearchIndexStore {
         }
         builds.removeValue(forKey: key)
         invalidate(key)
-        if let stamp = try? Self.stamp(of: destination) {
-            remember(Metadata(connectionID: profile.id, createdAt: snapshot.createdAt, stamp: stamp), key: key)
-        }
         changed(key)
+    }
+
+    /// The key once covered whatever fields a connection had, so a version that added one left the indexes saved
+    /// before it under names nothing looks for, holding their text until the connection was removed.
+    private func removeUnreachableIndexes(of profile: ConnectionProfile) throws {
+        for file in try storedFiles() {
+            try Task.checkCancellation()
+            guard let header = try? readHeader(file.url), header.connectionID == profile.id,
+                  try Self.key(profile: profile, root: header.root) != file.key else { continue }
+            try FileManager.default.removeItem(at: file.url)
+            try forget(file.key)
+        }
     }
 
     private static let pendingPrefix = ".pending-"
@@ -248,72 +243,20 @@ public actor SearchIndexStore {
         return Stamp(size: size.intValue, modified: modified, inode: inode.uint64Value)
     }
 
-    /// A disposable accelerator. A failed write after an atomic replacement cannot undo that
-    /// replacement. Missing, damaged or stale entries are rebuilt from the payload on demand.
-    private func manifest() -> [String: Metadata] {
-        guard let stamp = try? Self.stamp(of: manifestURL), stamp.size <= 65_536,
-              let bytes = try? Data(contentsOf: manifestURL),
-              let entries = try? JSONDecoder().decode([String: Metadata].self, from: bytes),
-              entries.count <= Self.maximumIndexes,
-              entries.keys.allSatisfy({ $0.utf8.count == 64 && $0.allSatisfy(\.isHexDigit) }) else { return [:] }
-        return entries
-    }
-
-    private func writeManifest(_ entries: [String: Metadata]) throws {
-        var file = manifestURL
-        if entries.isEmpty {
-            try FileManager.default.removeItem(at: file)
-            return
-        }
-        let bytes = try JSONEncoder().encode(entries)
-        #if os(iOS)
-        try bytes.write(to: file, options: [.atomic, .completeFileProtection])
-        #else
-        try bytes.write(to: file, options: .atomic)
-        #endif
-        try OfflineFileStore.protectFile(file)
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try file.setResourceValues(values)
-    }
-
-    private func remember(_ metadata: Metadata, key: String) {
-        var entries = manifest()
-        if entries.count >= Self.maximumIndexes, entries[key] == nil {
-            entries = entries.filter { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.key + ".json").path) }
-        }
-        entries[key] = metadata
-        try? writeManifest(entries)
-    }
-
-    private func forget(_ key: String) {
+    /// What goes with an index that has been deleted.
+    private func forget(_ key: String) throws {
         invalidate(key)
-        var entries = manifest()
-        if entries.removeValue(forKey: key) != nil { try? writeManifest(entries) }
+        changed(key)
+        try forgetAutomatic { $0.key == key }
     }
 
-    private func metadata(for file: URL, key: String, known: Metadata?, root: String? = nil) throws -> Metadata {
-        let stamp = try Self.stamp(of: file)
-        if let known, known.stamp == stamp { return known }
-        let header = try readHeader(file)
-        guard header.version == 1, header.key == key, root.map({ header.root.utf8.elementsEqual($0.utf8) }) ?? true else {
-            throw SearchIndexError.damaged
-        }
-        return Metadata(connectionID: header.connectionID, createdAt: header.createdAt, stamp: stamp)
-    }
-
-    /// Whether the index for this folder is set to update automatically and is old enough to. Reads
-    /// only when it was made, and only the first time: opening a folder mustn't decode megabytes of
-    /// saved text to learn that nothing is due.
+    /// Whether the index for this folder is set to update automatically and is old enough to.
     public func isDueForAutomaticUpdate(profile: ConnectionProfile, root: String, now: Date = Date(),
                                         interval: TimeInterval = SearchIndexSnapshot.automaticUpdateInterval) throws -> Bool {
         guard try updatesAutomatically(profile: profile, root: root) else { return false }
         let key = try Self.key(profile: profile, root: root)
-        let file = directory.appendingPathComponent(key + ".json")
-        let known = manifest()[key]
-        let header = try metadata(for: file, key: key, known: known, root: root)
-        guard header.connectionID == profile.id else { throw SearchIndexError.damaged }
-        if header != known { remember(header, key: key) }
+        let header = try readHeader(directory.appendingPathComponent(key + ".json"))
+        guard header.connectionID == profile.id, header.root.utf8.elementsEqual(root.utf8) else { throw SearchIndexError.damaged }
         return SearchIndexSnapshot.isDueForAutomaticUpdate(createdAt: header.createdAt, at: now, interval: interval)
     }
 
@@ -339,8 +282,6 @@ public actor SearchIndexStore {
         catch is CancellationError { throw CancellationError() }
         catch { throw SearchIndexError.damaged }
         try Task.checkCancellation()
-        let header = Metadata(connectionID: profile.id, createdAt: snapshot.createdAt, stamp: stamp)
-        if manifest()[key] != header { remember(header, key: key) }
         let cleaned: SearchIndexSnapshot?
         if compressed, envelope.redactedVersion == Self.currentRedactedVersion {
             cleaned = nil
@@ -409,9 +350,7 @@ public actor SearchIndexStore {
         guard try existingDirectory() else { changed(key); return }
         let file = directory.appendingPathComponent(key + ".json")
         if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
-        forget(key)
-        changed(key)
-        try forgetAutomatic { $0.key == key }
+        try forget(key)
     }
 
     /// Whether the saved index for this connection and folder is set to update automatically.
@@ -450,26 +389,14 @@ public actor SearchIndexStore {
         clearMemoryCache()
         guard try existingDirectory() else { return }
         removeAbandonedWrites()
-        let existing = manifest()
-        var entries = existing
-        defer { if entries != existing { try? writeManifest(entries) } }
         for file in try storedFiles() {
-            try Task.checkCancellation()
-            let key = file.url.deletingPathExtension().lastPathComponent
             // A corrupt file cannot be associated safely; remove it as unusable cached data.
-            let header: Metadata?
-            do { header = try metadata(for: file.url, key: key, known: existing[key]) }
-            catch is CancellationError { throw CancellationError() }
-            catch { header = nil }
-            if let header, header.connectionID != connectionID {
-                entries[key] = header
-            } else {
-                try FileManager.default.removeItem(at: file.url)
-                entries.removeValue(forKey: key)
-                changed(key)
-            }
+            let owner = try? readHeader(file.url).connectionID
+            try Task.checkCancellation()
+            if let owner, owner != connectionID { continue }
+            try FileManager.default.removeItem(at: file.url)
+            changed(file.key)
         }
-        entries = entries.filter { $0.value.connectionID != connectionID }
         try forgetAutomatic { $0.value == connectionID }
     }
 
@@ -507,7 +434,8 @@ public actor SearchIndexStore {
         }
     }
 
-    /// What says whose index a file is and when it was made, without its documents.
+    /// What says whose index a file is and when it was made. Its documents are skipped, not decoded, which
+    /// took 24 ms for the largest index allowed on a Mac.
     private struct Header: Decodable {
         let version: Int
         let key: String
@@ -516,10 +444,22 @@ public actor SearchIndexStore {
         let createdAt: Date
     }
 
-    private static func key(profile: ConnectionProfile, root: String) throws -> String {
-        struct Identity: Encodable { let profile: ConnectionProfile; let root: String }
+    /// Names an index's file from its connection and folder. These are the fields `ConnectionProfile` had when they
+    /// were fixed here. Adding, renaming or removing one leaves every saved index unreachable.
+    static func key(profile: ConnectionProfile, root: String) throws -> String {
+        struct Hop: Encodable { let host: String, port: Int, username: String, identityID: UUID }
+        struct Profile: Encodable {
+            let id: UUID, name: String, host: String, port: Int, username: String, identityID: UUID
+            let jumpHost: Hop?, startingDirectory: String, usesTailscale: Bool, requiresPostQuantumKeyExchange: Bool
+        }
+        struct Identity: Encodable { let profile: Profile; let root: String }
+        let fields = Profile(id: profile.id, name: profile.name, host: profile.host, port: profile.port, username: profile.username,
+                             identityID: profile.identityID,
+                             jumpHost: profile.jumpHost.map { Hop(host: $0.host, port: $0.port, username: $0.username, identityID: $0.identityID) },
+                             startingDirectory: profile.startingDirectory, usesTailscale: profile.usesTailscale,
+                             requiresPostQuantumKeyExchange: profile.requiresPostQuantumKeyExchange)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        return SHA256.hash(data: try encoder.encode(Identity(profile: profile, root: root)))
+        return SHA256.hash(data: try encoder.encode(Identity(profile: fields, root: root)))
             .map { String(format: "%02x", $0) }.joined()
     }
 
@@ -559,10 +499,15 @@ public actor SearchIndexStore {
         return true
     }
     private func prepareDirectory() throws {
-        if try existingDirectory() { /* Validate before changing protection. */ }
+        _ = try existingDirectory() // Refuses anything but a directory before its protection is changed.
         try OfflineFileStore.protectDirectory(directory)
+        // Left by earlier versions, and no longer read.
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("index-headers-v1.json"))
     }
-    private struct StoredFile { let url: URL; let size: Int; let modified: Date }
+    private struct StoredFile {
+        let url: URL, size: Int, modified: Date
+        var key: String { url.deletingPathExtension().lastPathComponent }
+    }
     private func storedFiles() throws -> [StoredFile] {
         try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" && $0.deletingPathExtension().lastPathComponent.count == 64 }
@@ -613,17 +558,18 @@ public actor SearchIndexStore {
         automaticKeys = keys
     }
     private func read(_ file: URL) throws -> (Envelope, Bool) {
+        payloadReads += 1
         let (bytes, compressed) = try readBytes(file)
         do { return (try JSONDecoder().decode(Envelope.self, from: bytes), compressed) }
         catch { throw SearchIndexError.damaged }
     }
     private func readHeader(_ file: URL) throws -> Header {
         let (bytes, _) = try readBytes(file)
-        do { return try JSONDecoder().decode(Header.self, from: bytes) }
-        catch { throw SearchIndexError.damaged }
+        guard let header = try? JSONDecoder().decode(Header.self, from: bytes), header.version == 1,
+              header.key == file.deletingPathExtension().lastPathComponent else { throw SearchIndexError.damaged }
+        return header
     }
     private func readBytes(_ file: URL) throws -> (json: Data, compressed: Bool) {
-        payloadReads += 1
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular,
               let size = attributes[.size] as? NSNumber, size.uint64Value <= UInt64(Self.maximumEncodedBytes) else {

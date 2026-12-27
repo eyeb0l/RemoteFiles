@@ -156,7 +156,7 @@ struct OfflinePinProgress: View {
         } else if let name = model.pinningName {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
-                    Text(model.cancellingPin ? "Cancelling save…" : "Saving \(name) offline…")
+                    Text(model.cancellingPin ? "Cancelling save…" : "Saving \(RemotePath.displayName(name)) offline…")
                         .font(.footnote.weight(.medium)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
                     Button { model.cancelOfflinePin() } label: {
@@ -200,7 +200,7 @@ private struct OfflineUpdateReview: View {
     @State private var failure: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(folder.name).font(.headline)
+            Text(RemotePath.displayName(folder.name)).font(.headline)
             if let estimate {
                 let size = estimate.bytes.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file) } ?? "size unknown"
                 Text("\(estimate.added) added · \(estimate.removed) removed · \(estimate.downloads) downloads (about \(size))")
@@ -259,7 +259,7 @@ struct OfflineFilesView: View {
                     Button("Remove Folder", role: .destructive) { Task { await model.removeOfflineFolder(folder) } }
                     Button("Cancel", role: .cancel) {}
                 } message: { folder in
-                    Text("This file belongs to “\(folder.name)”. Removing the folder removes all \(folder.fileIDs.count) of its saved files from this device.")
+                    Text("This file belongs to “\(RemotePath.displayName(folder.name))”. Removing the folder removes all \(folder.fileIDs.count) of its saved files from this device.")
                 }
                 .navigationTitle("Offline Files")
                 .navigationBarTitleDisplayMode(.inline)

@@ -50,7 +50,6 @@ final class SearchIndexStoreTests: XCTestCase {
     }
 
     private let magic = Data("RFIDX1\n".utf8)
-    private var manifest: URL { directory.appendingPathComponent("index-headers-v1.json") }
 
     /// Inspect the actual JSON so compression alone cannot make a redaction assertion pass.
     private func payload(_ file: URL) throws -> Data {
@@ -119,30 +118,39 @@ final class SearchIndexStoreTests: XCTestCase {
         }
     }
 
-    func testProtectedManifestAvoidsPayloadReadsAndRepairsMissingOrBrokenMetadata() async throws {
+    /// Indexes on people's devices are found by this name. If it changes, they can't be opened and their text stays behind.
+    func testAnIndexKeepsItsNameWhateverFieldsAConnectionGains() throws {
+        func id(_ last: Int) -> UUID { UUID(uuidString: "00000000-0000-0000-0000-00000000000\(last)")! }
+        var fixed = ConnectionProfile(id: id(1), name: "Home é", host: "server.example", port: 2222, username: "reader",
+                                      identityID: id(2), startingDirectory: "/srv/docs")
+        XCTAssertEqual(try SearchIndexStore.key(profile: fixed, root: "/srv/docs"), "e2dd4d8d5e6de26c6cc1c867b11c37ac989653fd14452842e1e453ece46620fd")
+        fixed.jumpHost = JumpHost(host: "hop.example", username: "jump", identityID: id(3))
+        fixed.usesTailscale = true; fixed.requiresPostQuantumKeyExchange = true
+        XCTAssertEqual(try SearchIndexStore.key(profile: fixed, root: "/srv/docs"), "fd78103ffc5fcd9e2c0945136cb5e821a93ab41f0d9da6dfd51d14688ff8c01c")
+    }
+
+    func testSavingRemovesWhatEarlierVersionsLeftUnreachable() async throws {
         let store = SearchIndexStore(directory: directory)
-        try await store.save(snapshot([document("/r/secret.txt")]), profile: profile, root: "/r")
-        try await store.setUpdatesAutomatically(true, profile: profile, root: "/r")
-        let bytes = try Data(contentsOf: manifest)
-        XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("secret"))
-        XCTAssertEqual(try manifest.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
-        XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: manifest.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
-        let fresh = SearchIndexStore(directory: directory)
-        let due = try await fresh.isDueForAutomaticUpdate(profile: profile, root: "/r")
-        XCTAssertTrue(due)
-        try await fresh.remove(connectionID: UUID())
-        let reads = await fresh.payloadReads
-        XCTAssertEqual(reads, 0)
-        try FileManager.default.removeItem(at: manifest)
-        _ = try await fresh.isDueForAutomaticUpdate(profile: profile, root: "/r")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: manifest.path))
-        try Data("invalid".utf8).write(to: manifest)
-        _ = try await fresh.isDueForAutomaticUpdate(profile: profile, root: "/r")
-        try await fresh.remove(connectionID: profile.id)
-        let repaired = await fresh.payloadReads
-        XCTAssertEqual(repaired, 2)
+        var other = profile; other.id = UUID()
+        for (owner, root) in [(profile, "/old"), (other, "/old")] {
+            try await store.save(snapshot([document("/old/a.txt")]), profile: owner, root: root)
+        }
+        // As a version that built the name from fewer fields would have left it.
+        let current = directory.appendingPathComponent(try SearchIndexStore.key(profile: profile, root: "/old") + ".json")
+        let stale = String(repeating: "a", count: 64), old = directory.appendingPathComponent(stale + ".json")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: payload(current)) as? [String: Any])
+        json["key"] = stale
+        try JSONSerialization.data(withJSONObject: json).write(to: old)
+        let manifest = directory.appendingPathComponent("index-headers-v1.json")
+        try Data("{}".utf8).write(to: manifest)
+
+        try await store.save(snapshot([document("/new/a.txt")]), profile: other, root: "/new")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.path), "Another connection's index is left to its own next save")
         XCTAssertFalse(FileManager.default.fileExists(atPath: manifest.path))
-        XCTAssertTrue(try files().isEmpty)
+        try await store.save(snapshot([document("/new/a.txt")]), profile: profile, root: "/new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: current.path))
+        XCTAssertEqual(try files().count, 4)
     }
 
     func testSingleSnapshotCacheClearsAndTracksReplacementAndDeletion() async throws {
@@ -469,8 +477,6 @@ final class SearchIndexStoreTests: XCTestCase {
         }
         try await store.save(snapshot([document("/new/file.txt")]), profile: profile, root: "/new")
         XCTAssertEqual(try files().count, SearchIndexStore.maximumIndexes)
-        let headers = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any])
-        XCTAssertEqual(Set(headers.keys), Set(try files().map { $0.deletingPathExtension().lastPathComponent }))
         let oldest = try await store.load(profile: profile, root: "/r0")
         XCTAssertNil(oldest)
         let second = try await store.load(profile: profile, root: "/r1")
@@ -547,48 +553,37 @@ final class SearchIndexStoreTests: XCTestCase {
     /// someone asked for in another, whose save would then fail as superseded.
     func testAnAutomaticUpdateNeverReplacesABuildSomeoneAskedFor() async throws {
         let store = SearchIndexStore(directory: directory)
-        let started = Date(timeIntervalSince1970: 1_000)
-        let manual = try await store.beginBuild(profile: profile, root: "/r", now: started)
+        let manual = try await store.beginBuild(profile: profile, root: "/r")
         do {
-            _ = try await store.beginBuild(profile: profile, root: "/r", automatic: true, now: started.addingTimeInterval(5))
+            _ = try await store.beginBuild(profile: profile, root: "/r", automatic: true)
             XCTFail("An automatic update replaced a manual build under way")
         } catch SearchIndexError.superseded {}
-        let otherRoot = try await store.beginBuild(profile: profile, root: "/s", automatic: true, now: started)
+        let otherRoot = try await store.beginBuild(profile: profile, root: "/s", automatic: true)
         try await store.save(snapshot([document("/s/a.txt")]), profile: profile, root: "/s", generation: otherRoot)
         try await store.save(snapshot([document("/r/manual.txt")]), profile: profile, root: "/r", generation: manual)
 
         // Once the manual build has saved, failed or been cancelled, automatic updates run again.
-        let afterSave = try await store.beginBuild(profile: profile, root: "/r", automatic: true, now: started.addingTimeInterval(6))
+        let afterSave = try await store.beginBuild(profile: profile, root: "/r", automatic: true)
         // A manual build still replaces an automatic one, as it always did.
-        let replacing = try await store.beginBuild(profile: profile, root: "/r", now: started.addingTimeInterval(7))
+        let replacing = try await store.beginBuild(profile: profile, root: "/r")
         do {
             try await store.save(snapshot([document("/r/automatic.txt")]), profile: profile, root: "/r", generation: afterSave)
             XCTFail("An automatic update outlived the manual build that replaced it")
         } catch SearchIndexError.superseded {}
         await store.endBuild(profile: profile, root: "/r", generation: afterSave)
         do {
-            _ = try await store.beginBuild(profile: profile, root: "/r", automatic: true, now: started.addingTimeInterval(8))
+            _ = try await store.beginBuild(profile: profile, root: "/r", automatic: true)
             XCTFail("Ending a replaced reservation released the one that replaced it")
         } catch SearchIndexError.superseded {}
         await store.endBuild(profile: profile, root: "/r", generation: replacing)
-        let afterEnd = try await store.beginBuild(profile: profile, root: "/r", automatic: true, now: started.addingTimeInterval(9))
+        let afterEnd = try await store.beginBuild(profile: profile, root: "/r", automatic: true)
         try await store.save(snapshot([document("/r/automatic.txt")]), profile: profile, root: "/r", generation: afterEnd)
 
-        // A reservation nothing ever ended stops holding updates off after its allowance.
-        _ = try await store.beginBuild(profile: profile, root: "/r", now: started)
-        do {
-            _ = try await store.beginBuild(profile: profile, root: "/r", automatic: true,
-                                           now: started.addingTimeInterval(SearchIndexStore.manualBuildAllowance - 1))
-            XCTFail("A manual build within its allowance was replaced")
-        } catch SearchIndexError.superseded {}
-        _ = try await store.beginBuild(profile: profile, root: "/r", automatic: true,
-                                       now: started.addingTimeInterval(SearchIndexStore.manualBuildAllowance))
         let saved = try await store.load(profile: profile, root: "/r")
         XCTAssertEqual(saved?.documents.map(\.entry.path), ["/r/automatic.txt"])
     }
 
-    /// Opening a folder asks whether its index is due. That reads when the index was made, once,
-    /// and never its text; the answer follows every save, deletion and change of the setting.
+    /// Opening a folder asks whether its index is due. The answer follows every save, deletion and change of the setting.
     func testWhetherAnIndexIsDueFollowsSavesDeletionsAndTheSetting() async throws {
         let store = SearchIndexStore(directory: directory)
         let made = Date(timeIntervalSince1970: 123), interval: TimeInterval = 900
@@ -611,7 +606,7 @@ final class SearchIndexStoreTests: XCTestCase {
         let reopenedEarly = try await due(reopened, at: interval - 1), reopenedDue = try await due(reopened, at: interval)
         XCTAssertFalse(reopenedEarly); XCTAssertTrue(reopenedDue)
 
-        // A newer index saved through one store is seen by the other, which remembered the older one.
+        // A newer index saved through one store is seen by the other.
         let later = SearchIndexSnapshot(createdAt: made.addingTimeInterval(600), documents: [document("/r/b.txt")],
                                         includeHidden: false, extraction: .init(includePDF: true, includeOCR: true), isPartial: false)
         try await reopened.save(later, profile: profile, root: "/r")
