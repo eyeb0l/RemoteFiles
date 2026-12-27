@@ -43,15 +43,18 @@ Mac it took an iPhone 18 Pro simulator from 230 processes and 2.19 GB to 129 and
 Two runs used it, with the usual methods skipped. Run [52019925822](https://github.com/eyeb0l/RemoteFiles/actions/runs/52019925822)
 passed every lane. In run [52027514775](https://github.com/eyeb0l/RemoteFiles/actions/runs/52027514775) the
 simulator-ui runner lost contact with GitHub after 57 minutes and left no log, so nobody can say whether it was
-overloaded; every other lane passed. Against the lanes that passed on 26 December without it:
+overloaded. That lane passed when run again, and every other lane passed the first time. Against the 13 core and
+12 UI jobs that passed on 26 December without it:
 
 | | Stock | Slimmed |
 |---|---|---|
-| Settle wait | 345 s to the 480 s limit | 91–121 s |
-| Mean load during simulator-core | 50–127 | 26 and 31 |
-| Mean load during simulator-ui | 51–94 | 12 |
-| simulator-core job | 33–40 min | 22 and 23 min |
-| simulator-ui job | 79–88 min | 63 min |
+| Settle wait | 300 s to the 480 s limit | 91–166 s |
+| Mean load during simulator-core | 51–140 | 26 and 31 |
+| Mean load during simulator-ui | 27–101 | 11 and 12 |
+| simulator-core job | 33–42 min, median 38 | 22 and 23 min |
+| simulator-ui job | 59–88 min, median 82 | 63 and 66 min |
+
+One stock UI job was quicker than both slimmed ones, at 59 minutes; the next quickest took 79.
 
 **When a runner still sticks.** If the load has not fallen by the end of the settle wait, the runner now makes
 the `ps` check itself, and three misses before two answers in a row fail the lane at once, with that reason. The
