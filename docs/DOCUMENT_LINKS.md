@@ -87,6 +87,3 @@ request; request IDs and session checks prevent late publication from a transpor
 that completes after cancellation.
 
 Rendered and Source remember their reading positions separately. Back restores the previous position. Reopening a cached document checks its size and modification time. Use **Refresh** to reread a file that changed within the same second. Changing the document contents invalidates a saved position. Deleting a connection removes its reading history. Demo keeps no persistent history.
-
-Physical iPhone/VoiceOver gestures, rotor and Braille acceptance remain a human
-step. Simulator structural/speech evidence must be reported separately.

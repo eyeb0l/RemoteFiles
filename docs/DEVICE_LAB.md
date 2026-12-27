@@ -125,25 +125,6 @@ without that line means the process was killed outright.
   shaping (`Tests/NetworkFaultAcceptance` on a Linux host with root); Face ID; locking a device with a passcode
   and unlocking it again; anything judged by eye or feel.
 
-## Why it exists
-
-Before it, agents wrote new device tooling in nearly every session, kept it in `/private/tmp` and lost it.
-Reading every agent thread up to 7 December 2026, the device problems ranked by how often they recurred and
-what they cost:
-
-| # | Problem | Seen | Common cause | Lab answer |
-| --- | --- | --- | --- | --- |
-| 1 | Runners, relays, sshd configs, watchers and seeders rewritten each time, then lost to `/private/tmp` or a reboot | Nearly every device session | No committed tooling; scratch locations | One committed tool with durable state and evidence |
-| 2 | Network and lifecycle checks done by hand: Airplane Mode, Wi-Fi off, lock, force quit, comparing files | Most acceptance rounds; checklists of 15–120 minutes | No server-side fault injection | Proxy faults, `app` lifecycle, server-side comparison, `transfers` suite |
-| 3 | Device locked or away; xcodebuild waits until its timeout; lock blamed for a Release build without testability | Frequent | No readiness check; build configuration not recorded | `doctor`, `wait`, Debug builds, build stamp verified on the device |
-| 4 | Local Network prompt again after each reinstall; passcode prompt for UI automation on a new bundle | At least six interventions | Uninstalls and changing bundle IDs | One lab bundle ID, never uninstalled; tailnet address needs no Local Network grant |
-| 5 | The shared Mac overloaded or out of disk; simulators wedged; reboots clearing scratch | Frequent | Shared machine, volatile scratch | Load, disk and lock checks; per-device and per-build locks naming their holder |
-| 6 | Network confusion: Little Snitch silently dropping listeners, a mesh router capping wireless paths, relayed Tailscale routes read as app slowness | Several, two wrong root causes | No visibility of the path | Fixture on the tailnet address; `doctor` names relayed routes and the firewall |
-| 7 | Tools that could not drive or see the device; stale installs passed off as new | Several | No version check | `install` verifies the stamped build; `devicectl` features for capture, settings and lifecycle |
-| 8 | Signing over SSH (`errSecInternalComponent`) and on the wrong Mac | Several | Keychain locked over SSH | `doctor` warns when run over SSH |
-| 9 | The owner's app or data overwritten by test builds | Several | Tests installed as `dev.iris.RemoteFiles` | Separate lab app; `--production` only when asked |
-| 10 | Evidence from the wrong tree or an old binary | Several | Build source not recorded | `test` refuses a build whose sources differ; `summary.json` records the source |
-
 ## Manual acceptance, automated
 
 How the [manual checklist](MANUAL_ACCEPTANCE.md) stands with the lab. "Lab" means a suite or command does it
