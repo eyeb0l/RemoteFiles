@@ -100,6 +100,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 switch error {
                 case let failure as SearchRootFailure:
                     throw Self.mapped(failure.underlying) // About this folder, not about what the server can do.
+                case is SearchRootUnreadable:
+                    // Also about this folder: the walk says what is wrong with it, and other folders keep the helper.
+                    return nil
                 case ServerFolderSearch.Failure.resourceLimit:
                     // Candidate or entry caps fall back to the SFTP walk for this search without
                     // marking the helper unavailable for smaller folders or later queries.
@@ -210,7 +213,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let scanBefore = scan()
         let opening = sftp.sendOpenFile(filePath: root, flags: .read)
         let scanAfter = scan()
-        let directory = try await opening.get()
+        let directory: SFTPFile
+        do { directory = try await opening.get() } catch {
+            switch mapped(error) {
+            case RemoteFileError.notFound, RemoteFileError.permissionDenied: throw SearchRootUnreadable()
+            default: throw error
+            }
+        }
         do {
             let mountNamespace = try await namespace.get()
             let handle = try searchRootHandle(process: process, root: root, before: await searchDescriptors(scanBefore),
@@ -2398,6 +2407,8 @@ final class PipelinedWriter: @unchecked Sendable {
 /// Keeps an operation's deadline from expiring while it is still receiving what it asked for.
 /// The search root itself failed: the error belongs to the caller, and says nothing about server search.
 private struct SearchRootFailure: Error { let underlying: Error }
+/// The folder to search is there, but this account can't open it, or it was deleted a moment ago.
+private struct SearchRootUnreadable: Error {}
 
 final class DeadlineExtension: @unchecked Sendable {
     private let lock = NSLock()
