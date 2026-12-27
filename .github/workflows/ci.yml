@@ -71,17 +71,13 @@ jobs:
             git diff --check HEAD^ HEAD
           fi
 
-  quick:
-    name: Quick / ${{ matrix.lane }}
+  macos-openssh:
+    name: Quick / macos-openssh
     needs: repository-checks
     if: needs.repository-checks.outputs.quick == 'true'
     runs-on: xcode-27
-    # Build 30, boot 11, device list 6, settle 8 and test execution 30 minutes, plus checkout, caches and evidence upload.
-    timeout-minutes: 95
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: [macos-openssh, simulator-core]
+    # Tests 30 minutes, plus checkout, caches and evidence upload.
+    timeout-minutes: 55
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       EVIDENCE: /private/tmp/remotefiles-validation
@@ -92,18 +88,67 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/validate
         with:
-          lane: ${{ matrix.lane }}
-          job-minutes: 95
+          lane: macos-openssh
+          job-minutes: 55
+
+  simulator-build:
+    name: Build / simulator
+    needs: repository-checks
+    if: >-
+      needs.repository-checks.outputs.quick == 'true' || needs.repository-checks.outputs.ui == 'true'
+      || needs.repository-checks.outputs.voiceover == 'true'
+    runs-on: xcode-27
+    # The simulator lanes test these products, so the app is compiled once per run instead of once per lane.
+    # Builds up to 30 minutes each, stopped 15 minutes before this limit, plus checkout, caches and upload.
+    timeout-minutes: 75
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      EVIDENCE: /private/tmp/remotefiles-validation
+      CI_CACHE: /private/tmp/remotefiles-ci-cache
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/validate
+        with:
+          lane: simulator-build
+          build-lanes: >-
+            ${{ needs.repository-checks.outputs.quick == 'true' && 'simulator-core' || '' }}
+            ${{ needs.repository-checks.outputs.ui == 'true' && 'simulator-ui' || '' }}
+            ${{ needs.repository-checks.outputs.voiceover == 'true' && 'voiceover' || '' }}
+          job-minutes: 75
+
+  simulator-core:
+    name: Quick / simulator-core
+    needs: [repository-checks, simulator-build]
+    if: needs.repository-checks.outputs.quick == 'true'
+    runs-on: xcode-27
+    # Boot 11, device list 6, settle 8 and test execution 30 minutes, plus checkout, download and evidence upload.
+    timeout-minutes: 75
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      EVIDENCE: /private/tmp/remotefiles-validation
+      CI_CACHE: /private/tmp/remotefiles-ci-cache
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/validate
+        with:
+          lane: simulator-core
+          job-minutes: 75
 
   simulator-ui:
-    name: Acceptance / simulator-ui
-    # Alongside the quick lanes rather than after them: waiting added their 25 minutes to every
-    # run with UI journeys. A quick failure no longer saves the UI job; the gate still fails.
-    needs: repository-checks
+    name: Acceptance / simulator-ui ${{ matrix.shard }}
+    needs: [repository-checks, simulator-build]
     if: needs.repository-checks.outputs.ui == 'true'
     runs-on: xcode-27
-    # Build 30, boot 11, device list 6, settle 8 and test execution 80 minutes, plus checkout, caches and evidence upload.
-    timeout-minutes: 145
+    # Boot 11, device list 6, settle 8 and test execution 40 minutes, plus checkout, download and evidence upload.
+    timeout-minutes: 85
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/3, 2/3, 3/3]
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       EVIDENCE: /private/tmp/remotefiles-validation
@@ -115,20 +160,16 @@ jobs:
       - uses: ./.github/actions/validate
         with:
           lane: simulator-ui
-          job-minutes: 145
+          shard: ${{ matrix.shard }}
+          job-minutes: 85
 
   voiceover:
     name: Acceptance / voiceover
-    needs: [repository-checks, quick]
-    # After successful quick lanes, or right away when a push to main skipped them on evidence.
-    if: >-
-      ${{ !cancelled() && needs.repository-checks.result == 'success'
-      && needs.repository-checks.outputs.voiceover == 'true'
-      && (needs.quick.result == 'success'
-      || (needs.quick.result == 'skipped' && needs.repository-checks.outputs.quick == 'false')) }}
+    needs: [repository-checks, simulator-build]
+    if: needs.repository-checks.outputs.voiceover == 'true'
     runs-on: xcode-27
-    # Build 30, boot 11, device list 6, settle 8 and test execution 45 minutes, plus checkout, caches and evidence upload.
-    timeout-minutes: 110
+    # Boot 11, device list 6, settle 8 and test execution 45 minutes, plus checkout, download and evidence upload.
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       EVIDENCE: /private/tmp/remotefiles-validation
@@ -140,17 +181,12 @@ jobs:
       - uses: ./.github/actions/validate
         with:
           lane: voiceover
-          job-minutes: 110
+          job-minutes: 90
 
   release-device-compile:
     name: Acceptance / release-device-compile
-    needs: [repository-checks, quick]
-    # After successful quick lanes, or right away when a push to main skipped them on evidence.
-    if: >-
-      ${{ !cancelled() && needs.repository-checks.result == 'success'
-      && needs.repository-checks.outputs.release == 'true'
-      && (needs.quick.result == 'success'
-      || (needs.quick.result == 'skipped' && needs.repository-checks.outputs.quick == 'false')) }}
+    needs: repository-checks
+    if: needs.repository-checks.outputs.release == 'true'
     runs-on: xcode-27
     timeout-minutes: 45
     env:
@@ -169,7 +205,7 @@ jobs:
   ci-gate:
     # Require this stable check, rather than conditionally skipped Mac jobs.
     name: CI gate
-    needs: [repository-checks, quick, simulator-ui, voiceover, release-device-compile]
+    needs: [repository-checks, macos-openssh, simulator-build, simulator-core, simulator-ui, voiceover, release-device-compile]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

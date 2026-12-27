@@ -555,7 +555,7 @@ class LaneSelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             metadata = {"commit": "fixture", "mode": "test", "source_tree_sha256": "fixture"}
             argv = ["test-acceptance.py", "--lane", "macos-openssh", *extra, "--output", str(Path(directory) / "evidence")]
-            with patch.object(acceptance, "execute_lanes", side_effect=lambda run, *args: calls.append((run.timeout, args[-1]))), \
+            with patch.object(acceptance, "execute_lanes", side_effect=lambda run, *args, **options: calls.append((run.timeout, args[-1]))), \
                  patch.object(acceptance, "capture", return_value="fixture toolchain"), \
                  patch.object(acceptance, "snapshot", return_value=(Path(directory), metadata)), \
                  patch.object(sys, "argv", argv), \
@@ -624,31 +624,40 @@ class WorkflowShapeTests(unittest.TestCase):
         workflow = (self.root / ".github/workflows/ci.yml").read_text()
         return workflow.split("\n  " + name + ":\n", 1)[1].split("\n\n  ", 1)[0]
 
-    def test_ui_journeys_run_in_one_job(self):
-        workflow = (self.root / ".github/workflows/ci.yml").read_text()
-        action = (self.root / ".github/actions/validate/action.yml").read_text()
+    def test_the_ui_jobs_run_every_shard_of_one_division(self):
         job = self.job("simulator-ui")
-        self.assertIn("name: Acceptance / simulator-ui\n", job)
-        self.assertIn("lane: simulator-ui", job)
+        shards = re.search(r"shard: \[(.*)\]", job)[1].split(", ")
+        self.assertEqual(shards, ["%d/%d" % (index + 1, len(shards)) for index in range(len(shards))])
+        self.assertIn("name: Acceptance / simulator-ui ${{ matrix.shard }}\n", job)
+        self.assertIn("lane: simulator-ui\n          shard: ${{ matrix.shard }}\n", job)
         self.assertNotIn("continue-on-error", job)
-        for text in (workflow, action):
-            self.assertNotIn("matrix.shard", text)
-            self.assertNotIn("ui-shard", text)
-            self.assertNotIn("UI_SHARD", text)
+        for name in ("simulator-core", "voiceover"):
+            self.assertNotIn("shard", self.job(name), "This lane runs whole")
+        action = (self.root / ".github/actions/validate/action.yml").read_text()
+        self.assertIn('lane_options+=(--shard "$SHARD")', action)
+
+    def test_simulator_jobs_test_only_the_build_from_their_own_run(self):
+        action = (self.root / ".github/actions/validate/action.yml").read_text()
+        self.assertEqual(action.count("name: simulator-products-${{ github.run_id }}\n"), 2)
+        self.assertIn('--products "$RUNNER_TEMP/products"', action)
+        self.assertIn('--build-products "$RUNNER_TEMP/products.tar.zst"', action)
+        self.assertNotIn("run-id:", action)
 
     def test_every_simulator_job_outlasts_its_own_deadlines(self):
         """Otherwise GitHub ends the job before the runner can stop the slow phase, report it and keep its log."""
         settle = inspect.signature(acceptance.settle_after_boot).parameters["limit"].default
         boot = acceptance.BOOT_COMMAND_SECONDS + acceptance.BOOT_STATUS_SECONDS + acceptance.AFTER_BOOT_INVENTORY_SECONDS
         build = acceptance.DEFAULT_COMMAND_MINUTES * 60
-        for name, lane in (("quick", "simulator-core"), ("simulator-ui", "simulator-ui"), ("voiceover", "voiceover")):
+        # These jobs test another job's build, so no build time counts against them.
+        execution = {**acceptance.EXECUTION_DEADLINE_SECONDS, "simulator-ui": acceptance.SHARD_EXECUTION_SECONDS}
+        for name in ("simulator-core", "simulator-ui", "voiceover"):
             with self.subTest(job=name):
-                needed = build + boot + settle + acceptance.EXECUTION_DEADLINE_SECONDS.get(lane, build)
+                needed = boot + settle + execution.get(name, build)
                 ceiling = int(re.search(r"timeout-minutes: (\d+)", self.job(name))[1]) * 60
                 self.assertGreater(ceiling - needed, 5 * 60, "Leave time for checkout, caches and evidence upload")
 
     def test_every_mac_job_tells_the_runner_its_real_limit(self):
-        for name in ("quick", "simulator-ui", "voiceover", "release-device-compile"):
+        for name in ("macos-openssh", "simulator-build", "simulator-core", "simulator-ui", "voiceover", "release-device-compile"):
             with self.subTest(job=name):
                 job = self.job(name)
                 self.assertEqual(re.findall(r"job-minutes: (\d+)", job), re.findall(r"timeout-minutes: (\d+)", job))
@@ -710,9 +719,135 @@ class WorkflowShapeTests(unittest.TestCase):
         action = (self.root / ".github/actions/validate/action.yml").read_text()
         key = next(line for line in action.splitlines() if line.strip().startswith("key: "))
         self.assertIn("steps.build.outputs.prefix", key)
-        self.assertIn('echo "prefix=v3-xcode-$toolchain-${{ runner.arch }}-$family-$LANE"', action)
+        self.assertIn('echo "prefix=v4-xcode-$toolchain-${{ runner.arch }}-$family-$LANE"', action)
+        restored = action.split("restore-keys: |\n", 1)[1].split("    - name:", 1)[0].splitlines()
+        self.assertEqual(len(restored), 2)
+        for line in restored:
+            self.assertTrue(line.strip().startswith("${{ steps.build.outputs.prefix }}-"), "No lane restores another's entry")
         save = action.split("- name: Save build progress", 1)[1]
         self.assertIn("github.ref == 'refs/heads/main'", save.split("uses:", 1)[0])
+
+
+class ShardTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+    LANES = (("simulator-core", "RemoteFilesTests"), ("simulator-ui", "RemoteFilesUITests"))
+
+    def inventory(self, lane):
+        return acceptance.expected_tests(self.root, "iOS", acceptance.SIMULATOR_LANES[lane][0])
+
+    def test_shards_divide_the_whole_inventory_without_overlap(self):
+        for lane, bundle in self.LANES:
+            expected = self.inventory(lane)
+            for count in (1, 2, 3, 5):
+                with self.subTest(lane=lane, count=count):
+                    shards = [acceptance.shard_selection(lane, bundle, expected, shard, count)[0] for shard in range(1, count + 1)]
+                    self.assertEqual(sorted(name for shard in shards for name in shard), sorted(expected))
+
+    def test_the_first_shard_runs_the_whole_bundle_except_the_other_shards(self):
+        """So a test the source inventory missed still runs, and fails as an unexpected result."""
+        for lane, bundle in self.LANES:
+            with self.subTest(lane=lane):
+                expected = self.inventory(lane)
+                _, first = acceptance.shard_selection(lane, bundle, expected, 1, 3)
+                others = [argument for shard in (2, 3) for argument in acceptance.shard_selection(lane, bundle, expected, shard, 3)[1]]
+                self.assertEqual(first[0], "-only-testing:" + bundle)
+                self.assertTrue(all(argument.startswith("-only-testing:" + bundle + "/") for argument in others))
+                self.assertEqual(first[1:], [argument.replace("-only-testing:", "-skip-testing:") for argument in others])
+
+    def test_a_test_without_a_recorded_duration_is_never_dropped(self):
+        expected = {"UITests/test" + str(index) for index in range(7)}
+        durations = {"simulator-ui": {"UITests/test0": 100.0, "UITests/test1": 1.0, "UITests/testRemoved": 50.0}}
+        shards = acceptance.shard_units("simulator-ui", expected, 2, durations)
+        self.assertEqual(sorted(shards[0] + shards[1]), sorted(expected))
+        self.assertEqual(acceptance.shard_units("simulator-ui", expected, 2, {})[0], sorted(expected)[::2])
+
+    def test_recorded_durations_balance_the_ui_shards(self):
+        recorded = json.loads(acceptance.DURATIONS.read_text())["simulator-ui"]
+        totals = [sum(recorded.get(unit, 0) for unit in shard)
+                  for shard in acceptance.shard_units("simulator-ui", self.inventory("simulator-ui"), 3)]
+        self.assertLess(max(totals) - min(totals), 0.15 * max(totals), "Record durations again (docs/CI.md)")
+
+    def test_a_shard_must_exist_and_have_tests(self):
+        for text in ("0/3", "4/3", "1", "1/0", "a/b", "1/3/5"):
+            with self.subTest(text=text), self.assertRaises(acceptance.argparse.ArgumentTypeError):
+                acceptance.parse_shard(text)
+        with self.assertRaises(ValueError):
+            acceptance.shard_units("simulator-ui", {"UITests/testOne"}, 2, {})
+
+
+class SharedProductsTests(unittest.TestCase):
+    METADATA = {"commit": "c0ffee", "source_tree_sha256": "abc", "branch": "ignored"}
+
+    def run_with(self, lanes, status="passed", **options):
+        class Recorder:
+            root = Path(__file__).resolve().parents[1]
+            output = Path("/tmp/unused-evidence")
+            metadata = SharedProductsTests.METADATA
+            def command(self, name, command, timeout=None):
+                self.commands.append((name, command, timeout))
+                return {"name": name, "log": "unused", "status": status}
+            def tests(self, lane, expected, allowed_skips=(), xcresult=None):
+                self.inventories.append(expected)
+        run = Recorder(); run.commands = []; run.inventories = []
+        with patch.object(acceptance, "boot_selected_simulator") as boot:
+            acceptance.execute_lanes(run, lanes, Path("packages"), Path("scratch"), Path("derived"), "sim", bool(options.get("products")), **options)
+        self.booted = boot.called
+        return run
+
+    def products(self, directory, source=METADATA):
+        products = Path(directory)
+        (products / "source.json").write_text(json.dumps(source))
+        for scheme in ("RemoteFiles", "RemoteFilesCoreCI", "RemoteFilesAccessibility"):
+            (products / (scheme + "_iphonesimulator27.0-arm64.xctestrun")).touch()
+        return products
+
+    def test_the_build_job_compiles_each_lane_and_neither_boots_nor_tests(self):
+        run = self.run_with(acceptance.STAGED_LANES, build_products=Path("products.tar.zst"))
+        self.assertEqual([name for name, _, _ in run.commands], [lane + "-build" for lane in acceptance.STAGED_LANES])
+        self.assertFalse(self.booted)
+        self.assertEqual(run.inventories, [])
+
+    def test_a_test_job_runs_its_shard_of_the_shared_build_without_building(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = self.run_with(["simulator-ui"], products=self.products(directory), shard=(2, 3))
+            (name, command, timeout), = run.commands
+            self.assertEqual(command[command.index("-xctestrun") + 1].name, "RemoteFiles_iphonesimulator27.0-arm64.xctestrun")
+        self.assertEqual(name, "simulator-ui")
+        self.assertEqual(command[0], "scripts/test-openssh.sh")
+        self.assertEqual(command[-1], "test-without-building")
+        self.assertNotIn("-project", command)
+        self.assertEqual(timeout, acceptance.SHARD_EXECUTION_SECONDS)
+        self.assertTrue(self.booted)
+        selected = {word.split("/", 1)[1] for word in command if str(word).startswith("-only-testing:")}
+        self.assertEqual(run.inventories, [selected])
+
+    def test_products_of_other_source_are_never_tested(self):
+        for source in ({**self.METADATA, "commit": "other"}, {**self.METADATA, "source_tree_sha256": "other"}, {}):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "other source"):
+                self.run_with(["simulator-core"], products=self.products(directory, source))
+
+    def test_a_missing_or_ambiguous_test_configuration_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            products = self.products(directory)
+            (products / "RemoteFilesCoreCI_iphonesimulator27.3-arm64.xctestrun").touch()
+            with self.assertRaisesRegex(RuntimeError, "found 2"):
+                acceptance.test_configuration(products, "RemoteFilesCoreCI", self.METADATA)
+            with self.assertRaisesRegex(RuntimeError, "found 0"):
+                acceptance.test_configuration(products, "Other", self.METADATA)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Lanes build on a Mac, whose tar reads and writes zstd")
+    def test_packed_products_carry_their_source_and_only_what_testing_needs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            derived, unpacked = Path(directory) / "derived", Path(directory) / "unpacked"
+            built = derived / "Build/Products"
+            for name in ("Debug-iphonesimulator/App.app", "Debug-iphonesimulator/PackageFrameworks", "Debug-iphonesimulator/Core.swiftmodule"):
+                (built / name).mkdir(parents=True)
+            (built / "RemoteFiles_iphonesimulator27.0-arm64.xctestrun").touch()
+            acceptance.pack_products(derived, Path(directory) / "products.tar.zst", self.METADATA)
+            unpacked.mkdir()
+            subprocess.run(["tar", "-xf", str(Path(directory) / "products.tar.zst"), "-C", str(unpacked)], check=True)
+            self.assertEqual(acceptance.test_configuration(unpacked, "RemoteFiles", self.METADATA).name, "RemoteFiles_iphonesimulator27.0-arm64.xctestrun")
+            self.assertEqual(sorted(path.name for path in (unpacked / "Debug-iphonesimulator").iterdir()), ["App.app", "PackageFrameworks"])
 
 
 class DedicatedCheckoutTests(unittest.TestCase):
@@ -740,7 +875,7 @@ class DedicatedCheckoutTests(unittest.TestCase):
                 if command[0] in ("xcodebuild", "swift"):
                     return "fixture toolchain"
                 return original_capture(command, cwd)
-            def build(run, *args):
+            def build(run, *args, **options):
                 self.assertEqual(run.root, repo)
                 self.assertFalse((output / "source").exists(), "CI must not recopy thousands of source files")
                 if mutate:

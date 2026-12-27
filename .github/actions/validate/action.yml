@@ -2,8 +2,14 @@ name: Validate one lane
 description: Run an inventoried lane with isolated evidence, shared build caches and bounded cleanup
 inputs:
   lane:
-    description: Lane from scripts/test-acceptance.py
+    description: Lane from scripts/test-acceptance.py, or simulator-build to build the lanes in build-lanes for other jobs
     required: true
+  build-lanes:
+    description: The simulator lanes that simulator-build compiles, separated by spaces
+    default: ''
+  shard:
+    description: The part of the lane to run, such as 1/3; the whole lane when empty
+    default: ''
   job-minutes:
     description: The job's own timeout-minutes, which an action cannot read
     required: true
@@ -19,6 +25,7 @@ runs:
       shell: bash
       env:
         LANE: ${{ inputs.lane }}
+        SHARD: ${{ inputs.shard }}
       run: |
         xcodebuild -version
         swift --version
@@ -26,12 +33,14 @@ runs:
         toolchain=$(xcodebuild -version | shasum -a 256 | cut -d ' ' -f 1)
         family=ios
         if [[ "$LANE" == macos-openssh ]]; then family=macos; fi
-        # One cache family per lane.
-        echo "prefix=v3-xcode-$toolchain-${{ runner.arch }}-$family-$LANE" >> "$GITHUB_OUTPUT"
-        echo "platform=v3-xcode-$toolchain-${{ runner.arch }}-$family" >> "$GITHUB_OUTPUT"
-        echo "legacy=v2-xcode-$toolchain-${{ runner.arch }}-$family" >> "$GITHUB_OUTPUT"
+        # One cache family per building lane. Lanes never restore each other's: they build for different
+        # platforms, and each entry grew by what it had restored until all of them outgrew the 10 GB budget.
+        echo "prefix=v4-xcode-$toolchain-${{ runner.arch }}-$family-$LANE" >> "$GITHUB_OUTPUT"
+        # Artifact names cannot contain the slash of a shard.
+        echo "evidence=$LANE${SHARD:+-${SHARD%%/*}}" >> "$GITHUB_OUTPUT"
     - name: Restore dependency and build caches
       id: cache
+      if: ${{ !contains(fromJSON('["simulator-core", "simulator-ui", "voiceover"]'), inputs.lane) }}
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ env.CI_CACHE }}
@@ -39,14 +48,24 @@ runs:
         restore-keys: |
           ${{ steps.build.outputs.prefix }}-${{ hashFiles('**/Package.resolved', '**/Package.swift') }}-
           ${{ steps.build.outputs.prefix }}-
-          ${{ steps.build.outputs.platform }}-
-          ${{ steps.build.outputs.legacy }}-
-    - name: Create disposable iOS 27 simulator
-      id: simulator
-      if: inputs.lane != 'macos-openssh' && inputs.lane != 'release-device-compile'
+    - name: Download the simulator build from this run
+      if: contains(fromJSON('["simulator-core", "simulator-ui", "voiceover"]'), inputs.lane)
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: simulator-products-${{ github.run_id }}
+        path: ${{ runner.temp }}/simulator-products
+    - name: Unpack the simulator build
+      if: contains(fromJSON('["simulator-core", "simulator-ui", "voiceover"]'), inputs.lane)
       shell: bash
       run: |
-        # Stays shut down: the runner boots it after a successful build, and hashing source
+        mkdir "$RUNNER_TEMP/products"
+        tar -xf "$RUNNER_TEMP/simulator-products/products.tar.zst" -C "$RUNNER_TEMP/products"
+    - name: Create disposable iOS 27 simulator
+      id: simulator
+      if: contains(fromJSON('["simulator-core", "simulator-ui", "voiceover"]'), inputs.lane)
+      shell: bash
+      run: |
+        # Stays shut down: the runner boots it once it has checked the build, and hashing source
         # beside a booting simulator took 40 to 154 seconds in the VoiceOver lane.
         simulator=$(xcrun simctl create 'RemoteFiles CI' \
           com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro \
@@ -73,17 +92,36 @@ runs:
         SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
         JOB_STARTED_AT: ${{ steps.started.outputs.at }}
         JOB_MINUTES: ${{ inputs.job-minutes }}
+        BUILD_LANES: ${{ inputs.build-lanes }}
+        SHARD: ${{ inputs.shard }}
       run: |
-        simulator_options=()
-        if [[ -n "$SIMULATOR_UDID" ]]; then simulator_options=(--simulator "$SIMULATOR_UDID" --boot-simulator); fi
+        lane_options=(--lane "$LANE")
+        if [[ "$LANE" == simulator-build ]]; then
+          lane_options=(--build-products "$RUNNER_TEMP/products.tar.zst")
+          for lane in $BUILD_LANES; do lane_options+=(--lane "$lane"); done
+        elif [[ -n "$SIMULATOR_UDID" ]]; then
+          lane_options+=(--products "$RUNNER_TEMP/products" --simulator "$SIMULATOR_UDID" --boot-simulator)
+        fi
+        if [[ -n "$SHARD" ]]; then lane_options+=(--shard "$SHARD"); fi
         export REMOTEFILES_RUNNER_LAUNCHED_AT=$(date +%s)
         # GitHub keeps no log or evidence from a job it stops at the limit. The last 15 minutes are for
         # stopping the tests, exporting results (up to 6), removing the simulator and uploading.
         finish_by=$((JOB_STARTED_AT + (JOB_MINUTES - 15) * 60))
-        python3 -B scripts/test-acceptance.py --use-checkout --lane "$LANE" "${simulator_options[@]}" \
+        python3 -B scripts/test-acceptance.py --use-checkout "${lane_options[@]}" \
           --finish-by "$finish_by" --output "$EVIDENCE" --source-packages "$CI_CACHE/SourcePackages" \
           --swift-scratch "$CI_CACHE/SwiftBuild" --derived-data "$CI_CACHE/DerivedData" \
           --ci-compilation-cache "$CI_CACHE/CompilationCache"
+    - name: Hand the simulator build to the test jobs
+      if: inputs.lane == 'simulator-build'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: simulator-products-${{ github.run_id }}
+        path: ${{ runner.temp }}/products.tar.zst
+        # Long enough to run a failed test job again without building again.
+        retention-days: 2
+        if-no-files-found: error
+        compression-level: 0
+        overwrite: true
     - name: Publish lane summary
       if: always()
       shell: bash
@@ -117,7 +155,7 @@ runs:
       continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
-        name: validation-${{ inputs.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+        name: validation-${{ steps.build.outputs.evidence }}-${{ github.run_id }}-${{ github.run_attempt }}
         retention-days: 7
         if-no-files-found: warn
         path: |
@@ -135,7 +173,7 @@ runs:
       if: always() && steps.evidence.outcome == 'failure'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
-        name: validation-${{ inputs.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+        name: validation-${{ steps.build.outputs.evidence }}-${{ github.run_id }}-${{ github.run_attempt }}
         retention-days: 7
         if-no-files-found: warn
         overwrite: true

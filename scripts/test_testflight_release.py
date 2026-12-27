@@ -103,7 +103,9 @@ class QuickEvidenceTests(unittest.TestCase):
 
     def test_the_skipped_matrix_name_is_the_one_the_workflow_produces(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("    name: " + release.SKIPPED_QUICK_CHECK + "\n", workflow)
+        # Neither job is a matrix, so a skipped one reports its own name.
+        for name in release.CODE_CHECKS:
+            self.assertIn("    name: " + name + "\n", workflow)
         self.assertIn("    if: needs.repository-checks.outputs.quick == 'true'\n", workflow)
 
     def test_skipped_quick_lanes_without_evidence_do_not_count(self):

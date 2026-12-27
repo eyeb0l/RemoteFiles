@@ -5,12 +5,17 @@ import os
 import sys
 
 
+# Each job and the selector output that requires it.
 LANE_OUTPUTS = {
-    "quick": "quick",
+    "macos-openssh": "quick",
+    "simulator-core": "quick",
     "simulator-ui": "ui",
     "voiceover": "voiceover",
     "release-device-compile": "release",
 }
+# The simulator lanes test what this job builds, so any of their outputs requires it.
+BUILD_JOB = "simulator-build"
+BUILD_OUTPUTS = ("quick", "ui", "voiceover")
 
 
 def validate(needs):
@@ -18,7 +23,7 @@ def validate(needs):
     if not isinstance(needs, dict):
         return ["Expected a needs object"]
     errors = []
-    expected = {"repository-checks", *LANE_OUTPUTS}
+    expected = {"repository-checks", BUILD_JOB, *LANE_OUTPUTS}
     if set(needs) != expected:
         errors.append("Expected dependencies: " + ", ".join(sorted(expected)))
     repository = needs.get("repository-checks")
@@ -27,10 +32,11 @@ def validate(needs):
     outputs = repository.get("outputs") if isinstance(repository, dict) else None
     if not isinstance(outputs, dict):
         outputs = {}
-    for job, output in LANE_OUTPUTS.items():
-        selected = outputs.get(output)
+    selections = {job: outputs.get(output) for job, output in LANE_OUTPUTS.items()}
+    selections[BUILD_JOB] = "true" if any(outputs.get(output) == "true" for output in BUILD_OUTPUTS) else "false"
+    for job, selected in selections.items():
         if selected not in ("true", "false"):
-            errors.append(f"{output}: expected an explicit true/false selection")
+            errors.append(f"{LANE_OUTPUTS[job]}: expected an explicit true/false selection")
             continue
         dependency = needs.get(job)
         result = dependency.get("result") if isinstance(dependency, dict) else None
