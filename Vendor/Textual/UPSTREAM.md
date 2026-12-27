@@ -80,7 +80,7 @@ Local changes:
   plain content with column-header and row/column context; linked cells retain
   their child link targets. Header cells carry the heading trait. These changes target the iOS reader; selection gestures remain
   on the existing overlay. Actual iOS VoiceOver regressions use the production
-  package through `../../scripts/test-voiceover.sh`.
+  package through the `RemoteFilesAccessibility` scheme.
 - Package manifest: omit the snapshot-testing dependency and upstream full test
   target from the app distribution. Retain focused upstream tokenizer tests in
   a dependency-free `HighlighterTests` target.

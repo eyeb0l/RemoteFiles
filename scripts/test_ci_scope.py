@@ -31,18 +31,16 @@ class CIScopeTests(unittest.TestCase):
     def test_ordinary_code_unit_tests_and_generated_project_use_quick_validation_only(self):
         for path in ("Sources/RemoteFilesUI/FolderView.swift", "Sources/RemoteFilesCore/SFTPRemoteFileService.swift",
                      "Sources/RemoteFilesCore/HostTrustStore.swift", "Tests/RemoteFilesCoreTests/SFTPIntegrationTests.swift",
-                     "RemoteFiles.xcodeproj/project.pbxproj",
-                     "Tests/SmallFeatureFixtures/SmallFeaturesUITests.swift"):
+                     "RemoteFiles.xcodeproj/project.pbxproj"):
             with self.subTest(path=path):
                 result = classify([path])
                 self.assertEqual(lanes(result), QUICK_ONLY)
                 self.assertEqual(result["reasons"], {})
 
     def test_scripts_no_mac_lane_executes_start_no_mac_runner(self):
-        for path in ("scripts/test_runner_finalization.py", "scripts/test_ci_scope.py", "scripts/testflight_release.py",
+        for path in ("scripts/test_ci_scope.py", "scripts/testflight_release.py",
                      "scripts/benchmark_performance.py", "scripts/latency_proxy.py", "scripts/new_tool.py",
-                     "scripts/test-voiceover.sh",  # A local launcher now; no CI lane executes it.
-                     "scripts/test-small-features.py", "scripts/gate_guard.py"):
+                     "scripts/gate_guard.py"):
             with self.subTest(path=path):
                 result = classify([path])
                 self.assertEqual(lanes(result), NOTHING)

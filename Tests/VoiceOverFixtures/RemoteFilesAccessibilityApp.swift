@@ -68,13 +68,8 @@ private struct ImageFixture: View {
     }
 }
 
-private actor ImageExistenceFixtureService: RemoteFileService {
-    let exists: Bool
-    init(exists: Bool) { self.exists = exists }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
-        if !exists { throw RemoteFileError.notFound }
-        return .init(name: RemotePath.name(of: path), path: path, kind: .file)
-    }
+private actor MissingImageFixtureService: RemoteFileService {
+    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.notFound }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func disconnect() async {}
@@ -87,7 +82,7 @@ private struct MissingImageFixture: View {
         let profile = ConnectionProfile(name: "Moved audit fixture", host: "fixture.invalid", username: "fixture", identityID: UUID())
         location = .init(profile: profile, path: "/new/wardrobe/audit.md")
         resolver = RemoteResourceResolver(
-            service: ImageExistenceFixtureService(exists: ProcessInfo.processInfo.arguments.contains("--image-exists")),
+            service: MissingImageFixtureService(),
             directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     }
     var body: some View {
@@ -209,20 +204,12 @@ private enum VoiceOverFocusLog {
 /// All transports here are mocks. These fixtures never connect to a server or read a private key.
 private actor SmallFeatureKeyInstaller: PublicKeyInstalling {
     let directory: URL
-    let loseReply: Bool
-    let slow: Bool
-    private var attempts = 0
-    init(directory: URL, loseReply: Bool, slow: Bool) { self.directory = directory; self.loseReply = loseReply; self.slow = slow }
+    init(directory: URL) { self.directory = directory }
     func install(_ request: PublicKeyInstallationRequest, password: String) async throws -> PublicKeyInstallationResult {
-        attempts += 1
-        print("FEATURE MOCK install attempt=\(attempts), public-key-only=true")
-        if slow { try await Task.sleep(for: .seconds(15)) }
-        try Task.checkCancellation()
         let file = directory.appendingPathComponent("mock-installed-public-keys.json")
         var keys = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: file))) ?? []
         if keys.contains(request.publicKey) { return .alreadyInstalled }
         keys.append(request.publicKey); try JSONEncoder().encode(keys).write(to: file, options: .atomic)
-        if loseReply && attempts == 1 { throw PublicKeyInstallationError.uncertainOutcome }
         return .installed
     }
     func cancelAll() { print("FEATURE MOCK key cancellation") }
@@ -277,7 +264,7 @@ private struct SmallFeatureFixture: View {
                 username: "fixture", identityID: identity.id, startingDirectory: "/Projects")
             let value = try! AppModel(directory: directory,
                 fileService: CoalescingFileService(base: SmallFeatureFileService(slow: args.contains("--feature-slow-read"))),
-                publicKeyInstaller: SmallFeatureKeyInstaller(directory: directory, loseReply: args.contains("--feature-lost-reply"), slow: args.contains("--feature-slow-install")))
+                publicKeyInstaller: SmallFeatureKeyInstaller(directory: directory))
             if !FileManager.default.fileExists(atPath: directory.appendingPathComponent("library-v1.json").path) {
                 var metadata = AppMetadata(); metadata.connections = [profile]; metadata.identities = [identity]
                 metadata.favourites = [.init(connectionID: profile.id, path: "/Projects", name: "Projects")]
