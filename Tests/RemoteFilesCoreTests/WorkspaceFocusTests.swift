@@ -20,14 +20,6 @@ import UIKit
     private func views<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
         ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { views(type, in: $0) }
     }
-    /// Hosted runners are slow; the bound only ends a failing run.
-    private func wait(_ what: String, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(60)
-        while !condition() {
-            guard ContinuousClock.now < deadline else { XCTFail("Timed out waiting for \(what)"); throw CancellationError() }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-    }
 
     func testSheetSelectionsRevealOnlyTheOverlaidWorkspaceColumns() {
         let frames = WorkspaceColumnFrames()
@@ -54,7 +46,7 @@ import UIKit
         .environment(\.workspaceNavigation, { _ in })
         let (window, previous) = try host(library)
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        try await wait("the library's rows") { views(UICollectionView.self, in: window).first.map { $0.visibleCells.count == 3 } ?? false }
+        try await waitUntil("the library's rows") { views(UICollectionView.self, in: window).first.map { $0.visibleCells.count == 3 } ?? false }
         let cells = try XCTUnwrap(views(UICollectionView.self, in: window).first).visibleCells
         XCTAssertTrue(cells.allSatisfy(\.canBecomeFocused), "Each library row can take keyboard focus")
     }
@@ -66,7 +58,7 @@ import UIKit
         let (window, previous) = try host(NavigationStack { FolderView(model: model, profile: profile, requestedPath: "/focus") })
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
         var list: UICollectionView?
-        try await wait("the folder's rows and their focus group") {
+        try await waitUntil("the folder's rows and their focus group") {
             list = views(UICollectionView.self, in: window).first { !$0.visibleCells.isEmpty }
             return list?.focusGroupIdentifier == "dev.iris.RemoteFiles.folder-rows"
         }

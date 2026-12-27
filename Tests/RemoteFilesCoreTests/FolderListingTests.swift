@@ -214,18 +214,15 @@ final class FolderListingTests: XCTestCase {
     @MainActor func testProgressRelayPassesTheFirstReportAtOnceThenTheNewestAndNeverDropsTheLast() async throws {
         var shown: [Int] = []
         let relay = LatestProgressRelay<Int>(interval: .milliseconds(200)) { shown.append($0) }
-        func wait(until condition: () -> Bool) async throws {
-            for _ in 0..<6_000 where !condition() { try await Task.sleep(for: .milliseconds(5)) }
-        }
         relay.offer(1)
-        try await wait { !shown.isEmpty }
+        try await waitUntil { !shown.isEmpty }
         XCTAssertEqual(shown, [1], "The first report doesn't wait for an interval")
         // Reported from other tasks, as a build does, far faster than the screen is told.
         await withTaskGroup(of: Void.self) { group in
             for batch in 0..<4 { group.addTask { for value in 0..<250 { relay.offer(2 + batch * 250 + value) } } }
         }
         relay.offer(5_000)
-        try await wait { shown.last == 5_000 }
+        try await waitUntil { shown.last == 5_000 }
         XCTAssertEqual(shown.last, 5_000, "The last report always arrives")
         // One for each interval that passed, however loaded the machine: never one for each report.
         XCTAssertLessThan(shown.count, 100, "A thousand reports reached the screen as a handful")
@@ -233,7 +230,7 @@ final class FolderListingTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(shown, settled, "Nothing is passed on twice")
         relay.offer(5_001)
-        try await wait { shown.last == 5_001 }
+        try await waitUntil { shown.last == 5_001 }
         XCTAssertEqual(shown, settled + [5_001])
     }
 
@@ -257,7 +254,7 @@ final class FolderListingTests: XCTestCase {
         batcher.add(update("third", folders: 5))
         XCTAssertEqual(applied.count, 2)
         // A search that goes quiet still shows what it found.
-        for _ in 0..<400 where applied.count < 3 { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { applied.count >= 3 }
         XCTAssertEqual(applied.count, 3)
         XCTAssertEqual(applied.last?.matches.map(\.name), ["second", "third"], "In order, with none lost")
         XCTAssertEqual(applied.last?.foldersSearched, 5)

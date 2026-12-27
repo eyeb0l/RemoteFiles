@@ -140,14 +140,6 @@ final class OfflineFileTests: XCTestCase {
     private func entry(_ name: String = "Notes — 東京.txt", size: UInt64? = nil) -> RemoteEntry {
         .init(name: name, path: "/root/" + name, kind: .file, size: size)
     }
-    private func waitUntil(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while ContinuousClock.now < deadline {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        XCTFail("Offline state did not settle")
-    }
     private func save(_ store: OfflineFileStore, _ service: OfflineTransport, _ name: String = "Notes — 東京.txt") async throws -> OfflinePin {
         try await store.pin(profile: profile, entry: entry(name), allowedRoot: profile.startingDirectory, service: service)
     }

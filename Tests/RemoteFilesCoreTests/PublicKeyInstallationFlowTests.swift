@@ -33,7 +33,7 @@ private actor ControlledKeyInstaller: PublicKeyInstalling {
         XCTAssertEqual(password, "fixture password")
         XCTAssertNotNil(flow.review)
         flow.confirm(password: password)
-        try await wait { await installer.waiting(1) }
+        try await waitUntil { await installer.waiting(1) }
         flow.sceneChanged(to: .inactive, password: &password)
         XCTAssertTrue(flow.isWorking)
         flow.sceneChanged(to: .background, password: &password)
@@ -53,22 +53,22 @@ private actor ControlledKeyInstaller: PublicKeyInstalling {
         flow.prepare(host: "fixture.invalid", port: 22, username: "fixture", identity: identity)
         XCTAssertEqual(savedConnections, 0, "Review cannot save or install")
         flow.confirm(password: "fixture password")
-        try await wait { await installer.waiting(1) }
+        try await waitUntil { await installer.waiting(1) }
         flow.cancel()
         await installer.finish(1, result: .success(.installed))
         await Task.yield()
         XCTAssertEqual(savedConnections, 0, "Cancelled installation cannot save a connection")
         flow.prepare(host: "fixture.invalid", port: 22, username: "fixture", identity: identity)
         flow.confirm(password: "fixture password")
-        try await wait { await installer.waiting(2) }
+        try await waitUntil { await installer.waiting(2) }
         await installer.finish(2, result: .failure(PublicKeyInstallationError.uncertainOutcome))
-        try await wait { !flow.isWorking }
+        try await waitUntil { !flow.isWorking }
         XCTAssertEqual(savedConnections, 0, "An unconfirmed server outcome cannot complete setup")
         flow.prepare(host: "fixture.invalid", port: 22, username: "fixture", identity: identity)
         flow.confirm(password: "fixture password")
-        try await wait { await installer.waiting(3) }
+        try await waitUntil { await installer.waiting(3) }
         await installer.finish(3, result: .success(.alreadyInstalled))
-        try await wait { !flow.isWorking }
+        try await waitUntil { !flow.isWorking }
         XCTAssertEqual(savedConnections, 1)
     }
 
@@ -76,13 +76,6 @@ private actor ControlledKeyInstaller: PublicKeyInstalling {
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 7, count: 32))
         return .init(name: "Fixture public identity", publicKey: String(openSSHPublicKey: NIOSSHPrivateKey(ed25519Key: key).publicKey),
                      fingerprint: "SHA256:fixture", requiresPassphrase: true, keychainReference: "never-read")
-    }
-    private func wait(_ condition: @escaping () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !(await condition()) {
-            guard ContinuousClock.now < deadline else { throw NSError(domain: "FixtureDeadline", code: 1) }
-            try await Task.sleep(for: .milliseconds(5))
-        }
     }
     func testReviewAndPasswordRequiredBeforeWriteRepeatedConfirmRunsOnceAndRetryRecognizesDuplicate() async throws {
         let installer = ControlledKeyInstaller(); let flow = PublicKeyInstallationFlow(installer: installer)
@@ -93,30 +86,30 @@ private actor ControlledKeyInstaller: PublicKeyInstalling {
         flow.confirm(password: "")
         let withoutPassword = await installer.requests; XCTAssertTrue(withoutPassword.isEmpty)
         flow.confirm(password: "fixture password"); flow.confirm(password: "fixture password")
-        try await wait { await installer.waiting(1) }
+        try await waitUntil { await installer.waiting(1) }
         let one = await installer.requests; XCTAssertEqual(one.count, 1)
-        await installer.finish(1, result: .success(.installed)); try await wait { !flow.isWorking }
+        await installer.finish(1, result: .success(.installed)); try await waitUntil { !flow.isWorking }
         XCTAssertEqual(flow.result, .installed); XCTAssertNil(flow.review)
         XCTAssertTrue(flow.message?.contains("fixture@first.fixture.invalid:22") == true)
         flow.prepare(host: "first.fixture.invalid", port: 22, username: "fixture", identity: try identity())
-        flow.confirm(password: "fixture password"); try await wait { await installer.waiting(2) }
-        await installer.finish(2, result: .success(.alreadyInstalled)); try await wait { !flow.isWorking }
+        flow.confirm(password: "fixture password"); try await waitUntil { await installer.waiting(2) }
+        await installer.finish(2, result: .success(.alreadyInstalled)); try await waitUntil { !flow.isWorking }
         XCTAssertEqual(flow.result, .alreadyInstalled)
     }
     func testCancelAndLateSuccessCannotPublishIntoNewAttemptFailureCanBeRetried() async throws {
         let installer = ControlledKeyInstaller(); let flow = PublicKeyInstallationFlow(installer: installer)
         flow.prepare(host: "first.fixture.invalid", port: 22, username: "fixture", identity: try identity())
-        flow.confirm(password: "fixture password"); try await wait { await installer.waiting(1) }
+        flow.confirm(password: "fixture password"); try await waitUntil { await installer.waiting(1) }
         flow.cancel(); XCTAssertFalse(flow.isWorking); XCTAssertNil(flow.review)
         flow.prepare(host: "second.fixture.invalid", port: 2222, username: "second", identity: try identity())
-        flow.confirm(password: "fixture password"); try await wait { await installer.waiting(2) }
+        flow.confirm(password: "fixture password"); try await waitUntil { await installer.waiting(2) }
         await installer.finish(1, result: .success(.installed)); await Task.yield()
         XCTAssertTrue(flow.isWorking); XCTAssertNil(flow.result)
-        await installer.finish(2, result: .failure(PublicKeyInstallationError.uncertainOutcome)); try await wait { !flow.isWorking }
+        await installer.finish(2, result: .failure(PublicKeyInstallationError.uncertainOutcome)); try await waitUntil { !flow.isWorking }
         XCTAssertNil(flow.result); XCTAssertNil(flow.review); XCTAssertTrue(flow.message?.contains("may have been added") == true)
         flow.prepare(host: "second.fixture.invalid", port: 2222, username: "second", identity: try identity())
-        flow.confirm(password: "fixture password"); try await wait { await installer.waiting(3) }
-        await installer.finish(3, result: .success(.alreadyInstalled)); try await wait { !flow.isWorking }
+        flow.confirm(password: "fixture password"); try await waitUntil { await installer.waiting(3) }
+        await installer.finish(3, result: .success(.alreadyInstalled)); try await waitUntil { !flow.isWorking }
         XCTAssertEqual(flow.result, .alreadyInstalled)
     }
     func testUnknownHostRequiresTrustAndNewReviewChangedHostNeverOffersTrustReplacement() async throws {
@@ -124,14 +117,14 @@ private actor ControlledKeyInstaller: PublicKeyInstalling {
         let identity = try identity(), endpoint = HostEndpoint(host: "fixture.invalid")
         let key = try HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: identity.publicKey))
         flow.prepare(host: endpoint.host, port: 22, username: "fixture", identity: identity)
-        flow.confirm(password: "fixture password"); try await wait { await installer.waiting(1) }
-        await installer.finish(1, result: .failure(HostTrustError.unknown(endpoint: endpoint, key: key))); try await wait { !flow.isWorking }
+        flow.confirm(password: "fixture password"); try await waitUntil { await installer.waiting(1) }
+        await installer.finish(1, result: .failure(HostTrustError.unknown(endpoint: endpoint, key: key))); try await waitUntil { !flow.isWorking }
         XCTAssertEqual(flow.unverifiedHost?.0, endpoint); XCTAssertNil(flow.review)
         flow.hostAccepted(); flow.confirm(password: "fixture password")
         let stillOne = await installer.requests; XCTAssertEqual(stillOne.count, 1, "Host acceptance never retries a write automatically")
         flow.prepare(host: endpoint.host, port: 22, username: "fixture", identity: identity)
-        flow.confirm(password: "fixture password"); try await wait { await installer.waiting(2) }
-        await installer.finish(2, result: .failure(HostTrustError.changed(endpoint: endpoint, previous: key, current: key))); try await wait { !flow.isWorking }
+        flow.confirm(password: "fixture password"); try await waitUntil { await installer.waiting(2) }
+        await installer.finish(2, result: .failure(HostTrustError.changed(endpoint: endpoint, previous: key, current: key))); try await waitUntil { !flow.isWorking }
         XCTAssertNil(flow.unverifiedHost); XCTAssertNil(flow.result); XCTAssertTrue(flow.message?.contains("blocked") == true)
     }
 }

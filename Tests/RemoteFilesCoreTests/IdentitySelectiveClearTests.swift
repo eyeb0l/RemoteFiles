@@ -67,7 +67,7 @@ final class IdentitySelectiveClearTests: XCTestCase {
         biometrics.pause()
         defer { biometrics.resume() }
         let windows = (0..<8).map { _ in Task { try await store.unlockWithBiometrics(key, reason: "Test") } }
-        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { biometrics.heldLoads > 0 }
         XCTAssertEqual(biometrics.heldLoads, 1)
         biometrics.resume()
         for window in windows { _ = try await window.value }
@@ -84,7 +84,7 @@ final class IdentitySelectiveClearTests: XCTestCase {
         biometrics.pause()
         defer { biometrics.resume() }
         let unlock = Task { try await store.unlockWithBiometrics(key, reason: "Test") }
-        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { biometrics.heldLoads > 0 }
         XCTAssertEqual(biometrics.heldLoads, 1)
         try await store.delete(key, referencedBy: [])
         biometrics.resume()
@@ -125,7 +125,7 @@ final class IdentitySelectiveClearTests: XCTestCase {
         await store.lockIdentity(target.id)
         biometrics.pause()
         let pending = Task { try await store.unlockWithBiometrics(target, reason: "Test") }
-        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { biometrics.heldLoads > 0 }
         XCTAssertEqual(biometrics.heldLoads, 1)
         await store.lockIdentity(target.id)
         biometrics.resume()
@@ -160,7 +160,7 @@ final class IdentitySelectiveClearTests: XCTestCase {
         biometrics.pause()
         let keptUnlock = Task { try await store.unlockWithBiometrics(kept, reason: "Test") }
         let evictedUnlock = Task { try await store.unlockWithBiometrics(evicted, reason: "Test") }
-        for _ in 0..<400 where biometrics.heldLoads < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { biometrics.heldLoads >= 2 }
         XCTAssertEqual(biometrics.heldLoads, 2, "Both unlocks are in progress")
         await store.clearSession(keeping: [kept.id])
         biometrics.resume()
@@ -196,7 +196,7 @@ final class IdentitySelectiveClearTests: XCTestCase {
         biometrics.pause(checkTaskCancellation: true)
         defer { biometrics.resume() }
         let first = Task { try await store.unlockWithBiometrics(key, reason: "Window 1") }
-        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { biometrics.heldLoads > 0 }
         let second = Task { try await store.unlockWithBiometrics(key, reason: "Window 2") }
         // Let second attach as a waiter on the shared prompt before first cancels.
         try await Task.sleep(for: .milliseconds(25))
@@ -221,7 +221,7 @@ final class IdentitySelectiveClearTests: XCTestCase {
         biometrics.pause(failWithCancellation: true)
         defer { biometrics.resume() }
         let waiter = Task { try await store.unlockWithBiometrics(key, reason: "Window 1") }
-        for _ in 0..<400 where biometrics.heldLoads == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { biometrics.heldLoads > 0 }
         biometrics.resume()
         do { _ = try await waiter.value; XCTFail("Cancelled prompt must not unlock") }
         catch IdentityError.biometricsDeclined {}

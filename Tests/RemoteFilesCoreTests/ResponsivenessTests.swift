@@ -66,13 +66,6 @@ private struct SourceFixture: View {
     private func listing(_ folders: [String], path: String = "/p") -> FolderListing {
         FolderListing(DirectorySnapshot(path: path, entries: folders.map { .init(name: $0, path: path + "/" + $0, kind: .directory) }))
     }
-    private func waitUntil(timeout: Duration = .seconds(30), _ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + timeout
-        while !(await condition()) {
-            guard ContinuousClock.now < deadline else { XCTFail("Condition not met in time"); return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-    }
 
     func testByteIdentityTellsCanonicallyEquivalentTextApart() {
         let composed = "caf\u{E9}", decomposed = "cafe\u{301}"

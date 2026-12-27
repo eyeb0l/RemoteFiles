@@ -299,7 +299,6 @@ final class SoftwareSecureEnclave: SecureEnclaveKeyStore, @unchecked Sendable {
     private var _isAvailable = true, _answer = Answer.confirmed
     private var _prompts = 0, _opened = 0, _reasons: [String] = [], _handles: [Data] = []
     private var waiting: [CheckedContinuation<Void, Never>] = []
-    struct NoPrompt: Error {}
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }
     var isAvailable: Bool { get { locked { _isAvailable } } set { locked { _isAvailable = newValue } } }
@@ -338,11 +337,7 @@ final class SoftwareSecureEnclave: SecureEnclaveKeyStore, @unchecked Sendable {
 
     /// Returns once `count` confirmations are waiting for `release()`.
     func waitForPrompt(count: Int = 1) async throws {
-        let deadline = ContinuousClock.now + .seconds(60)
-        while locked({ waiting.count < count }) {
-            guard ContinuousClock.now < deadline else { throw NoPrompt() }
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await waitUntil("\(count) confirmations shown") { locked { waiting.count >= count } }
     }
 
     /// Answers every waiting confirmation.

@@ -183,8 +183,7 @@ import RemoteFilesCore
             if let text = view as? SourceTextView { return text }
             return view.subviews.lazy.compactMap { find($0) }.first
         }
-        let deadline = ContinuousClock.now + .seconds(10)
-        while find(window) == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try await waitUntil { find(window) != nil }
         let view = try XCTUnwrap(find(window))
         try await Task.sleep(for: .seconds(1))
         XCTAssertFalse(view.isEditable)
@@ -288,8 +287,7 @@ import RemoteFilesCore
             if let value = view as? WKWebView { return value }
             return view.subviews.lazy.compactMap { web($0) }.first
         }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while web(controller.view) == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try await waitUntil { web(controller.view) != nil }
         let view = try XCTUnwrap(web(controller.view))
         XCTAssertFalse(view.configuration.defaultWebpagePreferences.allowsContentJavaScript)
         XCTAssertFalse(view.configuration.websiteDataStore.isPersistent)

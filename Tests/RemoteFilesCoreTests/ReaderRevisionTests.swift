@@ -36,17 +36,6 @@ private actor RevisionFileService: RemoteFileService {
             return $0.model.text(in: TextRange(start: $0.model.startPosition, end: $0.model.endPosition)).contains(marker)
         }
     }
-    private enum WaitFailure: Error { case timeout }
-    private func waitUntil(_ condition: String, diagnostics: () -> String = { "" },
-                           file: StaticString = #filePath, line: UInt = #line,
-                           _ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
-        guard predicate() else {
-            XCTFail("Timed out waiting for \(condition): \(diagnostics())", file: file, line: line)
-            throw WaitFailure.timeout
-        }
-    }
     private func viewportState(_ window: UIWindow) -> String {
         descendants(window).compactMap { $0 as? UIScrollView }.map {
             "\(type(of: $0)) attached=\($0.window === window) hidden=\($0.isHidden) bounds=\($0.bounds) content=\($0.contentSize) inset=\($0.adjustedContentInset) offset=\($0.contentOffset) pending=\(String(describing: ($0 as? SourceTextView)?.pendingOffset))"
@@ -70,13 +59,13 @@ private actor RevisionFileService: RemoteFileService {
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
         let originalMarker = source ? "Line 699 of original source" : "Original section 69"
         let changedMarker = originalMarker.replacingOccurrences(of: "original", with: "updated").replacingOccurrences(of: "Original", with: "Updated")
-        try await waitUntil("initial document in viewport", diagnostics: { self.viewportState(window) }) {
+        try await waitUntil("initial document in viewport: \(self.viewportState(window))") {
             self.viewport(window, source: source) != nil && self.containsDocument(window, source: source, marker: originalMarker)
         }
         await Task.yield()
         let first = try XCTUnwrap(viewport(window, source: source))
         first.setContentOffset(CGPoint(x: 0, y: 900), animated: false)
-        try await waitUntil("original document scrolled", diagnostics: { self.viewportState(window) }) { first.contentOffset.y > 800 }
+        try await waitUntil("original document scrolled: \(self.viewportState(window))") { first.contentOffset.y > 800 }
         if !source {
             // A native offset alone can precede SwiftUI's scroll observation.
             // The source adapter intentionally records only user-driven scrolling.
@@ -90,16 +79,16 @@ private actor RevisionFileService: RemoteFileService {
             } while ContinuousClock.now < scrollDeadline
             let originalPosition = try XCTUnwrap(originalSaved, "The original rendered scroll must be observed before reconnecting")
             XCTAssertGreaterThan(originalPosition.rendered.y, 800)
-            guard originalPosition.rendered.y > 800 else { throw WaitFailure.timeout }
+            guard originalPosition.rendered.y > 800 else { throw WaitTimedOut() }
         }
         await service.replace(changed)
         model.sessionRevision += 1 // Foreground/reconnection path, not manual Refresh.
-        try await waitUntil("replacement document in viewport", diagnostics: { self.viewportState(window) }) {
+        try await waitUntil("replacement document in viewport: \(self.viewportState(window))") {
             (self.viewport(window, source: source).map { $0 !== first } ?? false) &&
                 !first.isDescendant(of: window) && self.containsDocument(window, source: source, marker: changedMarker)
         }
         let second = try XCTUnwrap(viewport(window, source: source))
-        try await waitUntil("replacement viewport at top", diagnostics: { self.viewportState(window) }) { abs(second.contentOffset.y + second.adjustedContentInset.top) < 2 }
+        try await waitUntil("replacement viewport at top: \(self.viewportState(window))") { abs(second.contentOffset.y + second.adjustedContentInset.top) < 2 }
         if source { XCTAssertEqual((second as? UITextView)?.attributedText.string, changed) }
         else { XCTAssertTrue(containsDocument(window, source: false, marker: changedMarker)) }
         window.isHidden = true; window.rootViewController = nil

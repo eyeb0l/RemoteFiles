@@ -661,7 +661,7 @@ final class BiometricUnlockTests: XCTestCase {
         await store.clearSession()
         biometrics.pauseLoads = true
         let unlock = Task { try await store.unlockWithBiometrics(identity, reason: "Connect") }
-        for _ in 0..<200 where !biometrics.isPaused { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { biometrics.isPaused }
         await store.clearSession()
         biometrics.resume()
         do { _ = try await unlock.value; XCTFail("A superseded unlock must not complete") } catch IdentityError.sessionEnded { }

@@ -41,9 +41,7 @@ private struct RecordingRenderer: TextRenderer {
             .fixedSize(horizontal: false, vertical: true))
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while record.lines.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertFalse(record.lines.isEmpty, "Text was never drawn")
+        try await waitUntil("Text was never drawn") { !record.lines.isEmpty }
         return record
     }
 

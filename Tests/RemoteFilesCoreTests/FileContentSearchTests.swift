@@ -301,8 +301,7 @@ final class FileContentSearchTests: XCTestCase {
             }
             return matches
         }
-        let deadline = ContinuousClock.now + .seconds(2)
-        while await service.reads.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { await !service.reads.isEmpty }
         let started = await service.reads.count; XCTAssertEqual(started, 1)
         task.cancel()
         let matches = try await task.value; XCTAssertEqual(matches, 0, "A cancelled read must not publish its late bytes")
@@ -330,10 +329,9 @@ final class FileContentSearchTests: XCTestCase {
             for try await _ in RemoteFolderSearch.contents(matching: "needle", below: "/r", profile: self.profile,
                                                             service: service, includeHidden: false) {}
         }
-        let deadline = ContinuousClock.now + .seconds(2)
-        while await base.reads.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { await !base.reads.isEmpty }
         let preview = Task { try await service.readDocumentFile(profile: self.profile, path: "/r/a.txt", allowedRoot: "/r", limit: 100) }
-        while await base.reads.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { await base.reads.count >= 2 }
         search.cancel()
         let data = try await preview.value
         XCTAssertEqual(data, bytes("needle"))
@@ -555,8 +553,7 @@ final class FileContentSearchTests: XCTestCase {
         let task = Task {
             try await RemoteFolderSearch.buildIndex(below: "/r", profile: self.profile, service: service, includeHidden: false)
         }
-        let deadline = ContinuousClock.now + .seconds(2)
-        while await service.reads.count < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try await waitUntil { await service.reads.count >= 2 }
         let started = await service.reads.count
         XCTAssertEqual(started, 2)
         task.cancel()

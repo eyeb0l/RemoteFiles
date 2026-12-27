@@ -140,7 +140,7 @@ private struct SnapshotReadFixture: RemoteFileService {
         view.textStorage.replaceCharacters(in: NSRange(location: 1, length: 1), with: "\n")
         XCTAssertEqual(session.generation, 0)
         view.go(to: 2)
-        try await wait { view.selectedRange.location == 2 }
+        try await waitUntil { view.selectedRange.location == 2 }
         XCTAssertEqual(view.starts, EditorLines.starts(in: view.textStorage.string))
     }
 
@@ -149,7 +149,7 @@ private struct SnapshotReadFixture: RemoteFileService {
         let (_, view, _) = try editor(original)
         view.go(to: 3)
         XCTAssertEqual(view.selectedRange.location, 0, "A cold large-file jump must yield to the main actor")
-        try await wait { view.selectedRange.location == 10 }
+        try await waitUntil { view.selectedRange.location == 10 }
         view.configure(numbers: true, wrap: true)
         view.layoutIfNeeded()
         let before = view.starts, read = view.indexedCharacters
@@ -158,15 +158,15 @@ private struct SnapshotReadFixture: RemoteFileService {
         XCTAssertEqual(view.starts, before)
         XCTAssertTrue(view.subviews.compactMap { $0 as? UILabel }.contains { !$0.isHidden && $0.text == "1" })
         let split = EditorLines.starts(in: view.textStorage.string)
-        try await wait { view.starts == split }
+        try await waitUntil { view.starts == split }
         XCTAssertLessThanOrEqual(view.indexedCharacters - read, 3)
         view.textStorage.replaceCharacters(in: NSRange(location: 3, length: 1), with: "")
         view.go(to: 2)
-        try await wait { view.selectedRange.location == 4 }
+        try await waitUntil { view.selectedRange.location == 4 }
         XCTAssertEqual(view.starts, before)
         view.textStorage.replaceCharacters(in: NSRange(location: 4, length: view.textStorage.length - 4), with: "a")
         view.layoutIfNeeded()
-        try await wait { view.starts == [0, 4] }
+        try await waitUntil { view.starts == [0, 4] }
     }
 
     func testTheTextViewUsesTextKit2AndTheReadersSourceFont() throws {
@@ -270,7 +270,7 @@ private struct SnapshotReadFixture: RemoteFileService {
         XCTAssertGreaterThanOrEqual(view.caretRect(for: lineStart).minX, view.gutter.frame.maxX - 0.5)
         let width = view.gutter.bounds.width
         view.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
-        try await wait { view.layoutIfNeeded(); return view.gutter.bounds.width > width }
+        try await waitUntil { view.layoutIfNeeded(); return view.gutter.bounds.width > width }
         view.configure(numbers: false, wrap: true)
         XCTAssertTrue(view.gutter.isHidden)
     }
@@ -397,7 +397,7 @@ private struct SnapshotReadFixture: RemoteFileService {
         let text = lines.joined(separator: "\n")
         let character = (lines[..<2_500].joined(separator: "\n") as NSString).length + 1 // The start of line 2,501.
         let (_, view, _) = try editor(text, opening: .init(character: character, viewportY: 120))
-        try await wait { !view.isOpeningAtReadersPlace }
+        try await waitUntil { !view.isOpeningAtReadersPlace }
         let position = try XCTUnwrap(view.position(from: view.beginningOfDocument, offset: character))
         XCTAssertEqual(view.caretRect(for: position).minY - view.contentOffset.y, 120, accuracy: 2, "the line sits where it did in the reader")
         XCTAssertFalse(view.isFirstResponder, "opening somewhere brings up no keyboard")
@@ -412,7 +412,7 @@ private struct SnapshotReadFixture: RemoteFileService {
         let source = "import Foundation\n// a comment\nlet value = \"text\"\n"
         let (_, view, coordinator) = try editor(source, filename: "a.swift")
         let highlighter = try XCTUnwrap(coordinator.highlighter)
-        try await wait { highlighter.applications == 1 }
+        try await waitUntil { highlighter.applications == 1 }
         func colour(at location: Int) -> UIColor? { view.textStorage.attribute(.foregroundColor, at: location, effectiveRange: nil) as? UIColor }
         let keyword = try XCTUnwrap(colour(at: 0)), comment = try XCTUnwrap(colour(at: 20))
         XCTAssertNotEqual(keyword, UIColor.label)
@@ -426,7 +426,7 @@ private struct SnapshotReadFixture: RemoteFileService {
         // Typing a new line of code colours it after the pause, and leaves the rest as it was.
         view.selectedRange = NSRange(location: (source as NSString).length, length: 0)
         view.insertText("let other = 2\n")
-        try await wait { highlighter.applications == 2 }
+        try await waitUntil { highlighter.applications == 2 }
         XCTAssertEqual(colour(at: (source as NSString).length)?.cgColor, colour(at: 31)?.cgColor, "both are the keyword let")
         XCTAssertEqual(colour(at: 0)?.cgColor, keyword.cgColor)
         XCTAssertEqual(view.text, source + "let other = 2\n", "colouring never changes the text")
@@ -661,7 +661,7 @@ private struct SnapshotReadFixture: RemoteFileService {
             let (source, lines) = swiftFile(bytes: bytes)
             let (_, view, coordinator) = try editor(source, filename: "a.swift")
             let highlighter = try XCTUnwrap(coordinator.highlighter)
-            try await wait { highlighter.applications == 1 }
+            try await waitUntil { highlighter.applications == 1 }
             let first = highlighter.lastPass
             XCTAssertNotEqual(view.textStorage.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor, UIColor.label, "the file is coloured")
             var rounds = (recoloured: [Int](), compared: [Int](), timings: Timings())
@@ -677,7 +677,7 @@ private struct SnapshotReadFixture: RemoteFileService {
                 }
                 // Coloured now rather than after the pause for typing, which only waits.
                 highlighter.schedule(after: .zero)
-                try await wait { highlighter.passes > before.passes }
+                try await waitUntil { highlighter.passes > before.passes }
                 // Without its pass, what the highlighter last measured belongs to another one.
                 guard highlighter.passes > before.passes else { return }
                 XCTAssertEqual(highlighter.passes, before.passes + 1)
@@ -747,13 +747,6 @@ private struct SnapshotReadFixture: RemoteFileService {
                        "This copy was loaded earlier, and the server can’t be reached. Refresh to edit.")
     }
 
-    private func wait(_ condition: @MainActor () -> Bool, timeout: Duration = .seconds(10)) async throws {
-        let deadline = ContinuousClock.now + timeout
-        while !condition() {
-            guard ContinuousClock.now < deadline else { return XCTFail("timed out waiting") }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-    }
 }
 
 /// Work on the main thread, timed two ways.
@@ -809,13 +802,6 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
     private func listing(_ path: String, _ service: DemoRemoteFileService) async throws -> FolderListing {
         FolderListing(try await service.listDirectory(profile: profile, path: path))
     }
-    private func wait(_ condition: @MainActor () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while !condition() {
-            guard ContinuousClock.now < deadline else { return XCTFail("timed out waiting") }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-    }
 
     func testDeletingForgetsWhatWasRememberedClosesItsReaderAndHasTheFolderListedAgain() async throws {
         let (model, service) = try model()
@@ -840,7 +826,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         model.deleteItems([file], in: "/Projects", profile: profile)
         XCTAssertEqual(model.files.deletion?.count, 2)
 
-        try await wait { model.files.deletion == nil }
+        try await waitUntil { model.files.deletion == nil }
         XCTAssertEqual(model.files.notice, "Deleted 1,002 items")
         XCTAssertNil(model.files.failure)
         XCTAssertEqual(model.folderChangeCount(profile.id, path: "/Projects"), changes + 1)
@@ -923,7 +909,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
             window.rootViewController = UIHostingController(rootView: content)
             window.isHidden = false
             window.layoutIfNeeded()
-            try await wait { editor(in: window) != nil }
+            try await waitUntil { editor(in: window) != nil }
             let text = try XCTUnwrap(editor(in: window))
             XCTAssertEqual(text.gutter.isHidden, !configured)
             XCTAssertEqual(text.alwaysBounceHorizontal, configured)
@@ -974,7 +960,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         model.deleteItems([file], in: "/Projects", profile: profile)
         XCTAssertEqual(model.routes, [.folder(profile.id, "/Projects")])
         XCTAssertEqual(model.workspaceFolder, .folder(profile.id, "/Projects"))
-        try await wait { model.files.deletion == nil }
+        try await waitUntil { model.files.deletion == nil }
     }
 
     func testUnsavedEditsFollowAMoveAndGoWithADeletion() async throws {
@@ -998,7 +984,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         XCTAssertNil(left)
 
         model.deleteItems([file], in: "/Projects", profile: profile)
-        try await wait { model.files.deletion == nil }
+        try await waitUntil { model.files.deletion == nil }
         await model.draftWork?.value
         let gone = await drafts.draft(connectionID: profile.id, path: file.path)
         XCTAssertNil(gone, "a file later made at this path is not offered another's text")
@@ -1039,12 +1025,11 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         var answers: [String?] = []
         for result: Result<Void, any Error> in [.failure(RemoteFileError.connectionEnded), .success(())] {
             model.createFolder(profile: profile, directory: "/srv", name: "New") { answers.append($0) }
-            let deadline = ContinuousClock.now + .seconds(20)
-            while await !service.isCreating, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            try await waitUntil { await service.isCreating }
             model.sessionRevision += 1
             let answered = answers.count
             await service.finishCreating(result)
-            try await wait { answers.count == answered + 1 }
+            try await waitUntil { answers.count == answered + 1 }
         }
         XCTAssertEqual(answers, ["The connection closed before the folder was confirmed. Check whether it was made.", nil])
         XCTAssertEqual(model.folderChangeCount(profile.id, path: "/srv"), 1, "The one that was made is shown")
@@ -1063,7 +1048,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         await service.delete(giving: RemoteDeleteOutcome(removed: 3, failed: 1, failures: [.init(path: "/srv/kept/inner/locked", reason: .permissionDenied)]))
 
         model.deleteItems([gone, kept], in: "/srv", profile: profile)
-        try await wait { model.files.deletion == nil }
+        try await waitUntil { model.files.deletion == nil }
         await model.draftWork?.value
         XCTAssertNotNil(model.files.failure)
         let removed = await drafts.draft(connectionID: profile.id, path: gone.path)
@@ -1095,7 +1080,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         model.deleteItems([folder], in: "/Projects", profile: profile)
         XCTAssertNotNil(model.files.deletion)
         await model.disconnectAndGoHome()
-        try await wait { model.files.deletion == nil }
+        try await waitUntil { model.files.deletion == nil }
         XCTAssertNil(model.files.failure, "closing the connection on purpose is not a failure to report")
         XCTAssertEqual(model.files.notice?.hasPrefix("Deleting stopped"), true)
     }
@@ -1118,7 +1103,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         model.files.failure = nil
         model.deleteItems([folder], in: "/Projects", profile: profile)
         model.files.cancelDeletion()
-        try await wait { model.files.deletion == nil }
+        try await waitUntil { model.files.deletion == nil }
         XCTAssertNil(model.files.failure)
         XCTAssertEqual(model.files.notice, "Deleting stopped")
     }

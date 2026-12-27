@@ -471,7 +471,7 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
         await service.configure(hold: true)
         let id = UUID()
         let saving = Task { try await store.pinFolder(profile: self.profile, path: self.root, service: service, operationID: id) }
-        try await waitFor { await service.waitingCount() == OfflineFolderDownload.concurrentFiles }
+        try await waitUntil { await service.waitingCount() == OfflineFolderDownload.concurrentFiles }
         saving.cancel()
         do { _ = try await saving.value; XCTFail("Cancellation must return promptly") } catch is CancellationError { }
         do { _ = try await store.pinFolder(profile: profile, path: root, service: service); XCTFail("Late transfers own the slot") }
@@ -657,7 +657,7 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
         await service.configureListings(delays: Dictionary(uniqueKeysWithValues: (0..<8).map { (root + "/folder \($0)", Duration.milliseconds(50)) }))
         let id = UUID()
         let saving = Task { try await self.listing(ahead: 4) { try await store.pinFolder(profile: self.profile, path: self.root, service: service, operationID: id) } }
-        try await waitFor { await service.waitingCount() > 0 }
+        try await waitUntil { await service.waitingCount() > 0 }
         saving.cancel()
         do { _ = try await saving.value; XCTFail("Cancelled") } catch is CancellationError { }
         let listed = await service.listings.count
@@ -670,12 +670,6 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
         XCTAssertTrue(saved.files.isEmpty); XCTAssertTrue(saved.folders.isEmpty)
     }
 
-    private func waitFor(_ condition: () async -> Bool) async throws {
-        let end = ContinuousClock.now + .seconds(10)
-        while !(await condition()), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
-        let matched = await condition()
-        XCTAssertTrue(matched)
-    }
 }
 
 private final class ProgressReports: @unchecked Sendable {

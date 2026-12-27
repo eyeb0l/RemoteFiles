@@ -48,16 +48,6 @@ private struct PreparedRevealFixture: View {
             $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height * 2
         }.max { $0.bounds.height < $1.bounds.height }
     }
-    private func wait(_ predicate: () -> Bool, diagnostics: () -> String = { "" },
-                      file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now + .seconds(12)
-        while ContinuousClock.now < deadline {
-            if predicate() { return }
-            try await Task.sleep(for: .milliseconds(30))
-        }
-        XCTFail("Requested overflow result did not become visible\n" + diagnostics(), file: file, line: line)
-        throw NSError(domain: "TextualNavigationRevealTests", code: 1)
-    }
     private func diagnostics(_ needle: String, window: UIWindow) -> String {
         let scrolls = views(window).compactMap { $0 as? UIScrollView }.map {
             "\(type(of: $0)) offset=\($0.contentOffset) insets=\($0.adjustedContentInset) bounds=\($0.bounds) content=\($0.contentSize)"
@@ -114,7 +104,7 @@ private struct PreparedRevealFixture: View {
         probe.target = CGRect(x: 0, y: 0, width: 20, height: 20)
         // A real window with no scroll ancestor can never fulfill this request.
         controller.view.addSubview(probe)
-        try await wait { probe.failedID == id }
+        try await waitUntil { probe.failedID == id }
         XCTAssertFalse(probe.isWaitingForGeometry)
         XCTAssertTrue(coordinator.isPending(id), "Unresolved geometry must not report successful reveal")
         probe.schedule()
@@ -136,7 +126,7 @@ private struct PreparedRevealFixture: View {
         window.rootViewController = UIHostingController(rootView: PreparedRevealFixture(state: state))
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        try await wait { self.documentScroll(window) != nil && self.views(window).contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
+        try await waitUntil { self.documentScroll(window) != nil && self.views(window).contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
         let scroll = try XCTUnwrap(documentScroll(window))
         let interaction = try XCTUnwrap(views(window).compactMap { $0 as? UITextInteractionView }.first { $0.model.hasText })
         let initialHeight = scroll.contentSize.height
@@ -155,7 +145,7 @@ private struct PreparedRevealFixture: View {
             guard range.location != NSNotFound else { return false }
             return (text.attribute(.link, at: range.location, effectiveRange: nil) as? URL) == url
         }
-        try await wait { linkMatches(updatedURL) && scroll.contentOffset.y > 2_000 }
+        try await waitUntil { linkMatches(updatedURL) && scroll.contentOffset.y > 2_000 }
         XCTAssertEqual(String(state.document.characters), originalCharacters)
         XCTAssertTrue(documentScroll(window) === scroll, "Prepared updates must retain the native scroll container")
         XCTAssertTrue(views(window).contains { $0 === interaction }, "Prepared updates must retain the selection overlay")
@@ -166,7 +156,7 @@ private struct PreparedRevealFixture: View {
         state.document[target].backgroundColor = nil
         state.document[target][TextualNavigationTarget.self] = nil
         state.request = nil
-        try await wait { linkMatches(finalURL) }
+        try await waitUntil { linkMatches(finalURL) }
         XCTAssertEqual(scroll.contentOffset.y, revealedOffset.y, accuracy: 2,
                        "An attribute-only update after reveal must keep the user's current viewport")
         XCTAssertTrue(documentScroll(window) === scroll)
@@ -184,14 +174,13 @@ private struct PreparedRevealFixture: View {
         window.rootViewController = UIHostingController(rootView: RevealFixture(state: state))
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        try await wait { self.views(window).compactMap { $0 as? UIScrollView }.contains { $0.contentSize.height > 5_000 } }
+        try await waitUntil { self.views(window).compactMap { $0 as? UIScrollView }.contains { $0.contentSize.height > 5_000 } }
         XCTAssertFalse(targetVisible(needle, window: window))
         state.navigation.isFinding = true
         state.navigation.query = needle
         await state.navigation.search(inSource: false)
         XCTAssertEqual(state.navigation.matches.count, 1)
-        try await wait({ self.targetVisible(needle, window: window) },
-                       diagnostics: { self.diagnostics(needle, window: window) })
+        try await waitUntil(self.diagnostics(needle, window: window)) { self.targetVisible(needle, window: window) }
         let scroll = try XCTUnwrap(documentScroll(window))
         XCTAssertGreaterThan(scroll.contentOffset.y, 1_000)
         scroll.setContentOffset(CGPoint(x: -scroll.adjustedContentInset.left,
@@ -202,10 +191,10 @@ private struct PreparedRevealFixture: View {
         state.version += 1
         // SwiftUI replaces the subtree on a later update. The old tall scroll view
         // still satisfies the initial-mount predicate until that update begins.
-        try await wait({
+        try await waitUntil(self.diagnostics(needle, window: window)) {
             guard let candidate = self.documentScroll(window) else { return false }
             return candidate !== scroll
-        }, diagnostics: { self.diagnostics(needle, window: window) })
+        }
         let recreated = try XCTUnwrap(documentScroll(window))
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertTrue(views(window).contains { $0 === recreated }, "The recreated scroll must remain mounted")

@@ -176,7 +176,7 @@ private struct OfflineReaderFixture: View {
         defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKeyAndVisible() }
 
         var candidate: WKWebView?
-        try await waitUntil(timeout: .seconds(60)) {
+        try await waitUntil(within: .seconds(60)) {
             guard let web = self.webViews(in: window).last,
                   web.scrollView.contentSize.height > web.bounds.height else { return false }
             let pending = try? await web.evaluateJavaScript("typeof window.finishFixtureRender === 'function'",
@@ -223,7 +223,7 @@ private struct OfflineReaderFixture: View {
     private func reader(in window: UIWindow, named name: String,
                         timeout: Duration = .seconds(15), line: UInt = #line) async throws -> WKWebView {
         var result: WKWebView?
-        try await waitUntil(timeout: timeout, line: line) {
+        try await waitUntil(within: timeout, line: line) {
             guard let web = self.webViews(in: window).last, self.readerIsReady(web, in: window) else { return false }
             let title = try? await web.evaluateJavaScript("document.querySelector('h1')?.textContent") as? String
             guard title == name, self.readerIsReady(web, in: window) else { return false }
@@ -236,16 +236,6 @@ private struct OfflineReaderFixture: View {
         guard web.window === window,
               let renderer = web.scrollView.delegate as? EnhancedMarkdownWebView.Coordinator else { return false }
         return renderer.finished && web.scrollView.contentSize.height > web.bounds.height
-    }
-    private func waitUntil(timeout: Duration = .seconds(15), file: StaticString = #filePath, line: UInt = #line,
-                           _ condition: () async throws -> Bool) async throws {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if try await condition() { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTFail("Offline reader lifecycle did not settle", file: file, line: line)
-        throw OfflineFileError.timedOut
     }
 }
 #endif
