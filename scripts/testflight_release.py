@@ -21,7 +21,8 @@ REQUIRED_CHECKS = ("Repository checks", "CI gate")
 # The lanes that build and test the app. A change to documentation alone starts neither, and
 # still passes the two required checks.
 CODE_CHECKS = ("Quick / macos-openssh", "Quick / simulator-core")
-# A job skipped by its own condition is never expanded, so the skipped Quick matrix reports this name.
+# Until December 2026 both were one matrix. A job skipped by its own condition is never expanded, so
+# on commits from then a skipped Quick matrix reports this name.
 SKIPPED_QUICK_CHECK = "Quick / ${{ matrix.lane }}"
 # How far back on main to look for a commit those lanes passed on.
 HISTORY_LIMIT = 50

@@ -44,11 +44,21 @@ SIMULATOR_LANES = {
 }
 # These lanes build first and may boot their disposable device between build and test execution.
 STAGED_LANES = ("simulator-core", "simulator-ui", "voiceover")
+# A shard is a set of whole classes in the core lane, whose tests share fixtures by class, and of
+# single methods in the UI lane, where one class holds most of the journeys.
+SHARD_UNITS = {"simulator-core": "class", "simulator-ui": "method"}
+DURATIONS = Path(__file__).resolve().parents[1] / ".github/test-durations.json"
+# What a built lane needs to run elsewhere: the test configuration, the apps and the test bundles.
+PRODUCT_PATTERNS = ("*.xctestrun", "*-iphonesimulator/*.app", "*-iphonesimulator/*.xctest",
+                    "*-iphonesimulator/*.bundle", "*-iphonesimulator/PackageFrameworks")
 DEFAULT_COMMAND_MINUTES = 30
 # Test execution that outgrows the default; an explicit --timeout-minutes still bounds every command.
 # VoiceOver's took 1,736 seconds on runner image 20261119.0378 (docs/CI_HISTORY.md, 20 November 2026).
 # After the UI inventory grew to 67 journeys, hosted runs reached 61-64 passing tests at 3,600 seconds.
 EXECUTION_DEADLINE_SECONDS = {"simulator-ui": 80 * 60, "voiceover": 45 * 60}
+# The UI lane's shards together have more than the whole lane's time, so that one slow runner is
+# not stopped: a third of the journeys takes about 19 minutes on a settled runner.
+SHARD_EXECUTION_SECONDS = 40 * 60
 # A new device's first boot on a hosted runner. Of 266 boots from 3 to 9 November the median took
 # 104 seconds, 20 took over three minutes and the slowest that finished took 298, counting both
 # commands. One was stopped at the old 300-second bound while the load was still 512, so it was
@@ -170,6 +180,66 @@ def selected_lanes(requested):
     if "simulator" in lanes and any(lane in lanes for lane in ("simulator-core", "simulator-ui")):
         raise ValueError("Choose the combined simulator lane or its core/UI lanes, not both")
     return lanes
+
+
+def parse_shard(text):
+    match = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not match or not 1 <= int(match[1]) <= int(match[2]):
+        raise argparse.ArgumentTypeError("Expected SHARD/COUNT, such as 1/3")
+    return int(match[1]), int(match[2])
+
+
+def shard_units(lane, expected, count, durations=None):
+    """Divide a lane's inventory into `count` disjoint lists of XCTest identifiers of similar length.
+
+    Every shard computes the same division from the same source, so together they are the inventory.
+    Recorded durations only balance it: a unit without one counts as the median and is never dropped.
+    """
+    recorded = (json.loads(DURATIONS.read_text()) if durations is None else durations).get(lane, {})
+    ordinary = sorted(recorded.values())[len(recorded) // 2] if recorded else 1
+    units = {name.split("/")[0] if SHARD_UNITS[lane] == "class" else name for name in expected}
+    if len(units) < count:
+        raise ValueError(lane + " has too few tests for " + str(count) + " shards")
+    shards = [[0, index, []] for index in range(count)]
+    for unit in sorted(units, key=lambda unit: (-recorded.get(unit, ordinary), unit)):
+        shortest = min(shards, key=lambda shard: (shard[0], shard[1]))
+        shortest[0] += recorded.get(unit, ordinary)
+        shortest[2].append(unit)
+    return [sorted(units) for _, _, units in shards]
+
+
+def shard_selection(lane, bundle, expected, shard, count, durations=None):
+    """This shard's expected results and its XCTest selection.
+
+    The first shard runs the whole bundle except what the others run, rather than a list of its own.
+    A test the source inventory missed therefore still runs, and fails the lane as an unexpected result.
+    """
+    shards = shard_units(lane, expected, count, durations)
+    mine = set(shards[shard - 1])
+    selected = {name for name in expected if name in mine or name.split("/")[0] in mine}
+    if shard > 1:
+        return selected, ["-only-testing:" + bundle + "/" + unit for unit in shards[shard - 1]]
+    return selected, ["-only-testing:" + bundle] + [
+        "-skip-testing:" + bundle + "/" + unit for others in shards[1:] for unit in others]
+
+
+def pack_products(derived, archive, metadata):
+    """Archive what other jobs need to test this build, labelled with the source it came from."""
+    products = derived / "Build/Products"
+    write_json(products / "source.json", {key: metadata[key] for key in ("commit", "source_tree_sha256")})
+    paths = sorted(str(path.relative_to(products)) for pattern in PRODUCT_PATTERNS for path in products.glob(pattern))
+    subprocess.run(["tar", "--zstd", "-cf", str(archive), "-C", str(products), "source.json", *paths], check=True, timeout=600)
+
+
+def test_configuration(products, scheme, metadata):
+    """The built scheme's .xctestrun file, only if it was built from exactly this source."""
+    built = json.loads((products / "source.json").read_text())
+    if any(built.get(key) != metadata[key] for key in ("commit", "source_tree_sha256")):
+        raise RuntimeError("The build products came from other source: " + str(built.get("commit")))
+    found = sorted(products.glob(scheme + "_*.xctestrun"))
+    if len(found) != 1:
+        raise RuntimeError("Expected one test configuration for " + scheme + ", found " + str(len(found)))
+    return found[0]
 
 
 def capture(command, cwd=None, timeout=300):
@@ -574,7 +644,8 @@ def reserve_simulator(udid, directory):
         yield
 
 
-def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_simulator=False, compilation_cache=None, execution_deadlines=EXECUTION_DEADLINE_SECONDS):
+def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_simulator=False, compilation_cache=None, execution_deadlines=EXECUTION_DEADLINE_SECONDS,
+                  shard=None, products=None, build_products=None):
     root, output = run.root, run.output
     base = ["xcodebuild", "-jobs", "2", "-project", "RemoteFiles.xcodeproj", "-scheme", "RemoteFiles",
             "-clonedSourcePackagesDirPath", packages, "-onlyUsePackageVersionsFromResolvedFile", "-derivedDataPath", derived] + ci_build_settings(compilation_cache)
@@ -591,11 +662,21 @@ def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_s
             **SIMULATOR_ALLOWED_SKIPS,
             **dict.fromkeys((name for name in expected if name.startswith("RealServerUITests/")), "Requires an opt-in real server."),
         }
+        if shard:
+            expected, execution_selection = shard_selection(lane, selection[0].split(":")[1], expected, *shard)
+        else:
+            execution_selection = selection
         sim_result = output / (lane + ".xcresult")
         simulator_base = list(base)
         simulator_base[simulator_base.index("-scheme") + 1] = scheme
         action = "test"
-        if lane in STAGED_LANES:
+        if products:
+            # Another job built these from the same source; see test_configuration.
+            if boot_simulator:
+                boot_selected_simulator(run, simulator)
+            simulator_base = ["xcodebuild", "-xctestrun", test_configuration(products, scheme, run.metadata)]
+            action = "test-without-building"
+        elif lane in STAGED_LANES:
             # Compilation must not consume the journeys' execution deadline.
             # CI keeps the disposable device shut down until these products exist.
             build = run.command(lane + "-build", simulator_base + ["-configuration", "Debug",
@@ -604,13 +685,19 @@ def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_s
                 "ARCHS=" + platform.machine(), "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-"] + selection + ["build-for-testing"])
             if build["status"] != "passed":
                 continue  # Never execute stale cached binaries after a failed build.
+            if build_products:
+                continue
             if boot_simulator:
                 boot_selected_simulator(run, simulator)
             action = "test-without-building"
-        sim = run.command(lane, wrapper + simulator_base + ["-configuration", "Debug", "-destination", "platform=iOS Simulator,id=" + simulator,
+        # A test configuration is already built and signed, and xcodebuild rejects build settings beside one.
+        settings = [] if products else ["-configuration", "Debug"]
+        signing = [] if products else ["CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-"]
+        sim = run.command(lane, wrapper + simulator_base + settings + ["-destination", "platform=iOS Simulator,id=" + simulator,
             "-resultBundlePath", sim_result, "-parallel-testing-enabled", "NO", "-collect-test-diagnostics", "never",
-            "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "180", "-maximum-test-execution-time-allowance", "360",
-            "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-"] + selection + [action], timeout=execution_deadlines.get(lane))
+            "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "180", "-maximum-test-execution-time-allowance", "360"]
+            + signing + execution_selection + [action],
+            timeout=min(SHARD_EXECUTION_SECONDS, execution_deadlines[lane]) if shard and lane in execution_deadlines else execution_deadlines.get(lane))
         run.tests(sim, expected, ordinary_skips, sim_result)
         if lane == "voiceover" and sim["status"] != "passed":
             collect_svg_diagnostics(output, simulator)
@@ -627,6 +714,9 @@ def main():
     parser.add_argument("--use-checkout", action="store_true", help="Validate a dedicated clean checkout directly (CI), with source hashes checked before/after")
     parser.add_argument("--boot-simulator", action="store_true", help="Boot the selected disposable device after building; requires a single core, UI or VoiceOver lane")
     parser.add_argument("--ci-compilation-cache", type=Path, help="Enable CI compiler caching at this external CAS directory, disable indexing, and record resource usage")
+    parser.add_argument("--shard", type=parse_shard, metavar="SHARD/COUNT", help="Run one disjoint part of a single core or UI lane, such as 1/3")
+    parser.add_argument("--build-products", type=Path, metavar="ARCHIVE", help="Only build the selected Simulator lanes, and archive what --products needs to test them")
+    parser.add_argument("--products", type=Path, metavar="DIR", help="Test an unpacked --build-products archive of this exact source instead of building")
     parser.add_argument("--allow-dirty", action="store_true", help="Capture current files with exact manifest/patch hashes")
     parser.add_argument("--source-packages", type=Path, help="Optional reusable Xcode locked-dependency checkout directory")
     parser.add_argument("--swift-scratch", type=Path, help="Optional reusable Swift build directory")
@@ -641,7 +731,13 @@ def main():
         parser.error(str(error))
     if args.boot_simulator and not (len(lanes) == 1 and lanes[0] in STAGED_LANES):
         parser.error("--boot-simulator requires exactly one of --lane " + ", ".join(STAGED_LANES))
-    needs_simulator = any(lane.startswith("simulator") or lane == "voiceover" for lane in lanes)
+    if args.shard and not (len(lanes) == 1 and lanes[0] in SHARD_UNITS):
+        parser.error("--shard requires exactly one of --lane " + ", ".join(SHARD_UNITS))
+    if args.build_products and args.products:
+        parser.error("Choose --build-products or --products, not both")
+    if (args.build_products or args.products) and not all(lane in STAGED_LANES for lane in lanes):
+        parser.error("--build-products and --products apply only to --lane " + ", ".join(STAGED_LANES))
+    needs_simulator = not args.build_products and any(lane.startswith("simulator") or lane == "voiceover" for lane in lanes)
     if needs_simulator and not args.simulator:
         parser.error("--simulator is required for the selected lanes")
     repo = Path(__file__).resolve().parents[1]
@@ -666,7 +762,8 @@ def main():
         metadata["started_utc"] = datetime.now(timezone.utc).isoformat()
         metadata["xcode"] = timed(phases, "xcode-version", lambda: capture(["xcodebuild", "-version"]))
         metadata["swift"] = timed(phases, "swift-version", lambda: capture(["swift", "--version"]))
-        metadata["requested_lanes"] = list(lanes)
+        metadata["requested_lanes"] = [lane + (" (shard %d of %d)" % args.shard if args.shard else "") +
+                                       (" (build only)" if args.build_products else "") for lane in lanes]
         metadata["full_acceptance"] = set(DEFAULT_LANES).issubset(lanes)
         if needs_simulator:
             inventory = timed(phases, "simulator-inventory", lambda: json.loads(capture(["xcrun", "simctl", "list", "devices", "available", "-j"])))
@@ -693,7 +790,10 @@ def main():
                        if needs_simulator else contextlib.nullcontext())
         with reservation:
             execute_lanes(run, lanes, packages, scratch, derived, args.simulator, args.boot_simulator, compilation_cache,
-                          {} if args.timeout_minutes else EXECUTION_DEADLINE_SECONDS)
+                          {} if args.timeout_minutes else EXECUTION_DEADLINE_SECONDS, shard=args.shard,
+                          products=args.products and args.products.expanduser().resolve(), build_products=args.build_products)
+        if args.build_products and all(lane["status"] == "passed" for lane in run.lanes):
+            timed(phases, "pack-products", lambda: pack_products(derived, args.build_products, metadata))
         verified_at = time.monotonic()
         frozen_manifest = json.loads((output / "source-manifest.json").read_text())
         verified_files = source_files(root) if args.use_checkout else [entry["path"] for entry in frozen_manifest]

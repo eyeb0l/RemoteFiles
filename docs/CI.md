@@ -18,18 +18,16 @@ within about twenty-five minutes and rarely fails for environmental reasons. The
 extended tiers run on three-CPU hosted runners, failed about one first attempt in
 three during October, and were re-run on the same commit 39 times, 22 of which then
 passed without a code change. They now run once per merged change, nightly, and
-before merge only when a change can be exercised nowhere else. The UI journeys start
-alongside the quick lanes: until 17 November 2026 they waited for them, which added about
-25 minutes to every run that included them. 10 of 78 such PR runs in the two weeks before
-had a quick lane fail first, so starting at once costs about 4 Mac-hours a week.
+before merge only when a change can be exercised nowhere else. No lane waits for
+another's tests: every simulator lane starts as soon as the shared build is ready, and the macOS
+and Release lanes start at once. A lane that fails first therefore no longer saves the others' time.
 
 ## Selection rules
 
 A push to `main` considers changes since the last validated base, because a new push can cancel the previous run. For an evidence-based skip, the [selector tests](../scripts/test_ci_scope.py) cover tree identity, ancestry, fork exclusion and completeness of the job listing.
 
 Any API error, timeout, rate limit or malformed response runs every selected lane, and the
-job log names the cause. The log also names the run behind each skip. When the quick lanes
-are skipped, VoiceOver and the Release compile start at once instead of waiting for them. A head that was behind `main`
+job log names the cause. The log also names the run behind each skip. A head that was behind `main`
 at merge never qualifies, even if its test merge matched the merged tree, because the API
 does not report which merge commit a run tested. The nightly run still executes every
 lane on `main`.
@@ -136,12 +134,14 @@ looked at by the guard; see
 
 ## Lanes
 
-Each Mac job runs one `scripts/test-acceptance.py --lane` against its dedicated
-checkout, with a fresh evidence directory and shared build caches. The core, UI and
-VoiceOver lanes record source identity and toolchain/device inventory while their
-disposable simulator is still shut down, run `build-for-testing` for
-`generic/platform=iOS Simulator`, compiling only for the Mac's own architecture, boot the device only after the build succeeds,
-allowing its first boot ten minutes,
+Each Mac job runs `scripts/test-acceptance.py` against its dedicated checkout, with a
+fresh evidence directory. **Build / simulator** runs `build-for-testing` once for the
+selected core, UI and VoiceOver lanes, for `generic/platform=iOS Simulator` and only for
+the Mac's own architecture, and passes the products to their jobs as an artifact of the
+same run. The archive names the commit and source hash it was built from, and a test job
+refuses one from any other source. Those jobs restore no cache and compile nothing: they
+record source identity and toolchain/device inventory while their disposable simulator is
+still shut down, boot it, allowing its first boot ten minutes,
 wait up to eight minutes for the 1-minute load average to fall below 40 per logical
 CPU, then run the same products with `test-without-building`. The wait costs almost no
 wall-clock time: without it the boot's load spike lengthens the tests instead, and two of
@@ -153,11 +153,11 @@ in the disposable simulator, such as Weather, Home and Wallet
 ([why](CI_HISTORY.md#26-december-2026-some-runners-stop-answering-once-the-simulator-boots)). What stays on is
 in `.github/simulator-services.json`. If a journey fails only in CI because a service is missing, add it there;
 `simslim profiles` lists them. The action pins the release and its SHA-256, so change both together.
-A failed build never boots the device or executes cached products. Each command receives a 30-minute
+A failed build starts no simulator job, and the gate fails. Each command receives a 30-minute
 deadline, except test execution in the VoiceOver lane, which receives 45 minutes, and in the UI
-lane, which receives 80 minutes for the whole
-journey inventory. Job ceilings are 95 minutes for the quick lanes, 45 for Release, 110 for
-VoiceOver and 145 for UI, each longer than its phases may take together. GitHub keeps no log or evidence from
+lane, which receives 40 minutes for each shard, or 80 for the whole
+journey inventory run locally. Job ceilings are 55 minutes for the macOS lane, 45 for Release, 75 for the
+build and the core lane, 85 for each UI shard and 90 for VoiceOver, each longer than its phases may take together. GitHub keeps no log or evidence from
 a job it ends itself, so the runner also stops a build or test command still running 15 minutes before the
 ceiling, and reports it as a failure. Booting and settling keep their own limits, about 27 minutes in all; methods receive 180/360-second allowances, and the Document actions
 VoiceOver journey asks for the 360-second maximum. The OpenSSH
@@ -166,7 +166,12 @@ fixture surrounds core and UI test execution.
 Each lane inventories the XCTest methods in its platform-specific sources and fails
 on a missing, extra, repeated, failed or unexpectedly skipped result, or an
 xcresult/log count mismatch. Only `SIMULATOR_ALLOWED_SKIPS` in the runner and the
-explicit real-server opt-in methods may skip. The macOS lane runs `swift test` with
+explicit real-server opt-in methods may skip. The UI journeys are divided between three jobs. Each works out the same
+division from the source inventory, balanced by `.github/test-durations.json`, and fails on any
+result but its own part's. The first shard runs the whole bundle except the other shards' methods,
+so a test the inventory missed still runs and fails the lane. A new test needs no entry in the
+durations: it counts as an average one until they are recorded again, and a repository check fails
+when the shards drift more than 15% apart. The macOS lane runs `swift test` with
 the fixture. The VoiceOver lane runs the `RemoteFilesAccessibility` scheme: a fixture
 app around the production reader and image views and the
 `RemoteFilesAccessibilityUITests` bundle it hosts, generated in the real project so
@@ -232,8 +237,10 @@ Budget every wait for that:
 Each job records its exact clean commit and source manifest, then verifies that
 builds leave source and lockfiles unchanged; dirty direct-checkout runs are rejected.
 Build caches live outside the evidence folder under one key per toolchain,
-architecture, platform, lane, dependency hash and source hash. A restore falls back
-to the same lane's most recent entry, then to any lane of the platform. Only pushes to
+architecture, platform, building job, dependency hash and source hash: the simulator build, the
+macOS lane and the Release compile. A restore falls back
+only to the same job's most recent entry. Until December 2026 it could take any lane's, so every
+entry grew by what it had restored; five of up to 4.6 GB then evicted each other from the 10 GB budget. Only pushes to
 `main` and the nightly run save new entries, so PR branches build on top of recently
 merged state and the repository's cache budget holds a recent entry for every lane. A push
 that skips a lane on evidence saves no entry for it, so that lane restores the nightly

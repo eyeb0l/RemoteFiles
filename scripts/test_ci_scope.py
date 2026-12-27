@@ -137,7 +137,8 @@ TREE = "a" * 40
 BASE = "b" * 40
 PR_HEAD = "c" * 40
 MERGED = "d" * 40
-UI_JOB, = ci_scope.LANE_JOBS["ui"]
+UI_JOBS = ci_scope.LANE_JOBS["ui"]
+UI_JOB = UI_JOBS[0]
 QUICK_JOBS = ci_scope.LANE_JOBS["quick"]
 VOICEOVER_JOB, = ci_scope.LANE_JOBS["voiceover"]
 RELEASE_JOB, = ci_scope.LANE_JOBS["release"]
@@ -149,7 +150,7 @@ def pull_request_run(**overrides):
 
 
 def jobs(ui="success", quick="success", voiceover="skipped", release="skipped"):
-    return [{"name": "Repository checks", "conclusion": "success"}, {"name": UI_JOB, "conclusion": ui},
+    return [{"name": "Repository checks", "conclusion": "success"}, *({"name": name, "conclusion": ui} for name in UI_JOBS),
             *({"name": name, "conclusion": quick} for name in QUICK_JOBS),
             {"name": VOICEOVER_JOB, "conclusion": voiceover}, {"name": RELEASE_JOB, "conclusion": release}]
 
@@ -208,7 +209,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(sum("/jobs?" in path for path in api.paths), 1)
 
     def test_uncertain_job_listing_discards_other_runs_evidence(self):
-        good = [{"name": UI_JOB, "conclusion": "success"}]
+        good = [{"name": name, "conclusion": "success"} for name in UI_JOBS]
         bad_listings = [
             {"jobs": good, "total_count": 101}, {"jobs": good, "total_count": 0},
             {"jobs": good}, {"jobs": good, "total_count": True}, {"jobs": good, "total_count": 1.0},
@@ -237,7 +238,9 @@ class EvidenceTests(unittest.TestCase):
                 self.assertIsNone(self.find(FakeAPI(run_jobs=jobs(ui=conclusion))))
 
     def test_missing_ui_job_does_not_skip(self):
-        self.assertIsNone(self.find(FakeAPI(run_jobs=[job for job in jobs() if job["name"] != UI_JOB])))
+        for missing in UI_JOBS:
+            with self.subTest(missing=missing):
+                self.assertIsNone(self.find(FakeAPI(run_jobs=[job for job in jobs() if job["name"] != missing])))
 
     def test_failed_job_sharing_the_ui_job_name_does_not_skip(self):
         self.assertIsNone(self.find(FakeAPI(run_jobs=jobs() + [{"name": UI_JOB, "conclusion": "failure"}])))
@@ -327,9 +330,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(set(self.evidence(FakeAPI(), wanted=ci_scope.LANE_JOBS)), {"quick", "ui"})
         self.assertEqual(set(self.evidence(FakeAPI(run_jobs=jobs(voiceover="success", release="success")),
                                            wanted=ci_scope.LANE_JOBS)), set(ci_scope.LANE_JOBS))
-        one_quick_lane_failed = jobs()
-        one_quick_lane_failed[2]["conclusion"] = "failure"
-        self.assertEqual(set(self.evidence(FakeAPI(run_jobs=one_quick_lane_failed), wanted=["quick", "ui"])), {"ui"})
+        for lane, other in (("quick", "ui"), ("ui", "quick")):
+            for failed in ci_scope.LANE_JOBS[lane]:
+                with self.subTest(failed=failed):
+                    listing = [{**job, "conclusion": "failure"} if job["name"] == failed else job for job in jobs()]
+                    self.assertEqual(set(self.evidence(FakeAPI(run_jobs=listing), wanted=["quick", "ui"])), {other})
         missing_quick_lane = [job for job in jobs() if job["name"] != QUICK_JOBS[1]]
         self.assertEqual(self.evidence(FakeAPI(run_jobs=missing_quick_lane), wanted=["quick"]), {})
 
@@ -437,7 +442,7 @@ class MainPushSelectionTests(unittest.TestCase):
         self.assertEqual(self.select(["Sources/RemoteFilesUI/FolderView.swift"], "--main-push"),
                          {"quick": "false", "ui": "false", "voiceover": "false", "release": "false"})
         self.assertIn("Quick / macos-openssh, Quick / simulator-core already passed on this tree in run 7 at " + PR_HEAD, self.log)
-        self.assertIn("Acceptance / simulator-ui already passed on this tree in run 7 at " + PR_HEAD, self.log)
+        self.assertIn(", ".join(UI_JOBS) + " already passed on this tree in run 7 at " + PR_HEAD, self.log)
         self.assertNotIn("no evidence", self.log)
 
     def test_main_push_runs_the_lanes_the_pull_request_did_not_pass(self):
@@ -455,7 +460,7 @@ class MainPushSelectionTests(unittest.TestCase):
         self.assertEqual(self.select(["Sources/RemoteFilesUI/FolderView.swift"], "--main-push", api=FakeAPI(runs=[])),
                          {"quick": "true", "ui": "true", "voiceover": "false", "release": "false"})
         self.assertIn("no evidence that a pull request run already passed Quick / macos-openssh, Quick / simulator-core, "
-                      "Acceptance / simulator-ui on this tree", self.log)
+                      + ", ".join(UI_JOBS) + " on this tree", self.log)
 
     def test_main_push_with_an_api_failure_runs_every_selected_lane(self):
         api = mock.Mock(side_effect=subprocess.CalledProcessError(1, "gh"))
@@ -508,13 +513,13 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_lane_job_names_are_the_ones_the_workflow_produces(self):
         self.assertEqual(ci_scope.LANE_JOBS, {"quick": ("Quick / macos-openssh", "Quick / simulator-core"),
-                                              "ui": ("Acceptance / simulator-ui",), "voiceover": ("Acceptance / voiceover",),
+                                              "ui": ("Acceptance / simulator-ui 1/3", "Acceptance / simulator-ui 2/3", "Acceptance / simulator-ui 3/3"),
+                                              "voiceover": ("Acceptance / voiceover",),
                                               "release": ("Acceptance / release-device-compile",)})
-        self.assertIn("name: Quick / ${{ matrix.lane }}\n", self.workflow)
-        self.assertIn("lane: [macos-openssh, simulator-core]\n", self.workflow)
-        for name in ("Acceptance / simulator-ui", "Acceptance / voiceover", "Acceptance / release-device-compile"):
-            self.assertIn("name: " + name + "\n", self.workflow)
-        self.assertNotIn("shard:", self.workflow)
+        for name in ("Quick / macos-openssh", "Quick / simulator-core", "Acceptance / simulator-ui ${{ matrix.shard }}",
+                     "Acceptance / voiceover", "Acceptance / release-device-compile"):
+            self.assertIn("    name: " + name + "\n", self.workflow)
+        self.assertIn("        shard: [1/3, 2/3, 3/3]\n", self.workflow)
 
     def test_selector_can_read_run_results_and_nothing_can_write(self):
         permissions = self.workflow.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0]

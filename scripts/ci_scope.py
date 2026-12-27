@@ -39,7 +39,7 @@ JOBS_PER_PAGE = 100
 # The jobs that prove each lane. A push to main skips a lane when a pull request run already
 # passed every one of its jobs on the same tree.
 LANE_JOBS = {"quick": ("Quick / macos-openssh", "Quick / simulator-core"),
-             "ui": ("Acceptance / simulator-ui",),
+             "ui": ("Acceptance / simulator-ui 1/3", "Acceptance / simulator-ui 2/3", "Acceptance / simulator-ui 3/3"),
              "voiceover": ("Acceptance / voiceover",),
              "release": ("Acceptance / release-device-compile",)}
 

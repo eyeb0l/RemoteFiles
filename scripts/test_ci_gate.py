@@ -20,6 +20,7 @@ def context(paths=(), **selection):
         "repository-checks": {"result": "success", "outputs": outputs},
         **{job: {"result": "success" if outputs[output] == "true" else "skipped"}
            for job, output in ci_gate.LANE_OUTPUTS.items()},
+        ci_gate.BUILD_JOB: {"result": "success" if "true" in [outputs[output] for output in ci_gate.BUILD_OUTPUTS] else "skipped"},
     }
 
 
@@ -30,7 +31,22 @@ class CIGateTests(unittest.TestCase):
     def test_ordinary_code_requires_quick_success(self):
         needs = context(["Sources/RemoteFilesUI/FolderView.swift"])
         self.assertEqual(ci_gate.validate(needs), [])
-        needs["quick"]["result"] = "skipped"
+        for job in ("macos-openssh", "simulator-core"):
+            with self.subTest(job=job):
+                needs = context(["Sources/RemoteFilesUI/FolderView.swift"])
+                needs[job]["result"] = "skipped"
+                self.assertTrue(ci_gate.validate(needs))
+
+    def test_any_selected_simulator_lane_requires_the_build_it_tests(self):
+        for output in ci_gate.BUILD_OUTPUTS:
+            for result in ("failure", "cancelled", "skipped", "", None):
+                with self.subTest(output=output, result=result):
+                    needs = context(**{output: "true"})
+                    self.assertEqual(ci_gate.validate(needs), [])
+                    needs[ci_gate.BUILD_JOB]["result"] = result
+                    self.assertTrue(ci_gate.validate(needs))
+        needs = context(["docs/CI.md"])
+        needs[ci_gate.BUILD_JOB]["result"] = "failure"
         self.assertTrue(ci_gate.validate(needs))
 
     def test_ui_change_requires_ui_success(self):
@@ -104,7 +120,7 @@ class CIGateTests(unittest.TestCase):
         script = Path(ci_gate.__file__)
         for result in ("success", "failure", "skipped", "cancelled"):
             needs = context(["Sources/RemoteFilesCore/HostTrustStore.swift"])
-            needs["quick"]["result"] = result
+            needs["simulator-core"]["result"] = result
             run = subprocess.run([sys.executable, "-B", str(script)], env={**os.environ, "CI_NEEDS": json.dumps(needs)},
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0 if result == "success" else 1, run.stderr)
@@ -118,36 +134,32 @@ class WorkflowGateContractTests(unittest.TestCase):
         gate = blocks.pop("ci-gate")
         needs = re.search(r"^    needs: \[(.*?)\]$", gate, re.M).group(1).split(", ")
         self.assertEqual(set(needs), set(blocks))
-        self.assertEqual(set(needs), {"repository-checks", *ci_gate.LANE_OUTPUTS})
+        self.assertEqual(set(needs), {"repository-checks", ci_gate.BUILD_JOB, *ci_gate.LANE_OUTPUTS})
         for line in ("name: CI gate", "if: ${{ always() }}", "runs-on: ubuntu-24.04",
                      "CI_NEEDS: ${{ toJSON(needs) }}", "run: python3 -B scripts/ci_gate.py"):
             self.assertIn(line, gate)
-        # A failed matrix child must propagate to the aggregate quick result.
-        self.assertIn("fail-fast: false", blocks["quick"])
+        # Every shard must finish and report, and a failed one must fail the aggregate UI result.
+        self.assertIn("fail-fast: false", blocks["simulator-ui"])
         self.assertNotIn("continue-on-error:", self.workflow)
 
-    def test_ui_journeys_start_alongside_the_quick_lanes(self):
+    def test_each_lane_starts_as_soon_as_what_it_needs_is_ready(self):
+        """No lane waits for another's tests, and the implicit success() refuses to test a failed build."""
         blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", self.workflow.split("\njobs:\n")[1], re.M | re.S))
-        self.assertIn("    needs: repository-checks\n", blocks["simulator-ui"])
-        # The implicit success() requires Repository checks; no quick result is consulted.
-        self.assertIn("    if: needs.repository-checks.outputs.ui == 'true'\n", blocks["simulator-ui"])
-        self.assertNotIn("needs.quick", blocks["simulator-ui"])
-
-    def test_acceptance_lanes_wait_for_quick_lanes_unless_a_main_push_skipped_them(self):
-        """Quick lanes that ran must have passed; a skipped quick matrix is accepted only when it was not selected."""
-        blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", self.workflow.split("\njobs:\n")[1], re.M | re.S))
-        self.assertIn("    if: needs.repository-checks.outputs.quick == 'true'\n", blocks["quick"])
         for job, output in ci_gate.LANE_OUTPUTS.items():
-            if job in ("quick", "simulator-ui"):
-                continue
             with self.subTest(job=job):
-                condition = re.search(r"^    if: >-\n((?:      .*\n)+)", blocks[job], re.M).group(1)
-                self.assertEqual(" ".join(condition.split()),
-                                 "${{ !cancelled() && needs.repository-checks.result == 'success' "
-                                 "&& needs.repository-checks.outputs." + output + " == 'true' "
-                                 "&& (needs.quick.result == 'success' "
-                                 "|| (needs.quick.result == 'skipped' && needs.repository-checks.outputs.quick == 'false')) }}")
-                self.assertIn("    needs: [repository-checks, quick]\n", blocks[job])
+                needs = "repository-checks" if job in ("macos-openssh", "release-device-compile") else "[repository-checks, simulator-build]"
+                self.assertIn("    needs: " + needs + "\n", blocks[job])
+                self.assertIn("    if: needs.repository-checks.outputs." + output + " == 'true'\n", blocks[job])
+
+    def test_the_build_runs_for_exactly_the_selected_simulator_lanes(self):
+        blocks = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", self.workflow.split("\njobs:\n")[1], re.M | re.S))
+        build = blocks[ci_gate.BUILD_JOB]
+        self.assertIn("    needs: repository-checks\n", build)
+        condition = re.search(r"^    if: >-\n((?:      .*\n)+)", build, re.M).group(1)
+        self.assertEqual(" ".join(condition.split()),
+                         " || ".join("needs.repository-checks.outputs." + output + " == 'true'" for output in ci_gate.BUILD_OUTPUTS))
+        for output, lane in (("quick", "simulator-core"), ("ui", "simulator-ui"), ("voiceover", "voiceover")):
+            self.assertIn("${{ needs.repository-checks.outputs." + output + " == 'true' && '" + lane + "' || '' }}", build)
 
 
 if __name__ == "__main__":
