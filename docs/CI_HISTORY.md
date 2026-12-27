@@ -40,15 +40,17 @@ load then stayed near 430.
 launchd overrides before its first boot. Search, photos, speech and the accessibility assets stay on. On one
 Mac it took an iPhone 18 Pro simulator from 230 processes and 2.19 GB to 129 and 1.05 GB.
 
-Run [52019925822](https://github.com/eyeb0l/RemoteFiles/actions/runs/52019925822) passed every lane that way,
-with the usual methods skipped. Against the lanes that passed on 26 December without it:
+Two runs used it, with the usual methods skipped. Run [52019925822](https://github.com/eyeb0l/RemoteFiles/actions/runs/52019925822)
+passed every lane. In run [52027514775](https://github.com/eyeb0l/RemoteFiles/actions/runs/52027514775) the
+simulator-ui runner lost contact with GitHub after 57 minutes and left no log, so nobody can say whether it was
+overloaded; every other lane passed. Against the lanes that passed on 26 December without it:
 
 | | Stock | Slimmed |
 |---|---|---|
-| Settle wait | 345 s to the 480 s limit | 106–121 s |
-| Mean load during simulator-core | 50–127 | 31 |
+| Settle wait | 345 s to the 480 s limit | 91–121 s |
+| Mean load during simulator-core | 50–127 | 26 and 31 |
 | Mean load during simulator-ui | 51–94 | 12 |
-| simulator-core job | 33–40 min | 22 min |
+| simulator-core job | 33–40 min | 22 and 23 min |
 | simulator-ui job | 79–88 min | 63 min |
 
 **When a runner still sticks.** If the load has not fallen by the end of the settle wait, the runner now makes
@@ -56,7 +58,8 @@ the `ps` check itself, and three misses before two answers in a row fail the lan
 first version accepted a single answer, and a stuck runner gave one. Replayed on the 54 lanes, the rule stops
 the seven and none in which a test finished.
 
-**Not known.** Why the kernel takes all the CPU time on some runners and not others.
+**Not known.** Why the kernel takes all the CPU time on some runners and not others, and whether slimming
+prevents it or only makes it rarer. A runner that loses contact still leaves nothing behind.
 
 ## 18 December 2026: Gate guard had not run since 2 December
 
