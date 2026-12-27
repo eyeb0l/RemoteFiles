@@ -106,18 +106,6 @@ def boot_selected_simulator(run, simulator):
             timed(phases, "host-check", require_host)
 
 
-def collect_svg_diagnostics(output, simulator):
-    """Only this preview category is public, content-free lifecycle state. Collection is
-    bounded and best-effort: the XCTest failure stays the lane's reported failure."""
-    command = ["xcrun", "simctl", "spawn", simulator, "log", "show", "--last", "30m", "--style", "compact", "--info",
-               "--predicate", 'subsystem == "dev.iris.RemoteFiles" AND category == "SVGPreview"']
-    try:
-        with (output / "svg-rendering.log").open("w") as handle:
-            subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, timeout=120)
-    except (OSError, subprocess.SubprocessError) as error:
-        print("SVG lifecycle log collection failed: " + str(error), flush=True)
-
-
 def settle_after_boot(threshold=None, limit=480, interval=15, load=os.getloadavg, sleep=time.sleep, clock=time.monotonic):
     """A freshly booted simulator starts its widgets and system services for several minutes.
     On a three-CPU hosted runner the 1-minute load then sits at 400-600 and falls to about
@@ -609,8 +597,6 @@ def execute_lanes(run, lanes, packages, scratch, derived, simulator=None, boot_s
             "-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", "180", "-maximum-test-execution-time-allowance", "360",
             "CODE_SIGNING_ALLOWED=YES", "CODE_SIGN_IDENTITY=-"] + selection + [action], timeout=execution_deadlines.get(lane))
         run.tests(sim, expected, ordinary_skips, sim_result)
-        if lane == "voiceover" and sim["status"] != "passed":
-            collect_svg_diagnostics(output, simulator)
     if "release-device-compile" in lanes:
         run.command("release-device-compile", base + ["-configuration", "Release", "-destination", "generic/platform=iOS", "CODE_SIGNING_ALLOWED=NO", "build"])
 

@@ -368,48 +368,6 @@ class LogResultTests(unittest.TestCase):
             self.assertEqual(acceptance.log_tests(log), {})
 
 
-class VoiceOverLaneTests(unittest.TestCase):
-    root = Path(__file__).resolve().parents[1]
-
-    def run_lane_ending(self, status, directory):
-        class Lane:
-            root = self.root
-            output = Path(directory)
-            commands = []
-            def command(self, name, command, timeout=None):
-                self.commands.append((name, command))
-                return {"status": "passed" if name.endswith("-build") else status}
-            def tests(self, *args, **kwargs):
-                pass
-        run = Lane(); run.commands = []
-        acceptance.execute_lanes(run, ["voiceover"], Path("packages"), Path("scratch"), Path("derived"), "owned-simulator")
-        return run
-
-    def test_failed_lane_collects_only_the_svg_lifecycle_category_from_its_own_simulator(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(acceptance.subprocess, "run") as collect:
-            self.run_lane_ending("failed", directory)
-        command = collect.call_args.args[0]
-        self.assertEqual(command[:4], ["xcrun", "simctl", "spawn", "owned-simulator"])
-        self.assertIn('subsystem == "dev.iris.RemoteFiles" AND category == "SVGPreview"', command)
-        self.assertIsNotNone(collect.call_args.kwargs.get("timeout"), "A stalled log query must not hold the lane")
-
-    def test_passing_lane_collects_no_diagnostics(self):
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(acceptance.subprocess, "run") as collect:
-            self.run_lane_ending("passed", directory)
-            self.assertFalse((Path(directory) / "svg-rendering.log").exists())
-        collect.assert_not_called()
-
-    def test_diagnostic_failure_leaves_the_lane_failure_as_the_report(self):
-        for error in (subprocess.TimeoutExpired("log", 120), OSError("no simctl")):
-            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory, \
-                 patch.object(acceptance.subprocess, "run", side_effect=error), \
-                 contextlib.redirect_stdout(io.StringIO()) as printed:
-                self.run_lane_ending("failed", directory)
-                self.assertIn("SVG lifecycle log collection failed", printed.getvalue())
-
-
 class LaneSelectionTests(unittest.TestCase):
     def test_default_keeps_full_acceptance_and_rejects_overlapping_inventories(self):
         self.assertEqual(acceptance.selected_lanes(None), acceptance.DEFAULT_LANES)

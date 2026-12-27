@@ -171,9 +171,8 @@ the fixture. The VoiceOver lane runs the `RemoteFilesAccessibility` scheme: a fi
 app around the production reader and image views and the
 `RemoteFilesAccessibilityUITests` bundle it hosts, generated in the real project so
 they share DerivedData and the compilation cache with the app and UI targets. Its
-journeys use local fixtures only, so no OpenSSH fixture runs and no method may skip;
-when the lane fails it also retains `svg-rendering.log`, the SVG preview's lifecycle
-log. The Release lane compiles the app for `generic/platform=iOS` without signing.
+journeys use local fixtures only, so no OpenSSH fixture runs and no method may skip.
+The Release lane compiles the app for `generic/platform=iOS` without signing.
 There are no automatic retries anywhere.
 
 ## Runner timing budgets
