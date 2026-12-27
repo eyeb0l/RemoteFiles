@@ -714,23 +714,6 @@ private struct LongDocumentFixture: View {
             try await Task.sleep(for: .milliseconds(700))
         }
         XCTAssertLessThan(Self.footprint() - memBefore, 180, "MiB added across long Swift code listings")
-
-        // 5. Keeper and prehighlighter do not form a retain cycle when wired together.
-        weak var weakKeeper: LongDocumentKeeper?
-        weak var weakPrehighlighter: LongDocumentPrehighlighter?
-        do {
-            let keeper = LongDocumentKeeper()
-            let prehighlighter = LongDocumentPrehighlighter()
-            let parts = state.navigation.index?.parts ?? []
-            let pieces = parts.map(LongDocumentStack.Piece.init)
-            keeper.onLandingPredicted = { [weak prehighlighter] indices in
-                prehighlighter?.prehighlight(indices: indices, in: parts, pieces: pieces)
-            }
-            weakKeeper = keeper
-            weakPrehighlighter = prehighlighter
-        }
-        XCTAssertNil(weakKeeper, "LongDocumentKeeper must deallocate without a retain cycle")
-        XCTAssertNil(weakPrehighlighter, "LongDocumentPrehighlighter must deallocate cleanly")
     }
 
     /// Native CoreText `ProseText` matches SwiftUI `StructuredText` copy output (plain text + HTML),

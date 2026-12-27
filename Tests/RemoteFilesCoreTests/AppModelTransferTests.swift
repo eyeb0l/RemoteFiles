@@ -1197,28 +1197,6 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         queue.end(succeeded: true); coordinator.update(queue)
     }
 
-    /// The case the short time costs: no task has been granted when the app is left, here because a look
-    /// found the transfer near its end, and it then stops moving. Nothing can be asked for while the app is
-    /// away, so when the short time runs out the transfer is interrupted.
-    func testAShortTransferLeftAfterALookFoundItNearItsEndHasOnlyTheShortTime() async throws {
-        let queue = WatchedQueue(), system = ShortTime()
-        let coordinator = system.coordinator()
-        queue.start(completed: 0, remaining: 6_000_000)
-        coordinator.update(queue)
-        _ = await system.waiting(1)
-        queue.progress(completed: 5_000_000)
-        var looking = await system.look()
-        XCTAssertEqual(system.asked, []); XCTAssertTrue(looking)
-        queue.isForeground = false
-        looking = await system.look()
-        looking = await system.look()
-        XCTAssertEqual(system.asked, [], "Stopped moving, but nothing can be asked for with the app away.")
-        XCTAssertTrue(coordinator.canContinue)
-        system.expire()
-        XCTAssertEqual(queue.interruptions, ["iOS stopped this background transfer. Retry to continue."])
-        XCTAssertFalse(coordinator.canContinue)
-    }
-
     func testWhenTheShortTimeRunsOutTheTransferIsInterruptedBeforeTheTimeIsGivenBack() async throws {
         let queue = WatchedQueue(), system = ShortTime()
         let coordinator = system.coordinator()

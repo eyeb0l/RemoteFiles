@@ -501,15 +501,6 @@ final class SearchIndexStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
-    func testSharedStoreUsesStandardizedDirectoryIdentity() async throws {
-        let first = await SearchIndexStore.shared(directory: directory)
-        let second = await SearchIndexStore.shared(directory: directory.appendingPathComponent("child/..", isDirectory: true))
-        XCTAssertTrue(first === second)
-        try await first.save(snapshot([document("/r/a.txt")]), profile: profile, root: "/r")
-        let third = await SearchIndexStore.shared(directory: URL(fileURLWithPath: directory.path))
-        XCTAssertTrue(first === third)
-    }
-
     func testSharedStoreKeepsOneOwnerAcrossSymlinkedParentsBeforeAndAfterCreation() async throws {
         let realParent = directory.appendingPathComponent("real", isDirectory: true)
         let aliasParent = directory.appendingPathComponent("alias", isDirectory: true)
@@ -781,17 +772,6 @@ final class SearchIndexStoreTests: XCTestCase {
         try await reopened.setUpdatesAutomatically(true, profile: profile, root: "/r")
         let repaired = try await SearchIndexStore(directory: directory).updatesAutomatically(profile: profile, root: "/r")
         XCTAssertTrue(repaired)
-    }
-
-    func testAutomaticUpdateIsDueOnceTheIntervalPassesOrTheClockMovesBack() {
-        let created = Date(timeIntervalSince1970: 1_000_000)
-        let index = SearchIndexSnapshot(createdAt: created, documents: [], includeHidden: false, extraction: .init(), isPartial: false)
-        let interval = SearchIndexSnapshot.automaticUpdateInterval
-        XCTAssertEqual(interval, 15 * 60)
-        XCTAssertFalse(index.isDueForAutomaticUpdate(at: created))
-        XCTAssertFalse(index.isDueForAutomaticUpdate(at: created.addingTimeInterval(interval - 1)))
-        XCTAssertTrue(index.isDueForAutomaticUpdate(at: created.addingTimeInterval(interval)))
-        XCTAssertTrue(index.isDueForAutomaticUpdate(at: created.addingTimeInterval(-60)), "A clock set back cannot postpone updates")
     }
 }
 

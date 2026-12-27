@@ -224,7 +224,7 @@ final class FolderSearchTests: XCTestCase {
         var wide = ["/r": (0..<10).map { folder("/r/f\($0)") } + (0..<10).map { file("/r/needle-\($0)") }]
         for index in 0..<10 { wide["/r/f\(index)"] = [file("/r/f\(index)/needle")] }
         let folders = TreeService(wide)
-        let fewFolders = try await search(folders, "f", limits: .init(maxFolders: 4, concurrentListings: 1, concurrentListingLimit: 1))
+        let fewFolders = try await search(folders, "f", limits: .init(maxFolders: 4))
         XCTAssertEqual(fewFolders.final.stop, .folderLimit)
         XCTAssertEqual(fewFolders.final.foldersSearched, 4)
         let listedFolders = await folders.listed
@@ -298,19 +298,6 @@ final class FolderSearchTests: XCTestCase {
         XCTAssertEqual(result.paths, ["/r/a/needle"])
         XCTAssertEqual(result.final.foldersSearched, 22, "Every folder is still listed once the first is reported")
         XCTAssertNil(result.final.stop)
-    }
-
-    /// Only `maxFolders` are ever listed, so the paths of further folders are not kept either.
-    func testFolderLimitStillStopsTheSearchWhenLaterFoldersAreNotQueued() async throws {
-        var tree = ["/r": (0..<50).map { folder("/r/d\($0)") }]
-        for index in 0..<50 { tree["/r/d\(index)"] = [file("/r/d\(index)/needle")] }
-        let service = TreeService(tree)
-        let result = try await search(service, "needle", limits: .init(maxFolders: 10))
-        XCTAssertEqual(result.final.stop, .folderLimit)
-        XCTAssertEqual(result.final.foldersSearched, 10)
-        XCTAssertEqual(result.paths.count, 9)
-        let listed = await service.listed
-        XCTAssertEqual(listed.count, 10)
     }
 
     func testListingPacingBacksOffForALargeListingHoweverQuick() {

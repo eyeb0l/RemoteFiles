@@ -23,6 +23,8 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
             XCTFail("Replaced an occupied name")
         } catch RemoteSaveError.changed {}
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: copy)), original)
+        _ = try await server.service.saveFile(profile: server.profile, path: parent + "/new.txt", contents: Data(), expecting: .absent, limit: 128)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: parent + "/new.txt")), Data(), "New File creates an empty one")
         let alias = server.folder + "/alias"
         try files.createSymbolicLink(atPath: alias, withDestinationPath: parent)
         do {

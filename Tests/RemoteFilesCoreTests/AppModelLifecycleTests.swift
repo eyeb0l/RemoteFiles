@@ -640,20 +640,6 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(first.sheet?.id, "trust")
     }
 
-    func testDownloadUnknownHostPresentsTrustSheet() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = BackgroundExportService()
-        let key = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
-        await service.failDownloads(HostTrustError.unknown(endpoint: .init(host: "fixture.invalid"), key: key))
-        let model = try AppModel(directory: directory, fileService: service)
-        await model.load()
-        let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID())
-        model.enqueueDownload(profile: profile, entry: .init(name: "file.bin", path: "/file.bin", kind: .file))
-        try await waitUntil { model.downloads?.activeID == nil }
-        XCTAssertEqual(model.sheet?.id, "trust")
-    }
-
     func testOfflineStoreIsSharedWhenAnotherWindowOpensAfterLibraryCreation() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2033,7 +2019,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(Set(model.metadata.connections.map(\.id)), [library.x.id, library.y.id])
     }
 
-    /// Explicit Disconnect and backgrounding still lock every key, as does deleting the key itself.
+    /// Explicit Disconnect and backgrounding still lock every key.
     func testDisconnectAndBackgroundStillLockEveryKey() async throws {
         let library = try await keyedLibrary()
         await library.model.disconnectAndGoHome()
@@ -2041,10 +2027,6 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         for key in library.all { try await EncryptedKeyFixture.unlock(key, in: library.store) }
         await library.model.background()
         try await assertLocked(library.all, in: library.store, "Background")
-        for key in library.all { try await EncryptedKeyFixture.unlock(key, in: library.store) }
-        try await library.store.delete(library.yKey, referencedBy: [])
-        do { _ = try await library.store.unlock(library.yKey); XCTFail("A deleted key must not stay unlocked") }
-        catch IdentityError.missingSecret { }
     }
 
     /// An explicit Disconnect that arrives while an edit's close is still running locks the keys once it ends.

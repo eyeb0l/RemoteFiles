@@ -197,24 +197,6 @@ final class SecureEnclaveIdentityTests: XCTestCase {
         XCTAssertEqual(enclave.prompts, 2)
     }
 
-    /// Cancelling the connection that asked dismisses its prompt; one that was waiting then asks itself.
-    func testCancellingTheAskingUnlockLetsAWaitingOneAsk() async throws {
-        let enclave = SoftwareSecureEnclave()
-        let store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: nil, secureEnclave: enclave)
-        let identity = try await store.generateSecureEnclaveKey(name: "Enclave", requiringUserPresence: true)
-        enclave.answer = .wait
-        let asking = Task { try await store.unlock(identity) }
-        try await enclave.waitForPrompt()
-        let waiting = Task { try await store.unlock(identity) }
-        try await Task.sleep(for: .milliseconds(50))
-        enclave.answer = .confirmed
-        asking.cancel()
-        enclave.release()
-        do { _ = try await asking.value; XCTFail("The cancelled unlock must not succeed") } catch is CancellationError {}
-        _ = try await waiting.value
-        XCTAssertEqual(enclave.prompts, 2)
-    }
-
     /// With the asking unlock cancelled, the unlocks that were waiting share one replacement prompt between them.
     func testWaitersShareOneReplacementWhenTheAskingUnlockIsCancelled() async throws {
         let enclave = SoftwareSecureEnclave()

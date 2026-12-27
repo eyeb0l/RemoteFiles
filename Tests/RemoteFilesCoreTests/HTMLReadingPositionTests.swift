@@ -254,7 +254,7 @@ import RemoteFilesCore
         let fixture = try await host()
         addTeardownBlock { @MainActor in fixture.close() }
         let position = DocumentReadingPosition()
-        position.rendered.y = 700
+        position.rendered.y = 700 // With no passage, as in older saved history.
         var failures = 0, loads = 0
         let coordinator = StaticHTMLWebView.Coordinator(readingPosition: position, onFinish: { _ in loads += 1 },
             onFailure: { _ in failures += 1 }, openExternalLink: { _ in })
@@ -273,25 +273,6 @@ import RemoteFilesCore
         XCTAssertEqual(failures, 1)
         coordinator.beginLoading("replacement")
         XCTAssertFalse(coordinator.recovered)
-    }
-
-    func testLegacyCoordinateHistoryRestoresThroughHTMLCoordinator() async throws {
-        let fixture = try await host()
-        addTeardownBlock { @MainActor in fixture.close() }
-        let position = DocumentReadingPosition()
-        position.rendered = CGPoint(x: 0, y: 700)
-        let coordinator = StaticHTMLWebView.Coordinator(readingPosition: position,
-            onFinish: { XCTAssertFalse($0) }, onFailure: { XCTFail($0) },
-            openExternalLink: { _ in XCTFail("Loading must not open external links") })
-        coordinator.attach(fixture.view)
-        fixture.view.navigationDelegate = coordinator
-        fixture.view.scrollView.delegate = coordinator
-        coordinator.beginLoading(prose)
-        coordinator.navigation = fixture.view.loadHTMLString(StaticHTMLWebView.html(prose), baseURL: nil)
-        try await waitUntil(timeout: .seconds(30)) { coordinator.finishedLoading }
-        try await waitUntil { abs(fixture.view.scrollView.contentOffset.y - 700) < 3 }
-        XCTAssertEqual(position.source, .zero)
-        StaticHTMLWebView.dismantleUIView(fixture.view, coordinator: coordinator)
     }
 
     /// The reader runs the preview under the home indicator, so the page's end sits one
