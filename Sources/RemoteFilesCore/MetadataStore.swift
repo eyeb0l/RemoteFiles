@@ -32,7 +32,6 @@ package final class SharedFileStores<Store: AnyObject>: @unchecked Sendable {
 public actor MetadataStore {
     private let fileURL: URL
     private var metadata: AppMetadata
-    private var removedRecentIDs: Set<UUID> = []
     /// The library as saved, which save it was, counted from this store's start, and who made it.
     /// A window compares the count with the last it has seen: a report of something it already has,
     /// arriving late, must not replace what it has saved since.
@@ -66,10 +65,6 @@ public actor MetadataStore {
     }
     @discardableResult
     public func save(_ value: AppMetadata, origin: UUID? = nil) throws -> Saved {
-        var value = value
-        // A save captured before removal must not resurrect that same entry. Opening the
-        // file again creates a fresh ID, so legitimate new visits remain unaffected.
-        value.recents.removeAll { removedRecentIDs.contains($0.id) }
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let bytes = try JSONEncoder().encode(value)
         #if os(iOS)
@@ -105,13 +100,4 @@ public actor MetadataStore {
         return stream
     }
     private func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
-
-    /// Removes the library entry, never the remote file or a favourite pointing to it.
-    public func removeRecent(id: UUID, origin: UUID? = nil) throws {
-        guard metadata.recents.contains(where: { $0.id == id }) else { removedRecentIDs.insert(id); return }
-        var candidate = metadata
-        candidate.recents.removeAll { $0.id == id }
-        try save(candidate, origin: origin)
-        removedRecentIDs.insert(id)
-    }
 }

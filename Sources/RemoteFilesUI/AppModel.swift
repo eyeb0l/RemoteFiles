@@ -1127,11 +1127,7 @@ final class AppModel {
         }
     }
     func removeRecent(_ location: SavedLocation) async {
-        do {
-            if !demo { try await metadataStore.removeRecent(id: location.id, origin: libraryOrigin) }
-            metadata.recents.removeAll { $0.id == location.id }
-            if !demo { takeIn(await metadataStore.current()) }
-        } catch { errorMessage = "Couldn’t remove this recent entry. \(error.localizedDescription)" }
+        await updateLibrary { $0.recents.removeAll { $0.id == location.id } }
     }
     /// Escalates like `handle`, but describes a chosen file or folder that moved or now leads
     /// elsewhere in its own terms. The document-link message would blame the starting folder,
