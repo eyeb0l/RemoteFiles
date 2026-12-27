@@ -9,20 +9,8 @@ extension AttributeScopes {
       public static let name = "Textual.Attachment"
     }
 
-    /// Stores a URL for a custom emoji placeholder.
-    ///
-    /// Textual uses this attribute as an intermediate representation before resolving emoji into
-    /// an attachment.
-    public enum EmojiURLAttribute: AttributedStringKey {
-      public typealias Value = URL
-      public static let name = "Textual.EmojiURL"
-    }
-
     /// A property for accessing an attachment attribute.
     public let attachment: AttachmentAttribute
-
-    /// A property for accessing an emoji URL attribute.
-    public let emojiURL: EmojiURLAttribute
 
     public let foundation: AttributeScopes.FoundationAttributes
   }

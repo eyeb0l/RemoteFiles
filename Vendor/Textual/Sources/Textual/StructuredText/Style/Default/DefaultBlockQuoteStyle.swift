@@ -37,19 +37,3 @@ extension StructuredText.BlockQuoteStyle where Self == StructuredText.DefaultBlo
     .init(backgroundColor: .asideBackground, borderColor: .asideBorder)
   }
 }
-
-@available(tvOS, unavailable)
-@available(watchOS, unavailable)
-#Preview {
-  StructuredText(
-    markdown: """
-      The sky above the port was the color of television, tuned to a dead channel.
-
-      > Outside of a dog, a book is man's best friend. Inside of a dog it's too dark to read.
-
-      It was a bright cold day in April, and the clocks were striking thirteen.
-      """
-  )
-  .padding()
-  .textual.textSelection(.enabled)
-}

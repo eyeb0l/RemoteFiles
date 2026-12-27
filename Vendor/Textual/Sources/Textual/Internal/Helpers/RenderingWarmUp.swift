@@ -52,7 +52,7 @@ enum RenderingWarmUp {
   static var viewTypes: [any View.Type] {
     [
       StructuredText.self,
-      WithAttachments<Selection>.self,
+      Selection.self,
       StructuredText.BlockContent<AttributedString>.self,
       StructuredText.BlockContent<AttributedSubstring>.self,
       StructuredText.BlockVStack<ForEach<Range<Int>, Int, StructuredText.Block>>.self,
@@ -109,7 +109,7 @@ enum RenderingWarmUp {
       AttributedString.self, AttributedSubstring.self, AttributedString?.self,
       PresentationIntent.IntentType?.self, [PresentationIntent.TableColumn].self,
       Int.self, CGFloat?.self, CGPoint.self, [CGRect].self, AnyView.self, UUID?.self,
-      Set<AnyAttachment>.self, (any MarkupParser)?.self, (any TextLayoutCollection).self,
+      Set<AnyAttachment>.self, (any TextLayoutCollection).self,
       OverflowGeometryCache.self, OverflowGeometryCache?.self, DynamicColor.self,
       StructuredText.HighlighterTheme.self, StructuredText.TableCell.Identifier.self,
       FontScaled<CGFloat>.self, FontScaled<StructuredText.BlockSpacing>.self,

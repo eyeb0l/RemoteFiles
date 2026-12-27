@@ -2,7 +2,20 @@
 
 Vendored from https://github.com/gonzalezreal/textual at commit
 `01b51875a5406eefc95f52a058cb059e7bc94dc4` (the original preview pin).
-The MIT license is retained. The Markdown parser and visual rendering policies are retained.
+The MIT license is retained. Visual rendering policies are retained.
+
+Removed, because the app never used them:
+
+- The Markdown parser, its syntax extensions and custom emoji. The app parses with Foundation and passes
+  `StructuredText` an `AttributedString`, now its only initializer.
+- Image and emoji loading. Upstream's default loader fetches image URLs with URLSession, and the app
+  used to override it with one that refused. Now nothing in this copy can load anything: a run with an
+  image URL shows its text. Attachments remain for maths fences, without their PNG export, which only
+  images supplied.
+- `InlineText`, the GitHub style, the plain highlighter theme, the deprecated API, and the previews of
+  the default styles, which used the parser.
+- The `swift-concurrency-extras` dependency. `AnyFontProvider+Font.swift` was its only user and now
+  uses `OSAllocatedUnfairLock`.
 
 Local changes:
 
@@ -21,7 +34,7 @@ Local changes:
   correction. Hosted controlled-region regressions cover the late frame, bounded
   retirement and touch takeover, alongside the full overflow viewport suite.
 
-- `StructuredText.swift`: a direct `AttributedString` initializer renders an
+- `StructuredText.swift`: an `AttributedString` initializer renders an
   already prepared document without a parsing state transition. Attribute-only
   navigation updates and refreshed text retain the same rendering subtree,
   avoiding an intermediate empty layout that can reset the reader's scroll.

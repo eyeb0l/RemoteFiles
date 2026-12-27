@@ -16,12 +16,3 @@ public struct ColorEnvironmentValues: Hashable, Sendable {
     self.colorSchemeContrast = colorSchemeContrast
   }
 }
-
-extension EnvironmentValues {
-  var colorEnvironment: ColorEnvironmentValues {
-    .init(
-      colorScheme: colorScheme,
-      colorSchemeContrast: colorSchemeContrast
-    )
-  }
-}

@@ -33,26 +33,3 @@ extension StructuredText.CodeBlockStyle where Self == StructuredText.DefaultCode
     .init()
   }
 }
-
-@available(tvOS, unavailable)
-@available(watchOS, unavailable)
-#Preview {
-  StructuredText(
-    markdown: """
-      The sky above the port was the color of television, tuned to a dead channel.
-
-      ```swift
-      struct Sightseeing: Activity {
-          func perform(with sloth: inout Sloth) -> Speed {
-              sloth.energyLevel -= 10
-              return .slow
-          }
-      }
-      ```
-
-      It was a bright cold day in April, and the clocks were striking thirteen.
-      """
-  )
-  .padding()
-  .textual.textSelection(.enabled)
-}

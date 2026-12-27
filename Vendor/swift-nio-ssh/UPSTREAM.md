@@ -2,7 +2,7 @@
 
 Vendored from https://github.com/Wellz26/swift-nio-ssh at pinned revision
 `d88989f3d3bb1dfb2a38ce4af598afbf7fc3095c`. Original license and notices are retained.
-Only the NIOSSH library target is included; examples, upstream tests and the documentation plugin are omitted. Trailing whitespace is normalized for repository checks.
+Only the NIOSSH library target is included; examples, upstream tests, the documentation catalogue and its plugin are omitted. Trailing whitespace is normalized for repository checks.
 
 ## Where the pinned revision comes from
 

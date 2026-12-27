@@ -33,24 +33,3 @@ extension StructuredText.TableStyle where Self == StructuredText.DefaultTableSty
     .init()
   }
 }
-
-@available(tvOS, unavailable)
-@available(watchOS, unavailable)
-#Preview {
-  StructuredText(
-    markdown: """
-      The sky above the port was the color of television, tuned to a dead channel.
-
-      Sloth speed  | Description                          
-      ------------ | ------------------------------------- 
-      `slow`       | Moves slightly faster than a snail  
-      `medium`     | Moves at an average speed           
-      `fast`       | Moves faster than a hare            
-      `supersonic` | Moves faster than the speed of sound
-
-      It was a bright cold day in April, and the clocks were striking thirteen.
-      """
-  )
-  .padding()
-  .textual.textSelection(.enabled)
-}

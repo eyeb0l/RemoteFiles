@@ -27,11 +27,7 @@ extension Formatter.InlineNode {
     case .lineBreak:
       return "<br />"
     case .attachment(let attachment):
-      guard let imageData = attachment.pngData() else {
-        return attachment.description.htmlEscaped()
-      }
-      let base64 = imageData.base64EncodedString()
-      return #"<img src="data:image/png;base64,\#(base64)" />"#
+      return attachment.description.htmlEscaped()
     }
   }
 }
