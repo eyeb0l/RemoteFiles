@@ -2,12 +2,9 @@
 
 RemoteFiles is an SFTP browser: browsing is read-only, and uploads, copies between servers, renames, moves, deletions and edits are explicit. This page separates work that remains to be done from features already available. It is a list of possibilities and outstanding checks, not a release schedule.
 
-<a id="after-the-first-real-usage-session"></a>
 ## Acceptance still needed
 
-Automated and Simulator results do not establish behavior on every physical device or server. Remaining checks include off-site cellular use, Instruments profiling, file protection while locked, physical iPad windowing, a production bastion, and a changed server key. Network interruption, Wi-Fi/cellular handoff, accessibility, downloads, keys and offline use otherwise [passed on the iPhone](docs/REAL_SERVER_ACCEPTANCE.md#31-october-2026-iphone-session) on 31 October 2026, which also found transfers that don't notice a dead network and an offline link limit. The [manual acceptance guide](docs/MANUAL_ACCEPTANCE.md) and [dated status record](PREVIEW_STATUS.md) provide context and distinguish completed checks from outstanding ones.
-
-Complete iPad acceptance of relative Markdown links and restoring reading position; on the iPhone these and Save Original to Files passed. [Document links](docs/DOCUMENT_LINKS.md) and [original export](docs/ORIGINAL_EXPORT.md) describe the implementation and recorded checks. Image Share exports display pixels; Save Original to Files preserves the original bytes.
+Automated and Simulator results do not establish behavior on every physical device or server. Still unchecked are use away from home and a production bastion. The [manual acceptance guide](docs/MANUAL_ACCEPTANCE.md) has the steps, and the [acceptance record](docs/REAL_SERVER_ACCEPTANCE.md) what has passed on the iPhone and iPad and the smaller gaps.
 
 <a id="implemented-navigation-and-routing"></a>
 <a id="later-possibilities"></a>
@@ -47,8 +44,8 @@ These features still need physical-device acceptance; see [the dated status reco
 
 ## Remote editing
 
-[Uploads and copies between servers](docs/TRANSFERS.md) are available: each is asked for, written under a partial name until complete, and never replaces a file without an answer. So are [renaming, moving and deleting files and folders, and editing text files in place](docs/FILE_MANAGEMENT.md): a deletion asks first, and a saved edit checks that the server's copy is still the one that was opened. Uploading or copying a whole folder, choosing several files to copy at once and new folders are not.
+[Uploads and copies between servers](docs/TRANSFERS.md) are available: each is asked for, written under a partial name until complete, and never replaces a file without an answer. So are [renaming, moving and deleting files and folders, and editing text files in place](docs/FILE_MANAGEMENT.md): a deletion asks first, and a saved edit checks that the server's copy is still the one that was opened.
 
-The editor always wraps lines and has no line numbers; renaming or moving from the reader, a trash or undo for deletions, and moves between file systems on one server are not included. Remote browsing does not write files. The separately confirmed [public-key installation](docs/PUBLIC_KEY_INSTALLATION.md) feature can update `authorized_keys` on a compatible server.
+Uploading or copying a whole folder, renaming or moving from the reader, a trash or undo for deletions, and moves between file systems on one server are not included. Remote browsing does not write files. The separately confirmed [public-key installation](docs/PUBLIC_KEY_INSTALLATION.md) feature can update `authorized_keys` on a compatible server.
 
 A VPN, companion Mac service, accounts, analytics, monetisation, backend and App Store release preparation are outside this preview.
