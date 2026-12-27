@@ -117,7 +117,6 @@ private struct FindFixture: View {
         }
     }
 
-    /// A document the renderer refuses can only be read as source, so Find has to work there.
     func testSwitchingModesDoesNotSelectAnUnrelatedRenderedOccurrence() async throws {
         let navigation = ReaderNavigationState()
         let target = Passage(query: "needle", options: .init(), line: 1, snippet: "[label](needle.md)")

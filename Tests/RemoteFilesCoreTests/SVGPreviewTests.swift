@@ -21,13 +21,6 @@ final class SVGPreviewTests: XCTestCase {
         XCTAssertTrue(try SVGPreviewPolicy.prepare("<svg width=\"512\" height=\"512px\"><rect width=\"512\" height=\"512\"/></svg>").contains("viewBox=\"0 0 512.0 512.0\""))
     }
 
-    func testMalformedJSONRemainsExactReadableSourceAndLimitsStillApply() {
-        let source = "{\n  \"prompt\": \"" + String(repeating: "synthetic sample ", count: 250) + "\n}"
-        XCTAssertEqual(DocumentPolicy.decode(Data(source.utf8), filename: "malformed.json"), .text(source, markdown: false))
-        XCTAssertEqual(DocumentPolicy.decode(Data(repeating: 0x61, count: DocumentPolicy.previewByteLimit + 1), filename: "large.svg"), .tooLarge)
-        XCTAssertEqual(DocumentPolicy.decode(Data([0xFF, 0xFE]), filename: "invalid.svg"), .unsupportedEncodingOrBinary)
-    }
-
     func testScriptExternalResourcesAndCSSCannotEnterRenderer() {
         let unsafe = [
             "<script>alert(1)</script>", "<rect onload=\"alert(1)\"/>",

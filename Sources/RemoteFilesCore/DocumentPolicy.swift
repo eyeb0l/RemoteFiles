@@ -285,21 +285,3 @@ public struct MarkdownPart: Identifiable, Sendable {
 
     init(id: Int, content: Content, piece: Piece? = nil) { self.id = id; self.content = content; self.piece = piece }
 }
-
-public extension DocumentPolicy {
-    static func remoteMarkdownParts(_ source: String) throws -> [MarkdownPart] {
-        let document = try prepareMarkdown(source, preserveImages: true, preserveDocumentLinks: true)
-        var parts: [MarkdownPart] = []
-        var start = document.startIndex
-        for run in document.runs where run.imageURL != nil {
-            if start < run.range.lowerBound {
-                parts.append(.init(id: parts.count, content: .text(AttributedString(document[start..<run.range.lowerBound]))))
-            }
-            parts.append(.init(id: parts.count, content: .image(reference: run.imageURL!.absoluteString,
-                alt: String(document[run.range].characters).replacingOccurrences(of: "\u{FFFC}", with: ""))))
-            start = run.range.upperBound
-        }
-        if start < document.endIndex { parts.append(.init(id: parts.count, content: .text(AttributedString(document[start..<document.endIndex])))) }
-        return parts
-    }
-}

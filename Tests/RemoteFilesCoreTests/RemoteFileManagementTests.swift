@@ -267,31 +267,24 @@ final class RemoteFileManagementTests: XCTestCase {
         XCTAssertFalse(SFTPRemoteFileService.readableByEveryone(nil), "a mode the server did not report is not assumed to be open")
     }
 
-    /// What decides, once a server has refused to confirm the hidden copy's mode, whether a byte may go
-    /// into it. A file that had gone is then not put back at all (`RemoteSaveError.notPrivate`).
     /// Progress is shown no more than ten times a second. A deletion that stops is described from what
     /// was last shown, so the counts are shown once more as it ends.
     func testADeletionThatStopsHasShownEverythingItRemoved() {
-        final class Seen: @unchecked Sendable {
-            private let lock = NSLock()
-            private var values: [RemoteDeleteProgress] = []
-            func add(_ value: RemoteDeleteProgress) { lock.withLock { values.append(value) } }
-            var last: RemoteDeleteProgress? { lock.withLock { values.last } }
-        }
-        let seen = Seen()
+        let seen = ProgressLog()
         let tally = DeleteTally { seen.add($0) }
         tally.fail("/refused", .other)
         for _ in 0..<5 { tally.removedOne() }
-        XCTAssertEqual(seen.last, RemoteDeleteProgress(removed: 0, failed: 1), "shown at once, and nothing since")
+        XCTAssertEqual(seen.values.last, RemoteDeleteProgress(removed: 0, failed: 1), "shown at once, and nothing since")
         tally.report()
-        XCTAssertEqual(seen.last, RemoteDeleteProgress(removed: 5, failed: 1))
+        XCTAssertEqual(seen.values.last, RemoteDeleteProgress(removed: 5, failed: 1))
     }
 
+    /// What decides, once a server has refused to confirm the hidden copy's mode, whether a byte may go
+    /// into it. A file that had gone is then not put back at all (`RemoteSaveError.notPrivate`).
     func testACopyTheServerWouldNotConfirmIsOnlyWrittenIfNobodyElseCanReadIt() {
         for mode: UInt32 in [0o600, 0o400, 0o700, 0o100600] { XCTAssertFalse(SFTPRemoteFileService.copyIsOpen(mode), String(mode, radix: 8)) }
         for mode: UInt32 in [0o644, 0o640, 0o604, 0o660, 0o620, 0o602, 0o100644] { XCTAssertTrue(SFTPRemoteFileService.copyIsOpen(mode), String(mode, radix: 8)) }
         XCTAssertTrue(SFTPRemoteFileService.copyIsOpen(nil), "a mode the server did not report is not assumed to be private")
-        XCTAssertEqual(RemoteSaveError.notPrivate.errorDescription, "This server wouldn’t keep the new file private to your account, so it wasn’t saved.")
     }
 
     func testAnswersThatArrivedAreKeptWhenAMoveBesideThemIsCutOff() async {

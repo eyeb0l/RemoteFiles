@@ -566,8 +566,6 @@ struct LongDocumentStack: Layout {
     /// Where the top of the screen will be, in the stack, when the scroll in flight stops.
     private var landing: CGFloat?
     var userIsScrolling = false { didSet { if userIsScrolling { hold = nil } } }
-    /// Moves made to keep the screen still, for tests.
-    private(set) var corrections = 0
     /// When a piece last gained or lost its views.
     private(set) var changed: CFTimeInterval = 0
     /// The pieces wanted are to be looked at again once the pause between them is over.
@@ -663,7 +661,6 @@ struct LongDocumentStack: Layout {
         pending += wanted - current
         // A scroll in flight goes as far as it was going to, from wherever it has been moved to.
         if let landing { self.landing = landing + wanted - current }
-        corrections += 1
         // Applied as UIKit lays out this frame, after the stack and before anything is drawn.
         bridge?.setNeedsLayout()
     }

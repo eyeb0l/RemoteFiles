@@ -368,13 +368,6 @@ private struct OverflowFixtureView: View {
         parent.addSubview(probe)
         try await waitUntil { completed && !cache.isRestoringReadingAnchor }
         XCTAssertEqual(try characterY(saved.0, in: window), saved.1, accuracy: 2)
-        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
-        }
-        let attachment = XCTAttachment(image: image)
-        attachment.name = "Reading position restored after delayed viewport attachment"
-        attachment.lifetime = .keepAlways
-        add(attachment)
     }
 
     private func geometryFixture() throws -> (UIWindow, UIWindow?, GeometryScrollFixture, OverflowGeometryCache, ReadingAnchorRegionBridge.Probe) {

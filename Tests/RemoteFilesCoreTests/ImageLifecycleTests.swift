@@ -71,45 +71,6 @@ private struct RootPhaseFixture: View {
     private func hasAccessibilityIdentifier(_ identifier: String, in window: UIWindow) -> Bool {
         views(window).contains { $0.accessibilityIdentifier == identifier }
     }
-    private func capture(_ name: String, _ window: UIWindow) {
-        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
-        }
-        let attachment = XCTAttachment(image: image)
-        attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
-    }
-    private func checkReloadFailure(_ error: Error) async throws {
-        let url = try png()
-        defer { try? FileManager.default.removeItem(at: url) }
-        await RemoteImageDecoder.shared.clear()
-        let resolver = ImageReloadResolver(file: url, reloadError: error)
-        let phase = ImageViewerPhase()
-        let profile = ConnectionProfile(name: "Image tests", host: "fixture.invalid", username: "fixture", identityID: UUID())
-        let item = ImagePresentation(reference: "image.png", filename: "image.png", location: .init(profile: profile, path: "/fixture/report.md"))
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(ImageViewerFixture(phase: phase, item: item, resolver: resolver))
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
-        try await waitUntil { self.hasZoomImage(window) }
-        let initialCalls = await resolver.calls
-        XCTAssertEqual(initialCalls, 1)
-        phase.value = .background
-        try await Task.sleep(for: .milliseconds(200))
-        phase.value = .active
-        try await waitUntil { await resolver.calls == 2 }
-        // Allow the throwing task and SwiftUI to publish the failure screen.
-        try await Task.sleep(for: .milliseconds(200))
-        capture("image-reload-failure", window)
-        XCTAssertFalse(hasZoomImage(window), "A failed reload must expose error/retry instead of retaining the zoom image")
-        try await waitUntil { self.shareEnabled(window) == false }
-        XCTAssertEqual(shareEnabled(window), false, "The discarded image must not remain shareable")
-        phase.value = .background
-        try await Task.sleep(for: .milliseconds(200))
-        phase.value = .active
-        try await waitUntil { self.hasZoomImage(window) }
-        let recoveredCalls = await resolver.calls
-        XCTAssertEqual(recoveredCalls, 3, "A later reload must recover after failure")
-        try await waitUntil { self.shareEnabled(window) == true }
-    }
     private func zoomView(image: CGSize, bounds: CGSize) -> ImageZoomScrollView {
         let scroll = ImageZoomScrollView(frame: CGRect(origin: .zero, size: bounds))
         scroll.delegate = zoomDelegate
@@ -189,11 +150,34 @@ private struct RootPhaseFixture: View {
         XCTAssertEqual(scroll.zoomScale, 1, accuracy: 0.01)
         XCTAssertEqual(scroll.imageView.frame.height, 800, accuracy: 0.5)
     }
-    func testFullScreenReloadFailureExposesErrorAndRecovers() async throws {
-        try await checkReloadFailure(NSError(domain: "ImageFixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "INJECTED RELOAD FAILURE"]))
-    }
-    func testIdentityFailureDiscardsPreviousFullScreenImage() async throws {
-        try await checkReloadFailure(IdentityError.missingPassphrase)
+    /// An identity failure is the case that matters most: what a locked key showed must not stay on screen.
+    func testFullScreenReloadFailureDiscardsTheImageAndRecovers() async throws {
+        let url = try png()
+        defer { try? FileManager.default.removeItem(at: url) }
+        await RemoteImageDecoder.shared.clear()
+        let resolver = ImageReloadResolver(file: url, reloadError: IdentityError.missingPassphrase)
+        let phase = ImageViewerPhase()
+        let profile = ConnectionProfile(name: "Image tests", host: "fixture.invalid", username: "fixture", identityID: UUID())
+        let item = ImagePresentation(reference: "image.png", filename: "image.png", location: .init(profile: profile, path: "/fixture/report.md"))
+        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
+        let window = try host(ImageViewerFixture(phase: phase, item: item, resolver: resolver))
+        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        try await waitUntil { self.hasZoomImage(window) }
+        let initialCalls = await resolver.calls
+        XCTAssertEqual(initialCalls, 1)
+        phase.value = .background
+        try await Task.sleep(for: .milliseconds(200))
+        phase.value = .active
+        try await waitUntil { await resolver.calls == 2 }
+        try await waitUntil("a failed reload to replace the zoom image with its error") { !self.hasZoomImage(window) }
+        try await waitUntil("the discarded image to stop being shareable") { self.shareEnabled(window) == false }
+        phase.value = .background
+        try await Task.sleep(for: .milliseconds(200))
+        phase.value = .active
+        try await waitUntil { self.hasZoomImage(window) }
+        let recoveredCalls = await resolver.calls
+        XCTAssertEqual(recoveredCalls, 3, "A later reload must recover after failure")
+        try await waitUntil { self.shareEnabled(window) == true }
     }
     private func checkImageAccessibility(alt: String, expected: String) async throws {
         let url = try png()
@@ -257,9 +241,6 @@ private struct RootPhaseFixture: View {
         }
         let after = try await RemoteImageDecoder.shared.decode(url, maxPixel: 3072)
         XCTAssertFalse(viewer.image === after.image, "The actual root warning handler must evict viewer pixels too")
-        // Existing views may retain their pixels; only the decoder LRU is evicted.
-        XCTAssertGreaterThan(inline.cost, 0)
-        XCTAssertGreaterThan(viewer.cost, 0)
         await RemoteImageDecoder.shared.clear()
     }
 

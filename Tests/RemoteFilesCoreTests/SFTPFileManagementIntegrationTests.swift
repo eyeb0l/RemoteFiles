@@ -86,9 +86,7 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
             made += 6
         }
         made += 1
-        let started = ContinuousClock.now
         let outcome = try await server.service.deleteItems(profile: server.profile, items: [wide, deep].map { .init(path: $0, kind: .directory) }) { _ in }
-        print("DELETE large removed=\(outcome.removed) seconds=\(started.duration(to: .now))")
         XCTAssertEqual(outcome, RemoteDeleteOutcome(removed: made))
         XCTAssertEqual(try files.contentsOfDirectory(atPath: server.folder), [])
         // The connection is as usable afterwards as before.
@@ -373,9 +371,7 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
         }
         files.createFile(atPath: folder + "/from/other/item-0.txt", contents: Data("other".utf8))
         moves.append(RemoteMove(source: folder + "/from/other/item-0.txt", directory: folder + "/to", name: "item-0.txt"))
-        let started = ContinuousClock.now
         let results = try await server.service.moveItems(profile: server.profile, moves: moves)
-        print("MOVE many count=\(moves.count) seconds=\(started.duration(to: .now))")
         XCTAssertEqual(results.count, 601)
         XCTAssertEqual(results.dropLast().filter { if case .moved = $0 { return true } else { return false } }.count, 600)
         XCTAssertEqual(results.last, .nameTaken(.file))
@@ -400,9 +396,7 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
         // One of the names is a folder's, which is never replaced.
         try files.removeItem(atPath: folder + "/to/item-299.txt")
         try files.createDirectory(atPath: folder + "/to/item-299.txt", withIntermediateDirectories: false)
-        let started = ContinuousClock.now
         let results = try await server.service.moveItems(profile: server.profile, moves: moves)
-        print("MOVE replacing taken=199 of 300 seconds=\(started.duration(to: .now))")
         XCTAssertEqual(results.last, .failed(.destinationIsFolder("item-299.txt")))
         XCTAssertEqual(Array(results.dropLast()), (0..<299).map { .moved(path: folder + "/to/item-\($0).txt") })
         for index in 0..<299 {

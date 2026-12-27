@@ -626,7 +626,7 @@ import RemoteFilesCore
         original.htmlAnchor = .init(kind: "html-text", ordinal: 1, character: 412, viewportY: 18)
         original.rendered = CGPoint(x: 0, y: 700)
         original.sourceAnchor = .init(kind: "source", character: 170, viewportY: 22)
-        original.source = CGPoint(x: 0, y: 310)
+        original.source = CGPoint(x: 12, y: 310)
         await original.flush()
 
         let recreated = DocumentReadingPosition()
@@ -641,6 +641,10 @@ import RemoteFilesCore
         XCTAssertNil(recreated.sourceAnchor)
         XCTAssertEqual(recreated.rendered, .zero)
         XCTAssertEqual(recreated.source, .zero)
+        await recreated.flush()
+        let changed = DocumentReadingPosition()
+        await changed.prepare(text: prose + "<p>New revision</p>", store: ReadingPositionStore(fileURL: file), connectionID: connectionID, path: "/report.html")
+        XCTAssertEqual(changed.rendered, .zero)
     }
 
     @MainActor private struct Fixture {

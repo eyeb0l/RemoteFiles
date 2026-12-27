@@ -24,12 +24,8 @@ private struct RevisionMarker: UIViewRepresentable {
     }
 }
 
-private struct RevisionKey: EnvironmentKey { static let defaultValue = 0 }
 private extension EnvironmentValues {
-    var readerRevision: Int {
-        get { self[RevisionKey.self] }
-        set { self[RevisionKey.self] = newValue }
-    }
+    @Entry var readerRevision = 0
 }
 
 /// Like the reader, the mode is view state, other state re-evaluates the body that owns the bar,
@@ -54,6 +50,9 @@ private struct BottomBarFixture: View {
 
 @MainActor final class ReaderBottomBarTests: XCTestCase {
     private func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
+    private func modes(in window: UIWindow) -> UISegmentedControl? {
+        descendants(window).compactMap { $0 as? UISegmentedControl }.first { $0.numberOfSegments == 2 && $0.window === window }
+    }
 
     /// UIKit changes a segmented control's selection when the touch ends, and sends its action only
     /// after the next Core Animation commit. A reader update in between must not put the old mode
@@ -66,11 +65,8 @@ private struct BottomBarFixture: View {
         window.rootViewController = UIHostingController(rootView: BottomBarFixture(probe: probe))
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
-        func modes() -> UISegmentedControl? {
-            descendants(window).compactMap { $0 as? UISegmentedControl }.first { $0.numberOfSegments == 2 && $0.window === window }
-        }
-        try await waitUntil("the reading-mode control") { modes()?.selectedSegmentIndex == 0 && probe.rendered == 0 }
-        let control = try XCTUnwrap(modes())
+        try await waitUntil("the reading-mode control") { modes(in: window)?.selectedSegmentIndex == 0 && probe.rendered == 0 }
+        let control = try XCTUnwrap(modes(in: window))
         XCTAssertEqual(control.titleForSegment(at: 1), "Source")
 
         for round in 1...3 {
@@ -133,25 +129,21 @@ private struct BottomBarFixture: View {
     }
 
     func testAModeChangedElsewhereStillMovesTheControl() async throws {
-        let probe = BottomBarProbe()
         let state = ModeState()
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previousWindow = scene.windows.first { $0.isKeyWindow }
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: NavigationStack {
-            ExternalModeFixture(state: state, probe: probe)
+            ExternalModeFixture(state: state)
         })
         window.makeKeyAndVisible()
         defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
-        func modes() -> UISegmentedControl? {
-            descendants(window).compactMap { $0 as? UISegmentedControl }.first { $0.numberOfSegments == 2 && $0.window === window }
-        }
-        try await waitUntil("the reading-mode control") { modes()?.selectedSegmentIndex == 0 }
+        try await waitUntil("the reading-mode control") { modes(in: window)?.selectedSegmentIndex == 0 }
         // The keyboard shortcut, Find in an HTML document and a heading link all set the mode.
         state.source = true
-        try await waitUntil("Source selected by the model") { modes()?.selectedSegmentIndex == 1 }
+        try await waitUntil("Source selected by the model") { modes(in: window)?.selectedSegmentIndex == 1 }
         state.source = false
-        try await waitUntil("Rendered selected by the model") { modes()?.selectedSegmentIndex == 0 }
+        try await waitUntil("Rendered selected by the model") { modes(in: window)?.selectedSegmentIndex == 0 }
     }
 }
 
@@ -167,7 +159,6 @@ private struct FixedFileService: RemoteFileService {
 @MainActor @Observable private final class ModeState { var source = false }
 private struct ExternalModeFixture: View {
     @Bindable var state: ModeState
-    let probe: BottomBarProbe
     var body: some View {
         Text("Document")
             .toolbar { ReaderBottomBar(findTitle: "Find in Document", find: {}, headings: nil, source: $state.source) }

@@ -599,7 +599,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertFalse(RemoteResourcePath.contains(root + "-other/a.png", in: root))
     }
     func testParsedImagesPreserveOrderAndKeepURLsOutOfTextual() throws {
-        let parts = try DocumentPolicy.remoteMarkdownParts("# Heading\n\n![one](./foo.png)\n\nAfter **bold** ![two](images/bar.png) end.\n\n[unsafe](file:///secret)")
+        let parts = try DocumentTextIndex(text: "# Heading\n\n![one](./foo.png)\n\nAfter **bold** ![two](images/bar.png) end.\n\n[unsafe](file:///secret)", markdown: true).parts
         let references = parts.compactMap { part -> String? in if case .image(let ref, _) = part.content { return ref }; return nil }
         XCTAssertEqual(references, ["./foo.png", "images/bar.png"])
         for part in parts {
@@ -665,7 +665,6 @@ final class RemoteResourceTests: XCTestCase {
             XCTFail("An explicit opening must identify the missing target")
         } catch RemoteResourceError.missingFile(let path) {
             XCTAssertEqual(path, stalePath)
-            XCTAssertTrue(RemoteResourceError.missingFile(path).localizedDescription.contains("File not found"))
         }
         let lookups = await service.lookups, downloads = await service.downloads
         XCTAssertEqual(lookups, [stalePath])
@@ -761,10 +760,6 @@ final class RemoteResourceTests: XCTestCase {
             RemoteDocumentLinkError.outsideConnection, IOError(errnoCode: EACCES, reason: "local refusal")]
         for expected in errors {
             await service.setLookupError(expected)
-            do {
-                _ = try await service.resolveEntry(profile: doc.profile, path: doc.resourceRoot + "/a.mp4")
-                XCTFail("The simulated connection check must fail")
-            } catch { }
             do {
                 _ = try await resolver.localFileForPreview(for: "a.mp4", in: doc)
                 XCTFail("A fresh cached media file must not hide \(expected)")

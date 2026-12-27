@@ -36,9 +36,10 @@ final class LatencyBenchmarkTests: XCTestCase {
             return
         }
         var lines: [String] = []
-        func measure(_ name: String, _ body: () async throws -> Void) async throws {
+        func measure(_ name: String, setUp: () throws -> Void = {}, _ body: () async throws -> Void) async throws {
             var samples: [Double] = []
             for _ in 0..<runs {
+                try setUp()
                 let start = ContinuousClock.now
                 try await body()
                 let elapsed = ContinuousClock.now - start
@@ -129,18 +130,6 @@ final class LatencyBenchmarkTests: XCTestCase {
         let managed = files + "/benchmark-managed-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: managed, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(atPath: managed) }
-        func prepared(_ name: String, setUp: () throws -> Void, _ body: () async throws -> Void) async throws {
-            var samples: [Double] = []
-            for _ in 0..<runs {
-                try setUp()
-                let start = ContinuousClock.now
-                try await body()
-                let elapsed = ContinuousClock.now - start
-                samples.append(Double(elapsed.components.attoseconds) / 1e15 + Double(elapsed.components.seconds) * 1000)
-            }
-            samples.sort()
-            lines.append(String(format: "BENCH %@ | %@ | median %.0f ms | fastest %.0f ms", label, name, samples[samples.count / 2], samples[0]))
-        }
         // The fixture's umask makes new files private. A file others can read is the common case and is
         // saved without waiting for its hidden copy's mode; a private one waits one round trip for it.
         for (name, size, mode) in [("save 2 KB edit", 2_000, 0o644), ("save 200 KB edit", 200_000, 0o644),
@@ -167,7 +156,7 @@ final class LatencyBenchmarkTests: XCTestCase {
             renames += 1
         }
         var batchNumber = 0
-        try await prepared("move 200 files to another folder", setUp: {
+        try await measure("move 200 files to another folder", setUp: {
             batchNumber += 1
             try FileManager.default.createDirectory(atPath: managed + "/from-\(batchNumber)", withIntermediateDirectories: false)
             try FileManager.default.createDirectory(atPath: managed + "/to-\(batchNumber)", withIntermediateDirectories: false)
@@ -177,7 +166,7 @@ final class LatencyBenchmarkTests: XCTestCase {
             let results = try await warm.moveItems(profile: profile, moves: moves)
             XCTAssertEqual(results.count, 200)
         }
-        try await prepared("move 200 files over older copies, replacing them", setUp: {
+        try await measure("move 200 files over older copies, replacing them", setUp: {
             batchNumber += 1
             for side in ["from", "to"] {
                 try FileManager.default.createDirectory(atPath: managed + "/\(side)-\(batchNumber)", withIntermediateDirectories: false)
@@ -192,7 +181,7 @@ final class LatencyBenchmarkTests: XCTestCase {
         }
         func deleting(_ name: String, items: Int, make: @escaping (String) throws -> Void) async throws {
             let tree = managed + "/tree"
-            try await prepared(name, setUp: { try make(tree) }) {
+            try await measure(name, setUp: { try make(tree) }) {
                 let outcome = try await warm.deleteItems(profile: profile, items: [.init(path: tree, kind: .directory)]) { _ in }
                 XCTAssertEqual(outcome, RemoteDeleteOutcome(removed: items))
             }

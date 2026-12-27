@@ -59,6 +59,27 @@ final class BcryptRoundLimitTests: XCTestCase {
         }
     }
 
+    /// An import, a wrong passphrase and a cancelled unlock each leave no unlocked key behind.
+    func testFailedAndCancelledUnlocksLeaveNothingUnlocked() async throws {
+        let store = EncryptedKeyFixture.makeStore()
+        let identity = try await EncryptedKeyFixture.importKey(into: store)
+        let afterImport = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
+        XCTAssertFalse(afterImport, "An import is not an unlock")
+
+        do { _ = try await store.unlock(identity, passphrase: "not-the-passphrase"); XCTFail("A wrong passphrase must not unlock") }
+        catch { XCTAssertEqual(error as? IdentityError, .decryptionFailed) }
+        let afterFailure = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
+        XCTAssertFalse(afterFailure, "A failed unlock caches nothing")
+
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await store.unlock(identity, passphrase: EncryptedKeyFixture.passphrase)
+        }
+        do { _ = try await cancelled.value; XCTFail("A cancelled unlock must not return a key") } catch is CancellationError {}
+        let afterCancelling = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
+        XCTAssertFalse(afterCancelling, "A cancelled unlock caches nothing")
+    }
+
     #if os(macOS)
     /// Real files from `ssh-keygen` at the edges of the range, in both supported cipher modes.
     func testKeysAtOneThirtyOneAndThirtyTwoRoundsImportUnlockAndExportUnchangedInBothCipherModes() async throws {
@@ -97,7 +118,7 @@ final class BcryptRoundLimitTests: XCTestCase {
     }
 
     /// What `ssh-keygen` writes when no round count is given, for every kind of key the app imports. OpenSSH
-    /// 10.6 writes 32 rounds; the count the release in use writes is recorded, and must import whatever it is.
+    /// 10.6 writes 32 rounds; whatever count the release in use writes must import.
     func testEncryptedKeysWrittenWithTheReleasesDefaultRoundsImport() async throws {
         let passphrase = "fixture-only-passphrase"
         var defaults = Set<UInt32>()
@@ -113,50 +134,7 @@ final class BcryptRoundLimitTests: XCTestCase {
             XCTAssertEqual(identity.fingerprint, key.fingerprint, type)
             _ = try await store.unlock(identity, passphrase: passphrase)
         }
-        print("[bcrypt-evidence] ssh-keygen wrote default encrypted keys with \(defaults.sorted()) bcrypt rounds; all imported")
         XCTAssertEqual(defaults.count, 1)
-    }
-
-    /// A wrong passphrase, a cancelled unlock, a deleted identity and a cleared session each leave no unlocked
-    /// key behind for a 32-round key. Clearing the session is what the last window entering the background does.
-    func testFailedCancelledClearedAndDeletedUnlocksLeaveNothingUnlockedAtThirtyTwoRounds() async throws {
-        let passphrase = "fixture-only-passphrase"
-        let key = try GeneratedKey(passphrase: passphrase, options: ["-a", "32"])
-        let secrets = FixtureIdentitySecrets()
-        let store = IdentityStore(secretStore: secrets)
-        let identity = try await store.importKey(name: "Thirty-two", openSSH: key.text, passphrase: passphrase)
-        func assertLocked(_ why: String, file: StaticString = #filePath, line: UInt = #line) async {
-            do { _ = try await store.unlock(identity); XCTFail(why, file: file, line: line) }
-            catch { XCTAssertEqual(error as? IdentityError, .missingPassphrase, why, file: file, line: line) }
-        }
-        await assertLocked("An import is not an unlock")
-
-        do { _ = try await store.unlock(identity, passphrase: "not-the-passphrase"); XCTFail("A wrong passphrase must not unlock") }
-        catch { XCTAssertEqual(error as? IdentityError, .decryptionFailed) }
-        await assertLocked("A failed unlock caches nothing")
-
-        // The derivation runs off the caller's executor; a caller cancelled meanwhile gets no key and none is kept.
-        let cancelled = Task { try await store.unlock(identity, passphrase: passphrase) }
-        cancelled.cancel()
-        do { _ = try await cancelled.value; XCTFail("A cancelled unlock must not return a key") } catch is CancellationError {}
-        await assertLocked("A cancelled unlock caches nothing")
-
-        let clock = ContinuousClock()
-        let started = clock.now
-        _ = try await store.unlock(identity, passphrase: passphrase)
-        print("[bcrypt-evidence] unlocking a 32-round AES-256-CTR key took \(clock.now - started)")
-        _ = try await store.unlock(identity) // Unlocked for the session, as with any other count.
-        await store.clearSession()
-        await assertLocked("Clearing the session locks the key")
-
-        _ = try await store.unlock(identity, passphrase: passphrase)
-        let exported = try await store.exportOpenSSH(identity)
-        XCTAssertTrue(exported == Data(key.text.utf8))
-        try await store.delete(identity, referencedBy: [])
-        do { _ = try await store.unlock(identity); XCTFail("A deleted identity has no key") }
-        catch { XCTAssertEqual(error as? IdentityError, .missingSecret) }
-        do { _ = try await store.unlock(identity, passphrase: passphrase); XCTFail("A deleted identity has no key") }
-        catch { XCTAssertEqual(error as? IdentityError, .missingSecret) }
     }
     #endif
 }

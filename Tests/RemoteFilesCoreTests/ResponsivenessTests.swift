@@ -181,7 +181,6 @@ private struct SourceFixture: View {
         }
         try await waitUntil { position.rendered.y > 1_000 }
         XCTAssertGreaterThan(position.rendered.y, 1_000, "The offset is still tracked for saving")
-        print("Rendered content builds over forty scroll steps: \(position.renderedContentBuilds - before)")
         XCTAssertLessThanOrEqual(position.renderedContentBuilds - before, 4,
                                  "Forty scroll steps built the content \(position.renderedContentBuilds - before) times")
     }
@@ -254,7 +253,6 @@ private struct SourceFixture: View {
         try await waitUntil { await service.listed == ["/p/A"] }
         model.noteForegroundConnection(UUID())
         await service.releaseHeld()
-        try await waitUntil { model.cachedListing(self.profile.id, path: "/p/A") == nil }
         try await Task.sleep(for: .milliseconds(50))
         let listed = await service.listed
         XCTAssertEqual(listed, ["/p/A"], "Listing the first server again would close the session of the one on screen")

@@ -56,7 +56,7 @@ final class ExternalLinkPolicyTests: XCTestCase {
 
         [Guide](Guide.md) ![image](picture.png) [bank.example](other.md)
         """
-        let parts = try DocumentPolicy.remoteMarkdownParts(text)
+        let parts = try DocumentTextIndex(text: text, markdown: true).parts
         let expected = ["http://example.com/old", "https://evil.example/", "https://evil.example/two"]
         XCTAssertEqual(ExternalLinkPolicy.linksNeedingConfirmation(in: parts).map(\.absoluteString).sorted(), expected)
         // The reader takes them from its index, prepared away from the UI actor.

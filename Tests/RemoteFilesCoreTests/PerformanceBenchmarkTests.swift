@@ -228,7 +228,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
             blackHole(try await warm.listDirectory(profile: profile, path: path).entries.count)
             recorder.add("list.\(size).clientCPU", value: BenchmarkMemory.processCPU() - cpu)
             if size >= 1_000 {
-                try await recorder.peakFootprint("list.\(size).peakMB", runs: 1) {
+                try await recorder.peakFootprint("list.\(size).peakMB") {
                     blackHole(try await warm.listDirectory(profile: profile, path: path).entries.count)
                 }
             }
@@ -259,12 +259,9 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 try await self.measureFirstRows("first.links", path: root + "/links", profile: profile, service: warm, recorder: recorder)
             }
         }
-        if measuring, selected("list.100000") {
-            // Time for Instruments to attach, when asked for.
-            if let wait = environment["REMOTEFILES_BENCHMARK_ATTACH_WAIT"].flatMap({ Int($0) }) {
-                print("BENCHWAIT \(ProcessInfo.processInfo.processIdentifier)")
-                try await Task.sleep(for: .seconds(wait))
-            }
+        // The script makes this folder with `--huge` only.
+        if measuring, selected("list.100000"),
+           try await warm.listDirectory(profile: profile, path: root).entries.contains(where: { $0.name == "d100000" }) {
             if environment["REMOTEFILES_BENCHMARK_ONLY"] == "list.100000" {
                 // Alone in a fresh process, the kernel's own peak covers this listing and nothing larger.
                 let before = BenchmarkMemory.footprint()
@@ -272,25 +269,21 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 recorder.add("list.100000.lifetimePeakMB", value: Double(BenchmarkMemory.lifetimePeakFootprint() - before) / 1_048_576, unit: "MB")
                 recorder.add("list.100000.afterMB", value: Double(BenchmarkMemory.footprint() - before) / 1_048_576, unit: "MB")
             }
-            // Over the listing limit before this work: the time to the answer, whatever the answer is.
-            try await recorder.timeAsync("list.100000", runs: min(runs, 3), tolerateFailure: true) {
+            try await recorder.timeAsync("list.100000", runs: min(runs, 3)) {
                 let count = try await warm.listDirectory(profile: profile, path: root + "/d100000").entries.count
                 recorder.add("list.100000.entries", value: Double(count), unit: "entries")
             }
-            try await recorder.peakFootprint("list.100000.peakMB", runs: 1) {
-                blackHole((try? await warm.listDirectory(profile: profile, path: root + "/d100000").entries.count) ?? 0)
+            try await recorder.peakFootprint("list.100000.peakMB") {
+                blackHole(try await warm.listDirectory(profile: profile, path: root + "/d100000").entries.count)
             }
         }
         if selected("search") {
-            // Lets one run compare how many folders are listed at once.
-            let window = environment["REMOTEFILES_BENCHMARK_SEARCH_WINDOW"].flatMap { Int($0) }
-            let limits = window.map { RemoteFolderSearch.Limits(concurrentListings: $0, concurrentListingLimit: $0) } ?? RemoteFolderSearch.Limits()
             for (name, query) in [("search.few", "needle"), ("search.none", "zzzqq")] {
                 try await recorder.timeAsync("\(name).total", runs: runs) {
                     var first: Double?, matches = 0
                     let started = ContinuousClock.now
                     for try await update in RemoteFolderSearch.names(matching: query, below: root + "/tree", profile: profile,
-                                                                     service: warm, includeHidden: false, limits: limits) {
+                                                                     service: warm, includeHidden: false) {
                         if first == nil, !update.matches.isEmpty { first = started.elapsedMilliseconds }
                         matches += update.matches.count
                         if update.isFinished { recorder.add("\(name).folders", value: Double(update.foldersSearched), unit: "folders") }
@@ -303,7 +296,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 // How long a folder tap waits while a search is walking fairly large folders.
                 let walk = Task { [profile] in
                     for try await update in RemoteFolderSearch.names(matching: "zzzqq", below: root + "/wide", profile: profile,
-                                                                     service: warm, includeHidden: false, limits: limits) {
+                                                                     service: warm, includeHidden: false) {
                         if update.isFinished { recorder.add("search.wide.folders", value: Double(update.foldersSearched), unit: "folders") }
                     }
                 }
@@ -394,19 +387,13 @@ final class PerformanceBenchmarkTests: XCTestCase {
         // cancelled one ends and browsing goes on. `REMOTEFILES_BENCHMARK_PIPELINE_ROOTS` narrows the trees.
         if measuring, environment["REMOTEFILES_BENCHMARK_ONLY"]?.contains("pipeline") == true {
             let walk = SearchQueryOptions(fileExtension: " ")
-            let roots = (environment["REMOTEFILES_BENCHMARK_PIPELINE_ROOTS"] ?? environment["REMOTEFILES_BENCHMARK_PIPELINE_ROOT"] ?? "tree,texts")
-                .split(separator: ",").map(String.init)
+            let roots = (environment["REMOTEFILES_BENCHMARK_PIPELINE_ROOTS"] ?? "tree,texts").split(separator: ",").map(String.init)
             let searches = roots.flatMap { tree in (tree == "texts" ? ["kestrel", "zzzqq"] : ["zzzqq"]).map { (tree, $0) } }
-            // `REMOTEFILES_BENCHMARK_PIPELINE_LOOKAHEADS=8,16,64` rotates how far a live search lists ahead, in one process.
-            let lookaheads = (environment["REMOTEFILES_BENCHMARK_PIPELINE_LOOKAHEADS"] ?? "").split(separator: ",").compactMap { Int($0) }
-            let shipped = RemoteFolderSearch.liveLookahead
-            defer { RemoteFolderSearch.liveLookahead = shipped }
-            func contents(_ tree: String, _ query: String, lookahead: Int? = nil) async throws {
-                let key = "pipeline.\(tree == "tree" ? "contents" : tree + "." + query)" + (lookahead.map { ".ahead\($0)" } ?? "")
-                RemoteFolderSearch.liveLookahead = lookahead ?? shipped
+            func contents(_ tree: String, _ query: String) async throws {
+                let key = "pipeline.\(tree == "tree" ? "contents" : tree + "." + query)"
                 let started = ContinuousClock.now
                 var last = RemoteFolderSearch.Update(), first: Double?, matches = 0
-                try await recorder.peakFootprint(key + ".heapMB", runs: 1) {
+                try await recorder.peakFootprint(key + ".heapMB") {
                     for try await update in RemoteFolderSearch.contents(matching: query, below: root + "/" + tree, profile: profile, service: warm,
                                                                         includeHidden: false, options: walk) {
                         if first == nil, !update.contentMatches.isEmpty { first = started.elapsedMilliseconds }
@@ -420,14 +407,8 @@ final class PerformanceBenchmarkTests: XCTestCase {
                     recorder.add(key + "." + name, value: Double(value), unit: unit)
                 }
             }
-            for pass in 0..<runs {
-                for (tree, query) in searches {
-                    guard !lookaheads.isEmpty else { try await contents(tree, query); continue }
-                    for offset in lookaheads.indices {
-                        try await contents(tree, query, lookahead: lookaheads[(offset + pass) % lookaheads.count])
-                    }
-                }
-                guard lookaheads.isEmpty else { continue }
+            for _ in 0..<runs {
+                for (tree, query) in searches { try await contents(tree, query) }
                 for tree in roots {
                     try await recorder.timeAsync("pipeline.\(tree == "tree" ? "" : tree + ".")index.total", runs: 1) {
                         var last = RemoteFolderSearch.Update()
@@ -439,7 +420,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 }
             }
             // Unless `REMOTEFILES_BENCHMARK_PIPELINE_EXTRAS=0`.
-            for (tree, query) in searches where environment["REMOTEFILES_BENCHMARK_PIPELINE_EXTRAS"] != "0" && lookaheads.isEmpty {
+            for (tree, query) in searches where environment["REMOTEFILES_BENCHMARK_PIPELINE_EXTRAS"] != "0" {
                 let key = "pipeline.\(tree == "tree" ? "contents" : tree + "." + query)"
                 let searching = Task { [profile] in
                     for try await _ in RemoteFolderSearch.contents(matching: query, below: root + "/" + tree, profile: profile, service: warm,
@@ -543,7 +524,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
         }
         // Also by name, for the same reason as above.
         if measuring, environment["REMOTEFILES_BENCHMARK_ONLY"]?.contains("bulk") == true {
-            try await measureBulkWork(root: root, profile: profile, service: warm, folder: folder, recorder: recorder)
+            try await measureBulkWork(root: root, profile: profile, service: warm, recorder: recorder)
         }
         // By name as well: several trees, latencies and arms make it the longest scenario. Once, small, otherwise.
         if measuring ? environment["REMOTEFILES_BENCHMARK_ONLY"]?.contains("offline") == true : selected("offline") {
@@ -585,15 +566,15 @@ final class PerformanceBenchmarkTests: XCTestCase {
             }
             recorder.deriveThroughput(from: "download.64MiB.quiet", bytes: bytes)
             // As DownloadManager does: every report reaches the main actor.
-            let progress = MainActorBox()
+            let progress = await MainActorCounter()
             try await recorder.timeAsync("download.64MiB.mainactor", runs: runs) {
-                _ = try await warm.downloadManagedFile(profile: profile, path: file, allowedRoot: root, destination: temp, limit: 1 << 30) { update in
-                    await progress.record(update.receivedBytes)
+                _ = try await warm.downloadManagedFile(profile: profile, path: file, allowedRoot: root, destination: temp, limit: 1 << 30) { _ in
+                    await progress.add()
                 }
             }
             recorder.deriveThroughput(from: "download.64MiB.mainactor", bytes: bytes)
-            recorder.add("download.64MiB.progressUpdates", value: Double(await progress.updates) / Double(max(1, runs)), unit: "updates")
-            try await recorder.peakFootprint("download.64MiB.peakMB", runs: 1) {
+            recorder.add("download.64MiB.progressUpdates", value: Double(await progress.count) / Double(max(1, runs)), unit: "updates")
+            try await recorder.peakFootprint("download.64MiB.peakMB") {
                 _ = try await warm.downloadManagedFile(profile: profile, path: file, allowedRoot: root, destination: temp, limit: 1 << 30) { _ in }
             }
         }
@@ -628,7 +609,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 try await recorder.timeAsync("upload.50B.queued", runs: runs) { _ = try await send(LocalFileTransferSource(url: tiny)) }
                 try await recorder.timeAsync("upload.\(megabytes)MiB.queued", runs: runs) { _ = try await send(LocalFileTransferSource(url: local)) }
                 recorder.deriveThroughput(from: "upload.\(megabytes)MiB.queued", bytes: Double(bytes.count))
-                try await recorder.peakFootprint("upload.\(megabytes)MiB.peakMB", runs: 1) { _ = try await send(LocalFileTransferSource(url: local)) }
+                try await recorder.peakFootprint("upload.\(megabytes)MiB.peakMB") { _ = try await send(LocalFileTransferSource(url: local)) }
             }
             if selected("copy") {
                 // From one connection to another, through this device.
@@ -639,7 +620,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 XCTAssertEqual(copied.size, UInt64(bytes.count))
                 try await recorder.timeAsync("copy.\(megabytes)MiB.queued", runs: runs) { _ = try await send(source) }
                 recorder.deriveThroughput(from: "copy.\(megabytes)MiB.queued", bytes: Double(bytes.count))
-                try await recorder.peakFootprint("copy.\(megabytes)MiB.peakMB", runs: 1) { _ = try await send(source) }
+                try await recorder.peakFootprint("copy.\(megabytes)MiB.peakMB") { _ = try await send(source) }
                 _ = try await warm.downloadManagedFile(profile: profile, path: copied.path, allowedRoot: destination, destination: returned, limit: 1 << 30) { _ in }
                 XCTAssertEqual(try Data(contentsOf: returned), bytes, "What was copied is what the source held")
             }
@@ -648,9 +629,26 @@ final class PerformanceBenchmarkTests: XCTestCase {
         recorder.flush()
     }
 
-    /// Work that touches a whole folder tree: a saved index and an offline folder, with how long a folder tap
-    /// takes meanwhile. `REMOTEFILES_BENCHMARK_BULK_ROOT` is the tree, of folders of small text files.
-    private func measureBulkWork(root: String, profile: ConnectionProfile, service: SFTPRemoteFileService, folder: URL,
+    /// When the first rows are ready to show: through the same gate the folder screen uses, or, for a
+    /// folder that never needs it, once the whole listing is prepared.
+    private func measureFirstRows(_ scenario: String, path: String, profile: ConnectionProfile, service: SFTPRemoteFileService,
+                                  recorder: BenchmarkRecorder) async throws {
+        let gate = PartialListingGate()
+        let started = ContinuousClock.now
+        let shown = FirstRowsBox()
+        let snapshot = try await service.listDirectory(profile: profile, path: path) { snapshot in
+            guard !shown.isSet, gate.shouldShow(count: snapshot.entries.count) else { return }
+            blackHole(FolderListing(snapshot).visible(query: "", showHidden: false, order: .name).count)
+            shown.set(started.elapsedMilliseconds)
+        }
+        let listing = await Task.detached(priority: .userInitiated) { FolderListing(snapshot) }.value
+        blackHole(listing.visible(query: "", showHidden: false, order: .name).count)
+        recorder.add(scenario + ".rows", value: shown.value ?? started.elapsedMilliseconds)
+    }
+
+    /// Building a saved index of a whole folder tree, with how long a folder tap takes meanwhile.
+    /// `REMOTEFILES_BENCHMARK_BULK_ROOT` is the tree, of folders of small text files.
+    private func measureBulkWork(root: String, profile: ConnectionProfile, service: SFTPRemoteFileService,
                                  recorder: BenchmarkRecorder) async throws {
         let tree = root + "/" + (environment["REMOTEFILES_BENCHMARK_BULK_ROOT"] ?? "docs")
         try await recorder.timeAsync("bulk.index", runs: runs) {
@@ -673,27 +671,6 @@ final class PerformanceBenchmarkTests: XCTestCase {
         }
         building.cancel()
         _ = await building.result
-        guard environment["REMOTEFILES_BENCHMARK_BULK_INDEX_ONLY"] == nil else { return }
-        try await recorder.timeAsync("bulk.offline", runs: runs) {
-            let store = try OfflineFileStore(directory: folder.appendingPathComponent("offline-" + UUID().uuidString))
-            let pin = try await store.pinFolder(profile: profile, path: tree, service: service)
-            recorder.add("bulk.offline.files", value: Double(pin.fileIDs.count), unit: "files")
-            try await store.removeFolder(pin.id)
-        }
-        // A tap in the middle of an offline folder.
-        let background = Task { [profile] in
-            let store = try OfflineFileStore(directory: folder.appendingPathComponent("offline-" + UUID().uuidString))
-            return try await store.pinFolder(profile: profile, path: tree, service: service)
-        }
-        try await Task.sleep(for: .milliseconds(500))
-        for _ in 0..<max(runs, 5) {
-            try await recorder.timeAsync("bulk.offline.tap", runs: 1) {
-                blackHole(try await service.listDirectory(profile: profile, path: root + "/d10").entries.count)
-            }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        background.cancel()
-        _ = await background.result
     }
 
     /// Saving folders offline, from the script's `offline` trees. Each sample records the whole save, when
@@ -716,7 +693,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
                     let channels = await service.metrics().sftpChannels
                     let counter = OfflineProgressCounter()
                     var saved = (files: 0, bytes: 0)
-                    try await recorder.peakFootprint(key + ".heapMB", runs: 1) {
+                    try await recorder.peakFootprint(key + ".heapMB") {
                         let started = ContinuousClock.now
                         saved = try await Self.saveOffline(tree: tree, profile: profile, service: service, folder: folder, counter: counter)
                         let elapsed = started.elapsedMilliseconds
@@ -1102,23 +1079,17 @@ enum BenchmarkMemory {
         return milliseconds(usage.ru_utime) + milliseconds(usage.ru_stime)
     }
     /// What the system counts against the app.
-    static func footprint() -> Int {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
-        }
-        return result == KERN_SUCCESS ? Int(info.phys_footprint) : 0
-    }
+    static func footprint() -> Int { Int(taskInfo()?.phys_footprint ?? 0) }
     /// The most the system has ever counted against this process. The kernel keeps it, so nothing is
     /// missed between samples, but it never goes down: only the first large thing a process does can use it.
-    static func lifetimePeakFootprint() -> Int {
+    static func lifetimePeakFootprint() -> Int { Int(taskInfo()?.ledger_phys_footprint_peak ?? 0) }
+    private static func taskInfo() -> task_vm_info_data_t? {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
         }
-        return result == KERN_SUCCESS ? Int(info.ledger_phys_footprint_peak) : 0
+        return result == KERN_SUCCESS ? info : nil
     }
 }
 
@@ -1134,7 +1105,6 @@ final class BenchmarkRecorder: @unchecked Sendable {
     private let label: String
     private var samples: [String: (unit: String, values: [Double])] = [:]
     private var order: [String] = []
-    private var failures: [String: String] = [:]
     init(label: String) { self.label = label }
 
     func add(_ scenario: String, value: Double, unit: String = "ms") {
@@ -1149,34 +1119,28 @@ final class BenchmarkRecorder: @unchecked Sendable {
             add(scenario, value: started.elapsedMilliseconds)
         }
     }
-    func timeAsync(_ scenario: String, runs: Int, tolerateFailure: Bool = false, _ body: () async throws -> Void) async throws {
+    func timeAsync(_ scenario: String, runs: Int, _ body: () async throws -> Void) async throws {
         for _ in 0..<runs {
             let started = ContinuousClock.now
-            do {
-                try await body()
-            } catch where tolerateFailure {
-                lock.lock(); failures[scenario] = String(describing: error); lock.unlock()
-            }
+            try await body()
             add(scenario, value: started.elapsedMilliseconds)
         }
     }
     /// The most heap memory in use while `body` ran, above where it started, sampled every 5 ms. The
     /// footprint isn't used here because it hardly moves once earlier work has grown the allocator.
-    func peakFootprint(_ scenario: String, runs: Int, _ body: () async throws -> Void) async throws {
-        for _ in 0..<runs {
-            let start = BenchmarkMemory.heapInUse()
-            let sampler = Task.detached(priority: .high) { () -> Int in
-                var peak = start
-                while !Task.isCancelled {
-                    peak = max(peak, BenchmarkMemory.heapInUse())
-                    try? await Task.sleep(for: .milliseconds(5))
-                }
-                return peak
+    func peakFootprint(_ scenario: String, _ body: () async throws -> Void) async throws {
+        let start = BenchmarkMemory.heapInUse()
+        let sampler = Task.detached(priority: .high) { () -> Int in
+            var peak = start
+            while !Task.isCancelled {
+                peak = max(peak, BenchmarkMemory.heapInUse())
+                try? await Task.sleep(for: .milliseconds(5))
             }
-            try await body()
-            sampler.cancel()
-            add(scenario, value: Double(await sampler.value - start) / 1_048_576, unit: "MB")
+            return peak
         }
+        try await body()
+        sampler.cancel()
+        add(scenario, value: Double(await sampler.value - start) / 1_048_576, unit: "MB")
     }
     /// Heap bytes the result keeps alive, repeated because the allocator's numbers move a little.
     func retainedBytes<T>(_ scenario: String, runs: Int = 3, _ make: () -> T) throws {
@@ -1200,8 +1164,7 @@ final class BenchmarkRecorder: @unchecked Sendable {
         var lines = ""
         for scenario in order {
             guard let sample = samples[scenario] else { continue }
-            var object: [String: Any] = ["label": label, "scenario": scenario, "unit": sample.unit, "samples": sample.values]
-            if let failure = failures[scenario] { object["failure"] = failure }
+            let object: [String: Any] = ["label": label, "scenario": scenario, "unit": sample.unit, "samples": sample.values]
             guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
                   let line = String(data: data, encoding: .utf8) else { continue }
             print("BENCHJSON " + line)
@@ -1256,11 +1219,17 @@ enum OfflineBenchmarkArm {
     }
 }
 
-@MainActor private final class MainActorState { var received: UInt64 = 0; var updates = 0 }
-private final class MainActorBox: @unchecked Sendable {
-    @MainActor private lazy var state = MainActorState()
-    @MainActor func record(_ received: UInt64) { state.received = received; state.updates += 1 }
-    @MainActor var updates: Int { state.updates }
+private final class FirstRowsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Double?
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return stored != nil }
+    var value: Double? { lock.lock(); defer { lock.unlock() }; return stored }
+    func set(_ value: Double) { lock.lock(); stored = value; lock.unlock() }
+}
+
+@MainActor private final class MainActorCounter {
+    private(set) var count = 0
+    func add() { count += 1 }
 }
 
 #if os(iOS)

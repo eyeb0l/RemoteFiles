@@ -9,20 +9,11 @@ import UniformTypeIdentifiers
 import RemoteFilesCore
 @testable import RemoteFilesUI
 
-/// A transport that hands over a few bytes for any download asked of it.
-private actor DownloadingService: RemoteFileService {
-    let bytes: Data
-    var fails = false
-    init(bytes: Data) { self.bytes = bytes }
-    func failNext() { fails = true }
-    func disconnect() async {}
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { .init(path: path, entries: []) }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { Data() }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { .init(name: RemotePath.name(of: path), path: path, kind: .file) }
-    func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
-        if fails { fails = false; throw RemoteFileError.connectionEnded }
-        try bytes.write(to: destination)
-        return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(bytes.count))
+extension AppModel {
+    /// Saves the library a test has put together in this window, and loads it as the next launch would.
+    func saveAndLoad() async throws {
+        _ = try await metadataStore.save(metadata)
+        await load()
     }
 }
 
@@ -117,16 +108,15 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     private var held: Set<String> = []
     func hold(_ name: String) { held.insert(name) }
     func release(_ name: String) { held.remove(name) }
-    private func isHeld(_ name: String) -> Bool { held.contains(name) }
 
     func closeSession(of connectionID: UUID) async { closedHosts.append(connectionID) }
     func closeSessionPreservingUnlockedIdentities() async { closes += 1 }
     func disconnect() async { disconnects += 1 }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         listed.append(path)
-        guard isHeld(path) else { return .init(path: path, entries: []) }
+        guard held.contains(path) else { return .init(path: path, entries: []) }
         waiting.append(path)
-        while isHeld(path) { try await Task.sleep(for: .milliseconds(5)) }
+        while held.contains(path) { try await Task.sleep(for: .milliseconds(5)) }
         return .init(path: path, entries: ["keep.txt", "other.txt"].map {
             RemoteEntry(name: $0, path: path + "/" + $0, kind: .file)
         })
@@ -136,13 +126,16 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         .init(name: RemotePath.name(of: path), path: path, kind: .directory)
     }
     private var heldProgress: DownloadProgressHandler?
+    private var failsNextDownload = false
+    func failNextDownload() { failsNextDownload = true }
     func reportBytes() async { await heldProgress?(.init(receivedBytes: 3, totalBytes: 10)) }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
                       progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        if failsNextDownload { failsNextDownload = false; throw RemoteFileError.connectionEnded }
         heldProgress = progress
         defer { heldProgress = nil }
         waiting.append(path)
-        while isHeld(path) { try await Task.sleep(for: .milliseconds(5)) }
+        while held.contains(path) { try await Task.sleep(for: .milliseconds(5)) }
         try Data(repeating: 1, count: 10).write(to: destination)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: 10)
     }
@@ -157,11 +150,11 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         uploads.append((profile, request))
         let version = try await source.describe()
         await started(version, 0)
-        if isHeld(request.name) {
+        if held.contains(request.name) {
             heldProgress = progress
             defer { heldProgress = nil }
             waiting.append(request.name)
-            while isHeld(request.name) { try await Task.sleep(for: .milliseconds(5)) }
+            while held.contains(request.name) { try await Task.sleep(for: .milliseconds(5)) }
         }
         try await source.send(from: 0, expecting: version) { _ in }
         return .init(name: request.name, path: request.directory + "/" + request.name, kind: .file, size: version.size)
@@ -183,7 +176,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let model = try AppModel(directory: directory, fileService: service)
         await model.load()
         model.metadata.connections = [first, second]
-        await model.persist()
+        try await model.saveAndLoad()
         return model
     }
     func testRepeatedConnectionSuccessAndServiceCachesDoNotInvalidateViews() async throws {
@@ -410,7 +403,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let stale = SavedLocation(connectionID: UUID(), path: "/gone", name: "gone")
         let other = SavedLocation(connectionID: first.id, path: "/gone", name: "gone")
         model.metadata.favourites = [stale, other]
-        await model.persist()
+        try await model.saveAndLoad()
         await model.removeFavourite(stale)
         await model.removeFavourite(stale)
         XCTAssertEqual(model.metadata.favourites, [other])
@@ -1232,11 +1225,11 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     func testADownloadReceivedWhileTheDeviceIsLockedIsItsTasksSuccess() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("locked-download-" + UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let service = DownloadingService(bytes: Data([1, 2, 3]))
+        let service = HostService()
         let manager = try DownloadManager(service: service, directory: directory)
         var unlocked = false
         manager.protectedDataAvailable = { unlocked }
-        let id = try manager.enqueue(profile: first, entry: .init(name: "received.bin", path: "/srv/received.bin", kind: .file, size: 3))
+        let id = try manager.enqueue(profile: first, entry: .init(name: "received.bin", path: "/srv/received.bin", kind: .file, size: 10))
         try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .pendingFinalization)
         XCTAssertTrue(manager.transferSucceeded(id), "Every byte has arrived: the transfer did what its task was for.")
@@ -1245,8 +1238,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(manager.items.first?.state, .completed)
         XCTAssertTrue(manager.transferSucceeded(id))
         // One that failed is still a failure.
-        await service.failNext()
-        let failed = try manager.enqueue(profile: first, entry: .init(name: "lost.bin", path: "/srv/lost.bin", kind: .file, size: 3))
+        await service.failNextDownload()
+        let failed = try manager.enqueue(profile: first, entry: .init(name: "lost.bin", path: "/srv/lost.bin", kind: .file, size: 10))
         try await waitUntil { manager.activeID == nil }
         XCTAssertNotEqual(manager.items.first { $0.id == failed }?.state, .completed)
         XCTAssertFalse(manager.transferSucceeded(failed))

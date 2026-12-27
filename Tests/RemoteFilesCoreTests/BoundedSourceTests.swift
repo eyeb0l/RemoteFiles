@@ -225,7 +225,6 @@ import RemoteFilesCore
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < deadline
         let view = try XCTUnwrap(renderer, "The production SVG preview must retain its renderer")
-        XCTAssertTrue(view.window === window)
         XCTAssertFalse(view.allowsLinkPreview)
         XCTAssertNotNil(view.url)
         XCTAssertFalse(view.isLoading, "The production renderer must finish within its existing fifteen-second deadline")

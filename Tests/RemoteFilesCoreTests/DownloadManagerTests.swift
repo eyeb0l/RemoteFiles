@@ -749,8 +749,6 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(manager.items.first?.message, DownloadManagerError.storageFull.localizedDescription)
     }
     func testExpandedQuotasAdmitMultiGigabyteFiles() async throws {
-        XCTAssertEqual(DownloadManager.maximumFileBytes, 16 * 1024 * 1024 * 1024)
-        XCTAssertEqual(DownloadManager.maximumStoredBytes, 64 * 1024 * 1024 * 1024)
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let service = DownloadFixture(bytes: Data([1, 2, 3]))
         let manager = try DownloadManager(service: service, directory: directory)

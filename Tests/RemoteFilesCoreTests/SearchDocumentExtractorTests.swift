@@ -260,7 +260,7 @@ final class SearchDocumentExtractorTests: XCTestCase {
     func testCancelledQueuedJobReturnsImmediatelyAndLiveSearchDoesNotWaitBehindIndexBuild() async throws {
         let indexStarted = expectation(description: "Index extraction started")
         let releaseIndex = DispatchSemaphore(value: 0)
-        // Even late in an index build (< 45 s remaining), background extraction stays on indexQueue.
+        // Priority alone picks the queue, so a live search never waits behind an index build.
         let indexTask = Task {
             try await SearchDocumentExtractor.onExtractionQueue(deadline: .now + .seconds(15), priority: .background) { _ in
                 indexStarted.fulfill()
@@ -269,10 +269,9 @@ final class SearchDocumentExtractorTests: XCTestCase {
             }
         }
         await fulfillment(of: [indexStarted], timeout: 5)
-        // An interactive search stays on liveQueue regardless of deadline length and finishes immediately.
         let liveResult = try await SearchDocumentExtractor.onExtractionQueue(deadline: .now + .seconds(180), priority: .interactive) { _ in "live" }
         XCTAssertEqual(liveResult, "live")
-        // A second background job waiting behind the busy index job (even with < 45 s left) cancels immediately.
+        // A second background job waiting behind the busy index job cancels immediately.
         let queued = Task {
             try await SearchDocumentExtractor.onExtractionQueue(deadline: .now + .seconds(15), priority: .background) { _ in "queued" }
         }

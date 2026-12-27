@@ -11,8 +11,8 @@ final class TransferIdleDeadlineTests: XCTestCase {
             }
         }
         try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
-        // Five real byte receipts over 250 virtual seconds exceed the old180-second total
-        // budget. No wall-clock waiting and no periodic UI event can keep this timer alive.
+        // Five real byte receipts over 250 virtual seconds pass the 180-second total a preview
+        // gets. No wall-clock waiting and no periodic UI event can keep this timer alive.
         for _ in 0..<5 {
             clock.advance(by: .seconds(50))
             await transfer.receive(1)

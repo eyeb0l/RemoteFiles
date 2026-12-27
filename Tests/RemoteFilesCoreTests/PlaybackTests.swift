@@ -65,10 +65,6 @@ private actor CachedPlaybackService: RemoteFileService {
             player.currentItem?.status == .readyToPlay && model.metadata.recents.contains { $0.path == entry.path }
         }
         XCTAssertEqual(model.connectionStates[profile.id], "Disconnected", "Preparing cached playback cannot verify SSH")
-        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
-        let attachment = XCTAttachment(image: image)
-        attachment.name = "Cached playback after an ordinary connection failure"; attachment.lifetime = .keepAlways
-        add(attachment)
         player.play()
         model.handle(HostTrustError.invalidStore, profile: profile)
         try await waitUntil { player.currentItem == nil && player.rate == 0 }
@@ -203,6 +199,8 @@ private actor CachedPlaybackService: RemoteFileService {
         playback.seek(to: 60)
         XCTAssertEqual(playback.elapsed, playback.duration)
         XCTAssertNil(playback.resumeTime)
+        try await waitUntil { !playback.seeking }
+        XCTAssertEqual(player.currentTime().seconds, playback.duration, accuracy: 0.25)
         playback.seek(to: -1)
         XCTAssertEqual(playback.elapsed, 0)
         XCTAssertNil(playback.resumeTime)
@@ -285,19 +283,6 @@ private actor CachedPlaybackService: RemoteFileService {
         try await waitUntil { (controller.player?.currentTime().seconds ?? 0) >= controller.duration - 0.05 }
         controller.togglePlayback()
         try await waitUntil { controller.isPlaying && controller.elapsed < 1 }
-    }
-    func testSkippingPastTheEndStopsAtTheEnd() async throws {
-        let source = try await downloaded("Sample video.mp4")
-        defer { try? FileManager.default.removeItem(at: source) }
-        let playback = RemotePlaybackController()
-        defer { playback.stop() }
-        try await playback.prepare(source, filename: "clip.mp4")
-        let player = try XCTUnwrap(playback.player)
-        playback.seek(to: playback.elapsed + 10)
-        // An in-flight seek already reports its target, so let it land before reading where it did.
-        try await Task.sleep(for: .seconds(2))
-        XCTAssertEqual(player.currentTime().seconds, playback.duration, accuracy: 0.25)
-        try await waitUntil { abs(playback.elapsed - playback.duration) < 0.25 }
     }
     func testVideoPublishesItsShapeAndAudioHasNone() async throws {
         let video = try await downloaded("Sample video.mp4")
