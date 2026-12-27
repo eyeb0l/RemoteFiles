@@ -343,6 +343,27 @@ final class OriginalFileExportTests: XCTestCase {
         await exporter.release(result.id)
     }
 
+    /// The SFTP transport ends an ordinary download after three minutes in all, whatever this exporter allows, so
+    /// one timed by idleness has to be asked for as a managed download. One with a fixed limit is not.
+    func testIdleTimeoutAsksTheTransportForADownloadWithoutAFixedLimit() async throws {
+        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let indexed = RemoteEntry(name: "a.txt", path: "/fixture/a.txt", kind: .file, canonicalRoot: "/fixture")
+        for (idle, entry, expected) in [(true, entry(), "managed"), (true, indexed, "managed snapshot"),
+                                        (false, entry(), "ordinary"), (false, indexed, "ordinary snapshot")] {
+            let service = ManagedTransportMock()
+            let exporter = RemoteOriginalExporter(service: service, directory: dir, idleTimeout: idle)
+            let result = try await exporter.prepare(profile: profile, entry: entry, allowedRoot: "/fixture")
+            let calls = await service.calls
+            XCTAssertEqual(calls, [expected])
+            await exporter.release(result.id)
+        }
+        // Its idle deadline can end the transfer just before this one does, and must read the same.
+        let stalled = RemoteOriginalExporter(service: ManagedTransportMock(failure: .timedOut), directory: dir, idleTimeout: true)
+        do { _ = try await stalled.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture"); XCTFail("A stalled transfer finished") }
+        catch OriginalFileExportError.timedOut { }
+        XCTAssertTrue(children(dir).isEmpty)
+    }
+
     /// Bytes stop arriving: the transfer ends one idle interval after the last, even if the transport never does.
     func testIdleTimeoutEndsAStalledTransfer() async throws {
         let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
@@ -417,6 +438,44 @@ actor SteppedTransportMock: RemoteFileService {
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
+    func disconnect() {}
+}
+
+/// Records which kind of download it was asked for.
+private actor ManagedTransportMock: RemoteFileService, ResumableManagedDownloading {
+    private(set) var calls: [String] = []
+    private let failure: RemoteFileError?
+    init(failure: RemoteFileError? = nil) { self.failure = failure }
+    private func save(_ call: String, _ path: String, to destination: URL) throws -> RemoteEntry {
+        calls.append(call)
+        if let failure { throw failure }
+        try Data([1]).write(to: destination)
+        return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: 1)
+    }
+    func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
+        try save("ordinary", path, to: destination)
+    }
+    func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
+                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try save("ordinary snapshot", path, to: destination)
+    }
+    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
+                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try save("managed", path, to: destination)
+    }
+    func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
+                             resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try save("managed", path, to: destination)
+    }
+    func downloadManagedSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
+                                     resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
+                                     progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try save("managed snapshot", path, to: destination)
+    }
+    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { .init(name: RemotePath.name(of: path), path: path, kind: .directory) }
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
+    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func disconnect() {}
 }
 

@@ -500,9 +500,8 @@ extension OfflineFileStore {
                 try FileManager.default.moveItem(at: staging.appendingPathComponent(pin.blobID.uuidString), to: destination)
                 moved.append(destination)
             }
-            let name = RemotePath.name(of: path)
             let folder = OfflineFolderPin(id: previous?.id ?? UUID(), connectionID: profile.id, connectionName: profile.name,
-                routeKey: OfflinePin.routeKey(profile), path: path, name: name.isEmpty ? "Root" : name, savedAt: Date(),
+                routeKey: OfflinePin.routeKey(profile), path: path, name: OfflineFolderPin.name(of: path), savedAt: Date(),
                 includeHidden: includeHidden, directories: prepared.directories, fileIDs: prepared.files.map(\.id),
                 skippedLinks: prepared.skippedLinks, skippedOtherEntries: prepared.skippedOtherEntries,
                 skippedNames: prepared.skippedNames)

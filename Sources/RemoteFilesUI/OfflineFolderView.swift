@@ -11,7 +11,7 @@ struct OfflineFolderPinActions: View {
         let folder = model.offlineFolder(profile: profile, path: path)
         Button(folder == nil ? "Keep Folder Offline" : "Update Offline Folder", systemImage: "pin") {
             if let folder { model.refreshOfflineFolder(folder) }
-            else { model.pinOffline(profile: profile, entry: .init(name: RemotePath.name(of: path).isEmpty ? "Root" : RemotePath.name(of: path), path: path, kind: .directory), includeHidden: includeHidden) }
+            else { model.pinOffline(profile: profile, entry: .init(name: OfflineFolderPin.name(of: path), path: path, kind: .directory), includeHidden: includeHidden) }
         }
         .disabled(model.pinningName != nil || model.offlineStore == nil || !model.isForeground)
         if let folder {

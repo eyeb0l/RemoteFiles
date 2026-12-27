@@ -377,6 +377,13 @@ final class OfflineFolderTests: XCTestCase {
         let matched = await condition()
         XCTAssertTrue(matched)
     }
+    func testTheServersRootIsSavedUnderANameOfItsOwn() async throws {
+        let (_, store, service) = try setup()
+        await service.set("/", entries: [.init(name: "one.txt", path: "/one.txt", kind: .file)])
+        let folder = try await store.pinFolder(profile: profile, path: "/", service: service)
+        XCTAssertEqual(folder.name, "Root")
+        XCTAssertEqual(OfflineFolderPin.name(of: "/srv/Reports"), "Reports")
+    }
     func testNestedSnapshotPersistsEmptyFoldersAndSkipsLinksWithoutTransportOnOpen() async throws {
         let (dir, store, service) = try setup()
         let folder = try await store.pinFolder(profile: profile, path: path, service: service)
