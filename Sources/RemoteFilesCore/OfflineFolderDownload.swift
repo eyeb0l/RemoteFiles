@@ -80,7 +80,7 @@ actor OfflineFolderDownload {
             return try await walk()
         }
         work = task
-        let expired = OfflineDeadlineFlag()
+        let expired = LockedFlag()
         let pending = Task {
             try await SFTPRemoteFileService.detachedDeadline(seconds: limits.seconds, onTimeout: {
                 expired.set(); task.cancel(); Task { await self.cancel() }
@@ -403,64 +403,19 @@ actor OfflineFolderDownload {
     /// cooperative thread pool or thrashes storage with 16 concurrent large-file hashes.
     private static let fingerprintQueue = DispatchQueue(label: "RemoteFiles.offline.fingerprint", qos: .utility)
 
-    private final class FingerprintCancel: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cancelled = false
-        private var continuation: CheckedContinuation<(Int, String), Error>?
-        private var result: Result<(Int, String), Error>?
-        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-        func install(_ continuation: CheckedContinuation<(Int, String), Error>, cancelled: Bool) {
-            let immediate: Result<(Int, String), Error>? = lock.withLock {
-                if let existing = result { return existing }
-                if cancelled || self.cancelled {
-                    self.cancelled = true
-                    let failure = Result<(Int, String), Error>.failure(CancellationError())
-                    result = failure
-                    return failure
-                }
-                self.continuation = continuation
-                return nil
-            }
-            if let immediate { continuation.resume(with: immediate) }
-        }
-        func cancel() {
-            let waiting: CheckedContinuation<(Int, String), Error>? = lock.withLock {
-                cancelled = true
-                guard result == nil else { return nil }
-                result = .failure(CancellationError())
-                let current = continuation
-                continuation = nil
-                return current
-            }
-            waiting?.resume(throwing: CancellationError())
-        }
-        func complete(_ outcome: Result<(Int, String), Error>) {
-            let waiting: CheckedContinuation<(Int, String), Error>? = lock.withLock {
-                guard result == nil else { return nil }
-                result = outcome
-                let current = continuation
-                continuation = nil
-                return current
-            }
-            waiting?.resume(with: outcome)
-        }
-    }
-
     nonisolated static func fingerprintOffPool(_ url: URL, limit: Int) async throws -> (Int, String) {
-        let gate = FingerprintCancel()
+        let outcome = FirstOutcome<(Int, String)>()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                gate.install(continuation, cancelled: Task.isCancelled)
+                outcome.install(continuation)
                 fingerprintQueue.async {
-                    gate.complete(Result {
-                        if gate.isCancelled { throw CancellationError() }
-                        return try OfflineFileStore.fingerprint(url, limit: limit, isCancelled: { gate.isCancelled })
-                    })
+                    // Only cancellation can resolve it before the hash does.
+                    outcome.resolve(Result { try OfflineFileStore.fingerprint(url, limit: limit, isCancelled: { outcome.isResolved }) })
                 }
             }
         } onCancel: {
-            gate.cancel()
+            outcome.resolve(.failure(CancellationError()))
         }
     }
 
@@ -541,11 +496,4 @@ private struct SnapshotDownloadService: RemoteFileService {
         return entry
     }
     func disconnect() async { }
-}
-
-private final class OfflineDeadlineFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    func set() { lock.lock(); value = true; lock.unlock() }
-    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }

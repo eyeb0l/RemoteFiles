@@ -2722,21 +2722,11 @@ final class OpenChannels: @unchecked Sendable {
         let pending = lock.withLock { Array(futures.values) }
         guard let loop = pending.first?.eventLoop else { return true }
         let all = EventLoopFuture.andAllComplete(pending, on: loop)
-        return await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
-            let timer = Task { try? await Task.sleep(for: limit); once.resume(false) }
-            all.whenComplete { _ in timer.cancel(); once.resume(true) }
-        }
-    }
-}
-
-private final class ResumeOnce: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Bool, Never>?
-    init(_ continuation: CheckedContinuation<Bool, Never>) { self.continuation = continuation }
-    func resume(_ value: Bool) {
-        let pending: CheckedContinuation<Bool, Never>? = lock.withLock { defer { continuation = nil }; return continuation }
-        pending?.resume(returning: value)
+        let outcome = FirstOutcome<Bool>()
+        let timer = Task { try? await Task.sleep(for: limit); outcome.resolve(.success(false)) }
+        // Resolved before the timer is cancelled, which ends its sleep and would report false.
+        all.whenComplete { _ in outcome.resolve(.success(true)); timer.cancel() }
+        return (try? await withCheckedThrowingContinuation { outcome.install($0) }) ?? false
     }
 }
 
@@ -2867,30 +2857,7 @@ private final class SFTPChannelControl: @unchecked Sendable {
     }
 }
 
-/// Delivers whichever comes first: the operation's result, its deadline, or caller cancellation.
-private final class FirstOutcome<T: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<T, Error>?
-    private var result: Result<T, Error>?
-    func install(_ continuation: CheckedContinuation<T, Error>) {
-        lock.lock()
-        guard let result else { self.continuation = continuation; lock.unlock(); return }
-        lock.unlock()
-        continuation.resume(with: result)
-    }
-    @discardableResult func resolve(_ value: Result<T, Error>) -> Bool {
-        lock.lock()
-        guard result == nil else { lock.unlock(); return false }
-        result = value
-        let waiting = continuation
-        continuation = nil
-        lock.unlock()
-        waiting?.resume(with: value)
-        return true
-    }
-}
-
-private final class LockedFlag: @unchecked Sendable {
+final class LockedFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
