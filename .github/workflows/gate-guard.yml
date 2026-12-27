@@ -7,6 +7,8 @@ on:
   pull_request_target:
     # `edited` covers a change of base: retargeting a stacked pull request to `main` can bring gate
     # changes from its old base into its diff without a new commit.
+    # It also fires for a title or description edit, which has to look again: skipping the job there
+    # would replace an earlier failure on the same commit with "skipped".
     types: [opened, synchronize, reopened, edited]
 
 permissions:
@@ -20,8 +22,6 @@ concurrency:
 jobs:
   gate-guard:
     name: Gate unchanged
-    # A title or description edit changes no file.
-    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

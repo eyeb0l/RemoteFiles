@@ -113,7 +113,9 @@ request's changed files through the API and fails if any is part of the gate: ev
 `ci_scope.py` lists as `INFRASTRUCTURE`, `scripts/gate_guard.py` itself, and `ci_scripts/`. A
 file renamed out of the gate counts, and a pull request with too many files to list in full
 fails as well. It runs again when a pull request's base changes, because retargeting a stacked
-pull request can bring gate changes from its old base into its diff without a new commit.
+pull request can bring gate changes from its old base into its diff without a new commit. It also
+runs again when only the title or description changes. Until 27 December 2026 it skipped those, and
+the skipped result replaced a failed one: an edit to #233's description hid its failure.
 
 The check is deliberately not required. A failure does not mean the change is wrong; it means
 the other checks passing proves less than usual, so a person reads the diff and merges. GitHub
