@@ -385,7 +385,7 @@ Where the link isn't full, growth reaches 64 and taps cost nothing; where it is,
 
 ## Offline folders: listing ahead while files run
 
-8 November, the offline folders' listings from [the remaining opportunities](#remaining-opportunities). Before is the offline-folder change (#94) with the new measurement added; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass, with taps, cancellation and interruption at 40 ms on both passes ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline-listing/paired.sh.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
+8 November, the offline folders' listings from [the remaining opportunities](#remaining-opportunities). Before is the offline-folder change (#94) with the listing-wait measurement added (since removed; commit `44a44de` has it); after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass, with taps, cancellation and interruption at 40 ms on both passes ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-offline-listing/paired.sh.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.
 
 **What limited it.** A save listed its folders one at a time, each only once every file found so far had started, and while it waited for a listing it could neither commit a finished file nor start another. The estimate by round trips was 7.5 s of the 25.5 s that 400 tiny files in 25 folders take at 150 ms; measured, the save waited 7.9 s for its listings. Removing the wait doesn't remove the time, though: files then set the pace.
 
@@ -489,7 +489,7 @@ A live search now takes about as long as an index build of the same files (3.67 
 
 **Browsing meanwhile.** A folder tap during each search at 40 ms took 87-90 ms after against 90-95 ms before, five taps each, and 84-85 ms against 93-95 ms just after cancelling one. The search's listings and reads stay on its own channel.
 
-**Resources.** At most 32 reads in flight, the read-ahead's window, which before was rarely reached (10 to 24); their reservations peaked at 2.0 to 2.1 MiB, against 0.6 to 1.6, within the read-ahead's existing bounds of 32 files and 2 MiB of listed bytes (reservations add each file's 64 KB growth allowance). Listings in flight fell from 64 to 21, and folders listed ahead of the one reported from 65 to 32. The heap's peak above its start was 1.8 to 2.0 MB against 1.6 to 2.0 MB.
+**Resources.** At most 32 reads in flight, the read-ahead's window, which before was rarely reached (10 to 24); their reservations peaked at 2.0 to 2.1 MiB, against 0.6 to 1.6, within the read-ahead's existing bounds of 32 files and 2 MiB of listed bytes (reservations add each file's 64 KB growth allowance). Listings in flight fell from 64 to 21, and folders listed ahead of the one reported from 65 to 32. The counters behind these peaks have since been removed; commit `44a44de` has them. The heap's peak above its start was 1.8 to 2.0 MB against 1.6 to 2.0 MB.
 
 **Stopping a search.** Cancelling one half a second in ends its stream within 0.2 ms either way, and a folder tap straight afterwards takes one listing's time on the same connection.
 
