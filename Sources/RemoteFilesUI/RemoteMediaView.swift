@@ -384,53 +384,22 @@ extension RemoteMediaView {
 enum PDFLoader {
     /// The worker finishes all access before handing the document to the main actor.
     private struct Parsed: @unchecked Sendable { let document: PDFDocument }
-    private final class Gate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<Parsed?, Error>?
-        private var result: Result<Parsed?, Error>?
-        func install(_ continuation: CheckedContinuation<Parsed?, Error>, cancelled: Bool) {
-            lock.lock()
-            if let existing = result {
-                lock.unlock()
-                continuation.resume(with: existing)
-                return
-            }
-            if cancelled {
-                result = .failure(CancellationError())
-                lock.unlock()
-                continuation.resume(throwing: CancellationError())
-                return
-            }
-            self.continuation = continuation
-            lock.unlock()
-        }
-        func complete(_ outcome: Result<Parsed?, Error>) {
-            lock.lock()
-            guard result == nil else { lock.unlock(); return }
-            result = outcome
-            let waiting = continuation; continuation = nil
-            lock.unlock()
-            waiting?.resume(with: outcome)
-        }
-    }
 
     @MainActor static func load(_ file: URL, open: @escaping @Sendable (URL) -> PDFDocument? = { PDFDocument(url: $0) }) async throws -> PDFDocument? {
         try Task.checkCancellation()
-        let gate = Gate()
+        let outcome = FirstOutcome<Parsed?>()
         let worker = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled, let document = open(file), document.isLocked || document.pageCount > 0, !Task.isCancelled else {
-                gate.complete(.success(nil))
+                outcome.resolve(.success(nil))
                 return
             }
-            gate.complete(.success(Parsed(document: document)))
+            outcome.resolve(.success(Parsed(document: document)))
         }
         let parsed = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                gate.install(continuation, cancelled: Task.isCancelled)
-            }
+            try await withCheckedThrowingContinuation { outcome.install($0) }
         } onCancel: {
             worker.cancel()
-            gate.complete(.failure(CancellationError()))
+            outcome.resolve(.failure(CancellationError()))
         }
         try Task.checkCancellation()
         return parsed?.document

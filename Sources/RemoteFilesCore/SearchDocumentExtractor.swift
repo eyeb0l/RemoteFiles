@@ -224,49 +224,18 @@ public enum SearchDocumentExtractor {
         }
     }
 
-    private final class PendingContinuation<T: Sendable>: @unchecked Sendable {
-        private struct State {
-            var continuation: CheckedContinuation<T, Error>?
-            var result: Result<T, Error>?
-        }
-        private let state = OSAllocatedUnfairLock(uncheckedState: State())
-        func install(_ continuation: CheckedContinuation<T, Error>, cancelled: Bool) {
-            let immediate: Result<T, Error>? = state.withLockUnchecked { state in
-                if let existing = state.result { return existing }
-                if cancelled {
-                    let failure = Result<T, Error>.failure(CancellationError())
-                    state.result = failure
-                    return failure
-                }
-                state.continuation = continuation
-                return nil
-            }
-            if let immediate { continuation.resume(with: immediate) }
-        }
-        func complete(_ outcome: Result<T, Error>) {
-            let waiting: CheckedContinuation<T, Error>? = state.withLockUnchecked { state in
-                guard state.result == nil else { return nil }
-                state.result = outcome
-                let current = state.continuation
-                state.continuation = nil
-                return current
-            }
-            waiting?.resume(with: outcome)
-        }
-    }
-
     static func onExtractionQueue<T: Sendable>(deadline: ContinuousClock.Instant,
                                                priority: Priority = .interactive,
                                                _ work: @escaping @Sendable (Job) throws -> T) async throws -> T {
         let job = Job(deadline: deadline)
-        let pending = PendingContinuation<T>()
+        let outcome = FirstOutcome<T>()
         let targetQueue = priority == .background ? indexQueue : liveQueue
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             let result: T = try await withCheckedThrowingContinuation { continuation in
-                pending.install(continuation, cancelled: Task.isCancelled)
+                outcome.install(continuation)
                 targetQueue.async {
-                    pending.complete(Result {
+                    outcome.resolve(Result {
                         try job.check()
                         let value = try work(job)
                         try job.check()
@@ -278,7 +247,7 @@ public enum SearchDocumentExtractor {
             return result
         } onCancel: {
             job.cancel()
-            pending.complete(.failure(CancellationError()))
+            outcome.resolve(.failure(CancellationError()))
         }
     }
 
