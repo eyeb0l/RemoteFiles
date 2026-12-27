@@ -568,7 +568,10 @@ final class AppModel {
         for file in files {
             guard canTransfer, self.transfers === transfers, sessionRevision == revision,
                   self.profile(profile.id) == profile, !Task.isCancelled else { return }
-            let name = file.lastPathComponent
+            // Compared as text, not bytes: every name from a file URL has its accents written apart, and most
+            // servers' don't. The server's own spelling is sent, or Replace would add a second file.
+            let picked = file.lastPathComponent
+            let name = taken.firstIndex(of: picked).map { taken[$0] } ?? picked
             let conflict: UploadConflictPolicy
             if taken.contains(name) {
                 guard let answer else { continue }
@@ -1089,27 +1092,27 @@ final class AppModel {
     }
     func favourite(profile: ConnectionProfile, path: String) async {
         let id = profile.id
-        if metadata.favourites.contains(where: { $0.connectionID == id && $0.path == path }) {
-            await updateLibrary { $0.favourites.removeAll { $0.connectionID == id && $0.path == path } }
+        if metadata.favourites.contains(where: { $0.isAt(path, on: id) }) {
+            await updateLibrary { $0.favourites.removeAll { $0.isAt(path, on: id) } }
         } else {
             // Made once, so this window's copy and the saved library hold the same entry.
             let added = SavedLocation(connectionID: id, path: path, name: RemotePath.name(of: path))
             await updateLibrary { library in
-                if !library.favourites.contains(where: { $0.connectionID == id && $0.path == path }) { library.favourites.append(added) }
+                if !library.favourites.contains(where: { $0.isAt(path, on: id) }) { library.favourites.append(added) }
             }
         }
     }
-    func isFavourite(_ id: UUID, path: String) -> Bool { metadata.favourites.contains { $0.connectionID == id && $0.path == path } }
+    func isFavourite(_ id: UUID, path: String) -> Bool { metadata.favourites.contains { $0.isAt(path, on: id) } }
     func recordRecent(profile: ConnectionProfile, entry: RemoteEntry) async {
         // Every load and every check of an open file comes here. When it's already the newest recent
         // there is nothing to record, and recording it anyway would rewrite the library, give the
         // row a new identity and have every screen that reads the library made again.
-        if let newest = metadata.recents.first, newest.connectionID == profile.id,
-           newest.path.utf8.elementsEqual(entry.path.utf8), newest.name == entry.name { return }
+        if let newest = metadata.recents.first, newest.isAt(entry.path, on: profile.id),
+           newest.name.utf8.elementsEqual(entry.name.utf8) { return }
         let id = profile.id, path = entry.path
         let added = SavedLocation(connectionID: id, path: path, name: entry.name)
         await updateLibrary { library in
-            library.recents.removeAll { $0.connectionID == id && $0.path == path }
+            library.recents.removeAll { $0.isAt(path, on: id) }
             library.recents.insert(added, at: 0)
             library.recents = Array(library.recents.prefix(8))
         }

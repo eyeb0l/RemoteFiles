@@ -553,7 +553,7 @@ struct FolderView: View {
         guard let listing, !files.isEmpty, model.canTransfer else { discard(); return }
         let directory = listing.path, profile = profile, model = model
         let names = Set(listing.rows.map(\.entry.name))
-        let taken = files.map(\.lastPathComponent).filter(names.contains)
+        let taken = files.compactMap { file in names.firstIndex(of: file.lastPathComponent).map { names[$0] } } // As the server spells them.
         let send: (UploadConflictPolicy?) -> Void = { answer in
             Task {
                 await model.enqueueUploads(files, to: profile, directory: directory, taken: Set(taken), answer: answer)
