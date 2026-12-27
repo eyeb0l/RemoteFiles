@@ -368,7 +368,7 @@ final class PrivateKeyRedactionTests: XCTestCase {
         XCTAssertTrue(PrivateKeyRedaction.redact(pgp).isOnlyKeys)
         XCTAssertEqual(PrivateKeyRedaction.redact("-----BEGIN PGP PUBLIC KEY BLOCK-----\n" + body.joined(separator: "\n")
                                                    + "\n-----END PGP PUBLIC KEY BLOCK-----\n").hiddenKeys, 0)
-        for label in ["rsa private key", "Rsa Private Key", "pgp secret key block"] {
+        for label in ["rsa private key", "Rsa Private Key", "RSA Private KEY", "eC pRiVaTe kEy", "pgp secret key block", "PGP Secret key Block"] {
             let lower = (["-----BEGIN \(label)-----"] + body + ["-----END \(label)-----"]).joined(separator: "\n") + "\n"
             assertHidden(lower, key: lower)
         }

@@ -19,7 +19,7 @@ public enum PrivateKeyRedaction {
 
     public static func redact(_ text: String) -> Result {
         let bytes = Array(text.utf8)
-        guard needles.contains(where: { first($0, in: bytes, range: bytes.indices) != nil }) else {
+        guard namesAKey(bytes) || needles.contains(where: { first($0, in: bytes, range: bytes.indices) != nil }) else {
             return Result(text: text, hiddenKeys: 0, isOnlyKeys: false)
         }
         var finder = Finder(bytes: bytes)
@@ -49,10 +49,21 @@ public enum PrivateKeyRedaction {
     // MARK: - Recognizing a key
 
     private static let privateKey = Array("PRIVATE KEY".utf8)
-    /// PGP's older name for the same thing: `-----BEGIN PGP SECRET KEY BLOCK-----`.
-    private static let secretKey = Array("SECRET KEY".utf8)
-    /// The scanner reads a label in any case, so the first look must not miss these.
-    private static let otherCases = ["private key", "Private Key", "secret key", "Secret Key"].map { Array($0.utf8) }
+    /// Whether `bytes` hold "private key", or PGP's older name for one, "secret key". The scanner reads a label
+    /// in any case, so this first look does too. One pass, since every document gets it.
+    private static func namesAKey(_ bytes: [UInt8]) -> Bool {
+        let kinds = [Array("private".utf8), Array("secret".utf8)]
+        return bytes.withUnsafeBufferPointer { bytes in
+            guard bytes.count > 9 else { return false }
+            for space in 6..<(bytes.count - 3) where bytes[space] == 0x20 && bytes[space + 1] | 0x20 == 0x6B
+                && bytes[space + 2] | 0x20 == 0x65 && bytes[space + 3] | 0x20 == 0x79 {
+                for kind in kinds where space >= kind.count {
+                    if kind.indices.allSatisfy({ bytes[space - kind.count + $0] | 0x20 == kind[$0] }) { return true }
+                }
+            }
+            return false
+        }
+    }
     private static func isKeyLabel(_ label: String) -> Bool { label.contains("PRIVATE KEY") || label.contains("PGP SECRET KEY") }
     private static let puttyMarker = Array("PuTTY-User-Key-File-".utf8)
     private static let ssh2Begin = Array("---- BEGIN SSH2 ".utf8)
@@ -64,7 +75,7 @@ public enum PrivateKeyRedaction {
     /// an OpenSSH key without its markers. Every such text starts with these characters.
     private static let wrappedPEM = base64Prefix(of: "-----BEGIN ", characters: 14)
     private static let wrappedOpenSSH = base64Prefix(of: "openssh-key-v1\0", characters: 19)
-    private static let needles = [privateKey, secretKey, puttyMarker, wrappedPEM, wrappedOpenSSH] + otherCases
+    private static let needles = [puttyMarker, wrappedPEM, wrappedOpenSSH]
 
     /// The longest run of base64 that starts a key line. Real keys wrap at 64 to 76 characters.
     private static let minimumKeyRun = 32
