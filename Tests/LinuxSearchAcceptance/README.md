@@ -33,6 +33,7 @@ root = fixture / 'files'
 (root / 'sub').mkdir(parents=True)
 (root / '.hidden').mkdir()
 (root / 'large').mkdir()
+(root / 'unreadable').mkdir(mode=0o000)
 (root / 'needle-2.txt').write_text('alpha\nNeedle café [x].*\n')
 (root / 'needle-10.txt').write_text('No match here\n')
 (root / 'sub/source.md').write_text('nested NEEDLE\n')

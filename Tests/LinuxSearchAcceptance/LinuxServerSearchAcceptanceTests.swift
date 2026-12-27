@@ -97,6 +97,22 @@ final class LinuxServerSearchAcceptanceTests: XCTestCase {
         XCTAssertEqual(metrics.connections, 1)
     }
 
+    /// One folder the account can't open says nothing about what the server can run.
+    func testAnUnreadableFolderDoesNotTurnTheHelperOffForOthers() async throws {
+        let (service, profile, root) = try await connection()
+        do {
+            for try await _ in RemoteFolderSearch.names(matching: "needle", below: root + "/unreadable", profile: profile, service: service, includeHidden: false) { }
+            XCTFail("A folder that can't be opened can't be searched")
+        } catch RemoteFileError.permissionDenied { }
+        var names: [String] = []
+        for try await update in RemoteFolderSearch.names(matching: "source", below: root + "/sub", profile: profile, service: service, includeHidden: false) { names += update.matches.map(\.name) }
+        XCTAssertEqual(names, ["source.md"])
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.serverSearchAttempts, 2)
+        XCTAssertEqual(metrics.serverSearchOperations, 1, "The second search uses the helper")
+        XCTAssertEqual(metrics.connections, 1)
+    }
+
     func testSFTPOnlyLinuxAccountFallsBackAndKeepsBrowsingConnected() async throws {
         let (service, profile, root) = try await connection(restricted: true)
         for _ in 0..<2 {
