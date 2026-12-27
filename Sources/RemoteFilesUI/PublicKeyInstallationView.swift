@@ -101,7 +101,7 @@ struct PublicKeyInstallationView: View {
                 Text(identity.name)
                 FingerprintView(value: identity.fingerprint)
                 PublicKeyText(value: identity.publicKey)
-            } header: { Text("Public key") } footer: { Text("Only the public key is sent. The private key stays in this device’s Keychain.") }
+            } header: { Text("Public key") } footer: { Text("Only the public key is sent. The private key stays in this device’s \(identity.isHardwareBacked ? "Secure Enclave" : "Keychain").") }
             Section {
                 Text("Adds this public key to the account’s ~/.ssh/authorized_keys, enabling key login for this identity. Existing keys stay in place. Password login must already be enabled; the app does not change server settings.")
                 Text("The password is used only for this attempt and is not saved.")
@@ -113,6 +113,7 @@ struct PublicKeyInstallationView: View {
                     FingerprintView(value: key.fingerprint)
                     Text("Compare this fingerprint with the server through a trusted source before accepting it.")
                     Button("Trust This Host") {
+                        trustError = nil
                         Task {
                             do { try await model.trust.trustUnknown(endpoint: endpoint, key: key); flow.hostAccepted() }
                             catch { trustError = error.localizedDescription }
@@ -127,6 +128,7 @@ struct PublicKeyInstallationView: View {
             }
             Section {
                 Button("Review Installation") {
+                    trustError = nil
                     flow.prepare(host: host, port: Int(port) ?? 0, username: username, identity: identity,
                                  requiresPostQuantumKeyExchange: connection?.requiresPostQuantumKeyExchange(installingTo: host, port: Int(port) ?? 0) ?? false)
                 }.disabled(password.isEmpty || flow.isWorking || model.demo || !model.isForeground)

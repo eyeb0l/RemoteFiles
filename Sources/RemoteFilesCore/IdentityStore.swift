@@ -50,12 +50,12 @@ public enum IdentityError: LocalizedError, Equatable, Sendable {
         case .keychain(let status): return "The device could not access the private key in Keychain (\(status)). Unlock the device and try again."
         case .identityInUse: return "A saved connection still uses this identity. Choose another identity for that connection before deleting it."
         case .sessionEnded: return "The connection session ended. Unlock the identity again to reconnect."
-        case .biometricsUnavailable: return "Face ID unlock is no longer available for this key, for example because Face ID changed. Enter its passphrase; you can turn Face ID unlock on again."
-        case .biometricsDeclined: return "Face ID didn't unlock the key. Enter its passphrase instead."
+        case .biometricsUnavailable: return "Biometric unlock is no longer available for this key, for example because Face ID or Touch ID changed. Enter its passphrase; you can turn it on again."
+        case .biometricsDeclined: return "Face ID or Touch ID didn't unlock the key. Enter its passphrase instead."
         case .secureEnclaveUnavailable: return "This device's Secure Enclave couldn't create a key. Generate an Ed25519 key instead."
         case .hardwareKeyUnavailable: return "This key's Secure Enclave isn't available, for example because the key was created on another device or before this one was erased. Generate a new key and add its public key to the server."
-        case .hardwareKeyDeclined: return "The key wasn't used because Face ID or the passcode wasn't confirmed. Connect again to try again."
-        case .hardwareKeyNeedsPasscode: return "Asking for Face ID or the passcode before using this key needs a device passcode. Set one in Settings, then try again."
+        case .hardwareKeyDeclined: return "The key wasn't used because Face ID, Touch ID or the passcode wasn't confirmed. Connect again to try again."
+        case .hardwareKeyNeedsPasscode: return "Asking for Face ID, Touch ID or the passcode before using this key needs a device passcode. Set one in Settings, then try again."
         case .notExportable: return "This key was created in the Secure Enclave and can't leave this device. To connect from another device, generate a key there and add its public key to the server."
         }
     }
@@ -297,12 +297,11 @@ public actor IdentityStore {
 
     /// Validates before saving. In particular, encrypted imports retain their encrypted original bytes.
     public func importKey(name: String, openSSH: String, passphrase: String? = nil) async throws -> IdentityMetadata {
-        let generation = sessionGeneration
         let parsed = try await Task.detached(priority: .userInitiated) {
             try OpenSSHIdentityParser.parse(openSSH, passphrase: passphrase)
         }.value
+        // A session ending meanwhile is no reason to stop: nothing here is unlocked for one.
         try Task.checkCancellation()
-        guard generation == sessionGeneration else { throw IdentityError.sessionEnded }
         let metadata = try makeMetadata(name: name, key: parsed.key, requiresPassphrase: parsed.encrypted)
         let secret = StoredSecret(version: 1, format: .importedOpenSSH, bytes: SecretMemory.data(copying: openSSH.utf8))
         try secretStore.save(secret.encoded(), reference: metadata.keychainReference)

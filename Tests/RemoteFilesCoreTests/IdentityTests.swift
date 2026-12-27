@@ -347,6 +347,18 @@ final class IdentityTests: XCTestCase {
         }
     }
 
+    /// Leaving a server clears unlocked keys. An import under way holds none, and once failed with "The connection
+    /// session ended" for a key that has no connection.
+    func testAnImportOutlastsTheEndOfASession() async throws {
+        let store = IdentityStore(secretStore: MemorySecrets())
+        // Each is over in milliseconds, so enough of them that sessions end while one is being read.
+        let importing = Task { for _ in 0..<30 { _ = try await EncryptedKeyFixture.importKey(into: store) } }
+        let leaving = Task { while !Task.isCancelled { await store.clearSession(); try? await Task.sleep(for: .milliseconds(1)) } }
+        let imported = await importing.result
+        leaving.cancel()
+        try imported.get()
+    }
+
     /// Independent system ssh-keygen produces every private fixture at runtime; none is checked in.
     func testSystemSSHKeygenImportMatrixAndSessionClearing() async throws {
         try await withGeneratedKey(passphrase: "") { text, publicKey, fingerprint in

@@ -37,7 +37,7 @@ struct TransfersView: View {
                 if let error = queue.persistenceError { Text(error).foregroundStyle(.red) }
                 if queue.items.isEmpty {
                     ContentUnavailableView("No Transfers", systemImage: "arrow.up.arrow.down.circle",
-                        description: Text("Choose Upload Files in a folder’s menu, or touch and hold a file and choose Copy to… to send it to another server."))
+                        description: Text("Choose Upload Files in a folder’s menu, or touch and hold a file and choose Copy to Server… to send it to another server."))
                         .listRowSeparator(.hidden)
                 }
                 Section {

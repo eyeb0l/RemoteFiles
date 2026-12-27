@@ -56,7 +56,7 @@ private struct IdentityDetailsView: View {
     @State private var biometricUnlock = false
     @State private var biometricMessage: String?
     private var connections: [ConnectionProfile] { model.metadata.connections.filter { $0.identityIDs.contains(identity.id) } }
-    private var biometryName: String { BiometricUnlock.name ?? "Face ID" }
+    private var biometryName: String { BiometricUnlock.deviceName ?? "Face ID" }
 
     var body: some View {
         Form {
@@ -381,11 +381,16 @@ struct ChangedHostView: View {
     }
 }
 
-/// "Face ID" or "Touch ID" when biometrics can be used now, otherwise nil.
 enum BiometricUnlock {
-    static var name: String? {
+    /// "Face ID" or "Touch ID" when biometrics can be used now, otherwise nil.
+    static var name: String? { name(usableNow: true) }
+    /// What this device has, even when it can't be used now, as when none is enrolled or it's locked out.
+    static var deviceName: String? { name(usableNow: false) }
+    private static func name(usableNow: Bool) -> String? {
         let context = LAContext()
-        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else { return nil }
+        // `biometryType` is set by this call, whatever it answers.
+        let usable = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        guard usable || !usableNow else { return nil }
         switch context.biometryType {
         case .faceID: return "Face ID"
         case .touchID: return "Touch ID"
