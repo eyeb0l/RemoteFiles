@@ -213,8 +213,8 @@ private struct OfflineUpdateReview: View {
         }.font(.footnote).padding().frame(maxWidth: .infinity, alignment: .leading).background(.bar)
         .task(id: "\(model.sessionRevision)-\(model.isForeground)") {
             estimate = nil; failure = nil
-            guard let store = model.offlineStore, model.isForeground, let profile = model.profile(folder.connectionID),
-                  folder.matches(profile, path: folder.path) else { model.offlineReview = nil; return }
+            guard let store = model.offlineStore, model.isForeground else { model.offlineReview = nil; return }
+            guard let profile = model.offlineProfile(for: folder) else { model.offlineReview = nil; return }
             do {
                 let result = try await store.estimateUpdate(profile: profile, folder: folder, service: model.searchService)
                 try Task.checkCancellation()
@@ -319,6 +319,10 @@ struct OfflineFilesView: View {
     }
     private var storedBytes: Int64 { Int64(model.offlinePins.reduce(0) { $0 + $1.byteCount }) }
     private static let storageLimit: Int64 = 512 * 1024 * 1024
+    /// In the limit's own unit: ByteCountFormatter's megabytes would show a full store as 536.9 MB.
+    private var storedMebibytes: String {
+        (Double(storedBytes) / 1_048_576).formatted(.number.precision(.fractionLength(1)))
+    }
     private var library: some View {
         let repeated = repeatedNames
         let multipleConnections = Set(model.offlinePins.map(\.connectionName) + model.offlineFolders.map(\.connectionName)).count > 1
@@ -381,7 +385,7 @@ struct OfflineFilesView: View {
                     if !model.offlinePins.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
                             ThinProgress(fraction: Double(storedBytes) / Double(Self.storageLimit))
-                            Text("\(model.offlinePins.count) of 100 files · \(ByteCountFormatter.string(fromByteCount: storedBytes, countStyle: .file)) of 512 MiB")
+                            Text("\(model.offlinePins.count) of 100 files · \(storedMebibytes) of 512 MiB")
                                 .monospacedDigit()
                         }
                     }
@@ -432,6 +436,7 @@ struct OfflineReaderView: View {
     @Namespace private var photoTransition
     @State private var fullScreenPlayback = false
     @State private var headingsPresented = false
+    @AppStorage("readerWrapLines") private var wrapLines = true
     @State private var playback = RemotePlaybackController()
     @State private var source = false
     @State private var failure: String?
@@ -501,7 +506,7 @@ struct OfflineReaderView: View {
                         if hiddenKeys > 0 { HiddenPrivateKeyNotice(count: hiddenKeys, saveAction: "Share Original") }
                         DirectionCharacterNotice(text: text)
                         DocumentContentView(text: text, markdown: markdown, source: source, filename: savedCopy.documentFilename,
-                                            readingPosition: readingPosition, openDocumentLink: openLink, navigation: navigation)
+                                            readingPosition: readingPosition, openDocumentLink: openLink, wrapLines: wrapLines, navigation: navigation)
                             .textual.structuredTextStyle(.reader)
                     case .privateKey: PrivateKeyFileView(filename: savedCopy.filename, saveAction: "Share Original")
                     case .empty: ContentUnavailableView("This file is empty", systemImage: "doc")

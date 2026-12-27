@@ -904,11 +904,16 @@ final class AppModel {
         do { try await store.removeFolder(folder.id); await refreshOfflineSnapshot(store) }
         catch { errorMessage = error.localizedDescription }
     }
-    func refreshOfflineFolder(_ folder: OfflineFolderPin, incremental: Bool = false) {
+    /// The connection a saved folder is updated from, or nil, having said why, when it's no longer the one it came from.
+    func offlineProfile(for folder: OfflineFolderPin) -> ConnectionProfile? {
         guard let profile = profile(folder.connectionID), folder.matches(profile, path: folder.path) else {
             errorMessage = "This connection has changed or was removed. The saved folder is still available. Save a new copy from the current connection to update it."
-            return
+            return nil
         }
+        return profile
+    }
+    func refreshOfflineFolder(_ folder: OfflineFolderPin, incremental: Bool = false) {
+        guard let profile = offlineProfile(for: folder) else { return }
         pinOffline(profile: profile, entry: .init(name: folder.name, path: folder.path, kind: .directory), includeHidden: folder.includeHidden, incremental: incremental)
     }
     func prepareReadingPosition(_ position: DocumentReadingPosition, text: String, profile: ConnectionProfile, path: String, discardingCurrent: Bool = false) async {

@@ -28,6 +28,12 @@ public struct OfflineFolderPin: Identifiable, Codable, Hashable, Sendable {
         self.skippedLinks = skippedLinks; self.skippedOtherEntries = skippedOtherEntries; self.skippedNames = skippedNames
     }
 
+    /// What a saved folder is called: its own name, or "Root" for the server's root, which has none.
+    public static func name(of path: String) -> String {
+        let name = RemotePath.name(of: path)
+        return name == "/" ? "Root" : name
+    }
+
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(id: try values.decode(UUID.self, forKey: .id), connectionID: try values.decode(UUID.self, forKey: .connectionID),

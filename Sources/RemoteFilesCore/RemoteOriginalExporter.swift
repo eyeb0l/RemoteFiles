@@ -57,8 +57,9 @@ public actor RemoteOriginalExporter {
 
     /// `directory` must be a dedicated directory owned by this exporter. With `idleTimeout`, a transfer is
     /// abandoned after `timeoutSeconds` without receiving bytes, rather than after that long in all, so a slow
-    /// file still finishes; a stalled one still ends even if the transport ignores its own deadline. Time the
-    /// transport reports queued for a channel (`TransferQueueing`) is not idle.
+    /// file still finishes; a stalled one still ends even if the transport ignores its own deadline. The file is
+    /// fetched as a managed download where the service has them, because the transport ends any other after a
+    /// fixed time in all. Time the transport reports queued for a channel (`TransferQueueing`) is not idle.
     public init(service: any RemoteFileService, directory: URL,
                 fileLimit: Int = maximumFileBytes,
                 retentionSeconds: TimeInterval = maximumRetentionSeconds,
@@ -107,7 +108,9 @@ public actor RemoteOriginalExporter {
                                                  allowedRoot: allowedRoot, directory: temporaryDirectory, progress: progress)
                         })
                     } catch {
-                        result = .failure(Self.exportError(error))
+                        // The transport's idle deadline and this one's race; either way the file stopped arriving.
+                        if idleTimeout, case RemoteFileError.timedOut = error { result = .failure(OriginalFileExportError.timedOut) }
+                        else { result = .failure(Self.exportError(error)) }
                     }
                     self.finish(id: id, result: result)
                 }
@@ -217,6 +220,7 @@ public actor RemoteOriginalExporter {
         try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: temporaryDirectory.path)
         #endif
         let file = temporaryDirectory.appendingPathComponent(entry.exportFilename ?? entry.name, isDirectory: false)
+        let managed = idleTimeout ? service as? any ResumableManagedDownloading : nil
         let remote: RemoteEntry
         if let root = entry.canonicalRoot {
             // An index may be built outside the connection's starting folder. Its
@@ -228,8 +232,16 @@ public actor RemoteOriginalExporter {
                 throw OriginalFileExportError.outsideRoot
             }
             // This also verifies that entry.path is still the exact canonical path.
-            remote = try await service.downloadSnapshotFile(profile: profile, path: entry.path, canonicalRoot: root,
-                destination: file, limit: fileLimit, progress: progress)
+            remote = if let managed {
+                try await managed.downloadManagedSnapshotFile(profile: profile, path: entry.path, canonicalRoot: root,
+                    destination: file, limit: fileLimit, resumeVersion: nil, started: { _, _ in }, progress: progress)
+            } else {
+                try await service.downloadSnapshotFile(profile: profile, path: entry.path, canonicalRoot: root,
+                    destination: file, limit: fileLimit, progress: progress)
+            }
+        } else if let managed {
+            remote = try await managed.downloadManagedFile(profile: profile, path: entry.path, allowedRoot: allowedRoot,
+                destination: file, limit: fileLimit, resumeVersion: nil, started: { _, _ in }, progress: progress)
         } else {
             remote = try await service.downloadFile(profile: profile, path: entry.path, allowedRoot: allowedRoot,
                 destination: file, limit: fileLimit, progress: progress)
