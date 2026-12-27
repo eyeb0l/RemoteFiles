@@ -242,7 +242,7 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
     // MARK: - Fixture
 
     private func connection(port: Int) async throws -> (SFTPRemoteFileService, ConnectionProfile) {
-        let identities = IdentityStore(secretStore: DeviceSecrets())
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await identities.importKey(name: "Device fixture", openSSH: environment.clientKey)
         let metadata = try MetadataStore(fileURL: state.appendingPathComponent("metadata-\(port).json"))
         let trust = try HostTrustStore(fileURL: state.appendingPathComponent("trust-\(port).json"))
@@ -260,7 +260,7 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
     /// The control daemon runs only a gate script that accepts these fault actions for the fixture ports.
     private func fault(_ port: Int, _ action: String) async throws {
         if control == nil || control?.isConnected != true {
-            let identities = IdentityStore(secretStore: DeviceSecrets())
+            let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
             let key = try await identities.unlock(try await identities.importKey(name: "Fault control", openSSH: environment.controlKey))
             let trust = try HostTrustStore(fileURL: state.appendingPathComponent("control-trust.json"))
             let endpoint = HostEndpoint(host: environment.host, port: environment.controlPort)
@@ -326,14 +326,4 @@ private final class VersionBox: @unchecked Sendable {
     private let lock = NSLock(); private var stored: RemoteFileVersion?
     var value: RemoteFileVersion? { lock.withLock { stored } }
     func set(_ value: RemoteFileVersion?) { lock.withLock { stored = value } }
-}
-
-private final class DeviceSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var values: [String: Data] = [:]
-    func save(_ data: Data, reference: String) throws { lock.withLock { values[reference] = data } }
-    func load(reference: String) throws -> Data {
-        try lock.withLock { guard let data = values[reference] else { throw IdentityError.missingSecret }; return data }
-    }
-    func delete(reference: String) throws { lock.withLock { _ = values.removeValue(forKey: reference) } }
 }

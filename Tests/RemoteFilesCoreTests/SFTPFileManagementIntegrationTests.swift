@@ -1,5 +1,4 @@
 import XCTest
-import NIOSSH
 @testable import RemoteFilesCore
 
 /// Deleting, moving and saving against the isolated OpenSSH fixture
@@ -102,7 +101,7 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
     func testAServerThatRunsOutOfHandlesStillHasEveryFolderEmptied() async throws {
         let program = "/usr/libexec/sftp-server"
         guard files.isExecutableFile(atPath: program) else { throw XCTSkip("No sftp-server to start with a limit") }
-        let fixture = try ManagementFixture()
+        let fixture = try OpenSSHFixture()
         for handles in [1, 3, 9] {
             let wrapper = fixture.directory + "/handles-\(handles)-\(UUID().uuidString).sh"
             try Data("#!/bin/sh\nulimit -n \(3 + handles)\nexec \(program)\n".utf8).write(to: URL(fileURLWithPath: wrapper))
@@ -633,15 +632,7 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
     }
 
     private func connected(name: String, port: Int? = nil) async throws -> Connected {
-        var fixture = try ManagementFixture()
-        if let port { fixture.port = port }
-        let stores = try ManagementStores(fixture: fixture)
-        let key = try await stores.identity.generate(name: name)
-        try fixture.authorize(key.publicKey)
-        try await stores.trustFixtureHost()
-        let profile = try await stores.profile(identity: key)
-        let service = SFTPRemoteFileService(identityStore: stores.identity, trustStore: stores.trust, metadataStore: stores.metadata, timeoutSeconds: 60)
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: name, port: port)
         let folder = fixture.files + "/manage-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(atPath: folder) }
@@ -654,66 +645,4 @@ private final class Reports: @unchecked Sendable {
     private var reported: [RemoteDeleteProgress] = []
     var values: [RemoteDeleteProgress] { lock.withLock { reported } }
     func record(_ progress: RemoteDeleteProgress) { lock.withLock { reported.append(progress) } }
-}
-
-private struct ManagementFixture {
-    let directory: String
-    var port: Int
-    let username: String
-    var files: String { directory + "/files" }
-    init() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let directory = env["REMOTEFILES_SFTP_FIXTURE"],
-              let port = Int(env["REMOTEFILES_SFTP_PORT"] ?? ""),
-              let username = env["REMOTEFILES_SFTP_USER"] else {
-            throw XCTSkip("Run scripts/test-openssh.sh to create an isolated real OpenSSH fixture.")
-        }
-        self.directory = directory; self.port = port; self.username = username
-    }
-    func authorize(_ publicKey: String) throws {
-        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: directory + "/authorized_keys"))
-        defer { try? file.close() }
-        try file.seekToEnd()
-        try file.write(contentsOf: Data((publicKey + "\n").utf8))
-    }
-}
-
-private struct ManagementStores {
-    let fixture: ManagementFixture
-    let identity: IdentityStore
-    let metadata: MetadataStore
-    let trust: HostTrustStore
-    init(fixture: ManagementFixture) throws {
-        self.fixture = fixture
-        let folder = URL(fileURLWithPath: fixture.directory).appendingPathComponent(UUID().uuidString)
-        identity = IdentityStore(secretStore: ManagementSecrets())
-        metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
-        trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-    }
-    func profile(identity: IdentityMetadata) async throws -> ConnectionProfile {
-        let profile = ConnectionProfile(name: "OpenSSH fixture", host: "127.0.0.1", port: fixture.port,
-                                        username: fixture.username, identityID: identity.id, startingDirectory: fixture.files)
-        var value = AppMetadata()
-        value.identities = [identity]; value.connections = [profile]
-        try await metadata.save(value)
-        return profile
-    }
-    func trustFixtureHost() async throws {
-        let publicKey = try String(contentsOfFile: fixture.directory + "/host.pub", encoding: .utf8)
-        let details = try HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: publicKey))
-        try await trust.trustUnknown(endpoint: HostEndpoint(host: "127.0.0.1", port: fixture.port), key: details)
-    }
-}
-
-private final class ManagementSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var data: [String: Data] = [:]
-    func save(_ value: Data, reference: String) throws { lock.withLock { data[reference] = value } }
-    func load(reference: String) throws -> Data {
-        try lock.withLock {
-            guard let value = data[reference] else { throw IdentityError.missingSecret }
-            return value
-        }
-    }
-    func delete(reference: String) throws { lock.withLock { _ = data.removeValue(forKey: reference) } }
 }

@@ -41,14 +41,18 @@ enum EncryptedKeyFixture {
     }
 }
 
+/// An in-memory stand-in for the Keychain. The acceptance suites use it too: their launchers copy them into this target.
 final class FixtureIdentitySecrets: IdentitySecretStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
+    private var loads = 0
+    var loadCount: Int { lock.withLock { loads } }
     private let didLoad: @Sendable () -> Void
     init(didLoad: @escaping @Sendable () -> Void = {}) { self.didLoad = didLoad }
     func save(_ data: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; values[reference] = data }
     func load(reference: String) throws -> Data {
         lock.lock()
+        loads += 1
         let data = values[reference]
         lock.unlock()
         guard let data else { throw IdentityError.missingSecret }

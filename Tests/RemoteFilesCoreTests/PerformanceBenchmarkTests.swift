@@ -158,7 +158,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let identity = IdentityStore(secretStore: BenchmarkSecrets())
+        let identity = IdentityStore(secretStore: FixtureIdentitySecrets())
         let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
         let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
         let key: IdentityMetadata
@@ -1225,18 +1225,6 @@ private final class MainActorBox: @unchecked Sendable {
     @MainActor private lazy var state = MainActorState()
     @MainActor func record(_ received: UInt64) { state.received = received; state.updates += 1 }
     @MainActor var updates: Int { state.updates }
-}
-
-private final class BenchmarkSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var data: [String: Data] = [:]
-    func save(_ value: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; data[reference] = value }
-    func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard let value = data[reference] else { throw IdentityError.missingSecret }
-        return value
-    }
-    func delete(reference: String) throws { lock.lock(); defer { lock.unlock() }; data.removeValue(forKey: reference) }
 }
 
 #if os(iOS)

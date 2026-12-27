@@ -1,6 +1,5 @@
 import XCTest
 import Foundation
-import NIOSSH
 @testable import RemoteFilesCore
 
 /// Opt-in timings for `scripts/benchmark-latency.sh`, which runs them through a delaying proxy.
@@ -8,30 +7,15 @@ import NIOSSH
 final class LatencyBenchmarkTests: XCTestCase {
     func testRoundTripSensitiveOperations() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard env["REMOTEFILES_BENCHMARK"] == "1", let dir = env["REMOTEFILES_SFTP_FIXTURE"],
-              let port = Int(env["REMOTEFILES_SFTP_PORT"] ?? ""), let user = env["REMOTEFILES_SFTP_USER"] else {
-            throw XCTSkip("Benchmark is opt-in")
-        }
+        guard env["REMOTEFILES_BENCHMARK"] == "1" else { throw XCTSkip("Benchmark is opt-in") }
         let label = env["REMOTEFILES_BENCHMARK_LABEL"] ?? "unlabelled"
         let runs = Int(env["REMOTEFILES_BENCHMARK_RUNS"] ?? "") ?? 5
-        let folder = URL(fileURLWithPath: dir).appendingPathComponent(UUID().uuidString)
-        let identity = IdentityStore(secretStore: BenchmarkSecrets())
-        let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
-        let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-        let key = try await identity.generate(name: "Benchmark")
-        let keys = try FileHandle(forWritingTo: URL(fileURLWithPath: dir + "/authorized_keys"))
-        try keys.seekToEnd(); try keys.write(contentsOf: Data((key.publicKey + "\n").utf8)); try keys.close()
-        let files = dir + "/files"
-        let profile = ConnectionProfile(name: "Benchmark", host: "127.0.0.1", port: port, username: user,
-                                        identityID: key.id, startingDirectory: files)
-        var value = AppMetadata(); value.identities = [key]; value.connections = [profile]
-        try await metadata.save(value)
-        let hostKey = try String(contentsOfFile: dir + "/host.pub", encoding: .utf8)
-        try await trust.trustUnknown(endpoint: HostEndpoint(host: "127.0.0.1", port: port),
-                                     key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: hostKey)))
-        func service() -> SFTPRemoteFileService {
-            SFTPRemoteFileService(identityStore: identity, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
-        }
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture), files = fixture.files
+        let key = try await stores.identity.generate(name: "Benchmark")
+        try fixture.authorize(key.publicKey)
+        try await stores.trustFixtureHost()
+        let profile = try await stores.profile(identity: key)
+        func service() -> SFTPRemoteFileService { stores.service() }
         if env["REMOTEFILES_BENCHMARK_DOWNLOADS"] == "1" {
             let browser = service()
             addTeardownBlock { await browser.disconnect() }
@@ -283,16 +267,4 @@ final class LatencyBenchmarkTests: XCTestCase {
         print(String(format: "BENCH %@ | 20 downloads | %d connections | %.0f ms | %d listings | p95 %.1f ms",
                      label, connections, elapsed, samples.count, p95))
     }
-}
-
-private final class BenchmarkSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var data: [String: Data] = [:]
-    func save(_ value: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; data[reference] = value }
-    func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard let value = data[reference] else { throw IdentityError.missingSecret }
-        return value
-    }
-    func delete(reference: String) throws { lock.lock(); defer { lock.unlock() }; data.removeValue(forKey: reference) }
 }

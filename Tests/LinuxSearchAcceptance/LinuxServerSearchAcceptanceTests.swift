@@ -16,7 +16,7 @@ final class LinuxServerSearchAcceptanceTests: XCTestCase {
         let port = try XCTUnwrap(Int(env["LINUX_SEARCH_PORT"] ?? ""))
         let user = try XCTUnwrap(env["LINUX_SEARCH_USER"])
         let directory = URL(fileURLWithPath: local).appendingPathComponent(UUID().uuidString)
-        let identities = IdentityStore(secretStore: LinuxSearchSecrets())
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await identities.importKey(name: "Linux fixture", openSSH: String(contentsOfFile: local + (restricted ? "/restricted" : "/client"), encoding: .utf8))
         let metadata = try MetadataStore(fileURL: directory.appendingPathComponent("metadata.json"))
         let trust = try HostTrustStore(fileURL: directory.appendingPathComponent("trust.json"))
@@ -157,7 +157,7 @@ final class LinuxServerSearchAcceptanceTests: XCTestCase {
         let root = try XCTUnwrap(env["LINUX_SEARCH_ROOT"])
         let port = try XCTUnwrap(Int(env["LINUX_SEARCH_PORT"] ?? ""))
         let user = try XCTUnwrap(env["LINUX_SEARCH_USER"])
-        let identities = IdentityStore(secretStore: LinuxSearchSecrets())
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await identities.importKey(name: "Linux identity rejection", openSSH: String(contentsOfFile: local + "/client", encoding: .utf8))
         let key = try await identities.unlock(identity)
         let trust = try HostTrustStore(fileURL: URL(fileURLWithPath: local).appendingPathComponent(UUID().uuidString + ".json"))
@@ -260,12 +260,4 @@ final class LinuxServerChannelLimitAcceptanceTests: XCTestCase {
             XCTAssertGreaterThan(metrics.fileOperations, 0)
         }
     }
-}
-
-private final class LinuxSearchSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var values: [String: Data] = [:]
-    func save(_ data: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; values[reference] = data }
-    func load(reference: String) throws -> Data { lock.lock(); defer { lock.unlock() }; guard let data = values[reference] else { throw IdentityError.missingSecret }; return data }
-    func delete(reference: String) throws { lock.lock(); defer { lock.unlock() }; values.removeValue(forKey: reference) }
 }

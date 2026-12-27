@@ -20,7 +20,7 @@ final class SecureEnclaveAcceptanceTests: XCTestCase {
         try requireSecureEnclave()
         let fixture = try FixtureServer()
         let folder = URL(fileURLWithPath: fixture.directory).appendingPathComponent("secure-enclave-" + UUID().uuidString)
-        let secrets = AcceptanceSecrets()
+        let secrets = FixtureIdentitySecrets()
         let identities = IdentityStore(secretStore: secrets, biometricStore: nil, secureEnclave: enclave)
         let identity = try await identities.generateSecureEnclaveKey(name: "Secure Enclave", requiringUserPresence: false)
         print("SECURE ENCLAVE KEY \(identity.fingerprint)")
@@ -83,7 +83,7 @@ final class SecureEnclaveAcceptanceTests: XCTestCase {
             return XCTFail("Set SECURE_ENCLAVE_USER_PRESENCE=1 and be ready to confirm, or filter this test out")
         }
         try requireSecureEnclave()
-        let identities = IdentityStore(secretStore: AcceptanceSecrets(), biometricStore: nil, secureEnclave: enclave)
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: nil, secureEnclave: enclave)
         let identity = try await identities.generateSecureEnclaveKey(name: "Confirmed", requiringUserPresence: true)
         print("CONFIRM NOW")
         let key = try await identities.unlock(identity, reason: "Confirm the RemoteFiles Secure Enclave acceptance test.")
@@ -127,16 +127,4 @@ private struct FixtureServer {
         try file.seekToEnd()
         try file.write(contentsOf: Data((publicKey + "\n").utf8))
     }
-}
-
-private final class AcceptanceSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var values: [String: Data] = [:]
-    func save(_ data: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; values[reference] = data }
-    func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard let data = values[reference] else { throw IdentityError.missingSecret }
-        return data
-    }
-    func delete(reference: String) throws { lock.lock(); defer { lock.unlock() }; values.removeValue(forKey: reference) }
 }

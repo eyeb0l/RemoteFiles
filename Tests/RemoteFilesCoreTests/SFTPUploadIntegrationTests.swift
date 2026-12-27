@@ -1,5 +1,4 @@
 import XCTest
-import NIOSSH
 @testable import RemoteFilesCore
 
 /// Uploads and copies between connections against the isolated OpenSSH fixture
@@ -275,13 +274,7 @@ final class SFTPUploadIntegrationTests: XCTestCase {
     /// still copy a file from one of its folders to another, and continue one that was interrupted.
     func testACopyWithinAServerThatAllowsOneChannelNeedsNoSecond() async throws {
         let (port, logURL) = try await startLimitedSSHD(sessions: 1)
-        let fixture = try UploadFixture(port: port), stores = try UploadStores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "One-channel copy")
-        try fixture.authorize(key.publicKey)
-        try await stores.trustFixtureHost()
-        let profile = try await stores.profile(identity: key)
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "One-channel copy", port: port)
         let folder = try uploadFolder(in: fixture)
         let bytes = Self.pattern(5 * 1024 * 1024 + 3)
         let path = fixture.files + "/one-channel-source-" + UUID().uuidString + ".bin"
@@ -684,8 +677,8 @@ final class SFTPUploadIntegrationTests: XCTestCase {
     }
 
     func testACopyBetweenTwoConnectionsStreamsExactBytesWhileBothStayConnected() async throws {
-        let fixture = try UploadFixture()
-        let stores = try UploadStores(fixture: fixture)
+        let fixture = try OpenSSHFixture()
+        let stores = try OpenSSHStores(fixture: fixture)
         let key = try await stores.identity.generate(name: "Copy between connections")
         try fixture.authorize(key.publicKey)
         try await stores.trustFixtureHost()
@@ -776,19 +769,12 @@ final class SFTPUploadIntegrationTests: XCTestCase {
     }
 
     private func connected(name: String, port: Int? = nil) async throws -> Connected {
-        let fixture = try UploadFixture(port: port)
-        let stores = try UploadStores(fixture: fixture)
-        let key = try await stores.identity.generate(name: name)
-        try fixture.authorize(key.publicKey)
-        try await stores.trustFixtureHost()
-        let profile = try await stores.profile(identity: key)
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: name, port: port)
         let folder = try uploadFolder(in: fixture)
         return Connected(service: service, profile: profile, fixture: fixture.directory, folder: folder)
     }
 
-    private func uploadFolder(in fixture: UploadFixture) throws -> String {
+    private func uploadFolder(in fixture: OpenSSHFixture) throws -> String {
         let folder = fixture.files + "/uploads-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(atPath: folder) }
@@ -902,70 +888,4 @@ private final class ByteCount: @unchecked Sendable {
     private let lock = NSLock()
     private var total = 0
     func add(_ count: Int) -> Int { lock.withLock { total += count; return total } }
-}
-
-private struct UploadFixture {
-    let directory: String
-    let port: Int
-    let username: String
-    var files: String { directory + "/files" }
-    init(port overridePort: Int? = nil) throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let directory = env["REMOTEFILES_SFTP_FIXTURE"],
-              let port = Int(env["REMOTEFILES_SFTP_PORT"] ?? ""),
-              let username = env["REMOTEFILES_SFTP_USER"] else {
-            throw XCTSkip("Run scripts/test-openssh.sh to create an isolated real OpenSSH fixture.")
-        }
-        self.directory = directory; self.port = overridePort ?? port; self.username = username
-    }
-    func authorize(_ publicKey: String) throws {
-        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: directory + "/authorized_keys"))
-        defer { try? file.close() }
-        try file.seekToEnd()
-        try file.write(contentsOf: Data((publicKey + "\n").utf8))
-    }
-}
-
-private struct UploadStores {
-    let fixture: UploadFixture
-    let identity: IdentityStore
-    let metadata: MetadataStore
-    let trust: HostTrustStore
-    init(fixture: UploadFixture) throws {
-        self.fixture = fixture
-        let folder = URL(fileURLWithPath: fixture.directory).appendingPathComponent(UUID().uuidString)
-        identity = IdentityStore(secretStore: UploadSecrets())
-        metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
-        trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-    }
-    func profile(identity: IdentityMetadata) async throws -> ConnectionProfile {
-        let profile = ConnectionProfile(name: "OpenSSH fixture", host: "127.0.0.1", port: fixture.port,
-                                        username: fixture.username, identityID: identity.id, startingDirectory: fixture.files)
-        var value = AppMetadata()
-        value.identities = [identity]; value.connections = [profile]
-        try await metadata.save(value)
-        return profile
-    }
-    func trustFixtureHost() async throws {
-        let publicKey = try String(contentsOfFile: fixture.directory + "/host.pub", encoding: .utf8)
-        let details = try HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: publicKey))
-        try await trust.trustUnknown(endpoint: HostEndpoint(host: "127.0.0.1", port: fixture.port), key: details)
-    }
-    /// The benchmark's 60-second budget, as the other functional fixture tests use.
-    func service() -> SFTPRemoteFileService {
-        SFTPRemoteFileService(identityStore: identity, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
-    }
-}
-
-private final class UploadSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var data: [String: Data] = [:]
-    func save(_ value: Data, reference: String) throws { lock.withLock { data[reference] = value } }
-    func load(reference: String) throws -> Data {
-        try lock.withLock {
-            guard let value = data[reference] else { throw IdentityError.missingSecret }
-            return value
-        }
-    }
-    func delete(reference: String) throws { lock.withLock { _ = data.removeValue(forKey: reference) } }
 }
