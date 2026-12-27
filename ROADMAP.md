@@ -12,7 +12,7 @@ Complete iPad acceptance of relative Markdown links and restoring reading positi
 <a id="implemented-navigation-and-routing"></a>
 <a id="later-possibilities"></a>
 Citadel is maintained locally with its cancellation and safety fixes. Upstream review
-does not block RemoteFiles; see [dependency maintenance](docs/CITADEL_UPSTREAM.md).
+does not block RemoteFiles; see [its provenance and upstream status](Vendor/Citadel/UPSTREAM.md#upstream-status).
 
 ## Improvements under consideration
 

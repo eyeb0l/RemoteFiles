@@ -108,7 +108,7 @@ The proxy models fixed delay only, with no loss, jitter or reordering, and it ch
 
 For optimized builds, more scenarios, memory and physical-device runs, use `scripts/benchmark_performance.py`; see [Performance](PERFORMANCE.md).
 
-See [PREVIEW_STATUS.md](../PREVIEW_STATUS.md) for **actual** results and outstanding acceptance, [SSH_SPIKE.md](SSH_SPIKE.md) for the dependency decision, [RENDERER_SPIKE.md](RENDERER_SPIKE.md) for rendering evidence, and [ROADMAP.md](../ROADMAP.md) for deferred scope. Citadel is vendored from an exact upstream commit with cancellation, authentication, SFTP and output-bound fixes; its original license is retained. See [its provenance](../Vendor/Citadel/UPSTREAM.md) and the [local maintenance and optional release migration](CITADEL_UPSTREAM.md) before replacing it with a published package.
+See [PREVIEW_STATUS.md](../PREVIEW_STATUS.md) for **actual** results and outstanding acceptance, [SSH transport](SSH_TRANSPORT.md) for how connections are used, and [ROADMAP.md](../ROADMAP.md) for deferred scope. Citadel is vendored from an exact upstream commit with cancellation, authentication, SFTP and output-bound fixes; its original license is retained. See [its provenance](../Vendor/Citadel/UPSTREAM.md) before replacing it with a published package.
 
 ## Full acceptance
 

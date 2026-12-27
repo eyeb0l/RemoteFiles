@@ -4,6 +4,9 @@ Vendored from https://github.com/gonzalezreal/textual at commit
 `01b51875a5406eefc95f52a058cb059e7bc94dc4` (the original preview pin).
 The MIT license is retained. Visual rendering policies are retained.
 
+It was chosen because it renders Foundation's parsed Markdown as native SwiftUI text, with selection and copying
+and no web view, and scrolls wide code and tables on their own. `DocumentContentView` is the app's only use of it.
+
 Removed, because the app never used them:
 
 - The Markdown parser, its syntax extensions and custom emoji. The app parses with Foundation and passes
