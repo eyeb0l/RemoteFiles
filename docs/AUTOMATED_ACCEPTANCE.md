@@ -70,15 +70,6 @@ allows its fixture cleanup trap to finish before escalation to termination.
 
 [Preview the CI selection for your change](CI.md#selection-rules). The local runner records the lanes you select in `summary.json`.
 
-For a shorter local run, use `--lane simulator-ui --ui-shard 1` or `--ui-shard 2`
-with a fresh output directory for each; CI no longer shards. The sorted full UI
-inventory is split into alternating methods, including future methods automatically.
-Each shard still builds the complete UI target and fails for missing, extra, repeated,
-failed or unexpectedly skipped results. Its metadata and summary identify partial
-coverage; both shards are needed for full UI acceptance. Omit `--ui-shard` for the
-whole-UI run. Sharding cannot be combined with other lanes, and command/per-method
-timeouts are unchanged. Run shards serially when sharing a simulator or build cache.
-
 ## Required lanes and failure rules
 
 | Lane | What it establishes | Required outcome |
