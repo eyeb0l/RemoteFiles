@@ -1,26 +1,5 @@
 import Foundation
 
-/// Benchmarks only: how long the last offline folder save waited for its listings, how many it made and the most
-/// it had under way at once. Saves run one at a time in the benchmark.
-final class OfflineListingMetrics: @unchecked Sendable {
-    struct Record: Sendable { var waited: Duration = .zero, listings = 0, mostAtOnce = 0 }
-    static let shared = OfflineListingMetrics()
-    private let lock = NSLock()
-    private var record = Record(), running = 0
-    var last: Record { lock.lock(); defer { lock.unlock() }; return record }
-    func reset() { lock.lock(); record = Record(); running = 0; lock.unlock() }
-    func waited(_ duration: Duration) { lock.lock(); record.waited += duration; lock.unlock() }
-    func began() { lock.lock(); record.listings += 1; running += 1; record.mostAtOnce = max(record.mostAtOnce, running); lock.unlock() }
-    func ended() { lock.lock(); running -= 1; lock.unlock() }
-    /// Lists, counting the listing and how long the walk waited for it.
-    static func listing(_ list: () async throws -> DirectorySnapshot) async throws -> DirectorySnapshot {
-        let started = ContinuousClock.now
-        shared.began()
-        defer { shared.ended(); shared.waited(started.duration(to: .now)) }
-        return try await list()
-    }
-}
-
 struct PreparedOfflineFolder: Sendable {
     var files: [OfflinePin] = []
     var planned: [RemoteEntry] = []
@@ -216,8 +195,6 @@ actor OfflineFolderDownload {
             for position in index..<min(queue.count, index + max(0, Self.listingsAhead)) where ahead[position] == nil {
                 let path = queue[position].0
                 ahead[position] = Task {
-                    OfflineListingMetrics.shared.began()
-                    defer { OfflineListingMetrics.shared.ended() }
                     guard let listing = try await background.listDirectoryInBackground(profile: profile, path: path, resolvesLinks: false) else {
                         throw RemoteFileError.connectionEnded
                     }
@@ -233,22 +210,17 @@ actor OfflineFolderDownload {
             do {
                 var early: DirectorySnapshot?
                 if let task = ahead.removeValue(forKey: position) {
-                    let waited = ContinuousClock.now
                     do { early = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() }) }
                     catch { failedAhead.insert(position) }
-                    OfflineListingMetrics.shared.waited(waited.duration(to: .now))
                     try Task.checkCancellation()
                 }
                 if early == nil, failedAhead.contains(position), !running.isEmpty { return false }
                 index += 1
                 let listing: DirectorySnapshot
-                if let early { listing = early } else {
-                    listing = try await OfflineListingMetrics.listing {
-                        if let walker = service as? any FolderWalking {
-                            return try await walker.listDirectoryForWalk(profile: profile, path: current)
-                        }
-                        return try await service.listDirectory(profile: profile, path: current)
-                    }
+                if let early { listing = early } else if let walker = service as? any FolderWalking {
+                    listing = try await walker.listDirectoryForWalk(profile: profile, path: current)
+                } else {
+                    listing = try await service.listDirectory(profile: profile, path: current)
                 }
                 try Task.checkCancellation()
                 guard listing.path.utf8.elementsEqual(current.utf8) else { throw RemoteDocumentLinkError.outsideConnection }

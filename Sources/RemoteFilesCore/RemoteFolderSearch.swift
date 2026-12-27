@@ -262,7 +262,6 @@ public enum RemoteFolderSearch {
                     group.addTask { await list(index, path) }
                     running += 1; started += 1
                 }
-                SearchPipelineMetrics.shared.note(listings: running, foldersAhead: started - reported)
             }
             // Finish only when there are no queued listings to start, no outstanding listings and nothing
             // accepted left to report.
