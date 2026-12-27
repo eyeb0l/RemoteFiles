@@ -2,7 +2,7 @@
 
 Markdown image resources now use the document's existing authenticated SSH transport.
 The renderer requests a resource through `RemoteResourceResolving`; it never opens
-image URLs through URLSession, a web view, or Textual's default attachment loaders.
+image URLs through URLSession or a web view, and the vendored Textual can't load anything.
 
 `RemoteDocumentLocation` includes the complete connection profile and remote document
 path. For `/Users/iris/wardrobe/data/ui-audit-2026-09-21/audit.md`, all of these resolve

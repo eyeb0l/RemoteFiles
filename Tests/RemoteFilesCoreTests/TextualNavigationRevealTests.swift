@@ -128,7 +128,7 @@ private struct PreparedRevealFixture: View {
             "## Prepared \(index)\n\n" + String(repeating: "Retained readable paragraph content. ", count: 18) +
                 (index == 25 ? " [prepared_link_target](./before.md)" : "")
         }.joined(separator: "\n\n")
-        let state = PreparedRevealState(try AttributedStringMarkdownParser.markdown().attributedString(for: markdown))
+        let state = PreparedRevealState(try AttributedString(markdown: markdown))
         let originalCharacters = String(state.document.characters)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previous = scene.windows.first { $0.isKeyWindow }

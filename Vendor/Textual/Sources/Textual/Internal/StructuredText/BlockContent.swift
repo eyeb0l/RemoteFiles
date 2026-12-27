@@ -38,8 +38,6 @@ extension StructuredText {
     // nested ConditionalContent metadata for every possible block implementation.
     var body: AnyView {
       switch intent?.kind {
-      case .paragraph where content.isMathBlock:
-        return AnyView(MathBlock(content).modifier(NavigationBlockReveal(target: navigationTarget, isFinal: true)))
       case .paragraph:
         return AnyView(Paragraph(content))
       case .header(let level):

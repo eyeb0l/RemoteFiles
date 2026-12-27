@@ -20,10 +20,10 @@ Relevant upstream implementation: [`MarkupParser.swift`](https://github.com/gonz
 
 ## Resource and navigation policy
 
-Textual's default attachment loader fetches URLs, so RemoteFiles does not use that default:
+Upstream Textual's default attachment loader fetches URLs. The vendored copy has no loader:
 
 1. The remote reader uses `DocumentPolicy.remoteMarkdownParts`: parsed image runs become native image rows, while attributed text segments retain Markdown styling and have no image URLs. The legacy `prepareMarkdown` default remains an image-free preparation API.
-2. Both Textual image and emoji loaders still perform no I/O. Only the injected remote-resource resolver fetches images through SFTP.
+2. Textual performs no I/O. Only the injected remote-resource resolver fetches images through SFTP.
 3. Automatic resources are confined to the remote document directory tree, with lexical and server-canonical path checks. Relative paths and in-tree absolute remote paths are supported. HTTP/file/data images remain blocked. See [REMOTE_IMAGES.md](REMOTE_IMAGES.md) for cache, transfer, downsampling and cancellation policies.
 4. At the time of the spike, relative link attributes were inactive and tapped absolute HTTP/HTTPS links could open externally. Relative document navigation was added later; see [document links](DOCUMENT_LINKS.md) for its current policy. The Markdown renderer does not use a web view for raw HTML.
 

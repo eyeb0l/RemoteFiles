@@ -3,11 +3,11 @@ import SwiftUI
 extension View {
   /// Provides access to Textual-specific modifiers.
   ///
-  /// Use this property to access styling and configuration options for ``InlineText`` and
+  /// Use this property to access styling and configuration options for
   /// ``StructuredText``. For example:
   ///
   /// ```swift
-  /// StructuredText(markdown: "Hello, **world**!")
+  /// StructuredText(document)
   ///   .textual.inlineStyle(.custom)
   ///   .textual.textSelection(.enabled)
   /// ```
@@ -124,11 +124,6 @@ extension TextualNamespace where Base: View {
       .environment(\.proseStyle, nil)
   }
 
-  /// Sets the custom emoji properties.
-  public func emojiProperties(_ emojiProperties: EmojiProperties) -> some View {
-    base.environment(\.emojiProperties, emojiProperties)
-  }
-
   /// Sets the math rendering properties.
   public func mathProperties(_ mathProperties: MathProperties) -> some View {
     base.environment(\.mathProperties, mathProperties)
@@ -139,17 +134,7 @@ extension TextualNamespace where Base: View {
     base.modifier(FontScaleModifier(scale))
   }
 
-  /// Sets the attachment loader used to resolve image attachments.
-  public func imageAttachmentLoader(_ loader: some AttachmentLoader) -> some View {
-    base.environment(\.imageAttachmentLoader, loader)
-  }
-
-  /// Sets the attachment loader used to resolve custom emoji attachments.
-  public func emojiAttachmentLoader(_ loader: some AttachmentLoader) -> some View {
-    base.environment(\.emojiAttachmentLoader, loader)
-  }
-
-  /// Enables or disables text selection for ``InlineText`` and ``StructuredText``.
+  /// Enables or disables text selection for ``StructuredText``.
   @available(tvOS, unavailable)
   @available(watchOS, unavailable)
   @inlinable

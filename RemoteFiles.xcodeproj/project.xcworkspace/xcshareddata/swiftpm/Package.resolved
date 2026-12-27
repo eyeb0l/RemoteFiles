@@ -38,15 +38,6 @@
       }
     },
     {
-      "identity": "swift-concurrency-extras",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/pointfreeco/swift-concurrency-extras",
-      "state": {
-        "revision": "5fa253428866f2360c3754e88537f700ed2656b5",
-        "version": "1.4.1"
-      }
-    },
-    {
       "identity": "swift-crypto",
       "kind": "remoteSourceControl",
       "location": "https://github.com/apple/swift-crypto.git",

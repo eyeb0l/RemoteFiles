@@ -26,27 +26,3 @@ extension StructuredText.HeadingStyle where Self == StructuredText.DefaultHeadin
     .init()
   }
 }
-
-@available(tvOS, unavailable)
-@available(watchOS, unavailable)
-#Preview {
-  StructuredText(
-    markdown: """
-      Paragraph.
-      # Heading 1
-      Paragraph.
-      ## Heading 2
-      Paragraph.
-      ### Heading 3
-      Paragraph.
-      #### Heading 4
-      Paragraph.
-      ##### Heading 5
-      Paragraph.
-      ###### Heading 6
-      Paragraph.
-      """
-  )
-  .padding()
-  .textual.textSelection(.enabled)
-}

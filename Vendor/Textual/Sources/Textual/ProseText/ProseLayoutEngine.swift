@@ -83,7 +83,7 @@
     static func canRender(_ document: AttributedString) -> Bool {
       guard !document.characters.isEmpty else { return false }
       for run in document.runs {
-        if run.imageURL != nil || run.textual.emojiURL != nil || run.textual.attachment != nil {
+        if run.imageURL != nil || run.textual.attachment != nil {
           return false
         }
         if let components = run.presentationIntent?.components {

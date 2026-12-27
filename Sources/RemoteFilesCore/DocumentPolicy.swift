@@ -151,8 +151,8 @@ public enum DocumentPolicy {
         try MarkdownLimits.checkStructure(runs)
         // Each kept image becomes a view of its own and divides the text around it.
         var extraImages = preserveImages ? max(0, runs.count { $0.imageURL != nil } - MarkdownLimits.maximumImages) : 0
-        // Replace image runs before handing content to Textual, so its default image loader never
-        // receives a URL. Keep readable alt text, including for relative/data/file image URLs.
+        // Replace image runs with readable alt text, including for relative/data/file image URLs.
+        // The renderer loads nothing itself.
         for run in runs.reversed() {
             try Task.checkCancellation()
             let isExtraImage = run.imageURL != nil && extraImages > 0

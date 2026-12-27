@@ -11,7 +11,7 @@ import SwiftUI
 ///   .strong(.fontWeight(.bold))
 ///   .link(.foregroundColor(.blue))
 ///
-/// InlineText(markdown: "Use `git status` to check **uncommitted** changes")
+/// StructuredText(document)
 ///   .textual.inlineStyle(style)
 /// ```
 ///

@@ -163,8 +163,6 @@ public struct DocumentContentView: View {
                 .textual.textSelection(.enabled)
                 .textual.tableStyle(.overflow(relativeWidth: 3))
                 .textual.overflowMode(.scroll)
-                .textual.imageAttachmentLoader(NoImageLoader())
-                .textual.emojiAttachmentLoader(NoImageLoader())
                 .environment(\.openURL, OpenURLAction { url in
                     if DocumentPolicy.allowsExternalLink(url) {
                         guard linksToConfirm.contains(url) else { return .systemAction }
@@ -226,20 +224,5 @@ private actor MarkdownPreparation {
         try Task.checkCancellation()
         return try DocumentTextIndex(text: text, markdown: true)
     }
-}
-
-/// Defense in depth: even if a later attributed-content change reintroduces an attachment URL,
-/// this loader performs no file or network access. The policy replaces current images with alt text.
-private struct NoImageLoader: AttachmentLoader {
-    func attachment(for url: URL, text: String, environment: ColorEnvironmentValues) async throws -> BlockedImage {
-        throw ImagesDisabled()
-    }
-    private struct ImagesDisabled: Error {}
-}
-
-private struct BlockedImage: Attachment {
-    var description: String { "Image preview unavailable" }
-    var body: some View { Text(description) }
-    func sizeThatFits(_ proposal: ProposedViewSize, in environment: TextEnvironmentValues) -> CGSize { .zero }
 }
 #endif

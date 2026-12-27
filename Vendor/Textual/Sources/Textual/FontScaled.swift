@@ -18,7 +18,7 @@ import SwiftUI
 ///   }
 /// }
 ///
-/// StructuredText(markdown: "Hello, world!")
+/// StructuredText(document)
 ///   .textual.paragraphStyle(CompactParagraphStyle())
 /// ```
 public struct FontScaled<Value> where Value: FontScalable {

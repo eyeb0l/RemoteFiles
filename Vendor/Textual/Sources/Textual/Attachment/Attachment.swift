@@ -4,7 +4,7 @@ import SwiftUI
 public enum AttachmentSelectionStyle: Sendable {
   /// Treats the attachment as inline text.
   ///
-  /// Use this for glyph-like attachments (for example, custom emoji) that should not be dimmed
+  /// Use this for glyph-like attachments (for example, maths) that should not be dimmed
   /// when selected.
   case text
 
@@ -17,8 +17,7 @@ public enum AttachmentSelectionStyle: Sendable {
 
 /// Provides a view that can be embedded inline in attributed text.
 ///
-/// Attachments are resolved from markup and rendered inline by Textual. Use attachments to
-/// display images, custom emoji, or other inline views that should participate in text layout.
+/// Use attachments for inline views, such as maths, that should participate in text layout.
 public protocol Attachment: Sendable, Hashable, CustomStringConvertible {
   associatedtype Body: View
 
@@ -37,12 +36,6 @@ public protocol Attachment: Sendable, Hashable, CustomStringConvertible {
 
   /// Returns the attachment size for the given proposal.
   func sizeThatFits(_ proposal: ProposedViewSize, in environment: TextEnvironmentValues) -> CGSize
-
-  /// Returns a PNG representation of the attachment, if available.
-  ///
-  /// Implement this to provide PNG-encoded data for serialization, copy/paste,
-  /// or export workflows. The default implementation returns `nil`.
-  func pngData() -> Data?
 }
 
 extension Attachment {
@@ -52,10 +45,6 @@ extension Attachment {
 
   public func baselineOffset(in _: TextEnvironmentValues) -> CGFloat {
     0
-  }
-
-  public func pngData() -> Data? {
-    nil
   }
 }
 
@@ -100,10 +89,6 @@ public struct AnyAttachment: Attachment {
     in environment: TextEnvironmentValues
   ) -> CGSize {
     base.sizeThatFits(proposal, in: environment)
-  }
-
-  public func pngData() -> Data? {
-    base.pngData()
   }
 
   public static func == (lhs: Self, rhs: Self) -> Bool {
