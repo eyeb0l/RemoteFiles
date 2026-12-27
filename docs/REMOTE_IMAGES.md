@@ -100,7 +100,6 @@ adds the small PNG, PDF, CSV and JSON that the opt-in `testStandaloneImagePDFAnd
 checks. The real OpenSSH existence regression is
 `SFTPIntegrationTests.testOpenFileDistinguishesMissingReferencesFromExistingOutsideFiles`.
 Physical tests remain opt-in using `TEST_RUNNER_REMOTEFILES_REAL_SERVER=1`;
-`testAuditRemoteInlineImages` uses the saved audit recent, and
 `testRelativeLargeAndMissingImages` uses the dedicated fixture connection.
 
 In September 2026 a physical iPhone loaded a real report's inline images over SFTP, a 73.5 MB PNG

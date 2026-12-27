@@ -110,12 +110,12 @@ on an iPad. Six are written for the iPhone's stack: they tap Back or wait for a 
 `testDisconnectFromNestedFolderClearsStackAndReconnectsFromHome`,
 `testHeadingOutlineAndLinkedDocumentHeadingInReader`, `testLargeFolderKeepsScrollPositionAfterOpeningFile`,
 `testLinkedFolderOpensInOneTapAndSortBySizeReordersFiles`,
-`testRelativeDocumentNavigationKeepsBackReadingPosition`). Seven expect the iPhone's presentation or
+`testRelativeDocumentNavigationKeepsBackReadingPosition`). Six expect the iPhone's presentation or
 layout, such as a sheet's Close button or a folder row clear of the bars
-(`testKeyDetailsShowFingerprintAndPublicKeyWithoutAddedHyphens`,
+(`testGeneratingAKeyShowsItsDetailsAndDeletesIt`,
 `testLivePDFAndOCRSearchFindsPagesWithExplicitOptions`,
 `testOriginalExportSystemPickerCancellationKeepsReaderUsable`,
-`testSavedPDFAndOCRIndexPersistsRecognizedContents`, and the three `testSavedSearchIndex…` journeys).
+`testSavedPDFAndOCRIndexPersistsRecognizedContents`, and the two `testSavedSearchIndex…` journeys).
 Their reasons come from the step each fails at, not from investigating them one by one, so check
 that step by hand before treating an iPad failure in one of them as an app bug. The workspace
 journey, `testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad`, covers the iPad layout itself.
