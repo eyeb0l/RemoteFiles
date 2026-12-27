@@ -95,7 +95,8 @@ previews use the filename and return focus to their full-screen opener.
 
 Generate disposable large/missing/duplicate/nested fixtures with
 `python3 scripts/generate-image-fixture.py`. They are ignored under `.test-server`;
-no 70 MB binary is committed. Run `scripts/test-openssh.sh swift test` for the core
+no 70 MB binary is committed. `python3 Fixtures/generate-format-fixtures.py .test-server/remote-images`
+adds the small PNG, PDF, CSV and JSON that the opt-in `testStandaloneImagePDFAndText` opens. Run `scripts/test-openssh.sh swift test` for the core
 checks. The real OpenSSH existence regression is
 `SFTPIntegrationTests.testOpenFileDistinguishesMissingReferencesFromExistingOutsideFiles`.
 Physical tests remain opt-in using `TEST_RUNNER_REMOTEFILES_REAL_SERVER=1`;

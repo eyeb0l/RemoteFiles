@@ -109,6 +109,17 @@ Limits of that check, which SFTP version 3 cannot improve on: a change in the in
 
 Two seconds after typing pauses, whenever the editor closes without discarding, and whenever the app leaves the foreground, unsaved text is kept in the app's private storage: protected while the device is locked, excluded from backups, at most 24 files and 30 days. If the text can't be written there, for example because the device is full, the editor says so until a later attempt works. The next time you press Edit on that file, the reader asks whether to restore or discard it. Restored text is saved against the version it was typed over, so a file changed in the meantime still asks before it is replaced. Saving, discarding, removing the connection, or editing the connection's host, port, account or jump host removes what was kept (changing only its display name, starting folder or SSH key keeps drafts). What was kept follows a file that is renamed or moved in the app, and goes when the file is deleted in the app, so a file later made at the same path is never offered another's text. Nothing is kept for a file you only looked at.
 
+## Checked on devices
+
+By hand on 5 December 2026, on an iPhone 17 Pro and an iPad Pro 11-inch (M5) with iOS 27.2.1 and a signed Release build, against a disposable OpenSSH server over a link held to 2 Mbit/s and 300 ms:
+
+- **A save locked as it started** said it was not saved. The server's file was unchanged, with a hidden `.rf-upload-….part` copy left beside it.
+- **A move of 200 files cut by Airplane Mode** left 64 moved and 136 where they were on the iPhone, and none lost. On the iPad all 200 had been moved.
+- **A deletion of about 6,500 items locked as it started** stopped at 525 on the iPad and said nothing, because its notice had come and gone behind the lock. It now leaves a message that stays until it is read, which was seen on the iPad with earlier wording.
+- **Unsaved text** came back after a lock and a force quit.
+
+What has not been tried on a device or a real server is in [manual acceptance](MANUAL_ACCEPTANCE.md), step 18.
+
 ## Limits
 
 - Atomic replacement gives the file a new identity: other hard links keep the old contents, and ACLs or extended attributes are not carried, since SFTP version 3 cannot read them.

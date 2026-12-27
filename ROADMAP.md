@@ -40,7 +40,7 @@ does not block RemoteFiles; see [its provenance and upstream status](Vendor/Cita
 - Native [certificate previews](docs/CERTIFICATE_PREVIEWS.md) that never show a private key, and don't claim a certificate is trusted.
 - A persistent [download queue](docs/DOWNLOADS.md) with progress, cancellation, retry and Files export, plus system-managed continuation of active SSH transfers in the background.
 
-These features still need physical-device acceptance; see [the dated status record](PREVIEW_STATUS.md) for validation.
+What has been checked on a device is in the [acceptance record](docs/REAL_SERVER_ACCEPTANCE.md) and in each guide; what has not is in [manual acceptance](docs/MANUAL_ACCEPTANCE.md).
 
 ## Remote editing
 

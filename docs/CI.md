@@ -6,8 +6,8 @@ This page explains which checks a change receives, how to reproduce them, and
 where to find the evidence. A green CI run covers only the jobs selected for
 that change; it is not by itself evidence of a physical-device or real-server
 check. For the full local suite and its failure rules, see
-[Automated acceptance](AUTOMATED_ACCEPTANCE.md). Dated investigations of past
-failures and the original timing baselines are in [CI history](CI_HISTORY.md).
+[Automated acceptance](AUTOMATED_ACCEPTANCE.md). Known failures, by
+symptom, are in [CI history](CI_HISTORY.md).
 
 ## Tiers
 
@@ -287,8 +287,8 @@ the log shows that pattern. `InvalidTransition { phase: idle … }` beside a hos
 failure is XCTest's report of something the frameworks threw while the test's window
 was taken down; the assertion before it is the failure. A UI or VoiceOver failure on
 `main` after a merge
-belongs to that merge: fix it forward or show it unrelated. Past investigations,
-with the runs they cite, are in [CI history](CI_HISTORY.md).
+belongs to that merge: fix it forward or show it unrelated. Known failures,
+by symptom, are in [CI history](CI_HISTORY.md).
 
 ## Jump-host fixture
 

@@ -51,4 +51,4 @@ Press **⌘P** or choose **Quick Open** in the library to find a recent file, fa
 - [Reader and previews](docs/READER.md) — formats, navigation, export and limits.
 - [Build and test](docs/DEVELOPMENT.md) — development setup and reproducible checks.
 - [All documentation](docs/README.md) — feature guides, architecture notes and acceptance evidence.
-- [Project status](PREVIEW_STATUS.md) · [Roadmap](ROADMAP.md) · [Contributor guide](AGENTS.md)
+- [Roadmap](ROADMAP.md) · [Contributor guide](AGENTS.md)
