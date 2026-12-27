@@ -240,6 +240,10 @@ public struct SavedLocation: Identifiable, Codable, Hashable, Sendable {
     public init(id: UUID = UUID(), connectionID: UUID, path: String, name: String, visitedAt: Date = .now) {
         self.id = id; self.connectionID = connectionID; self.path = path; self.name = name; self.visitedAt = visitedAt
     }
+    /// Paths are told apart by their bytes, as a server tells them: two may differ only in how an accent is written.
+    public func isAt(_ path: String, on connectionID: UUID) -> Bool {
+        self.connectionID == connectionID && self.path.utf8.elementsEqual(path.utf8)
+    }
 }
 
 public protocol RemoteFileService: Sendable {

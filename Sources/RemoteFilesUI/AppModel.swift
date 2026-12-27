@@ -556,11 +556,18 @@ final class AppModel {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return folder
     }
+    /// The name in a folder that a picked file would replace, as the server spells it. Compared as text first:
+    /// every name from a file URL has its accents written apart, and most servers' don't, so sending the picked
+    /// spelling would add a second file. A folder can hold both; then only the exact bytes will do.
+    static func heldName(for file: URL, among names: [String]) -> String? {
+        let picked = file.lastPathComponent, same = names.filter { $0 == picked }
+        return same.first { $0.utf8.elementsEqual(picked.utf8) } ?? (same.count == 1 ? same[0] : nil)
+    }
     /// Queues copies this app owns, which are moved into the queue. `taken` are the names the folder is known
     /// to hold; a file with one of them is sent with `answer`, or left out when there is none. The server
     /// still decides when each file is named: a name taken since is never written over without being asked.
     func enqueueUploads(_ files: [URL], to profile: ConnectionProfile, directory: String,
-                        taken: Set<String> = [], answer: UploadConflictPolicy? = nil) async {
+                        taken: [String] = [], answer: UploadConflictPolicy? = nil) async {
         defer { for file in files { try? FileManager.default.removeItem(at: file) } }
         guard canTransfer, let transfers, let transport = uploadTransport else { return }
         let revision = sessionRevision
@@ -568,9 +575,9 @@ final class AppModel {
         for file in files {
             guard canTransfer, self.transfers === transfers, sessionRevision == revision,
                   self.profile(profile.id) == profile, !Task.isCancelled else { return }
-            let name = file.lastPathComponent
+            let held = Self.heldName(for: file, among: taken), name = held ?? file.lastPathComponent
             let conflict: UploadConflictPolicy
-            if taken.contains(name) {
+            if held != nil {
                 guard let answer else { continue }
                 conflict = answer
             } else { conflict = used.contains(name) ? .keepBoth : .fail } // Two files of one name were chosen together.
@@ -1094,27 +1101,27 @@ final class AppModel {
     }
     func favourite(profile: ConnectionProfile, path: String) async {
         let id = profile.id
-        if metadata.favourites.contains(where: { $0.connectionID == id && $0.path == path }) {
-            await updateLibrary { $0.favourites.removeAll { $0.connectionID == id && $0.path == path } }
+        if metadata.favourites.contains(where: { $0.isAt(path, on: id) }) {
+            await updateLibrary { $0.favourites.removeAll { $0.isAt(path, on: id) } }
         } else {
             // Made once, so this window's copy and the saved library hold the same entry.
             let added = SavedLocation(connectionID: id, path: path, name: RemotePath.name(of: path))
             await updateLibrary { library in
-                if !library.favourites.contains(where: { $0.connectionID == id && $0.path == path }) { library.favourites.append(added) }
+                if !library.favourites.contains(where: { $0.isAt(path, on: id) }) { library.favourites.append(added) }
             }
         }
     }
-    func isFavourite(_ id: UUID, path: String) -> Bool { metadata.favourites.contains { $0.connectionID == id && $0.path == path } }
+    func isFavourite(_ id: UUID, path: String) -> Bool { metadata.favourites.contains { $0.isAt(path, on: id) } }
     func recordRecent(profile: ConnectionProfile, entry: RemoteEntry) async {
         // Every load and every check of an open file comes here. When it's already the newest recent
         // there is nothing to record, and recording it anyway would rewrite the library, give the
         // row a new identity and have every screen that reads the library made again.
-        if let newest = metadata.recents.first, newest.connectionID == profile.id,
-           newest.path.utf8.elementsEqual(entry.path.utf8), newest.name == entry.name { return }
+        if let newest = metadata.recents.first, newest.isAt(entry.path, on: profile.id),
+           newest.name.utf8.elementsEqual(entry.name.utf8) { return }
         let id = profile.id, path = entry.path
         let added = SavedLocation(connectionID: id, path: path, name: entry.name)
         await updateLibrary { library in
-            library.recents.removeAll { $0.connectionID == id && $0.path == path }
+            library.recents.removeAll { $0.isAt(path, on: id) }
             library.recents.insert(added, at: 0)
             library.recents = Array(library.recents.prefix(8))
         }

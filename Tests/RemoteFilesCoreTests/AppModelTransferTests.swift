@@ -674,11 +674,32 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(model.folderChangeCount(first.id, path: "/srv"), 4)
         XCTAssertEqual(model.transferNotice, "Uploaded 3 files")
 
+        // A file URL writes an accent apart from its letter. Replacing has to use the name the server has.
+        let composed = "caf\u{E9}.txt"
+        let accent = try file(composed)
+        XCTAssertFalse(accent.lastPathComponent.utf8.elementsEqual(composed.utf8))
+        await model.enqueueUploads([accent], to: first, directory: "/srv", taken: [composed], answer: .replace)
+        try await wait { model.transfers?.items.allSatisfy { $0.state == .completed } == true }
+        let sent = await service.uploads.last?.request
+        XCTAssertEqual(sent.map { Array($0.name.utf8) }, Array(composed.utf8))
+        XCTAssertEqual(sent?.conflict, .replace)
+        XCTAssertEqual(model.transfers?.items.count, 5)
+
+        // A folder can hold both spellings. Only the one with the same bytes may be replaced, and when none
+        // has them, nothing is.
+        let apart = "cafe\u{301}.txt"
+        for names in [[composed, apart], [apart, composed]] {
+            let held = AppModel.heldName(for: accent, among: names)
+            XCTAssertEqual(held.map { Array($0.utf8) }, Array(apart.utf8))
+        }
+        let marks = URL(fileURLWithPath: "/a\u{323}\u{302}.txt")
+        XCTAssertNil(AppModel.heldName(for: marks, among: ["\u{1EAD}.txt", "\u{1EA1}\u{302}.txt"]))
+
         // Nothing is queued from the background, and what was offered is not kept.
         model.isForeground = false
         let late = try file("late.txt")
         await model.enqueueUploads([late], to: first, directory: "/srv")
-        XCTAssertEqual(model.transfers?.items.count, 4)
+        XCTAssertEqual(model.transfers?.items.count, 5)
         XCTAssertFalse(FileManager.default.fileExists(atPath: late.path))
     }
 

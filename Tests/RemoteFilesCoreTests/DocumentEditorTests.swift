@@ -1030,6 +1030,26 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         XCTAssertEqual(unanswered?.text, "b.txt", "what was not answered for is left as it was")
     }
 
+    /// New Folder stays disabled until it hears back, so it must hear back even when the connection goes first.
+    func testNewFolderAlwaysHearsBackWhenTheSessionEnds() async throws {
+        let service = ScriptedManager()
+        let model = try AppModel(directory: directory, fileService: service)
+        await model.load()
+        model.metadata.connections = [profile]
+        var answers: [String?] = []
+        for result: Result<Void, any Error> in [.failure(RemoteFileError.connectionEnded), .success(())] {
+            model.createFolder(profile: profile, directory: "/srv", name: "New") { answers.append($0) }
+            let deadline = ContinuousClock.now + .seconds(20)
+            while await !service.isCreating, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            model.sessionRevision += 1
+            let answered = answers.count
+            await service.finishCreating(result)
+            try await wait { answers.count == answered + 1 }
+        }
+        XCTAssertEqual(answers, ["The connection closed before the folder was confirmed. Check whether it was made.", nil])
+        XCTAssertEqual(model.folderChangeCount(profile.id, path: "/srv"), 1, "The one that was made is shown")
+    }
+
     /// A deletion that could not remove everything still removed some of it, and what was kept for a file
     /// that went must not be offered to another later made in its place.
     func testADeletionThatLeavesSomethingForgetsOnlyWhatWent() async throws {
@@ -1218,7 +1238,13 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
 }
 
 /// A server that answers a move or a deletion as it was told to.
-private actor ScriptedManager: RemoteFileService, RemoteFileManaging {
+private actor ScriptedManager: RemoteFileService, RemoteFileManaging, RemoteFolderCreating {
+    private var creating: CheckedContinuation<Void, any Error>?
+    var isCreating: Bool { creating != nil }
+    func createFolder(profile: ConnectionProfile, directory: String, name: String) async throws {
+        try await withCheckedThrowingContinuation { creating = $0 }
+    }
+    func finishCreating(_ result: Result<Void, any Error>) { creating?.resume(with: result); creating = nil }
     private var answered: [RemoteMoveResult?] = [], outcome = RemoteDeleteOutcome()
     func stop(after answered: [RemoteMoveResult?]) { self.answered = answered }
     func delete(giving outcome: RemoteDeleteOutcome) { self.outcome = outcome }

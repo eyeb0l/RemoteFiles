@@ -239,6 +239,7 @@ extension AppModel {
         return .init(title: title, message: parts.joined(separator: " "))
     }
 
+    /// `completion` is always called, so that the view that asked can offer New Folder again.
     func createFolder(profile: ConnectionProfile, directory: String, name: String, completion: @escaping (String?) -> Void) {
         guard canManageFiles, let manager = fileManager as? any RemoteFolderCreating,
               self.profile(profile.id) == profile else { completion("Open this connection again and retry."); return }
@@ -247,11 +248,14 @@ extension AppModel {
             do {
                 try Task.checkCancellation()
                 try await manager.createFolder(profile: profile, directory: directory, name: name)
-                guard let self, self.sessionRevision == revision else { return }
-                self.itemsChanged(on: profile.id, in: [directory])
+                // It exists now, whatever has happened to the session since.
+                self?.itemsChanged(on: profile.id, in: [directory])
                 completion(nil)
             } catch {
-                guard let self, self.sessionRevision == revision else { return }
+                guard let self, self.sessionRevision == revision else {
+                    completion("The connection closed before the folder was confirmed. Check whether it was made.")
+                    return
+                }
                 if self.isSecurityError(error) { self.handle(error, profile: profile) }
                 completion(error.localizedDescription)
             }

@@ -1690,6 +1690,28 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(model.metadata.recents.map(\.path), [first.path, second.path], "An older recent still moves to the top")
     }
 
+    /// Swift calls these two names equal. A server doesn't, and may hold both.
+    func testSavedLocationsTellApartNamesThatDifferOnlyInHowAnAccentIsWritten() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        await model.load()
+        let profile = ConnectionProfile(name: "Accents", host: "fixture.invalid", username: "reader", identityID: UUID())
+        let composed = "/docs/caf\u{E9}", decomposed = "/docs/cafe\u{301}"
+        XCTAssertEqual(composed, decomposed)
+        await model.favourite(profile: profile, path: composed)
+        XCTAssertTrue(model.isFavourite(profile.id, path: composed))
+        XCTAssertFalse(model.isFavourite(profile.id, path: decomposed))
+        await model.favourite(profile: profile, path: decomposed)
+        XCTAssertEqual(model.metadata.favourites.count, 2)
+        await model.favourite(profile: profile, path: composed)
+        XCTAssertEqual(model.metadata.favourites.map { Array($0.path.utf8) }, [Array(decomposed.utf8)], "Only the one asked about goes")
+        for path in [composed, decomposed] {
+            await model.recordRecent(profile: profile, entry: RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file))
+        }
+        XCTAssertEqual(model.metadata.recents.map { Array($0.path.utf8) }, [Array(decomposed.utf8), Array(composed.utf8)])
+    }
+
     /// Each window has its own model. They share one library, one set of trusted host keys and one
     /// reading history; with a store apiece, each wrote its own copy back over what another had saved.
     func testWindowsShareOneLibraryAndNeverWriteAnOlderCopyOverIt() async throws {
