@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -26,6 +27,12 @@ class GateGuardTests(unittest.TestCase):
     def test_a_file_renamed_out_of_the_gate_still_counts(self):
         moved = [{"filename": "scripts/old_gate.py", "previous_filename": "scripts/ci_gate.py", "status": "renamed"}]
         self.assertEqual(gate_guard.gate_paths(moved), ["scripts/ci_gate.py"])
+
+    def test_no_event_skips_the_job(self):
+        """A skipped run replaces an earlier failure on the same commit, so a description edit could hide it."""
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/gate-guard.yml").read_text()
+        self.assertIn("types: [opened, synchronize, reopened, edited]", workflow)
+        self.assertNotRegex(workflow, r"(?m)^\s*(- )?if:")
 
     def run_main(self, listed):
         pages = json.dumps([listed[:100], listed[100:]])
