@@ -372,19 +372,8 @@ A method killed for exceeding its allowance skips its teardown and leaves VoiceO
 See [Fast-load focus](CI_HISTORY.md#fast-load-focus), [SVG placeholder focus](CI_HISTORY.md#svg-placeholder-focus)
 and [Folder-row reader landing](CI_HISTORY.md#7-november-2026-folder-row-reader-landing).
 
-The local `scripts/test-voiceover.sh` launcher runs the same scheme with one
-`xcodebuild test`, and the scheme also runs from Xcode. It supports macOS’s stock Bash
-when its optional package setting is absent. Launcher regressions also check that
-argument paths with spaces survive and that collecting lifecycle logs cannot turn a
-failed Xcode run into success.
-
-The other local fixture launchers (`test-small-features.py`, `test-image-open.sh` and
-`test-reading-anchors.py`) still swap sources in a disposable project copy. Those
-copies rebase `App/Info.plist` to the source checkout, along with their package and
-source references. The project-preparation regression executes all three launchers'
-preparation code and verifies the app and accessibility fixture configurations still
-resolve the original plist, including checkout paths with spaces. Test hosts retain
-their generated plists.
+The scheme also runs from Xcode, or [one journey at a time](AUTOMATED_ACCEPTANCE.md#one-voiceover-journey)
+from the command line.
 
 ## Release builds
 

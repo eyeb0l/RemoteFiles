@@ -83,13 +83,13 @@ scripts/test-openssh.sh xcodebuild -project RemoteFiles.xcodeproj \
   -scheme RemoteFiles -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
   -derivedDataPath DerivedData -collect-test-diagnostics never \
   -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
-python3 -B scripts/test_runner_finalization.py -v  # runner failure/cleanup regressions
 python3 -B Fixtures/generate-fixtures.py /private/tmp/remotefiles-fixtures
 # Optional actual iOS VoiceOver speech/focus checks (Xcode 27, local fixtures):
-scripts/test-voiceover.sh SIMULATOR_UDID /private/tmp/remotefiles-voiceover-run
+python3 -B scripts/test-acceptance.py --lane voiceover --simulator SIMULATOR_UDID \
+  --output /private/tmp/remotefiles-voiceover-run
 ```
 
-The optional VoiceOver runner builds the generated `RemoteFilesAccessibility` scheme, whose app puts a local fixture entry point around the production packages. It tests the current production reader/image views, records actual `XCUIVoiceOverService` utterances and screenshots, and restores the original Simulator VoiceOver enabled state after each test. Use a fresh output directory. It does not install on a physical phone or open external links. Simulator speech/focus checks do not establish touch gestures, rotor behaviour, Braille, or physical-device acceptance.
+The optional VoiceOver lane builds the generated `RemoteFilesAccessibility` scheme, whose app puts a local fixture entry point around the production packages. It tests the current production reader/image views, records actual `XCUIVoiceOverService` utterances and screenshots, and restores the original Simulator VoiceOver enabled state after each test. It does not install on a physical phone or open external links. Simulator speech/focus checks do not establish touch gestures, rotor behaviour, Braille, or physical-device acceptance.
 
 Use the signed simulator test command for the actual Keychain tests: an unsigned simulator test host returns Keychain error `-34018`. The fixture launcher forwards its environment into iOS XCTest through `TEST_RUNNER_REMOTEFILES_*`; do not run the integration test command without the launcher and count skipped server tests as passed. `-collect-test-diagnostics never` avoids diagnostic collection unrelated to this bounded test run.
 

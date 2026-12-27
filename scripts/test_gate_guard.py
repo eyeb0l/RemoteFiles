@@ -21,7 +21,7 @@ class GateGuardTests(unittest.TestCase):
     def test_the_workflow_its_actions_and_the_deciding_scripts_are_the_gate(self):
         gate = [".github/actions/validate/action.yml", ".github/workflows/ci.yml", ".github/workflows/gate-guard.yml",
                 "ci_scripts/ci_post_clone.sh", "scripts/ci_gate.py", "scripts/ci_scope.py", "scripts/gate_guard.py",
-                "scripts/generate-project.py", "scripts/runner_finalization.py", "scripts/test-acceptance.py", "scripts/test-openssh.sh"]
+                "scripts/generate-project.py", "scripts/test-acceptance.py", "scripts/test-openssh.sh"]
         self.assertEqual(gate_guard.gate_paths(files("README.md", *gate)), gate)
 
     def test_a_file_renamed_out_of_the_gate_still_counts(self):

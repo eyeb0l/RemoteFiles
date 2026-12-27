@@ -18,7 +18,7 @@ REPOSITORY_ONLY = ("docs/*", "README.md", "AGENTS.md", "ROADMAP.md", "PREVIEW_ST
                    # Runs only in Xcode Cloud; scripts/test_testflight_release.py covers it in Repository checks.
                    "ci_scripts/*")
 # A change to the workflow, the runner or its launchers must prove every lane.
-INFRASTRUCTURE = (".github/*", "scripts/ci_scope.py", "scripts/ci_gate.py", "scripts/test-acceptance.py", "scripts/runner_finalization.py",
+INFRASTRUCTURE = (".github/*", "scripts/ci_scope.py", "scripts/ci_gate.py", "scripts/test-acceptance.py",
                   "scripts/test-openssh.sh", "scripts/generate-project.py")
 # Repository checks run these scripts' regressions, and no Mac lane executes them: a lane runs
 # only INFRASTRUCTURE scripts, which scripts/test_ci_scope.py checks.
@@ -30,7 +30,6 @@ UI = ("Tests/RemoteFilesUITests/*", "App/*", "Package.swift", "Package.resolved"
       "Vendor/*", "Fixtures/*", "Sources/RemoteFilesCore/Resources/*")
 # Covered by the hosted core and macOS lanes, or not executed by CI at all.
 QUICK_ONLY = ("Sources/*", "Tests/RemoteFilesCoreTests/*", "RemoteFiles.xcodeproj/*",
-              "Tests/SmallFeatureFixtures/*", "Tests/ImageOpenFixtures/*", "Tests/ReadingAnchorFixtures/*",
               "Tests/LinuxSearchAcceptance/*", "Tests/ServerCompatibilityAcceptance/*", "Tests/DeviceAcceptance/*",
               "Tests/NetworkFaultAcceptance/*", "Tests/SecureEnclaveAcceptance/*")
 LANES = ("ui", "voiceover", "release")

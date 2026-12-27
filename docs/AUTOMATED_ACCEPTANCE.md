@@ -94,15 +94,17 @@ For reader landing, use an iPad as well as an iPhone. The iPad retains the folde
 
 Read `allowed_skip_reasons` in the lane summary for each permitted skip. [Face ID setup](KEY_SUPPORT.md) and the [physical iPad results](REAL_SERVER_ACCEPTANCE.md#18-november-2026-ipad-session) describe the device requirements. Benchmark timings in the loopback lanes are smoke checks. Measure network latency separately with the [performance harness](PERFORMANCE.md).
 
-The VoiceOver checks can also be run independently, from the
-`RemoteFilesAccessibility` scheme in Xcode or with the script below, which takes an
-optional derived-data directory and test identifier. Set
-`REMOTEFILES_SOURCE_PACKAGES_DIR` to reuse a locked package checkout directory;
-otherwise it uses normal Xcode package resolution:
+## One VoiceOver journey
+
+The runner's `--lane voiceover` runs all of them. To run one, use the `RemoteFilesAccessibility`
+scheme in Xcode, or:
 
 ```sh
-REMOTEFILES_SOURCE_PACKAGES_DIR=/private/tmp/remotefiles-acceptance-SourcePackages \
-  scripts/test-voiceover.sh SIMULATOR_UDID /private/tmp/remotefiles-voiceover-NEW_RUN
+xcodebuild test -project RemoteFiles.xcodeproj -scheme RemoteFilesAccessibility \
+  -destination 'platform=iOS Simulator,id=SIMULATOR_UDID' -derivedDataPath DerivedData \
+  -only-testing:RemoteFilesAccessibilityUITests/VoiceOverChecks/TEST_NAME \
+  -parallel-testing-enabled NO -test-timeouts-enabled YES \
+  -maximum-test-execution-time-allowance 360 CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-
 ```
 
 ## UI journeys on an iPad

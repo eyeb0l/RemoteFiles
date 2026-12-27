@@ -108,10 +108,7 @@ previews use the filename and return focus to their full-screen opener.
 Generate disposable large/missing/duplicate/nested fixtures with
 `python3 scripts/generate-image-fixture.py`. They are ignored under `.test-server`;
 no 70 MB binary is committed. Run `scripts/test-openssh.sh swift test` for the core
-checks. `scripts/test-image-open.sh SIMULATOR_UDID FRESH_OUTPUT_DIRECTORY` runs
-the two synthetic **Open file** UI regressions, using a temporary project and the
-production Markdown/image views. Optional third/fourth arguments reuse DerivedData
-and locked dependency checkouts. The real OpenSSH existence regression is
+checks. The real OpenSSH existence regression is
 `SFTPIntegrationTests.testOpenFileDistinguishesMissingReferencesFromExistingOutsideFiles`.
 Physical tests remain opt-in using `TEST_RUNNER_REMOTEFILES_REAL_SERVER=1`;
 `testAuditRemoteInlineImages` uses the saved audit recent, and
