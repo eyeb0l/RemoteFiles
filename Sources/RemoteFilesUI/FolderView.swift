@@ -552,11 +552,12 @@ struct FolderView: View {
         }
         guard let listing, !files.isEmpty, model.canTransfer else { discard(); return }
         let directory = listing.path, profile = profile, model = model
-        let names = Set(listing.rows.map(\.entry.name))
-        let taken = files.compactMap { file in names.firstIndex(of: file.lastPathComponent).map { names[$0] } } // As the server spells them.
+        let picked = Set(files.map(\.lastPathComponent))
+        let names = listing.rows.map(\.entry.name).filter(picked.contains) // Every spelling of each.
+        let taken = files.compactMap { AppModel.heldName(for: $0, among: names) }
         let send: (UploadConflictPolicy?) -> Void = { answer in
             Task {
-                await model.enqueueUploads(files, to: profile, directory: directory, taken: Set(taken), answer: answer)
+                await model.enqueueUploads(files, to: profile, directory: directory, taken: names, answer: answer)
                 for folder in staging { try? FileManager.default.removeItem(at: folder) }
             }
         }

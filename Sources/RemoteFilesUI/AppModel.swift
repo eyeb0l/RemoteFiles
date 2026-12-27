@@ -556,11 +556,18 @@ final class AppModel {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return folder
     }
+    /// The name in a folder that a picked file would replace, as the server spells it. Compared as text first:
+    /// every name from a file URL has its accents written apart, and most servers' don't, so sending the picked
+    /// spelling would add a second file. A folder can hold both; then only the exact bytes will do.
+    static func heldName(for file: URL, among names: [String]) -> String? {
+        let picked = file.lastPathComponent, same = names.filter { $0 == picked }
+        return same.first { $0.utf8.elementsEqual(picked.utf8) } ?? (same.count == 1 ? same[0] : nil)
+    }
     /// Queues copies this app owns, which are moved into the queue. `taken` are the names the folder is known
     /// to hold; a file with one of them is sent with `answer`, or left out when there is none. The server
     /// still decides when each file is named: a name taken since is never written over without being asked.
     func enqueueUploads(_ files: [URL], to profile: ConnectionProfile, directory: String,
-                        taken: Set<String> = [], answer: UploadConflictPolicy? = nil) async {
+                        taken: [String] = [], answer: UploadConflictPolicy? = nil) async {
         defer { for file in files { try? FileManager.default.removeItem(at: file) } }
         guard canTransfer, let transfers, let transport = uploadTransport else { return }
         let revision = sessionRevision
@@ -568,12 +575,9 @@ final class AppModel {
         for file in files {
             guard canTransfer, self.transfers === transfers, sessionRevision == revision,
                   self.profile(profile.id) == profile, !Task.isCancelled else { return }
-            // Compared as text, not bytes: every name from a file URL has its accents written apart, and most
-            // servers' don't. The server's own spelling is sent, or Replace would add a second file.
-            let picked = file.lastPathComponent
-            let name = taken.firstIndex(of: picked).map { taken[$0] } ?? picked
+            let held = Self.heldName(for: file, among: taken), name = held ?? file.lastPathComponent
             let conflict: UploadConflictPolicy
-            if taken.contains(name) {
+            if held != nil {
                 guard let answer else { continue }
                 conflict = answer
             } else { conflict = used.contains(name) ? .keepBoth : .fail } // Two files of one name were chosen together.

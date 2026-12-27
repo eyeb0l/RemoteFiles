@@ -685,6 +685,16 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(sent?.conflict, .replace)
         XCTAssertEqual(model.transfers?.items.count, 5)
 
+        // A folder can hold both spellings. Only the one with the same bytes may be replaced, and when none
+        // has them, nothing is.
+        let apart = "cafe\u{301}.txt"
+        for names in [[composed, apart], [apart, composed]] {
+            let held = AppModel.heldName(for: accent, among: names)
+            XCTAssertEqual(held.map { Array($0.utf8) }, Array(apart.utf8))
+        }
+        let marks = URL(fileURLWithPath: "/a\u{323}\u{302}.txt")
+        XCTAssertNil(AppModel.heldName(for: marks, among: ["\u{1EAD}.txt", "\u{1EA1}\u{302}.txt"]))
+
         // Nothing is queued from the background, and what was offered is not kept.
         model.isForeground = false
         let late = try file("late.txt")
