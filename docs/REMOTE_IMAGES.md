@@ -93,18 +93,6 @@ previews use the filename and return focus to their full-screen opener.
 
 ## Verification
 
-- 40 core tests passed, zero failures, with the independent real OpenSSH fixture.
-  New cases cover normalization/escaped traversal, same-directory absolute paths,
-  parsed image ordering, profile isolation, dedup, consumer/final cancellation,
-  disk budget, decoder bounds/corrupt data, real streaming/session reuse, byte caps,
-  and a symlink escaping the resource root.
-- A **73,533,330-byte PNG** decoded to **1600 × 800**, **5,120,000 decoded bytes**
-  in the core acceptance test. This is the thumbnail allocation, not peak process RSS.
-- The physical iPhone loaded the existing Wardrobe audit over the real Mac's SFTP
-  connection, rendered its screenshot inline, opened it full-screen, pinched to zoom,
-  and opened Share. The device test passed in 21.736 seconds at 15:39:22 local time.
-  [Inline image](screenshots/audit-inline-image.png), [zoom viewer](screenshots/audit-image-zoom.png).
-
 Generate disposable large/missing/duplicate/nested fixtures with
 `python3 scripts/generate-image-fixture.py`. They are ignored under `.test-server`;
 no 70 MB binary is committed. Run `scripts/test-openssh.sh swift test` for the core
@@ -114,44 +102,16 @@ Physical tests remain opt-in using `TEST_RUNNER_REMOTEFILES_REAL_SERVER=1`;
 `testAuditRemoteInlineImages` uses the saved audit recent, and
 `testRelativeLargeAndMissingImages` uses the dedicated fixture connection.
 
-- Final device core tests passed: **34 passed, 6 host-fixture cases skipped**, zero failures.
-  Evidence: `/private/tmp/remotefiles-images-device-core.xcresult`.
-- The final physical fixture test passed in **115.167 seconds** at 15:44:56,
-  including the real 73.5 MB SFTP transfer, nested/duplicate images, missing-file
-  actions and full-screen rendering. This is total automation time, not download
-  latency or a peak-memory measurement. [Failure actions](screenshots/image-missing-retry.png),
-  [large-image viewer](screenshots/image-large-viewer.png).
-  The disposable **Image checks** connection and ignored fixtures are retained for repeat testing.
+In September 2026 a physical iPhone loaded a real report's inline images over SFTP, a 73.5 MB PNG
+(decoded to 1600 × 800, 5.1 MB) and the missing-file actions, and opened, zoomed and shared from the
+full-screen viewer.
 
-Local evidence: `/private/tmp/remotefiles-large-images.xcresult`,
-`/private/tmp/remotefiles-images-final-core.log`,
-`/private/tmp/remotefiles-audit-images.xcresult`, and the corresponding build/test logs.
-
-Final installed-build audit rerun: **passed at 15:52:53**, including inline image, zoom and Share. Evidence: `/private/tmp/remotefiles-images-final-audit2.xcresult`. An earlier repeat scrolled past the target while it loaded; the test now stops at the filename placeholder, consistent with viewport cancellation.
-
-## Text-only rendering regression (22 September, evening)
-
-The image integration's `LazyVStack` could retain Textual's initial empty row at
-zero height, leaving image-free Markdown blank even though Source was available.
-Text rows now mount in a `VStack`; image downloads remain gated by viewport
-geometry and retain their cancellation/cache behavior. Since 5 December 2026 a document of
-more than about 1,000 blocks is laid out in pieces by a layout of the reader's own, still not a lazy
-stack; see [long documents](READER_PERFORMANCE.md#long-documents-views-for-the-parts-near-the-screen-5-december-2026).
+Text rows mount in a `VStack`, not a `LazyVStack`, which could keep Textual's initial empty row at
+zero height and leave a document without images blank. Image downloads are still gated by viewport
+geometry. A document of more than about 1,000 blocks is laid out in pieces by a layout of the
+reader's own, still not a lazy stack; see
+[long documents](READER_PERFORMANCE.md#long-documents-views-for-the-parts-near-the-screen-5-december-2026).
 Its images keep their views throughout.
-
-The new physical-device README regression test failed before the fix and passed
-after it, checking actual rendered heading text, Source → Rendered, and Refresh.
-[Fixed README in dark mode](screenshots/readme-rendering-fixed.png).
-Evidence: `/private/tmp/remotefiles-blank-before.xcresult` and
-`/private/tmp/remotefiles-blank-after.xcresult`. The latter bundle also contains an
-audit test that could not find its required saved recent, before opening a document.
-
-Final physical-device rerun: **3 tests passed, zero failures**. Verified README
-initial rendering / Source toggle / Refresh (17.771 s), nested/duplicate and missing
-images plus the 73.5 MB image and full-screen viewer (146.912 s), and the real
-`READER_PERFORMANCE.md` text document (13.969 s). These are automation durations.
-Evidence: `/private/tmp/remotefiles-blank-final.xcresult`. The fixed signed Release
-build is installed and was relaunched normally after testing.
 
 Use the reader’s **Save Original to Files** action to export original image/PDF bytes and filename instead of display pixels. See [original export](ORIGINAL_EXPORT.md).
 

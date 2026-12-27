@@ -372,7 +372,7 @@ Sampling during the **Debug** interval implicates **cold rendered-view and Swift
 ## Outstanding acceptance and known limits
 
 1. **Physical device:** [real-server acceptance](docs/REAL_SERVER_ACCEPTANCE.md) now verifies saved connection → real folder → rendered/source report → changed-file refresh → back via Tailscale, plus a fresh launch and actual project report. On 30 October 2026, recorded runs on 5G showed the SFTP session crossing Tailscale over a DERP relay and over a direct route to the carrier, never the home network. Interruption, handoff, off-site use and preserved long-folder scroll position remain unverified ([outstanding cellular checks](docs/REAL_SERVER_ACCEPTANCE.md#still-outstanding-over-cellular)).
-2. **Device permissions/lifecycle:** denied Local Network access, Settings recovery, real SSH socket teardown in the background, and automatic foreground refetch now pass on hardware ([evidence](docs/DEVICE_PERMISSIONS_LIFECYCLE.md)). Encrypted-key and locked-device behavior remains to be checked.
+2. **Device permissions/lifecycle:** denied Local Network access, Settings recovery, real SSH socket teardown in the background, and automatic foreground refetch now pass on hardware ([evidence](docs/REAL_SERVER_ACCEPTANCE.md#22-september-2026-first-connection)). Encrypted-key and locked-device behavior remains to be checked.
 3. **Reader interaction/accessibility:** verify selection/copy, Copy Source clipboard contents, independent wide regions, VoiceOver, Reduce Motion, and Reduce Transparency. Light/default and dark/accessibility-large reader configurations have been visually inspected; the full interaction and accessibility matrix remains unverified.
 4. **Performance:** the [renderer patch](docs/READER_PERFORMANCE.md) moves highlighter startup off the main thread and reduced one measured simulator reader stall from 627.30 to 314.92 ms. Both physical before/after journeys recorded zero >250 ms hangs. Residual simulator runtime initialization remains; profile the representative large report and 1,000-entry directory and measure cached display. No additional >250 ms hang was recorded during the Release warm reopen, but neither the no-hitch nor sub-200 ms cached-display target is established.
 5. **Real connection setup, refresh, and navigation:** setup/authentication, matching host trust, actual read/changed-file refresh, saved-connection reopen and back navigation now pass on the physical phone. Still verify previous content remaining clearly stale after a failed refresh and preserved long-folder position.
@@ -420,7 +420,7 @@ rows at zero height. Text mounts eagerly; image I/O remains viewport-gated.
 A new regression test reproduced the blank README before the fix. The installed
 signed Release build passed three real-SFTP iPhone UI tests afterward: README
 rendering/source/refresh, another project Markdown document, and nested/missing/
-large inline images. See [details and screenshot](docs/REMOTE_IMAGES.md#text-only-rendering-regression-22-september-evening).
+large inline images. See [why text rows mount eagerly](docs/REMOTE_IMAGES.md#verification).
 
 ## Standalone formats — 24 September
 

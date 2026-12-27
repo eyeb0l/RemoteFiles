@@ -22,14 +22,3 @@ To export a rendition on a Mac with Xcode installed:
 ```
 
 Other rendition names are `Default`, `Dark`, `TintedLight`, `TintedDark` and `ClearDark`.
-
-## Verification — 5 October 2026
-
-- Xcode 27.0 / iOS 27.0 Simulator build and unsigned generic iPhone build succeeded.
-- All six Icon Composer renditions were exported and inspected at 512 px and 32 px. The final default rendition was also inspected at 1024 px.
-- The device build's compiled asset catalog contains iPhone and iPad icon images plus Light, Dark and Mono icon stacks.
-- The installed icon was visually checked on the Simulator Home Screen. [Screenshot](screenshots/icon-home/installed-icon-iphone.jpg).
-- The compact app home was checked in [Light](screenshots/icon-home/home-compact-light.jpg), [Dark](screenshots/icon-home/home-compact-dark.jpg) and [largest accessibility text](screenshots/icon-home/home-accessibility-largest-dark.jpg). Simulator settings were restored after inspection.
-- Existing setup and browse/read/refresh UI tests both passed: `testNormalLaunchOffersUsableConnectionSetup` and `testBrowseReadRefreshAndReturn` (2 passed, 0 failed, 0 skipped).
-
-Physical-device installation and Home Screen appearance switching were not performed for this change. Tinted and Clear verification used the native renderer; wallpaper-dependent runtime effects can differ from the saved previews.

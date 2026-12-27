@@ -102,8 +102,13 @@ The iPhone 17 Pro created its key and connection through the app, matched the di
 fingerprint with the Mac's `/etc/ssh/ssh_host_ed25519_key.pub`, browsed the real project, opened a
 report and showed its new contents after the file changed on the Mac and was refreshed. A fresh
 launch reopened the saved connection. No remote write was attempted: read-only access here is the
-server's restriction. Local Network permission and background teardown are in
-[device permissions and lifecycle](DEVICE_PERMISSIONS_LIFECYCLE.md).
+server's restriction.
+
+On 23 September, two more journeys passed. Declining Local Network permission blocked a LAN connection
+before host trust, and turning it on in Settings let **Try Again** connect
+(`testLocalNetworkDeniedAndRestored`). Three seconds after the app went to the background, the server
+had no SSH socket from it, and on return the reader showed a file changed meanwhile without a manual
+refresh (`testBackgroundReconnectsToChangedRealServerDocument`).
 
 ## 31 October 2026 iPhone session
 
