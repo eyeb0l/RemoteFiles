@@ -4,9 +4,16 @@ inputs:
   lane:
     description: Lane from scripts/test-acceptance.py
     required: true
+  job-minutes:
+    description: The job's own timeout-minutes, which an action cannot read
+    required: true
 runs:
   using: composite
   steps:
+    - name: Note when the job started
+      id: started
+      shell: bash
+      run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
     - name: Identify toolchain and cache family
       id: build
       shell: bash
@@ -45,17 +52,36 @@ runs:
           com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro \
           com.apple.CoreSimulator.SimRuntime.iOS-27-0)
         echo "udid=$simulator" >> "$GITHUB_OUTPUT"
+    - name: Turn off simulator services the tests don't use
+      if: steps.simulator.outputs.udid != ''
+      shell: bash
+      env:
+        SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+        SIMSLIM: https://github.com/MobAI-App/simslim/releases/download/v0.19.0/simslim-v0.19.0-macos-arm64.tar.gz
+        SIMSLIM_SHA256: 62df7aab1f5800688a030920f208265832a15face4f1ee230b1d4b0dfb45b92f
+      run: |
+        # A stock simulator starts over 200 processes at once, and some runners never recover from it.
+        # This writes the services to leave off before the first boot, so it adds no boot of its own.
+        curl --fail --silent --show-error --location --retry 5 --output "$RUNNER_TEMP/simslim.tar.gz" "$SIMSLIM"
+        echo "$SIMSLIM_SHA256  $RUNNER_TEMP/simslim.tar.gz" | shasum -a 256 --check
+        tar -xzf "$RUNNER_TEMP/simslim.tar.gz" -C "$RUNNER_TEMP" simslim
+        "$RUNNER_TEMP/simslim" on "$SIMULATOR_UDID" --no-boot --profile .github/simulator-services.json
     - name: Run selected validation lane
       shell: bash
       env:
         LANE: ${{ inputs.lane }}
         SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+        JOB_STARTED_AT: ${{ steps.started.outputs.at }}
+        JOB_MINUTES: ${{ inputs.job-minutes }}
       run: |
         simulator_options=()
         if [[ -n "$SIMULATOR_UDID" ]]; then simulator_options=(--simulator "$SIMULATOR_UDID" --boot-simulator); fi
         export REMOTEFILES_RUNNER_LAUNCHED_AT=$(date +%s)
+        # GitHub keeps no log or evidence from a job it stops at the limit. The last 15 minutes are for
+        # stopping the tests, exporting results (up to 6), removing the simulator and uploading.
+        finish_by=$((JOB_STARTED_AT + (JOB_MINUTES - 15) * 60))
         python3 -B scripts/test-acceptance.py --use-checkout --lane "$LANE" "${simulator_options[@]}" \
-          --output "$EVIDENCE" --source-packages "$CI_CACHE/SourcePackages" \
+          --finish-by "$finish_by" --output "$EVIDENCE" --source-packages "$CI_CACHE/SourcePackages" \
           --swift-scratch "$CI_CACHE/SwiftBuild" --derived-data "$CI_CACHE/DerivedData" \
           --ci-compilation-cache "$CI_CACHE/CompilationCache"
     - name: Publish lane summary

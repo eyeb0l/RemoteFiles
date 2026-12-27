@@ -10,6 +10,60 @@ VoiceOver and Release lanes no longer run on every escalated PR, build caches ar
 saved only from `main`, CI no longer shards the UI journeys, and the VoiceOver lane
 no longer builds a disposable project copy.
 
+## 26 December 2026: some runners stop answering once the simulator boots
+
+On 25 and 26 December, 16 of 37 simulator jobs reached their time limit or lost contact with GitHub, on
+several pull requests and on unchanged `main`. Good and bad jobs used the same runner image.
+
+**What the evidence shows.** The build ran normally on the bad runners, and the load rose when the simulator
+booted, as it always does. There it never fell. The load sampler runs `ps` every 15 seconds with a
+10-second limit, and on most bad runners `ps` never answered. The retained artifacts from 20 to 26 December
+hold 54 lanes that settled and then started their tests:
+
+| `ps` at the start of the tests | Lanes | Lanes in which any test finished |
+|---|---|---|
+| No answer at the first four samples or more | 7 | 0 |
+| An answer within the first four | 47 | 43 |
+
+No lane whose tests ran went without an answer for more than one sample at the start. The other four lanes
+in which nothing finished answered at first. Load does not separate them as well: lanes completed their tests
+after settling at 318, 323 and 461, and in November one did at 608.
+
+**What a stuck runner is doing.** Run [52010764255](https://github.com/eyeb0l/RemoteFiles/actions/runs/52010764255),
+from the unmerged branch `experiment/stuck-runner`, recorded one with a load of about 710. All CPU time went to
+the kernel, `/usr/bin/true` took 17 seconds and `ps` a minute. About 840 processes were running, and those
+waiting for a CPU were mostly the simulator's own services: Weather, Home, Wallet, Reminders, Siri suggestions.
+Restarting the simulator there did not help enough to keep: its shutdown timed out after three minutes and the
+load then stayed near 430.
+
+**Change.** `simslim` 0.19.0 turns off the services the tests don't use, by writing them to the new simulator's
+launchd overrides before its first boot. Search, photos, speech and the accessibility assets stay on. On one
+Mac it took an iPhone 18 Pro simulator from 230 processes and 2.19 GB to 129 and 1.05 GB.
+
+Two runs used it, with the usual methods skipped. Run [52019925822](https://github.com/eyeb0l/RemoteFiles/actions/runs/52019925822)
+passed every lane. In run [52027514775](https://github.com/eyeb0l/RemoteFiles/actions/runs/52027514775) the
+simulator-ui runner lost contact with GitHub after 57 minutes and left no log, so nobody can say whether it was
+overloaded. That lane passed when run again, and every other lane passed the first time. Against the 13 core and
+12 UI jobs that passed on 26 December without it:
+
+| | Stock | Slimmed |
+|---|---|---|
+| Settle wait | 300 s to the 480 s limit | 91–166 s |
+| Mean load during simulator-core | 51–140 | 26 and 31 |
+| Mean load during simulator-ui | 27–101 | 11 and 12 |
+| simulator-core job | 33–42 min, median 38 | 22 and 23 min |
+| simulator-ui job | 59–88 min, median 82 | 63 and 66 min |
+
+One stock UI job was quicker than both slimmed ones, at 59 minutes; the next quickest took 79.
+
+**When a runner still sticks.** If the load has not fallen by the end of the settle wait, the runner now makes
+the `ps` check itself, and three misses before two answers in a row fail the lane at once, with that reason. The
+first version accepted a single answer, and a stuck runner gave one. Replayed on the 54 lanes, the rule stops
+the seven and none in which a test finished.
+
+**Not known.** Why the kernel takes all the CPU time on some runners and not others, and whether slimming
+prevents it or only makes it rarer. A runner that loses contact still leaves nothing behind.
+
 ## 18 December 2026: Gate guard had not run since 2 December
 
 Every **Gate guard** run from 2 December 23:05 UTC to 17 December, 72 of them, ended as a
