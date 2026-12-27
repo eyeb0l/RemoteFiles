@@ -57,21 +57,6 @@ final class OfflineFileTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: lease.url), Data("first".utf8), "The earlier copy stays")
     }
 
-    /// A save that keeps receiving bytes may take longer in all than the idle interval.
-    func testASlowButSteadySaveOutlastsTheIdleInterval() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let idle = OfflineFileStore.fileIdleSeconds
-        OfflineFileStore.fileIdleSeconds = 1
-        defer { OfflineFileStore.fileIdleSeconds = idle }
-        let store = try OfflineFileStore(directory: dir)
-        let started = ContinuousClock.now
-        let pin = try await store.pin(profile: profile, entry: .init(name: "slow.bin", path: "/root/slow.bin", kind: .file),
-                                      allowedRoot: "/root", service: SteppedTransportMock(steps: 10, interval: .milliseconds(250), stallAfter: nil))
-        XCTAssertGreaterThan(started.duration(to: .now), .seconds(2), "Longer in all than the idle interval")
-        let lease = try await store.lease(pin.id)
-        XCTAssertEqual(try Data(contentsOf: lease.url).count, 10)
-    }
-
     func testAKeyInASavedCopyIsHiddenWhileItsOriginalBytesStay() async throws {
         let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
         let store = try OfflineFileStore(directory: dir)

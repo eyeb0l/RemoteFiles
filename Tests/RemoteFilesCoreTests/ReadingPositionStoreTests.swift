@@ -177,18 +177,4 @@ final class ReadingPositionStoreTests: XCTestCase {
         try Data().write(to: url)
         XCTAssertEqual(try SavedReadingPosition.revision(forFileAt: url), SavedReadingPosition.revision(for: ""))
     }
-
-    func testOpeningPageIsAOneShotRouteTargetSeparateFromThePath() {
-        let entry = RemoteEntry(name: "scan.pdf", path: "/Reports/scan.pdf", kind: .file, size: 10, canonicalRoot: "/Reports")
-        let target = entry.openingPage(3)
-        XCTAssertEqual(target.openingPage, 3)
-        XCTAssertEqual(target.path, entry.path); XCTAssertEqual(target.canonicalRoot, "/Reports")
-        XCTAssertNotEqual(target, entry, "Opening another page result produces a distinct route")
-        XCTAssertNil(entry.openingPage)
-        XCTAssertNil(entry.openingPage(0).openingPage)
-        XCTAssertNil(entry.openingPage(-2).openingPage)
-        XCTAssertNil(entry.openingPage(nil).openingPage)
-        XCTAssertEqual(entry.openingHeading("intro").openingPage(2).headingFragment, "intro")
-        XCTAssertNil(target.openingHeading("intro").openingPage, "Heading links never inherit a search page")
-    }
 }

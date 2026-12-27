@@ -344,7 +344,8 @@ final class IdentityTests: XCTestCase {
     }
 
     /// Independent system ssh-keygen produces every private fixture at runtime; none is checked in.
-    func testSystemSSHKeygenImportMatrixAndSessionClearing() async throws {
+    /// `BcryptRoundLimitTests` covers encrypted keys.
+    func testAnUnencryptedSSHKeygenKeyImportsWithItsPublicKeyAndFingerprint() async throws {
         try await withGeneratedKey(passphrase: "") { text, publicKey, fingerprint in
             let store = IdentityStore(secretStore: FixtureIdentitySecrets())
             let metadata = try await store.importKey(name: "Unencrypted", openSSH: text)
@@ -352,53 +353,6 @@ final class IdentityTests: XCTestCase {
             XCTAssertEqual(metadata.publicKey, publicKey)
             XCTAssertEqual(metadata.fingerprint, fingerprint)
             _ = try await store.unlock(metadata)
-        }
-        // Sixteen rounds whatever this ssh-keygen's default; BcryptRoundLimitTests covers the defaults and the limits.
-        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "16"]) { text, publicKey, fingerprint in
-            let secrets = FixtureIdentitySecrets()
-            let store = IdentityStore(secretStore: secrets)
-            for (passphrase, expected) in [(nil, IdentityError.missingPassphrase), ("wrong", .decryptionFailed)] {
-                do {
-                    _ = try await store.importKey(name: "Encrypted", openSSH: text, passphrase: passphrase)
-                    XCTFail("Invalid or absent passphrase must not import")
-                } catch { XCTAssertEqual(error as? IdentityError, expected) }
-            }
-            let metadata = try await store.importKey(name: "Encrypted", openSSH: text, passphrase: "fixture-only-passphrase")
-            XCTAssertTrue(metadata.requiresPassphrase)
-            XCTAssertEqual(metadata.publicKey, publicKey)
-            XCTAssertEqual(metadata.fingerprint, fingerprint)
-            let stored = try JSONSerialization.jsonObject(with: secrets.load(reference: metadata.keychainReference)) as? [String: Any]
-            // Compare as a boolean so a failure never prints the key material.
-            XCTAssertTrue((stored?["bytes"] as? String) == Data(text.utf8).base64EncodedString(), "Encrypted representation must be preserved")
-            do {
-                _ = try await store.unlock(metadata)
-                XCTFail("Import should not retain an unlocked key")
-            } catch { XCTAssertEqual(error as? IdentityError, .missingPassphrase) }
-            _ = try await store.unlock(metadata, passphrase: "fixture-only-passphrase")
-            _ = try await store.unlock(metadata) // Reuse only during the foreground session.
-            await store.clearSession()
-            do {
-                _ = try await store.unlock(metadata)
-                XCTFail("Cleared session must ask for a passphrase again")
-            } catch { XCTAssertEqual(error as? IdentityError, .missingPassphrase) }
-        }
-        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "16", "-Z", "aes128-ctr"]) { text, _, _ in
-            let result = try OpenSSHIdentityParser.parse(text, passphrase: "fixture-only-passphrase")
-            XCTAssertTrue(result.encrypted)
-        }
-        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "32"]) { text, _, _ in
-            let result = try OpenSSHIdentityParser.parse(text, passphrase: "fixture-only-passphrase")
-            XCTAssertTrue(result.encrypted, "32 rounds, OpenSSH 10.6p2's default, is supported")
-        }
-        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "33"]) { text, _, _ in
-            XCTAssertThrowsError(try OpenSSHIdentityParser.parse(text, passphrase: "fixture-only-passphrase")) {
-                guard case IdentityError.unsupportedFormat = $0 else { return XCTFail("Expected unsupported bcrypt configuration") }
-            }
-        }
-        try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "16", "-Z", "aes256-cbc"]) { text, _, _ in
-            XCTAssertThrowsError(try OpenSSHIdentityParser.parse(text, passphrase: "fixture-only-passphrase")) {
-                guard case IdentityError.unsupportedFormat = $0 else { return XCTFail("Expected unsupported encryption") }
-            }
         }
     }
 

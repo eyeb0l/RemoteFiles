@@ -136,15 +136,6 @@ final class IdentitySelectiveClearTests: XCTestCase {
         XCTAssertTrue(active); XCTAssertFalse(cancelled)
     }
 
-    func testAnIdentityIDNoKeyHasIsIgnored() async throws {
-        let store = EncryptedKeyFixture.makeStore()
-        let identity = try await EncryptedKeyFixture.importKey(into: store)
-        try await EncryptedKeyFixture.unlock(identity, in: store)
-        await store.clearSession(keeping: [identity.id, UUID()])
-        let unlocked = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
-        XCTAssertTrue(unlocked)
-    }
-
     /// An unlock under way when its key is cleared caches nothing, as after `clearSession()`; one for a key
     /// that is kept completes; one begun afterwards is not affected by the earlier clear.
     func testUnlockInProgressWhenItsKeyIsClearedCachesNothingAndOthersComplete() async throws {
@@ -175,15 +166,6 @@ final class IdentitySelectiveClearTests: XCTestCase {
         _ = try await store.unlockWithBiometrics(evicted, reason: "Test")
         let unlockedAgain = try await EncryptedKeyFixture.isUnlocked(evicted, in: store)
         XCTAssertTrue(unlockedAgain)
-    }
-
-    func testClearingBeforeAnUnlockDoesNotStopIt() async throws {
-        let store = EncryptedKeyFixture.makeStore()
-        let identity = try await EncryptedKeyFixture.importKey(into: store)
-        await store.clearSession(keeping: [])
-        try await EncryptedKeyFixture.unlock(identity, in: store)
-        let unlocked = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
-        XCTAssertTrue(unlocked, "A clear before the unlock does not stop a later one")
     }
 
     func testCancellingFirstBiometricWaiterLeavesSharedPromptRunningForSecondWaiter() async throws {

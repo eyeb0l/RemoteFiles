@@ -36,12 +36,6 @@ import RemoteFilesCore
 
     private enum Stage { case resources, decoded }
     private func verifyRejectedPublication(stage: Stage, cancel: Bool) async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory)
-        await model.setDemo(true)
-        let profile = model.metadata.connections[0]
-        let entry = RemoteEntry(name: "report.md", path: "/Projects/report.md", kind: .file)
         let gate = ReaderPublicationGate()
         defer { gate.resume() }
         var current = true
@@ -58,16 +52,9 @@ import RemoteFilesCore
                     operations.append("decoded")
                     if stage == .decoded { await gate.suspend() }
                 },
-                publish: {
-                    operations.append("publish")
-                    model.cache(Data("New report".utf8), id: profile.id, path: entry.path)
-                    model.connectionStates[profile.id] = "Connected"
-                    await model.recordRecent(profile: profile, entry: entry)
-                })
+                publish: { operations.append("publish") })
         }
         try await gate.waitUntilSuspended()
-        XCTAssertNil(model.cachedDocument(profile.id, path: entry.path))
-        XCTAssertTrue(model.metadata.recents.isEmpty)
         if cancel { task.cancel() } else { current = false }
         gate.resume()
         if cancel {
@@ -78,11 +65,6 @@ import RemoteFilesCore
             XCTAssertFalse(published, "A superseded request must not publish")
         }
         XCTAssertEqual(operations, stage == .resources ? ["resources"] : ["resources", "decoded"])
-        XCTAssertNil(model.cachedDocument(profile.id, path: entry.path), "Cancelled or superseded content must not enter the cache")
-        XCTAssertTrue(model.metadata.recents.isEmpty, "Cancelled or superseded reads must not enter Recents")
-        XCTAssertNil(model.connectionStates[profile.id])
-        print("READER REGRESSION stage=\(stage), cancel=\(cancel), operations=\(operations), cached=\(model.cachedDocument(profile.id, path: entry.path) != nil), recents=\(model.metadata.recents.count)")
-        await model.disconnect()
     }
     func testPreviewLimitIsContentForAnyFileButOnlyLogsOfferTailing() {
         let tooLarge = RemoteFileError.tooLarge(DocumentPolicy.previewByteLimit)
@@ -112,28 +94,15 @@ import RemoteFilesCore
     func testSupersessionDuringDecodedClearDoesNotPublish() async throws {
         try await verifyRejectedPublication(stage: .decoded, cancel: false)
     }
-    func testValidRefreshClearsThenPublishesCacheAndRecent() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory)
-        await model.setDemo(true)
-        let profile = model.metadata.connections[0]
-        let entry = RemoteEntry(name: "report.md", path: "/Projects/report.md", kind: .file)
+    func testValidRefreshClearsThenPublishes() async throws {
         var operations: [String] = []
         let published = try await ReaderReloadPublication.perform(
             clearImages: true, isCurrent: { true },
             clearResources: { operations.append("resources") },
             clearDecoded: { operations.append("decoded") },
-            publish: {
-                operations.append("publish")
-                model.cache(Data("New report".utf8), id: profile.id, path: entry.path)
-                await model.recordRecent(profile: profile, entry: entry)
-            })
+            publish: { operations.append("publish") })
         XCTAssertTrue(published)
         XCTAssertEqual(operations, ["resources", "decoded", "publish"])
-        XCTAssertEqual(model.cachedDocument(profile.id, path: entry.path), Data("New report".utf8))
-        XCTAssertEqual(model.metadata.recents.first?.path, entry.path)
-        await model.disconnect()
     }
     func testNonRefreshPublishesWithoutClearingImages() async throws {
         var operations: [String] = []

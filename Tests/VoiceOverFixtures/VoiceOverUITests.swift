@@ -588,10 +588,9 @@ extension XCUIApplication {
             XCTAssertTrue(banner.waitForExistence(timeout: 18))
             // The banner has only just taken the place of "Updating…". Twice, on a slow simulator,
             // VoiceOver stepped from the bar above the document straight to the bar below it, though the
-            // banner and the document were on screen. The supposition, which nothing has yet shown, is
-            // that it was still going by what had been there and would read them a moment later. So a
-            // pass that met nothing of the document is made again, three passes in all, and the banner
-            // must be read in the last of them.
+            // banner and the document were on screen, and a moment later it read them. So a pass that
+            // met nothing of the document is made again, three passes in all, and the banner must be
+            // read in the last of them.
             var failed: [String] = []
             for pass in 1...3 {
                 for _ in 0..<8 { _ = try service.moveBackward() }

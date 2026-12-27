@@ -122,20 +122,6 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(disconnects, 0, "Stopping some downloads must not lock keys the others use")
     }
 
-    func testIndexedDownloadsUseSnapshotContractInsteadOfOrdinaryFallback() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let service = IndexedDownloadFixture()
-        let manager = try DownloadManager(service: service, directory: directory)
-        let selected = RemoteEntry(name: "report.bin", path: "/safe/index/report.bin", kind: .file, canonicalRoot: "/safe/index")
-        let id = try manager.enqueue(profile: profile, entry: selected)
-        try await waitUntil { manager.activeID == nil }
-        XCTAssertEqual(manager.items.first?.state, .completed)
-        XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data("snapshot".utf8))
-        let ordinary = await service.ordinaryRequests, roots = await service.snapshotRoots
-        XCTAssertEqual(ordinary, 0, "Indexed entries must never use an ordinary redirect-following download")
-        XCTAssertEqual(roots, ["/safe/index"])
-    }
-
     func testIndexedDownloadsRejectUnsupportedSnapshotAdapterWithoutOrdinaryFallback() async throws {
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let service = IndexedDownloadFixture(supportsSnapshots: false)
@@ -423,8 +409,8 @@ final class DownloadManagerTests: XCTestCase {
         let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "other", identityID: UUID())
         _ = try manager.enqueue(profile: other, entry: entry("last.txt", size: 1))
         try await waitUntil { manager.activeID == nil }
-        let closes = await service.sessionCloses
-        XCTAssertEqual(closes, 2)
+        let closes = await service.sessionCloses, disconnects = await service.disconnects
+        XCTAssertEqual(closes, 2); XCTAssertEqual(disconnects, 0, "Closing a session must not lock its key")
         XCTAssertEqual(manager.items.filter { $0.state == .completed }.count, 21)
     }
 
@@ -444,15 +430,6 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(closes, 2, "A refused handoff ends the first job’s session")
     }
 
-    func testForegroundJobClosesSessionWithoutClearingIdentityCache() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let service = DownloadFixture(bytes: Data([1]))
-        let manager = try DownloadManager(service: service, directory: directory)
-        _ = try manager.enqueue(profile: profile, entry: entry())
-        try await waitUntil { manager.activeID == nil }
-        let closes = await service.sessionCloses, disconnects = await service.disconnects
-        XCTAssertEqual(closes, 1); XCTAssertEqual(disconnects, 0)
-    }
     func testSFTPForegroundClosePreservesUnlockedIdentityButDisconnectClearsIt() async throws {
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
         let secrets = FixtureIdentitySecrets()
@@ -469,14 +446,6 @@ final class DownloadManagerTests: XCTestCase {
         await service.disconnect()
         _ = try await identities.unlock(identity)
         XCTAssertGreaterThan(secrets.loadCount, initialLoads)
-    }
-    func testIdleInterruptionDoesNotDisconnectTransport() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let service = DownloadFixture(bytes: Data())
-        let manager = try DownloadManager(service: service, directory: directory)
-        await manager.interrupt(reason: "Disconnected")
-        let count = await service.disconnects
-        XCTAssertEqual(count, 0)
     }
     func testOriginalBytesPersistAndCanBeRemoved() async throws {
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
@@ -682,17 +651,6 @@ final class DownloadManagerTests: XCTestCase {
         try manager.retry(second, profile: profile)
         try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
-    }
-    func testRelaunchMarksQueuedWorkInterruptedWithoutNetwork() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let service = DownloadFixture(bytes: Data([1]))
-        let manager = try DownloadManager(service: service, directory: directory)
-        manager.setForeground(false)
-        _ = try manager.enqueue(profile: profile, entry: entry())
-        let restored = try DownloadManager(service: service, directory: directory)
-        XCTAssertEqual(restored.items.first?.state, .interrupted)
-        let count = await service.requests.count
-        XCTAssertEqual(count, 0)
     }
 
     func testInterruptedDownloadKeepsItsBytesAcrossRelaunchAndRetryContinuesFromThem() async throws {

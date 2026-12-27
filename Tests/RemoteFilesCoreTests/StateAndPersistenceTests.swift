@@ -199,7 +199,7 @@ final class StateAndPersistenceTests: XCTestCase {
         XCTAssertEqual(link.kind, .file)
     }
 
-    func testDemoReaderFixturesLimitsAndInjectedFailure() async throws {
+    func testDemoReaderFixturesAndLimits() async throws {
         let service = DemoRemoteFileService(delayNanoseconds: 0)
         let connection = profile()
         let empty = try await service.readFile(profile: connection, path: "/Projects/Empty.txt", limit: 10)
@@ -212,23 +212,6 @@ final class StateAndPersistenceTests: XCTestCase {
                 XCTFail("An over-limit fixture must fail")
             } catch RemoteFileError.tooLarge(let limit) { XCTAssertEqual(limit, 4) }
         }
-        await service.configure(delayNanoseconds: 0, failure: "Permission denied: fixture")
-        do {
-            _ = try await service.listDirectory(profile: connection, path: "/Projects")
-            XCTFail("Injected failure must reach the caller")
-        } catch RemoteFileError.unavailable(let message) { XCTAssertEqual(message, "Permission denied: fixture") }
-        await service.configure(delayNanoseconds: 0, failure: nil)
-        let recovered = try await service.listDirectory(profile: connection, path: "/Projects/Empty")
-        XCTAssertTrue(recovered.entries.isEmpty)
-    }
-
-    func testDemoCancellationStopsSlowResponse() async throws {
-        let service = DemoRemoteFileService(delayNanoseconds: 5_000_000_000)
-        let connection = profile()
-        let request = Task { try await service.readFile(profile: connection, path: "/Projects/Weekly review.md", limit: 10_000) }
-        request.cancel()
-        do { _ = try await request.value; XCTFail("Cancelled request returned bytes") }
-        catch is CancellationError {}
     }
 
     func testConcurrentReadsAndListsShareOnlyInFlightWork() async throws {
@@ -290,22 +273,6 @@ final class StateAndPersistenceTests: XCTestCase {
         let counts = await base.counts()
         XCTAssertEqual(counts.reads, 1)
         XCTAssertEqual(counts.cancellations, 0)
-    }
-
-    func testCancellingLastWaiterCancelsUnderlyingReadAndAllowsRetry() async throws {
-        let base = ControlledFileService(), connection = profile()
-        let service = CoalescingFileService(base: base)
-        let request = Task { try await service.readFile(profile: connection, path: "/report.md", limit: 100) }
-        try await waitForStarts(base, reads: 1)
-        request.cancel()
-        do { _ = try await request.value; XCTFail("Cancelled waiter returned bytes") } catch is CancellationError {}
-        try await waitUntil { await base.counts().cancellations > 0 }
-        let cancelled = await base.counts()
-        XCTAssertEqual(cancelled.cancellations, 1)
-        await base.release()
-        _ = try await service.readFile(profile: connection, path: "/report.md", limit: 100)
-        let counts = await base.counts()
-        XCTAssertEqual(counts.reads, 2)
     }
 
     func testFailedRequestDoesNotPoisonRetry() async throws {

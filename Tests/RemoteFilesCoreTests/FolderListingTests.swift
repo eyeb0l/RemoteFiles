@@ -297,6 +297,7 @@ final class RemoteEntryLayoutTests: XCTestCase {
             XCTAssertNotEqual(plain, different)
         }
         XCTAssertNotEqual(plain.openingPage(1), plain.openingPage(2))
+        XCTAssertNil(plain.openingPage(3).openingHeading("h").openingPage, "Heading links never inherit a search page")
         XCTAssertEqual(full.selectedForTransfer.canonicalRoot, "/canon")
         XCTAssertEqual(full.selectionRoot, "/canon")
         XCTAssertLessThanOrEqual(MemoryLayout<RemoteEntry>.stride, 80, "The fields every row has, and one reference")
