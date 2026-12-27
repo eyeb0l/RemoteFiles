@@ -869,7 +869,7 @@ private struct LongDocumentFixture: View {
         // 2. Pure RTL (`אבג`), mixed bidi (`abc אבג def`), Indic (`किं`), decomposed (`e\u{0301}`),
         //    and ZWJ emoji (`👨‍👩‍👧‍👦`) keep logical order, exact copy, and full-width RTL highlights.
         let rtlDoc = try DocumentPolicy.prepareMarkdown("אבג", preserveImages: false, preserveDocumentLinks: false)
-        let rtlLayout = ProseLayoutEngine.layout(rtlDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let rtlLayout = ProseLayoutEngine.layout(rtlDoc, width: 320, style: style, traits: traits)
         let rtlCollection = ProseLayoutCollection(proseLayout: rtlLayout)
         let rtlModel = TextSelectionModel(layoutCollection: rtlCollection)
         let rtlAll = TextRange(start: rtlModel.startPosition, end: rtlModel.endPosition)
@@ -886,12 +886,12 @@ private struct LongDocumentFixture: View {
             mixedDoc[rtlRange].backgroundColor = .yellow
             mixedDoc[rtlRange][TextualNavigationTarget.self] = UUID()
         }
-        let mixedLayout = ProseLayoutEngine.layout(mixedDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let mixedLayout = ProseLayoutEngine.layout(mixedDoc, width: 320, style: style, traits: traits)
         let rtlHighlight = try XCTUnwrap(mixedLayout.blocks.first?.highlightRects.first)
         XCTAssertGreaterThan(rtlHighlight.rect.width, 12, "Find highlight for RTL word inside LTR text must span the full RTL run, not 1pt")
 
         let indicDoc = try DocumentPolicy.prepareMarkdown("किं fi 👨‍👩‍👧‍👦", preserveImages: false, preserveDocumentLinks: false)
-        let indicLayout = ProseLayoutEngine.layout(indicDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let indicLayout = ProseLayoutEngine.layout(indicDoc, width: 320, style: style, traits: traits)
         let indicCollection = ProseLayoutCollection(proseLayout: indicLayout)
         let indicSlices = indicCollection.layouts[0].lines.flatMap(\.runs).flatMap(\.slices)
         var expectedLower = 0
@@ -904,7 +904,7 @@ private struct LongDocumentFixture: View {
 
         // Cross-run grapheme cluster: bold `e` + plain combining acute stays ONE atomic slice (0..<2).
         let splitAccent = try DocumentPolicy.prepareMarkdown("**e**\u{0301}", preserveImages: false, preserveDocumentLinks: false)
-        let splitAccentLayout = ProseLayoutEngine.layout(splitAccent, width: 320, style: style, traits: traits, fragment: nil)
+        let splitAccentLayout = ProseLayoutEngine.layout(splitAccent, width: 320, style: style, traits: traits)
         let splitAccentSlices = ProseLayoutCollection(proseLayout: splitAccentLayout).layouts[0].lines.flatMap(\.runs).flatMap(\.slices)
         XCTAssertEqual(splitAccentSlices.count, 1, "A composed grapheme spanning two styled CTRuns must not split into two slices")
         XCTAssertEqual(splitAccentSlices.first?.characterRange, 0..<2)
@@ -912,8 +912,8 @@ private struct LongDocumentFixture: View {
         // 3. Cache key distinguishes canonically equal composed `é` vs decomposed `e\u{0301}`.
         let composed = try DocumentPolicy.prepareMarkdown("\u{00E9}", preserveImages: false, preserveDocumentLinks: false)
         let decomposed = try DocumentPolicy.prepareMarkdown("e\u{0301}", preserveImages: false, preserveDocumentLinks: false)
-        let composedLayout = ProseLayoutCache.shared.layout(for: composed, width: 320, style: style, traits: traits, fragment: nil)
-        let decomposedLayout = ProseLayoutCache.shared.layout(for: decomposed, width: 320, style: style, traits: traits, fragment: nil)
+        let composedLayout = ProseLayoutCache.shared.layout(for: composed, width: 320, style: style, traits: traits)
+        let decomposedLayout = ProseLayoutCache.shared.layout(for: decomposed, width: 320, style: style, traits: traits)
         XCTAssertFalse(composedLayout === decomposedLayout)
         XCTAssertEqual(composedLayout.blocks[0].attributedString.length, 1)
         XCTAssertEqual(decomposedLayout.blocks[0].attributedString.length, 2)
@@ -995,7 +995,7 @@ private struct LongDocumentFixture: View {
             preserveImages: false,
             preserveDocumentLinks: true
         )
-        let linkLayout = ProseLayoutEngine.layout(linkOnlyDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let linkLayout = ProseLayoutEngine.layout(linkOnlyDoc, width: 320, style: style, traits: traits)
         let pieceView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: linkLayout.size.height))
         var openedURLs: [URL] = []
         pieceView.apply(
@@ -1047,7 +1047,7 @@ private struct LongDocumentFixture: View {
             preserveImages: false,
             preserveDocumentLinks: true
         )
-        let sameLineLayout1 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let sameLineLayout1 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 320, style: style, traits: traits)
         let sameLineView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: sameLineLayout1.size.height))
         sameLineView.apply(
             layout: sameLineLayout1,
@@ -1066,7 +1066,7 @@ private struct LongDocumentFixture: View {
         XCTAssertEqual(staleFirst.accessibilityFrameInContainerSpace.midY, staleSecond.accessibilityFrameInContainerSpace.midY, accuracy: 2,
                        "Both links must lie on the same line to exercise same-Y rotor resolution")
         // Trigger a layout refresh that rebuilds cached accessibilityElements with new object identities.
-        let sameLineLayout2 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 360, style: style, traits: traits, fragment: nil)
+        let sameLineLayout2 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 360, style: style, traits: traits)
         sameLineView.frame = CGRect(x: 0, y: 0, width: 360, height: sameLineLayout2.size.height)
         sameLineView.apply(
             layout: sameLineLayout2,
@@ -1108,7 +1108,7 @@ private struct LongDocumentFixture: View {
             preserveImages: false,
             preserveDocumentLinks: true
         )
-        let twoListsLayout1 = ProseLayoutEngine.layout(twoListsDoc, width: 320, style: style, traits: traits, fragment: nil)
+        let twoListsLayout1 = ProseLayoutEngine.layout(twoListsDoc, width: 320, style: style, traits: traits)
         let twoListsView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: twoListsLayout1.size.height))
         twoListsView.apply(
             layout: twoListsLayout1,
@@ -1126,7 +1126,7 @@ private struct LongDocumentFixture: View {
         XCTAssertEqual(firstMarkers.count, 2, "Expected two distinct '1.' ordered list markers in the piece")
         let staleSecondListMarker = firstMarkers[1]
 
-        let twoListsLayout2 = ProseLayoutEngine.layout(twoListsDoc, width: 360, style: style, traits: traits, fragment: nil)
+        let twoListsLayout2 = ProseLayoutEngine.layout(twoListsDoc, width: 360, style: style, traits: traits)
         twoListsView.frame = CGRect(x: 0, y: 0, width: 360, height: twoListsLayout2.size.height)
         twoListsView.apply(
             layout: twoListsLayout2,
@@ -1303,8 +1303,8 @@ private struct LongDocumentFixture: View {
             preserveImages: false,
             preserveDocumentLinks: true
         )
-        let plainGapLayout = ProseLayoutEngine.layout(plainGapDoc, width: 220, style: style, traits: traits, fragment: nil)
-        let strikeGapLayout = ProseLayoutEngine.layout(strikeGapDoc, width: 220, style: style, traits: traits, fragment: nil)
+        let plainGapLayout = ProseLayoutEngine.layout(plainGapDoc, width: 220, style: style, traits: traits)
+        let strikeGapLayout = ProseLayoutEngine.layout(strikeGapDoc, width: 220, style: style, traits: traits)
         XCTAssertTrue(plainGapLayout.blocks[0].strikeSegments.isEmpty)
         XCTAssertGreaterThanOrEqual(strikeGapLayout.blocks[0].strikeSegments.count, 3,
                                     "Expected strike segments for single-line gap, wrapped lines, and link run")

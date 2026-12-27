@@ -243,7 +243,8 @@ upstream package when an equivalent verified fix is available.
   downstream custom block, inline, and `listItemSpacing` modifiers). On iOS, eligible prose-only
   prepared documents (no code blocks, tables, images or attachments) render via a single
   main-actor CoreText leaf view (`ProseText` / `ProsePieceView`) with bounded LRU piece and
-  per-block line caches (`StructuredText.clearProseLayoutCache()`), viewport-gated 768 pt drawing
+  per-block line caches (`StructuredText.clearProseLayoutCache()`; a piece is keyed by its text,
+  width, style and traits, not by its place in the document), viewport-gated 768 pt drawing
   strips backed by a shared per-scroll-view observer, logical grapheme-cluster `ProseLayoutCollection`
   slices and per-`CTRun` visual span geometry for LTR/RTL/mixed bidi/Indic/ligatures/ZWJ emoji,
   O(log B + log L) link hit-testing (`TextLayoutCollection.url(for:)`), deferred `UITextInteraction`
