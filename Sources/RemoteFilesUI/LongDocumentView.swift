@@ -227,7 +227,7 @@ struct LongDocumentView<Header: View, Piece: View>: View {
         // A place being restored, or a result being revealed, isn't yet where the reader is.
         guard keeper.isAttached, !keeper.isHolding, navigation?.pendingRevealID == nil else { return }
         let y = keeper.scrolled
-        position.overflowGeometry.snapshot = y > 1 ? keeper.place().map { LongDocumentPlace.snapshot($0, in: parts) } : nil
+        position.overflowGeometry.snapshot = y > 1 ? keeper.place().flatMap { LongDocumentPlace.snapshot($0, in: parts) } : nil
         if abs(position.rendered.y - y) >= 0.5 { position.rendered = CGPoint(x: 0, y: y) }
     }
 }
@@ -265,13 +265,14 @@ struct LongDocumentView<Header: View, Piece: View>: View {
 }
 
 /// A place in a long document as the reading history keeps it: cut-independent stretch + character
-/// offset for text pieces, or image ordinal for images, with migration from legacy `"piece"` anchors.
+/// offset for text pieces, or image ordinal for images.
 enum LongDocumentPlace {
     static let kind = LongDocument.placeKind
 
-    static func snapshot(_ place: LongDocumentLayout.Place, in parts: [MarkdownPart]) -> OverflowGeometryCache.Snapshot {
+    static func snapshot(_ place: LongDocumentLayout.Place, in parts: [MarkdownPart]) -> OverflowGeometryCache.Snapshot? {
+        guard parts.indices.contains(place.piece) else { return nil }
         let clamped = min(1, max(0, Double(place.fraction)))
-        if parts.indices.contains(place.piece), let piece = parts[place.piece].piece {
+        if let piece = parts[place.piece].piece {
             let count = max(1, piece.characters)
             let exact = Double(count) * clamped
             let offset = min(count - 1, max(0, Int(exact.rounded(.down))))
@@ -280,14 +281,11 @@ enum LongDocumentPlace {
                          character: piece.charactersBefore + offset,
                          fraction: remainder, viewportY: 0)
         }
-        if parts.indices.contains(place.piece) {
-            let imageOrdinal = parts[..<place.piece].reduce(0) { total, part in
-                if case .image = part.content { return total + 1 }
-                return total
-            }
-            return .init(kind: "image", ordinal: imageOrdinal, character: 0, fraction: clamped, viewportY: 0)
+        let imageOrdinal = parts[..<place.piece].reduce(0) { total, part in
+            if case .image = part.content { return total + 1 }
+            return total
         }
-        return .init(kind: LongDocument.legacyPlaceKind, ordinal: place.piece, character: 0, fraction: clamped, viewportY: 0)
+        return .init(kind: "image", ordinal: imageOrdinal, character: 0, fraction: clamped, viewportY: 0)
     }
 
     /// `width` and `fontSize` estimate how tall the blocks of a piece are, to place a position saved
@@ -306,9 +304,6 @@ enum LongDocumentPlace {
             let images = parts.filter { if case .image = $0.content { return true }; return false }
             guard images.indices.contains(snapshot.ordinal) else { return nil }
             return .init(piece: images[snapshot.ordinal].id, fraction: CGFloat(min(1, max(0, snapshot.fraction))))
-        }
-        if snapshot.kind == LongDocument.legacyPlaceKind {
-            return LongDocument.legacyPlace(forLegacyPart: snapshot.ordinal, fraction: snapshot.fraction, in: parts)
         }
         // A place saved when the document was laid out at once: so many UTF-16 units into the text a
         // reader selects in one of the stretches between its images. Code blocks and tables select on
