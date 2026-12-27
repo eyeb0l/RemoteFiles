@@ -10,9 +10,12 @@ still resolve to the original revision above and do not contain these cancellati
 hooks. Contribution: [Citadel #145](https://github.com/orlandos-nl/Citadel/pull/145). This includes direct/jump channel
 creation, prompt handshake failure on close, and bounded exec-channel ownership.
 Upstream monitoring has stopped; RemoteFiles maintains these patches independently.
-The contribution is not a released dependency. Consider removing vendoring only if
-an exact published release passes the [migration gate](../../docs/CITADEL_UPSTREAM.md),
-including every other local patch described below or a verified replacement.
+The contribution, commit `e5538af` on top of `0.12.1`, is not a released dependency.
+
+Return to a published release only if its tagged source, not its release notes or `main`, has every local change
+described below or a verified replacement. Then update both `Package.resolved` files, keep the separately patched
+`swift-nio-ssh` package and resolve only one copy of it, and pass full acceptance before removing this directory.
+
 `SFTPIntegrationTests.testCitadelJumpChannelCloseFinishesHandshakeWithoutClosingParent`
 guards prompt completion for immediate/delayed child closure and continued parent SFTP use.
 
@@ -72,7 +75,7 @@ That alternative is no longer vendored: see [What is not vendored](#what-is-not-
 The package manifest removes only the example executable, its ColorizeSwift dependency, and the
 upstream test target. The remaining targets and their dependencies are the same. The application
 and Xcode `Package.resolved` files pin all resolved transitive dependencies. No cryptography or
-algorithm defaults were changed. See `docs/SSH_SPIKE.md` for local integration evidence.
+algorithm defaults were changed. See [SSH transport](../../docs/SSH_TRANSPORT.md) for how the app uses this package.
 
 `Sources/Citadel/SSHAuthenticationMethod.swift` adds the optional `discoverMethods` argument to
 `passwordBased`. RemoteFiles' public-key installer enables it: an SSH `none` offer obtains the

@@ -37,8 +37,7 @@ For a closer look at specific behavior, see [rich Markdown](MARKDOWN_RENDERING.m
 ## Understand decisions and history
 
 - [Project status](../PREVIEW_STATUS.md) records dated build and acceptance results; [roadmap](../ROADMAP.md) describes deferred work.
-- [SSH transport investigation](SSH_SPIKE.md) and [renderer investigation](RENDERER_SPIKE.md) document earlier dependency choices and their verification.
+- [SSH transport](SSH_TRANSPORT.md): channels, deadlines, listings and reads.
 - [Performance](PERFORMANCE.md): what limits each operation, measured results and how to benchmark a change.
 - [Reader performance](READER_PERFORMANCE.md) describes measured changes in rendering and layout.
-- [Citadel local maintenance and optional release migration](CITADEL_UPSTREAM.md).
-- Vendored dependency provenance: [Citadel](../Vendor/Citadel/UPSTREAM.md) and [Textual](../Vendor/Textual/UPSTREAM.md).
+- Vendored dependency provenance: [Citadel](../Vendor/Citadel/UPSTREAM.md), [NIOSSH](../Vendor/swift-nio-ssh/UPSTREAM.md) and [Textual](../Vendor/Textual/UPSTREAM.md).

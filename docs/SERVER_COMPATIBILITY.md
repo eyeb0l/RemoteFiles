@@ -1,6 +1,6 @@
 # Server compatibility
 
-[Documentation](README.md) · [Connections](CONNECTIONS.md) · [SSH transport](SSH_SPIKE.md)
+[Documentation](README.md) · [Connections](CONNECTIONS.md) · [SSH transport](SSH_TRANSPORT.md)
 
 RemoteFiles uses the server's SFTP subsystem and the app's existing SSH algorithm policy. It does not
 enable older algorithm collections when a connection fails. A result for one implementation/version
