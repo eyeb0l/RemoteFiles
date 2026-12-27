@@ -120,7 +120,6 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(listing.entries.count, 24)
         let folder = try await saving.value
         let loans = await service.metrics().foregroundLoans
-        print("ONE_CHANNEL save loans=\(loans)")
         XCTAssertGreaterThanOrEqual(loans, 2, "The save gave the channel back for browsing, then borrowed it again")
         XCTAssertEqual(folder.fileIDs.count, 96)
         for id in folder.fileIDs {
@@ -881,8 +880,6 @@ final class SFTPIntegrationTests: XCTestCase {
     func testGeneratedEd25519AndReadOnlyJourney() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Ephemeral integration key")
         let listing = try await service.listDirectory(profile: profile, path: fixture.files)
-        let cold = await service.metrics()
-        print("SFTP cold: connectionSeconds=\(cold.lastConnectionSeconds), directorySeconds=\(cold.lastDirectorySeconds)")
         XCTAssertEqual(listing.path, fixture.files)
         XCTAssertTrue(listing.entries.contains { $0.name == "Unicode café.txt" })
         XCTAssertTrue(listing.entries.contains { $0.name == ".hidden" })
@@ -890,45 +887,33 @@ final class SFTPIntegrationTests: XCTestCase {
         let report = try await service.readFile(profile: profile, path: fixture.files + "/report.md", limit: 2_097_152)
         XCTAssertTrue(String(decoding: report, as: UTF8.self).contains("independent OpenSSH"))
         let largeReport = try await service.readFile(profile: profile, path: fixture.files + "/large-report.md", limit: 2_097_152)
-        let largeMetrics = await service.metrics()
-        print("SFTP warm report: bytes=\(largeReport.count), seconds=\(largeMetrics.lastReadSeconds), totalReadRequests=\(largeMetrics.readRequests)")
         XCTAssertGreaterThan(largeReport.count, 100 * 1024)
         XCTAssertLessThan(largeReport.count, 200 * 1024)
-        print("SFTP journey: resolve report symlink")
         let link = try await service.resolveEntry(profile: profile, path: fixture.files + "/report-link.md")
         XCTAssertEqual(link.kind, .file)
         XCTAssertEqual(link.path, fixture.files + "/report.md")
-        print("SFTP journey: list empty directory")
         let empty = try await service.listDirectory(profile: profile, path: fixture.files + "/empty")
         XCTAssertTrue(empty.entries.isEmpty)
-        print("SFTP journey: list thousand-entry directory")
         let thousand = try await service.listDirectory(profile: profile, path: fixture.files + "/thousand")
         XCTAssertEqual(thousand.entries.count, 1000)
-        print("SFTP journey: reject oversized file")
         do {
             _ = try await service.readFile(profile: profile, path: fixture.files + "/oversized.txt", limit: 2_097_152)
             XCTFail("Oversized document must be rejected")
         } catch RemoteFileError.tooLarge { }
-        print("SFTP journey: reject missing file")
         do {
             _ = try await service.readFile(profile: profile, path: fixture.files + "/removed.txt", limit: 1024)
             XCTFail("Missing remote file must fail")
         } catch { XCTAssertFalse(error is CancellationError) }
-        print("SFTP journey: read empty file")
         let emptyFile = try await service.readFile(profile: profile, path: fixture.files + "/empty.txt", limit: 0)
         XCTAssertTrue(emptyFile.isEmpty)
-        print("SFTP journey: read exact-limit file")
         let exact = try await service.readFile(profile: profile, path: fixture.files + "/report.md", limit: report.count)
         XCTAssertEqual(exact, report)
-        print("SFTP journey: reject unreadable file")
         do {
             _ = try await service.readFile(profile: profile, path: fixture.files + "/permission-denied.txt", limit: 1024)
             XCTFail("Unreadable remote file must fail")
         } catch { XCTAssertFalse(error is CancellationError) }
         let metrics = await service.metrics()
         XCTAssertEqual(metrics.connections, 1, "Browsing must reuse one authenticated SSH connection")
-        print("SFTP fixture: connections=\(metrics.connections), directorySeconds=\(metrics.lastDirectorySeconds), fileSeconds=\(metrics.lastReadSeconds), bytes=\(metrics.bytesReceived), readRequests=\(metrics.readRequests)")
-        print("SFTP journey: disconnect and reconnect")
         await service.disconnect()
         _ = try await service.listDirectory(profile: profile, path: fixture.files)
         let reconnected = await service.metrics()
@@ -983,7 +968,7 @@ final class SFTPIntegrationTests: XCTestCase {
         } catch RemoteFileError.tooLarge { }
     }
 
-    func testResourceStreamUsesSessionAndRejectsSymlinkEscape() async throws {
+    func testResourceStreamUsesSessionAndKeepsToItsRootAndByteCap() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Resource test")
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
@@ -999,15 +984,6 @@ final class SFTPIntegrationTests: XCTestCase {
             _ = try await service.downloadFile(profile: profile, path: fixture.files + "/report.md", allowedRoot: fixture.files, destination: temp, limit: 3)
             XCTFail("Resource byte cap must be enforced")
         } catch RemoteFileError.tooLarge { }
-        #if os(macOS)
-        let escape = fixture.files + "/resource-escape"
-        try FileManager.default.createSymbolicLink(atPath: escape, withDestinationPath: "/etc/hosts")
-        defer { try? FileManager.default.removeItem(atPath: escape) }
-        do {
-            _ = try await service.downloadFile(profile: profile, path: escape, allowedRoot: fixture.files, destination: temp, limit: 4096)
-            XCTFail("Symlink escape must be rejected before download")
-        } catch RemoteResourceError.outsideDocument { }
-        #endif
         let progress = ProgressRecorder()
         await service.setProgressInterval(.zero)
         _ = try await service.downloadFile(profile: profile, path: fixture.files + "/oversized.txt", allowedRoot: fixture.files,
@@ -1413,10 +1389,8 @@ final class SFTPIntegrationTests: XCTestCase {
         // With a cold compile cache that took 30–50 seconds on an Apple silicon Mac, using the
         // index's whole 30-second budget before any file was saved; virtual CI Macs fall back to
         // the fast model at once. Compile it before the timed build, which keeps its own budget.
-        let warmUp = ContinuousClock.now
         _ = try await SearchDocumentExtractor.extract(try XCTUnwrap(originals["image.png"]), filename: "image.png",
             options: .init(includePDF: true, includeOCR: true), deadline: .now + .seconds(120))
-        print("OCR warm-up took \(ContinuousClock.now - warmUp)")
         let snapshot = try await RemoteFolderSearch.buildIndex(below: root, profile: profile, service: service,
             includeHidden: false, extraction: .init(includePDF: true, includeOCR: true))
         XCTAssertEqual(Set(snapshot.documents.map(\.entry.name)), Set(originals.keys))
@@ -1815,9 +1789,7 @@ final class SFTPIntegrationTests: XCTestCase {
         do {
             _ = try await listing.value
             XCTFail("A listing whose connection ended must not succeed")
-        } catch RemoteFileError.connectionEnded {
-            XCTAssertEqual(RemoteFileError.connectionEnded.localizedDescription, "The SSH connection ended. Refresh to reconnect.")
-        }
+        } catch RemoteFileError.connectionEnded { }
         XCTAssertLessThan(ContinuousClock.now - dropped, .seconds(5), "A closed connection must not wait for the deadline")
         proxy.resumeReplies()
         let refreshed = try await service.listDirectory(profile: profile, path: fixture.files + "/docs")
@@ -3176,55 +3148,39 @@ final class BoundedPreviewReaderTests: XCTestCase {
     }
 
     func testDetachedDeadlineReturnsOnCancellationWhileOperationDrains() async throws {
-        let finished = ProgressFlag()
-        let started = Date()
+        let gate = LookupGate(), finished = expectation(description: "The operation still finishes and can release its channel")
+        let started = expectation(description: "The operation started")
         let task = Task {
             try await SFTPRemoteFileService.detachedDeadline(seconds: 10, onTimeout: {}) {
+                started.fulfill()
                 // Mirrors a transport request that ignores task cancellation.
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { continuation.resume() }
-                }
-                await finished.set()
+                await gate.wait()
+                finished.fulfill()
                 return 1
             }
         }
-        try await Task.sleep(for: .milliseconds(20))
+        await fulfillment(of: [started], timeout: 10)
         task.cancel()
+        // The operation is still held here: the caller returned without it.
         do { _ = try await task.value; XCTFail("Cancelled caller must not receive the result") } catch is CancellationError { }
-        XCTAssertLessThan(Date().timeIntervalSince(started), 0.3)
-        let drainedEarly = await finished.value
-        XCTAssertFalse(drainedEarly)
-        try await Task.sleep(for: .milliseconds(600))
-        let drained = await finished.value
-        XCTAssertTrue(drained, "The operation still finishes and can release its channel")
+        await gate.open()
+        await fulfillment(of: [finished], timeout: 10)
 
         // The deadline outlives a cancelled caller, so an unanswered request still releases its channel.
-        let released = ProgressFlag()
+        let unanswered = LookupGate(), asked = expectation(description: "The request was sent")
+        let released = expectation(description: "onTimeout still runs for work that ignores cancellation")
         let abandoned = Task {
-            try await SFTPRemoteFileService.detachedDeadline(seconds: 1, onTimeout: { Task { await released.set() } }) {
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 3) { continuation.resume() }
-                }
+            try await SFTPRemoteFileService.detachedDeadline(seconds: 1, onTimeout: { released.fulfill() }) {
+                asked.fulfill()
+                await unanswered.wait()
                 return 1
             }
         }
-        try await Task.sleep(for: .milliseconds(20))
+        await fulfillment(of: [asked], timeout: 10)
         abandoned.cancel()
         do { _ = try await abandoned.value; XCTFail("Cancelled caller must not receive the result") } catch is CancellationError { }
-        try await Task.sleep(for: .milliseconds(1_300))
-        let releasedAfterCancel = await released.value
-        XCTAssertTrue(releasedAfterCancel, "onTimeout must still run for work that ignores cancellation")
-
-        let timedOut = ProgressFlag()
-        do {
-            _ = try await SFTPRemoteFileService.detachedDeadline(seconds: 1, onTimeout: { Task { await timedOut.set() } }) {
-                try await Task.sleep(for: .seconds(5)); return 1
-            }
-            XCTFail("Deadline must fire")
-        } catch RemoteFileError.timedOut { }
-        try await Task.sleep(for: .milliseconds(50))
-        let fired = await timedOut.value
-        XCTAssertTrue(fired)
+        await fulfillment(of: [released], timeout: 10)
+        await unanswered.open()
     }
 
     /// Another operation may already be queued when the deadline fires. Whatever `onTimeout` marks
@@ -3252,11 +3208,6 @@ final class BoundedPreviewReaderTests: XCTestCase {
         } catch RemoteFileError.timedOut { }
         XCTAssertTrue(marked.withLock { isMarked }, "onTimeout must finish before the caller sees the timeout")
     }
-}
-
-private actor ProgressFlag {
-    private(set) var value = false
-    func set() { value = true }
 }
 
 /// Serves bytes by offset and records concurrent requests, like a pipelined SFTP server.

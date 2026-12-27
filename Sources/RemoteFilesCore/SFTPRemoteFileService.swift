@@ -369,7 +369,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     private func listDirectory(profile: ConnectionProfile, path: String, partial: (@Sendable (DirectorySnapshot) -> Void)?,
                                resolvesLinks: Bool, role: SFTPChannelRole) async throws -> DirectorySnapshot {
-        let started = Date()
         let session = try await session(for: profile)
         // A very large folder may take longer than one deadline: it runs out only when replies stop.
         let progress = DeadlineExtension()
@@ -379,7 +378,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                                     progress: progress, closes: closes, partial: partial, resolvesLinks: resolvesLinks)
         }
         measurements.directoryOperations += 1
-        measurements.lastDirectorySeconds = Date().timeIntervalSince(started)
         return result
     }
 
@@ -517,7 +515,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                              since: RemoteFileVersion?, requiresCanonicalRoot: Bool = false, requiresCanonicalFile: Bool = false,
                              role: SFTPChannelRole = .foreground) async throws -> (Data?, RemoteFileVersion?) {
         guard limit >= 0, limit < Int.max else { throw RemoteFileError.tooLarge(max(0, limit)) }
-        let started = Date()
         let session = try await session(for: profile)
         let result = try await perform(session: session, role: role) { sftp, closes -> (Data?, RemoteFileVersion?, Int) in
             var target = try Self.validated(path)
@@ -591,7 +588,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         measurements.fileOperations += 1
         measurements.readRequests += result.2
         measurements.bytesReceived += result.0?.count ?? 0
-        measurements.lastReadSeconds = Date().timeIntervalSince(started)
         return (result.0, result.1)
     }
 
@@ -2479,8 +2475,6 @@ public struct TransportMetrics: Sendable {
     /// Uploads given their name by a hard link, which refuses a taken name in one step.
     public fileprivate(set) var linkedPublishes = 0
     public fileprivate(set) var lastConnectionSeconds: TimeInterval = 0
-    public fileprivate(set) var lastDirectorySeconds: TimeInterval = 0
-    public fileprivate(set) var lastReadSeconds: TimeInterval = 0
     /// The read window the last download began with, the largest it reached, and the reads it had in flight on
     /// average when one returned.
     public fileprivate(set) var lastTransferStartWindow = 0

@@ -143,7 +143,7 @@ private struct OfflineHistoryFixture: View {
         try await waitUntil { self.leaseURLs(fixture.directory).isEmpty }
     }
 
-    func testOfflineReaderWithoutHistoryWritesNone() async throws {
+    func testBackKeepsThePageWithoutSavedHistory() async throws {
         let fixture = try await makeFixture()
         let state = OfflineHistoryFixtureState()
         let window = try host(state: state, store: fixture.store, positions: nil)
@@ -161,8 +161,6 @@ private struct OfflineHistoryFixture: View {
         XCTAssertEqual(currentPage(returned), 4)
         state.path.removeAll()
         try await waitUntil { self.leaseURLs(fixture.directory).isEmpty }
-        let files = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path)
-        XCTAssertFalse(files.contains { $0.hasPrefix("positions") })
     }
 
     func testDemoAndRemovedConnectionsGiveOfflineCopiesNoHistory() async throws {

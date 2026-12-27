@@ -68,7 +68,7 @@ final class DocumentNavigationTests: XCTestCase {
         XCTAssertFalse(prepared.runs.contains { $0.imageURL != nil })
         let links = prepared.runs.compactMap(\.link).map(\.absoluteString)
         XCTAssertEqual(links, ["notes.md", "../README.md", "notes.md#details", "notes.md?download=1", "https://example.com"])
-        let remoteParts = try DocumentPolicy.remoteMarkdownParts(input)
+        let remoteParts = try DocumentTextIndex(text: input, markdown: true).parts
         let retained = remoteParts.flatMap { part -> [String] in
             if case .text(let text) = part.content { return text.runs.compactMap(\.link).map(\.absoluteString) }
             return []

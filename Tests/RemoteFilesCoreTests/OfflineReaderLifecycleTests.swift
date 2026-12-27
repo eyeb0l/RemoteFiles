@@ -75,9 +75,7 @@ private struct OfflineReaderFixture: View {
         // The first reader also starts WebKit's GPU and networking processes. Measured cold
         // starts on a loaded host took 23–28 seconds before any page could render, so it gets
         // the same 60-second bound as the renderer-defense warm-up; every later step keeps 15.
-        let coldStart = ContinuousClock.now
         var web = try await reader(in: window, named: "README.md", timeout: .seconds(60))
-        print("Offline reader first render after \(ContinuousClock.now - coldStart)")
         web.scrollView.setContentOffset(CGPoint(x: 0, y: 500), animated: false)
         let renderer = try XCTUnwrap(web.scrollView.delegate as? EnhancedMarkdownWebView.Coordinator)
         XCTAssertEqual(renderer.parent.readingPosition.rendered.y, 500, accuracy: 1,
@@ -96,7 +94,6 @@ private struct OfflineReaderFixture: View {
             try await waitUntil { self.leaseURLs(directory).count == 1 }
             XCTAssertFalse(FileManager.default.fileExists(atPath: originalURL.path),
                            "Covered reader must release its lease at hop \(hop)")
-            print("Offline link hop \(hop): \(self.leaseURLs(directory).count) live lease directories")
         }
         try await waitUntil { self.leaseURLs(directory).count == 1 }
         XCTAssertFalse(FileManager.default.fileExists(atPath: originalURL.path), "The first covered reader must release its file")
@@ -115,12 +112,10 @@ private struct OfflineReaderFixture: View {
         state.path.removeLast(12)
         try await waitUntil { previousWeb.window == nil }
         web = try await reader(in: window, named: "README.md")
-        do { try await waitUntil { abs(web.scrollView.contentOffset.y - 500) < 5 } }
-        catch {
-            let views = webViews(in: window)
-            print("Offline reader Back position: y=\(web.scrollView.contentOffset.y) height=\(web.scrollView.contentSize.height) inWindow=\(web.window != nil) isLast=\(views.last === web) views=\(views.count)")
-            throw error
-        }
+        try await waitUntil("""
+            Back to the first reader's place: y=\(web.scrollView.contentOffset.y) height=\(web.scrollView.contentSize.height) \
+            inWindow=\(web.window != nil) isLast=\(self.webViews(in: window).last === web) views=\(self.webViews(in: window).count)
+            """) { abs(web.scrollView.contentOffset.y - 500) < 5 }
         XCTAssertNotEqual(leaseURLs(directory).first, originalURL, "Back must acquire a new verified lease")
 
         // A new directory alone does not prove verification. Cover this route again,

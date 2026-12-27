@@ -185,7 +185,6 @@ final class OfflineFileTests: XCTestCase {
             XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, url == dir ? 0o700 : 0o600)
         }
         XCTAssertEqual(try dir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
-        // A fresh owner reloads metadata and bytes after the first lease has left scope.
     }
 
     func testSelectedAliasKeepsOriginalNameButUsesCanonicalPreviewFormat() async throws {

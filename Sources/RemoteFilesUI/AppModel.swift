@@ -940,15 +940,6 @@ final class AppModel {
     func installationConnection(for identity: IdentityMetadata) -> ConnectionProfile? {
         metadata.connections.first { $0.identityID == identity.id }
     }
-    /// Saves this window's whole copy of the library, replacing whatever is saved. That is only
-    /// right for the library's one writer, which a test seeding a library is. The app's own changes
-    /// go through `updateLibrary`.
-    func persist() async {
-        guard !demo else { return }
-        let replacements = libraryReplacements
-        do { ownSaveFinished(try await metadataStore.save(metadata, origin: libraryOrigin), replacements: replacements) }
-        catch { errorMessage = error.localizedDescription }
-    }
     @discardableResult func saveConnection(_ value: ConnectionProfile) async -> Bool {
         // Its downloads stop, in every window: its server, account or key may have changed, and Retry won't
         // continue one across a changed connection. Other connections' downloads go on.

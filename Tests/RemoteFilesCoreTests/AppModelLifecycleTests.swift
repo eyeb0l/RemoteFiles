@@ -82,14 +82,12 @@ private actor MediaConnectionService: RemoteFileService {
     private var failure: Error?
     private var held: CheckedContinuation<Void, Never>?
     private var holdNext = false
-    private(set) var checks = 0
     private(set) var downloads = 0
     func fail(_ error: Error?) { failure = error }
     func holdNextCheck() { holdNext = true }
     func isWaiting() -> Bool { held != nil }
     func release() { held?.resume(); held = nil }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
-        checks += 1
         if holdNext {
             holdNext = false
             await withCheckedContinuation { held = $0 }
@@ -116,7 +114,6 @@ private actor WindowDownloadService: RemoteFileService {
     private var failures: [String: Error] = [:]
     private(set) var waiting: [String] = []
     private(set) var cancelled: [String] = []
-    private(set) var finished: [String] = []
     func hold(_ path: String) { held.insert(path) }
     func release(_ path: String) { held.remove(path) }
     func fail(_ path: String, with error: Error) { failures[path] = error }
@@ -135,7 +132,6 @@ private actor WindowDownloadService: RemoteFileService {
             catch { cancelled.append(path); throw CancellationError() }
         }
         try Data("bytes".utf8).write(to: destination)
-        finished.append(path)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: 5)
     }
     func disconnect() {}
@@ -547,7 +543,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
             }
             let x = profile("x"), y = profile("y"), z = profile("z")
             first.metadata.connections = [x, y, z]
-            await first.persist()
+            try await first.saveAndLoad()
             try await waitUntil("The other window took in the library") { second.metadata.connections.count == 3 }
             func apply(to target: ConnectionProfile) async {
                 switch change {
@@ -596,7 +592,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let x = ConnectionProfile(name: "X", host: "x.invalid", username: "reader", identityID: UUID())
         let y = ConnectionProfile(name: "Y", host: "y.invalid", username: "reader", identityID: UUID())
         model.metadata.connections = [x, y]
-        await model.persist()
+        try await model.saveAndLoad()
         await service.hold("/x.bin")
         model.enqueueDownload(profile: x, entry: file("x.bin"))
         model.enqueueDownload(profile: y, entry: file("y.bin"))
@@ -939,8 +935,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let profile = ConnectionProfile(name: "Behind the hop", host: "10.0.0.5", username: "reader", identityID: UUID(),
                                         jumpHost: JumpHost(host: "hop.example", username: "jump", identityID: UUID()))
         model.metadata.connections = [profile]
-        await model.persist()
-        await model.load()
+        try await model.saveAndLoad()
 
         try await model.trust.validate(endpoint: .destination(of: profile), publicKey: key)
         try await model.trust.validate(endpoint: HostEndpoint(host: "hop.example", port: 22), publicKey: key)
@@ -965,7 +960,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         // The same address behind the jump host is a server of its own, with its own key.
         let behindHop = HostEndpoint.destination(of: second)
         model.metadata.connections = [first, alsoDirect, second, third]
-        await model.persist()
+        try await model.saveAndLoad()
         for endpoint in [shared, behindHop, lone, hop] { try await model.trust.trustUnknown(endpoint: endpoint, key: HostKeyDetails(publicKey: key)) }
         func isTrusted(_ endpoint: HostEndpoint) async -> Bool { (try? await model.trust.validate(endpoint: endpoint, publicKey: key)) != nil }
 
@@ -1013,7 +1008,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
             let kept = ConnectionProfile(name: "Kept", host: "kept.invalid", username: "reader", identityID: UUID())
             let deleted = ConnectionProfile(name: "Deleted", host: "deleted.invalid", username: "reader", identityID: UUID())
             model.metadata.connections = [kept, deleted]
-            await model.persist()
+            try await model.saveAndLoad()
             await service.hold("/held.bin")
             model.enqueueDownload(profile: kept, entry: file("held.bin"))
             model.enqueueDownload(profile: deleted, entry: file("one.bin"))
@@ -1111,7 +1106,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
         let id = UUID(), recent = SavedLocation(connectionID: UUID(), path: "/report.md", name: "report.md")
         let otherAccount = SavedLocation(connectionID: UUID(), path: recent.path, name: recent.name)
-        model.metadata.recents = [recent, otherAccount]; model.metadata.favourites = [recent]; await model.persist()
+        model.metadata.recents = [recent, otherAccount]; model.metadata.favourites = [recent]; try await model.saveAndLoad()
         model.cache(Data("cached report".utf8), id: id, path: recent.path)
         await model.removeRecent(recent); await model.removeRecent(recent)
         XCTAssertEqual(model.metadata.recents, [otherAccount]); XCTAssertEqual(model.metadata.favourites, [recent])
@@ -1485,7 +1480,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         await service.disconnect() // This mock's subsequent downloads complete without suspension.
         await model.load()
         var profile = ConnectionProfile(name: "Offline route", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
-        model.metadata.connections = [profile]; await model.persist()
+        model.metadata.connections = [profile]; try await model.saveAndLoad()
         model.pinOffline(profile: profile, entry: .init(name: "copy.txt", path: "/fixture/copy.txt", kind: .file))
         try await waitUntil { model.pinningName == nil }
         let pin = try XCTUnwrap(model.offlinePins.first)

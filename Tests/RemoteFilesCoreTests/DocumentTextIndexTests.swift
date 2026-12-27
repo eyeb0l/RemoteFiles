@@ -134,7 +134,6 @@ final class DocumentTextIndexTests: XCTestCase {
     /// Source is the only way to read a document the renderer refuses, so Find must still work there.
     func testARefusedDocumentKeepsSourceSearchAndOffersNothingRendered() throws {
         let text = "# Title\n\n" + String(repeating: ">", count: MarkdownLimits.maximumDepth) + " quoted needle\n\nAnother needle"
-        XCTAssertThrowsError(try DocumentPolicy.remoteMarkdownParts(text))
         let index = try DocumentTextIndex(text: text, markdown: true)
         XCTAssertTrue(index.isSourceOnly)
         XCTAssertTrue(index.parts.isEmpty)
@@ -179,18 +178,6 @@ final class DocumentTextIndexTests: XCTestCase {
             XCTAssertEqual((String(attributed.characters) as NSString).substring(with: heading.target.range)
                 .trimmingCharacters(in: .whitespacesAndNewlines), expected)
         }
-        // Keep the index's split policy identical to the renderer's public preparation path.
-        let expectedParts = try DocumentPolicy.remoteMarkdownParts(text)
-        XCTAssertEqual(index.parts.count, expectedParts.count)
-        for (actual, expected) in zip(index.parts, expectedParts) {
-            XCTAssertEqual(actual.id, expected.id)
-            switch (actual.content, expected.content) {
-            case (.text(let lhs), .text(let rhs)): XCTAssertEqual(lhs, rhs)
-            case (.image(let lhs, let lhsAlt), .image(let rhs, let rhsAlt)):
-                XCTAssertEqual(lhs, rhs); XCTAssertEqual(lhsAlt, rhsAlt)
-            default: XCTFail("Index and renderer parts must agree")
-            }
-        }
     }
 
     func testSearchIsLiteralBoundedAndDoesNotAlterSource() throws {
@@ -211,12 +198,10 @@ final class DocumentTextIndexTests: XCTestCase {
         let results = await Task.detached {
             withUnsafeCurrentTask { $0?.cancel() }
             return (Result { try DocumentTextIndex(text: text, markdown: true) },
-                    Result { try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true) },
-                    Result { try DocumentPolicy.remoteMarkdownParts(text) })
+                    Result { try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true) })
         }.value
         XCTAssertThrowsError(try results.0.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
         XCTAssertThrowsError(try results.1.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
-        XCTAssertThrowsError(try results.2.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
         // Outside a cancelled task the same text prepares as usual.
         XCTAssertFalse(try DocumentTextIndex(text: text, markdown: true).isSourceOnly)
     }
@@ -271,8 +256,6 @@ final class DocumentTextIndexTests: XCTestCase {
             if index.requiresEnhancedRendering { enhanced += 1 }
             guard let expected = reference.parts else { continue }
             Self.assertSameParts(index.parts, expected, name)
-            // The public route the renderer had used gives the same parts too.
-            Self.assertSameParts(try DocumentPolicy.remoteMarkdownParts(text), expected, name)
             XCTAssertEqual(index.headings, reference.headings, name)
             XCTAssertEqual(index.linksNeedingConfirmation, ExternalLinkPolicy.linksNeedingConfirmation(in: expected), name)
             XCTAssertEqual(index.heading(fragment: ""), reference.top, name)

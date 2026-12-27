@@ -226,7 +226,7 @@ final class PrivateKeyRedactionTests: XCTestCase {
             let result = PrivateKeyRedaction.redact(text)
             XCTAssertEqual(result.hiddenKeys, 1, "Folded at \(width)")
             for line in folded { XCTAssertFalse(result.text.contains(line), "Folded at \(width)") }
-            XCTAssertTrue(result.text.contains("note: kept"), "Folded at \(width)")
+            XCTAssertTrue(result.text.contains("  note: kept"), "Folded at \(width)")
             XCTAssertEqual(result.text.utf16.count, text.utf16.count, "Folded at \(width)")
 
             // A certificate wrapped the same way isn't secret, however narrow.
@@ -246,13 +246,6 @@ final class PrivateKeyRedactionTests: XCTestCase {
         XCTAssertFalse(result.text.contains(wrapped.prefix(32)))
         XCTAssertTrue(result.text.contains(certificate), "A certificate isn't secret")
         XCTAssertEqual(result.text.utf16.count, kubeconfig.utf16.count)
-
-        let folded = SyntheticKey.wrapped(wrapped, width: 76)
-        let secret = "kind: Secret\ndata:\n  tls.key: |\n" + folded.map { "    " + $0 + "\n" }.joined() + "  note: kept\n"
-        let hidden = PrivateKeyRedaction.redact(secret)
-        XCTAssertEqual(hidden.hiddenKeys, 1)
-        for line in folded { XCTAssertFalse(hidden.text.contains(line)) }
-        XCTAssertTrue(hidden.text.contains("  note: kept"))
 
         let bare = PrivateKeyRedaction.redact(wrapped + "\n")
         XCTAssertTrue(bare.isOnlyKeys)

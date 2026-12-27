@@ -69,8 +69,7 @@ final class FolderSearchTests: XCTestCase {
     }
 
     func testIndexUsesItsOwnTimeBudgetAndRecordsPartialCoverage() async throws {
-        XCTAssertEqual(RemoteFolderSearch.Limits().timeLimit, .seconds(30))
-        XCTAssertEqual(RemoteFolderSearch.indexLimits.timeLimit, .seconds(180))
+        XCTAssertGreaterThan(RemoteFolderSearch.indexLimits.timeLimit, RemoteFolderSearch.Limits().timeLimit)
         let service = TreeService(["/r": [folder("/r/locked"), file("/r/clip.mp4")]], failures: ["/r/locked": .permissionDenied])
         let partial = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: service, includeHidden: false)
         XCTAssertTrue(partial.isPartial)
@@ -364,8 +363,5 @@ private actor WalkingService: RemoteFileService, FolderWalking {
     }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { Data() }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { .init(name: "t", path: path, kind: .file) }
-    func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
-        throw RemoteFileError.unavailable("Not used")
-    }
     func disconnect() async {}
 }

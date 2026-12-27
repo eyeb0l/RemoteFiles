@@ -170,7 +170,9 @@ final class OriginalFileExportTests: XCTestCase {
         let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
         let fm = FileManager.default
         let abandoned = ["export-" + UUID().uuidString, "export-" + UUID().uuidString + "-" + UUID().uuidString]
-        let kept = [RemoteOriginalExporter.processPrefix + UUID().uuidString, "unrelated", "export-not-an-identifier"]
+        let id = UUID().uuidString
+        let kept = [RemoteOriginalExporter.processPrefix + id, "unrelated", "export-", "export-not-an-identifier",
+                    "export-" + id + "-", "export-" + id + "-" + id + "x", "Export-" + id]
         for name in abandoned + kept {
             try fm.createDirectory(at: dir.appendingPathComponent(name), withIntermediateDirectories: true)
             try Data("original".utf8).write(to: dir.appendingPathComponent(name).appendingPathComponent("file.bin"))
@@ -300,16 +302,6 @@ final class OriginalFileExportTests: XCTestCase {
         XCTAssertTrue(children(dir).isEmpty)
     }
 
-    func testOnlyOtherProcessesExportFoldersCountAsAbandoned() {
-        let id = UUID().uuidString
-        XCTAssertTrue(RemoteOriginalExporter.isAbandoned("export-" + id), "From a version that named them by one identifier")
-        XCTAssertTrue(RemoteOriginalExporter.isAbandoned("export-" + UUID().uuidString + "-" + id))
-        XCTAssertFalse(RemoteOriginalExporter.isAbandoned(RemoteOriginalExporter.processPrefix + id))
-        for name in ["unrelated.txt", "export-", "export-notes", "export-" + id + "-", "export-" + id + "-" + id + "x", "Export-" + id] {
-            XCTAssertFalse(RemoteOriginalExporter.isAbandoned(name), name)
-        }
-    }
-
     func testTimeoutCancelsPromptlyAndCleansLateResult() async throws {
         let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
         let service = OriginalExportTransportMock(bytes: Data([1]), holdFirstTransfer: true)
@@ -368,16 +360,6 @@ final class OriginalFileExportTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(stalled.duration(to: .now), .seconds(2), "Not before a whole idle interval without bytes")
         XCTAssertTrue(children(dir).isEmpty)
         await service.resume()
-    }
-
-    /// Waiting for a borrowed channel to come back isn't stalling: the idle interval starts once the wait ends.
-    func testIdleTimeoutLeavesOutAWaitForAChannel() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let service = SteppedTransportMock(steps: 5, interval: .milliseconds(200), stallAfter: nil, queued: .seconds(3))
-        let exporter = RemoteOriginalExporter(service: service, directory: dir, timeoutSeconds: 2, idleTimeout: true)
-        let result = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture")
-        XCTAssertEqual(try Data(contentsOf: result.url).count, 5)
-        await exporter.release(result.id)
     }
 
     /// The wait doesn't suspend the deadline for good: a transfer that stalls after it still ends.

@@ -5,7 +5,7 @@ import XCTest
 final class DocumentPolicyTests: XCTestCase {
     func testMarkdownAndUTF8TextKinds() {
         XCTAssertEqual(DocumentPolicy.decode(Data("# Résumé 🪴".utf8), filename: "Agent Report.MD"), .text("# Résumé 🪴", markdown: true))
-        for filename in ["main.swift", "config.toml", ".env", "Dockerfile", "notes.txt", "index.html"] {
+        for filename in ["main.swift", "config.toml", ".env", "Dockerfile", "notes.txt", "index.html", "malformed.json"] {
             XCTAssertEqual(DocumentPolicy.decode(Data("hello\n\t世界".utf8), filename: filename), .text("hello\n\t世界", markdown: false))
         }
         XCTAssertEqual(DocumentPolicy.decode(Data("%PDF text".utf8), filename: "report.pdf"), .unsupportedFileType)
@@ -100,8 +100,7 @@ final class DocumentPolicyTests: XCTestCase {
         XCTAssertThrowsError(try DocumentPolicy.prepareMarkdown(source), file: file, line: line) {
             XCTAssertEqual($0 as? MarkdownLimitError, expected, file: file, line: line)
         }
-        // The reader's parts and its text index use the same preparation, so neither renders it.
-        XCTAssertThrowsError(try DocumentPolicy.remoteMarkdownParts(source), file: file, line: line)
+        // The reader's text index uses the same preparation, so it renders nothing.
         let index = try? DocumentTextIndex(text: source, markdown: true)
         XCTAssertEqual(index?.isSourceOnly, true, file: file, line: line)
         XCTAssertEqual(index?.parts.count, 0, file: file, line: line)
@@ -171,12 +170,12 @@ final class DocumentPolicyTests: XCTestCase {
         // Ordinary long writing is far inside both limits.
         let prose = String(repeating: "A paragraph of ordinary prose with `code`, *emphasis* and a [link](https://example.com).\n\n", count: 3_000)
         XCTAssertGreaterThan(prose.utf8.count, 256 * 1_024)
-        XCTAssertNoThrow(try DocumentPolicy.remoteMarkdownParts(prose))
+        XCTAssertNoThrow(try DocumentPolicy.prepareMarkdown(prose))
     }
 
     func testImagesBeyondTheLimitBecomeTheirAlternativeText() throws {
         let source = (0..<(MarkdownLimits.maximumImages + 2)).map { "![alt \($0)](images/\($0).png)" }.joined(separator: "\n\n")
-        let parts = try DocumentPolicy.remoteMarkdownParts(source)
+        let parts = try DocumentTextIndex(text: source, markdown: true).parts
         let references = parts.compactMap { part -> String? in
             if case .image(let reference, _) = part.content { return reference }; return nil
         }
@@ -186,7 +185,6 @@ final class DocumentPolicyTests: XCTestCase {
         XCTAssertTrue(text.contains("alt \(MarkdownLimits.maximumImages) — preview unavailable"), text)
         XCTAssertTrue(text.contains("alt \(MarkdownLimits.maximumImages + 1) — preview unavailable"), text)
         XCTAssertFalse(last.runs.contains { $0.imageURL != nil })
-        XCTAssertEqual(try DocumentTextIndex(text: source, markdown: true).parts.count, parts.count)
     }
 
     func testMarkdownStructureAndReadOnlyTasks() throws {

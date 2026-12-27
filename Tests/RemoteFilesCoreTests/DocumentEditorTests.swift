@@ -343,9 +343,9 @@ private struct SnapshotReadFixture: RemoteFileService {
                 saved = view.text
                 session.markSaved(saved)
             }
-            XCTAssertEqual(session.isDirty, view.text != saved || (view.text as NSString).length != (saved as NSString).length,
-                           "step \(step): \(view.text.debugDescription) against \(saved.debugDescription)")
-            if session.isDirty != !sameBytes(view.text, saved) { return XCTFail("step \(step) disagrees with the bytes") }
+            if session.isDirty != !sameBytes(view.text, saved) {
+                return XCTFail("step \(step): \(view.text.debugDescription) against \(saved.debugDescription)")
+            }
         }
     }
 

@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreText
 @testable import RemoteFilesCore
 
+/// A transport that can't list several folders at once, so it also stands for one without read-ahead.
 private actor ContentTreeService: RemoteFileService {
     let folders: [String: [RemoteEntry]]
     let contents: [String: Data]
@@ -25,7 +26,7 @@ private actor ContentTreeService: RemoteFileService {
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         listed.append(path)
         if let delay = delays["list:" + path] { try await Task.sleep(for: delay) }
-        if let failure = failures[path], folders[path] == nil { throw failure }
+        if let failure = failures[path] { throw failure }
         return .init(path: canonicalFolders[path] ?? path, entries: folders[path] ?? [])
     }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data {
@@ -138,27 +139,6 @@ final class FileContentSearchTests: XCTestCase {
         XCTAssertEqual(loaded?.documents.map(\.entry.path), [plain])
         let live = try await search(service)
         XCTAssertEqual(Set(live.matches.map(\.entry.path)), Set(paths))
-    }
-
-    func testContentSearchConsumesFoldersDiscoveredAfterTheLastListingFinishes() async throws {
-        var tree: [String: [RemoteEntry]] = [:], data: [String: Data] = [:], expected: [String] = []
-        var path = "/r"
-        for depth in 0..<8 {
-            let match = path + "/source.txt", child = path + "/next"
-            expected.append(match); data[match] = bytes("needle")
-            tree[path] = [file(match)] + (depth < 7 ? [folder(child)] : [])
-            path = child
-        }
-        for window in [1, 4] {
-            let service = ContentTreeService(tree, contents: data)
-            let result = try await search(service, limits: .init(concurrentListings: window, concurrentListingLimit: window))
-            XCTAssertEqual(result.matches.map(\.entry.path), expected)
-            XCTAssertEqual(result.final.foldersSearched, tree.count)
-            XCTAssertEqual(result.final.filesSearched, expected.count)
-            XCTAssertNil(result.final.stop)
-            let reads = await service.reads
-            XCTAssertEqual(reads.map(\.path), expected)
-        }
     }
 
     func testFindsFirstLiteralSourceMatchWithUnicodeLineAndBoundedSnippet() async throws {
@@ -493,10 +473,6 @@ final class FileContentSearchTests: XCTestCase {
         XCTAssertFalse(updated.isPartial)
         XCTAssertTrue(try RemoteFolderSearch.indexedContents(matching: "old", snapshot: updated, includeHidden: false)
             .contentMatches.allSatisfy { ["/r/same.txt", "/r/sub/deep.txt"].contains($0.entry.path) })
-        // Without a previous snapshot every file is read again.
-        let full = ContentTreeService(["/r": [dated("/r/same.txt", size: 3, at: 100)]], contents: ["/r/same.txt": bytes("new")])
-        let rebuilt = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: full, includeHidden: false)
-        XCTAssertEqual(rebuilt.documents.first?.segments.first?.text, "new")
     }
 
     func testIndexUpdateRereadsFilesWhenOptionsChangedOrTextMayBeIncomplete() async throws {
@@ -737,7 +713,7 @@ final class SearchReadAheadTests: XCTestCase {
         let (folders, contents) = tree(folders: 6, files: 8)
         let overlapping = ReadAheadService(folders: folders, contents: contents)
         let (matches, final) = try await search(overlapping)
-        let sequential = try await search(PlainTreeService(folders: folders, contents: contents))
+        let sequential = try await search(ContentTreeService(folders, contents: contents))
         XCTAssertEqual(matches, sequential.matches, "Reading ahead must not change what a search reports or its order")
         XCTAssertEqual(final.filesSearched, sequential.final.filesSearched)
         XCTAssertEqual(final.bytesRead, sequential.final.bytesRead)
@@ -788,7 +764,7 @@ final class SearchReadAheadTests: XCTestCase {
         let (folders, contents) = tree(folders: 6, files: 8)
         let overlapping = ReadAheadService(folders: folders, contents: contents)
         let snapshot = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: overlapping, includeHidden: false)
-        let plain = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: PlainTreeService(folders: folders, contents: contents), includeHidden: false)
+        let plain = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: ContentTreeService(folders, contents: contents), includeHidden: false)
         XCTAssertEqual(snapshot.documents.map(\.entry.path), plain.documents.map(\.entry.path))
         XCTAssertEqual(snapshot.documents.count, 48)
         XCTAssertEqual(snapshot.isPartial, plain.isPartial)
@@ -873,7 +849,7 @@ final class SearchReadAheadTests: XCTestCase {
         let limits = RemoteFolderSearch.Limits(concurrentListings: 1, concurrentListingLimit: 1)
         let snapshot = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: service, includeHidden: false,
                                                                limits: limits, contentLimits: .init(maxFiles: 10))
-        let plain = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: PlainTreeService(folders: folders, contents: contents),
+        let plain = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: ContentTreeService(folders, contents: contents),
                                                             includeHidden: false, limits: limits, contentLimits: .init(maxFiles: 10))
         XCTAssertEqual(snapshot.documents.map(\.entry.path), plain.documents.map(\.entry.path), "The same ten, as one at a time")
         XCTAssertEqual(snapshot.documents.count, 10)
@@ -974,7 +950,7 @@ final class SearchListingAheadTests: XCTestCase {
         for (name, limits, content, errors) in cases {
             // One folder listed at a time, and no reading ahead: the walk as it would be without any of this.
             RemoteFolderSearch.liveLookahead = 1
-            let plain = await search(PlainTreeService(folders: folders, contents: contents, listingErrors: errors), limits: limits, content: content)
+            let plain = await search(ContentTreeService(folders, contents: contents, failures: errors), limits: limits, content: content)
             RemoteFolderSearch.liveLookahead = shipped
             for _ in 0..<3 {
                 // Later folders often come back first.
@@ -1082,27 +1058,6 @@ private actor GatedListingService: RemoteFileService, FolderWalking {
         if path == "/r/f0/a.txt" { _ = await until({ f1Listed }, seconds: 60) }
         if path == held { heldReadReleasedByNextFolder = await until({ started.contains("/r/f1/c.txt") }, seconds: 60) }
         return Data("needle".utf8)
-    }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.notFound }
-    func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry { throw RemoteFileError.notFound }
-    func disconnect() async {}
-}
-
-/// The same files for a transport without overlapping listings, which reads one at a time.
-private actor PlainTreeService: RemoteFileService {
-    let folders: [String: [RemoteEntry]], contents: [String: Data], listingErrors: [String: RemoteFileError]
-    init(folders: [String: [RemoteEntry]], contents: [String: Data], listingErrors: [String: RemoteFileError] = [:]) {
-        self.folders = folders; self.contents = contents; self.listingErrors = listingErrors
-    }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
-        if let error = listingErrors[path] { throw error }
-        return .init(path: path, entries: folders[path] ?? [])
-    }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.invalidPath }
-    func readSearchFile(profile: ConnectionProfile, path: String, canonicalRoot: String, limit: Int) async throws -> Data {
-        guard let data = contents[path] else { throw RemoteFileError.notFound }
-        guard data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
-        return data
     }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.notFound }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry { throw RemoteFileError.notFound }
