@@ -9,18 +9,6 @@ import UIKit
 /// focus. On iPad it once stopped at the folder's search field: the library's rows couldn't take
 /// focus, and the folder's rows were in the search field's group.
 @MainActor final class WorkspaceFocusTests: XCTestCase {
-    private func host<Content: View>(_ content: Content) throws -> (UIWindow, UIWindow?) {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: content)
-        window.makeKeyAndVisible()
-        return (window, previous)
-    }
-    private func views<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
-        ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { views(type, in: $0) }
-    }
-
     func testSheetSelectionsRevealOnlyTheOverlaidWorkspaceColumns() {
         let frames = WorkspaceColumnFrames()
         frames.library = CGRect(x: 0, y: 0, width: 300, height: 600)
@@ -44,10 +32,10 @@ import UIKit
         }
         .listStyle(.sidebar)
         .environment(\.workspaceNavigation, { _ in })
-        let (window, previous) = try host(library)
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        try await waitUntil("the library's rows") { views(UICollectionView.self, in: window).first.map { $0.visibleCells.count == 3 } ?? false }
-        let cells = try XCTUnwrap(views(UICollectionView.self, in: window).first).visibleCells
+        let window = try TestWindow.show(library)
+        defer { window.close() }
+        try await waitUntil("the library's rows") { window.views(UICollectionView.self).first.map { $0.visibleCells.count == 3 } ?? false }
+        let cells = try XCTUnwrap(window.views(UICollectionView.self).first).visibleCells
         XCTAssertTrue(cells.allSatisfy(\.canBecomeFocused), "Each library row can take keyboard focus")
     }
 
@@ -55,21 +43,21 @@ import UIKit
         let model = try AppModel(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
                                  fileService: SmallFolderService())
         let profile = ConnectionProfile(name: "Focus", host: "fixture.invalid", username: "focus", identityID: UUID(), startingDirectory: "/focus")
-        let (window, previous) = try host(NavigationStack { FolderView(model: model, profile: profile, requestedPath: "/focus") })
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try TestWindow.show(NavigationStack { FolderView(model: model, profile: profile, requestedPath: "/focus") })
+        defer { window.close() }
         var list: UICollectionView?
         try await waitUntil("the folder's rows and their focus group") {
-            list = views(UICollectionView.self, in: window).first { !$0.visibleCells.isEmpty }
+            list = window.views(UICollectionView.self).first { !$0.visibleCells.isEmpty }
             return list?.focusGroupIdentifier == "dev.iris.RemoteFiles.folder-rows"
         }
         let rows = try XCTUnwrap(list)
-        let field = try XCTUnwrap(views(UISearchTextField.self, in: window).first, "The folder has a search field")
+        let field = try XCTUnwrap(window.views(UISearchTextField.self).first, "The folder has a search field")
         XCTAssertNotEqual(field.focusGroupIdentifier, rows.focusGroupIdentifier, "The rows are not the search field's results group")
         XCTAssertTrue(rows.visibleCells.allSatisfy(\.canBecomeFocused), "Each folder row can take keyboard focus")
     }
 }
 
-private actor SmallFolderService: RemoteFileService {
+private actor SmallFolderService: FakeFileService {
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         .init(path: path, entries: (1...20).map { RemoteEntry(name: "Note \($0).md", path: path + "/Note \($0).md", kind: .file, size: 1) })
     }
@@ -80,6 +68,5 @@ private actor SmallFolderService: RemoteFileService {
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unavailable("Not used")
     }
-    func disconnect() async {}
 }
 #endif

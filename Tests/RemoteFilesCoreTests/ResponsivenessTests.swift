@@ -6,7 +6,7 @@ import RemoteFilesCore
 @testable import RemoteFilesUI
 
 /// Answers listings at once, or holds one folder until released, and records what it was asked.
-private actor CountingFolderService: RemoteFileService {
+private actor CountingFolderService: FakeFileService {
     private(set) var listed: [String] = []
     private(set) var cancelled: [String] = []
     private var held: String?
@@ -37,7 +37,6 @@ private actor CountingFolderService: RemoteFileService {
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unavailable("Not used")
     }
-    func disconnect() async {}
 }
 
 @MainActor private final class SourceFixtureState: ObservableObject {
@@ -98,12 +97,9 @@ private struct SourceFixture: View {
                 .environment(\.scenePhase, phase)
                 .environment(\.colorScheme, dark ? .dark : .light)
         }
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let host = UIHostingController(rootView: content(.active, dark: false))
-        window.rootViewController = host; window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try TestWindow.show(host)
+        defer { window.close() }
         try await waitUntil { position.sourceHighlights == 1 }
         for phase in [ScenePhase.inactive, .active] {
             host.rootView = content(phase, dark: false)
@@ -118,18 +114,9 @@ private struct SourceFixture: View {
 
     func testSourceViewBuildsItsTextOncePerRealChange() async throws {
         let state = SourceFixtureState(text: String(repeating: "A line of source\n", count: 4_000))
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: SourceFixture(state: state))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        func sourceView() -> SourceTextView? {
-            func find(_ view: UIView) -> SourceTextView? {
-                (view as? SourceTextView) ?? view.subviews.lazy.compactMap(find).first
-            }
-            return find(window)
-        }
+        let window = try TestWindow.show(SourceFixture(state: state))
+        defer { window.close() }
+        func sourceView() -> SourceTextView? { window.views(SourceTextView.self).first }
         func builds() -> Int { (sourceView()?.delegate as? BoundedSourceTextView.Coordinator)?.contentBuilds ?? 0 }
         try await waitUntil { builds() > 0 }
         let settled = builds()
@@ -149,19 +136,11 @@ private struct SourceFixture: View {
     func testScrollingARenderedDocumentDoesNotBuildItsContentAgain() async throws {
         let text = (1...300).map { "## Section \($0)\n\nParagraph \($0) of a long report, with a [link](other.md) and enough words to wrap.\n" }.joined(separator: "\n")
         let position = DocumentReadingPosition()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: DocumentContentView(
+        let window = try TestWindow.show(DocumentContentView(
             text: text, markdown: true, source: false, readingPosition: position, openDocumentLink: { _ in }))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         func scrollView() -> UIScrollView? {
-            func find(_ view: UIView) -> UIScrollView? {
-                if let scroll = view as? UIScrollView, scroll.contentSize.height > scroll.bounds.height * 3 { return scroll }
-                return view.subviews.lazy.compactMap(find).first
-            }
-            return find(window)
+            window.views(UIScrollView.self).first { $0.contentSize.height > $0.bounds.height * 3 }
         }
         try await waitUntil { scrollView() != nil }
         let scroll = try XCTUnwrap(scrollView())
@@ -333,12 +312,8 @@ private struct SourceFixture: View {
         defer { try? FileManager.default.removeItem(at: directory) }
         model.metadata.connections = [profile]
         let entry = RemoteEntry(name: "report.md", path: "/p/report.md", kind: .file)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: NavigationStack { ReaderView(model: model, profile: profile, entry: entry) })
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try TestWindow.show(NavigationStack { ReaderView(model: model, profile: profile, entry: entry) })
+        defer { window.close() }
         try await waitUntil { await service.readsWaiting == 1 }
         model.handle(HostTrustError.invalidStore, profile: profile)
         await service.releaseReads()

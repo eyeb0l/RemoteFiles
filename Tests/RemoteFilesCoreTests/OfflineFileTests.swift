@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import RemoteFilesCore
 
-private actor OfflineTransport: RemoteFileService {
+private actor OfflineTransport: FakeFileService {
     var bytes: Data
     let canonicalName: String?
     var blocked: CheckedContinuation<Void, Never>?
@@ -15,9 +15,6 @@ private actor OfflineTransport: RemoteFileService {
     }
     func release() { blocked?.resume(); blocked = nil }
     func waiting() -> Bool { blocked != nil }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
     func disconnect() { release() }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         requests.append((allowedRoot, limit))

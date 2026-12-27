@@ -30,17 +30,12 @@ private struct RecordingRenderer: TextRenderer {
 
     private func layout(_ view: some View, width: CGFloat, size: DynamicTypeSize) async throws -> TextLayoutRecord {
         let record = TextLayoutRecord()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: width + 40, height: 800)
-        window.rootViewController = UIHostingController(rootView: view
+        let window = try TestWindow.show(view
             .textRenderer(RecordingRenderer(record: record))
             .environment(\.dynamicTypeSize, size)
             .frame(width: width)
-            .fixedSize(horizontal: false, vertical: true))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+            .fixedSize(horizontal: false, vertical: true), width: width + 40, height: 800)
+        defer { window.close() }
         try await waitUntil("Text was never drawn") { !record.lines.isEmpty }
         return record
     }

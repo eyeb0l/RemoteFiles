@@ -28,18 +28,11 @@ final class FolderRowSectionTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = try AppModel(directory: directory, fileService: service)
         let profile = ConnectionProfile(name: "Rows", host: "fixture.invalid", username: "rows", identityID: UUID(), startingDirectory: "/rows")
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: NavigationStack {
+        let window = try TestWindow.show(NavigationStack {
             FolderView(model: model, profile: profile, requestedPath: "/rows")
         })
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
 
-        func find(_ view: UIView) -> UICollectionView? {
-            (view as? UICollectionView) ?? view.subviews.lazy.compactMap(find).first
-        }
         func total(_ list: UICollectionView) -> Int { (0..<list.numberOfSections).reduce(0) { $0 + list.numberOfItems(inSection: $1) } }
         /// The first row whose top is in view, by its position among all rows, and its distance from the
         /// top. Only rows below the viewport change here, so the same position is the same row.
@@ -68,7 +61,7 @@ final class FolderRowSectionTests: XCTestCase {
         }
 
         var list: UICollectionView?
-        try await waitUntil("rows") { list = find(window); return list.map { total($0) == 1_000 && !$0.visibleCells.isEmpty } ?? false }
+        try await waitUntil("rows") { list = window.views(UICollectionView.self).first; return list.map { total($0) == 1_000 && !$0.visibleCells.isEmpty } ?? false }
         let rows = try XCTUnwrap(list)
         XCTAssertGreaterThan(rows.numberOfSections, 1, "A thousand rows are split into sections")
         rows.setContentOffset(CGPoint(x: 0, y: (rows.contentSize.height - rows.bounds.height) / 2), animated: false)
@@ -77,7 +70,7 @@ final class FolderRowSectionTests: XCTestCase {
 
         try XCTUnwrap(rows.refreshControl).sendActions(for: .valueChanged)
         // Find the list again, so a list rebuilt by the refresh is measured rather than waited on.
-        try await waitUntil("refreshed rows") { list = find(window); return list.map { total($0) == 1_001 } ?? false }
+        try await waitUntil("refreshed rows") { list = window.views(UICollectionView.self).first; return list.map { total($0) == 1_001 } ?? false }
         let after = try await settledTop(try XCTUnwrap(list))
         XCTAssertEqual(after.row, before.row, "The same row stays at the top")
         XCTAssertEqual(after.y, before.y, accuracy: 1, "at the same height")
@@ -85,7 +78,7 @@ final class FolderRowSectionTests: XCTestCase {
 }
 
 /// Lists a folder of `count` files, and one more, sorted last, each time after the first.
-private actor GrowingFolderService: RemoteFileService {
+private actor GrowingFolderService: FakeFileService {
     private let count: Int
     private var listings = 0
     init(count: Int) { self.count = count }
@@ -101,6 +94,5 @@ private actor GrowingFolderService: RemoteFileService {
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unavailable("Not used")
     }
-    func disconnect() async {}
 }
 #endif

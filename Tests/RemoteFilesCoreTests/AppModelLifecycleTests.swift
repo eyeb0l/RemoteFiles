@@ -78,7 +78,7 @@ private actor DisconnectKeyInstaller: PublicKeyInstalling {
     func cancelAll() { cancellations += 1 }
 }
 
-private actor MediaConnectionService: RemoteFileService {
+private actor MediaConnectionService: FakeFileService {
     private var failure: Error?
     private var held: CheckedContinuation<Void, Never>?
     private var holdNext = false
@@ -100,9 +100,6 @@ private actor MediaConnectionService: RemoteFileService {
         try Data("cached media".utf8).write(to: destination)
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: 12)
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func disconnect() async { }
 }
 
 /// One window's transport. A download whose path is held waits until it is released or its task is

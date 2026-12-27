@@ -5,7 +5,7 @@ import CoreText
 @testable import RemoteFilesCore
 
 /// A transport that can't list several folders at once, so it also stands for one without read-ahead.
-private actor ContentTreeService: RemoteFileService {
+private actor ContentTreeService: FakeFileService {
     let folders: [String: [RemoteEntry]]
     let contents: [String: Data]
     let failures: [String: RemoteFileError]
@@ -49,8 +49,6 @@ private actor ContentTreeService: RemoteFileService {
     func readDocumentFile(profile: ConnectionProfile, path: String, allowedRoot: String, limit: Int) async throws -> Data {
         try await readSearchFile(profile: profile, path: path, canonicalRoot: allowedRoot, limit: limit)
     }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
 final class FileContentSearchTests: XCTestCase {
@@ -637,7 +635,7 @@ final class FileContentSearchTests: XCTestCase {
 }
 
 /// A transport that can overlap its reads, as `SFTPRemoteFileService` does.
-private actor ReadAheadService: RemoteFileService, FolderWalking {
+private actor ReadAheadService: FakeFileService, FolderWalking {
     let folders: [String: [RemoteEntry]]
     let contents: [String: Data]
     let readDelay: Duration
@@ -678,7 +676,6 @@ private actor ReadAheadService: RemoteFileService, FolderWalking {
     }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.notFound }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry { throw RemoteFileError.notFound }
-    func disconnect() async {}
 }
 
 final class SearchReadAheadTests: XCTestCase {
@@ -1025,7 +1022,7 @@ final class SearchListingAheadTests: XCTestCase {
 /// `/r` holds `f0` and `f1`, which holds `c.txt`. `f1` is listed only once the read of `listedOnceStarted` in `f0` has
 /// started; `a.txt`'s read returns only once `f1` is listed; `held`'s read waits for `c.txt`'s to start, or gives up
 /// after a minute, longer than the search's own 30-second deadline, so a loaded runner can't fail a correct walk.
-private actor GatedListingService: RemoteFileService, FolderWalking {
+private actor GatedListingService: FakeFileService, FolderWalking {
     private(set) var reads: [String] = []
     private(set) var heldReadReleasedByNextFolder = false
     private var started: Set<String> = [], f1Listed = false
@@ -1061,5 +1058,4 @@ private actor GatedListingService: RemoteFileService, FolderWalking {
     }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.notFound }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry { throw RemoteFileError.notFound }
-    func disconnect() async {}
 }

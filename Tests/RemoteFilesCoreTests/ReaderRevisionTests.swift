@@ -6,20 +6,16 @@ import RemoteFilesCore
 @testable import RemoteFilesUI
 @testable import Textual
 
-private actor RevisionFileService: RemoteFileService {
+private actor RevisionFileService: FakeFileService {
     var bytes: Data
     init(_ text: String) { bytes = Data(text.utf8) }
     func replace(_ text: String) { bytes = Data(text.utf8) }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { bytes }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
 @MainActor final class ReaderRevisionTests: XCTestCase {
-    private func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
     private func viewport(_ window: UIWindow, source: Bool) -> UIScrollView? {
-        descendants(window).compactMap { $0 as? UIScrollView }.first {
+        window.views(UIScrollView.self).first {
             $0.window === window && !$0.isHidden && $0.bounds.height > 200 &&
             $0.contentSize.height > $0.bounds.height * 2 &&
                 (source ? ($0 as? SourceTextView).map { $0.pendingOffset == nil } == true : !($0 is UITextView))
@@ -27,17 +23,17 @@ private actor RevisionFileService: RemoteFileService {
     }
     private func containsDocument(_ window: UIWindow, source: Bool, marker: String) -> Bool {
         if source {
-            return descendants(window).compactMap { $0 as? SourceTextView }.contains {
+            return window.views(SourceTextView.self).contains {
                 $0.window === window && $0.text.contains(marker)
             }
         }
-        return descendants(window).compactMap { $0 as? UITextInteractionView }.contains {
+        return window.views(UITextInteractionView.self).contains {
             guard $0.window === window, $0.model.hasText else { return false }
             return $0.model.text(in: TextRange(start: $0.model.startPosition, end: $0.model.endPosition)).contains(marker)
         }
     }
     private func viewportState(_ window: UIWindow) -> String {
-        descendants(window).compactMap { $0 as? UIScrollView }.map {
+        window.views(UIScrollView.self).map {
             "\(type(of: $0)) attached=\($0.window === window) hidden=\($0.isHidden) bounds=\($0.bounds) content=\($0.contentSize) inset=\($0.adjustedContentInset) offset=\($0.contentOffset) pending=\(String(describing: ($0 as? SourceTextView)?.pendingOffset))"
         }.joined(separator: "; ")
     }
@@ -51,12 +47,8 @@ private actor RevisionFileService: RemoteFileService {
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "fixture", identityID: UUID(), startingDirectory: "/")
         model.metadata.connections = [profile]
         let entry = RemoteEntry(name: source ? "source.txt" : "report.md", path: source ? "/source.txt" : "/report.md", kind: .file)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: NavigationStack { ReaderView(model: model, profile: profile, entry: entry) })
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try TestWindow.show(NavigationStack { ReaderView(model: model, profile: profile, entry: entry) })
+        defer { window.close() }
         let originalMarker = source ? "Line 699 of original source" : "Original section 69"
         let changedMarker = originalMarker.replacingOccurrences(of: "original", with: "updated").replacingOccurrences(of: "Original", with: "Updated")
         try await waitUntil("initial document in viewport: \(self.viewportState(window))") {
@@ -91,7 +83,7 @@ private actor RevisionFileService: RemoteFileService {
         try await waitUntil("replacement viewport at top: \(self.viewportState(window))") { abs(second.contentOffset.y + second.adjustedContentInset.top) < 2 }
         if source { XCTAssertEqual((second as? UITextView)?.attributedText.string, changed) }
         else { XCTAssertTrue(containsDocument(window, source: false, marker: changedMarker)) }
-        window.isHidden = true; window.rootViewController = nil
+        window.close()
         let revision = SavedReadingPosition.revision(for: changed)
         let deadline = ContinuousClock.now + .seconds(5)
         var saved: SavedReadingPosition?

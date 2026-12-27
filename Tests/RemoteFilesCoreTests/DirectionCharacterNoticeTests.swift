@@ -47,13 +47,9 @@ final class DirectionCharacterNoticeTests: XCTestCase {
     }
 
     private func show(_ text: String) throws -> NoticeProbe {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let probe = NoticeProbe()
-        window.rootViewController = UIHostingController(rootView: NoticeFixture(text: text, probe: probe))
-        window.makeKeyAndVisible()
-        addTeardownBlock { @MainActor in window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try TestWindow.show(NoticeFixture(text: text, probe: probe))
+        addTeardownBlock { @MainActor in window.close() }
         return probe
     }
 }

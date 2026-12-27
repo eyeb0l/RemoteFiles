@@ -54,20 +54,20 @@ private struct ReadingPositionFixture: View {
         let file = directory.appendingPathComponent("positions.json"), id = UUID()
         let first = ReadingFixtureState(); first.width = 360
         await first.position.prepare(text: first.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
-        let window = try host(first)
-        defer { window.isHidden = true; window.rootViewController = nil }
+        let window = try TestWindow.show(ReadingPositionFixture(state: first))
+        defer { window.close() }
         try await scroll(window, to: CGPoint(x: 0, y: 980), saved: { first.position.rendered })
         let anchor = try XCTUnwrap(first.position.overflowGeometry.snapshot)
         XCTAssertEqual(anchor.kind, "prose")
         await first.position.flush()
-        window.isHidden = true; window.rootViewController = nil
+        window.close()
         let next = ReadingFixtureState(); next.width = 240; next.typeSize = .xxxLarge
         await next.position.prepare(text: next.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
-        let nextWindow = try host(next)
-        defer { nextWindow.isHidden = true; nextWindow.rootViewController = nil }
+        let nextWindow = try TestWindow.show(ReadingPositionFixture(state: next))
+        defer { nextWindow.close() }
         try await waitUntil(self.describeScrollViews(nextWindow)) {
             guard let scroll = self.scrollView(nextWindow) else { return false }
-            let overlays = self.views(scroll).compactMap { $0 as? UITextInteractionView }
+            let overlays = scroll.views(UITextInteractionView.self)
             guard overlays.indices.contains(anchor.ordinal) else { return false }
             let overlay = overlays[anchor.ordinal]
             guard let position = overlay.model.position(from: overlay.model.startPosition, offset: anchor.character) else { return false }
@@ -81,7 +81,7 @@ private struct ReadingPositionFixture: View {
         next.width = 320; next.typeSize = .large
         try await waitUntil(self.describeScrollViews(nextWindow)) {
             guard let scroll = self.scrollView(nextWindow) else { return false }
-            let overlays = self.views(scroll).compactMap { $0 as? UITextInteractionView }
+            let overlays = scroll.views(UITextInteractionView.self)
             guard overlays.indices.contains(liveAnchor.ordinal) else { return false }
             let overlay = overlays[liveAnchor.ordinal]
             guard let position = overlay.model.position(from: overlay.model.startPosition, offset: liveAnchor.character) else { return false }
@@ -97,16 +97,16 @@ private struct ReadingPositionFixture: View {
         let file = directory.appendingPathComponent("positions.json"), id = UUID()
         let first = ReadingFixtureState(); first.width = 360; first.source = true
         await first.position.prepare(text: first.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
-        let window = try host(first)
-        defer { window.isHidden = true; window.rootViewController = nil }
+        let window = try TestWindow.show(ReadingPositionFixture(state: first))
+        defer { window.close() }
         try await scroll(window, to: CGPoint(x: 0, y: 980), saved: { first.position.source })
         let anchor = try XCTUnwrap(first.position.sourceAnchor)
         await first.position.flush()
-        window.isHidden = true; window.rootViewController = nil
+        window.close()
         let next = ReadingFixtureState(); next.width = 240; next.source = true; next.typeSize = .xxxLarge
         await next.position.prepare(text: next.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
-        let nextWindow = try host(next)
-        defer { nextWindow.isHidden = true; nextWindow.rootViewController = nil }
+        let nextWindow = try TestWindow.show(ReadingPositionFixture(state: next))
+        defer { nextWindow.close() }
         try await waitUntil(self.describeScrollViews(nextWindow)) {
             guard let view = self.scrollView(nextWindow) as? SourceTextView, !view.restoreAnchor,
                   let position = view.position(from: view.beginningOfDocument, offset: anchor.character) else { return false }
@@ -124,8 +124,8 @@ private struct ReadingPositionFixture: View {
 
     func testNonTouchSourceScrollIsSavedAndRestoredAcrossModeSwitch() async throws {
         let state = ReadingFixtureState(); state.source = true
-        let window = try host(state)
-        defer { window.isHidden = true; window.rootViewController = nil }
+        let window = try TestWindow.show(ReadingPositionFixture(state: state))
+        defer { window.close() }
         try await waitUntil { self.scrollView(window) is SourceTextView }
         let view = try XCTUnwrap(scrollView(window) as? SourceTextView)
         try await waitUntil { view.pendingOffset == nil && !view.restoreAnchor }
@@ -144,8 +144,8 @@ private struct ReadingPositionFixture: View {
     /// content-minus-bounds. Returning to source must not tuck the last lines back under it.
     func testSourceScrolledToTheEndRestoresClearOfTheHomeIndicator() async throws {
         let state = ReadingFixtureState(); state.source = true
-        let window = try host(state)
-        defer { window.isHidden = true; window.rootViewController = nil }
+        let window = try TestWindow.show(ReadingPositionFixture(state: state))
+        defer { window.close() }
         try await waitUntil { self.scrollView(window) is SourceTextView }
         let view = try XCTUnwrap(scrollView(window) as? SourceTextView)
         try await waitUntil { view.pendingOffset == nil && !view.restoreAnchor }
@@ -172,8 +172,8 @@ private struct ReadingPositionFixture: View {
         let first = ReadingFixtureState()
         first.source = true; first.wrapLines = false; first.width = 240; first.typeSize = .xxxLarge; first.text = text
         await first.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
-        let window = try host(first)
-        defer { window.isHidden = true; window.rootViewController = nil }
+        let window = try TestWindow.show(ReadingPositionFixture(state: first))
+        defer { window.close() }
         try await waitUntil { self.scrollView(window) is SourceTextView }
         let native = try XCTUnwrap(scrollView(window) as? SourceTextView)
         let oldX = native.contentSize.width - native.bounds.width
@@ -181,12 +181,12 @@ private struct ReadingPositionFixture: View {
         try await scroll(window, to: CGPoint(x: oldX, y: 600), saved: { first.position.source })
         XCTAssertNotNil(first.position.sourceAnchor)
         await first.position.flush()
-        window.isHidden = true; window.rootViewController = nil
+        window.close()
         let next = ReadingFixtureState()
         next.source = true; next.wrapLines = false; next.width = 360; next.typeSize = .small; next.text = text
         await next.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
-        let nextWindow = try host(next)
-        defer { nextWindow.isHidden = true; nextWindow.rootViewController = nil }
+        let nextWindow = try TestWindow.show(ReadingPositionFixture(state: next))
+        defer { nextWindow.close() }
         try await waitUntil {
             guard let view = self.scrollView(nextWindow) as? SourceTextView else { return false }
             return view.pendingOffset == nil && !view.restoreAnchor
@@ -202,8 +202,8 @@ private struct ReadingPositionFixture: View {
     func testMemoryWarningAndInactivityReleaseAttributedKeysButRetainAnchor() async throws {
         let state = ReadingFixtureState()
         state.text = String(repeating: "A readable paragraph without asynchronous code highlighting.\n\n", count: 80)
-        let window = try host(state)
-        defer { window.isHidden = true; window.rootViewController = nil }
+        let window = try TestWindow.show(ReadingPositionFixture(state: state))
+        defer { window.close() }
         try await waitUntil(self.describeScrollViews(window)) { self.scrollView(window) != nil }
         let cache = state.position.overflowGeometry
         // This test exercises cleanup, not asynchronous overflow measurement.
@@ -252,9 +252,8 @@ private struct ReadingPositionFixture: View {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("reading-positions-v1.json").path))
     }
 
-    private func views(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(views) }
     private func scrollView(_ window: UIWindow) -> UIScrollView? {
-        views(window).compactMap { $0 as? UIScrollView }.filter {
+        window.views(UIScrollView.self).filter {
             // Select the active viewport, never a UITextView used for source selection.
             $0.isScrollEnabled && $0.window === window &&
             !$0.isHidden && $0.alpha > 0.01 && $0.bounds.height > 200 &&
@@ -263,18 +262,11 @@ private struct ReadingPositionFixture: View {
         }.max { $0.bounds.height < $1.bounds.height }
     }
     private func describeScrollViews(_ window: UIWindow) -> String {
-        views(window).compactMap { $0 as? UIScrollView }.map {
+        window.views(UIScrollView.self).map {
             "\(type(of: $0)) enabled=\($0.isScrollEnabled) hidden=\($0.isHidden) " +
             "bounds=\($0.bounds) content=\($0.contentSize) offset=\($0.contentOffset) " +
             "label=\($0.accessibilityLabel ?? "nil")"
         }.joined(separator: "\n")
-    }
-    private func host(_ state: ReadingFixtureState) throws -> UIWindow {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: ReadingPositionFixture(state: state))
-        window.makeKeyAndVisible()
-        return window
     }
     private func offset(_ scroll: UIScrollView) -> CGPoint {
         .init(x: scroll.contentOffset.x + scroll.adjustedContentInset.left,
@@ -308,17 +300,16 @@ private struct ReadingPositionFixture: View {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("positions.json"), id = UUID()
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
         let first = ReadingFixtureState()
         await first.position.prepare(text: first.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
-        let firstWindow = try host(first)
-        defer { firstWindow.isHidden = true; firstWindow.rootViewController = nil; previousWindow?.makeKey() }
+        let firstWindow = try TestWindow.show(ReadingPositionFixture(state: first))
+        defer { firstWindow.close() }
         let rendered = CGPoint(x: 0, y: 980), source = CGPoint(x: 0, y: 420)
         try await scroll(firstWindow, to: rendered, saved: { first.position.rendered })
         try await switchMode(first, toSource: true, in: firstWindow)
         try await scroll(firstWindow, to: source, saved: { first.position.source })
         await first.position.flush()
-        firstWindow.isHidden = true; firstWindow.rootViewController = nil
+        firstWindow.close()
         // A fresh route, position object, store and native viewport imitate a later launch.
         let recreated = ReadingFixtureState()
         let recreatedStore = ReadingPositionStore(fileURL: file)
@@ -328,11 +319,8 @@ private struct ReadingPositionFixture: View {
         await recreated.position.prepare(text: recreated.text, store: recreatedStore, connectionID: id, path: "/guide.md")
         XCTAssertEqual(recreated.position.rendered.y, rendered.y, accuracy: 2, "The cold reader must mount with the restored coordinate")
         XCTAssertEqual(recreated.position.source.y, source.y, accuracy: 2)
-        let secondWindow = try host(recreated)
-        defer {
-            firstWindow.isHidden = true; firstWindow.rootViewController = nil
-            secondWindow.isHidden = true; secondWindow.rootViewController = nil; previousWindow?.makeKey()
-        }
+        let secondWindow = try TestWindow.show(ReadingPositionFixture(state: recreated))
+        defer { secondWindow.close() }
         try await waitUntil("Cold restore expected=\(rendered), saved=\(recreated.position.rendered)\n" + self.describeScrollViews(secondWindow)) {
             guard let scroll = self.scrollView(secondWindow) else { return false }
             return abs(self.offset(scroll).y - rendered.y) < 2
@@ -349,12 +337,11 @@ private struct ReadingPositionFixture: View {
         let file = directory.appendingPathComponent("positions.json"), id = UUID()
         let text = (0..<120).map { "row \($0) " + String(repeating: "1234567890 ", count: 25) }.joined(separator: "\r\n")
         XCTAssertFalse(SourceLayout.needsBoundedLayout(text), "This must exercise ordinary short unwrapped source")
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
         let first = ReadingFixtureState()
         first.text = text; first.source = true; first.wrapLines = false
         await first.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
-        let firstWindow = try host(first)
-        defer { firstWindow.isHidden = true; firstWindow.rootViewController = nil; previousWindow?.makeKey() }
+        let firstWindow = try TestWindow.show(ReadingPositionFixture(state: first))
+        defer { firstWindow.close() }
         let expected = CGPoint(x: 900, y: 600)
         try await waitUntil(self.describeScrollViews(firstWindow)) {
             guard let scroll = self.scrollView(firstWindow) else { return false }
@@ -363,14 +350,14 @@ private struct ReadingPositionFixture: View {
         try await scroll(firstWindow, to: expected, saved: { first.position.source })
         XCTAssertEqual(first.position.source.x, expected.x, accuracy: 2)
         await first.position.flush()
-        firstWindow.isHidden = true; firstWindow.rootViewController = nil
+        firstWindow.close()
         let recreated = ReadingFixtureState()
         recreated.text = text; recreated.source = true; recreated.wrapLines = false
         await recreated.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
         XCTAssertEqual(recreated.position.source.x, expected.x, accuracy: 2)
         XCTAssertEqual(recreated.position.source.y, expected.y, accuracy: 2)
-        let secondWindow = try host(recreated)
-        defer { secondWindow.isHidden = true; secondWindow.rootViewController = nil; previousWindow?.makeKey() }
+        let secondWindow = try TestWindow.show(ReadingPositionFixture(state: recreated))
+        defer { secondWindow.close() }
         try await assertRestored(secondWindow, to: expected)
         XCTAssertEqual(recreated.position.source.x, expected.x, accuracy: 2)
         XCTAssertEqual(recreated.position.source.y, expected.y, accuracy: 2)
@@ -379,9 +366,8 @@ private struct ReadingPositionFixture: View {
 
     func testRenderedReaderPreservesActualScrollAcrossPushBackAndContentRemount() async throws {
         let state = ReadingFixtureState()
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(ReadingPositionFixture(state: state))
+        defer { window.close() }
         let expected = CGPoint(x: 0, y: 1_100)
         try await scroll(window, to: expected, saved: { state.position.rendered })
         state.path = [1]
@@ -397,7 +383,7 @@ private struct ReadingPositionFixture: View {
     }
 
     private func textInteractionOverlay(_ window: UIWindow) -> UITextInteractionView? {
-        views(window).compactMap { $0 as? UITextInteractionView }.first {
+        window.views(UITextInteractionView.self).first {
             $0.window === window && !$0.isHidden && $0.bounds.width > 100 && $0.bounds.height > 50
         }
     }
@@ -428,9 +414,8 @@ private struct ReadingPositionFixture: View {
     func testShortRenderedDocumentHandsCurrentLinkLayoutToNativeOverlay() async throws {
         let state = ReadingFixtureState()
         state.text = DemoRemoteFileService.linkedNotes
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(ReadingPositionFixture(state: state))
+        defer { window.close() }
         try await assertParentLinkHitMap(window)
         state.path = [1]
         try await Task.sleep(for: .milliseconds(350))
@@ -446,9 +431,8 @@ private struct ReadingPositionFixture: View {
         let state = ReadingFixtureState()
         state.text = DemoRemoteFileService.linkedNotes
         state.paragraphGap = 0
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(ReadingPositionFixture(state: state))
+        defer { window.close() }
         try await assertParentLinkHitMap(window)
         let overlay = try XCTUnwrap(textInteractionOverlay(window))
         let reference = "../Navigation%20guide.md"
@@ -469,9 +453,8 @@ private struct ReadingPositionFixture: View {
 
     func testSourceAndRenderedModesKeepIndependentActualScrollPositions() async throws {
         let state = ReadingFixtureState()
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(ReadingPositionFixture(state: state))
+        defer { window.close() }
         let rendered = CGPoint(x: 0, y: 900)
         let source = CGPoint(x: 0, y: 400)
         try await scroll(window, to: rendered, saved: { state.position.rendered })

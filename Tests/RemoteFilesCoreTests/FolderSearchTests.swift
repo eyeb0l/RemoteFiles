@@ -4,7 +4,7 @@ import Foundation
 
 /// Folders from a dictionary; records listings and how many overlap, and can slow any folder or
 /// fail it always or only the first time.
-actor TreeService: RemoteFileService {
+actor TreeService: FakeFileService {
     private let folders: [String: [RemoteEntry]]
     private let failures: [String: RemoteFileError]
     private var failOnce: [String: RemoteFileError]
@@ -30,9 +30,6 @@ actor TreeService: RemoteFileService {
         guard let entries = folders[path] else { throw RemoteFileError.notFound }
         return DirectorySnapshot(path: path, entries: entries)
     }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }
 
 /// Holds a folder's listing until the test lets it through.
@@ -346,7 +343,7 @@ final class FolderSearchTests: XCTestCase {
     }
 }
 
-private actor WalkingService: RemoteFileService, FolderWalking {
+private actor WalkingService: FakeFileService, FolderWalking {
     private let listingTakes: Duration
     private(set) var resolutions = 0
     init(listingTakes: Duration) { self.listingTakes = listingTakes }
@@ -363,5 +360,4 @@ private actor WalkingService: RemoteFileService, FolderWalking {
     }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { Data() }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { .init(name: "t", path: path, kind: .file) }
-    func disconnect() async {}
 }

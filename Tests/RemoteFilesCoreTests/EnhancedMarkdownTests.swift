@@ -93,13 +93,11 @@ import WebKit
 @testable import RemoteFilesUI
 
 @MainActor final class EnhancedMarkdownDisplayTests: XCTestCase {
-    private var window: UIWindow?
-    private weak var previous: UIWindow?
+    private var window: TestWindow?
     private var probe: MarkdownLoadProbe?
 
     override func tearDown() {
-        window?.isHidden = true; window?.rootViewController = nil; window = nil
-        previous?.makeKey(); probe = nil
+        window?.close(); window = nil; probe = nil
         super.tearDown()
     }
     private func renderer() async throws -> WKWebView {
@@ -111,11 +109,8 @@ import WebKit
         config.userContentController.add(probe, name: "attack")
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: config)
         view.navigationDelegate = probe
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene); self.window = window
-        let controller = UIViewController(); controller.view = view; window.rootViewController = controller
-        window.makeKeyAndVisible()
+        let controller = UIViewController(); controller.view = view
+        window = try TestWindow.show(controller)
         view.loadHTMLString(EnhancedMarkdownWebView.html, baseURL: nil)
         try await waitUntil("The offline renderer must initialize") { probe.finished }
         return view
@@ -181,9 +176,6 @@ import WebKit
     func testThemeChangeReplacesOnlyTheDiagramAndClosingFindClearsSelection() async throws {
         let rules = try await SVGResourceBlocker.rules()
         let scripts = try EnhancedMarkdownPolicy.rendererScripts()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene); self.window = window
         let source = "Find needle here.\n\n![Sample](fixture.png)\n\n```mermaid\ngraph TD\nA --> B\n```"
         let navigation = ReaderNavigationState(), position = DocumentReadingPosition()
         await navigation.prepare(text: source, markdown: true)
@@ -196,13 +188,9 @@ import WebKit
                 .environment(\.colorScheme, scheme)
         }
         let controller = UIHostingController(rootView: content(.light))
-        window.rootViewController = controller; window.makeKeyAndVisible()
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
+        let window = try TestWindow.show(controller); self.window = window
         try await waitUntil { loads == 1 }
-        let view = try XCTUnwrap(web(window))
+        let view = try XCTUnwrap(window.views(WKWebView.self).first)
         _ = try await inspect("""
             window.firstDiagram = document.querySelector('.rf-diagram svg');
             window.firstImage = document.querySelector('.rf-image');
@@ -367,24 +355,16 @@ import WebKit
         let resolver = MarkdownImageResolver(file: file)
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "test", identityID: UUID())
         let location = RemoteDocumentLocation(profile: profile, path: "/docs/index.md")
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene); self.window = window
         var loaded = false, links: [URL] = [], external: [URL] = [], openedImages: [String] = []
-        window.rootViewController = UIHostingController(rootView: EnhancedMarkdownWebView(text: source,
+        let window = try TestWindow.show(EnhancedMarkdownWebView(text: source,
             scripts: scripts, rules: rules, readingPosition: DocumentReadingPosition(), navigation: nil,
             location: location, resolver: resolver, active: true,
             onFinish: { loaded = true }, onFailure: { XCTFail($0) },
             openExternalLink: { external.append($0) }, openDocumentLink: { links.append($0) },
             openImage: { reference, _ in openedImages.append(reference) }))
-        window.makeKeyAndVisible()
-        let deadline = ContinuousClock.now + .seconds(20)
+        self.window = window
         try await waitUntil { loaded }
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
-        let view = try XCTUnwrap(web(window))
+        let view = try XCTUnwrap(window.views(WKWebView.self).first)
         XCTAssertFalse(view.allowsLinkPreview, "A long press must not offer a preview that loads a link's destination")
         let expectedIDs = try DocumentTextIndex(text: source, markdown: true).headings.map(\.id).joined(separator: ",")
         try await assertScript("Array.from(document.querySelectorAll('h1')).map(e=>e.id).join(',')", in: view, equals: expectedIDs)
@@ -438,23 +418,16 @@ import WebKit
         XCTAssertEqual(full.count, lean.count + 1)
         XCTAssertLessThan(lean.reduce(0) { $0 + $1.utf8.count }, 1_000_000, "Mermaid alone is 5.5 MB")
         let rules = try await SVGResourceBlocker.rules()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene); self.window = window
         let source = "# Math\n\nInline $x^2$ and <kbd>K</kbd>.\n\n```swift\nlet mathOnly = true\n```"
         var loaded = false
-        window.rootViewController = UIHostingController(rootView: EnhancedMarkdownWebView(text: source,
+        let window = try TestWindow.show(EnhancedMarkdownWebView(text: source,
             scripts: lean, rules: rules, readingPosition: DocumentReadingPosition(), navigation: nil,
             location: nil, resolver: nil, active: true,
             onFinish: { loaded = true }, onFailure: { XCTFail($0) },
             openExternalLink: { _ in }, openDocumentLink: { _ in }, openImage: { _, _ in }))
-        window.makeKeyAndVisible()
+        self.window = window
         try await waitUntil("the document to load") { loaded }
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
-        let view = try XCTUnwrap(web(window))
+        let view = try XCTUnwrap(window.views(WKWebView.self).first)
         try await assertScript("typeof mermaid", in: view, equals: "undefined")
         try await assertScript("document.querySelectorAll('.rf-math math').length", in: view, equals: 1)
         try await assertScript("document.querySelector('kbd')?.textContent", in: view, equals: "K")
@@ -463,9 +436,6 @@ import WebKit
     func testDynamicTypeChangesRichTextSizeWithoutReloadingDocument() async throws {
         let rules = try await SVGResourceBlocker.rules()
         let scripts = try EnhancedMarkdownPolicy.rendererScripts()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene); self.window = window
         var loads = 0
         func content(_ size: DynamicTypeSize) -> some View {
             EnhancedMarkdownWebView(text: "<p>Accessible rich text wraps into more lines when the reader increases the text size.</p>\n\n$x^2$",
@@ -475,14 +445,10 @@ import WebKit
                 .environment(\.dynamicTypeSize, size)
         }
         let controller = UIHostingController(rootView: content(.large))
-        window.rootViewController = controller; window.makeKeyAndVisible()
+        let window = try TestWindow.show(controller); self.window = window
         try await waitUntil { loads > 0 }
         XCTAssertEqual(loads, 1)
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
-        let view = try XCTUnwrap(web(window))
+        let view = try XCTUnwrap(window.views(WKWebView.self).first)
         let fontValue = try await inspect("parseFloat(getComputedStyle(document.body).fontSize)", in: view) as? Double
         let heightValue = try await inspect("document.querySelector('p').getBoundingClientRect().height", in: view) as? Double
         let originalFont = try XCTUnwrap(fontValue), originalHeight = try XCTUnwrap(heightValue)
@@ -500,16 +466,13 @@ import WebKit
         let updatedHeightValue = try await inspect("document.querySelector('p').getBoundingClientRect().height", in: view) as? Double
         let updatedHeight = try XCTUnwrap(updatedHeightValue)
         XCTAssertGreaterThan(updatedHeight, originalHeight * 2, "Accessibility sizing must change real text layout")
-        XCTAssertTrue(web(window) === view, "Changing Dynamic Type must keep the current renderer")
+        XCTAssertTrue(window.views(WKWebView.self).first === view, "Changing Dynamic Type must keep the current renderer")
         XCTAssertEqual(loads, 1, "Dynamic Type updates CSS without reloading the document or its images")
     }
 
     func testMarkdownClampsBounceAndRestoresAnAnchorAcrossReflowAndOneRecovery() async throws {
         let rules = try await SVGResourceBlocker.rules()
         let scripts = try EnhancedMarkdownPolicy.rendererScripts(includingDiagrams: false)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene); self.window = window
         let position = DocumentReadingPosition()
         position.rendered = CGPoint(x: 999_999, y: 999_999)
         var loads = 0, failures = 0
@@ -521,12 +484,12 @@ import WebKit
                 .environment(\.dynamicTypeSize, size).frame(width: width, height: 400)
         }
         let host = UIHostingController(rootView: content(.large, width: 360))
-        window.rootViewController = host; window.makeKeyAndVisible()
+        let window = try TestWindow.show(host); self.window = window
         func wait(_ stage: String, _ ready: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(20)
             while !ready() {
                 guard ContinuousClock.now < deadline else {
-                    let scroll = web(window)?.scrollView
+                    let scroll = window.views(WKWebView.self).first?.scrollView
                     let details = "Timed out at \(stage), loads=\(loads), failures=\(failures), position=\(position.rendered)"
                         + ", anchor=\(String(describing: position.htmlAnchor)), native=\(String(describing: scroll?.contentOffset))"
                         + ", size=\(String(describing: scroll?.contentSize))"
@@ -535,12 +498,8 @@ import WebKit
                 try await Task.sleep(for: .milliseconds(25))
             }
         }
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
         try await wait("initial render") { loads == 1 }
-        let view = try XCTUnwrap(web(window)), scroll = view.scrollView
+        let view = try XCTUnwrap(window.views(WKWebView.self).first), scroll = view.scrollView
         let coordinator = try XCTUnwrap(scroll.delegate as? EnhancedMarkdownWebView.Coordinator)
         XCTAssertEqual(scroll.contentInsetAdjustmentBehavior, .never)
         XCTAssertEqual(scroll.contentOffset.y, scroll.maximumReadingOffset.y, accuracy: 1)
@@ -579,26 +538,19 @@ import WebKit
     func testSavedPositionWaitsForRenderedGeometryAndSurvivesTheCommit() async throws {
         let rules = try await SVGResourceBlocker.rules()
         let scripts = try EnhancedMarkdownPolicy.rendererScripts()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene); self.window = window
         let position = DocumentReadingPosition()
         position.rendered = CGPoint(x: 0, y: 500)
         var finishedGeometry: (offset: CGFloat, content: CGFloat, viewport: CGFloat)?
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
         let text = "# Saved place\n\n$x$\n\n" + (0..<80).map { "Paragraph \($0) of the saved document.\n\n" }.joined()
-        window.rootViewController = UIHostingController(rootView: EnhancedMarkdownWebView(text: text,
+        let window = try TestWindow.show(EnhancedMarkdownWebView(text: text,
             scripts: scripts, rules: rules, readingPosition: position, navigation: nil,
             location: nil, resolver: nil, active: true,
             onFinish: {
-                guard let scroll = web(window)?.scrollView else { return }
+                guard let scroll = self.window?.views(WKWebView.self).first?.scrollView else { return }
                 finishedGeometry = (scroll.contentOffset.y, scroll.contentSize.height, scroll.bounds.height)
             }, onFailure: { XCTFail($0) },
             openExternalLink: { _ in }, openDocumentLink: nil, openImage: { _, _ in }))
-        window.makeKeyAndVisible()
+        self.window = window
         try await waitUntil("The reader must finish rendering") { finishedGeometry != nil }
         let finished = try XCTUnwrap(finishedGeometry)
         // Before WebKit commits the rendered layout, the native scroll view still has the empty
@@ -607,7 +559,7 @@ import WebKit
                                     "The saved position must be applied to the rendered document's geometry")
         XCTAssertEqual(finished.offset, 500, accuracy: 1)
         try await Task.sleep(for: .milliseconds(500))
-        let view = try XCTUnwrap(web(window))
+        let view = try XCTUnwrap(window.views(WKWebView.self).first)
         XCTAssertEqual(view.scrollView.contentOffset.y, 500, accuracy: 1)
         XCTAssertEqual(position.rendered.y, 500, accuracy: 1, "Layout commits must not replace the saved position")
     }

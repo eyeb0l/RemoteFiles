@@ -32,31 +32,23 @@ private struct FindFixture: View {
 
 @MainActor final class ReaderFindTests: XCTestCase {
     private let needle = "farneedle 👩🏽‍💻 cafe\u{301}"
-    private func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
-    private func host(_ state: FindFixtureState) async throws -> UIWindow {
+    private func host(_ state: FindFixtureState) async throws -> TestWindow {
         await state.navigation.prepare(text: state.text, markdown: state.markdown)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: FindFixture(state: state))
-        window.makeKeyAndVisible()
-        return window
-    }
-    private func previousWindow() -> UIWindow? {
-        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
+        return try TestWindow.show(FindFixture(state: state))
     }
     private func renderedScroll(_ window: UIWindow) -> UIScrollView? {
-        descendants(window).compactMap { $0 as? UIScrollView }.filter {
+        window.views(UIScrollView.self).filter {
             !($0 is UITextView) && $0.isScrollEnabled && $0.window === window && !$0.isHidden &&
             $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height * 2
         }.max { $0.bounds.height < $1.bounds.height }
     }
     private func sourceView(_ window: UIWindow) -> UITextView? {
-        descendants(window).compactMap { $0 as? UITextView }.first {
+        window.views(UITextView.self).first {
             $0.accessibilityIdentifier == "Bounded source text" && $0.window === window && !$0.isHidden
         }
     }
     private func diagnostics(_ window: UIWindow) -> String {
-        descendants(window).compactMap { $0 as? UIScrollView }.map {
+        window.views(UIScrollView.self).map {
             let source = $0 as? SourceTextView
             return "\(type(of: $0)) offset=\($0.contentOffset) size=\($0.contentSize) bounds=\($0.bounds) " +
                 "pending=\(String(describing: source?.pendingReveal)) container=\(String(describing: source?.textContainer.size))"
@@ -65,7 +57,7 @@ private struct FindFixture: View {
     /// Reads Textual's production hit-map geometry. No test-only anchor or substitute layout.
     private func renderedRects(_ query: String, in window: UIWindow) -> [CGRect] {
         var rectangles: [CGRect] = []
-        for overlay in descendants(window).compactMap({ $0 as? UITextInteractionView }) where overlay.window === window && !overlay.isHidden {
+        for overlay in window.views(UITextInteractionView.self) where overlay.window === window && !overlay.isHidden {
             let model = overlay.model
             let fullRange = TextRange(start: model.startPosition, end: model.endPosition)
             let text = model.text(in: fullRange) as NSString
@@ -186,9 +178,8 @@ private struct FindFixture: View {
     func testFindWorksInSourceForADocumentThatIsNotRendered() async throws {
         let refused = "# Title\n\n" + String(repeating: ">", count: MarkdownLimits.maximumDepth) + " quoted needle\n\nAnother needle\n"
         let state = FindFixtureState(text: refused)
-        let previous = previousWindow()
         let window = try await host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         XCTAssertEqual(state.navigation.index?.isSourceOnly, true)
         XCTAssertNil(renderedScroll(window), "Nothing is rendered for it")
 
@@ -201,9 +192,9 @@ private struct FindFixture: View {
     }
 
     func testRenderedFindRevealsActualFarMatchesNextPreviousWrapAndNoResults() async throws {
-        let state = FindFixtureState(text: renderedDocument), previous = previousWindow()
+        let state = FindFixtureState(text: renderedDocument)
         let window = try await host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         try await waitUntil(self.diagnostics(window)) { self.renderedScroll(window) != nil }
         state.navigation.isFinding = true; state.navigation.query = needle
         await state.navigation.search(inSource: false)
@@ -233,9 +224,9 @@ private struct FindFixture: View {
     }
 
     func testHeadingNavigationRevealsTheActualDistantHeadingThenReturnsToAnEarlierOne() async throws {
-        let state = FindFixtureState(text: renderedDocument), previous = previousWindow()
+        let state = FindFixtureState(text: renderedDocument)
         let window = try await host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         try await waitUntil { self.renderedScroll(window) != nil }
         let far = try XCTUnwrap(state.navigation.index?.headings.first { $0.title == "Section 52" })
         state.navigation.show(far)
@@ -249,12 +240,12 @@ private struct FindFixture: View {
     }
 
     func testPendingHeadingOnColdMountOverridesAnEarlierSavedCoordinate() async throws {
-        let state = FindFixtureState(text: renderedDocument), previous = previousWindow()
+        let state = FindFixtureState(text: renderedDocument)
         await state.navigation.prepare(text: state.text, markdown: true)
         state.position.rendered = CGPoint(x: 0, y: 900)
         state.navigation.show(try XCTUnwrap(state.navigation.index?.headings.first { $0.title == "Section 52" }))
         let window = try await host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         try await assertRenderedVisible("Section 52", occurrence: 0, in: window)
         try await Task.sleep(for: .milliseconds(300))
         try await assertRenderedVisible("Section 52", occurrence: 0, in: window)
@@ -289,8 +280,8 @@ private struct FindFixture: View {
         let text = "start\r\n\t" + String(repeating: "prefix ", count: 40) + needle + "  \r\nend\r\n"
         XCTAssertFalse(SourceLayout.needsBoundedLayout(text), "This case must exercise the short-source renderer transition")
         let state = FindFixtureState(text: text, markdown: false, source: true, wrapLines: false)
-        let previous = previousWindow(), window = try await host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try await host(state)
+        defer { window.close() }
         state.navigation.isFinding = true; state.navigation.query = needle
         await state.navigation.search(inSource: true)
         let target = try XCTUnwrap(state.navigation.reveal).target.range
@@ -344,9 +335,9 @@ private struct FindFixture: View {
             [170, 480].contains(line) ? "\t\(line): \(needle)  \r\n" : "\t\(line): literal \\\"α\\\" and two trailing spaces  \r\n"
         }.joined()
         XCTAssertTrue(SourceLayout.needsBoundedLayout(text))
-        let state = FindFixtureState(text: text, markdown: false, source: true), previous = previousWindow()
+        let state = FindFixtureState(text: text, markdown: false, source: true)
         let window = try await host(state)
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         try await waitUntil { self.sourceView(window) != nil }
         state.navigation.isFinding = true; state.navigation.query = "farneedle 👩🏽‍💻 café"
         await state.navigation.search(inSource: true)

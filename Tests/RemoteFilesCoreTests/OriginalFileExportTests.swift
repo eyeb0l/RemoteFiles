@@ -380,7 +380,7 @@ final class OriginalFileExportTests: XCTestCase {
 /// First waits `queued` for a channel, as a folder save's file does while browsing has back the slot it lent.
 /// Then reports one more byte every `interval`, optionally stalling (ignoring cancellation) after `stallAfter` bytes.
 /// Also used by OfflineFileTests.
-actor SteppedTransportMock: RemoteFileService {
+actor SteppedTransportMock: FakeFileService {
     private let steps: Int, interval: Duration, stallAfter: Int?, queued: Duration?
     private var held: CheckedContinuation<Void, Never>?
     private(set) var lastProgress: ContinuousClock.Instant?
@@ -409,14 +409,11 @@ actor SteppedTransportMock: RemoteFileService {
         return .init(name: "stepped.bin", path: path, kind: .file, size: UInt64(steps))
     }
     func resume() { let continuation = held; held = nil; continuation?.resume() }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
     func disconnect() {}
 }
 
 /// Records which kind of download it was asked for.
-private actor ManagedTransportMock: RemoteFileService, ManagedRemoteFileDownloading {
+private actor ManagedTransportMock: FakeFileService, ManagedRemoteFileDownloading {
     private(set) var calls: [String] = []
     private let failure: RemoteFileError?
     init(failure: RemoteFileError? = nil) { self.failure = failure }
@@ -445,15 +442,13 @@ private actor ManagedTransportMock: RemoteFileService, ManagedRemoteFileDownload
         try save("managed snapshot", path, to: destination)
     }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { .init(name: RemotePath.name(of: path), path: path, kind: .directory) }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func disconnect() {}
 }
 
 /// Deliberately ignores cancellation when held, to model a late transfer completion.
 /// The production service enforces the byte bound while streaming; the second growth
 /// mode also proves the exporter's final disk-size validation if a service violates it.
-private actor OriginalExportTransportMock: RemoteFileService {
+private actor OriginalExportTransportMock: FakeFileService {
     struct Request: Sendable { let path: String; let root: String; let limit: Int }
     private let bytes: Data
     private let canonicalName: String
@@ -489,8 +484,5 @@ private actor OriginalExportTransportMock: RemoteFileService {
         return .init(name: canonicalName, path: "/fixture/" + canonicalName, kind: resultKind)
     }
     func resume() { let continuation = held; held = nil; continuation?.resume() }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
     func disconnect() {}
 }

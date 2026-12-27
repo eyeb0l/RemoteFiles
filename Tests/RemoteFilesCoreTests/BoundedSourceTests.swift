@@ -55,23 +55,16 @@ import RemoteFilesCore
         // lines extending past an iPhone viewport, rather than the huge-file path.
         let source = "{\n  \"description\": \"" + String(repeating: "sample東京🌍", count: 20) + "\",\n  \"ready\": true\n}\n"
         XCTAssertFalse(SourceLayout.needsBoundedLayout(source))
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let host = UIHostingController(rootView: DocumentContentView(text: source, markdown: false, source: true, filename: "package.json"))
-        window.rootViewController = host; window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        func scroll(_ view: UIView) -> UIScrollView? {
-            if let value = view as? UIScrollView { return value }
-            return view.subviews.lazy.compactMap { scroll($0) }.first
-        }
+        let window = try TestWindow.show(host)
+        defer { window.close() }
         try await Task.sleep(for: .seconds(1))
-        let wrapped = try XCTUnwrap(scroll(window))
+        let wrapped = try XCTUnwrap(window.views(UIScrollView.self).first)
         XCTAssertLessThanOrEqual(wrapped.contentSize.width, wrapped.bounds.width + 1)
         let wrappedHeight = wrapped.contentSize.height
         host.rootView = DocumentContentView(text: source, markdown: false, source: true, filename: "package.json", wrapLines: false)
         try await Task.sleep(for: .seconds(1))
-        let unwrapped = try XCTUnwrap(scroll(window))
+        let unwrapped = try XCTUnwrap(window.views(UIScrollView.self).first)
         XCTAssertGreaterThan(unwrapped.contentSize.width, unwrapped.bounds.width + 100)
         XCTAssertLessThan(unwrapped.contentSize.height, wrappedHeight)
         unwrapped.setContentOffset(CGPoint(x: 200, y: 0), animated: false)
@@ -173,18 +166,10 @@ import RemoteFilesCore
 
     func testLongJSONActuallyDrawsAndKeepsExactSelectableText() async throws {
         let source = "{\n  \"prompt\": \"" + String(repeating: "safe sample 東京 🌍 e\u{301} ", count: 180) + "\",\r\n  \"ready\": true\n}\n"
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: DocumentContentView(text: source, markdown: false, source: true, filename: "long.json"))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        func find(_ view: UIView) -> SourceTextView? {
-            if let text = view as? SourceTextView { return text }
-            return view.subviews.lazy.compactMap { find($0) }.first
-        }
-        try await waitUntil { find(window) != nil }
-        let view = try XCTUnwrap(find(window))
+        let window = try TestWindow.show(DocumentContentView(text: source, markdown: false, source: true, filename: "long.json"))
+        defer { window.close() }
+        try await waitUntil { window.views(SourceTextView.self).first != nil }
+        let view = try XCTUnwrap(window.views(SourceTextView.self).first)
         try await Task.sleep(for: .seconds(1))
         XCTAssertFalse(view.isEditable)
         XCTAssertTrue(view.isSelectable)
@@ -206,21 +191,13 @@ import RemoteFilesCore
         XCTAssertGreaterThan(ink, 100, "Accessibility text alone does not prove that the blank-view regression is fixed")
     }
     func testSVGContentViewLoadsDOMAndVisiblePixelsWithinItsDeadline() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let source = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" fill=\"#5a28dc\"/></svg>"
-        window.rootViewController = UIHostingController(rootView: SVGContentView(text: source, filename: "fixture.svg"))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
+        let window = try TestWindow.show(SVGContentView(text: source, filename: "fixture.svg"))
+        defer { window.close() }
         let deadline = ContinuousClock.now + .seconds(15)
         var renderer: WKWebView?
         repeat {
-            renderer = web(window)
+            renderer = window.views(WKWebView.self).first
             if let renderer, renderer.url != nil, !renderer.isLoading { break }
             try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < deadline
@@ -345,16 +322,12 @@ import RemoteFilesCore
         let probe = SVGAttackProbe(); view.navigationDelegate = probe
         // A pixel assertion needs an onscreen renderer. An unattached web view
         // may suspend its GPU process between navigation and the snapshot.
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let controller = UIViewController(); controller.view = view
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
+        let window = try TestWindow.show(controller)
         view.layoutIfNeeded()
         defer {
             view.stopLoading(); view.navigationDelegate = nil
-            window.isHidden = true; window.rootViewController = nil; previous?.makeKey()
+            window.close()
         }
         XCTAssertTrue(view.window === window)
         view.loadHTMLString(StaticHTMLWebView.html(source), baseURL: nil)
@@ -408,8 +381,6 @@ import RemoteFilesCore
         config.userContentController.removeScriptMessageHandler(forName: "securityProbe")
     }
     func testIsolatedHTMLLinkHandlerForwardsOnlyRelativeDocumentReferences() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }, window = UIWindow(windowScene: scene)
         var links: [URL] = []
         let text = """
         <script>document.title='ran'</script><script src="fixture://blocked/script"></script>
@@ -418,18 +389,13 @@ import RemoteFilesCore
         <a href="%2Fetc/passwd">Absolute</a><a href="#here">Here</a>
         <a href="../notes%20file.md#part"><strong>Open</strong></a><p id="here">Destination</p>
         """
-        window.rootViewController = UIHostingController(rootView: DocumentContentView(text: text, markdown: false,
+        let window = try TestWindow.show(DocumentContentView(text: text, markdown: false,
             source: false, filename: "index.html", openDocumentLink: { links.append($0) }))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
+        defer { window.close() }
         try await wait("link handler ready", failure: { nil }) {
-            (web(window)?.navigationDelegate as? StaticHTMLWebView.Coordinator)?.finishedLoading == true
+            (window.views(WKWebView.self).first?.navigationDelegate as? StaticHTMLWebView.Coordinator)?.finishedLoading == true
         }
-        let view = try XCTUnwrap(web(window))
+        let view = try XCTUnwrap(window.views(WKWebView.self).first)
         XCTAssertFalse(view.configuration.defaultWebpagePreferences.allowsContentJavaScript)
         let privateHandler = try await view.evaluateJavaScript("typeof window.webkit?.messageHandlers?.htmlLink", in: nil, contentWorld: .page)
         XCTAssertEqual(privateHandler as? String, "undefined")
@@ -444,30 +410,22 @@ import RemoteFilesCore
     }
 
     func testScriptOnlyEntryExplainsEmptyPreview() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let rules = try await SVGResourceBlocker.rules()
         var finished = false, needsScripts = false
         let source = "<!doctype html><html><body><div id='root'></div><script type='module' src='/src/main.tsx'></script></body></html>"
-        window.rootViewController = UIHostingController(rootView: StaticHTMLWebView(text: source, filename: "index.html", rules: rules,
+        let window = try TestWindow.show(StaticHTMLWebView(text: source, filename: "index.html", rules: rules,
             readingPosition: DocumentReadingPosition(), onFinish: { needsScripts = $0; finished = true },
             onFailure: { XCTFail($0) }, openExternalLink: { _ in XCTFail("No automatic browser navigation") }))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         try await wait("script-only entry", failure: { nil }) { finished }
         XCTAssertTrue(needsScripts, "An app entry file must not be presented as a successfully rendered blank page")
-        func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(views) }
-        let web = try XCTUnwrap(views(window).compactMap { $0 as? WKWebView }.first)
+        let web = try XCTUnwrap(window.views(WKWebView.self).first)
         let coordinator = try XCTUnwrap(web.navigationDelegate as? StaticHTMLWebView.Coordinator)
         XCTAssertFalse(coordinator.finishedLoading, "A script-only shell must bypass native geometry and position tracking")
     }
     /// A page chooses its links' text. A link whose text shows a different address from where it
     /// leads, or that is plain http, is handed over for confirmation; the rest open as before.
     func testLinksWhoseTextNamesAnotherSiteAreConfirmedAndOthersOpen() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let rules = try await SVGResourceBlocker.rules()
         var finished = false, opened: [URL] = [], confirmed: [URL] = []
         let source = """
@@ -480,14 +438,12 @@ import RemoteFilesCore
         <svg width="200" height="30"><a href="https://evil.example/drawn"><text y="20">https://bank.example</text></a></svg>
         </body></html>
         """
-        window.rootViewController = UIHostingController(rootView: StaticHTMLWebView(text: source, filename: "links.html", rules: rules,
+        let window = try TestWindow.show(StaticHTMLWebView(text: source, filename: "links.html", rules: rules,
             readingPosition: DocumentReadingPosition(), onFinish: { _ in finished = true }, onFailure: { XCTFail($0) },
             openExternalLink: { opened.append($0) }, confirmExternalLink: { confirmed.append($0) }))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         try await wait("link confirmation", failure: { nil }) { finished }
-        func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(views) }
-        let view = try XCTUnwrap(views(window).compactMap { $0 as? WKWebView }.first)
+        let view = try XCTUnwrap(window.views(WKWebView.self).first)
         for id in ["honest", "same", "spoof", "plain", "buried", "spaced", "hidden"] {
             _ = try await view.evaluateJavaScript("document.getElementById('\(id)').click(); true", in: nil, contentWorld: .defaultClient)
         }
@@ -509,10 +465,6 @@ import RemoteFilesCore
     /// iOS lays a page out at its `device-width` viewport. Text size must not widen that layout
     /// (as `WKWebView.pageZoom` did, by its own factor), so headings and text wrap within the view.
     func testLargeTextSizeReflowsWithinTheViewWidth() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
         let rules = try await SVGResourceBlocker.rules()
         var finished = false, failure: String?
         let source = """
@@ -529,12 +481,10 @@ import RemoteFilesCore
                 openExternalLink: { _ in XCTFail("No automatic browser navigation") })
         }
         let host = UIHostingController(rootView: renderer(1.83))
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try TestWindow.show(host, width: 402, height: 874)
+        defer { window.close() }
         try await wait("large text size", failure: { failure }) { finished }
-        func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(views) }
-        let view = try XCTUnwrap(views(host.view).compactMap { $0 as? WKWebView }.first)
+        let view = try XCTUnwrap(host.view.views(WKWebView.self).first)
         XCTAssertEqual(view.pageZoom, 1, accuracy: 0.001)
         XCTAssertFalse(view.allowsLinkPreview, "A long press must not offer a preview that loads a link's destination")
         func number(_ script: String) async throws -> Double {

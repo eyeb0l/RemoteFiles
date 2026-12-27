@@ -41,14 +41,6 @@ private struct RootPhaseFixture: View {
         }.write(to: url)
         return url
     }
-    private func host<V: View>(_ view: V) throws -> UIWindow {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: view)
-        window.makeKeyAndVisible()
-        return window
-    }
-    private func views(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(views) }
     private func shareEnabled(_ window: UIWindow) -> Bool? {
         func navigationItem(_ controller: UIViewController) -> UIBarButtonItem? {
             if let navigation = controller as? UINavigationController,
@@ -63,13 +55,13 @@ private struct RootPhaseFixture: View {
         return window.rootViewController.flatMap(navigationItem)?.isEnabled
     }
     private func hasZoomImage(_ window: UIWindow) -> Bool {
-        views(window).contains { view in
+        window.subtree.contains { view in
             // Ignore toolbar symbols and the unavailable-view's photo icon.
             view is UIScrollView && view.subviews.contains { ($0 as? UIImageView)?.image != nil }
         }
     }
     private func hasAccessibilityIdentifier(_ identifier: String, in window: UIWindow) -> Bool {
-        views(window).contains { $0.accessibilityIdentifier == identifier }
+        window.subtree.contains { $0.accessibilityIdentifier == identifier }
     }
     private func zoomView(image: CGSize, bounds: CGSize) -> ImageZoomScrollView {
         let scroll = ImageZoomScrollView(frame: CGRect(origin: .zero, size: bounds))
@@ -159,9 +151,8 @@ private struct RootPhaseFixture: View {
         let phase = ImageViewerPhase()
         let profile = ConnectionProfile(name: "Image tests", host: "fixture.invalid", username: "fixture", identityID: UUID())
         let item = ImagePresentation(reference: "image.png", filename: "image.png", location: .init(profile: profile, path: "/fixture/report.md"))
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(ImageViewerFixture(phase: phase, item: item, resolver: resolver))
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(ImageViewerFixture(phase: phase, item: item, resolver: resolver))
+        defer { window.close() }
         try await waitUntil { self.hasZoomImage(window) }
         let initialCalls = await resolver.calls
         XCTAssertEqual(initialCalls, 1)
@@ -186,11 +177,10 @@ private struct RootPhaseFixture: View {
         let profile = ConnectionProfile(name: "Image accessibility tests", host: "fixture.invalid", username: "fixture", identityID: UUID())
         let item = ImagePresentation(reference: "image.png", filename: "image.png",
                                     location: .init(profile: profile, path: "/fixture/report.md"), alt: alt)
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(RemoteImageViewer(item: item, resolver: resolver).environment(\.scenePhase, .active))
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(RemoteImageViewer(item: item, resolver: resolver).environment(\.scenePhase, .active))
+        defer { window.close() }
         try await waitUntil { self.hasZoomImage(window) }
-        let image = try XCTUnwrap(views(window).compactMap { $0 as? UIScrollView }
+        let image = try XCTUnwrap(window.views(UIScrollView.self)
             .flatMap(\.subviews).compactMap { $0 as? UIImageView }.first { $0.image != nil })
         XCTAssertTrue(image.isAccessibilityElement)
         XCTAssertTrue(image.accessibilityTraits.contains(.image))
@@ -205,9 +195,8 @@ private struct RootPhaseFixture: View {
         let item = ImagePresentation(reference: "image.png", filename: "image.png",
                                      location: .init(profile: profile, path: "/fixture/report.md"), preview: preview)
         let resolver = ImageReloadResolver(file: url, reloadError: IdentityError.missingPassphrase, failingCall: 1)
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(RemoteImageViewer(item: item, resolver: resolver).environment(\.scenePhase, .active))
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(RemoteImageViewer(item: item, resolver: resolver).environment(\.scenePhase, .active))
+        defer { window.close() }
         try await waitUntil { await resolver.calls >= 1 && !self.hasZoomImage(window) }
         try await waitUntil { self.shareEnabled(window) == false }
     }
@@ -218,9 +207,8 @@ private struct RootPhaseFixture: View {
         try await checkImageAccessibility(alt: " \n\t", expected: "image.png")
     }
     func testMemoryWarningEvictsBothDecodedImageSizes() async throws {
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        let window = try host(RemoteFilesRootView().environment(\.scenePhase, .active))
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(RemoteFilesRootView().environment(\.scenePhase, .active))
+        defer { window.close() }
         try await Task.sleep(for: .milliseconds(300))
         let url = try png()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -245,11 +233,9 @@ private struct RootPhaseFixture: View {
     }
 
     func testRootPrivacyCoverTracksInactiveAndBackgroundPhases() async throws {
-        let previousWindow = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows).first { $0.isKeyWindow }
         let phase = ImageViewerPhase()
-        let window = try host(RootPhaseFixture(phase: phase))
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(RootPhaseFixture(phase: phase))
+        defer { window.close() }
 
         XCTAssertFalse(hasAccessibilityIdentifier("privacy-cover", in: window))
         phase.value = .inactive

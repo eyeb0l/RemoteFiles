@@ -6,7 +6,7 @@ import SwiftUI
 @testable import RemoteFilesUI
 
 /// Path lookups always see A. The opened handle can have different metadata.
-private struct SnapshotReadFixture: RemoteFileService {
+private struct SnapshotReadFixture: FakeFileService {
     let file: RemoteEntry
     let opened: RemoteFileVersion?
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.invalidPath }
@@ -20,7 +20,6 @@ private struct SnapshotReadFixture: RemoteFileService {
         guard canonicalRoot == "/docs" else { throw RemoteDocumentLinkError.outsideConnection }
         return (Data("other".utf8), opened)
     }
-    func disconnect() async {}
 }
 
 @MainActor final class DocumentEditorTests: XCTestCase {
@@ -1223,7 +1222,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
 }
 
 /// A server that answers a move or a deletion as it was told to.
-private actor ScriptedManager: RemoteFileService, RemoteFileManaging, RemoteFolderCreating {
+private actor ScriptedManager: FakeFileService, RemoteFileManaging, RemoteFolderCreating {
     private var creating: CheckedContinuation<Void, any Error>?
     var isCreating: Bool { creating != nil }
     func createFolder(profile: ConnectionProfile, directory: String, name: String) async throws {
@@ -1233,7 +1232,6 @@ private actor ScriptedManager: RemoteFileService, RemoteFileManaging, RemoteFold
     private var answered: [RemoteMoveResult?] = [], outcome = RemoteDeleteOutcome()
     func stop(after answered: [RemoteMoveResult?]) { self.answered = answered }
     func delete(giving outcome: RemoteDeleteOutcome) { self.outcome = outcome }
-    func disconnect() async {}
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { .init(path: path, entries: []) }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { Data() }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { .init(name: RemotePath.name(of: path), path: path, kind: .file) }

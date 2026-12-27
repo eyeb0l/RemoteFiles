@@ -13,27 +13,19 @@ import RemoteFilesCore
     }
 
     func testRefreshingHTMLAndSVGReusesTheProtectedWebView() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        func web(_ root: UIView) -> WKWebView? {
-            if let view = root as? WKWebView { return view }
-            return root.subviews.lazy.compactMap { web($0) }.first
-        }
         func refresh<Content: View>(_ content: (Int) -> Content, counting selector: String) async throws {
             let host = UIHostingController(rootView: content(1))
-            window.rootViewController = host
-            window.makeKeyAndVisible()
+            let window = try TestWindow.show(host)
+            defer { window.close() }
             func shows(_ count: Int) async throws -> Bool {
-                guard let view = web(window), !view.isLoading else { return false }
+                guard let view = window.views(WKWebView.self).first, !view.isLoading else { return false }
                 return try await number("document.querySelectorAll('\(selector)').length", in: view) == Double(count)
             }
             try await waitUntil(timeout: .seconds(60)) { try await shows(1) }
-            let original = try XCTUnwrap(web(window))
+            let original = try XCTUnwrap(window.views(WKWebView.self).first)
             host.rootView = content(2)
             try await waitUntil { try await shows(2) }
-            XCTAssertTrue(original === web(window))
+            XCTAssertTrue(original === window.views(WKWebView.self).first)
             XCTAssertFalse(original.configuration.defaultWebpagePreferences.allowsContentJavaScript)
         }
         let position = DocumentReadingPosition()
@@ -649,49 +641,37 @@ import RemoteFilesCore
 
     @MainActor private struct Fixture {
         let view: AnchoredHTMLWebView
-        let window: UIWindow
-        let previous: UIWindow?
+        let window: TestWindow
         func close() {
             guard window.rootViewController != nil else { return }
             view.stopLoading()
             view.navigationDelegate = nil
             view.scrollView.delegate = nil
-            window.isHidden = true
-            window.rootViewController = nil
-            previous?.makeKey()
+            window.close()
         }
     }
 
     /// Mount the production representable so preparation must reach updateUIView itself.
     private func hostReader(_ position: DocumentReadingPosition, text: String) async throws -> Fixture {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let rules = try await SVGResourceBlocker.rules()
         let controller = UIHostingController(rootView: StaticHTMLWebView(text: text, filename: "report.html",
             rules: rules, readingPosition: position, onFinish: { XCTAssertFalse($0) },
             onFailure: { XCTFail($0) }, openExternalLink: { _ in XCTFail("Unexpected external link") })
             .frame(width: 360, height: 400))
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(views) }
-        try await waitUntil { views(controller.view).contains { $0 is AnchoredHTMLWebView } }
-        let view = try XCTUnwrap(views(controller.view).compactMap { $0 as? AnchoredHTMLWebView }.first)
-        return Fixture(view: view, window: window, previous: previous)
+        let window = try TestWindow.show(controller)
+        try await waitUntil { controller.view.subtree.contains { $0 is AnchoredHTMLWebView } }
+        let view = try XCTUnwrap(controller.view.views(AnchoredHTMLWebView.self).first)
+        return Fixture(view: view, window: window)
     }
 
     private func host(width: CGFloat = 360, bottomSafeArea: CGFloat? = nil) async throws -> Fixture {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let rules = try await SVGResourceBlocker.rules()
         let view = AnchoredHTMLWebView(frame: CGRect(x: 0, y: 0, width: width, height: 400),
                              configuration: StaticHTMLWebView.configuration(rules: rules))
         view.scrollView.contentInsetAdjustmentBehavior = .never
         let controller = UIViewController()
         controller.view.addSubview(view)
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
+        let window = try TestWindow.show(controller)
         if let bottomSafeArea {
             // Overlap the bottom safe area, as the reader's preview does.
             controller.additionalSafeAreaInsets.bottom = bottomSafeArea
@@ -699,7 +679,7 @@ import RemoteFilesCore
             controller.view.layoutIfNeeded()
         }
         view.layoutIfNeeded()
-        return Fixture(view: view, window: window, previous: previous)
+        return Fixture(view: view, window: window)
     }
 
     private func coordinate(_ view: AnchoredHTMLWebView, position: DocumentReadingPosition,
@@ -756,9 +736,8 @@ import RemoteFilesCore
             if try await ready() { return }
             try await Task.sleep(for: .milliseconds(25))
         }
-        func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(views) }
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
-        for view in windows.flatMap(views).compactMap({ $0 as? WKWebView }) {
+        for view in windows.flatMap({ $0.views(WKWebView.self) }) {
             let dom = try? await evaluate("JSON.stringify({ready:document.readyState,y:scrollY,width:innerWidth,height:innerHeight,body:document.body.getBoundingClientRect().toJSON(),text:document.body.innerText.length})", in: view)
             let anchor = try? await HTMLReadingAnchor.capture(in: view)
             print("HTML TIMEOUT native=\(view.bounds) content=\(view.scrollView.contentSize) offset=\(view.scrollView.contentOffset) loading=\(view.isLoading) hidden=\(view.window?.isHidden ?? true) dom=\(String(describing: dom)) anchor=\(String(describing: anchor))")

@@ -42,17 +42,16 @@ private struct PreparedRevealFixture: View {
 }
 
 @MainActor final class TextualNavigationRevealTests: XCTestCase {
-    private func views(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(views) }
     private func documentScroll(_ window: UIWindow) -> UIScrollView? {
-        views(window).compactMap { $0 as? UIScrollView }.filter {
+        window.views(UIScrollView.self).filter {
             $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height * 2
         }.max { $0.bounds.height < $1.bounds.height }
     }
     private func diagnostics(_ needle: String, window: UIWindow) -> String {
-        let scrolls = views(window).compactMap { $0 as? UIScrollView }.map {
+        let scrolls = window.views(UIScrollView.self).map {
             "\(type(of: $0)) offset=\($0.contentOffset) insets=\($0.adjustedContentInset) bounds=\($0.bounds) content=\($0.contentSize)"
         }
-        let targets = views(window).compactMap { $0 as? UITextInteractionView }.compactMap { interaction -> String? in
+        let targets = window.views(UITextInteractionView.self).compactMap { interaction -> String? in
             let model = interaction.model
             let all = TextRange(start: model.startPosition, end: model.endPosition)
             let range = (model.text(in: all) as NSString).range(of: needle)
@@ -65,7 +64,7 @@ private struct PreparedRevealFixture: View {
         return (scrolls + targets).joined(separator: "\n")
     }
     private func targetVisible(_ needle: String, window: UIWindow) -> Bool {
-        for interaction in views(window).compactMap({ $0 as? UITextInteractionView }) {
+        for interaction in window.views(UITextInteractionView.self) {
             let model = interaction.model
             let all = TextRange(start: model.startPosition, end: model.endPosition)
             let range = (model.text(in: all) as NSString).range(of: needle)
@@ -91,13 +90,9 @@ private struct PreparedRevealFixture: View {
         return false
     }
     func testUnresolvableRevealStopsItsDisplayLinkAndDoesNotRestartTheSameRequest() async throws {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
         let controller = UIViewController()
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try TestWindow.show(controller)
+        defer { window.close() }
         let probe = NavigationRevealBridge.Probe(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
         let id = UUID(), coordinator = NavigationRevealCoordinator()
         probe.id = id; probe.coordinator = coordinator
@@ -120,15 +115,11 @@ private struct PreparedRevealFixture: View {
         }.joined(separator: "\n\n")
         let state = PreparedRevealState(try AttributedString(markdown: markdown))
         let originalCharacters = String(state.document.characters)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: PreparedRevealFixture(state: state))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        try await waitUntil { self.documentScroll(window) != nil && self.views(window).contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
+        let window = try TestWindow.show(PreparedRevealFixture(state: state))
+        defer { window.close() }
+        try await waitUntil { self.documentScroll(window) != nil && window.subtree.contains { ($0 as? UITextInteractionView)?.model.hasText == true } }
         let scroll = try XCTUnwrap(documentScroll(window))
-        let interaction = try XCTUnwrap(views(window).compactMap { $0 as? UITextInteractionView }.first { $0.model.hasText })
+        let interaction = try XCTUnwrap(window.views(UITextInteractionView.self).first { $0.model.hasText })
         let initialHeight = scroll.contentSize.height
         scroll.setContentOffset(CGPoint(x: 0, y: 900), animated: false)
         let id = UUID(), updatedURL = try XCTUnwrap(URL(string: "./after.md"))
@@ -148,7 +139,7 @@ private struct PreparedRevealFixture: View {
         try await waitUntil { linkMatches(updatedURL) && scroll.contentOffset.y > 2_000 }
         XCTAssertEqual(String(state.document.characters), originalCharacters)
         XCTAssertTrue(documentScroll(window) === scroll, "Prepared updates must retain the native scroll container")
-        XCTAssertTrue(views(window).contains { $0 === interaction }, "Prepared updates must retain the selection overlay")
+        XCTAssertTrue(window.subtree.contains { $0 === interaction }, "Prepared updates must retain the selection overlay")
         XCTAssertEqual(scroll.contentSize.height, initialHeight, accuracy: 2)
         let revealedOffset = scroll.contentOffset
         let finalURL = try XCTUnwrap(URL(string: "./final.md"))
@@ -160,7 +151,7 @@ private struct PreparedRevealFixture: View {
         XCTAssertEqual(scroll.contentOffset.y, revealedOffset.y, accuracy: 2,
                        "An attribute-only update after reveal must keep the user's current viewport")
         XCTAssertTrue(documentScroll(window) === scroll)
-        XCTAssertTrue(views(window).contains { $0 === interaction })
+        XCTAssertTrue(window.subtree.contains { $0 === interaction })
     }
     private func check(block: String, needle: String) async throws {
         let opening = (0..<100).map { "Opening paragraph \($0). " + String(repeating: "Readable prose preserves geometry. ", count: 25) }.joined(separator: "\n\n")
@@ -168,13 +159,9 @@ private struct PreparedRevealFixture: View {
         XCTAssertGreaterThan(text.utf8.count, 64 * 1024)
         let state = RevealFixtureState(text)
         await state.navigation.prepare(text: text, markdown: true)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: RevealFixture(state: state))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        try await waitUntil { self.views(window).compactMap { $0 as? UIScrollView }.contains { $0.contentSize.height > 5_000 } }
+        let window = try TestWindow.show(RevealFixture(state: state))
+        defer { window.close() }
+        try await waitUntil { window.views(UIScrollView.self).contains { $0.contentSize.height > 5_000 } }
         XCTAssertFalse(targetVisible(needle, window: window))
         state.navigation.isFinding = true
         state.navigation.query = needle
@@ -197,7 +184,7 @@ private struct PreparedRevealFixture: View {
         }
         let recreated = try XCTUnwrap(documentScroll(window))
         try await Task.sleep(for: .milliseconds(300))
-        XCTAssertTrue(views(window).contains { $0 === recreated }, "The recreated scroll must remain mounted")
+        XCTAssertTrue(window.subtree.contains { $0 === recreated }, "The recreated scroll must remain mounted")
         XCTAssertEqual(recreated.contentOffset.y + recreated.adjustedContentInset.top, 0, accuracy: 2,
                        "A fulfilled Find request must stay fulfilled after the content subtree remounts")
     }

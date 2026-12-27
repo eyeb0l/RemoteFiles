@@ -638,7 +638,7 @@ final class ServerFolderSearchTests: XCTestCase {
     #endif
 }
 
-private actor SearchCapabilityService: RemoteFileService, ServerFolderSearching {
+private actor SearchCapabilityService: FakeFileService, ServerFolderSearching {
     let available: Bool
     let failure: RemoteFileError?
     let delay: Duration
@@ -671,7 +671,4 @@ private actor SearchCapabilityService: RemoteFileService, ServerFolderSearching 
         counts.listings += 1
         return .init(path: path, entries: listed.map { RemoteEntry(name: RemotePath.name(of: $0), path: $0, kind: .file) })
     }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-    func disconnect() async {}
 }

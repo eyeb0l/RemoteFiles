@@ -17,7 +17,7 @@ private struct NativeVideoFixture: View {
     }
 }
 
-private actor CachedPlaybackService: RemoteFileService {
+private actor CachedPlaybackService: FakeFileService {
     private let demo = DemoRemoteFileService(delayNanoseconds: 0)
     private var failure: Error?
     func fail(_ error: Error) { failure = error }
@@ -28,9 +28,6 @@ private actor CachedPlaybackService: RemoteFileService {
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         try await demo.downloadFile(profile: profile, path: path, allowedRoot: allowedRoot, destination: destination, limit: limit)
     }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
-    func disconnect() async { }
 }
 
 @MainActor final class PlaybackTests: XCTestCase {
@@ -46,13 +43,9 @@ private actor CachedPlaybackService: RemoteFileService {
         defer { try? FileManager.default.removeItem(at: cached) }
         await service.fail(RemoteFileError.unavailable("The server could not be reached."))
         model.handle(RemoteFileError.timedOut, profile: profile)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previousWindow = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: RemoteMediaView(model: model, profile: profile,
+        let window = try TestWindow.show(RemoteMediaView(model: model, profile: profile,
             entry: entry, kind: .video, refreshID: 0).environment(\.scenePhase, .active))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        defer { window.close() }
         func players(_ controller: UIViewController) -> [AVPlayerViewController] {
             (controller as? AVPlayerViewController).map { [$0] } ?? controller.children.flatMap(players)
         }
@@ -81,12 +74,8 @@ private actor CachedPlaybackService: RemoteFileService {
         let player = try XCTUnwrap(playback.player)
         await player.seek(to: CMTime(seconds: 0.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         let state = NativeVideoState()
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previousWindow = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: NativeVideoFixture(playback: playback, state: state))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        let window = try TestWindow.show(NativeVideoFixture(playback: playback, state: state))
+        defer { window.close() }
         func native(_ root: UIViewController) -> AVPlayerViewController? {
             if let value = root as? AVPlayerViewController { return value }
             if let presented = root.presentedViewController, let value = native(presented) { return value }
@@ -471,13 +460,9 @@ private actor CachedPlaybackService: RemoteFileService {
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0))
         let profile = ConnectionProfile(name: "Playback UI", host: "fixture.invalid", username: "fixture", identityID: UUID())
         let entry = RemoteEntry(name: "Sample video.mp4", path: "/Projects/Sample video.mp4", kind: .file)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previousWindow = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: RemoteMediaView(model: model, profile: profile,
+        let window = try TestWindow.show(RemoteMediaView(model: model, profile: profile,
             entry: entry, kind: .video, refreshID: 0).environment(\.scenePhase, .active))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey() }
+        defer { window.close() }
         func players(_ controller: UIViewController) -> [AVPlayerViewController] {
             (controller as? AVPlayerViewController).map { [$0] } ?? controller.children.flatMap(players)
         }

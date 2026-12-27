@@ -68,15 +68,6 @@ private struct LongDocumentFixture: View {
         return Int(info.phys_footprint) >> 20
     }
 
-    private func textViews(_ root: UIView) -> [UITextInteractionView] {
-        var out: [UITextInteractionView] = []
-        func visit(_ view: UIView) {
-            if let view = view as? UITextInteractionView { out.append(view) }
-            view.subviews.forEach(visit)
-        }
-        visit(root); return out
-    }
-
     private func documentScroll(_ view: UIView) -> UIScrollView? {
         if let value = view as? UIScrollView, value.contentSize.height > 2_000 { return value }
         return view.subviews.lazy.compactMap { self.documentScroll($0) }.first
@@ -94,13 +85,13 @@ private struct LongDocumentFixture: View {
 
     /// How many screens high the pieces with views are between them.
     private func screensWithViews(_ window: UIWindow, _ scroll: UIScrollView) -> CGFloat {
-        textViews(window).reduce(0) { $0 + $1.bounds.height } / scroll.bounds.height
+        window.views(UITextInteractionView.self).reduce(0) { $0 + $1.bounds.height } / scroll.bounds.height
     }
 
     /// How much of the four screens from the top of the screen down has views, in screens.
     private func screensWithViewsAhead(_ window: UIWindow, _ scroll: UIScrollView) -> CGFloat {
         let top = scroll.contentOffset.y + scroll.adjustedContentInset.top, end = top + scroll.bounds.height * 4
-        return textViews(window).reduce(0) { sum, view in
+        return window.views(UITextInteractionView.self).reduce(0) { sum, view in
             let frame = view.convert(view.bounds, to: scroll)
             return sum + max(0, min(frame.maxY, end) - max(frame.minY, top))
         } / scroll.bounds.height
@@ -147,16 +138,12 @@ private struct LongDocumentFixture: View {
         }
     }
 
-    private func open(_ text: String, _ state: LongDocumentFixtureState) async throws -> (window: UIWindow, scroll: UIScrollView, shown: Duration) {
+    private func open(_ text: String, _ state: LongDocumentFixtureState) async throws -> (window: TestWindow, scroll: UIScrollView, shown: Duration) {
         await state.navigation.prepare(text: text, markdown: true)
         XCTAssertEqual(state.navigation.index?.isDivided, true)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        addTeardownBlock { @MainActor in window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
         let started = ContinuousClock.now
-        window.rootViewController = UIHostingController(rootView: LongDocumentFixture(text: text, state: state))
-        window.makeKeyAndVisible()
+        let window = try TestWindow.show(LongDocumentFixture(text: text, state: state))
+        addTeardownBlock { @MainActor in window.close() }
         try await waitUntil(30, { self.documentScroll(window) != nil }, "The document was never shown")
         let shown = ContinuousClock.now - started
         return (window, try XCTUnwrap(documentScroll(window)), shown)
@@ -177,7 +164,7 @@ private struct LongDocumentFixture: View {
     /// How many characters into its piece the text at the top of the screen is.
     private func characterAtTop(_ window: UIWindow, _ scroll: UIScrollView) throws -> Int {
         let top = scroll.convert(CGPoint(x: scroll.bounds.midX, y: scroll.contentOffset.y + scroll.adjustedContentInset.top + 4), to: window)
-        let text = try XCTUnwrap(textViews(window).first {
+        let text = try XCTUnwrap(window.views(UITextInteractionView.self).first {
             let frame = $0.convert($0.bounds, to: window)
             return frame.minY <= top.y && frame.maxY > top.y
         }, "The top of the screen is between two pieces")
@@ -275,7 +262,7 @@ private struct LongDocumentFixture: View {
         // The end of the document is its last piece, shown.
         let last = try await place(state, scroll)
         XCTAssertGreaterThanOrEqual(last.piece, pieces - 3)
-        XCTAssertTrue(textViews(window).contains { $0.convert($0.bounds, to: window).maxY > window.bounds.height / 2 })
+        XCTAssertTrue(window.views(UITextInteractionView.self).contains { $0.convert($0.bounds, to: window).maxY > window.bounds.height / 2 })
     }
 
     func testAHeadingInAPieceWithoutViewsIsShownAndScrollingUpFromItMovesNothingOnScreen() async throws {
@@ -291,7 +278,7 @@ private struct LongDocumentFixture: View {
         XCTAssertLessThanOrEqual(abs(shown.piece - piece), 1, "The screen is on the piece the heading is in, and stays there as those around it are given their views")
 
         // Every piece above is yet to be measured, and each takes its real height as it comes near.
-        let sampler = Sampler(window: window) { [unowned self] in self.textViews($0) }
+        let sampler = Sampler(window: window) { $0.views(UITextInteractionView.self) }
         sampler.start()
         try await self.scroll(scroll, by: -9_000, sampler: sampler)
         try await settle(scroll)
@@ -325,7 +312,7 @@ private struct LongDocumentFixture: View {
         let saved = try await place(first, firstScroll)
         XCTAssertGreaterThan(saved.piece, 100)
         await first.position.flush()
-        firstWindow.isHidden = true; firstWindow.rootViewController = nil
+        firstWindow.close()
 
         let state = LongDocumentFixtureState()
         await state.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
@@ -335,7 +322,7 @@ private struct LongDocumentFixture: View {
         let shown = try await place(state, scroll)
         XCTAssertEqual(shown.piece, saved.piece)
         XCTAssertEqual(shown.fraction, saved.fraction, accuracy: 0.03)
-        XCTAssertTrue(textViews(window).contains {
+        XCTAssertTrue(window.views(UITextInteractionView.self).contains {
             let frame = $0.convert($0.bounds, to: window)
             return frame.minY < window.bounds.height / 2 && frame.maxY > window.bounds.height / 2
         }, "The piece has its views")
@@ -383,7 +370,7 @@ private struct LongDocumentFixture: View {
         try await settle(firstScroll, for: .milliseconds(1_500))
         let saved = try await place(first, firstScroll)
         await first.position.flush()
-        firstWindow.isHidden = true; firstWindow.rootViewController = nil
+        firstWindow.close()
 
         let state = LongDocumentFixtureState()
         await state.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
@@ -441,7 +428,7 @@ private struct LongDocumentFixture: View {
         let (window, scroll, _) = try await open(text, state)
         try await settle(scroll)
         let keeper = try XCTUnwrap(keeper(window))
-        func texts() -> [CGRect] { textViews(window).map { $0.convert($0.bounds, to: window) } }
+        func texts() -> [CGRect] { window.views(UITextInteractionView.self).map { $0.convert($0.bounds, to: window) } }
         func lines() -> [CGRect] { marks(window) }
         XCTAssertEqual(lines().count, 0, "None with the document still and its text there")
 
@@ -490,7 +477,7 @@ private struct LongDocumentFixture: View {
         let (window, scroll, _) = try await open(text, state)
         try await settle(scroll)
         let keeper = try XCTUnwrap(keeper(window))
-        func texts() -> [CGRect] { textViews(window).map { $0.convert($0.bounds, to: window) } }
+        func texts() -> [CGRect] { window.views(UITextInteractionView.self).map { $0.convert($0.bounds, to: window) } }
         func lines() -> [CGRect] { marks(window) }
 
         // Among text that is built, a finger is nothing to wait for.
@@ -579,7 +566,7 @@ private struct LongDocumentFixture: View {
         let state = LongDocumentFixtureState()
         let (window, scroll, _) = try await open(text, state)
         try await settle(scroll)
-        weak var selected = try XCTUnwrap(textViews(window).first)
+        weak var selected = try XCTUnwrap(window.views(UITextInteractionView.self).first)
         let model = try XCTUnwrap(selected?.model)
         model.selectedRange = TextRange(start: model.startPosition, end: model.endPosition)
         try await Task.sleep(for: .milliseconds(200))
@@ -601,7 +588,7 @@ private struct LongDocumentFixture: View {
         let state = LongDocumentFixtureState()
         let (window, scroll, _) = try await open(text, state)
         try await settle(scroll)
-        let views = textViews(window)
+        let views = window.views(UITextInteractionView.self)
         let first = try XCTUnwrap(views.first?.model), last = try XCTUnwrap(views.last?.model)
         XCTAssertFalse(first === last)
         first.selectedRange = TextRange(start: first.startPosition, end: first.endPosition)
@@ -648,17 +635,14 @@ private struct LongDocumentFixture: View {
 
         // 1. Widest line at line 105 (in an offscreen chunk) still gives the horizontal scroll view
         //    its full horizontal scroll width.
-        func allScrolls(_ root: UIView) -> [UIScrollView] {
-            (root is UIScrollView ? [root as! UIScrollView] : []) + root.subviews.flatMap(allScrolls)
-        }
-        let codeScroll = try XCTUnwrap(allScrolls(window).first { $0 !== scroll && $0.contentSize.width > $0.bounds.width + 200 },
+        let codeScroll = try XCTUnwrap(window.views(UIScrollView.self).first { $0 !== scroll && $0.contentSize.width > $0.bounds.width + 200 },
                                        "The chunked listing kept the full width of its widest offscreen line")
         XCTAssertGreaterThan(codeScroll.contentSize.width, 900)
 
         // 2. Selection & copy across chunk 0 -> all-blank chunk 1 -> chunk 2 preserves the exact
         //    newlines, reconciles the active selection itself as offscreen chunks mount, keeps
         //    offset math consistent with copied text, and reconstructs a single Swift code block.
-        let codeOverlay = try XCTUnwrap(textViews(codeScroll).first)
+        let codeOverlay = try XCTUnwrap(codeScroll.views(UITextInteractionView.self).first)
         let model = codeOverlay.model
         let initialEnd = model.endPosition
         // Selecting triggers retainAllChunks so every chunk in the code block mounts while the
@@ -692,13 +676,13 @@ private struct LongDocumentFixture: View {
         await state.navigation.search(inSource: false)
         XCTAssertEqual(state.navigation.matches.count, 1)
         try await waitUntil(6, { state.navigation.pendingRevealID == nil }, "Find revealed the trailing-blank listing")
-        let trailingScroll = try XCTUnwrap(allScrolls(window).first { candidate in
-            candidate !== scroll && textViews(candidate).first.map {
+        let trailingScroll = try XCTUnwrap(window.views(UIScrollView.self).first { candidate in
+            candidate !== scroll && candidate.views(UITextInteractionView.self).first.map {
                 let m = $0.model
                 return m.attributedText(in: TextRange(start: m.startPosition, end: m.endPosition)).string.contains("trailing_blank_probe")
             } == true
         }, "Found the trailing-blank probe code listing")
-        let trailingModel = try XCTUnwrap(textViews(trailingScroll).first?.model)
+        let trailingModel = try XCTUnwrap(trailingScroll.views(UITextInteractionView.self).first?.model)
         trailingModel.selectedRange = TextRange(start: trailingModel.startPosition, end: trailingModel.endPosition)
         try await waitUntil(4, {
             trailingModel.offset(from: trailingModel.startPosition, to: trailingModel.endPosition) == trailingBlankListing.utf16.count
@@ -746,12 +730,12 @@ private struct LongDocumentFixture: View {
         let state = LongDocumentFixtureState()
         let (window, scroll) = try await openUndivided(richMarkdown, state)
         try await waitUntil(4, {
-            self.allViews(window).contains { $0 is ProsePieceView } &&
-            self.textViews(window).contains { $0.model.hasText }
+            window.subtree.contains { $0 is ProsePieceView } &&
+            window.views(UITextInteractionView.self).contains { $0.model.hasText }
         }, "ProsePieceView and its UITextInteractionView must mount for prose-only Markdown")
 
-        let proseView = try XCTUnwrap(allViews(window).compactMap { $0 as? ProsePieceView }.first)
-        let proseOverlay = try XCTUnwrap(textViews(window).first { $0.model.hasText })
+        let proseView = try XCTUnwrap(window.views(ProsePieceView.self).first)
+        let proseOverlay = try XCTUnwrap(window.views(UITextInteractionView.self).first { $0.model.hasText })
         let fullProseRange = TextRange(start: proseOverlay.model.startPosition, end: proseOverlay.model.endPosition)
         let proseAttributed = proseOverlay.model.attributedText(in: fullProseRange)
         let proseFormatter = Formatter(proseAttributed)
@@ -760,31 +744,25 @@ private struct LongDocumentFixture: View {
 
         // 2. Compare against SwiftUI fallback StructuredText (no proseStyle) for exact copy parity.
         let prepared = try DocumentPolicy.prepareMarkdown(richMarkdown, preserveImages: true, preserveDocumentLinks: true)
-        let fallbackWindow = UIWindow(windowScene: try XCTUnwrap(window.windowScene))
-        fallbackWindow.rootViewController = UIHostingController(
-            rootView: ScrollView {
-                StructuredText(prepared)
-                    .padding(20)
-                    .frame(maxWidth: 760, alignment: .leading)
-            }
-            .textual.textSelection(.enabled)
-        )
-        fallbackWindow.makeKeyAndVisible()
-        defer { fallbackWindow.isHidden = true; fallbackWindow.rootViewController = nil }
+        let fallbackWindow = try TestWindow.show(ScrollView {
+            StructuredText(prepared)
+                .padding(20)
+                .frame(maxWidth: 760, alignment: .leading)
+        }
+        .textual.textSelection(.enabled))
+        defer { fallbackWindow.close() }
         try await waitUntil(4, {
-            self.textViews(fallbackWindow).contains { $0.model.hasText }
+            fallbackWindow.views(UITextInteractionView.self).contains { $0.model.hasText }
         }, "Fallback StructuredText must mount for copy parity comparison")
-        XCTAssertFalse(allViews(fallbackWindow).contains { $0 is ProsePieceView }, "Default style without proseStyle must stay on fallback")
-        let fallbackOverlay = try XCTUnwrap(textViews(fallbackWindow).first { $0.model.hasText })
+        XCTAssertFalse(fallbackWindow.subtree.contains { $0 is ProsePieceView }, "Default style without proseStyle must stay on fallback")
+        let fallbackOverlay = try XCTUnwrap(fallbackWindow.views(UITextInteractionView.self).first { $0.model.hasText })
         let fullFallbackRange = TextRange(start: fallbackOverlay.model.startPosition, end: fallbackOverlay.model.endPosition)
         let fallbackFormatter = Formatter(fallbackOverlay.model.attributedText(in: fullFallbackRange))
         let expectedPlain = fallbackFormatter.plainText()
         let canonicalHTML = Formatter(prepared).html().replacingOccurrences(of: "\n<hr />\n", with: "\n")
         XCTAssertEqual(prosePlain, expectedPlain, "ProseText plain-text copy must match StructuredText byte-for-byte")
         XCTAssertEqual(proseHTML, canonicalHTML, "ProseText HTML copy must match canonical Formatter(prepared).html() byte-for-byte")
-        fallbackWindow.isHidden = true
-        fallbackWindow.rootViewController = nil
-        window.makeKeyAndVisible()
+        fallbackWindow.close()
 
         // 3. Verify link hit-testing and lazy UITextInteraction installation on hitTest.
         var guideLinkPoint: CGPoint?
@@ -845,7 +823,7 @@ private struct LongDocumentFixture: View {
         try await waitUntil(4, { state.navigation.pendingRevealID == nil && scroll.contentOffset.y > 400 }, "Find reveal must scroll to distant needle inside ProsePieceView")
         state.navigation.isFinding = false
         state.navigation.query = ""
-        try await waitUntil(4, { !self.allViews(proseView).contains { $0 is NavigationRevealBridge.Probe } }, "Clearing Find must disarm and remove reveal probe")
+        try await waitUntil(4, { !proseView.subtree.contains { $0 is NavigationRevealBridge.Probe } }, "Clearing Find must disarm and remove reveal probe")
 
         // 6. Verify Dynamic Type reflow updates laid-out height and retains link hit-testing.
         let heightAtLarge = proseView.bounds.height
@@ -867,8 +845,8 @@ private struct LongDocumentFixture: View {
         let codeMarkdown = "# Code Fallback\n\n```swift\nlet answer = 42\n```\n"
         let codeState = LongDocumentFixtureState()
         let (codeWindow, _) = try await openUndivided(codeMarkdown, codeState)
-        try await waitUntil(4, { self.textViews(codeWindow).contains { $0.model.hasText } }, "Code document must render")
-        XCTAssertFalse(allViews(codeWindow).contains { $0 is ProsePieceView }, "Code block document must fall back to SwiftUI BlockContent")
+        try await waitUntil(4, { codeWindow.views(UITextInteractionView.self).contains { $0.model.hasText } }, "Code document must render")
+        XCTAssertFalse(codeWindow.subtree.contains { $0 is ProsePieceView }, "Code block document must fall back to SwiftUI BlockContent")
         StructuredText.clearProseLayoutCache()
     }
 
@@ -959,46 +937,35 @@ private struct LongDocumentFixture: View {
         Closing paragraph after the quotation.
         """
         let preparedParity = try DocumentPolicy.prepareMarkdown(parityMarkdown, preserveImages: true, preserveDocumentLinks: true)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-
-        let nativeWindow = UIWindow(windowScene: scene)
-        nativeWindow.rootViewController = UIHostingController(
-            rootView: ScrollView {
-                StructuredText(preparedParity)
-                    .textual.structuredTextStyle(.reader)
-                    .textual.textSelection(.enabled)
-                    .frame(width: 350, alignment: .leading)
-            }
-            .environment(\.dynamicTypeSize, .large)
-        )
-        nativeWindow.makeKeyAndVisible()
-        defer { nativeWindow.isHidden = true; nativeWindow.rootViewController = nil; previous?.makeKey() }
+        let nativeWindow = try TestWindow.show(ScrollView {
+            StructuredText(preparedParity)
+                .textual.structuredTextStyle(.reader)
+                .textual.textSelection(.enabled)
+                .frame(width: 350, alignment: .leading)
+        }
+        .environment(\.dynamicTypeSize, .large))
+        defer { nativeWindow.close() }
         try await waitUntil(4, {
-            self.allViews(nativeWindow).contains { $0 is ProsePieceView } &&
-            self.textViews(nativeWindow).contains { $0.model.hasText }
+            nativeWindow.subtree.contains { $0 is ProsePieceView } &&
+            nativeWindow.views(UITextInteractionView.self).contains { $0.model.hasText }
         }, "Native ProseText parity window must mount")
-        let nativeView = try XCTUnwrap(allViews(nativeWindow).compactMap { $0 as? ProsePieceView }.first)
+        let nativeView = try XCTUnwrap(nativeWindow.views(ProsePieceView.self).first)
         let nativeBlocks = try XCTUnwrap(nativeView.layout?.blocks)
 
-        let swiftUIWindow = UIWindow(windowScene: scene)
-        swiftUIWindow.rootViewController = UIHostingController(
-            rootView: ScrollView {
-                StructuredText(preparedParity)
-                    .environment(\.proseStyle, nil)
-                    .textual.structuredTextStyle(.reader)
-                    .textual.textSelection(.enabled)
-                    .frame(width: 350, alignment: .leading)
-            }
-            .environment(\.dynamicTypeSize, .large)
-        )
-        swiftUIWindow.makeKeyAndVisible()
-        defer { swiftUIWindow.isHidden = true; swiftUIWindow.rootViewController = nil }
+        let swiftUIWindow = try TestWindow.show(ScrollView {
+            StructuredText(preparedParity)
+                .environment(\.proseStyle, nil)
+                .textual.structuredTextStyle(.reader)
+                .textual.textSelection(.enabled)
+                .frame(width: 350, alignment: .leading)
+        }
+        .environment(\.dynamicTypeSize, .large))
+        defer { swiftUIWindow.close() }
         try await waitUntil(4, {
-            self.textViews(swiftUIWindow).contains { $0.model.hasText }
+            swiftUIWindow.views(UITextInteractionView.self).contains { $0.model.hasText }
         }, "SwiftUI ReaderMarkdownStyle fallback window must mount")
-        XCTAssertFalse(allViews(swiftUIWindow).contains { $0 is ProsePieceView })
-        let swiftUIOverlay = try XCTUnwrap(textViews(swiftUIWindow).first { $0.model.hasText })
+        XCTAssertFalse(swiftUIWindow.subtree.contains { $0 is ProsePieceView })
+        let swiftUIOverlay = try XCTUnwrap(swiftUIWindow.views(UITextInteractionView.self).first { $0.model.hasText })
         let swiftUIRects: [(text: String, minY: CGFloat, maxY: CGFloat)] = (0..<nativeBlocks.count).compactMap { idx in
             let text = nativeBlocks[idx].attributedString.string
             // Find matching block origin in SwiftUI overlay via character offset.
@@ -1019,8 +986,8 @@ private struct LongDocumentFixture: View {
             let swiftUIGap = swiftUIRects[i].minY - swiftUIRects[i - 1].maxY
             XCTAssertEqual(nativeGap, swiftUIGap, accuracy: 3.5, "Gap before block \(i) (\(nativeBlocks[i].attributedString.string.prefix(20))) must match SwiftUI")
         }
-        swiftUIWindow.isHidden = true; swiftUIWindow.rootViewController = nil
-        nativeWindow.isHidden = true; nativeWindow.rootViewController = nil
+        swiftUIWindow.close()
+        nativeWindow.close()
 
         // 5. VoiceOver merged styled link, link-only activation, live openURL, and selection toggle.
         let linkOnlyDoc = try DocumentPolicy.prepareMarkdown(
@@ -1043,7 +1010,7 @@ private struct LongDocumentFixture: View {
             onSelectionChanged: nil
         )
         // Selection disabled: no UITextInteractionView, but fallback tap recognizer is installed.
-        XCTAssertFalse(allViews(pieceView).contains { $0 is UITextInteractionView })
+        XCTAssertFalse(pieceView.subtree.contains { $0 is UITextInteractionView })
         XCTAssertFalse(pieceView.gestureRecognizers?.isEmpty ?? true, "Links must keep a tap handler when selection is disabled")
         // VoiceOver: merged bold+plain link produces ONE custom action, link-only + inline link elements are in-tree and activate live openURL.
         let linkAX = try XCTUnwrap(pieceView.accessibilityElements as? [UIAccessibilityElement])
@@ -1071,7 +1038,7 @@ private struct LongDocumentFixture: View {
         XCTAssertTrue(openedURLs.isEmpty)
         XCTAssertEqual(secondOpened.map(\.absoluteString), ["https://example.com/boldlink", "https://example.com/merged"])
         // Enabling selection after first layout must populate selectionModel immediately.
-        let enabledOverlay = try XCTUnwrap(allViews(pieceView).compactMap { $0 as? UITextInteractionView }.first)
+        let enabledOverlay = try XCTUnwrap(pieceView.views(UITextInteractionView.self).first)
         XCTAssertTrue(enabledOverlay.model.hasText, "Enabling selection on an existing layout must populate selectionModel")
 
         // 5b. Links rotor with two links on one line must advance cleanly across a layout/cache refresh.
@@ -1307,7 +1274,7 @@ private struct LongDocumentFixture: View {
         let (mixedWindow, mixedScroll, _) = try await open(leadingCodeDoc, mixedHostState)
         try await settle(mixedScroll)
         let mixedKeeper = try XCTUnwrap(keeper(mixedWindow))
-        let targetTextView = try XCTUnwrap(textViews(mixedWindow).first { view in
+        let targetTextView = try XCTUnwrap(mixedWindow.views(UITextInteractionView.self).first { view in
             // Outer prose UITextInteractionView (not inside a code-block Overflow horizontal scroll view)
             var ancestor = view.superview
             while let a = ancestor, a !== mixedScroll {
@@ -1424,9 +1391,9 @@ private struct LongDocumentFixture: View {
         """
         let state = LongDocumentFixtureState()
         let (window, _) = try await openUndivided(markdown, state)
-        try await waitUntil(8, { self.textViews(window).contains { $0.model.hasText && !self.isInsideHorizontalScroll($0, window) } },
+        try await waitUntil(8, { window.views(UITextInteractionView.self).contains { $0.model.hasText && !self.isInsideHorizontalScroll($0, window) } },
                             "The outer prose selection model must mount")
-        let outer = try XCTUnwrap(textViews(window).first { $0.model.hasText && !isInsideHorizontalScroll($0, window) })
+        let outer = try XCTUnwrap(window.views(UITextInteractionView.self).first { $0.model.hasText && !isInsideHorizontalScroll($0, window) })
         let modelLength = outer.model.offset(from: outer.model.startPosition, to: outer.model.endPosition)
         guard case .text(let prepared) = try XCTUnwrap(state.navigation.index?.parts.first).content else {
             return XCTFail("Expected one text part")
@@ -1466,27 +1433,13 @@ private struct LongDocumentFixture: View {
         return scrolls > 1
     }
 
-    private func openUndivided(_ text: String, _ state: LongDocumentFixtureState) async throws -> (window: UIWindow, scroll: UIScrollView) {
+    private func openUndivided(_ text: String, _ state: LongDocumentFixtureState) async throws -> (window: TestWindow, scroll: UIScrollView) {
         await state.navigation.prepare(text: text, markdown: true)
         XCTAssertEqual(state.navigation.index?.isDivided, false)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        addTeardownBlock { @MainActor in window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        window.rootViewController = UIHostingController(rootView: LongDocumentFixture(text: text, state: state))
-        window.makeKeyAndVisible()
-        try await waitUntil(10, { self.allViews(window).contains { $0 is UIScrollView } }, "The undivided document scroll view must mount")
-        return (window, try XCTUnwrap(allViews(window).compactMap { $0 as? UIScrollView }.first))
-    }
-
-    private func allViews(_ root: UIView) -> [UIView] {
-        var out: [UIView] = []
-        func walk(_ view: UIView) {
-            out.append(view)
-            for child in view.subviews { walk(child) }
-        }
-        walk(root)
-        return out
+        let window = try TestWindow.show(LongDocumentFixture(text: text, state: state))
+        addTeardownBlock { @MainActor in window.close() }
+        try await waitUntil(10, { window.subtree.contains { $0 is UIScrollView } }, "The undivided document scroll view must mount")
+        return (window, try XCTUnwrap(window.views(UIScrollView.self).first))
     }
 
     private static func codeListingsSource(blocks targetBlocks: Int, language: String?, withProse: Bool, lineRange: ClosedRange<Int> = 60...140) -> String {

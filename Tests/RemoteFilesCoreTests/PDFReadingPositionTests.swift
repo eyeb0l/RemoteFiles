@@ -61,15 +61,10 @@ private final class SuspendedFindDocument: PDFDocument {
         }
         try data.write(to: url)
     }
-    private func views(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(views) }
-    private func pdfView(_ window: UIWindow) -> RestoringPDFView? { views(window).compactMap { $0 as? RestoringPDFView }.first }
+    private func pdfView(_ window: UIWindow) -> RestoringPDFView? { window.views(RestoringPDFView.self).first }
     private func host(_ state: PDFFixtureState) throws -> UIWindow {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }
-        let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: PDFFixture(state: state))
-        window.makeKeyAndVisible()
-        addTeardownBlock { @MainActor in window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        let window = try TestWindow.show(PDFFixture(state: state))
+        addTeardownBlock { @MainActor in window.close() }
         return window
     }
 
@@ -148,18 +143,15 @@ private final class SuspendedFindDocument: PDFDocument {
         XCTAssertTrue(source.write(to: protected, withOptions: [.ownerPasswordOption: "fixture-owner", .userPasswordOption: "fixture-reader"]))
         let navigation = PDFNavigationState()
         navigation.load(try XCTUnwrap(PDFDocument(url: protected)), position: nil)
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }, window = UIWindow(windowScene: scene)
         func reader(_ phase: ScenePhase, foreground: Bool) -> some View {
             PDFReaderView(navigation: navigation, filename: "protected.pdf", readingPosition: nil,
                           foreground: foreground, confirmExternalLink: { _ in XCTFail("Locked document sent a link") })
                 .environment(\.scenePhase, phase)
         }
         let host = UIHostingController(rootView: reader(.active, foreground: true))
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
-        func field() -> UITextField? { views(window).compactMap { $0 as? UITextField }.first { $0.isSecureTextEntry } }
+        let window = try TestWindow.show(host)
+        defer { window.close() }
+        func field() -> UITextField? { window.views(UITextField.self).first { $0.isSecureTextEntry } }
         try await waitUntil { field() != nil }
         let secure = try XCTUnwrap(field())
         XCTAssertNil(pdfView(window))
@@ -274,14 +266,11 @@ private final class SuspendedFindDocument: PDFDocument {
         XCTAssertEqual(navigation.outline.map(\.title), ["Chapter", "Section"])
         XCTAssertEqual(navigation.outline.map(\.level), [0, 1])
         XCTAssertEqual(navigation.outline.map(\.pageNumber), [3, 7])
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let previous = scene.windows.first { $0.isKeyWindow }, window = UIWindow(windowScene: scene)
         var confirmed: [URL] = [], opened: [URL] = []
-        window.rootViewController = UIHostingController(rootView: PDFReaderView(navigation: navigation, filename: "outline.pdf",
+        let window = try TestWindow.show(PDFReaderView(navigation: navigation, filename: "outline.pdf",
             readingPosition: position, foreground: true, confirmExternalLink: { confirmed.append($0) })
             .environment(\.openURL, OpenURLAction { opened.append($0); return .handled }))
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        defer { window.close() }
         try await waitUntil { self.pdfView(window)?.isRestored == true }
         let view = try XCTUnwrap(pdfView(window))
         let http = try XCTUnwrap(URL(string: "http://example.com/")), https = try XCTUnwrap(URL(string: "https://example.com/"))
