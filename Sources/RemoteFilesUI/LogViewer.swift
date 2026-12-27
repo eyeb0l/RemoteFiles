@@ -32,7 +32,7 @@ struct LogWindow: Sendable {
             run += 1
             if wrapped + run >= 32 { break }
         }
-        guard wrapped + run < 32, !["PRIVATE KEY", "SECRET KEY", "Private-Lines:", "Private-MAC:"].contains(where: {
+        guard wrapped + run < 32, !PrivateKeyRedaction.hasKeyMarker(text), !["Private-Lines:", "Private-MAC:"].contains(where: {
             text.range(of: $0, options: .caseInsensitive) != nil
         }) else { throw RemoteFileError.unavailable("The log may contain key material. Preview is unavailable.") }
         self.text = text
@@ -51,10 +51,18 @@ struct LogWindow: Sendable {
         return (String(text[start...]), start > text.startIndex)
     }
 
+    /// Whether the last lines can be offered at all: every byte has to be checked, so a larger log can't be opened.
+    static func canRead(_ entry: RemoteEntry) -> Bool {
+        supports(entry.name) && entry.navigationRoot == nil && (entry.size ?? 0) <= UInt64(limit)
+    }
+
+    /// A log may be written to while it is read, so unlike a comparison this doesn't ask for one unchanging
+    /// version: only the bytes checked are ever shown.
     static func read(service: any RemoteFileService, profile: ConnectionProfile, entry: RemoteEntry) async throws -> Self {
         guard supports(entry.name), entry.navigationRoot == nil else { throw RemoteFileError.unsupportedFile }
-        let (bytes, _) = try await service.readVerifiedSnapshot(profile: profile, entry: entry, limit: limit)
-        return try Self(bytes)
+        let opened = try await service.readVersionedSearchFile(profile: profile, path: entry.path, canonicalRoot: entry.selectionRoot, limit: limit)
+        try Task.checkCancellation()
+        return try Self(opened.data)
     }
 }
 
@@ -64,6 +72,7 @@ struct LogViewer: View {
     @State private var window: LogWindow?
     @State private var count = 200
     @State private var refresh = 0
+    @State private var loads = 0
     @State private var failure: String?
     @State private var follow = false
     @State private var output = ""
@@ -86,20 +95,22 @@ struct LogViewer: View {
                 ToolbarItem { Toggle("Follow", isOn: $follow).disabled(window == nil) }
             }
             .task(id: "\(refresh)-\(model.isForeground)-\(model.sessionRevision)") {
-                window = nil; output = ""; failure = nil; count = 200
+                // While following, the lines on screen stay until newer ones have been checked.
+                if !follow || !model.isForeground { window = nil; output = ""; count = 200 }
+                failure = nil
                 guard model.isForeground else { follow = false; return }
                 let generation = model.listingGeneration(profile.id)
                 do {
                     let value = try await LogWindow.read(service: model.searchService, profile: profile, entry: entry)
                     guard !Task.isCancelled, generation == model.listingGeneration(profile.id) else { return }
-                    window = value
+                    window = value; loads += 1
                 } catch {
                     guard !Task.isCancelled else { return }
                     follow = false; failure = error.localizedDescription
                     if model.isSecurityError(error) { dismiss(); model.handle(error, profile: profile) }
                 }
             }
-            .task(id: "\(window != nil)-\(count)-\(refresh)-\(follow)") {
+            .task(id: "\(window != nil)-\(loads)-\(count)-\(follow)") {
                 guard let window else { return }
                 let lines = count
                 let tail = await Task.detached { window.tail(lines) }.value

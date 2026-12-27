@@ -24,7 +24,7 @@ private struct SnapshotReadFixture: RemoteFileService {
 }
 
 @MainActor final class DocumentEditorTests: XCTestCase {
-    func testComparisonAndLogRequireTheVersionOfTheOpenedFile() async throws {
+    func testComparisonRequiresTheVersionOfTheOpenedFileButALogMayGrow() async throws {
         let profile = ConnectionProfile(name: "Demo", host: "demo.invalid", username: "demo", identityID: UUID(), startingDirectory: "/")
         let file = RemoteEntry(name: "app.log", path: "/docs/app.log", kind: .file, size: 5, modifiedAt: Date(timeIntervalSince1970: 120))
         for version in [RemoteFileVersion(size: 5, modifiedAt: Date(timeIntervalSince1970: 121)), nil] {
@@ -35,10 +35,9 @@ private struct SnapshotReadFixture: RemoteFileService {
             } catch RemoteFileError.operationFailed {
                 XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(RemoteFileError.operationFailed("changed")))
             }
-            do {
-                _ = try await LogWindow.read(service: service, profile: profile, entry: file)
-                XCTFail("A snapshot from a different handle must not be displayed")
-            } catch RemoteFileError.operationFailed {}
+            // A log is written to while it is read. The bytes checked are still the bytes shown.
+            let log = try await LogWindow.read(service: service, profile: profile, entry: file)
+            XCTAssertEqual(log.tail(200).text, "other")
         }
         let expected = try XCTUnwrap(RemoteFileVersion(size: file.size, modifiedAt: file.modifiedAt))
         let service = CoalescingFileService(base: SnapshotReadFixture(file: file, opened: expected))
@@ -47,8 +46,14 @@ private struct SnapshotReadFixture: RemoteFileService {
         XCTAssertEqual(comparison.text, "other")
         XCTAssertEqual(comparison.format.data(for: comparison.text), comparison.bytes)
         XCTAssertEqual(comparison.lines, ["− 1  other", "+ 1  draft"])
-        let log = try await LogWindow.read(service: service, profile: profile, entry: file)
-        XCTAssertEqual(log.tail(200).text, "other")
+    }
+
+    func testLastLinesAreOfferedOnlyForALogThatCanBeChecked() {
+        func log(_ size: UInt64?, name: String = "app.log") -> RemoteEntry { .init(name: name, path: "/docs/" + name, kind: .file, size: size) }
+        XCTAssertTrue(LogWindow.canRead(log(UInt64(LogWindow.limit))))
+        XCTAssertTrue(LogWindow.canRead(log(nil)))
+        XCTAssertFalse(LogWindow.canRead(log(UInt64(LogWindow.limit) + 1)), "It would only be refused after the tap")
+        XCTAssertFalse(LogWindow.canRead(log(5, name: "notes.md")))
     }
 
     func testLogsChooseLinesOnlyAfterCheckingTheWholeSnapshot() throws {
@@ -74,6 +79,11 @@ private struct SnapshotReadFixture: RemoteFileService {
         let ordinary = "start\r\n\t  worker 3: sent 64 bytes\n  job complete\n"
         XCTAssertEqual(try LogWindow(Data(ordinary.utf8)).tail(200).text, ordinary)
         XCTAssertThrowsError(try LogWindow(Data((SyntheticKey.begin("RSA") + "\n" + fragment).utf8)))
+        // Rotation cut the file inside the opening line, and the closing one isn't written yet.
+        XCTAssertThrowsError(try LogWindow(Data(("PRIVATE KEY-----\nQUJD REVG\n" + lines).utf8)))
+        XCTAssertThrowsError(try LogWindow(Data(#"{"body":"-----BEGIN PRIVATE KEY-----\nQUJD"}"#.utf8)))
+        let mentions = "sshd: loaded private key /etc/ssh/host\n---- restart ----\nno secret key configured\n"
+        XCTAssertEqual(try LogWindow(Data(mentions.utf8)).tail(200).text, mentions)
         XCTAssertThrowsError(try LogWindow(Data(repeating: 65, count: LogWindow.limit + 1)))
     }
 
@@ -90,6 +100,10 @@ private struct SnapshotReadFixture: RemoteFileService {
         let secret = SyntheticKey.begin("RSA") + "\n" + String(repeating: "A", count: 96) + "\n" + SyntheticKey.end("RSA")
         XCTAssertThrowsError(try EditorLines.safeText(Data(SyntheticKey.pem().utf8), filename: "draft.txt"))
         XCTAssertThrowsError(try EditorLines.safeText(Data(("a\n" + secret).utf8), filename: "draft.txt"))
+        // A key only just begun, too short for the reader to recognise.
+        XCTAssertThrowsError(try EditorLines.safeText(Data(("a\n" + SyntheticKey.begin("RSA").lowercased() + "\nAAAA").utf8), filename: "draft.txt"))
+        let guide = "# Keys\n\n| File | Use |\n|------|-----|\n| id_rsa | your private key |\n\n----\n\nNever share a secret key.\n"
+        XCTAssertEqual(try EditorLines.safeText(Data(guide.utf8), filename: "guide.md"), guide)
     }
     private var windows: [UIWindow] = []
     /// A text view holds its delegate weakly, as the editor's representable holds its coordinator.

@@ -31,6 +31,21 @@ public enum PrivateKeyRedaction {
         return Result(text: finder.maskedText(), hiddenKeys: finder.keys, isOnlyKeys: finder.isOnlyKeys())
     }
 
+    /// Whether a line names a private key beside a run of dashes, as every line that opens or closes one does.
+    /// For text that may hold part of a key, which `redact` needs more of to recognise. A line that only
+    /// mentions a private key has no dashes, and a table or rule elsewhere in the document doesn't count.
+    public static func hasKeyMarker(_ text: String) -> Bool {
+        for label in ["PRIVATE KEY", "SECRET KEY"] {
+            var rest = text.startIndex..<text.endIndex
+            while let found = text.range(of: label, options: .caseInsensitive, range: rest) {
+                let line = text.lineRange(for: found)
+                if text.range(of: "----", range: line) != nil { return true }
+                rest = max(line.upperBound, found.upperBound)..<text.endIndex
+            }
+        }
+        return false
+    }
+
     // MARK: - Recognizing a key
 
     private static let privateKey = Array("PRIVATE KEY".utf8)
