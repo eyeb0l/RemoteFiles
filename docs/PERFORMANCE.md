@@ -20,7 +20,7 @@ What limits each operation, what was measured from 7 November 2026 on, and how t
 | Listing 10,000 names on OpenSSH | The server | 850 ms, of which about 18 ms is client CPU (Mac) or 80 ms (iPhone). `sftp-server` looks up the owner and group of every entry |
 | Preparing rows | Formatting, then sorting | 127 ms per 10,000 rows on iPhone, over half of it formatting sizes and dates no one was looking at |
 | Downloads over a fast, distant link | The read window | Fixed at 16 reads, at most 1 MiB per round trip. On iPhone from a wired Mac at 150 ms added, 5.3 MiB/s fixed at 16, 13.2 growing, 15.2 fixed at 64; on a full link a fixed 64 gains 4% and makes folder taps 1.7 times slower. [Details](#read-window-pacing-on-the-phone-at-150-ms-keep-transferpacing) |
-| Downloads from a distant Linux server | The server's TCP, before the read window | On iPhone with 150 ms on the packets, a fixed 64 carries 12.4 MiB/s at the default 4 MiB send buffer limit and 15.5 MiB/s at 32 MiB; growing reaches 11.5. After a 5 s pause with slow start after idle on, the next transfer's first MiB takes 0.7 s longer whatever the window. [Details](#starting-at-the-last-transfers-window-measured-not-adopted) |
+| Downloads from a distant Linux server | The server's TCP, before the read window | On iPhone with 150 ms on the packets, a fixed 64 carries 12.4 MiB/s at the default 4 MiB send buffer limit and 15.5 MiB/s at 32 MiB; growing reaches 11.5. After a 5 s pause with slow start after idle on, the next transfer's first MiB takes 0.7 s longer whatever the window. [Details](#starting-at-the-last-transfers-window-in-the-download-queue) |
 | Downloads from the MacBook Air to this phone | The mesh node forwarding between two of its wireless clients | Plain TCP from the Air is no faster than SFTP, 7 to 14 MiB/s. From the wired Mac mini the same phone reads 77 MiB/s of plain TCP and 58 to 67 MiB/s by SFTP, and the Air sends the mini 95 MiB/s. The client used 7% of one core. [Details](#the-phones-download-cap-not-the-client) |
 | Scrolling | Nothing that grows with the folder | At 120 Hz, 8 to 10% of frames miss one refresh, and none misses two, at 100 rows as at 50,000 (iPhone) |
 
@@ -49,7 +49,7 @@ Each entry names the bottleneck, the evidence and the cost accepted.
 
 Foundation still decides every name the byte check can't rule out, so results don't change. *Cost:* row descriptions are worked out on demand at about 8 µs each, only for rows shown.
 
-**Transfers.** The read window starts at 16 and grows to 64 towards 1.5 × what the link delivers per round trip, using the shortest latency seen so queueing doesn't inflate it. Progress reaches the main actor at most ten times a second. *Cost:* up to 4 MiB in flight and an 8 MiB SSH receive window. Browsing during a transfer did not suffer, at any tested speed.
+**Transfers.** The read window starts at 16 and grows to 64 towards 1.5 × what the link delivers per round trip, using the shortest latency seen so queueing doesn't inflate it. A queued download starts at [the window the one before it settled at](#starting-at-the-last-transfers-window-in-the-download-queue). Progress reaches the main actor at most ten times a second. *Cost:* up to 4 MiB in flight and an 8 MiB SSH receive window. Browsing during a transfer did not suffer, at any tested speed.
 
 ## Results
 
@@ -426,7 +426,7 @@ A live search now takes about as long as an index build of the same files (3.67 
 
 ([free link](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone-150ms.jsonl), [capped](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone-150ms-100mbit.jsonl).) On the free link a fixed 64 is 15% faster and taps don't notice, since nothing queues. The growing window does reach 64, but it holds 57 reads in flight on average against 62: what it loses is the climb from 16 at the start of every transfer, which on a 64 MiB file at 150 ms is about four round trips. A limit of 128 doesn't help, for the same reason. On a full link a fixed 64 gains 4% and makes taps wait 1.7 times as long, as on the Mac. The first, weak-signal pass said the same in one sample: fixed 64 at 6.7 MiB/s with taps at 979 ms, growing at 5.9 MiB/s with taps at 411 ms ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-phone-window/phone-150ms-weak-wifi-smoke.jsonl)).
 
-**Decision.** Nothing changed. The phone shows a real gain for a fixed 64 only where the link has room to spare, and the same setting costs browsing wherever the link is full. Which of the two a person is on can't be known before the transfer starts, and the growing window keeps taps fast on both. *Would reverse it:* a rule that starts nearer 64 where the link has room, without queueing more where it is full; carrying the last settled window between transfers on one connection was the candidate, since [measured and not adopted](#starting-at-the-last-transfers-window-measured-not-adopted).
+**Decision.** Nothing changed. The phone shows a real gain for a fixed 64 only where the link has room to spare, and the same setting costs browsing wherever the link is full. Which of the two a person is on can't be known before the transfer starts, and the growing window keeps taps fast on both. *Would reverse it:* a rule that starts nearer 64 where the link has room, without queueing more where it is full; carrying the last settled window between transfers on one connection was the candidate, since [adopted for the download queue only](#starting-at-the-last-transfers-window-in-the-download-queue).
 
 ## An audit of what was left: 11 November
 
@@ -447,14 +447,14 @@ Four read-only audits of the transport, storage, search and interface code, each
 
 **Left alone.**
 
-- *Starting a transfer at the window the last one settled at* (the third of the remaining opportunities). Read from the code, it needs a floor apart from the starting window, the window as it was when the last new range was issued and not its final value, and no shrinking until a first full window is answered; that last is what also queues more behind a link that has since filled. A server's TCP slow start after idle may take much of the gain away. It was then [measured on the phone and not adopted](#starting-at-the-last-transfers-window-measured-not-adopted).
+- *Starting a transfer at the window the last one settled at* (the third of the remaining opportunities). Read from the code, it needs a floor apart from the starting window, the window as it was when the last new range was issued and not its final value, and no shrinking until a first full window is answered; that last is what also queues more behind a link that has since filled. A server's TCP slow start after idle may take much of the gain away. It was then [measured on the phone, and later adopted for the download queue](#starting-at-the-last-transfers-window-in-the-download-queue).
 - *The `CLOSE` of a transfer on a channel of its own*, one round trip in about ten for a small image, since closing the channel releases the handle. It would stop a failed `CLOSE` failing a complete download, which is a change in what is reported for a small gain.
 - *Sorting only what a walk reports.* A name search sorts every name in each folder, though only folders and matches need an order. By estimate, not measurement, that is about 4% of a search of the benchmark's 1,000 folders; it would matter for trees of very large folders, and the walk's order is covered by tests that would all have to move with it.
 - *The rich renderer's second parse.* Choosing the renderer parses a Markdown document again after its index did. It is off the main actor and small for ordinary documents.
 
-## Starting at the last transfer's window: measured, not adopted
+## Starting at the last transfer's window, in the download queue
 
-11 November. A transfer starts its read window at 16 and climbs, which left the phone at 87% of a fixed 64 at 150 ms on a free link. The candidate, `TransferWindowCarry`, starts a transfer at the window the last one on the same connection had when it issued its last new range with a full window outstanding; a file's tail always shrinks the window, so its final value is no use.
+11 November. A transfer starts its read window at 16 and climbs, which left the phone at 87% of a fixed 64 at 150 ms on a free link. The candidate starts a transfer at the window the last one on the same connection had when it issued its last new range with a full window outstanding; a file's tail always shrinks the window, so its final value is no use.
 
 Through the proxy it worked: on the physical iPhone 17 Pro, 15.5 against 13.7 MiB/s on a free link, as fast as a fixed 64, with folder taps unchanged. But the proxy adds its delay above TCP, so the server's TCP sees only the LAN. Against OpenSSH 9.6 in a container on a Linux host, with `tc netem delay 150ms` on its interface, the delay is on the packets. Each figure is the second of two 64 MiB downloads on one connection, median and range ([raw](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/phone-linux-packet-delay-150ms.jsonl), [container](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-11-window-carry/linux-server.Dockerfile.txt)); "slow start" is `net.ipv4.tcp_slow_start_after_idle`, on by default.
 
@@ -472,9 +472,30 @@ Two things in the server's TCP take the gain away.
 - *Its send buffer.* Linux's default limit of 4 MiB (`tcp_wmem`) holds a window of 64 to 12.4 MiB/s at 150 ms, where 32 MiB allows 15.5. So against a server with defaults a fixed 64 is 7% ahead of growing, not the 15% the proxy showed.
 - *A pause.* With slow start after idle on, the server's congestion window begins again. After 5 s the second transfer took about 0.7 s longer to its first MiB whatever the arm, and a tap's reply waits behind 64 reads' replies and not 16.
 
-**Decision.** Not adopted; a transfer still starts at 16. Most servers are Linux with these defaults, and a person's exports and previews are seconds or minutes apart: there the carry gains nothing and the worst tap takes 0.3 s longer. Without a pause it gains 7 to 9% over 64 MiB, short of the 10% asked for.
+**Decision, 11 November.** Not adopted: most servers are Linux with these defaults, and a person's exports and previews are seconds or minutes apart. There the carry gains nothing and the worst tap takes 0.3 s longer. What would reverse it was transfers following one another without a pause on one connection, with a 10% gain there.
 
-*Would reverse it:* transfers that follow one another without a pause on one connection becoming the common case, with a 10% gain there, measured with the delay on the packets and not through the proxy. The first half has since come true: [adjacent downloads](#adjacent-downloads-11-december) share a connection, which carries no browsing for a tap to wait on. The climb is a roughly fixed cost, so smaller files should gain more: in the no-pause samples above, the second transfer reached 8 MiB in 1.60 s with the carry against 1.97 s. Queued files of 8 to 32 MiB haven't been measured. The switch and its benchmark are no longer in the app; commit [`b0aebed`](https://github.com/eyeb0l/RemoteFiles/commit/b0aebed8a91719fd1ca317b20f19dd6bde045cc7) (#113) added them, and is the place to start from.
+**Queued downloads, 27 December.** That is now how [the download queue](#adjacent-downloads-11-december) works, and its connection carries no browsing for a tap to wait on. These are the times for each file after the first, from the one before it finishing to its own finish. The server was OpenSSH on Ubuntu 24.04 with default TCP settings and the delay on its packets (`tc netem`). Queues held five files of 8 or 16 MiB, or three of 32 MiB, on one connection. Medians; the arms took turns.
+
+| Size, added delay | Starting at 16 | At the last window | Fixed 64 |
+|---|---:|---:|---:|
+| Mac, 8 MiB, 150 ms | 1.65 s | 1.29 s (21% less) | 1.29 s |
+| Mac, 16 MiB, 150 ms | 2.16 s | 1.77 s (18% less) | 1.76 s |
+| Mac, 32 MiB, 150 ms | 3.10 s | 2.78 s (10% less) | 2.75 s |
+| Mac, 8 MiB, 40 ms | 0.64 s | 0.53 s (18% less) | 0.57 s |
+| Mac, 16 MiB, 40 ms | 0.75 s | 0.63 s (15% less) | 0.61 s |
+| Mac, 32 MiB, 40 ms | 1.04 s | 0.86 s (17% less) | 0.84 s |
+| iPhone, 8 MiB, 150 ms | 1.97 s | 1.63 s (17% less) | |
+| iPhone, 16 MiB, 150 ms | 2.60 s | 2.15 s (17% less) | |
+| iPhone, 32 MiB, 150 ms | 3.97 s | 3.51 s (11% less) | |
+| iPhone, 8 MiB, 40 ms | 0.83 s | 0.73 s (12% less) | |
+| iPhone, 16 MiB, 40 ms | 1.15 s | 1.09 s (5% less) | |
+| iPhone, 32 MiB, 40 ms | 1.77 s | 1.82 s (3% more, within the spread) | |
+
+The Mac ran five rounds at 150 ms and six at 40 ms; the iPhone 17 Pro (iOS 27.3.1, Release) ran four of each over Wi-Fi, on a link that carried 15 to 20 MiB/s with nothing added. The first file gains nothing. At 150 ms it took anywhere from 4 to 25 s while the server's TCP opened up, so totals for whole queues don't compare.
+
+**Adopted, for the download queue only.** The window lasts only as long as the queue's connection: a new one starts at 16 again, and so does each file whose channel is borrowed from browsing. From the carried window a transfer still shrinks as far as 16 if the link has slowed. Previews, Save Original, offline folders, uploads and copies start as before.
+
+`--only queue` times it, on a server with files named `q8-0.bin` to `q8-4.bin`, `q16-0.bin` to `q16-4.bin` and `q32-0.bin` to `q32-2.bin` in its root, of 8, 16 and 32 MiB. Compare with the revision before this one, with the scenario added.
 
 ## Remaining opportunities
 
