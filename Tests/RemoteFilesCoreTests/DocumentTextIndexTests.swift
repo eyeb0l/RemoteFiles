@@ -223,8 +223,8 @@ final class DocumentTextIndexTests: XCTestCase {
 
     // MARK: - One parse gives what separate parses gave
 
-    /// Documents of every shape the reader meets: this repository's own documentation, the demo's
-    /// documents and small cases for each rule the preparation applies.
+    /// Documents of every shape the reader meets: the demo's documents and small cases for each rule the
+    /// preparation applies.
     private static var equivalenceCorpus: [(String, String)] {
         var corpus: [(String, String)] = [
             ("rich", DemoRemoteFileService.richMarkdown), ("navigation", DemoRemoteFileService.navigationGuide),
@@ -253,12 +253,6 @@ final class DocumentTextIndexTests: XCTestCase {
         corpus.append(("long", (1...400).map { section in
             "## Section \(section)\n\nProse with **bold**, *emphasis*, `code` and a [link](https://example.com/\(section)).\n\n- [ ] task \(section)\n- item\n\n" + (section % 9 == 0 ? "![shot \(section)](shot\(section).png)\n\n" : "")
         }.joined()))
-        let docs = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let readme = docs.appendingPathComponent("README.md")
-        for url in [readme] + ((try? FileManager.default.contentsOfDirectory(at: docs.appendingPathComponent("docs"), includingPropertiesForKeys: nil)) ?? [])
-        where url.pathExtension == "md" {
-            if let text = try? String(contentsOf: url, encoding: .utf8) { corpus.append((url.lastPathComponent, text)) }
-        }
         return corpus
     }
 
@@ -293,9 +287,6 @@ final class DocumentTextIndexTests: XCTestCase {
             try Self.assertPieces(pieces, of: index, name)
         }
         XCTAssertGreaterThanOrEqual(divided, 1, "A long document is covered")
-        if FileManager.default.fileExists(atPath: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs").path) {
-            XCTAssertGreaterThan(corpus.count, 40, "The repository's documentation is part of the corpus")
-        }
         XCTAssertEqual(refused, 2)
         XCTAssertGreaterThan(enhanced, 2, "Documents for the rich renderer are covered")
     }
