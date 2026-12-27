@@ -8,22 +8,6 @@ import NIOSSH
 @testable import RemoteFilesUI
 #endif
 
-private final class MemorySecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: [String: Data] = [:]
-    func save(_ data: Data, reference: String) throws {
-        lock.lock(); defer { lock.unlock() }; storage[reference] = data
-    }
-    func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard let data = storage[reference] else { throw IdentityError.missingSecret }
-        return data
-    }
-    func delete(reference: String) throws {
-        lock.lock(); defer { lock.unlock() }; storage.removeValue(forKey: reference)
-    }
-}
-
 final class IdentityTests: XCTestCase {
     #if os(iOS)
     func testPrivateKeyExportWrapperPreservesRegularFileTypeAndRestrictsPermissions() throws {
@@ -45,7 +29,7 @@ final class IdentityTests: XCTestCase {
     }
     #endif
     func testGeneratedPrivateExportRoundTripsAndRejectsDifferentIdentity() async throws {
-        let store = IdentityStore(secretStore: MemorySecrets())
+        let store = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await store.generate(name: "Export fixture")
         let bytes = try await store.exportOpenSSH(identity)
         let imported = try await store.importKey(name: "Round trip", openSSH: String(decoding: bytes, as: UTF8.self))
@@ -62,7 +46,7 @@ final class IdentityTests: XCTestCase {
     }
 
     func testPrivateExportHonoursCancellation() async throws {
-        let store = IdentityStore(secretStore: MemorySecrets())
+        let store = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await store.generate(name: "Cancelled export")
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }
@@ -73,7 +57,7 @@ final class IdentityTests: XCTestCase {
     }
 
     func testPrivateExportRejectsCorruptStoredEnvelope() async throws {
-        let secrets = MemorySecrets(), store = IdentityStore(secretStore: MemorySecrets())
+        let secrets = FixtureIdentitySecrets(), store = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await store.generate(name: "Envelope fixture")
         let exportStore = IdentityStore(secretStore: secrets)
         for secret in [Data("not a stored key".utf8),
@@ -86,7 +70,7 @@ final class IdentityTests: XCTestCase {
     }
 
     func testGeneratedKeyHasCanonicalPublicKeyAndSecretFreeMetadata() async throws {
-        let secrets = MemorySecrets()
+        let secrets = FixtureIdentitySecrets()
         let store = IdentityStore(secretStore: secrets)
         let metadata = try await store.generate(name: "Preview identity")
         let key = try await store.unlock(metadata)
@@ -304,7 +288,7 @@ final class IdentityTests: XCTestCase {
 
     #if os(macOS)
     func testGeneratedPrivateExportIsAcceptedBySystemOpenSSH() async throws {
-        let store = IdentityStore(secretStore: MemorySecrets())
+        let store = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await store.generate(name: "OpenSSH interoperability")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -322,7 +306,7 @@ final class IdentityTests: XCTestCase {
                                 ("ecdsa", ["-b", "256"]), ("ecdsa", ["-b", "384"]), ("ecdsa", ["-b", "521"])] {
             for passphrase in ["", "export-fixture-password"] {
                 try await withGeneratedKey(passphrase: passphrase, type: type, options: options + ["-a", "4"]) { text, _, _ in
-                    let store = IdentityStore(secretStore: MemorySecrets())
+                    let store = IdentityStore(secretStore: FixtureIdentitySecrets())
                     let identity = try await store.importKey(name: "Export fixture", openSSH: text, passphrase: passphrase)
                     await store.clearSession()
                     let exported = try await store.exportOpenSSH(identity)
@@ -350,7 +334,7 @@ final class IdentityTests: XCTestCase {
     /// Leaving a server clears unlocked keys. An import under way holds none, and once failed with "The connection
     /// session ended" for a key that has no connection.
     func testAnImportOutlastsTheEndOfASession() async throws {
-        let store = IdentityStore(secretStore: MemorySecrets())
+        let store = IdentityStore(secretStore: FixtureIdentitySecrets())
         // Each is over in milliseconds, so enough of them that sessions end while one is being read.
         let importing = Task { for _ in 0..<30 { _ = try await EncryptedKeyFixture.importKey(into: store) } }
         let leaving = Task { while !Task.isCancelled { await store.clearSession(); try? await Task.sleep(for: .milliseconds(1)) } }
@@ -362,7 +346,7 @@ final class IdentityTests: XCTestCase {
     /// Independent system ssh-keygen produces every private fixture at runtime; none is checked in.
     func testSystemSSHKeygenImportMatrixAndSessionClearing() async throws {
         try await withGeneratedKey(passphrase: "") { text, publicKey, fingerprint in
-            let store = IdentityStore(secretStore: MemorySecrets())
+            let store = IdentityStore(secretStore: FixtureIdentitySecrets())
             let metadata = try await store.importKey(name: "Unencrypted", openSSH: text)
             XCTAssertFalse(metadata.requiresPassphrase)
             XCTAssertEqual(metadata.publicKey, publicKey)
@@ -371,7 +355,7 @@ final class IdentityTests: XCTestCase {
         }
         // Sixteen rounds whatever this ssh-keygen's default; BcryptRoundLimitTests covers the defaults and the limits.
         try await withGeneratedKey(passphrase: "fixture-only-passphrase", options: ["-a", "16"]) { text, publicKey, fingerprint in
-            let secrets = MemorySecrets()
+            let secrets = FixtureIdentitySecrets()
             let store = IdentityStore(secretStore: secrets)
             for (passphrase, expected) in [(nil, IdentityError.missingPassphrase), ("wrong", .decryptionFailed)] {
                 do {
@@ -425,7 +409,7 @@ final class IdentityTests: XCTestCase {
                                       ("ecdsa", "521", "ecdsa-sha2-nistp521")] {
             for passphrase in ["", "fixture-only-passphrase"] {
                 try await withGeneratedKey(passphrase: passphrase, type: type, options: ["-b", bits, "-a", "4"]) { text, publicKey, fingerprint in
-                    let secrets = MemorySecrets(), biometrics = FakeBiometricStore()
+                    let secrets = FixtureIdentitySecrets(), biometrics = FakeBiometricStore()
                     let store = IdentityStore(secretStore: secrets, biometricStore: biometrics)
                     if !passphrase.isEmpty {
                         for (value, expected) in [(nil, IdentityError.missingPassphrase), ("wrong", .decryptionFailed)] {
@@ -572,7 +556,7 @@ final class BiometricUnlockTests: XCTestCase {
     }
 
     func testEnablingNeedsAnUnlockedEncryptedKeyAndStoresOnlyTheKey() async throws {
-        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: MemorySecrets(), biometricStore: biometrics)
+        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: biometrics)
         let identity = try await encryptedIdentity(store)
         do { try await store.enableBiometricUnlock(identity); XCTFail("A locked key cannot be stored") }
         catch IdentityError.missingPassphrase { }
@@ -592,7 +576,7 @@ final class BiometricUnlockTests: XCTestCase {
     }
 
     func testLegacyEd25519BiometricCopyStillUnlocks() async throws {
-        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: MemorySecrets(), biometricStore: biometrics)
+        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: biometrics)
         let identity = try await encryptedIdentity(store)
         let key = try await store.unlock(identity)
         let data = try JSONSerialization.data(withJSONObject: ["version": 1, "format": "generatedEd25519", "bytes": key.rawRepresentation.base64EncodedString()])
@@ -604,7 +588,7 @@ final class BiometricUnlockTests: XCTestCase {
 
     func testECDSABiometricCopiesKeepTheirAlgorithmAndRejectMismatchedMetadata() async throws {
         for fixture in ECDSAIdentityFixture.all() {
-            let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: MemorySecrets(), biometricStore: biometrics)
+            let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: biometrics)
             let imported = try await store.importKey(name: fixture.curve, openSSH: fixture.text())
             let identity = IdentityMetadata(id: imported.id, name: imported.name, algorithm: imported.algorithm,
                 publicKey: imported.publicKey, fingerprint: imported.fingerprint, requiresPassphrase: true, keychainReference: imported.keychainReference)
@@ -623,7 +607,7 @@ final class BiometricUnlockTests: XCTestCase {
     }
 
     func testFaceIDUnlockReturnsTheSameKeyEachForegroundSession() async throws {
-        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: MemorySecrets(), biometricStore: biometrics)
+        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: biometrics)
         let identity = try await encryptedIdentity(store)
         let key = try await store.unlock(identity)
         try await store.enableBiometricUnlock(identity)
@@ -640,7 +624,7 @@ final class BiometricUnlockTests: XCTestCase {
     }
 
     func testDeclinedUnavailableAndMismatchedCopiesFallBackToThePassphrase() async throws {
-        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: MemorySecrets(), biometricStore: biometrics)
+        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: biometrics)
         let identity = try await encryptedIdentity(store)
         _ = try await store.unlock(identity)
         try await store.enableBiometricUnlock(identity)
@@ -662,7 +646,7 @@ final class BiometricUnlockTests: XCTestCase {
         catch IdentityError.biometricsUnavailable { }
         XCTAssertEqual(biometrics.prompts, promptsBefore + 1, "No key was cached by the rejected copy")
 
-        let noBiometrics = IdentityStore(secretStore: MemorySecrets(), biometricStore: nil)
+        let noBiometrics = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: nil)
         let other = try await encryptedIdentity(noBiometrics)
         let available = await noBiometrics.hasBiometricUnlock(other)
         XCTAssertFalse(available)
@@ -670,7 +654,7 @@ final class BiometricUnlockTests: XCTestCase {
     }
 
     func testBackgroundingDuringFaceIDLeavesNothingUnlocked() async throws {
-        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: MemorySecrets(), biometricStore: biometrics)
+        let biometrics = FakeBiometricStore(), store = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: biometrics)
         let identity = try await encryptedIdentity(store)
         _ = try await store.unlock(identity)
         try await store.enableBiometricUnlock(identity)
@@ -687,7 +671,7 @@ final class BiometricUnlockTests: XCTestCase {
     }
 
     func testDeletingAnIdentityRemovesItsFaceIDCopyFirst() async throws {
-        let biometrics = FakeBiometricStore(), secrets = MemorySecrets()
+        let biometrics = FakeBiometricStore(), secrets = FixtureIdentitySecrets()
         let store = IdentityStore(secretStore: secrets, biometricStore: biometrics)
         let identity = try await encryptedIdentity(store)
         _ = try await store.unlock(identity)
@@ -712,7 +696,7 @@ final class BiometricUnlockTests: XCTestCase {
     @MainActor func testDismissingTheSheetWhileTurningOnFaceIDDoesNotReconnect() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let biometrics = FakeBiometricStore(), identities = IdentityStore(secretStore: MemorySecrets(), biometricStore: biometrics)
+        let biometrics = FakeBiometricStore(), identities = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: biometrics)
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), identities: identities)
         let identity = try await encryptedIdentity(identities)
         model.sheet = .unlock(identity)

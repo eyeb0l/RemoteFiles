@@ -227,7 +227,7 @@ final class NetworkFaultAcceptanceTests: XCTestCase {
     // MARK: - Fixture
 
     private func connection() async throws -> (SFTPRemoteFileService, ConnectionProfile) {
-        let identities = IdentityStore(secretStore: NetworkFaultSecrets())
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await identities.importKey(name: "Network fixture",
             openSSH: String(contentsOfFile: environment.local + "/client", encoding: .utf8))
         let metadata = try MetadataStore(fileURL: state.appendingPathComponent("metadata.json"))
@@ -299,16 +299,4 @@ private final class VersionBox: @unchecked Sendable {
     private let lock = NSLock(); private var stored: RemoteFileVersion?
     var value: RemoteFileVersion? { lock.withLock { stored } }
     func set(_ value: RemoteFileVersion?) { lock.withLock { stored = value } }
-}
-
-private final class NetworkFaultSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var values: [String: Data] = [:]
-    func save(_ data: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; values[reference] = data }
-    func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard let data = values[reference] else { throw IdentityError.missingSecret }
-        return data
-    }
-    func delete(reference: String) throws { lock.lock(); defer { lock.unlock() }; values.removeValue(forKey: reference) }
 }

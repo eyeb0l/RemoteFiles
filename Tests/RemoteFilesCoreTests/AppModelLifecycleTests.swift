@@ -892,7 +892,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     func testJumpHostTrustResetAndIdentityReferencesStaySeparate() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService(), identities: IdentityStore(secretStore: JumpLifecycleSecrets()))
+        let model = try AppModel(directory: directory, fileService: BackgroundExportService(), identities: IdentityStore(secretStore: FixtureIdentitySecrets()))
         let identity = try await model.identities.generate(name: "Jump")
         let profile = ConnectionProfile(name: "Target", host: "target.invalid", username: "reader", identityID: UUID(), jumpHost: JumpHost(host: "jump.invalid", port: 2222, username: "jump", identityID: identity.id))
         model.metadata.identities = [identity]; model.metadata.connections = [profile]
@@ -2196,13 +2196,5 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(finished, ["/first.bin", "/second.bin"])
     }
 
-}
-
-private final class JumpLifecycleSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var values: [String: Data] = [:]
-    func save(_ data: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; values[reference] = data }
-    func load(reference: String) throws -> Data { lock.lock(); defer { lock.unlock() }; guard let data = values[reference] else { throw IdentityError.missingSecret }; return data }
-    func delete(reference: String) throws { lock.lock(); defer { lock.unlock() }; values.removeValue(forKey: reference) }
 }
 #endif

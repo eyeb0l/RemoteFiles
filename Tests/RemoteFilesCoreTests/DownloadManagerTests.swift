@@ -463,7 +463,7 @@ final class DownloadManagerTests: XCTestCase {
     }
     func testSFTPForegroundClosePreservesUnlockedIdentityButDisconnectClearsIt() async throws {
         let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
-        let secrets = DownloadSecrets()
+        let secrets = FixtureIdentitySecrets()
         let identities = IdentityStore(secretStore: secrets)
         let identity = try await identities.generate(name: "Download cache fixture")
         _ = try await identities.unlock(identity)
@@ -963,24 +963,6 @@ private actor DownloadFixture: RemoteFileService, RemoteFileSessionClosing {
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { throw RemoteFileError.unsupportedFile }
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { throw RemoteFileError.unsupportedFile }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { throw RemoteFileError.unsupportedFile }
-}
-
-private final class DownloadSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: [String: Data] = [:]
-    private var loads = 0
-    var loadCount: Int { lock.lock(); defer { lock.unlock() }; return loads }
-    func save(_ data: Data, reference: String) throws {
-        lock.lock(); defer { lock.unlock() }; storage[reference] = data
-    }
-    func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }; loads += 1
-        guard let data = storage[reference] else { throw IdentityError.missingSecret }
-        return data
-    }
-    func delete(reference: String) throws {
-        lock.lock(); defer { lock.unlock() }; storage.removeValue(forKey: reference)
-    }
 }
 
 private actor IndexedDownloadFixture: RemoteFileService {

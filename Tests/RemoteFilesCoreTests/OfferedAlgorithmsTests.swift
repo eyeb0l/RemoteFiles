@@ -14,7 +14,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
     func testBrowsingOffersOnlyAESGCM() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offered-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let identities = IdentityStore(secretStore: OfferSecrets())
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
         let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
         let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
         let identity = try await identities.generate(name: "Offer")
@@ -34,7 +34,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
     func testRequiringPostQuantumOffersOnlyTheHybrids() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offered-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let identities = IdentityStore(secretStore: OfferSecrets())
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
         let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
         let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
         let identity = try await identities.generate(name: "Offer")
@@ -59,7 +59,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offered-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
         let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-        let identity = try await IdentityStore(secretStore: OfferSecrets()).generate(name: "Offer")
+        let identity = try await IdentityStore(secretStore: FixtureIdentitySecrets()).generate(name: "Offer")
         let installer = SSHPublicKeyInstaller(trust: trust, timeoutSeconds: 60)
         let offer = try await capture { port in
             let request = try PublicKeyInstallationRequest(host: "127.0.0.1", port: port, username: "offer", identity: identity)
@@ -147,16 +147,4 @@ private final class OfferReader: ChannelInboundHandler {
         captured.keep(offer)
         context.close(promise: nil)
     }
-}
-
-private final class OfferSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var data: [String: Data] = [:]
-    func save(_ value: Data, reference: String) throws { lock.lock(); defer { lock.unlock() }; data[reference] = value }
-    func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard let value = data[reference] else { throw IdentityError.missingSecret }
-        return value
-    }
-    func delete(reference: String) throws { lock.lock(); defer { lock.unlock() }; data.removeValue(forKey: reference) }
 }

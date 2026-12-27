@@ -30,7 +30,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testFailedBatchOpenCanBeReplacedOnTheSameSession() async throws {
-        let fixture = try Fixture()
+        let fixture = try OpenSSHFixture()
         let script = fixture.directory + "/fail-first-open"
         let marker = fixture.directory + "/first-open"
         try "#!/bin/sh\nif mkdir '\(marker)' 2>/dev/null; then exit 1; fi\nexec /usr/libexec/sftp-server\n"
@@ -55,7 +55,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testOfflineWalkSkipsLinkLookupsInRootAndPrefetchedFolders() async throws {
-        let fixture = try Fixture()
+        let fixture = try OpenSSHFixture()
         let log = fixture.directory + "/walk-requests"
         let server = try await limitedServer(sessions: 4, options: ["ForceCommand=/usr/libexec/sftp-server -e -l DEBUG3 2>>" + log])
         let tree = try Self.offlineTree(in: fixture, folders: 1, files: 1)
@@ -357,7 +357,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// Installing a key sends the account password, so with the requirement it is never sent over a classical exchange.
     func testKeyInstallationWithTheRequirementNeverReachesAClassicalOnlyServer() async throws {
         let server = try await limitedServer(sessions: 10, options: ["KexAlgorithms=curve25519-sha256"])
-        let identity = try await IdentityStore(secretStore: IntegrationSecrets()).generate(name: "Install")
+        let identity = try await IdentityStore(secretStore: FixtureIdentitySecrets()).generate(name: "Install")
         var request = try PublicKeyInstallationRequest(host: server.profile.host, port: server.profile.port,
                                                        username: server.profile.username, identity: identity)
         request.requiresPostQuantumKeyExchange = true
@@ -399,7 +399,7 @@ final class SFTPIntegrationTests: XCTestCase {
     private struct LimitedServer {
         let service: SFTPRemoteFileService
         let profile: ConnectionProfile
-        let fixture: Fixture
+        let fixture: OpenSSHFixture
         let directory: String
         let logURL: URL
         func log() throws -> String { try String(contentsOf: logURL, encoding: .utf8) }
@@ -408,25 +408,13 @@ final class SFTPIntegrationTests: XCTestCase {
     /// A second, disposable daemon from the usual fixture's keys and configuration, allowing `sessions` channels.
     private func limitedServer(sessions: Int, options: [String] = []) async throws -> LimitedServer {
         let (port, logURL) = try await startLimitedSSHD(sessions: sessions, options: options)
-        let fixture = try Fixture(port: port), stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Limited fixture \(sessions)")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Limited fixture \(sessions)", port: port)
         return LimitedServer(service: service, profile: profile, fixture: fixture, directory: fixture.directory, logURL: logURL)
     }
     #endif
 
     func testOfflineFolderSnapshotStaysConfinedAndReadableAfterDisconnect() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let identity = try await stores.identity.generate(name: "Offline folder")
-        try fixture.authorize(identity.publicKey)
-        let profile = try await stores.profile(identity: identity)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Offline folder")
         let tree = fixture.files + "/offline-tree-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: tree + "/Nested", withIntermediateDirectories: true)
         try FileManager.default.createDirectory(atPath: tree + "/Empty", withIntermediateDirectories: true)
@@ -461,13 +449,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     /// A folder's files share one channel, several at a time, and arrive exactly as the server holds them.
     func testOfflineFolderFilesShareOneChannelAndKeepTheServersBytes() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let identity = try await stores.identity.generate(name: "Offline batch")
-        try fixture.authorize(identity.publicKey)
-        let profile = try await stores.profile(identity: identity)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Offline batch")
         let tree = try Self.offlineTree(in: fixture, folders: 3, files: 8)
         // One file too large to overlap, one exactly at the share, and an empty one.
         try Data((0..<(3 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 7) }).write(to: URL(fileURLWithPath: tree + "/folder 0/large.bin"))
@@ -502,13 +484,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// A file or folder that becomes a link while the save runs fails it, on the shared channel as on a file's own,
     /// and whether the folder was replaced before it was listed or after it was listed ahead of the walk.
     func testOfflineFolderFailsClosedWhenMembersAreReplacedByLinksDuringTheSave() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let identity = try await stores.identity.generate(name: "Offline replaced")
-        try fixture.authorize(identity.publicKey)
-        let profile = try await stores.profile(identity: identity)
-        try await stores.trustFixtureHost()
-        let base = stores.service()
-        addTeardownBlock { await base.disconnect() }
+        let (fixture, base, profile) = try await connectedToOpenSSH(name: "Offline replaced")
         // Outside the saved folder, with the same names, so that a file's own checks are what refuse it.
         let decoy = try Self.offlineTree(in: fixture, folders: 1, files: 6) + "/folder 0"
         for replaced in ["file", "folder before listing", "folder after listing"] {
@@ -555,13 +531,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// The connection dropping mid-save fails it without publishing anything, and the next save connects again.
     /// Cancelling one closes only its own channel: browsing carries on over the same connection.
     func testInterruptedOrCancelledOfflineFolderSavesPublishNothingAndTheNextSucceeds() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let identity = try await stores.identity.generate(name: "Offline interrupted")
-        try fixture.authorize(identity.publicKey)
-        let profile = try await stores.profile(identity: identity)
-        try await stores.trustFixtureHost()
-        let base = stores.service()
-        addTeardownBlock { await base.disconnect() }
+        let (fixture, base, profile) = try await connectedToOpenSSH(name: "Offline interrupted")
         let tree = try Self.offlineTree(in: fixture, folders: 2, files: 10)
         let canonical = try await base.listDirectory(profile: profile, path: tree).path
         let local = FileManager.default.temporaryDirectory.appendingPathComponent("offline-interrupted-" + UUID().uuidString)
@@ -598,7 +568,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     /// Folders of small files with distinct bytes, under the fixture's files.
-    private static func offlineTree(in fixture: Fixture, folders: Int, files: Int) throws -> String {
+    private static func offlineTree(in fixture: OpenSSHFixture, folders: Int, files: Int) throws -> String {
         let tree = fixture.files + "/offline-batch-" + UUID().uuidString
         for folder in 0..<folders {
             try FileManager.default.createDirectory(atPath: tree + "/folder \(folder)", withIntermediateDirectories: true)
@@ -611,7 +581,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testBoundedSearchExecClosesOnOutputOverflowCancellationAndDeadlineWithoutClosingSFTP() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Exec lifecycle")
         try fixture.authorize(identity.publicKey)
         try await stores.trustFixtureHost()
@@ -671,9 +641,9 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testServerSearchFallsBackOncePerSessionWithoutNamespaceHandleAccess() async throws {
-        let fixture = try Fixture()
+        let fixture = try OpenSSHFixture()
         for restricted in [false, true] {
-            let stores = try Stores(fixture: fixture)
+            let stores = try OpenSSHStores(fixture: fixture)
             let identity = try await stores.identity.generate(name: "Search fixture")
             try fixture.authorize((restricted ? "command=\"internal-sftp\" " : "") + identity.publicKey)
             let profile = try await stores.profile(identity: identity)
@@ -702,8 +672,8 @@ final class SFTPIntegrationTests: XCTestCase {
         }
     }
 
-    private func jumpFixture() async throws -> (Fixture, Stores, ConnectionProfile) {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+    private func jumpFixture() async throws -> (OpenSSHFixture, OpenSSHStores, ConnectionProfile) {
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         guard let port = Int(ProcessInfo.processInfo.environment["REMOTEFILES_SFTP_JUMP_PORT"] ?? "") else {
             throw XCTSkip("Run the updated isolated OpenSSH fixture with its jump server.")
         }
@@ -729,8 +699,7 @@ final class SFTPIntegrationTests: XCTestCase {
         catch HostTrustError.unknown(let endpoint, _) { XCTAssertEqual(endpoint, jumpEndpoint) }
         let before = try String(contentsOfFile: fixture.directory + "/jump-sshd.log", encoding: .utf8)
         XCTAssertFalse(String(before.dropFirst(hopBefore.count)).contains("Accepted publickey")); XCTAssertFalse(String(before.dropFirst(hopBefore.count)).contains("Failed publickey"))
-        let jumpPublic = try String(contentsOfFile: fixture.directory + "/jump-host.pub", encoding: .utf8)
-        try await stores.trust.trustUnknown(endpoint: jumpEndpoint, key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: jumpPublic)))
+        try await stores.trustJumpHost(of: profile)
         do { _ = try await service.listDirectory(profile: profile, path: fixture.files); XCTFail("Require destination trust") }
         catch HostTrustError.unknown(let endpoint, _) { XCTAssertEqual(endpoint, .destination(of: profile)) }
         // The same address reached directly is another server as far as trust goes.
@@ -754,13 +723,8 @@ final class SFTPIntegrationTests: XCTestCase {
 
     /// Both hops' key exchanges are reported, and the requirement applies to both.
     func testJumpHostReportsBothKeyExchangesAndHonoursTheRequirement() async throws {
-        let (_, stores, profile) = try await jumpFixture()
-        let hop = try XCTUnwrap(profile.jumpHost)
-        let jumpEndpoint = HostEndpoint(host: hop.host, port: hop.port)
-        let fixture = try Fixture()
-        let jumpPublic = try String(contentsOfFile: fixture.directory + "/jump-host.pub", encoding: .utf8)
-        try await stores.trust.trustUnknown(endpoint: jumpEndpoint, key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: jumpPublic)))
-        try await stores.trustFixtureHost(through: jumpEndpoint)
+        let (fixture, stores, profile) = try await jumpFixture()
+        try await stores.trustFixtureHost(through: stores.trustJumpHost(of: profile))
         var required = profile; required.requiresPostQuantumKeyExchange = true
         for value in [profile, required] {
             let service = stores.service()
@@ -774,9 +738,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     func testJumpHostChangedDestinationKeyBlocksDestinationAuthentication() async throws {
         let (fixture, stores, profile) = try await jumpFixture()
-        let hop = try XCTUnwrap(profile.jumpHost)
-        let jumpPublic = try String(contentsOfFile: fixture.directory + "/jump-host.pub", encoding: .utf8)
-        try await stores.trust.trustUnknown(endpoint: HostEndpoint(host: hop.host, port: hop.port), key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: jumpPublic)))
+        try await stores.trustJumpHost(of: profile)
         let wrongKey = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
         try await stores.trust.trustUnknown(endpoint: .destination(of: profile), key: wrongKey)
         let service = stores.service(); addTeardownBlock { await service.disconnect() }
@@ -790,10 +752,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     func testJumpHostForwardingRejectionExplainsTheFailureAndAllowsRetry() async throws {
         let (fixture, stores, base) = try await jumpFixture()
-        let hop = try XCTUnwrap(base.jumpHost)
-        let jumpPublic = try String(contentsOfFile: fixture.directory + "/jump-host.pub", encoding: .utf8)
-        try await stores.trust.trustUnknown(endpoint: HostEndpoint(host: hop.host, port: hop.port), key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: jumpPublic)))
-        try await stores.trustFixtureHost(through: HostEndpoint(host: hop.host, port: hop.port))
+        try await stores.trustFixtureHost(through: stores.trustJumpHost(of: base))
         let service = stores.service(); addTeardownBlock { await service.disconnect() }
         var denied = base; denied.host = "127.0.0.2" // The bastion permits only 127.0.0.1.
         do { _ = try await service.listDirectory(profile: denied, path: fixture.files); XCTFail("Forwarding must be refused") }
@@ -804,10 +763,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     func testJumpHostCancellationAndDeadlineCloseTheSilentDestinationTunnel() async throws {
         let (_, stores, base) = try await jumpFixture()
-        let hop = try XCTUnwrap(base.jumpHost)
-        let fixture = try Fixture()
-        let jumpPublic = try String(contentsOfFile: fixture.directory + "/jump-host.pub", encoding: .utf8)
-        try await stores.trust.trustUnknown(endpoint: HostEndpoint(host: hop.host, port: hop.port), key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: jumpPublic)))
+        try await stores.trustJumpHost(of: base)
         for cancel in [true, false] {
             let accepted = expectation(description: "Forwarded destination connected")
             let closed = expectation(description: "Forwarded destination closed")
@@ -833,7 +789,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testCitadelJumpChannelCloseFinishesHandshakeWithoutClosingParent() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Jump handshake lifecycle")
         try fixture.authorize(identity.publicKey)
         try await stores.trustFixtureHost()
@@ -894,10 +850,10 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testRSAAndECDSAAuthenticateAndReadUsingOpenSSH() async throws {
-        let fixture = try Fixture()
+        let fixture = try OpenSSHFixture()
         for spec in ["rsa-2048", "ecdsa-256", "ecdsa-384", "ecdsa-521"] {
             for protection in ["plain", "encrypted"] {
-                let stores = try Stores(fixture: fixture)
+                let stores = try OpenSSHStores(fixture: fixture)
                 let text = try String(contentsOfFile: fixture.directory + "/" + spec + "-" + protection, encoding: .utf8)
                 let passphrase = protection == "encrypted" ? "fixture-passphrase" : nil
                 let identity = try await stores.identity.importKey(name: spec, openSSH: text, passphrase: passphrase)
@@ -914,7 +870,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testPasswordInstallerRetainsHostVerificationAndRejectsDisabledPasswordWithoutWrites() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: Fixture())
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let key = try await stores.identity.generate(name: "Public-only installer fixture")
         let request = try PublicKeyInstallationRequest(host: "127.0.0.1", port: fixture.port, username: fixture.username, identity: key)
         let file = URL(fileURLWithPath: fixture.directory + "/authorized_keys"), before = try Data(contentsOf: URL(fileURLWithPath: fixture.directory + "/authorized_keys"))
@@ -937,14 +893,7 @@ final class SFTPIntegrationTests: XCTestCase {
         await installer.cancelAll(); await changedInstaller.cancelAll()
     }
     func testGeneratedEd25519AndReadOnlyJourney() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let generated = try await stores.identity.generate(name: "Ephemeral integration key")
-        try fixture.authorize(generated.publicKey)
-        let profile = try await stores.profile(identity: generated)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Ephemeral integration key")
         let listing = try await service.listDirectory(profile: profile, path: fixture.files)
         let cold = await service.metrics()
         print("SFTP cold: connectionSeconds=\(cold.lastConnectionSeconds), directorySeconds=\(cold.lastDirectorySeconds)")
@@ -1002,13 +951,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testContentSearchReadsSourceOverSFTPAndNeverFollowsEscapeLinks() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Content search")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Content search")
         var matches: [RemoteFolderSearch.ContentMatch] = []
         var final: RemoteFolderSearch.Update?
         for try await update in RemoteFolderSearch.contents(matching: "INDEPENDENT openssh", below: fixture.files,
@@ -1027,14 +970,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testManagedDownloadStreamsWithProgressAndPreservesRootAndByteBounds() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Managed transfer fixture")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Managed transfer fixture")
         let managed: any ManagedRemoteFileDownloading = service
         let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: target) }
@@ -1062,14 +998,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testResourceStreamUsesSessionAndRejectsSymlinkEscape() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Resource test")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Resource test")
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         _ = try await service.listDirectory(profile: profile, path: fixture.files)
@@ -1107,7 +1036,7 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(metrics.connections, 1)
     }
     func testOpenFileDistinguishesMissingReferencesFromExistingOutsideFiles() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: Fixture())
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let key = try await stores.identity.generate(name: "Image existence test")
         try fixture.authorize(key.publicKey)
         let profile = try await stores.profile(identity: key)
@@ -1142,14 +1071,8 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testRelativeDocumentsUseCanonicalConnectionRootAndRejectEscapes() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Document links")
-        try fixture.authorize(key.publicKey)
-        var profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, connection) = try await connectedToOpenSSH(name: "Document links")
+        var profile = connection
         let source = fixture.files + "/docs/source.md"
         let parent = try await service.resolveDocumentLink(profile: profile, documentPath: source, reference: "../report.md")
         XCTAssertEqual(parent.path, fixture.files + "/report.md")
@@ -1182,13 +1105,7 @@ final class SFTPIntegrationTests: XCTestCase {
     #if os(macOS)
     @MainActor
     func testTwentyAdjacentManagedDownloadsShareOneConnectionAndCloseItWhenIdle() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let identity = try await stores.identity.generate(name: "Managed queue")
-        try fixture.authorize(identity.publicKey)
-        let profile = try await stores.profile(identity: identity)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Managed queue")
 
         let fm = FileManager.default
         let tree = fixture.files + "/managed-queue-" + UUID().uuidString
@@ -1217,13 +1134,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     @MainActor
     func testIndexedManagedDownloadsRejectFileAndRootRedirectsWithinConnection() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let identity = try await stores.identity.generate(name: "Indexed managed redirects")
-        try fixture.authorize(identity.publicKey)
-        let profile = try await stores.profile(identity: identity)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Indexed managed redirects")
         let tree = fixture.files + "/managed-index-" + UUID().uuidString
         let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let fm = FileManager.default
@@ -1279,7 +1190,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// A saved-index result outside the starting folder downloads within its index's
     /// canonical root; a result outside that index root is still rejected.
     @MainActor func testIndexedManagedDownloadsOutsideTheStartingFolderKeepTheirIndexBoundary() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Indexed managed boundaries")
         try fixture.authorize(identity.publicKey)
         var profile = try await stores.profile(identity: identity)
@@ -1328,7 +1239,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// Save Original and Keep Offline use the chosen result's own boundary: a saved-index
     /// result outside the starting folder exports within its index root, and only there.
     func testIndexedExportsOutsideTheStartingFolderKeepTheirIndexBoundary() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Indexed export boundaries")
         try fixture.authorize(identity.publicKey)
         var profile = try await stores.profile(identity: identity)
@@ -1377,13 +1288,8 @@ final class SFTPIntegrationTests: XCTestCase {
     /// Files and folders chosen outside the starting folder can be downloaded and kept offline;
     /// each stays bounded by the chosen item, so symbolic links leading out of it are rejected.
     @MainActor func testExplicitTransfersOutsideTheStartingFolderStayWithinTheChosenItem() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let identity = try await stores.identity.generate(name: "Outside starting folder")
-        try fixture.authorize(identity.publicKey)
-        var profile = try await stores.profile(identity: identity)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, connection) = try await connectedToOpenSSH(name: "Outside starting folder")
+        var profile = connection
         let fm = FileManager.default
         let start = fixture.files + "/start-" + UUID().uuidString, outside = fixture.files + "/outside-" + UUID().uuidString
         let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1460,7 +1366,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
 
     func testSavedSearchResultsRejectRootRedirectsForTextMediaAndExports() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Indexed result boundary")
         try fixture.authorize(identity.publicKey)
         let profile = try await stores.profile(identity: identity)
@@ -1539,13 +1445,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testContentSearchRejectsAnEntireRootRedirectedAfterListing() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Search boundary")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Search boundary")
         let root = fixture.files + "/search-root"
         let original = root + "-original"
         try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: false)
@@ -1577,14 +1477,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testConfinedRefreshRejectsChangedSymlinkAndReconnectReadsChangedServerBytes() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Changed document")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Changed document")
         let filename = fixture.files + "/docs/refresh-target.md"
         let before = Data("first version\r\n".utf8)
         try before.write(to: URL(fileURLWithPath: filename))
@@ -1611,14 +1504,7 @@ final class SFTPIntegrationTests: XCTestCase {
     #endif
 
     func testOriginalStreamingPreservesBytesAndRejectsCanonicalEscape() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Original streaming")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Original streaming")
         let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: target) }
         let expected = Data("é 東京\r\n\ttrailing spaces  \r\n".utf8)
@@ -1633,14 +1519,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testOfflinePinUsesCanonicalRootAndReadsSavedBytesAfterDisconnect() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Offline original")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Offline original")
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("offline-sftp-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = try OfflineFileStore(directory: directory)
@@ -1660,9 +1539,9 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testOrdinaryUnencryptedAndEncryptedOpenSSHAuthentication() async throws {
-        let fixture = try Fixture()
+        let fixture = try OpenSSHFixture()
         for (filename, passphrase) in [("plain", Optional<String>.none), ("encrypted", Optional("fixture-passphrase"))] {
-            let stores = try Stores(fixture: fixture)
+            let stores = try OpenSSHStores(fixture: fixture)
             let source = try String(contentsOfFile: fixture.directory + "/" + filename, encoding: .utf8)
             let identity = try await stores.identity.importKey(name: filename, openSSH: source, passphrase: passphrase)
             let profile = try await stores.profile(identity: identity)
@@ -1682,7 +1561,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testFreshMediaCacheRejectsHostAndAuthenticationFailures() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Cached media")
         let authorizedKeys = URL(fileURLWithPath: fixture.directory + "/authorized_keys")
         let originalKeys = try Data(contentsOf: authorizedKeys)
@@ -1735,7 +1614,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// under the key its connection verified, so another window trusting a different key at that
     /// address is not given it, and gets it again only once that key is trusted again.
     func testPreviewsKeepTheKeyTheirConnectionVerifiedAfterATrustReset() async throws {
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Preview host keys")
         try fixture.authorize(identity.publicKey)
         let profile = try await stores.profile(identity: identity)
@@ -1771,8 +1650,8 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testUnknownAndChangedHostFailBeforeAuthentication() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture()
+        let stores = try OpenSSHStores(fixture: fixture)
         // This identity is deliberately not authorized. If user authentication runs,
         // it fails differently; the fixture log provides an independent assertion.
         let identity = try await stores.identity.generate(name: "Not authorized")
@@ -1805,8 +1684,8 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testCancellationAndDeadlineCloseSilentHandshakeSocket() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture()
+        let stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Silent handshake")
         let baseProfile = try await stores.profile(identity: identity)
         let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
@@ -1932,7 +1811,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     /// A file large enough that a transfer is still reading when the proxy starts holding replies.
-    private func stallFixtureFile(_ fixture: Fixture) throws -> String {
+    private func stallFixtureFile(_ fixture: OpenSSHFixture) throws -> String {
         let path = fixture.files + "/stall-" + UUID().uuidString + ".bin"
         try Data((0..<8_388_608).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 9) }).write(to: URL(fileURLWithPath: path))
         addTeardownBlock { try? FileManager.default.removeItem(atPath: path) }
@@ -2156,14 +2035,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// Reads and listings return before CLOSE is answered. The channel must still end up reused, with
     /// no handle left open, however many of them overlap.
     func testAnswersWithoutWaitingForCloseStillCloseEveryHandleAndKeepTheChannel() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Deferred close")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Deferred close")
         let expected = try Data(contentsOf: URL(fileURLWithPath: fixture.files + "/large-report.md"))
         try await withThrowingTaskGroup(of: Void.self) { group in
             for _ in 0..<40 {
@@ -2288,14 +2160,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testListingHandsOverPartialRowsAndCompletes() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Partial rows")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Partial rows")
         let partials = PartialSnapshots()
         let final = try await service.listDirectory(profile: profile, path: fixture.files + "/thousand") { partials.add($0) }
         let seen = partials.values
@@ -2322,14 +2187,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testAWalkKeepsToItsOwnChannelAndLeavesLinksUnresolvedUntilAsked() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Walk channel")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Walk channel")
         _ = try await service.listDirectory(profile: profile, path: fixture.files)
         let walked = try await service.listDirectoryForWalk(profile: profile, path: fixture.files)
         let unresolved = try XCTUnwrap(walked.entries.first { $0.name == "report-link.md" })
@@ -2344,14 +2202,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     /// A folder search finds names through symbolic links' rows as before, describing where each leads.
     func testSubfolderSearchDescribesMatchingLinks() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Search links")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Search links")
         var found: [RemoteEntry] = []
         for try await update in RemoteFolderSearch.names(matching: "report-link", below: fixture.files, profile: profile, service: service, includeHidden: false) {
             found += update.matches
@@ -2476,7 +2327,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// A service already connected through a `ReplyStallingProxy`, with a deadline long enough for a
     /// loaded runner's handshake; only the stalled operations should reach it.
     private func connectedThroughProxy(name: String) async throws
-        -> (Fixture, ReplyStallingProxy, SFTPRemoteFileService, ConnectionProfile) {
+        -> (OpenSSHFixture, ReplyStallingProxy, SFTPRemoteFileService, ConnectionProfile) {
         let (fixture, proxy, service, profile) = try await connectingThroughProxy(name: name, timeoutSeconds: 10)
         proxy.resumeReplies()
         _ = try await service.listDirectory(profile: profile, path: fixture.files)
@@ -2485,9 +2336,9 @@ final class SFTPIntegrationTests: XCTestCase {
 
     /// Not connected yet: the server's replies are held, so a connection attempt lasts until they are resumed.
     private func connectingThroughProxy(name: String, timeoutSeconds: UInt64 = 60) async throws
-        -> (Fixture, ReplyStallingProxy, SFTPRemoteFileService, ConnectionProfile) {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
+        -> (OpenSSHFixture, ReplyStallingProxy, SFTPRemoteFileService, ConnectionProfile) {
+        let fixture = try OpenSSHFixture()
+        let stores = try OpenSSHStores(fixture: fixture)
         let key = try await stores.identity.generate(name: name)
         try fixture.authorize(key.publicKey)
         let proxy = try await ReplyStallingProxy.start(target: fixture.port)
@@ -2503,14 +2354,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     #if os(macOS)
     func testSharedChannelReleasesHandlesRevalidatesAndRetiresAfterFailures() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Shared channel")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Shared channel")
         // Each listing must close its directory handle: a reused channel would otherwise hold them all.
         for _ in 0..<50 { _ = try await service.listDirectory(profile: profile, path: fixture.files + "/empty") }
         XCTAssertEqual(try Self.openDescriptors(on: fixture.files + "/empty"), 0)
@@ -2553,14 +2397,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testSubfolderSearchWalksTheTreeOnOneConnectionAndSkipsLockedHiddenAndLinkedFolders() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Subfolder search")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Subfolder search")
         let files = FileManager.default, root = fixture.files + "/search-" + UUID().uuidString
         for folder in ["a/b/c", "a/Needle folder", ".cache", "locked"] {
             try files.createDirectory(atPath: root + "/" + folder, withIntermediateDirectories: true)
@@ -2592,14 +2429,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testBackgroundListingNeverConnectsAndNeverReplacesAnotherSession() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Background listing")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Background listing")
         let folder = fixture.files + "/thousand"
         let idle = try await service.listDirectoryInBackground(profile: profile, path: folder)
         XCTAssertNil(idle, "Without a session there's nothing to list over, and none may be opened")
@@ -2628,14 +2458,7 @@ final class SFTPIntegrationTests: XCTestCase {
     }
 
     func testPipelinedListingIsCompleteInServerOrderAndAlwaysClosesItsHandle() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Pipelined listing")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Pipelined listing")
         let folder = fixture.files + "/thousand"
         // OpenSSH answers at most 100 names per READDIR, so this listing pipelines eleven reads.
         let expected = try Self.directoryOrder(folder)
@@ -2702,14 +2525,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     #if os(macOS)
     func testListingResolvesLinkTargetsMarksBrokenLinksAndBoundsTheWork() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
-        let key = try await stores.identity.generate(name: "Link resolution")
-        try fixture.authorize(key.publicKey)
-        let profile = try await stores.profile(identity: key)
-        try await stores.trustFixtureHost()
-        let service = stores.service()
-        addTeardownBlock { await service.disconnect() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Link resolution")
         let fm = FileManager.default
         let folder = fixture.files + "/links-" + UUID().uuidString
         try fm.createDirectory(atPath: folder, withIntermediateDirectories: false)
@@ -2752,8 +2568,8 @@ final class SFTPIntegrationTests: XCTestCase {
     #endif
 
     func testCancelBeforeConnectDoesNotAuthenticate() async throws {
-        let fixture = try Fixture()
-        let stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture()
+        let stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Cancelled")
         let profile = try await stores.profile(identity: identity)
         let service = stores.service()
@@ -2833,7 +2649,7 @@ private struct HookedOfflineService: RemoteFileService, SnapshotBatchDownloading
 extension XCTestCase {
     /// Starts a disposable sshd on the loopback fixture with this test's channel limit and options.
     func startLimitedSSHD(sessions: Int, options: [String] = []) async throws -> (port: Int, logURL: URL) {
-        let original = try Fixture()
+        let original = try OpenSSHFixture()
         let reservation = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .bind(host: "127.0.0.1", port: 0).get()
         let port = try XCTUnwrap(reservation.localAddress?.port)
@@ -2886,89 +2702,6 @@ extension XCTestCase {
     }
 }
 #endif
-
-private struct Fixture {
-    let directory: String
-    let port: Int
-    let username: String
-    var files: String { directory + "/files" }
-    var endpoint: HostEndpoint { HostEndpoint(host: "127.0.0.1", port: port) }
-    init(port overridePort: Int? = nil) throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let directory = env["REMOTEFILES_SFTP_FIXTURE"],
-              let port = Int(env["REMOTEFILES_SFTP_PORT"] ?? ""),
-              let username = env["REMOTEFILES_SFTP_USER"] else {
-            throw XCTSkip("Run scripts/test-openssh.sh to create an isolated real OpenSSH fixture.")
-        }
-        self.directory = directory; self.port = overridePort ?? port; self.username = username
-    }
-    func authorize(_ publicKey: String) throws {
-        let url = URL(fileURLWithPath: directory + "/authorized_keys")
-        let file = try FileHandle(forWritingTo: url)
-        defer { try? file.close() }
-        try file.seekToEnd()
-        try file.write(contentsOf: Data((publicKey + "\n").utf8))
-    }
-}
-
-private struct Stores {
-    let fixture: Fixture
-    let identity: IdentityStore
-    let metadata: MetadataStore
-    let trust: HostTrustStore
-    init(fixture: Fixture) throws {
-        self.fixture = fixture
-        let folder = URL(fileURLWithPath: fixture.directory).appendingPathComponent(UUID().uuidString)
-        identity = IdentityStore(secretStore: IntegrationSecrets())
-        metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
-        trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-    }
-    func profile(identity: IdentityMetadata) async throws -> ConnectionProfile {
-        let profile = ConnectionProfile(name: "OpenSSH fixture", host: "127.0.0.1", port: fixture.port,
-                                        username: fixture.username, identityID: identity.id,
-                                        startingDirectory: fixture.files)
-        var value = AppMetadata()
-        value.identities = [identity]; value.connections = [profile]
-        try await metadata.save(value)
-        return profile
-    }
-    /// Trusts the fixture's host key, at its own port or at a relay in front of it, reached
-    /// directly or through the given jump host.
-    func trustFixtureHost(port: Int? = nil, through jumpHost: HostEndpoint? = nil) async throws {
-        let publicKey = try String(contentsOfFile: fixture.directory + "/host.pub", encoding: .utf8)
-        let details = try HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: publicKey))
-        try await trust.trustUnknown(endpoint: HostEndpoint(host: "127.0.0.1", port: port ?? fixture.port, via: jumpHost), key: details)
-    }
-    /// Functional checks use the benchmark's 60-second budget rather than the 15-second interactive
-    /// deadline. The fixture is macOS sshd, which resolves the owner and group of every listed entry
-    /// through opendirectoryd; while a fresh CI simulator finishes booting, a passing run measured
-    /// 15.9 s for the 1,000-entry folder although file reads stayed in milliseconds. Deadline
-    /// behaviour keeps its own explicit short-timeout tests.
-    ///
-    /// Tests disconnect in an async teardown block. A disconnect started from `defer` closes the socket
-    /// while a timed-out operation is still draining, and on iOS XCTest then reported that operation's
-    /// `NIOSSHError.tcpShutdown` as the test's error instead of the `timedOut` it threw.
-    func service(timeoutSeconds: UInt64 = 60) -> SFTPRemoteFileService {
-        SFTPRemoteFileService(identityStore: identity, trustStore: trust, metadataStore: metadata,
-                              timeoutSeconds: timeoutSeconds)
-    }
-}
-
-private final class IntegrationSecrets: IdentitySecretStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var data: [String: Data] = [:]
-    func save(_ value: Data, reference: String) throws {
-        lock.lock(); defer { lock.unlock() }; data[reference] = value
-    }
-    func load(reference: String) throws -> Data {
-        lock.lock(); defer { lock.unlock() }
-        guard let value = data[reference] else { throw IdentityError.missingSecret }
-        return value
-    }
-    func delete(reference: String) throws {
-        lock.lock(); defer { lock.unlock() }; data.removeValue(forKey: reference)
-    }
-}
 
 /// Schedules real listings; it never manufactures a snapshot or transport failure. Only the first
 /// wave is staggered. Releasing the relay after the first timeout lets retries use a fresh channel.
@@ -3367,7 +3100,7 @@ final class BoundedPreviewReaderTests: XCTestCase {
         else { XCTFail("A host-key failure keeps its own meaning") }
 
         // Several requests of one connection that fails: the ones that joined it get what the first gets.
-        let fixture = try Fixture(), stores = try Stores(fixture: fixture)
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
         let identity = try await stores.identity.generate(name: "Not authorized")
         let joined = try await stores.profile(identity: identity)
         try await stores.trustFixtureHost()
