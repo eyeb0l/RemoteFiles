@@ -128,7 +128,8 @@ private struct DownloadRow: View {
             }
             if item.state == .downloading { ThinProgress(fraction: item.progress.fraction) }
             if item.keepsPartialBytes {
-                Text(item.state == .paused ? "\(item.progress.sizeLabel()) kept." : "\(item.progress.sizeLabel()) kept. Retry continues from there.")
+                let kept = item.progress.sizeLabel(done: "downloaded and") + " kept."
+                Text(item.state == .paused ? kept : kept + " Retry continues from there.")
                     .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
             }
             if let message = item.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
