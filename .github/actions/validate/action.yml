@@ -1,5 +1,5 @@
 name: Validate one lane
-description: Run an inventoried lane with isolated evidence, shared build caches and bounded cleanup
+description: Run an inventoried lane with isolated evidence and shared build caches
 inputs:
   lane:
     description: Lane from scripts/test-acceptance.py, or simulator-build to build the lanes in build-lanes for other jobs
@@ -103,9 +103,8 @@ runs:
           lane_options+=(--products "$RUNNER_TEMP/products" --simulator "$SIMULATOR_UDID" --boot-simulator)
         fi
         if [[ -n "$SHARD" ]]; then lane_options+=(--shard "$SHARD"); fi
-        export REMOTEFILES_RUNNER_LAUNCHED_AT=$(date +%s)
         # GitHub keeps no log or evidence from a job it stops at the limit. The last 15 minutes are for
-        # stopping the tests, exporting results (up to 6), removing the simulator and uploading.
+        # stopping the tests, exporting results (up to 6) and uploading.
         finish_by=$((JOB_STARTED_AT + (JOB_MINUTES - 15) * 60))
         python3 -B scripts/test-acceptance.py --use-checkout "${lane_options[@]}" \
           --finish-by "$finish_by" --output "$EVIDENCE" --source-packages "$CI_CACHE/SourcePackages" \
@@ -131,22 +130,6 @@ runs:
         elif [[ -f "$EVIDENCE/BLOCKER.txt" ]]; then
           cat "$EVIDENCE/BLOCKER.txt" >> "$GITHUB_STEP_SUMMARY"
         fi
-    - name: Remove disposable simulator
-      if: always() && steps.simulator.outputs.udid != ''
-      shell: bash
-      env:
-        SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
-      run: |
-        # Bound native shutdown separately so a stalled service cannot block evidence upload.
-        python3 - <<'PYTHON'
-        import os, subprocess
-        simulator = os.environ["SIMULATOR_UDID"]
-        for command in ("shutdown", "delete"):
-            try:
-                subprocess.run(["xcrun", "simctl", command, simulator], check=command == "delete", timeout=45)
-            except subprocess.TimeoutExpired:
-                print("Simulator " + command + " timed out", flush=True)
-        PYTHON
     - name: Retain lane logs and result bundles
       id: evidence
       if: always()

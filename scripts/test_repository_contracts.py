@@ -39,9 +39,9 @@ class RepositoryContractsTests(unittest.TestCase):
         self.assertEqual(pins(ROOT / "Package.resolved"), pins(xcode))
 
     def test_changed_vendors_have_provenance(self):
-        if "PROVENANCE_BASE" in os.environ:
+        if "CI_BASE_SHA" in os.environ:
             head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-            paths = changed_paths(os.environ["PROVENANCE_BASE"], head)
+            paths = changed_paths(os.environ["CI_BASE_SHA"], head)
         else:
             paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", "HEAD"],
                                             cwd=ROOT, text=True).split("\0")

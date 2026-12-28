@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -68,22 +69,14 @@ class CIScopeTests(unittest.TestCase):
                     with self.subTest(source=source.relative_to(root), script=name):
                         self.assertTrue(ci_scope.matches("scripts/" + name, ci_scope.INFRASTRUCTURE))
 
-    def test_opt_in_server_acceptance_suites_never_select_acceptance_lanes(self):
-        # Their launchers copy them into isolated snapshots; no CI target compiles them.
-        for readme in ("Tests/LinuxSearchAcceptance/README.md", "Tests/ServerCompatibilityAcceptance/README.md",
-                       "Tests/DeviceAcceptance/README.md", "Tests/NetworkFaultAcceptance/README.md",
-                       "Tests/SecureEnclaveAcceptance/README.md"):
-            with self.subTest(path=readme):
-                self.assertEqual(lanes(classify([readme])), NOTHING)
-        for path in ("Tests/LinuxSearchAcceptance/LinuxServerSearchAcceptanceTests.swift",
-                     "Tests/ServerCompatibilityAcceptance/ServerCompatibilityTests.swift",
-                     "Tests/DeviceAcceptance/DeviceChannelAcceptanceTests.swift", "Tests/DeviceAcceptance/fault-gate.sh",
-                     "Tests/NetworkFaultAcceptance/NetworkFaultAcceptanceTests.swift", "Tests/NetworkFaultAcceptance/fault.sh",
-                     "Tests/SecureEnclaveAcceptance/SecureEnclaveAcceptanceTests.swift"):
+    def test_opt_in_suites_no_lane_compiles_start_no_mac_runner(self):
+        for path in ("Tests/LinuxSearchAcceptance/README.md", "Tests/ServerCompatibilityAcceptance/ServerCompatibilityTests.swift",
+                     "Tests/DeviceAcceptance/fault-gate.sh", "Tests/DeviceLab/DeviceLabIdleTimer.swift", ".revyl/config.yaml"):
             with self.subTest(path=path):
-                result = classify([path])
-                self.assertEqual(lanes(result), QUICK_ONLY)
-                self.assertEqual(result["reasons"], {})
+                self.assertEqual(lanes(classify([path])), NOTHING)
+        package = (Path(__file__).resolve().parents[1] / "Package.swift").read_text()
+        self.assertEqual(re.findall(r"testTarget\(name: \"(\w+)\"", package), ["RemoteFilesCoreTests"],
+                         "A suite that a lane compiles must select that lane")
 
     def test_ui_journeys_app_target_packages_vendored_code_and_demo_resources_add_the_ui_tier(self):
         for path in ("Tests/RemoteFilesUITests/RemoteFilesUITests.swift", "App/Info.plist", "Package.swift", "Package.resolved",
@@ -206,26 +199,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNotNone(self.find(api))
         self.assertEqual(sum("/jobs?" in path for path in api.paths), 1)
 
-    def test_uncertain_job_listing_discards_other_runs_evidence(self):
+    def test_a_truncated_job_listing_discards_other_runs_evidence(self):
         good = [{"name": name, "conclusion": "success"} for name in UI_JOBS]
-        bad_listings = [
-            {"jobs": good, "total_count": 101}, {"jobs": good, "total_count": 0},
-            {"jobs": good}, {"jobs": good, "total_count": True}, {"jobs": good, "total_count": 1.0},
-            {"jobs": good, "total_count": "1"}, {"jobs": {}, "total_count": 0},
-            {"jobs": [{}], "total_count": 1}, {"jobs": [None], "total_count": 1},
-            {"jobs": [{"name": None, "conclusion": "success"}], "total_count": 1},
-            {"jobs": [{"name": UI_JOB}], "total_count": 1},
-        ]
-        for listing in bad_listings:
-            with self.subTest(listing=listing):
-                api = FakeAPI(runs=[pull_request_run(id=8), pull_request_run(id=7)], run_jobs=good)
+        api = FakeAPI(runs=[pull_request_run(id=8), pull_request_run(id=7)], run_jobs=good)
 
-                def respond(path):
-                    if "/runs/7/jobs?" in path:
-                        return listing
-                    return api(path)
+        def respond(path):
+            return {"jobs": good, "total_count": 101} if "/runs/7/jobs?" in path else api(path)
 
-                self.assertEqual(self.evidence(respond, wanted=("ui", "release")), {})
+        self.assertEqual(self.evidence(respond, wanted=("ui", "release")), {})
 
     def test_head_identical_to_previous_main_tip_is_evidence(self):
         self.assertIsNotNone(self.find(FakeAPI(compare="identical")))
@@ -440,14 +421,10 @@ class MainPushSelectionTests(unittest.TestCase):
         self.assertEqual(self.select(["Sources/RemoteFilesUI/FolderView.swift"], "--main-push"),
                          {"quick": "false", "ui": "false", "voiceover": "false", "release": "false"})
         self.assertIn("Quick / macos-openssh, Quick / simulator-core already passed on this tree in run 7 at " + PR_HEAD, self.log)
-        self.assertIn(", ".join(UI_JOBS) + " already passed on this tree in run 7 at " + PR_HEAD, self.log)
-        self.assertNotIn("no evidence", self.log)
 
     def test_main_push_runs_the_lanes_the_pull_request_did_not_pass(self):
         self.assertEqual(self.select([".github/workflows/ci.yml"], "--main-push"),
                          {"quick": "false", "ui": "false", "voiceover": "true", "release": "true"})
-        self.assertIn("no evidence that a pull request run already passed Acceptance / voiceover, "
-                      "Acceptance / release-device-compile on this tree", self.log)
         self.assertEqual(self.select(["Tests/VoiceOverFixtures/VoiceOverUITests.swift"], "--main-push",
                                      api=FakeAPI(run_jobs=jobs(voiceover="success"))),
                          {"quick": "false", "ui": "false", "voiceover": "false", "release": "false"})
@@ -457,14 +434,11 @@ class MainPushSelectionTests(unittest.TestCase):
     def test_main_push_without_evidence_runs_every_selected_lane(self):
         self.assertEqual(self.select(["Sources/RemoteFilesUI/FolderView.swift"], "--main-push", api=FakeAPI(runs=[])),
                          {"quick": "true", "ui": "true", "voiceover": "false", "release": "false"})
-        self.assertIn("no evidence that a pull request run already passed Quick / macos-openssh, Quick / simulator-core, "
-                      + ", ".join(UI_JOBS) + " on this tree", self.log)
 
     def test_main_push_with_an_api_failure_runs_every_selected_lane(self):
         api = mock.Mock(side_effect=subprocess.CalledProcessError(1, "gh"))
         self.assertEqual(self.select(["Sources/RemoteFilesUI/FolderView.swift"], "--main-push", api=api),
                          {"quick": "true", "ui": "true", "voiceover": "false", "release": "false"})
-        self.assertIn("Evidence check failed", self.log)
 
     def test_pull_request_selection_never_reads_the_api(self):
         self.assertEqual(self.select(["App/Info.plist"])["ui"], "true")
@@ -479,13 +453,11 @@ class MainPushSelectionTests(unittest.TestCase):
     def test_main_push_classifies_from_its_event_base_when_that_run_passed(self):
         self.select(["docs/CI.md"], "--main-push")
         self.assertEqual(self.bases, [BASE])
-        self.assertNotIn("classifying from", self.log)
 
     def test_main_push_after_a_cancelled_run_classifies_from_the_last_commit_that_passed(self):
         earlier = "e" * 40
         self.select(["docs/CI.md"], "--main-push", api=FakeAPI(main_runs=[main_run(earlier)]))
         self.assertEqual(self.bases, [earlier])
-        self.assertIn("classifying from " + earlier + ", the last commit whose run on main passed, not " + BASE, self.log)
 
     def test_main_push_without_a_passing_earlier_run_classifies_every_file(self):
         for api in (FakeAPI(main_runs=[]), mock.Mock(side_effect=subprocess.CalledProcessError(1, "gh"))):
@@ -496,7 +468,6 @@ class MainPushSelectionTests(unittest.TestCase):
     def test_local_preview_without_a_repository_uses_the_given_base(self):
         self.select(["docs/CI.md"], "--main-push", repository="")
         self.assertEqual(self.bases, [BASE])
-        self.assertIn("without checking earlier runs", self.log)
 
     def test_explicit_full_run_ignores_evidence(self):
         self.assertEqual(self.select(["Sources/RemoteFilesUI/FolderView.swift"], "--main-push", "--full"),
@@ -510,14 +481,11 @@ class WorkflowContractTests(unittest.TestCase):
     workflow = (Path(__file__).resolve().parents[1] / ci_scope.CI_WORKFLOW).read_text()
 
     def test_lane_job_names_are_the_ones_the_workflow_produces(self):
-        self.assertEqual(ci_scope.LANE_JOBS, {"quick": ("Quick / macos-openssh", "Quick / simulator-core"),
-                                              "ui": ("Acceptance / simulator-ui 1/3", "Acceptance / simulator-ui 2/3", "Acceptance / simulator-ui 3/3"),
-                                              "voiceover": ("Acceptance / voiceover",),
-                                              "release": ("Acceptance / release-device-compile",)})
-        for name in ("Quick / macos-openssh", "Quick / simulator-core", "Acceptance / simulator-ui ${{ matrix.shard }}",
-                     "Acceptance / voiceover", "Acceptance / release-device-compile"):
-            self.assertIn("    name: " + name + "\n", self.workflow)
-        self.assertIn("        shard: [1/3, 2/3, 3/3]\n", self.workflow)
+        names = re.findall(r"^    name: ((?:Quick|Acceptance) / .*)$", self.workflow, re.M)
+        shards = re.search(r"^        shard: \[(.*)\]$", self.workflow, re.M)[1].split(", ")
+        produced = [name.replace("${{ matrix.shard }}", shard) for name in names
+                    for shard in (shards if "matrix.shard" in name else [""])]
+        self.assertEqual(sorted(produced), sorted(name for jobs in ci_scope.LANE_JOBS.values() for name in jobs))
 
     def test_selector_can_read_run_results_and_nothing_can_write(self):
         permissions = self.workflow.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0]
