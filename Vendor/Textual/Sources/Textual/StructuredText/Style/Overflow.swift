@@ -306,7 +306,7 @@ extension TextualNamespace where Base: View {
       .background {
         #if os(iOS) && TEXTUAL_ENABLE_TEXT_SELECTION
         if let geometryCache {
-          OverflowAnchorBridge(cache: geometryCache, deferring: deferInitialOffscreenContent)
+          OverflowAnchorBridge(cache: geometryCache)
         }
         #endif
       }

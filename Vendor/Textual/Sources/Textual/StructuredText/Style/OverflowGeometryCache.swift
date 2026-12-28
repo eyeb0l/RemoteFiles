@@ -92,7 +92,7 @@ import UIKit
     cancelAnchor(); readingAnchor = nil; clearLayoutCache(); document = digest
   }
 
-  func attach(_ view: UIView, deferring: Bool) {
+  func attach(_ view: UIView) {
     guard view.window != nil else { return }
     var ancestor = view.superview
     while let value = ancestor {
@@ -354,24 +354,22 @@ import UIKit
 #if os(iOS) && TEXTUAL_ENABLE_TEXT_SELECTION
 struct OverflowAnchorBridge: UIViewRepresentable {
   let cache: OverflowGeometryCache
-  let deferring: Bool
-  func makeUIView(context: Context) -> Probe { Probe(cache, deferring: deferring) }
+  func makeUIView(context: Context) -> Probe { Probe(cache) }
   func updateUIView(_ view: Probe, context: Context) {
-    view.cache = cache; view.deferring = deferring; cache.attach(view, deferring: deferring)
+    view.cache = cache; cache.attach(view)
   }
   final class Probe: UIView {
     var cache: OverflowGeometryCache
-    var deferring: Bool
-    init(_ cache: OverflowGeometryCache, deferring: Bool) {
-      self.cache = cache; self.deferring = deferring; super.init(frame: .zero)
+    init(_ cache: OverflowGeometryCache) {
+      self.cache = cache; super.init(frame: .zero)
       isUserInteractionEnabled = false; isAccessibilityElement = false
     }
     required init?(coder: NSCoder) { fatalError() }
     override func didMoveToWindow() {
       super.didMoveToWindow()
-      if window == nil { cache.detach(self) } else { cache.attach(self, deferring: deferring) }
+      if window == nil { cache.detach(self) } else { cache.attach(self) }
     }
-    override func layoutSubviews() { super.layoutSubviews(); cache.attach(self, deferring: deferring) }
+    override func layoutSubviews() { super.layoutSubviews(); cache.attach(self) }
   }
 }
 #endif

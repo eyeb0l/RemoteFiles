@@ -12,83 +12,35 @@ extension StructuredText {
   /// view hierarchy, while preserving Textual's selection, copy/HTML formatting, link routing,
   /// Find reveal, and VoiceOver semantics.
   public struct ProseStyle: Hashable, Sendable {
-    public var headingFontScales: [CGFloat]
-    public var headingLineSpacing: CGFloat
-    public var headingTopSpacingLevel1: CGFloat
-    public var headingTopSpacingOther: CGFloat
-    public var headingBottomSpacing: CGFloat
-    public var headingBoldMaxLevel: Int
+    public var headingFontScales: [CGFloat] = [1.65, 1.38, 1.18, 1.06, 1.0, 0.94]
+    public var headingLineSpacing: CGFloat = 0.12
+    public var headingTopSpacingLevel1: CGFloat = 1.2
+    public var headingTopSpacingOther: CGFloat = 1.5
+    public var headingBottomSpacing: CGFloat = 0.5
+    public var headingBoldMaxLevel: Int = 2
 
-    public var paragraphLineSpacing: CGFloat
-    public var paragraphTopSpacing: CGFloat
+    public var paragraphLineSpacing: CGFloat = 0.3
+    public var paragraphTopSpacing: CGFloat = 0.8
 
-    public var blockQuoteLeadingPadding: CGFloat
-    public var blockQuoteBarWidth: CGFloat
-    public var blockQuoteLineSpacing: CGFloat
+    public var blockQuoteLeadingPadding: CGFloat = 14
+    public var blockQuoteBarWidth: CGFloat = 3
+    public var blockQuoteLineSpacing: CGFloat = 0.3
 
-    public var listItemTopSpacing: CGFloat
-    public var listMarkerMinWidth: CGFloat
-    public var listMarkerSpacing: CGFloat
-    public var unorderedMarkerScale: CGFloat
+    public var listItemTopSpacing: CGFloat = 0.25
+    public var listMarkerMinWidth: CGFloat = 1.5
+    public var listMarkerSpacing: CGFloat = 0.5
+    public var unorderedMarkerScale: CGFloat = 0.33
 
-    public var thematicBreakTopSpacing: CGFloat
-    public var thematicBreakBottomSpacing: CGFloat
+    public var thematicBreakTopSpacing: CGFloat = 1.6
+    public var thematicBreakBottomSpacing: CGFloat = 1.6
 
-    public var inlineCodeFontScale: CGFloat
+    public var inlineCodeFontScale: CGFloat = 0.94
 
-    public init(
-      headingFontScales: [CGFloat] = [1.65, 1.38, 1.18, 1.06, 1.0, 0.94],
-      headingLineSpacing: CGFloat = 0.12,
-      headingTopSpacingLevel1: CGFloat = 1.2,
-      headingTopSpacingOther: CGFloat = 1.5,
-      headingBottomSpacing: CGFloat = 0.5,
-      headingBoldMaxLevel: Int = 2,
-      paragraphLineSpacing: CGFloat = 0.3,
-      paragraphTopSpacing: CGFloat = 0.8,
-      blockQuoteLeadingPadding: CGFloat = 14,
-      blockQuoteBarWidth: CGFloat = 3,
-      blockQuoteLineSpacing: CGFloat = 0.3,
-      listItemTopSpacing: CGFloat = 0.25,
-      listMarkerMinWidth: CGFloat = 1.5,
-      listMarkerSpacing: CGFloat = 0.5,
-      unorderedMarkerScale: CGFloat = 0.33,
-      thematicBreakTopSpacing: CGFloat = 1.6,
-      thematicBreakBottomSpacing: CGFloat = 1.6,
-      inlineCodeFontScale: CGFloat = 0.94
-    ) {
-      self.headingFontScales = headingFontScales
-      self.headingLineSpacing = headingLineSpacing
-      self.headingTopSpacingLevel1 = headingTopSpacingLevel1
-      self.headingTopSpacingOther = headingTopSpacingOther
-      self.headingBottomSpacing = headingBottomSpacing
-      self.headingBoldMaxLevel = headingBoldMaxLevel
-      self.paragraphLineSpacing = paragraphLineSpacing
-      self.paragraphTopSpacing = paragraphTopSpacing
-      self.blockQuoteLeadingPadding = blockQuoteLeadingPadding
-      self.blockQuoteBarWidth = blockQuoteBarWidth
-      self.blockQuoteLineSpacing = blockQuoteLineSpacing
-      self.listItemTopSpacing = listItemTopSpacing
-      self.listMarkerMinWidth = listMarkerMinWidth
-      self.listMarkerSpacing = listMarkerSpacing
-      self.unorderedMarkerScale = unorderedMarkerScale
-      self.thematicBreakTopSpacing = thematicBreakTopSpacing
-      self.thematicBreakBottomSpacing = thematicBreakBottomSpacing
-      self.inlineCodeFontScale = inlineCodeFontScale
-    }
+    public init() {}
   }
 }
 
 extension EnvironmentValues {
   @usableFromInline
   @Entry var proseStyle: StructuredText.ProseStyle? = nil
-}
-
-extension TextualNamespace where Base: View {
-  /// Opts eligible prose-only prepared documents into the native CoreText prose renderer using
-  /// `proseStyle`. Downstream style overrides (such as ``paragraphStyle(_:)``) automatically
-  /// clear this value so custom styles always use the SwiftUI block renderer.
-  @inlinable
-  public func proseStyle(_ proseStyle: StructuredText.ProseStyle?) -> some View {
-    base.environment(\.proseStyle, proseStyle)
-  }
 }

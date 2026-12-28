@@ -1,13 +1,10 @@
 import Foundation
 import SwiftUI
-import Testing
-
+import XCTest
 @testable import Textual
 
-struct CodeTokenizerTests {
-  @Test
-  @available(watchOS, unavailable)
-  func tokenize() async {
+final class CodeTokenizerTests: XCTestCase {
+  func testTokenize() async {
     // given
     let tokenizer = CodeTokenizer()
 
@@ -23,21 +20,17 @@ struct CodeTokenizerTests {
       }
 
     // then
-    #expect(tokenizer != nil)
-    #expect(
-      tokens == [
-        .init(content: "let", type: .keyword),
-        .init(content: " greeting ", type: .plain),
-        .init(content: "=", type: .operator),
-        .init(content: " ", type: .plain),
-        .init(content: "\"Hello, world!\"", type: .string),
-      ]
-    )
+    XCTAssertNotNil(tokenizer)
+    XCTAssertEqual(tokens, [
+      .init(content: "let", type: .keyword),
+      .init(content: " greeting ", type: .plain),
+      .init(content: "=", type: .operator),
+      .init(content: " ", type: .plain),
+      .init(content: "\"Hello, world!\"", type: .string),
+    ])
   }
 
-  @Test
-  @available(watchOS, unavailable)
-  func tokenizeUnsupportedLanguage() async {
+  func testTokenizeUnsupportedLanguage() async {
     // given
     let tokenizer = CodeTokenizer()
 
@@ -53,19 +46,15 @@ struct CodeTokenizerTests {
       }
 
     // then
-    #expect(tokenizer != nil)
-    #expect(
-      tokens == [
-        .init(content: "let greeting = \"Hello, world!\"", type: .plain)
-      ]
-    )
+    XCTAssertNotNil(tokenizer)
+    XCTAssertEqual(tokens, [
+      .init(content: "let greeting = \"Hello, world!\"", type: .plain)
+    ])
   }
-}
 
-extension CodeTokenizerTests {
-  @Test @MainActor
-  func concurrentFirstUseFromMainActorPreservesCode() async throws {
-    let tokenizer = try #require(CodeTokenizer())
+  @MainActor
+  func testConcurrentFirstUseFromMainActorPreservesCode() async throws {
+    let tokenizer = try XCTUnwrap(CodeTokenizer())
     let code = "let city = \"東京\" // café"
     let outputs = await withTaskGroup(of: [CodeToken].self) { group in
       for _ in 0..<8 {
@@ -75,65 +64,56 @@ extension CodeTokenizerTests {
       for await tokens in group { results.append(tokens) }
       return results
     }
-    #expect(outputs.count == 8)
+    XCTAssertEqual(outputs.count, 8)
     for tokens in outputs {
-      #expect(tokens.map(\.content).joined() == code)
-      #expect(tokens.contains { $0.type == .keyword })
+      XCTAssertEqual(tokens.map(\.content).joined(), code)
+      XCTAssertTrue(tokens.contains { $0.type == .keyword })
     }
   }
 
-  @Test
-  @available(watchOS, unavailable)
-  func oversizedUTF8InputFallsBackBeforeTokenization() async throws {
-    let tokenizer = try #require(CodeTokenizer())
+  func testOversizedUTF8InputFallsBackBeforeTokenization() async throws {
+    let tokenizer = try XCTUnwrap(CodeTokenizer())
     let code = String(repeating: "é", count: CodeTokenizer.maximumCodeBytes / 2 + 1)
 
     let tokens = await tokenizer.tokenize(code: code, language: "swift")
 
-    #expect(tokens == [.init(content: code, type: .plain)])
+    XCTAssertEqual(tokens, [.init(content: code, type: .plain)])
   }
 
-  @Test
-  @available(watchOS, unavailable)
-  func excessiveTokenOutputFallsBackLosslessly() async throws {
-    let tokenizer = try #require(CodeTokenizer())
+  func testExcessiveTokenOutputFallsBackLosslessly() async throws {
+    let tokenizer = try XCTUnwrap(CodeTokenizer())
     let code = Array(repeating: "let value = 1", count: 4_001).joined(separator: "\n")
-    #expect(code.utf8.count < CodeTokenizer.maximumCodeBytes)
+    XCTAssertTrue(code.utf8.count < CodeTokenizer.maximumCodeBytes)
 
     let tokens = await tokenizer.tokenize(code: code, language: "swift")
 
-    #expect(tokens == [.init(content: code, type: .plain)])
+    XCTAssertEqual(tokens, [.init(content: code, type: .plain)])
   }
 
-  @Test
-  @available(watchOS, unavailable)
-  func supportedLanguagesMatchLoadedPrismBundle() async throws {
-    let tokenizer = try #require(CodeTokenizer())
+  func testSupportedLanguagesMatchLoadedPrismBundle() async throws {
+    let tokenizer = try XCTUnwrap(CodeTokenizer())
     let loaded = await tokenizer.loadedNonEmptyLanguages()
-    #expect(CodeTokenizer.supportedLanguages == loaded)
-    #expect(!CodeTokenizer.supports(language: nil))
-    #expect(!CodeTokenizer.supports(language: "plain"))
-    #expect(!CodeTokenizer.supports(language: "plaintext"))
-    #expect(!CodeTokenizer.supports(language: "text"))
-    #expect(!CodeTokenizer.supports(language: "txt"))
-    #expect(!CodeTokenizer.supports(language: "constructor"))
-    #expect(!CodeTokenizer.supports(language: "toString"))
-    #expect(CodeTokenizer.supports(language: "swift"))
+    XCTAssertEqual(CodeTokenizer.supportedLanguages, loaded)
+    XCTAssertFalse(CodeTokenizer.supports(language: nil))
+    XCTAssertFalse(CodeTokenizer.supports(language: "plain"))
+    XCTAssertFalse(CodeTokenizer.supports(language: "plaintext"))
+    XCTAssertFalse(CodeTokenizer.supports(language: "text"))
+    XCTAssertFalse(CodeTokenizer.supports(language: "txt"))
+    XCTAssertFalse(CodeTokenizer.supports(language: "constructor"))
+    XCTAssertFalse(CodeTokenizer.supports(language: "toString"))
+    XCTAssertTrue(CodeTokenizer.supports(language: "swift"))
   }
 
-  @Test
-  @available(watchOS, unavailable)
-  func longSingleLineFallsBackLosslesslyBeforePrism() async throws {
-    let tokenizer = try #require(CodeTokenizer())
+  func testLongSingleLineFallsBackLosslesslyBeforePrism() async throws {
+    let tokenizer = try XCTUnwrap(CodeTokenizer())
     let longLine = "let x = \"" + String(repeating: "a", count: CodeTokenizer.maximumLineBytes + 10) + "\""
-    #expect(CodeTokenizer.hasLongLine(longLine))
+    XCTAssertTrue(CodeTokenizer.hasLongLine(longLine))
 
     let tokens = await tokenizer.tokenize(code: longLine, language: "swift")
-    #expect(tokens == [.init(content: longLine, type: .plain)])
+    XCTAssertEqual(tokens, [.init(content: longLine, type: .plain)])
   }
 
-  @Test
-  func buildHighlightedMatchesTextPreservesIntentAndCoalescesPlainSpans() {
+  func testBuildHighlightedMatchesTextPreservesIntentAndCoalescesPlainSpans() {
     let code = "let a = 1 + 2 // note"
     let tokens: [CodeToken] = [
       .init(content: "let", type: .keyword),
@@ -158,19 +138,18 @@ extension CodeTokenizerTests {
       environment: env
     )
 
-    #expect(String(highlighted.characters) == code)
-    #expect(highlighted.runs.allSatisfy { $0.presentationIntent == intent })
+    XCTAssertEqual(String(highlighted.characters), code)
+    XCTAssertTrue(highlighted.runs.allSatisfy { $0.presentationIntent == intent })
     // " a = " (3 tokens) and " + " (3 tokens) coalesce into single unstyled spans,
     // so run count is smaller than the raw token count.
-    #expect(highlighted.runs.count < tokens.count)
-    #expect(highlighted.runs.first?.foregroundColor != nil)
+    XCTAssertTrue(highlighted.runs.count < tokens.count)
+    XCTAssertNotNil(highlighted.runs.first?.foregroundColor)
   }
 
-  @Test
-  func codeChunkSlicerRoundTripsBoundariesEmptyLinesAndDeduplicatesCrossChunkTargets() throws {
+  func testCodeChunkSlicerRoundTripsBoundariesEmptyLinesAndDeduplicatesCrossChunkTargets() throws {
     // Short blocks stay unchunked.
     let short = (0..<36).map { "line \($0)" }.joined(separator: "\n")
-    #expect(CodeChunkSlicer.plan(for: short) == nil)
+    XCTAssertNil(CodeChunkSlicer.plan(for: short))
 
     // 100-line listing with tabs, combining marks, emoji, blank boundary lines, and a far widest line.
     let lines = (0..<100).map { i -> String in
@@ -180,34 +159,33 @@ extension CodeTokenizerTests {
       return "let value_\(i) = \(i)"
     }
     let code = lines.joined(separator: "\n")
-    let plan = try #require(CodeChunkSlicer.plan(for: code))
-    #expect(plan.totalLines == 100)
-    #expect(plan.chunks.count == 4)
-    #expect(plan.widestLines == [lines[95]])
+    let plan = try XCTUnwrap(CodeChunkSlicer.plan(for: code))
+    XCTAssertEqual(plan.totalLines, 100)
+    XCTAssertEqual(plan.chunks.count, 4)
+    XCTAssertEqual(plan.widestLines, [lines[95]])
 
     // Mark a Find target spanning across chunk 0 -> chunk 1 boundary (lines 22..25).
     var attributed = AttributedString(code)
     let targetID = UUID()
-    let startRange = try #require(attributed.range(of: "value_22"))
-    let endRange = try #require(attributed.range(of: "value_25"))
+    let startRange = try XCTUnwrap(attributed.range(of: "value_22"))
+    let endRange = try XCTUnwrap(attributed.range(of: "value_25"))
     attributed[startRange.lowerBound..<endRange.upperBound][TextualNavigationTarget.self] = targetID
     attributed[startRange.lowerBound..<endRange.upperBound].backgroundColor = .yellow
 
     let sliced = CodeChunkSlicer.slice(attributed, using: plan)
-    #expect(sliced.chunks.count == plan.chunks.count)
-    #expect(sliced.chunks.map { String($0.characters) }.joined(separator: "\n") == code)
-    #expect(sliced.pinnedTargets == [0, 1])
+    XCTAssertEqual(sliced.chunks.count, plan.chunks.count)
+    XCTAssertEqual(sliced.chunks.map { String($0.characters) }.joined(separator: "\n"), code)
+    XCTAssertEqual(sliced.pinnedTargets, [0, 1])
 
     // Target UUID stays on the first chunk only, while highlight colour survives on both chunks.
     let chunk0Targets = sliced.chunks[0].runs.compactMap { $0[TextualNavigationTarget.self] }
     let chunk1Targets = sliced.chunks[1].runs.compactMap { $0[TextualNavigationTarget.self] }
-    #expect(chunk0Targets == [targetID])
-    #expect(chunk1Targets.isEmpty)
-    #expect(sliced.chunks[1].runs.contains { $0.backgroundColor == .yellow })
+    XCTAssertEqual(chunk0Targets, [targetID])
+    XCTAssertTrue(chunk1Targets.isEmpty)
+    XCTAssertTrue(sliced.chunks[1].runs.contains { $0.backgroundColor == .yellow })
   }
 
-  @Test
-  func codeChunkSlicerKeepsCJKAndTabWidestCandidatesAndPinsBoundaryNewlineTarget() throws {
+  func testCodeChunkSlicerKeepsCJKAndTabWidestCandidatesAndPinsBoundaryNewlineTarget() throws {
     // 25 CJK characters (50 display columns, 25 UTF-16) vs 35 ASCII characters (35 columns, 35 UTF-16).
     let asciiLine = String(repeating: "a", count: 35)
     let cjkLine = String(repeating: "漢", count: 25)
@@ -215,9 +193,9 @@ extension CodeTokenizerTests {
     lines[10] = asciiLine
     lines[50] = cjkLine
     let code = lines.joined(separator: "\n")
-    let plan = try #require(CodeChunkSlicer.plan(for: code))
-    #expect(plan.widestLines.contains(asciiLine))
-    #expect(plan.widestLines.contains(cjkLine))
+    let plan = try XCTUnwrap(CodeChunkSlicer.plan(for: code))
+    XCTAssertTrue(plan.widestLines.contains(asciiLine))
+    XCTAssertTrue(plan.widestLines.contains(cjkLine))
 
     // Combining accents count as zero display columns so 80 ASCII chars beat 60 decomposed é chars.
     let decomposedLine = String(repeating: "e\u{0301}", count: 60)
@@ -225,17 +203,17 @@ extension CodeTokenizerTests {
     var combiningLines = (0..<60).map { "line \($0)" }
     combiningLines[10] = decomposedLine
     combiningLines[45] = widerASCII
-    let combiningPlan = try #require(CodeChunkSlicer.plan(for: combiningLines.joined(separator: "\n")))
-    #expect(combiningPlan.widestLines.contains(widerASCII))
+    let combiningPlan = try XCTUnwrap(CodeChunkSlicer.plan(for: combiningLines.joined(separator: "\n")))
+    XCTAssertTrue(combiningPlan.widestLines.contains(widerASCII))
 
     // Trailing blank runs and middle blank runs fold so no chunk is left all-blank.
     var trailingBlankLines = (0..<40).map { "let v\($0) = \($0)" } + Array(repeating: "", count: 26)
     trailingBlankLines.insert(contentsOf: Array(repeating: "", count: 26), at: 24)
     let blankCode = trailingBlankLines.joined(separator: "\n")
-    let blankPlan = try #require(CodeChunkSlicer.plan(for: blankCode))
+    let blankPlan = try XCTUnwrap(CodeChunkSlicer.plan(for: blankCode))
     let blankSliced = CodeChunkSlicer.slice(AttributedString(blankCode), using: blankPlan)
-    #expect(blankSliced.chunks.map { String($0.characters) }.joined(separator: "\n") == blankCode)
-    #expect(blankSliced.chunks.allSatisfy { String($0.characters).contains { $0 != "\n" } })
+    XCTAssertEqual(blankSliced.chunks.map { String($0.characters) }.joined(separator: "\n"), blankCode)
+    XCTAssertTrue(blankSliced.chunks.allSatisfy { String($0.characters).contains { $0 != "\n" } })
 
     // A Find target covering strictly the dropped `\n` between chunk 0 and chunk 1 must still pin.
     var attributed = AttributedString(code)
@@ -245,29 +223,27 @@ extension CodeTokenizerTests {
       offsetBy: plan.chunks[0].scalarEnd
     )
     let afterSep = attributed.unicodeScalars.index(after: sepScalarIndex)
-    #expect(attributed.unicodeScalars[sepScalarIndex] == "\n")
+    XCTAssertEqual(attributed.unicodeScalars[sepScalarIndex], "\n")
     attributed[sepScalarIndex..<afterSep][TextualNavigationTarget.self] = boundaryID
     let sliced = CodeChunkSlicer.slice(attributed, using: plan)
-    #expect(sliced.pinnedTargets.contains(0))
-    #expect(sliced.chunks[0].runs.contains { $0[TextualNavigationTarget.self] == boundaryID })
+    XCTAssertTrue(sliced.pinnedTargets.contains(0))
+    XCTAssertTrue(sliced.chunks[0].runs.contains { $0[TextualNavigationTarget.self] == boundaryID })
   }
 
-  @Test
-  func codeChunkSlicerDistinguishesCanonicallyEquivalentUnicodeScalars() throws {
+  func testCodeChunkSlicerDistinguishesCanonicallyEquivalentUnicodeScalars() throws {
     let composed = (0..<50).map { "let caf\u{00E9}\($0) = \($0)" }.joined(separator: "\n")
     let decomposed = (0..<50).map { "let cafe\u{0301}\($0) = \($0)" }.joined(separator: "\n")
-    #expect(composed == decomposed)
-    let composedPlan = try #require(CodeChunkSlicer.plan(for: composed))
-    let decomposedPlan = try #require(CodeChunkSlicer.plan(for: decomposed))
-    #expect(composedPlan != decomposedPlan)
+    XCTAssertEqual(composed, decomposed)
+    let composedPlan = try XCTUnwrap(CodeChunkSlicer.plan(for: composed))
+    let decomposedPlan = try XCTUnwrap(CodeChunkSlicer.plan(for: decomposed))
+    XCTAssertNotEqual(composedPlan, decomposedPlan)
     let slicedComposed = CodeChunkSlicer.slice(AttributedString(composed), using: composedPlan)
     let slicedDecomposed = CodeChunkSlicer.slice(AttributedString(decomposed), using: decomposedPlan)
-    #expect(slicedComposed.chunks.map { String($0.characters) }.joined(separator: "\n") == composed)
-    #expect(slicedDecomposed.chunks.map { String($0.characters) }.joined(separator: "\n") == decomposed)
+    XCTAssertEqual(slicedComposed.chunks.map { String($0.characters) }.joined(separator: "\n"), composed)
+    XCTAssertEqual(slicedDecomposed.chunks.map { String($0.characters) }.joined(separator: "\n"), decomposed)
   }
 
-  @Test
-  func plainTokenPropertiesDoNotLeakIntoKeywordTokens() {
+  func testPlainTokenPropertiesDoNotLeakIntoKeywordTokens() {
     let theme = StructuredText.HighlighterTheme(
       foregroundColor: DynamicColor(light: .black, dark: .white),
       backgroundColor: DynamicColor(light: .white, dark: .black),
@@ -289,13 +265,12 @@ extension CodeTokenizerTests {
       environment: TextEnvironmentValues()
     )
     let runs = Array(highlighted.runs)
-    #expect(runs.count == 2)
-    #expect(runs[0].underlineStyle == nil)
-    #expect(runs[1].underlineStyle == .single)
+    XCTAssertEqual(runs.count, 2)
+    XCTAssertNil(runs[0].underlineStyle)
+    XCTAssertEqual(runs[1].underlineStyle, .single)
   }
 
-  @Test
-  func highlightCacheEnforcesEntryCapsAndPrefetchYieldsToVisibleDemand() async throws {
+  func testHighlightCacheEnforcesEntryCapsAndPrefetchYieldsToVisibleDemand() async throws {
     let cache = CodeHighlightCache()
     let env = TextEnvironmentValues()
     let theme = StructuredText.HighlighterTheme.default
@@ -326,13 +301,13 @@ extension CodeTokenizerTests {
       environment: env,
       presentationIntent: nil
     )
-    #expect(cache.cachedHighlight(for: oldestKey) == nil)
-    #expect(cache.cachedHighlight(for: newestKey) != nil)
+    XCTAssertNil(cache.cachedHighlight(for: oldestKey))
+    XCTAssertNotNil(cache.cachedHighlight(for: newestKey))
 
-    let tokenizer = try #require(CodeTokenizer())
+    let tokenizer = try XCTUnwrap(CodeTokenizer())
     CodeTokenizer.beginVisibleRequest()
     defer { CodeTokenizer.endVisibleRequest() }
     let aborted = await tokenizer.tokenizeForPrefetch(code: "let a = 1", language: "swift")
-    #expect(aborted == nil)
+    XCTAssertNil(aborted)
   }
 }

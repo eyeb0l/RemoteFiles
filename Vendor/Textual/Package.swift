@@ -8,7 +8,6 @@ let package = Package(
     .macOS(.v15),
     .iOS(.v18),
     .tvOS(.v18),
-    .watchOS(.v11),
     .visionOS(.v2),
   ],
   products: [
@@ -29,12 +28,11 @@ let package = Package(
       swiftSettings: [
         .define(
           "TEXTUAL_ENABLE_LINKS",
-          .when(platforms: [.macOS, .macCatalyst, .iOS, .watchOS, .visionOS])),
+          .when(platforms: [.macOS, .macCatalyst, .iOS, .visionOS])),
         .define(
           "TEXTUAL_ENABLE_TEXT_SELECTION",
           .when(platforms: [.macOS, .macCatalyst, .iOS, .visionOS])),
       ]
     ),
-    .testTarget(name: "HighlighterTests", dependencies: ["Textual"]),
   ]
 )

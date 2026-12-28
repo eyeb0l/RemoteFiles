@@ -150,8 +150,7 @@
   ///   the enclosing `UIScrollView` viewport (so offscreen mounted pieces and tall undivided
   ///   documents allocate zero offscreen backing stores and zero offscreen rasterization).
   /// - Hosts Textual's own `UITextInteractionView` backed by `ProseLayoutCollection` with deferred
-  ///   `UITextInteraction` installation when selection is enabled, and installs a lightweight link
-  ///   tap recognizer when selection is disabled so links work independently of selection.
+  ///   `UITextInteraction` installation. `StructuredText` uses this view only where selection is on.
   final class ProsePieceView: UIView {
     private static let stripHeight: CGFloat = 768
 
@@ -159,19 +158,13 @@
     private var traits: ProseTraits = .init()
     private var openURL: OpenURLAction = OpenURLAction { _ in .discarded }
 
-    #if TEXTUAL_ENABLE_TEXT_SELECTION
-      private let selectionModel = TextSelectionModel()
-      private let selectionCoordinator = TextSelectionCoordinator()
-      private var interactionView: UITextInteractionView?
-      private weak var selectionModelLayout: ProseLayout?
-      private weak var selectionGroup: StructuredText.SelectionGroup?
-      private var selectionEnabled = false
-      private var hasReportedSelection = false
-      var onSelectionChanged: ((Bool) -> Void)?
-    #endif
-
-    // Direct link tap recognizer used only when text selection overlay is disabled.
-    private var fallbackLinkTap: UITapGestureRecognizer?
+    private let selectionModel = TextSelectionModel()
+    private let selectionCoordinator = TextSelectionCoordinator()
+    private var interactionView: UITextInteractionView?
+    private weak var selectionModelLayout: ProseLayout?
+    private weak var selectionGroup: StructuredText.SelectionGroup?
+    private var hasReportedSelection = false
+    var onSelectionChanged: ((Bool) -> Void)?
 
     // Viewport-gated vertical drawing strips (1 strip for ordinary pieces ≤ 768 pt, N for taller).
     private var activeStrips: [Int: ProseStripView] = [:]
@@ -216,7 +209,6 @@
       layout: ProseLayout,
       traits: ProseTraits,
       openURL: OpenURLAction,
-      selectionEnabled: Bool,
       selectionGroup: StructuredText.SelectionGroup?,
       revealID: UUID?,
       revealCoordinator: NavigationRevealCoordinator?,
@@ -229,64 +221,32 @@
       self.traits = traits
       self.openURL = openURL
 
-      #if TEXTUAL_ENABLE_TEXT_SELECTION
-        self.onSelectionChanged = onSelectionChanged
-        if self.selectionGroup !== selectionGroup {
-          self.selectionGroup = selectionGroup
-          selectionCoordinator.group = selectionGroup
-          selectionGroup?.join(selectionCoordinator)
-        }
-        selectionModel.setCoordinator(selectionCoordinator)
-
-        if selectionEnabled {
-          removeFallbackLinkTapIfNeeded()
-          let createdOverlay = interactionView == nil
-          if interactionView == nil {
-            let view = UITextInteractionView(
-              model: selectionModel,
-              exclusionRects: [],
-              openURL: openURL,
-              deferInteractionSetup: true
-            )
-            view.frame = bounds
-            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            addSubview(view)
-            interactionView = view
-          } else if let interactionView {
-            interactionView.openURL = openURL
-          }
-          if createdOverlay || layoutChanged || selectionModelLayout !== layout {
-            selectionModel.setLayoutCollection(ProseLayoutCollection(proseLayout: layout))
-            selectionModelLayout = layout
-          }
-        } else {
-          if let existing = interactionView {
-            existing.removeFromSuperview()
-            interactionView = nil
-          }
-          if selectionModel.selectedRange != nil {
-            selectionModel.selectedRange = nil
-          }
-          selectionModelLayout = nil
-          if hasReportedSelection {
-            hasReportedSelection = false
-            onSelectionChanged?(false)
-          }
-          if layout.blocks.contains(where: { !$0.linkSpans.isEmpty }) {
-            installFallbackLinkTapIfNeeded()
-          } else {
-            removeFallbackLinkTapIfNeeded()
-          }
-        }
-        self.selectionEnabled = selectionEnabled
-        installSelectionObserverIfNeeded()
-      #else
-        if layout.blocks.contains(where: { !$0.linkSpans.isEmpty }) {
-          installFallbackLinkTapIfNeeded()
-        } else {
-          removeFallbackLinkTapIfNeeded()
-        }
-      #endif
+      self.onSelectionChanged = onSelectionChanged
+      if self.selectionGroup !== selectionGroup {
+        self.selectionGroup = selectionGroup
+        selectionCoordinator.group = selectionGroup
+        selectionGroup?.join(selectionCoordinator)
+      }
+      selectionModel.setCoordinator(selectionCoordinator)
+      if let interactionView {
+        interactionView.openURL = openURL
+      } else {
+        let view = UITextInteractionView(
+          model: selectionModel,
+          exclusionRects: [],
+          openURL: openURL,
+          deferInteractionSetup: true
+        )
+        view.frame = bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(view)
+        interactionView = view
+      }
+      if selectionModelLayout !== layout {
+        selectionModel.setLayoutCollection(ProseLayoutCollection(proseLayout: layout))
+        selectionModelLayout = layout
+      }
+      installSelectionObserverIfNeeded()
 
       if layoutChanged || traitsChanged {
         invalidateAccessibilityCaches()
@@ -296,11 +256,9 @@
         }
       }
 
-      #if TEXTUAL_ENABLE_TEXT_SELECTION
-        if let interactionView {
-          bringSubviewToFront(interactionView)
-        }
-      #endif
+      if let interactionView {
+        bringSubviewToFront(interactionView)
+      }
 
       updateRevealProbe(
         revealID: revealID,
@@ -310,67 +268,41 @@
       )
     }
 
-    private func installFallbackLinkTapIfNeeded() {
-      guard fallbackLinkTap == nil else { return }
-      let tap = UITapGestureRecognizer(target: self, action: #selector(handleFallbackLinkTap(_:)))
-      addGestureRecognizer(tap)
-      fallbackLinkTap = tap
+    private var observingSelection = false
+
+    private func installSelectionObserverIfNeeded() {
+      guard !observingSelection else { return }
+      observingSelection = true
+      trackSelection()
     }
 
-    private func removeFallbackLinkTapIfNeeded() {
-      guard let tap = fallbackLinkTap else { return }
-      removeGestureRecognizer(tap)
-      fallbackLinkTap = nil
-    }
-
-    @objc private func handleFallbackLinkTap(_ gesture: UITapGestureRecognizer) {
-      guard let layout else { return }
-      let point = gesture.location(in: self)
-      if let url = ProseLayoutEngine.url(at: point, in: layout) {
-        openURL(url)
-      }
-    }
-
-    #if TEXTUAL_ENABLE_TEXT_SELECTION
-      private var observingSelection = false
-
-      private func installSelectionObserverIfNeeded() {
-        guard !observingSelection else { return }
-        observingSelection = true
-        trackSelection()
-      }
-
-      private func trackSelection() {
-        let active = withObservationTracking {
-          selectionCoordinator.hasActiveSelection
-        } onChange: { [weak self] in
-          Task { @MainActor [weak self] in
-            self?.trackSelection()
-          }
-        }
-        if active != hasReportedSelection {
-          hasReportedSelection = active
-          onSelectionChanged?(active)
+    private func trackSelection() {
+      let active = withObservationTracking {
+        selectionCoordinator.hasActiveSelection
+      } onChange: { [weak self] in
+        Task { @MainActor [weak self] in
+          self?.trackSelection()
         }
       }
-    #endif
+      if active != hasReportedSelection {
+        hasReportedSelection = active
+        onSelectionChanged?(active)
+      }
+    }
 
     func tearDown() {
       detachScrollObserver()
       disarmRevealProbe()
       clearStrips()
-      removeFallbackLinkTapIfNeeded()
       invalidateAccessibilityCaches()
-      #if TEXTUAL_ENABLE_TEXT_SELECTION
-        if hasReportedSelection {
-          hasReportedSelection = false
-          onSelectionChanged?(false)
-        }
-        if selectionModel.selectedRange != nil {
-          selectionModel.selectedRange = nil
-        }
-        selectionModelLayout = nil
-      #endif
+      if hasReportedSelection {
+        hasReportedSelection = false
+        onSelectionChanged?(false)
+      }
+      if selectionModel.selectedRange != nil {
+        selectionModel.selectedRange = nil
+      }
+      selectionModelLayout = nil
     }
 
     override func didMoveToSuperview() {
@@ -399,11 +331,9 @@
       if bounds.width > 0, layout == nil || abs((layout?.width ?? 0) - bounds.width) >= 0.5 {
         onBoundsWidthChanged?(bounds.width)
       }
-      #if TEXTUAL_ENABLE_TEXT_SELECTION
-        if let interactionView, interactionView.frame != bounds {
-          interactionView.frame = bounds
-        }
-      #endif
+      if let interactionView, interactionView.frame != bounds {
+        interactionView.frame = bounds
+      }
       if let revealProbe, revealProbe.frame != bounds {
         revealProbe.frame = bounds
       }
@@ -510,15 +440,11 @@
         } else {
           let strip = ProseStripView(frame: frame)
           strip.configure(layout: layout, traits: traits, yOffset: y)
-          #if TEXTUAL_ENABLE_TEXT_SELECTION
-            if let interactionView {
-              insertSubview(strip, belowSubview: interactionView)
-            } else {
-              addSubview(strip)
-            }
-          #else
+          if let interactionView {
+            insertSubview(strip, belowSubview: interactionView)
+          } else {
             addSubview(strip)
-          #endif
+          }
           activeStrips[index] = strip
         }
       }
@@ -659,7 +585,7 @@
         ctx.saveGState()
         for highlight in block.highlightRects {
           guard highlight.rect.intersects(pieceDirty) else { continue }
-          ctx.setFillColor(highlight.uiColor.cgColor)
+          ctx.setFillColor(highlight.color.cgColor)
           ctx.fill(highlight.rect.offsetBy(dx: 0, dy: -yOffset))
         }
         ctx.restoreGState()
@@ -714,7 +640,7 @@
           let local = strike.rect.offsetBy(dx: 0, dy: -yOffset)
           let snappedY = (local.minY * pixelScale).rounded() / pixelScale
           let snappedH = max(1 / pixelScale, (local.height * pixelScale).rounded() / pixelScale)
-          ctx.setFillColor(strike.uiColor.cgColor)
+          ctx.setFillColor(strike.color.cgColor)
           ctx.fill(CGRect(x: local.minX, y: snappedY, width: local.width, height: snappedH))
         }
         ctx.restoreGState()

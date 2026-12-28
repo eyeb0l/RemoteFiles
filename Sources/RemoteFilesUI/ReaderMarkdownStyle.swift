@@ -5,26 +5,7 @@ import Textual
 /// code that sit on the page without boxes around them.
 struct ReaderMarkdownStyle: StructuredText.Style {
     /// Shared typography constants used by both SwiftUI styles and the native CoreText prose renderer.
-    static let proseMetrics = StructuredText.ProseStyle(
-        headingFontScales: [1.65, 1.38, 1.18, 1.06, 1, 0.94],
-        headingLineSpacing: 0.12,
-        headingTopSpacingLevel1: 1.2,
-        headingTopSpacingOther: 1.5,
-        headingBottomSpacing: 0.5,
-        headingBoldMaxLevel: 2,
-        paragraphLineSpacing: 0.3,
-        paragraphTopSpacing: 0.8,
-        blockQuoteLeadingPadding: 14,
-        blockQuoteBarWidth: 3,
-        blockQuoteLineSpacing: 0.3,
-        listItemTopSpacing: 0.25,
-        listMarkerMinWidth: 1.5,
-        listMarkerSpacing: 0.5,
-        unorderedMarkerScale: 0.33,
-        thematicBreakTopSpacing: 1.6,
-        thematicBreakBottomSpacing: 1.6,
-        inlineCodeFontScale: 0.94
-    )
+    static let proseMetrics = StructuredText.ProseStyle()
 
     let inlineStyle: InlineStyle = .default
     let headingStyle = ReaderHeadingStyle()

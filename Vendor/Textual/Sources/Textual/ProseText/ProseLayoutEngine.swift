@@ -201,31 +201,11 @@
     }
   }
 
-  /// A highlight background rect inside a block (e.g. Find match).
-  struct ProseHighlightRect: Sendable {
+  /// A coloured rect inside a block: a highlight (e.g. Find match) behind the glyphs, or a strikethrough
+  /// over them, because `CTLineDraw` ignores `NSAttributedString.Key.strikethroughStyle`.
+  struct ProseColoredRect {
     let rect: CGRect
-    let red: CGFloat
-    let green: CGFloat
-    let blue: CGFloat
-    let alpha: CGFloat
-
-    var uiColor: UIColor {
-      UIColor(red: red, green: green, blue: blue, alpha: alpha)
-    }
-  }
-
-  /// A strikethrough line segment inside a block (drawn over glyphs because `CTLineDraw`
-  /// ignores `NSAttributedString.Key.strikethroughStyle`).
-  struct ProseStrikeSegment: Sendable {
-    let rect: CGRect
-    let red: CGFloat
-    let green: CGFloat
-    let blue: CGFloat
-    let alpha: CGFloat
-
-    var uiColor: UIColor {
-      UIColor(red: red, green: green, blue: blue, alpha: alpha)
-    }
+    let color: UIColor
   }
 
   /// One merged logical link span inside a block (consecutive runs sharing a URL are coalesced).
@@ -246,9 +226,9 @@
     let lines: [ProseLine]
     let headingLevel: Int?
     /// Highlight rects in piece coordinates (drawn behind text).
-    let highlightRects: [ProseHighlightRect]
+    let highlightRects: [ProseColoredRect]
     /// Strikethrough segments in piece coordinates (drawn over text).
-    let strikeSegments: [ProseStrikeSegment]
+    let strikeSegments: [ProseColoredRect]
     let linkSpans: [ProseLinkSpan]
 
     init(
@@ -256,8 +236,8 @@
       attributedString: NSAttributedString,
       lines: [ProseLine],
       headingLevel: Int?,
-      highlightRects: [ProseHighlightRect],
-      strikeSegments: [ProseStrikeSegment] = [],
+      highlightRects: [ProseColoredRect],
+      strikeSegments: [ProseColoredRect] = [],
       linkSpans: [ProseLinkSpan]
     ) {
       self.frame = frame
@@ -319,8 +299,26 @@
 
   // MARK: - Main-Actor CoreText Layout Engine
 
+  /// Holds one document's layout while it is built: the constants every block needs, and what the blocks add up to.
   @MainActor
-  enum ProseLayoutEngine {
+  struct ProseLayoutEngine {
+    private let style: StructuredText.ProseStyle
+    private let fonts: ResolvedFonts
+    private let colors: ResolvedColors
+    private let traits: ProseTraits
+    private var blocks: [ProseBlockLayout] = []
+    private var decorations: [ProseDecoration] = []
+    private var navTargets: [UUID: CGRect] = [:]
+    private var hasHighlights = false
+    private var estimatedBytes = 512
+
+    private init(style: StructuredText.ProseStyle, traits: ProseTraits) {
+      self.style = style
+      self.traits = traits
+      fonts = Self.resolvedFonts(for: style, traits: traits)
+      colors = ResolvedColors(traits: traits)
+    }
+
     static let maxLayoutWidth: CGFloat = 100_000
 
     static func normalizedWidth(_ width: CGFloat, displayScale: CGFloat) -> CGFloat? {
@@ -351,25 +349,18 @@
 
     static func clearCaches() {
       fontCache.removeAll(keepingCapacity: false)
-      blockLinesCache.clear()
+      blockLinesCache.removeAll()
     }
 
     struct ResolvedFonts {
       let bodySize: CGFloat
-      let bodyRegular: UIFont
-      let bodyBold: UIFont
-      let bodyItalic: UIFont
-      let bodyBoldItalic: UIFont
-      let bodyCode: UIFont
-      let bodyCodeBold: UIFont
-      let bodyCodeItalic: UIFont
-      let bodyCodeBoldItalic: UIFont
+      let body: FontSet
       let bodyOrderedMarker: UIFont
-      let headingFonts: [HeadingFontSet]
+      let headings: [FontSet]
       let defaultLineHeight: CGFloat
 
-      struct HeadingFontSet {
-        let size: CGFloat
+      /// One text size's fonts, plain and as code.
+      struct FontSet {
         let base: UIFont
         let bold: UIFont
         let italic: UIFont
@@ -378,72 +369,46 @@
         let codeBold: UIFont
         let codeItalic: UIFont
         let codeBoldItalic: UIFont
+
+        init(size: CGFloat, weight: UIFont.Weight, strong: UIFont.Weight, codeScale: CGFloat, base: UIFont? = nil) {
+          self.base = base ?? systemFont(size: size, weight: weight, italic: false)
+          bold = systemFont(size: size, weight: strong, italic: false)
+          italic = systemFont(size: size, weight: weight, italic: true)
+          boldItalic = systemFont(size: size, weight: strong, italic: true)
+          let codeSize = size * codeScale
+          code = monospacedFont(size: codeSize, weight: weight, italic: false)
+          codeBold = monospacedFont(size: codeSize, weight: strong, italic: false)
+          codeItalic = monospacedFont(size: codeSize, weight: weight, italic: true)
+          codeBoldItalic = monospacedFont(size: codeSize, weight: strong, italic: true)
+        }
       }
 
       init(style: StructuredText.ProseStyle, traits: ProseTraits) {
-        let uiTraits = traits.uiTraitCollection
         let isBoldText = traits.legibilityWeight == .bold
-        let body = UIFont.preferredFont(forTextStyle: .body, compatibleWith: uiTraits)
-        let size = body.pointSize
-        self.bodySize = size
-        self.bodyRegular = body
-        let strongWeight: UIFont.Weight = isBoldText ? .bold : .semibold
-        self.bodyBold = Self.systemFont(size: size, weight: strongWeight, italic: false)
-        self.bodyItalic = Self.systemFont(size: size, weight: isBoldText ? .semibold : .regular, italic: true)
-        self.bodyBoldItalic = Self.systemFont(size: size, weight: strongWeight, italic: true)
-
-        let codeSize = size * style.inlineCodeFontScale
-        let codeBaseWeight: UIFont.Weight = isBoldText ? .semibold : .regular
-        self.bodyCode = Self.monospacedFont(size: codeSize, weight: codeBaseWeight, italic: false)
-        self.bodyCodeBold = Self.monospacedFont(size: codeSize, weight: strongWeight, italic: false)
-        self.bodyCodeItalic = Self.monospacedFont(size: codeSize, weight: codeBaseWeight, italic: true)
-        self.bodyCodeBoldItalic = Self.monospacedFont(size: codeSize, weight: strongWeight, italic: true)
-
-        self.bodyOrderedMarker = UIFont.monospacedDigitSystemFont(
+        let preferred = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits.uiTraitCollection)
+        let size = preferred.pointSize
+        bodySize = size
+        defaultLineHeight = preferred.lineHeight
+        body = FontSet(
+          size: size,
+          weight: isBoldText ? .semibold : .regular,
+          strong: isBoldText ? .bold : .semibold,
+          codeScale: style.inlineCodeFontScale,
+          base: preferred
+        )
+        bodyOrderedMarker = UIFont.monospacedDigitSystemFont(
           ofSize: size,
           weight: isBoldText ? .semibold : .regular
         )
-        self.defaultLineHeight = body.lineHeight
-
-        var headings: [HeadingFontSet] = []
-        headings.reserveCapacity(6)
-        for level in 1...6 {
-          let scaleIndex = min(level - 1, max(0, style.headingFontScales.count - 1))
-          let scale = style.headingFontScales.isEmpty ? 1.0 : style.headingFontScales[scaleIndex]
-          let hSize = size * scale
-          let baseWeight: UIFont.Weight
-          if level <= style.headingBoldMaxLevel {
-            baseWeight = isBoldText ? .heavy : .bold
-          } else {
-            baseWeight = isBoldText ? .bold : .semibold
-          }
-          let hStrongWeight: UIFont.Weight = isBoldText ? .heavy : .bold
-          let base = Self.systemFont(size: hSize, weight: baseWeight, italic: false)
-          let bold = Self.systemFont(size: hSize, weight: hStrongWeight, italic: false)
-          let italic = Self.systemFont(size: hSize, weight: baseWeight, italic: true)
-          let boldItalic = Self.systemFont(size: hSize, weight: hStrongWeight, italic: true)
-
-          let hCodeSize = hSize * style.inlineCodeFontScale
-          let code = Self.monospacedFont(size: hCodeSize, weight: baseWeight, italic: false)
-          let codeBold = Self.monospacedFont(size: hCodeSize, weight: hStrongWeight, italic: false)
-          let codeItalic = Self.monospacedFont(size: hCodeSize, weight: baseWeight, italic: true)
-          let codeBoldItalic = Self.monospacedFont(size: hCodeSize, weight: hStrongWeight, italic: true)
-
-          headings.append(
-            HeadingFontSet(
-              size: hSize,
-              base: base,
-              bold: bold,
-              italic: italic,
-              boldItalic: boldItalic,
-              code: code,
-              codeBold: codeBold,
-              codeItalic: codeItalic,
-              codeBoldItalic: codeBoldItalic
-            )
+        headings = (1...6).map { level in
+          let strong: UIFont.Weight = isBoldText ? .heavy : .bold
+          return FontSet(
+            size: size * (style.headingFontScales.prefix(level).last ?? 1),
+            weight: level <= style.headingBoldMaxLevel ? strong : (isBoldText ? .bold : .semibold),
+            strong: strong,
+            codeScale: style.inlineCodeFontScale
           )
         }
-        self.headingFonts = headings
       }
 
       private static func systemFont(size: CGFloat, weight: UIFont.Weight, italic: Bool) -> UIFont {
@@ -476,29 +441,16 @@
         isStrong: Bool,
         isEmphasis: Bool
       ) -> UIFont {
-        if let level = headingLevel {
-          let set = headingFonts[min(max(level, 1), 6) - 1]
-          if isCode {
-            if isStrong && isEmphasis { return set.codeBoldItalic }
-            if isStrong { return set.codeBold }
-            if isEmphasis { return set.codeItalic }
-            return set.code
-          }
-          if isStrong && isEmphasis { return set.boldItalic }
-          if isStrong { return set.bold }
-          if isEmphasis { return set.italic }
-          return set.base
-        } else {
-          if isCode {
-            if isStrong && isEmphasis { return bodyCodeBoldItalic }
-            if isStrong { return bodyCodeBold }
-            if isEmphasis { return bodyCodeItalic }
-            return bodyCode
-          }
-          if isStrong && isEmphasis { return bodyBoldItalic }
-          if isStrong { return bodyBold }
-          if isEmphasis { return bodyItalic }
-          return bodyRegular
+        let set = headingLevel.map { headings[min(max($0, 1), 6) - 1] } ?? body
+        return switch (isCode, isStrong, isEmphasis) {
+        case (false, false, false): set.base
+        case (false, true, false): set.bold
+        case (false, false, true): set.italic
+        case (false, true, true): set.boldItalic
+        case (true, false, false): set.code
+        case (true, true, false): set.codeBold
+        case (true, false, true): set.codeItalic
+        case (true, true, true): set.codeBoldItalic
         }
       }
     }
@@ -569,49 +521,10 @@
       let maxLineWidth: CGFloat
       let firstLineCenterY: CGFloat?
       let estimatedBytes: Int
-      var stamp: UInt64
     }
 
-    @MainActor
-    private final class BlockLinesCache {
-      private var entries: [BlockLinesKey: BlockLinesValue] = [:]
-      private var totalBytes = 0
-      private var clock: UInt64 = 0
-      private let maxEntries = 4_000
-      private let maxBytes = 24 * 1024 * 1024
-
-      func get(_ key: BlockLinesKey) -> BlockLinesValue? {
-        guard var value = entries[key] else { return nil }
-        clock &+= 1
-        value.stamp = clock
-        entries[key] = value
-        return value
-      }
-
-      func insert(_ value: BlockLinesValue, for key: BlockLinesKey) {
-        if entries[key] != nil { return }
-        clock &+= 1
-        var stamped = value
-        stamped.stamp = clock
-        entries[key] = stamped
-        totalBytes += value.estimatedBytes
-        while entries.count > maxEntries || totalBytes > maxBytes {
-          guard let oldestKey = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key,
-            let removed = entries.removeValue(forKey: oldestKey)
-          else {
-            break
-          }
-          totalBytes = max(0, totalBytes - removed.estimatedBytes)
-        }
-      }
-
-      func clear() {
-        entries.removeAll(keepingCapacity: false)
-        totalBytes = 0
-      }
-    }
-
-    private static let blockLinesCache = BlockLinesCache()
+    private static var blockLinesCache = LRUCache<BlockLinesKey, BlockLinesValue>(
+      maximumEntries: 4_000, maximumCost: 24 * 1024 * 1024)
 
     private static let presentationIntentNSKey = NSAttributedString.Key(
       AttributeScopes.FoundationAttributes.PresentationIntentAttribute.name
@@ -634,61 +547,36 @@
       traits: ProseTraits
     ) -> ProseLayout {
       let safeWidth = normalizedWidth(width, displayScale: traits.displayScale) ?? 1
-      let fonts = resolvedFonts(for: style, traits: traits)
-      let colors = ResolvedColors(traits: traits)
-      var blocks: [ProseBlockLayout] = []
-      var decorations: [ProseDecoration] = []
-      var navTargets: [UUID: CGRect] = [:]
-      var hasHighlights = false
-      var estimatedBytes = 512
-
-      let rootResult = layoutBlockContent(
+      var engine = Self(style: style, traits: traits)
+      let rootResult = engine.layoutBlockContent(
         document[document.startIndex..<document.endIndex],
         parent: nil,
         originX: 0,
         originY: 0,
         width: safeWidth,
         isQuoted: false,
-        inList: false,
-        style: style,
-        fonts: fonts,
-        colors: colors,
-        traits: traits,
-        blocks: &blocks,
-        decorations: &decorations,
-        navTargets: &navTargets,
-        hasHighlights: &hasHighlights,
-        estimatedBytes: &estimatedBytes
+        inList: false
       )
 
       return ProseLayout(
         size: CGSize(width: safeWidth, height: max(0, ceil(rootResult.height))),
         width: safeWidth,
-        blocks: blocks,
-        decorations: decorations,
-        navigationTargets: navTargets,
-        hasHighlightsOrTargets: hasHighlights || !navTargets.isEmpty,
-        estimatedBytes: estimatedBytes
+        blocks: engine.blocks,
+        decorations: engine.decorations,
+        navigationTargets: engine.navTargets,
+        hasHighlightsOrTargets: engine.hasHighlights || !engine.navTargets.isEmpty,
+        estimatedBytes: engine.estimatedBytes
       )
     }
 
-    private static func layoutBlockContent(
+    private mutating func layoutBlockContent(
       _ content: AttributedSubstring,
       parent: PresentationIntent.IntentType?,
       originX: CGFloat,
       originY: CGFloat,
       width: CGFloat,
       isQuoted: Bool,
-      inList: Bool,
-      style: StructuredText.ProseStyle,
-      fonts: ResolvedFonts,
-      colors: ResolvedColors,
-      traits: ProseTraits,
-      blocks: inout [ProseBlockLayout],
-      decorations: inout [ProseDecoration],
-      navTargets: inout [UUID: CGRect],
-      hasHighlights: inout Bool,
-      estimatedBytes: inout Int
+      inList: Bool
     ) -> LayoutResult {
       let runs = content.blockRuns(parent: parent)
       guard !runs.isEmpty else {
@@ -725,16 +613,7 @@
           originY: originY + currentY,
           width: width,
           isQuoted: isQuoted,
-          inList: inList,
-          style: style,
-          fonts: fonts,
-          colors: colors,
-          traits: traits,
-          blocks: &blocks,
-          decorations: &decorations,
-          navTargets: &navTargets,
-          hasHighlights: &hasHighlights,
-          estimatedBytes: &estimatedBytes
+          inList: inList
         )
 
         if firstLineCenterY == nil, let center = childResult.firstLineCenterY {
@@ -747,23 +626,14 @@
       return LayoutResult(height: currentY, firstLineCenterY: firstLineCenterY)
     }
 
-    private static func layoutSingleBlock(
+    private mutating func layoutSingleBlock(
       intent: PresentationIntent.IntentType?,
       content: AttributedSubstring,
       originX: CGFloat,
       originY: CGFloat,
       width: CGFloat,
       isQuoted: Bool,
-      inList: Bool,
-      style: StructuredText.ProseStyle,
-      fonts: ResolvedFonts,
-      colors: ResolvedColors,
-      traits: ProseTraits,
-      blocks: inout [ProseBlockLayout],
-      decorations: inout [ProseDecoration],
-      navTargets: inout [UUID: CGRect],
-      hasHighlights: inout Bool,
-      estimatedBytes: inout Int
+      inList: Bool
     ) -> LayoutResult {
       switch intent?.kind {
       case .header(let level):
@@ -776,14 +646,7 @@
           originX: originX,
           originY: originY,
           width: width,
-          isQuoted: isQuoted,
-          fonts: fonts,
-          colors: colors,
-          traits: traits,
-          blocks: &blocks,
-          navTargets: &navTargets,
-          hasHighlights: &hasHighlights,
-          estimatedBytes: &estimatedBytes
+          isQuoted: isQuoted
         )
 
       case .blockQuote:
@@ -798,16 +661,7 @@
           width: innerWidth,
           isQuoted: true,
           // Matches SwiftUI environment propagation: list-item spacing stays active inside a quoted list item.
-          inList: inList,
-          style: style,
-          fonts: fonts,
-          colors: colors,
-          traits: traits,
-          blocks: &blocks,
-          decorations: &decorations,
-          navTargets: &navTargets,
-          hasHighlights: &hasHighlights,
-          estimatedBytes: &estimatedBytes
+          inList: inList
         )
         if result.height > 0 {
           let barX = traits.layoutDirection == .rightToLeft ? (originX + width - style.blockQuoteBarWidth) : originX
@@ -824,16 +678,7 @@
           originX: originX,
           originY: originY,
           width: width,
-          isQuoted: isQuoted,
-          style: style,
-          fonts: fonts,
-          colors: colors,
-          traits: traits,
-          blocks: &blocks,
-          decorations: &decorations,
-          navTargets: &navTargets,
-          hasHighlights: &hasHighlights,
-          estimatedBytes: &estimatedBytes
+          isQuoted: isQuoted
         )
 
       case .orderedList:
@@ -843,16 +688,7 @@
           originX: originX,
           originY: originY,
           width: width,
-          isQuoted: isQuoted,
-          style: style,
-          fonts: fonts,
-          colors: colors,
-          traits: traits,
-          blocks: &blocks,
-          decorations: &decorations,
-          navTargets: &navTargets,
-          hasHighlights: &hasHighlights,
-          estimatedBytes: &estimatedBytes
+          isQuoted: isQuoted
         )
 
       case .thematicBreak:
@@ -868,34 +704,18 @@
           originX: originX,
           originY: originY,
           width: width,
-          isQuoted: isQuoted,
-          fonts: fonts,
-          colors: colors,
-          traits: traits,
-          blocks: &blocks,
-          navTargets: &navTargets,
-          hasHighlights: &hasHighlights,
-          estimatedBytes: &estimatedBytes
+          isQuoted: isQuoted
         )
       }
     }
 
-    private static func layoutUnorderedList(
+    private mutating func layoutUnorderedList(
       intent: PresentationIntent.IntentType?,
       content: AttributedSubstring,
       originX: CGFloat,
       originY: CGFloat,
       width: CGFloat,
-      isQuoted: Bool,
-      style: StructuredText.ProseStyle,
-      fonts: ResolvedFonts,
-      colors: ResolvedColors,
-      traits: ProseTraits,
-      blocks: inout [ProseBlockLayout],
-      decorations: inout [ProseDecoration],
-      navTargets: inout [UUID: CGRect],
-      hasHighlights: inout Bool,
-      estimatedBytes: inout Int
+      isQuoted: Bool
     ) -> LayoutResult {
       let items = content.blockRuns(parent: intent)
       guard !items.isEmpty else { return LayoutResult(height: 0, firstLineCenterY: nil) }
@@ -921,16 +741,7 @@
           originY: originY + currentY,
           width: contentWidth,
           isQuoted: isQuoted,
-          inList: true,
-          style: style,
-          fonts: fonts,
-          colors: colors,
-          traits: traits,
-          blocks: &blocks,
-          decorations: &decorations,
-          navTargets: &navTargets,
-          hasHighlights: &hasHighlights,
-          estimatedBytes: &estimatedBytes
+          inList: true
         )
         let centerY = originY + currentY + (itemResult.firstLineCenterY ?? (fonts.defaultLineHeight * 0.5))
         let centerX = isRTL
@@ -947,22 +758,13 @@
       return LayoutResult(height: currentY, firstLineCenterY: firstLineCenterY)
     }
 
-    private static func layoutOrderedList(
+    private mutating func layoutOrderedList(
       intent: PresentationIntent.IntentType?,
       content: AttributedSubstring,
       originX: CGFloat,
       originY: CGFloat,
       width: CGFloat,
-      isQuoted: Bool,
-      style: StructuredText.ProseStyle,
-      fonts: ResolvedFonts,
-      colors: ResolvedColors,
-      traits: ProseTraits,
-      blocks: inout [ProseBlockLayout],
-      decorations: inout [ProseDecoration],
-      navTargets: inout [UUID: CGRect],
-      hasHighlights: inout Bool,
-      estimatedBytes: inout Int
+      isQuoted: Bool
     ) -> LayoutResult {
       let items = content.blockRuns(parent: intent)
       guard !items.isEmpty else { return LayoutResult(height: 0, firstLineCenterY: nil) }
@@ -1007,16 +809,7 @@
           originY: originY + currentY,
           width: contentWidth,
           isQuoted: isQuoted,
-          inList: true,
-          style: style,
-          fonts: fonts,
-          colors: colors,
-          traits: traits,
-          blocks: &blocks,
-          decorations: &decorations,
-          navTargets: &navTargets,
-          hasHighlights: &hasHighlights,
-          estimatedBytes: &estimatedBytes
+          inList: true
         )
 
         let marker = markerLines[idx]
@@ -1046,24 +839,17 @@
       return LayoutResult(height: currentY, firstLineCenterY: firstLineCenterY)
     }
 
-    private static func layoutLeafText(
+    private mutating func layoutLeafText(
       _ content: AttributedSubstring,
       headingLevel: Int?,
       lineSpacing: CGFloat,
       originX: CGFloat,
       originY: CGFloat,
       width: CGFloat,
-      isQuoted: Bool,
-      fonts: ResolvedFonts,
-      colors: ResolvedColors,
-      traits: ProseTraits,
-      blocks: inout [ProseBlockLayout],
-      navTargets: inout [UUID: CGRect],
-      hasHighlights: inout Bool,
-      estimatedBytes: inout Int
+      isQuoted: Bool
     ) -> LayoutResult {
-      var highlightRanges: [(range: NSRange, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat)] = []
-      var strikeRanges: [(range: NSRange, font: UIFont, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat)] = []
+      var highlightRanges: [(range: NSRange, color: UIColor)] = []
+      var strikeRanges: [(range: NSRange, font: UIFont, color: UIColor)] = []
       var targetRanges: [(id: UUID, range: NSRange)] = []
       var blockLinkSpans: [ProseLinkSpan] = []
 
@@ -1107,15 +893,7 @@
         ]
         if isStrikethrough {
           attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
-          let strikeColor = foreground.resolvedColor(with: traits.uiTraitCollection)
-          var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-          if !strikeColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
-            var white: CGFloat = 0
-            if strikeColor.getWhite(&white, alpha: &a) {
-              r = white; g = white; b = white
-            }
-          }
-          strikeRanges.append((nsRange, font, r, g, b, a))
+          strikeRanges.append((nsRange, font, foreground))
         }
         if let link = run.link {
           attrs[.link] = link
@@ -1131,18 +909,15 @@
           }
         }
         if let intent = run.presentationIntent {
-          attrs[presentationIntentNSKey] = intent
+          attrs[Self.presentationIntentNSKey] = intent
         }
         if let inlineIntent,
           let objcInline = try? AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.objectiveCValue(for: inlineIntent)
         {
-          attrs[inlinePresentationIntentNSKey] = objcInline
+          attrs[Self.inlinePresentationIntentNSKey] = objcInline
         }
         if let bg = run.backgroundColor {
-          let resolvedBG = UIColor(bg).resolvedColor(with: traits.uiTraitCollection)
-          var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-          resolvedBG.getRed(&r, green: &g, blue: &b, alpha: &a)
-          highlightRanges.append((nsRange, r, g, b, a))
+          highlightRanges.append((nsRange, UIColor(bg).resolvedColor(with: traits.uiTraitCollection)))
           hasHighlights = true
         }
         if let navID {
@@ -1185,7 +960,7 @@
       let firstLineCenterY: CGFloat?
       let blockBytes: Int
 
-      if let cached = blockLinesCache.get(linesKey) {
+      if let cached = Self.blockLinesCache.value(for: linesKey) {
         lines = cached.lines
         blockHeight = cached.height
         maxLineWidth = cached.maxLineWidth
@@ -1249,16 +1024,16 @@
 
         let roundedHeight = ceil(y)
         let est = totalLength * 24 + builtLines.count * 512 + 512
-        blockLinesCache.insert(
+        Self.blockLinesCache.insert(
           BlockLinesValue(
             lines: builtLines,
             height: roundedHeight,
             maxLineWidth: maxW,
             firstLineCenterY: firstCenter,
-            estimatedBytes: est,
-            stamp: 0
+            estimatedBytes: est
           ),
-          for: linesKey
+          for: linesKey,
+          cost: est
         )
         lines = builtLines
         blockHeight = roundedHeight
@@ -1270,20 +1045,14 @@
       let blockFrame = CGRect(x: originX, y: originY, width: min(width, max(maxLineWidth, 1)), height: blockHeight)
 
       // Compute piece-coordinate highlight rects and navigation targets using bidi/run-aware geometry.
-      var highlightRects: [ProseHighlightRect] = []
-      if !highlightRanges.isEmpty {
-        for item in highlightRanges {
-          for rect in rectsForRange(item.range, in: lines, blockOrigin: blockFrame.origin) {
-            highlightRects.append(
-              ProseHighlightRect(rect: rect, red: item.r, green: item.g, blue: item.b, alpha: item.a)
-            )
-          }
-        }
+      let highlightRects = highlightRanges.flatMap { item in
+        Self.rectsForRange(item.range, in: lines, blockOrigin: blockFrame.origin)
+          .map { ProseColoredRect(rect: $0, color: item.color) }
       }
 
       if !targetRanges.isEmpty {
         for item in targetRanges {
-          let rects = rectsForRange(item.range, in: lines, blockOrigin: blockFrame.origin)
+          let rects = Self.rectsForRange(item.range, in: lines, blockOrigin: blockFrame.origin)
           if let first = rects.first {
             // Union rects on the first line so a multi-run bidi match reveals its full visual span.
             let firstLineY = first.minY
@@ -1304,7 +1073,7 @@
       }
 
       // Compute piece-coordinate strikethrough segments (CTLineDraw ignores NSStrikethroughStyle).
-      var strikeSegments: [ProseStrikeSegment] = []
+      var strikeSegments: [ProseColoredRect] = []
       if !strikeRanges.isEmpty {
         let minThickness = 1.0 / max(1, traits.displayScale)
         for item in strikeRanges {
@@ -1318,7 +1087,7 @@
             let overlapStart = max(targetStart, line.stringRange.lowerBound)
             let overlapEnd = min(targetEnd, line.stringRange.upperBound)
             guard overlapEnd > overlapStart else { continue }
-            let spans = visualHorizontalSpans(for: overlapStart..<overlapEnd, in: line)
+            let spans = Self.visualHorizontalSpans(for: overlapStart..<overlapEnd, in: line)
             guard !spans.isEmpty else { continue }
             let trailingWS =
               overlapEnd == line.stringRange.upperBound
@@ -1338,17 +1107,14 @@
                 guard maxX > minX else { continue }
               }
               strikeSegments.append(
-                ProseStrikeSegment(
+                ProseColoredRect(
                   rect: CGRect(
                     x: blockFrame.origin.x + minX,
                     y: strikeY,
                     width: max(1, maxX - minX),
                     height: thickness
                   ),
-                  red: item.r,
-                  green: item.g,
-                  blue: item.b,
-                  alpha: item.a
+                  color: item.color
                 )
               )
             }
@@ -1733,16 +1499,7 @@
       }
     }
 
-    private struct Entry {
-      let layout: ProseLayout
-      var stamp: UInt64
-    }
-
-    private var entries: [Key: Entry] = [:]
-    private var totalBytes = 0
-    private var clock: UInt64 = 0
-    private let maxEntries = 160
-    private let maxBytes = 16 * 1024 * 1024
+    private var layouts = LRUCache<Key, ProseLayout>(maximumEntries: 160, maximumCost: 16 * 1024 * 1024)
 
     func layout(
       for document: AttributedString,
@@ -1757,12 +1514,7 @@
         style: style,
         traits: traits
       )
-      if var existing = entries[key] {
-        clock &+= 1
-        existing.stamp = clock
-        entries[key] = existing
-        return existing.layout
-      }
+      if let existing = layouts.value(for: key) { return existing }
 
       let computed = ProseLayoutEngine.layout(
         document,
@@ -1774,30 +1526,13 @@
       // Avoid caching transient Find/navigation-decorated whole-document layouts (which carry one-off
       // UUIDs and would evict steady-state entries; their unchanged blocks already hit blockLinesCache).
       let isTransientLargeOverlay = computed.hasHighlightsOrTargets && computed.blocks.count > 48
-      if !isTransientLargeOverlay, entries[key] == nil {
-        clock &+= 1
-        entries[key] = Entry(layout: computed, stamp: clock)
-        totalBytes += computed.estimatedBytes
-        evictIfNeeded()
-      }
+      if !isTransientLargeOverlay { layouts.insert(computed, for: key, cost: computed.estimatedBytes) }
       return computed
     }
 
     func clear() {
-      entries.removeAll(keepingCapacity: false)
-      totalBytes = 0
+      layouts.removeAll()
       ProseLayoutEngine.clearCaches()
-    }
-
-    private func evictIfNeeded() {
-      while entries.count > maxEntries || totalBytes > maxBytes {
-        guard let oldestKey = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key,
-          let removed = entries.removeValue(forKey: oldestKey)
-        else {
-          break
-        }
-        totalBytes = max(0, totalBytes - removed.layout.estimatedBytes)
-      }
     }
   }
 
@@ -1806,9 +1541,5 @@
     public static func clearProseLayoutCache() {
       ProseLayoutCache.shared.clear()
     }
-  }
-#else
-  extension StructuredText {
-    public static func clearProseLayoutCache() {}
   }
 #endif

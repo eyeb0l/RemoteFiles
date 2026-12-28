@@ -544,8 +544,6 @@ device.
 
 ## Reproduction
 
-`swift test --package-path Vendor/Textual` runs the vendored renderer's own tests, which no CI lane does.
-
 Build and test the phone with the existing signing configuration, replacing `DEVICE_UDID` with
 the phone's identifier from `xcrun xctrace list devices`:
 
