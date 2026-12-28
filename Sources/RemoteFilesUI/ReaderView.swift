@@ -273,14 +273,14 @@ struct ReaderView: View {
                                                 model.handleTransferFailure(error, profile: profile)
                                                 return model.sheet != nil || model.errorMessage != nil
                                             }))
-        .alert("Couldn’t open link", isPresented: Binding(get: { linkError != nil }, set: { if !$0 { linkError = nil } })) {
-            Button("OK", role: .cancel) { linkError = nil }
-        } message: { Text(linkError ?? "") }
+        .alert("Couldn’t open link", item: $linkError) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { Text($0) }
         .onChange(of: model.lastSave?.id) { _, _ in
             guard let save = model.lastSave, save.file == file else { return }
             Task { await showSaved(save.bytes, version: save.version) }
         }
-        .alert("Restore unsaved changes?", isPresented: Binding(get: { recovery != nil }, set: { if !$0 { recovery = nil } }), presenting: recovery) { found in
+        .alert("Restore unsaved changes?", item: $recovery) { found in
             Button("Restore") {
                 let document = found.document
                 editing = EditorDocument(text: document.text, format: document.format, version: found.draft.baseVersion ?? document.version,

@@ -257,8 +257,7 @@ struct OfflineFilesView: View {
         NavigationStack(path: $path) {
             library
                 .searchable(text: $query, prompt: "Search offline files and folders")
-                .alert("Remove offline folder?", isPresented: Binding(get: { folderToRemove != nil }, set: { if !$0 { folderToRemove = nil } }),
-                       presenting: folderToRemove) { folder in
+                .alert("Remove offline folder?", item: $folderToRemove) { folder in
                     Button("Remove Folder", role: .destructive) { Task { await model.removeOfflineFolder(folder) } }
                     Button("Cancel", role: .cancel) {}
                 } message: { folder in
@@ -613,9 +612,9 @@ struct OfflineReaderView: View {
             NativeVideoPlayerPresentation(player: playback.player, isPresented: $fullScreenPlayback)
                 .frame(width: 0, height: 0)
         }
-        .alert("Couldn’t open link", isPresented: Binding(get: { linkError != nil }, set: { if !$0 { linkError = nil } })) {
-            Button("OK") { linkError = nil }
-        } message: { Text(linkError ?? "") }
+        .alert("Couldn’t open link", item: $linkError) { _ in
+            Button("OK") {}
+        } message: { Text($0) }
         // Nothing published in this sheet reaches the scene's commands, so the reader's commands are
         // handed over directly, and withheld while its Headings sheet or image viewer covers it.
         .onChange(of: canRead && !headingsPresented && !pdf.outlinePresented && viewer == nil && !fullScreenPlayback ? commands : nil, initial: true) { _, commands in

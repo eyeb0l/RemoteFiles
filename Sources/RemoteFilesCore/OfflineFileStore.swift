@@ -1,6 +1,5 @@
 import Foundation
 import Crypto
-import Darwin
 
 public struct OfflinePin: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
@@ -140,6 +139,7 @@ public actor OfflineFileStore {
         let retained = Set(pins.map { $0.blobID.uuidString })
         for child in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             let name = child.lastPathComponent
+            // Left by versions that wrote the index to a file of its own first.
             let abandonedIndex = name.hasPrefix(".index-") && name.hasSuffix(".json") &&
                 UUID(uuidString: String(name.dropFirst(7).dropLast(5))) != nil
             if (UUID(uuidString: name) != nil && !retained.contains(name)) || name == ".transfers" || name == ".leases" || name == ".folder-staging" || abandonedIndex {
@@ -355,13 +355,10 @@ public actor OfflineFileStore {
         let data = try JSONEncoder().encode(Manifest(pins: pins, folders: folders ?? self.folders))
         guard data.count <= Self.maximumIndexBytes else { throw OfflineFileError.metadataTooLarge }
         let index = directory.appendingPathComponent("index-v1.json")
-        let temporary = directory.appendingPathComponent(".index-" + UUID().uuidString + ".json")
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try data.write(to: temporary, options: [.atomic, .protected])
-        try Self.protectFile(temporary)
-        guard Darwin.rename(temporary.path, index.path) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+        try data.write(to: index, options: [.atomic, .protected])
+        // The write is the commit point. A failure thrown after it would have the caller delete files that the
+        // saved index names.
+        try? Self.protectFile(index)
     }
     static func protectDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
