@@ -7,9 +7,8 @@ final class DownloadManagerTests: XCTestCase {
     private func entry(_ name: String = "archive.zip", size: UInt64? = nil) -> RemoteEntry {
         .init(name: name, path: "/safe/" + name, kind: .file, size: size)
     }
-    private func directory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("downloads-tests-" + UUID().uuidString) }
     func testPausePreservesBytesAcrossRelaunchAndResumeWaitsForForeground() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let content = Data("abcdef".utf8), service = ResumableDownloadFixture(content: content)
         await service.holdNext(after: 3)
         let manager = try DownloadManager(service: service, directory: directory)
@@ -45,7 +44,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testClearFinishedPreservesUnfinishedAndUnprotectedDownloads() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = ResumableDownloadFixture(content: Data([1, 2, 3]))
         let manager = try DownloadManager(service: service, directory: directory)
         manager.protectedDataAvailable = { false }
@@ -65,7 +64,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testManagedBatchesFollowRoutesAndCloseOnlyTheFinishedHost() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = ResumableDownloadFixture(content: Data([1]))
         let manager = try DownloadManager(service: service, directory: directory)
         let other = ConnectionProfile(name: "B", host: "b.invalid", username: "b", identityID: UUID())
@@ -85,7 +84,7 @@ final class DownloadManagerTests: XCTestCase {
     /// Editing, removing or forgetting the host key of one connection stops only its downloads. Another
     /// connection's transfer keeps running, and its queued downloads start when the stopped one drains.
     func testInterruptingOneConnectionsDownloadsLeavesOthersRunning() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: UUID(), startingDirectory: "/safe")
         let service = HeldDownloadFixture(held: ["/safe/held.bin", "/safe/other-held.bin"])
         let manager = try DownloadManager(service: service, directory: directory)
@@ -123,7 +122,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testIndexedDownloadsRejectUnsupportedSnapshotAdapterWithoutOrdinaryFallback() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = IndexedDownloadFixture(supportsSnapshots: false)
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: .init(name: "report.bin", path: "/safe/index/report.bin", kind: .file, canonicalRoot: "/safe/index"))
@@ -136,7 +135,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testIndexedDownloadRootSurvivesQueuedRelaunchFailureAndRetry() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let selected = RemoteEntry(name: "report.bin", path: "/safe/index/report.bin", kind: .file, canonicalRoot: "/safe/index")
         let manager = try DownloadManager(directory: directory)
         manager.setForeground(false)
@@ -162,7 +161,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testOlderDownloadManifestWithoutCanonicalRootRetainsOrdinaryBehavior() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]))
         let manager = try DownloadManager(service: service, directory: directory)
         manager.setForeground(false)
@@ -181,7 +180,7 @@ final class DownloadManagerTests: XCTestCase {
     /// A name an earlier version let into the queue, with a separator beside a joiner, must not make
     /// the whole queue unavailable now that names are judged by their bytes. New ones are refused.
     func testAQueueHoldingANameAnEarlierVersionAcceptedStillOpens() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let manager = try DownloadManager(service: DownloadFixture(bytes: Data([1])), directory: directory)
         manager.setForeground(false)
         let id = try manager.enqueue(profile: profile, entry: entry())
@@ -200,7 +199,7 @@ final class DownloadManagerTests: XCTestCase {
     /// A user-chosen saved-index result outside the starting folder downloads, bounded by its
     /// index's own canonical root and never through an ordinary redirect-following download.
     func testIndexedDownloadsOutsideTheStartingFolderUseTheirIndexBoundary() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = IndexedDownloadFixture()
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: .init(name: "report.bin", path: "/outside/report.bin", kind: .file, canonicalRoot: "/outside"))
@@ -213,7 +212,7 @@ final class DownloadManagerTests: XCTestCase {
 
     /// An ordinary download outside the starting folder is bounded by the file's own folder.
     func testDownloadsOutsideTheStartingFolderUseTheFilesOwnFolder() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([7]))
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: .init(name: "notes.txt", path: "/elsewhere/project/notes.txt", kind: .file))
@@ -224,7 +223,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testProtectionLockRacePreservesBytesReservesQuotaAndFinalizesWithoutNetwork() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let bytes = Data([0, 255, 13])
         let service = DownloadFixture(bytes: bytes)
         let manager = try DownloadManager(service: service, directory: directory, totalLimit: 3)
@@ -255,7 +254,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testPersistedPendingFinalizationSurvivesReopenAndFinishesOnForeground() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1, 2]))
         let manager = try DownloadManager(service: service, directory: directory)
         manager.protectedDataAvailable = { false }
@@ -276,7 +275,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testLockedCompletionSurvivesRelaunchAndAnOlderFallbackCannotResurrectIt() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let manager = try DownloadManager(service: DownloadFixture(bytes: Data([1, 2])), directory: directory)
         manager.protectedDataAvailable = { false }
         let id = try manager.enqueue(profile: profile, entry: entry())
@@ -297,7 +296,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testLockedPartialVersionSurvivesRelaunchAndForegroundRetriesFailedWrites() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = ResumableDownloadFixture(content: Data(0..<10))
         await service.failNext(after: 4)
         let manager = try DownloadManager(service: service, directory: directory)
@@ -322,7 +321,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testProtectionFailureWithAvailableDataFailsClosedAndCleansBytes() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]))
         let manager = try DownloadManager(service: service, directory: directory)
         manager.protectedDataAvailable = { true }
@@ -335,7 +334,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testChangedPendingFileCannotFinalize() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let manager = try DownloadManager(service: DownloadFixture(bytes: Data([1])), directory: directory)
         manager.protectedDataAvailable = { false }
         let id = try manager.enqueue(profile: profile, entry: entry())
@@ -350,7 +349,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testJobsUseInitiatingTransportAndFailureHandler() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let first = DownloadFixture(bytes: Data([1]), fails: true)
         let second = DownloadFixture(bytes: Data([2]))
         let manager = try DownloadManager(directory: directory)
@@ -368,7 +367,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(failures, ["first"])
     }
     func testOneBackgroundSceneDoesNotPauseAnotherForegroundScene() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
         let first = UUID(), second = UUID()
@@ -387,7 +386,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertFalse(manager.isForeground)
     }
     func testRemovalFailureRetainsRecordAndStorageBudget() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1, 2, 3]))
         let manager = try DownloadManager(service: service, directory: directory, totalLimit: 3)
         let first = try manager.enqueue(profile: profile, entry: entry("one.bin", size: 3))
@@ -402,7 +401,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertFalse(manager.items.contains { $0.id == first })
     }
     func testAdjacentDownloadsShareOnlyTheSameForegroundRoute() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]))
         let manager = try DownloadManager(service: service, directory: directory)
         for i in 0..<20 { _ = try manager.enqueue(profile: profile, entry: entry("\(i).txt", size: 1)) }
@@ -415,7 +414,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testStorageRefusalDuringHandoffClosesTheSessionAndLetsLaterJobsRun() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([7]))
         let manager = try DownloadManager(service: service, directory: directory, totalLimit: 2)
         let first = try manager.enqueue(profile: profile, entry: entry("first.txt", size: 1))
@@ -431,7 +430,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testSFTPForegroundClosePreservesUnlockedIdentityButDisconnectClearsIt() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let secrets = FixtureIdentitySecrets()
         let identities = IdentityStore(secretStore: secrets)
         let identity = try await identities.generate(name: "Download cache fixture")
@@ -448,7 +447,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertGreaterThan(secrets.loadCount, initialLoads)
     }
     func testOriginalBytesPersistAndCanBeRemoved() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let bytes = Data([0, 255, 13, 10, 128])
         let service = DownloadFixture(bytes: bytes)
         let manager = try DownloadManager(service: service, directory: directory)
@@ -469,7 +468,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(requests.first?.limit, DownloadManager.maximumFileBytes)
     }
     func testRemoveAllKeepsOnlyDownloadsWhoseFilesCouldNotBeDeleted() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let manager = try DownloadManager(service: DownloadFixture(bytes: Data([1])), directory: directory)
         let retained = try manager.enqueue(profile: profile, entry: entry("retained.bin"))
         let removed = try manager.enqueue(profile: profile, entry: entry("removed.bin"))
@@ -493,7 +492,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testRemoveAllDrainsActiveTransferAndPreservesLaterEnqueues() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
         let active = try manager.enqueue(profile: profile, entry: entry("active.bin"))
@@ -516,7 +515,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testCancellationDrainsBeforeNextJobAndDiscardsLateBytes() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1, 2]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
         let first = try manager.enqueue(profile: profile, entry: entry("first.bin"))
@@ -538,7 +537,7 @@ final class DownloadManagerTests: XCTestCase {
     /// returns the list, in memory and as saved, must already say what happened. Only the connection closing
     /// is left to wait for.
     func testAnInterruptionIsInTheSavedListBeforeItsConnectionHasClosed() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
         _ = try manager.enqueue(profile: profile, entry: entry("held.bin"))
@@ -560,10 +559,9 @@ final class DownloadManagerTests: XCTestCase {
     /// row as it was last saved, still downloading, and opens that as interrupted too: the row is the same
     /// but for its words, and Retry continues it.
     func testAnInterruptionThatCouldNotBeSavedIsStillAnInterruptedDownloadAtTheNextLaunch() async throws {
-        let directory = directory(), copy = self.directory()
+        let directory = temporaryURL(), copy = temporaryURL()
         defer {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            try? FileManager.default.removeItem(at: directory); try? FileManager.default.removeItem(at: copy)
         }
         let service = DownloadFixture(bytes: Data([1, 2, 3]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
@@ -593,7 +591,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testNewJobsKeepTheirContextsWhileInterruptedWorkerDrains() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
         _ = try manager.enqueue(profile: profile, entry: entry("old.bin"))
@@ -611,7 +609,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testBackgroundFinishesActiveButDoesNotStartQueuedWork() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]), holdFirst: true)
         let manager = try DownloadManager(service: service, directory: directory)
         _ = try manager.enqueue(profile: profile, entry: entry("one.bin"))
@@ -626,7 +624,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(manager.items.map(\.state), [.completed, .completed])
     }
     func testLimitsUnsafeNamesAndUnknownSizeGrowthFailClosed() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data(repeating: 1, count: 4), ignoreLimit: true)
         let manager = try DownloadManager(service: service, directory: directory, fileLimit: 3)
         XCTAssertThrowsError(try manager.enqueue(profile: profile, entry: entry("../secret")))
@@ -638,7 +636,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
     }
     func testTotalStorageBudgetAndRetryProfileBinding() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1, 2, 3]))
         let manager = try DownloadManager(service: service, directory: directory, fileLimit: 4, totalLimit: 4)
         let first = try manager.enqueue(profile: profile, entry: entry("one.bin", size: 3))
@@ -654,7 +652,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testInterruptedDownloadKeepsItsBytesAcrossRelaunchAndRetryContinuesFromThem() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let content = Data((0..<10).map { UInt8($0 + 40) })
         let service = ResumableDownloadFixture(content: content)
         await service.failNext(after: 4)
@@ -680,7 +678,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(resumes, [nil, version])
     }
     func testRetryStartsAgainWhenTheRemoteFileChanged() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = ResumableDownloadFixture(content: Data(repeating: 1, count: 10))
         await service.failNext(after: 4)
         let manager = try DownloadManager(service: service, directory: directory)
@@ -696,7 +694,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(starts, [0, 0], "A changed file is downloaded from the beginning")
     }
     func testCancellationAndRefusalsDiscardKeptBytesButInterruptionKeepsThem() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = ResumableDownloadFixture(content: Data(repeating: 3, count: 10))
         await service.failNext(after: 4, with: RemoteFileError.permissionDenied)
         let manager = try DownloadManager(service: service, directory: directory)
@@ -728,7 +726,7 @@ final class DownloadManagerTests: XCTestCase {
                        "Cancelling gives up the kept bytes")
     }
     func testKeptBytesCountTowardStorageAndGiveWayToANewDownload() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = ResumableDownloadFixture(content: Data(repeating: 4, count: 10))
         await service.failNext(after: 6)
         let manager = try DownloadManager(service: service, directory: directory, fileLimit: 10, totalLimit: 12)
@@ -749,7 +747,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(manager.items.first?.message, DownloadManagerError.storageFull.localizedDescription)
     }
     func testExpandedQuotasAdmitMultiGigabyteFiles() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1, 2, 3]))
         let manager = try DownloadManager(service: service, directory: directory)
         manager.availableDeviceBytes = { _ in Int64(64) * 1024 * 1024 * 1024 }
@@ -762,7 +760,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(limits, [DownloadManager.maximumFileBytes], "The transport may receive the whole per-file limit")
     }
     func testDownloadsLeaveReservedDeviceStorageFree() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data(repeating: 7, count: 10))
         let manager = try DownloadManager(service: service, directory: directory)
         var free = Int64(DownloadManager.reservedDeviceBytes + 5)
@@ -781,7 +779,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(limits, [10])
     }
     func testUnknownSizeGrowthPastFreeDeviceStorageReportsDeviceStorage() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data(repeating: 7, count: 8), ignoreLimit: true)
         let manager = try DownloadManager(service: service, directory: directory)
         manager.availableDeviceBytes = { _ in Int64(DownloadManager.reservedDeviceBytes + 4) }
@@ -794,7 +792,7 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
     }
     func testKeptBytesNeedNoNewDeviceStorageWhenRetried() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = ResumableDownloadFixture(content: Data(repeating: 4, count: 10))
         await service.failNext(after: 6)
         let manager = try DownloadManager(service: service, directory: directory)
@@ -812,7 +810,7 @@ final class DownloadManagerTests: XCTestCase {
     }
 
     func testPausingJustAsDownloadFinishesRecordsCompletionInsteadOfLeavingStalePause() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = FinishRaceDownloadFixture(content: Data("completed".utf8))
         let manager = try DownloadManager(service: service, directory: directory)
         let id = try manager.enqueue(profile: profile, entry: entry("race.bin", size: 9))

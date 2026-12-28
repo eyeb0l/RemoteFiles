@@ -40,8 +40,7 @@ import UIKit
     }
 
     func testFolderRowsHaveAFocusGroupOfTheirOwnBesideTheSearchField() async throws {
-        let model = try AppModel(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
-                                 fileService: SmallFolderService())
+        let model = try AppModel(directory: temporaryURL(), fileService: SmallFolderService())
         let profile = ConnectionProfile(name: "Focus", host: "fixture.invalid", username: "focus", identityID: UUID(), startingDirectory: "/focus")
         let window = try TestWindow.show(NavigationStack { FolderView(model: model, profile: profile, requestedPath: "/focus") })
         defer { window.close() }

@@ -83,8 +83,7 @@ final class RemoteResourceTests: XCTestCase {
 
     /// A Markdown image can point at any file beside its document, and this cache is on disk.
     func testAnImageReferenceCantPullAKeyOrOtherFileIntoTheDiskCache() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let doc = location
         for name in ["id_rsa", "server.key", ".server.key", "server.pem.txt", "notes.md", "config.yaml"] {
             let service = FixedBytesTransportMock(bytes: Data(SyntheticKey.pem().utf8))
@@ -103,10 +102,8 @@ final class RemoteResourceTests: XCTestCase {
 
     /// Named oddly, or not an extension this app treats as an image, but really an image.
     func testAnImageWithAnUnusualNameStillLoads() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let image = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
-        defer { try? FileManager.default.removeItem(at: image) }
+        let dir = temporaryURL()
+        let image = temporaryURL(extension: "png")
         let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(image as CFURL, "public.png" as CFString, 1, nil))
@@ -122,14 +119,12 @@ final class RemoteResourceTests: XCTestCase {
 
     /// An older version kept what it fetched, so opening the same reference clears that copy.
     func testACopyAnOlderVersionKeptIsRemoved() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let doc = location
         // A real image is fetched first, to learn where this reference's copy is kept.
         let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        let image = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
-        defer { try? FileManager.default.removeItem(at: image) }
+        let image = temporaryURL(extension: "png")
         let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(image as CFURL, "public.png" as CFString, 1, nil))
         CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
@@ -151,9 +146,7 @@ final class RemoteResourceTests: XCTestCase {
     /// The age limit was applied only when something new was fetched, so files from a server no
     /// longer visited stayed for as long as nothing was. It is also applied at launch.
     func testTrimmingRemovesPreviewedFilesPastTheirAgeWithoutAFetch() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = try temporaryFolder()
         let old = dir.appendingPathComponent("old.resource"), fresh = dir.appendingPathComponent("fresh.resource")
         try Data("previewed two days ago".utf8).write(to: old)
         try Data("previewed just now".utf8).write(to: fresh)
@@ -168,9 +161,7 @@ final class RemoteResourceTests: XCTestCase {
     /// Each window has its own resolver over one folder. Clearing what is kept must not take the
     /// file another window is still receiving.
     func testClearingKeepsATransferAnotherWindowIsPartWayThrough() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = try temporaryFolder()
         let live = RemoteResourceResolver.partialProcessPrefix + UUID().uuidString + ".partial"
         for name in ["kept.resource", "debris-of-an-earlier-process.partial", live] {
             try Data("bytes".utf8).write(to: dir.appendingPathComponent(name))
@@ -182,8 +173,7 @@ final class RemoteResourceTests: XCTestCase {
     /// The transfer left to finish must not put back what the clearing removed, which a trust reset
     /// or a deleted connection asked to be gone from the device.
     func testATransferBegunBeforeAClearingIsNotKeptForLaterReaders() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let document = location // One identity, so one cache key, for both readers.
         let slow = SuspendedDestinationTransportMock()
         let otherWindow = RemoteResourceResolver(service: slow, directory: dir)
@@ -218,8 +208,7 @@ final class RemoteResourceTests: XCTestCase {
     /// connected to the server goes on reading over the connection that verified the old key. What
     /// it previews then must not become the copy of the key accepted at that address next.
     func testAWindowStillConnectedAfterATrustResetCannotGiveTheNextTrustedServerItsBytes() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let document = location // One identity, so one location, for both windows.
         let endpoint = HostEndpoint(host: document.profile.host, port: document.profile.port)
         let trust = try trustStore(in: dir)
@@ -262,8 +251,7 @@ final class RemoteResourceTests: XCTestCase {
 
     /// A copy is served only while the key it came through is the one trusted for its server.
     func testACopyIsServedOnlyWhileTheKeyItCameThroughIsTrusted() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let document = location
         let endpoint = HostEndpoint(host: document.profile.host, port: document.profile.port)
         let trust = try trustStore(in: dir)
@@ -303,8 +291,7 @@ final class RemoteResourceTests: XCTestCase {
     /// The trusted key is asked for when bytes are looked up, not once when a transfer starts:
     /// first-use trust is accepted while the connection is made, after the transfer has begun.
     func testACopyIsKeptUnderTheKeyItsConnectionVerifiedEvenIfAcceptedDuringTheTransfer() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let document = location
         let endpoint = HostEndpoint(host: document.profile.host, port: document.profile.port)
         let trust = try trustStore(in: dir)
@@ -321,8 +308,7 @@ final class RemoteResourceTests: XCTestCase {
 
     /// Played with no connection, so the trust store alone decides which copy may play.
     func testOfflinePlaybackUsesOnlyACopyFromTheKeyTrustedNow() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let document = location
         let endpoint = HostEndpoint(host: document.profile.host, port: document.profile.port)
         let trust = try trustStore(in: dir)
@@ -352,8 +338,7 @@ final class RemoteResourceTests: XCTestCase {
 
     /// A jump host's key is part of what the bytes came through.
     func testAJumpHostsKeyIsPartOfWhatACopyIsKeptUnder() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         var profile = location.profile
         profile.jumpHost = JumpHost(host: "bastion.example", username: "jump", identityID: UUID())
         let document = RemoteDocumentLocation(profile: profile, path: location.path)
@@ -386,8 +371,7 @@ final class RemoteResourceTests: XCTestCase {
 
     /// A connection that cannot name its keys keeps nothing for later readers.
     func testATransferWhoseConnectionCannotNameItsKeysIsNotKept() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let document = location
         let trust = try trustStore(in: dir)
         try await trust.trustUnknown(endpoint: HostEndpoint(host: document.profile.host, port: document.profile.port), key: try hostKey())
@@ -403,8 +387,7 @@ final class RemoteResourceTests: XCTestCase {
 
     /// Copies kept before their names included host keys came through a key nobody recorded.
     func testACopyKeptUnderTheNameBeforeHostKeysIsNeverServed() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let document = location
         let trust = try trustStore(in: dir)
         try await trust.trustUnknown(endpoint: HostEndpoint(host: document.profile.host, port: document.profile.port), key: try hostKey())
@@ -427,8 +410,7 @@ final class RemoteResourceTests: XCTestCase {
 
     /// The app reaches its transport through a coalescing wrapper, which must not hide its keys.
     func testTheAppsTransportBindsCopiesToHostKeysAndDemoDoesNot() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let sftp = SFTPRemoteFileService(identityStore: IdentityStore(), trustStore: try trustStore(in: dir),
                                          metadataStore: try MetadataStore(fileURL: dir.appendingPathComponent("metadata.json")))
         let app = RemoteResourceResolver(service: CoalescingFileService(base: sftp), directory: dir)
@@ -456,8 +438,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testDecoderDownsamplesLargeDimensionsAndRejectsCorruptData() async throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
-        defer { try? FileManager.default.removeItem(at: file) }
+        let file = temporaryURL(extension: "png")
         let context = try XCTUnwrap(CGContext(data: nil, width: 4096, height: 1024, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         let source = try XCTUnwrap(context.makeImage())
@@ -490,9 +471,7 @@ final class RemoteResourceTests: XCTestCase {
 
     /// ImageIO chooses a decoder from a file's bytes, so its name must not decide what is decoded.
     func testDecoderRefusesFormatsTheAppDoesNotNameWhateverTheFileIsCalled() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = try temporaryFolder()
         let decoder = RemoteImageDecoder()
         var refused: [String] = []
         for type in ["com.adobe.photoshop-image", "public.jpeg-2000", "com.ilm.openexr-image", "com.truevision.tga-image",
@@ -520,9 +499,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testDecoderAcceptsEveryFormatTheAppNames() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = try temporaryFolder()
         let decoder = RemoteImageDecoder()
         var accepted = Set<String>()
         for type in RemoteImageFormat.allowedTypes.sorted() {
@@ -568,8 +545,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testDecoderRefusesSourcesWithTooManyPixelsBeforeDecodingThem() async throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
-        defer { try? FileManager.default.removeItem(at: file) }
+        let file = temporaryURL(extension: "png")
         let decoder = RemoteImageDecoder()
         for (width, height) in [(9_000, 9_000), (32_769, 16), (16, 32_769), (20_000, 20_000)] {
             try blackPNG(width: width, height: height).write(to: file)
@@ -619,8 +595,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(DownloadProgress(totalBytes: 0, isComplete: true).fraction, 1)
     }
     func testChunkProgressSharedCancellationAndCacheCompletion() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ProgressTransportMock()
         let resolver = RemoteResourceResolver(service: CoalescingFileService(base: service), directory: dir)
         let doc = location
@@ -647,8 +622,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testOpenFileReportsMissingStaleAbsolutePathBeforeFolderRestriction() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock(lookupError: RemoteFileError.notFound)
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = RemoteDocumentLocation(profile: location.profile,
@@ -671,8 +645,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(downloads, 0)
     }
     func testOpenFileCannotDownloadAnExistingFileOutsideDocumentFolder() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         do {
@@ -684,8 +657,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(downloads, 0)
     }
     func testCertificateFilesNeverEnterTheDiskCacheAsImages() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         for reference in ["server.pem", ".server.key.pem", "identity.p12", "chain.CRT"] {
@@ -702,8 +674,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(downloads, 0)
     }
     func testOpenFileRejectsUnsafeReferencesWithoutServerAccess() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         for reference in ["https://host/a.png", "file:///a.png", "data:image/png,a", "//host/a.png", "%2F%2Fhost/a.png",
@@ -728,8 +699,7 @@ final class RemoteResourceTests: XCTestCase {
                        doc.resourceRoot + "/%2e%2e.png")
     }
     func testOpenFileChecksExistenceEvenWhenImageBytesAreCached() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -745,8 +715,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(downloads, 1)
     }
     func testFreshMediaCacheDoesNotHideAFailedSecurityCheck() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -778,8 +747,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testFreshMediaCachePreservesPlaybackButReportsConnectivityFailure() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -814,8 +782,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testMediaConnectivityFallbackRequiresFreshBytesAndPermissionToUseThem() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -837,8 +804,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testMediaConnectivityFallbackKeepsCanonicalAndSizeLimits() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -863,8 +829,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testMediaCheckCancellationCannotFallBackToFreshBytes() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock(lookupDelay: .seconds(30))
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -876,8 +841,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testMediaPreviewRechecksRedirectedPathInsteadOfTrustingFreshBytes() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = VersionedResourceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -889,8 +853,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testOpenFilePreservesPermissionErrors() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock(lookupError: RemoteFileError.unavailable("Permission denied."))
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         do {
@@ -903,8 +866,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(downloads, 0)
     }
     func testOpenFileCancelsPendingMetadataLookup() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageExistenceTransportMock(lookupDelay: .seconds(10))
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -919,8 +881,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(downloads, 0)
     }
     func testDedupAndIndependentCancellationAndDiskHit() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -937,8 +898,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(listed, 0, "Image resolution must not download/list sibling directories")
     }
     func testLivePreviewVersionOverridesFreshCacheEvenForSameSizeRewrite() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = VersionedResourceTransportMock(), document = location
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let first = try await resolver.localFileForPreview(for: "a.png", in: document)
@@ -960,8 +920,7 @@ final class RemoteResourceTests: XCTestCase {
     }
 
     func testStaleCopyRevalidatesWithMetadataBeforeTransferringAgain() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = VersionedResourceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir, freshness: 0)
         let doc = location
@@ -980,8 +939,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(lookups, 2)
     }
     func testRevalidationDownloadsWhenMetadataPointsOutsideDocumentFolder() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = VersionedResourceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir, freshness: 0)
         let doc = location
@@ -993,8 +951,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(downloads, 2)
     }
     func testLastWaiterCancelsTransferAndCanRetry() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -1006,8 +963,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
     func testQueuedTransfersRunTwoAtATimeInOrderAndCancelledWaiterTakesNoSlot() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ScopedResourceTransportMock(blockDownloads: true)
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location, root = doc.resourceRoot
@@ -1053,8 +1009,7 @@ final class RemoteResourceTests: XCTestCase {
         _ = try await f.value; _ = try await g.value
     }
     func testScopedRefreshPreservesUnrelatedDocumentsAndConnections() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ScopedResourceTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -1082,8 +1037,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(afterRestart, 5)
     }
     func testScopedRefreshKeepsSharedAndUnrelatedFlightsAliveWithoutPublishingStaleBytes() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ScopedResourceTransportMock(blockDownloads: true)
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -1116,9 +1070,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(count, 3)
     }
     func testDecoderInvalidationPreservesUnrelatedImagesEvenWithIdenticalFileTimestamps() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = try temporaryFolder()
         let first = dir.appendingPathComponent("first.png"), second = dir.appendingPathComponent("second.png")
         func writeImage(_ file: URL, width: Int) throws {
             let context = try XCTUnwrap(CGContext(data: nil, width: width, height: 2, bitsPerComponent: 8,
@@ -1140,8 +1092,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertTrue(unrelated.image === retained.image, "Scoped invalidation retains unrelated decoded pixels")
     }
     func testCacheSurvivesRenamesButNeverCrossesAccounts() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir)
         let doc = location
@@ -1179,8 +1130,7 @@ final class RemoteResourceTests: XCTestCase {
         XCTAssertEqual(directAgain, first, "Direct connections retain their existing cache keys")
     }
     func testDiskBudgetAndProfileIsolation() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = ImageTransportMock()
         let resolver = RemoteResourceResolver(service: service, directory: dir, diskLimit: 15)
         let doc = location
@@ -1194,8 +1144,7 @@ final class RemoteResourceTests: XCTestCase {
     }
     func testCacheIsProtectedBeforeTransferAndRevalidatedBeforeHit() async throws {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: dir) }
+        let dir = temporaryURL()
         try fm.createDirectory(at: dir, withIntermediateDirectories: false,
                                attributes: [.posixPermissions: 0o755])
         let stale = dir.appendingPathComponent(UUID().uuidString + ".partial")
@@ -1236,8 +1185,7 @@ final class RemoteResourceTests: XCTestCase {
         let downloads = await service.downloads
         XCTAssertEqual(downloads, 1)
 
-        let outside = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: outside) }
+        let outside = temporaryURL()
         try Data("not cached".utf8).write(to: outside)
         try fm.removeItem(at: file)
         try fm.createSymbolicLink(at: file, withDestinationURL: outside)
@@ -1251,8 +1199,7 @@ final class RemoteResourceTests: XCTestCase {
 
     func testSharedCacheSweepPreservesAnotherResolverActivePartial() async throws {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: dir) }
+        let dir = temporaryURL()
         let suspendedService = SuspendedDestinationTransportMock()
         let firstResolver = RemoteResourceResolver(service: suspendedService, directory: dir)
         let first = Task { try await firstResolver.localFile(for: "first.png", in: location) }

@@ -186,10 +186,9 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
 
     private func setup(fileLimit: Int = 128 * 1_024 * 1_024, storageLimit: Int = 512 * 1_024 * 1_024,
                        countLimit: Int = 100) throws -> (OfflineFileStore, BatchFolderFixture) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("offline-concurrency-" + UUID().uuidString)
         let service = BatchFolderFixture()
-        let store = try OfflineFileStore(directory: dir, fileLimit: fileLimit, storageLimit: storageLimit, countLimit: countLimit)
-        addTeardownBlock { await service.release(); await store.cancelAndDrain(); try? FileManager.default.removeItem(at: dir) }
+        let store = try OfflineFileStore(directory: temporaryURL(), fileLimit: fileLimit, storageLimit: storageLimit, countLimit: countLimit)
+        addTeardownBlock { await service.release(); await store.cancelAndDrain() }
         return (store, service)
     }
     /// The walk's order: folders breadth first, members by their bytes.

@@ -300,9 +300,7 @@ private struct LongDocumentFixture: View {
     func testAPlaceReadBeforeIsShownWhenTheDocumentOpens() async throws {
         // Through the reader's history on disk, as leaving a document and opening it again goes.
         let text = Self.source(bytes: 600_000)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), id = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
         let first = LongDocumentFixtureState()
         await first.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
         let (firstWindow, firstScroll, _) = try await open(text, first)
@@ -359,9 +357,7 @@ private struct LongDocumentFixture: View {
     /// heights. A heading or Find result asked for meanwhile is where the reader means to be.
     func testAHeadingAskedForWhileAPlaceIsBeingRestoredIsWhereTheScreenStays() async throws {
         let text = Self.source(bytes: 600_000)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), id = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
         let first = LongDocumentFixtureState()
         await first.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
         let (firstWindow, firstScroll, _) = try await open(text, first)

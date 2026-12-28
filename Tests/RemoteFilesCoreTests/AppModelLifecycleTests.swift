@@ -177,8 +177,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
 
 @MainActor final class AppModelLifecycleTests: XCTestCase {
     func testFileErrorsLeaveTheSessionAndPendingMediaCheckAlone() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = MediaConnectionService()
         let model = try AppModel(directory: directory, fileService: service)
         let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
@@ -207,9 +206,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testWindowErrorsFollowTheFrontmostPresenter() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory)
+        let model = try AppModel(directory: temporaryURL())
         let root = WindowErrorAlert(model: model, onSheet: false).presented
         let sheet = WindowErrorAlert(model: model, onSheet: true).presented
         model.errorMessage = "A save failed"
@@ -365,8 +362,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testCachedMediaAfterFailedConnectionCheckStaysDisconnectedAndRecoversWithoutDownloading() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = MediaConnectionService()
         let model = try AppModel(directory: directory, fileService: service)
         let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
@@ -388,8 +384,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testFailedSecurityCheckBlocksCachedMediaUntilLiveVerification() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = MediaConnectionService()
         let model = try AppModel(directory: directory, fileService: service)
         let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
@@ -416,8 +411,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testMediaCheckOvertakenByAFailureCannotVerifyOrPublishCachedBytes() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = MediaConnectionService()
         let model = try AppModel(directory: directory, fileService: service)
         let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
@@ -437,8 +431,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testDownloadRetryUsesRequestingWindowsTransportAndUnlockSheet() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let firstService = BackgroundExportService(), secondService = BackgroundExportService()
         await firstService.failDownloads(IdentityError.missingPassphrase)
         await secondService.failDownloads(IdentityError.missingPassphrase)
@@ -463,8 +456,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testBackgroundWindowKeepsOtherWindowsDownloadRunning() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let firstService = BackgroundExportService(), secondService = BackgroundExportService()
         let first = try AppModel(directory: directory, fileService: firstService)
         let second = try AppModel(directory: directory, fileService: secondService)
@@ -500,9 +492,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testEnteringDemoInOneWindowKeepsAnotherWindowsDownloadRunning() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let (first, _, second, secondService) = try await twoWindows(directory)
+        let (first, _, second, secondService) = try await twoWindows(temporaryURL())
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID())
         await secondService.hold("/file.bin")
         second.enqueueDownload(profile: profile, entry: file("file.bin"))
@@ -531,9 +521,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     func testChangingOneConnectionStopsOnlyItsDownloadsInEveryWindow() async throws {
         enum Change: CaseIterable { case edit, remove, resetTrust, resetJumpHostTrust }
         for change in Change.allCases {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let (first, _, second, secondService) = try await twoWindows(directory)
+            let (first, _, second, secondService) = try await twoWindows(temporaryURL())
             func profile(_ name: String) -> ConnectionProfile {
                 ConnectionProfile(name: name, host: name + ".invalid", username: "reader", identityID: UUID(),
                                   jumpHost: JumpHost(host: "jump-" + name + ".invalid", username: "reader", identityID: UUID()))
@@ -582,9 +570,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     /// A window that hears another changed a connection stops its own downloads of the connection as it was,
     /// as the window that changed it did. Here the window started its download before hearing of the change.
     func testDownloadOfAConnectionChangedInAnotherWindowStops() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = WindowDownloadService(), model = try AppModel(directory: directory, fileService: service)
+        let service = WindowDownloadService(), model = try AppModel(directory: temporaryURL(), fileService: service)
         await model.load()
         let x = ConnectionProfile(name: "X", host: "x.invalid", username: "reader", identityID: UUID())
         let y = ConnectionProfile(name: "Y", host: "y.invalid", username: "reader", identityID: UUID())
@@ -608,9 +594,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     /// that then needs a trust or unlock prompt fails with its message in Downloads, rather than raising a
     /// prompt for a real server over Demo.
     func testWindowInDemoDoesNotRaisePromptsForDownloadsItQueuedBefore() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let (first, firstService, second, _) = try await twoWindows(directory)
+        let (first, firstService, second, _) = try await twoWindows(temporaryURL())
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID())
         first.metadata.connections = [profile]
         let key = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
@@ -634,8 +618,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testOfflineStoreIsSharedWhenAnotherWindowOpensAfterLibraryCreation() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let owner = try AppModel(directory: directory, fileService: BackgroundExportService())
         await owner.load()
         let realStore = try XCTUnwrap(owner.offlineStore)
@@ -652,8 +635,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testOfflineFoldersPropagateAcrossWindowsKeepRouteChecksAndRemainLocalAfterConnectionRemoval() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let owner = try AppModel(directory: directory, fileService: BackgroundExportService())
         let second = try AppModel(directory: directory, fileService: BackgroundExportService())
         await owner.load(); await owner.setDemo(true)
@@ -689,9 +671,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testIncrementalRefreshReportsOnlyFilesActuallyDownloaded() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         await model.load(); await model.setDemo(true)
         let service = try XCTUnwrap(model.searchService as? DemoRemoteFileService)
         await service.configure(delayNanoseconds: 0, failure: nil)
@@ -716,9 +696,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testBackgroundCancelsFolderTraversalAndDemoSwitchDoesNotMixLibraries() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         await model.load(); await model.setDemo(true)
         let profile = try XCTUnwrap(model.metadata.connections.first)
         model.pinOffline(profile: profile, entry: .init(name: "Reports", path: "/Projects/Reports", kind: .directory))
@@ -731,9 +709,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testRepeatedDemoRequestsWhileSwitchingKeepTheRealLibraryToRestore() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         await model.load()
         let profile = ConnectionProfile(name: "Real", host: "real.invalid", username: "me", identityID: UUID())
         model.metadata.connections = [profile]
@@ -749,9 +725,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testWorkspaceKeepsFolderAlongsidePreviewAndSharesRoutesWithCompactNavigation() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         let id = UUID(), folder = AppModel.Route.folder(UUID(), "/work")
         let root = AppModel.Route.folder(id, "/"), nested = AppModel.Route.folder(id, "/docs")
         model.routes = [root, nested]
@@ -783,9 +757,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     /// Full screen is kept by the model for the file in front, so a reader rebuilt by a resize keeps
     /// it, and opening another file, going back or disconnecting ends it.
     func testFullScreenBelongsToTheFileInFront() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         let id = UUID()
         let first = RemoteEntry(name: "one.md", path: "/docs/one.md", kind: .file)
         let second = RemoteEntry(name: "two.md", path: "/docs/two.md", kind: .file)
@@ -809,9 +781,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testTheEditorStaysOpenUntilItsFileLeavesTheFront() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         let profile = ConnectionProfile(name: "Docs", host: "docs.invalid", username: "writer", identityID: UUID())
         let first = RemoteEntry(name: "one.md", path: "/docs/one.md", kind: .file)
         let second = RemoteEntry(name: "two.md", path: "/docs/two.md", kind: .file)
@@ -838,9 +808,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testEditingAndDeletingTheVisibleConnectionRetireItsWorkspaceRoutes() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         var profile = ConnectionProfile(name: "Server", host: "old.invalid", username: "reader", identityID: UUID())
         model.metadata.connections = [profile]
         model.routes = [.folder(profile.id, "/docs"), .file(profile.id, .init(name: "one.md", path: "/docs/one.md", kind: .file))]
@@ -856,9 +824,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testJumpHostTrustResetAndIdentityReferencesStaySeparate() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService(), identities: IdentityStore(secretStore: FixtureIdentitySecrets()))
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService(), identities: IdentityStore(secretStore: FixtureIdentitySecrets()))
         let identity = try await model.identities.generate(name: "Jump")
         let profile = ConnectionProfile(name: "Target", host: "target.invalid", username: "reader", identityID: UUID(), jumpHost: JumpHost(host: "jump.invalid", port: 2222, username: "jump", identityID: identity.id))
         model.metadata.identities = [identity]; model.metadata.connections = [profile]
@@ -882,8 +848,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testNestedDisconnectReturnsHomeBeforeDrainAndCancelsLateReadAndKeyWorkOnce() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let base = NestedDisconnectService(), keys = DisconnectKeyInstaller()
         let service = CoalescingFileService(base: base)
         let model = try AppModel(directory: directory, fileService: service, publicKeyInstaller: keys)
@@ -916,9 +881,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     /// server's key under its bare address. At launch the connection that reaches it through a jump
     /// host takes that record over, so opening it does not ask to verify the key again.
     func testLoadingGivesAnEarlierTrustRecordToTheConnectionBehindAJumpHost() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = try temporaryFolder()
         let key = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
         let details = try HostKeyDetails(publicKey: key)
         struct EarlierEndpoint: Encodable { let host: String; let port: Int }
@@ -943,9 +906,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     /// A trusted key can only be reset from a connection that uses it, so the last such
     /// connection takes it with it. One still in use by another connection stays.
     func testDeletingAConnectionForgetsAHostKeyNothingElseUses() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         let key = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
         let shared = HostEndpoint(host: "shared.example", port: 22), lone = HostEndpoint(host: "lone.example", port: 2222)
         let hop = HostEndpoint(host: "hop.example", port: 22)
@@ -979,9 +940,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     /// The "Host Key Changed" sheet and a connection's settings reset trust the same way: what was
     /// previewed through the old key goes too, and the connection is dropped.
     func testEveryTrustResetForgetsPreviewedFilesAndDisconnects() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+        let service = BackgroundExportService(), model = try AppModel(directory: temporaryURL(), fileService: service)
         let key = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
         let endpoint = HostEndpoint(host: "studio.example", port: 22)
         try await model.trust.trustUnknown(endpoint: endpoint, key: HostKeyDetails(publicKey: key))
@@ -999,9 +958,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
 
     func testDeletingAConnectionRemovesItsDownloadsOnlyWhenAsked() async throws {
         for removing in [false, true] {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let (model, service, _, _) = try await twoWindows(directory)
+            let (model, service, _, _) = try await twoWindows(temporaryURL())
             let kept = ConnectionProfile(name: "Kept", host: "kept.invalid", username: "reader", identityID: UUID())
             let deleted = ConnectionProfile(name: "Deleted", host: "deleted.invalid", username: "reader", identityID: UUID())
             model.metadata.connections = [kept, deleted]
@@ -1019,9 +976,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testResetTrustForgetsOnlyTheSavedConnectionEndpoint() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+        let service = BackgroundExportService(), model = try AppModel(directory: temporaryURL(), fileService: service)
         let saved = ConnectionProfile(name: "Studio", host: "Studio.Example", port: 2222, username: "reader", identityID: UUID())
         let savedKey = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
         let editedKey = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
@@ -1039,9 +994,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let disconnects = await service.disconnects; XCTAssertEqual(disconnects, 1)
     }
     func testBreadcrumbsPopToAnExistingFolderAndPushOnlyNewOnes() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         let id = UUID(), other = UUID()
         let report = RemoteEntry(name: "report.md", path: "/Projects/Reports/report.md", kind: .file)
         // The starting folder was requested as "." and canonicalized by its listing.
@@ -1058,9 +1011,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(model.routes, [.folder(id, "."), .folder(id, "/")], "A folder not in the stack is pushed")
     }
     func testLeavingDemoRestoresTheInjectedService() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+        let service = BackgroundExportService(), model = try AppModel(directory: temporaryURL(), fileService: service)
         await model.setDemo(true)
         XCTAssertFalse(model.service as AnyObject === service, "Demo uses its own sample transport")
         let demoProfile = try XCTUnwrap(model.metadata.connections.first)
@@ -1073,17 +1024,13 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(disconnects, 1, "Entering Demo closes the injected transport; leaving closes only the sample one")
     }
     func testBackgroundPreservesNestedRoutesWhileExplicitDisconnectClearsThem() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         let id = UUID(); model.routes = [.folder(id, "/"), .folder(id, "/nested")]
         await model.background(); XCTAssertEqual(model.routes.count, 2)
         await model.disconnectAndGoHome(); XCTAssertTrue(model.routes.isEmpty)
     }
     func testTheDocumentCacheNeverKeepsTheBytesOfAHiddenKey() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         let id = UUID(), key = Data(SyntheticKey.pem().utf8), mixed = Data(("first\n" + SyntheticKey.pem() + "needle\n").utf8)
         let plain = Data("plain report".utf8)
         model.cache(plain, decodedAs: DocumentPolicy.decode(plain, filename: "report.txt"), id: id, path: "/report.txt")
@@ -1098,8 +1045,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(model.cachedDocument(id, path: "/report.txt"), plain, "Other documents stay")
     }
     func testRecentSwipeModelPersistsOnlyEntryRemovalWithoutDisconnectOrCacheDeletion() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
         let id = UUID(), recent = SavedLocation(connectionID: UUID(), path: "/report.md", name: "report.md")
         let otherAccount = SavedLocation(connectionID: UUID(), path: recent.path, name: recent.name)
@@ -1116,8 +1062,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(onDisk.recents, [otherAccount]); XCTAssertEqual(onDisk.favourites, [recent])
     }
     func testOfflineChangesReachOtherWindowsAndDemoObserversStaySeparate() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = BackgroundExportService()
         await service.disconnect() // Complete subsequent downloads without blocking.
         let owner = try AppModel(directory: directory, fileService: service)
@@ -1145,9 +1090,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertNil(released, "A store subscription must not retain its window model")
     }
     func testAutomaticIndexUpdateRunsOnlyWhenEnabledAndDueAndStopsWithTheSession() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         await model.load(); await model.setDemo(true)
         let demo = try XCTUnwrap(model.searchService as? DemoRemoteFileService)
         await demo.configure(delayNanoseconds: 0, failure: nil)
@@ -1243,8 +1186,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testIndexDeletedInAnotherWindowBeforeAnAutomaticUpdateReservesItStaysDeleted() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let updating = try AppModel(directory: directory, fileService: BackgroundExportService())
         let deleting = try AppModel(directory: directory, fileService: BackgroundExportService())
         await updating.load(); await updating.setDemo(true)
@@ -1269,9 +1211,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testFailedLivePDFOpensMatchingCopyAndQuickOpenSurvivesBackground() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+        let service = BackgroundExportService(), model = try AppModel(directory: temporaryURL(), fileService: service)
         await service.disconnect() // Subsequent downloads complete without suspension.
         let pdf = UIGraphicsPDFRenderer(bounds: .init(x: 0, y: 0, width: 240, height: 300))
             .pdfData { $0.beginPage() }
@@ -1312,9 +1252,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testBackgroundPreservesOfflinePresentationButDismissesCredentialSheets() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+        let service = BackgroundExportService(), model = try AppModel(directory: temporaryURL(), fileService: service)
         await model.load(); model.sheet = .offlineFiles; model.isForeground = false
         await model.background()
         XCTAssertEqual(model.sheet?.id, "offlineFiles")
@@ -1326,9 +1264,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testLocalOfflineRejectionKeepsHealthyConnectionButTransportFailureDoesNot() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+        let service = BackgroundExportService(), model = try AppModel(directory: temporaryURL(), fileService: service)
         await model.load()
         let profile = ConnectionProfile(name: "Healthy SSH", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
         model.connectionStates[profile.id] = "Connected"
@@ -1351,8 +1287,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(model.sheet?.id, "unlock", "Security failures still present the unlock flow")
     }
     func testBusySaveAndBackgroundNeverWaitForAnotherWindowsDrain() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = BackgroundExportService(), secondService = BackgroundExportService()
         let second = try AppModel(directory: directory, fileService: secondService)
         await second.load()
@@ -1382,8 +1317,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testBusyOfflineSaveInAnotherWindowDoesNotCancelTheOwner() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = BackgroundExportService()
         let owner = try AppModel(directory: directory, fileService: service)
         let second = try AppModel(directory: directory, fileService: BackgroundExportService())
@@ -1406,9 +1340,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     func testOfflineShareItemRetainsTheFileWhenReaderAndPinAreRemoved() async throws {
         // Both completing an activity and cancelling its UI must release cached providers.
         for completed in [true, false] {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+            let service = BackgroundExportService(), model = try AppModel(directory: temporaryURL(), fileService: service)
             await service.disconnect(); await model.load()
             let profile = ConnectionProfile(name: "Offline share", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
             model.pinOffline(profile: profile, entry: .init(name: "copy.txt", path: "/fixture/copy.txt", kind: .file))
@@ -1446,9 +1378,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testOfflineSaveCancelsOnBackgroundAndLeavesNoLateCopy() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
+        let service = BackgroundExportService(), model = try AppModel(directory: temporaryURL(), fileService: service)
         await model.load()
         let profile = ConnectionProfile(name: "Offline lifecycle", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/fixture")
         let entry = RemoteEntry(name: "original.txt", path: "/fixture/original.txt", kind: .file)
@@ -1471,8 +1401,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testOfflineCopySurvivesConnectionDeletionAndRejectsChangedRefreshRoute() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = BackgroundExportService(), model = try AppModel(directory: directory, fileService: service)
         await service.disconnect() // This mock's subsequent downloads complete without suspension.
         await model.load()
@@ -1499,8 +1428,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testProductionBackgroundCancelsAndDrainsExportClearsCacheAndNewExporterReadsChangedBytes() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = BackgroundExportService()
         let model = try AppModel(directory: directory, fileService: service)
         let profile = ConnectionProfile(name: "Lifecycle", host: "fixture.invalid", username: "fixture",
@@ -1534,9 +1462,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     /// Control Centre, Notification Centre, a system prompt and Face ID make a scene inactive and then
     /// active again with its connection still open. Only the background ends the session.
     func testBecomingActiveStartsANewSessionOnlyAfterTheBackgroundOrAFailedConnection() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         await model.load()
         let profile = ConnectionProfile(name: "Lifecycle", host: "fixture.invalid", username: "reader", identityID: UUID())
         model.openFromLibrary(.folder(profile.id, profile.startingDirectory))
@@ -1566,9 +1492,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testDeclinedHardwareConfirmationWaitsForRetryOrReturnFromBackground() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         await model.load()
         let protected = ConnectionProfile(name: "Protected", host: "fixture.invalid", username: "reader", identityID: UUID())
         let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: UUID())
@@ -1600,8 +1524,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testRecordingTheNewestRecentAgainChangesNothing() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let model = try AppModel(directory: directory, fileService: BackgroundExportService())
         await model.load()
         let profile = ConnectionProfile(name: "Recents", host: "fixture.invalid", username: "reader", identityID: UUID())
@@ -1625,9 +1548,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
 
     /// Swift calls these two names equal. A server doesn't, and may hold both.
     func testSavedLocationsTellApartNamesThatDifferOnlyInHowAnAccentIsWritten() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: BackgroundExportService())
+        let model = try AppModel(directory: temporaryURL(), fileService: BackgroundExportService())
         await model.load()
         let profile = ConnectionProfile(name: "Accents", host: "fixture.invalid", username: "reader", identityID: UUID())
         let composed = "/docs/caf\u{E9}", decomposed = "/docs/cafe\u{301}"
@@ -1648,8 +1569,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     /// Each window has its own model. They share one library, one set of trusted host keys and one
     /// reading history; with a store apiece, each wrote its own copy back over what another had saved.
     func testWindowsShareOneLibraryAndNeverWriteAnOlderCopyOverIt() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let first = try AppModel(directory: directory, fileService: BackgroundExportService())
         let second = try AppModel(directory: directory, fileService: BackgroundExportService())
         // Never loaded, so its copy of the library stays as empty as a window that hasn't heard yet.
@@ -1726,8 +1646,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testWindowsShareOnlyTheirLibrarysStoresAndReleaseModels() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let first = try AppModel(directory: directory)
         await first.load()
         weak var released: AppModel?
@@ -1916,8 +1835,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     private func keyedLibrary(fileService: (any RemoteFileService)? = nil, store existing: IdentityStore? = nil) async throws -> KeyedLibrary {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let store = existing ?? EncryptedKeyFixture.makeStore()
         let xKey = try await EncryptedKeyFixture.importKey(into: store, name: "X")
         let yKey = try await EncryptedKeyFixture.importKey(into: store, name: "Y")

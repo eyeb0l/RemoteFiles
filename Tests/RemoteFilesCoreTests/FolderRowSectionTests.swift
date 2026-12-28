@@ -24,9 +24,7 @@ final class FolderRowSectionTests: XCTestCase {
     /// leave the visible row where it was.
     @MainActor func testRefreshThatReplacesTheSectionsKeepsTheVisibleRow() async throws {
         let service = GrowingFolderService(count: 1_000)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: service)
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
         let profile = ConnectionProfile(name: "Rows", host: "fixture.invalid", username: "rows", identityID: UUID(), startingDirectory: "/rows")
         let window = try TestWindow.show(NavigationStack {
             FolderView(model: model, profile: profile, requestedPath: "/rows")

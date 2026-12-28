@@ -88,8 +88,7 @@ final class SecretMemoryTests: XCTestCase {
     }
 
     func testAKeyFileIsReadWholeAndOnlyWithinItsLimit() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("key-file-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: file) }
+        let file = temporaryURL()
         for text in ["", "short", String(repeating: "é", count: 128 * 1024)] {
             try Data(text.utf8).write(to: file)
             XCTAssertTrue(try PrivateKeyFile.readText(file) == text)

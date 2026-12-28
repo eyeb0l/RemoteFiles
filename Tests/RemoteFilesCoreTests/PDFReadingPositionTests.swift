@@ -43,12 +43,6 @@ private final class SuspendedFindDocument: PDFDocument {
 }
 
 @MainActor final class PDFReadingPositionTests: XCTestCase {
-    private func temporaryDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-        return url
-    }
     /// Letter-sized pages, each labelled so a failure screenshot identifies the page.
     private func writePDF(pages: Int, label: String = "Page", to url: URL) throws {
         let bounds = CGRect(x: 0, y: 0, width: 612, height: 792)
@@ -69,7 +63,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testPDFLoadingParsesOffMainRejectsInvalidFilesAndDiscardsCancelledResults() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let file = directory.appendingPathComponent("report.pdf")
         try writePDF(pages: 2, to: file)
         let document = try await PDFLoader.load(file) { url in
@@ -102,7 +96,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testLockedDocumentDefersRestorationAndClearsEveryPasswordAttempt() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let original = directory.appendingPathComponent("original.pdf")
         let protected = directory.appendingPathComponent("protected.pdf")
         try writePDF(pages: 7, to: original)
@@ -135,7 +129,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testLockedReaderClearsSecureFieldWhenSceneOrConnectionBackgrounds() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let original = directory.appendingPathComponent("original.pdf")
         let protected = directory.appendingPathComponent("protected.pdf")
         try writePDF(pages: 2, to: original)
@@ -166,7 +160,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testPDFFindCommandsHighlightWrapClearAndCancel() async throws {
-        let url = try temporaryDirectory().appendingPathComponent("find.pdf")
+        let url = try temporaryFolder().appendingPathComponent("find.pdf")
         try writePDF(pages: 8, label: "Café", to: url)
         let document = try XCTUnwrap(PDFDocument(url: url))
         let state = PDFFixtureState(document: document, restoration: nil, position: DocumentReadingPosition())
@@ -231,7 +225,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testPDFSearchCapsResultsAndDetachesWhenReplaced() async throws {
-        let url = try temporaryDirectory().appendingPathComponent("dense.pdf")
+        let url = try temporaryFolder().appendingPathComponent("dense.pdf")
         try writePDF(pages: 90, label: "x x x x x x x", to: url)
         let document = try XCTUnwrap(PDFDocument(url: url)), navigation = PDFNavigationState()
         navigation.load(document, position: nil)
@@ -249,7 +243,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testOutlinePageJumpsAndExternalLinkConfirmation() async throws {
-        let url = try temporaryDirectory().appendingPathComponent("outline.pdf")
+        let url = try temporaryFolder().appendingPathComponent("outline.pdf")
         try writePDF(pages: 12, to: url)
         let document = try XCTUnwrap(PDFDocument(url: url)), navigation = PDFNavigationState()
         let root = PDFOutline(), chapter = PDFOutline(), section = PDFOutline()
@@ -296,7 +290,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testSavedPageRestoresAfterLayoutAndLaterScrollIsPersisted() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let pdfURL = directory.appendingPathComponent("report.pdf"), store = directory.appendingPathComponent("positions.json")
         try writePDF(pages: 6, to: pdfURL)
         let id = UUID(), saved = SavedReadingPosition.Anchor(kind: "pdf-page", ordinal: 3, fraction: 0.5)
@@ -342,7 +336,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testWidthChangesKeepTheReadingPositionInsteadOfTheOldOffset() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let pdfURL = directory.appendingPathComponent("report.pdf")
         // Enough pages that the narrower layout can still scroll page 4 to the top.
         try writePDF(pages: 20, to: pdfURL)
@@ -365,7 +359,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testInitialLayoutDoesNotReplaceSavedPositionBeforeRestoration() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let pdfURL = directory.appendingPathComponent("report.pdf")
         try writePDF(pages: 4, to: pdfURL)
         let position = DocumentReadingPosition(), saved = SavedReadingPosition.Anchor(kind: "pdf-page", ordinal: 2)
@@ -390,7 +384,7 @@ private final class SuspendedFindDocument: PDFDocument {
     /// PDFKit hands a tapped link to its delegate and opens the URL itself only when there is none.
     /// A touch cannot be synthesised here, so this drives the delegate PDFKit would call.
     func testLinkTapsOpenOnlyWebAddresses() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let pdfURL = directory.appendingPathComponent("links.pdf")
         try writePDF(pages: 1, to: pdfURL)
         let state = PDFFixtureState(document: try XCTUnwrap(PDFDocument(url: pdfURL)), restoration: nil,
@@ -427,7 +421,7 @@ private final class SuspendedFindDocument: PDFDocument {
     }
 
     func testDemoPDFReadingDoesNotCreatePersistentHistory() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let pdfURL = directory.appendingPathComponent("sample.pdf")
         try writePDF(pages: 2, to: pdfURL)
         let model = try AppModel(directory: directory)

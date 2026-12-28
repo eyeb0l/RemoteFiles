@@ -33,7 +33,7 @@ private struct RootPhaseFixture: View {
 @MainActor final class ImageLifecycleTests: XCTestCase {
     private let zoomDelegate = ZoomableRemoteImage.Coordinator()
     private func png() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        let url = temporaryURL(extension: "png")
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 150))
         try renderer.pngData { context in
             UIColor.systemPurple.setFill()
@@ -145,7 +145,6 @@ private struct RootPhaseFixture: View {
     /// An identity failure is the case that matters most: what a locked key showed must not stay on screen.
     func testFullScreenReloadFailureDiscardsTheImageAndRecovers() async throws {
         let url = try png()
-        defer { try? FileManager.default.removeItem(at: url) }
         await RemoteImageDecoder.shared.clear()
         let resolver = ImageReloadResolver(file: url, reloadError: IdentityError.missingPassphrase)
         let phase = ImageViewerPhase()
@@ -172,7 +171,6 @@ private struct RootPhaseFixture: View {
     }
     private func checkImageAccessibility(alt: String, expected: String) async throws {
         let url = try png()
-        defer { try? FileManager.default.removeItem(at: url) }
         let resolver = ImageReloadResolver(file: url, reloadError: IdentityError.missingPassphrase)
         let profile = ConnectionProfile(name: "Image accessibility tests", host: "fixture.invalid", username: "fixture", identityID: UUID())
         let item = ImagePresentation(reference: "image.png", filename: "image.png",
@@ -189,7 +187,6 @@ private struct RootPhaseFixture: View {
     func testFailedReloadDiscardsTheReadersPreviewAndCannotShareIt() async throws {
         await RemoteImageDecoder.shared.clear()
         let url = try png()
-        defer { try? FileManager.default.removeItem(at: url) }
         let preview = try await RemoteImageDecoder.shared.decode(url, maxPixel: 100)
         let profile = ConnectionProfile(name: "Image preview tests", host: "fixture.invalid", username: "fixture", identityID: UUID())
         let item = ImagePresentation(reference: "image.png", filename: "image.png",
@@ -211,7 +208,6 @@ private struct RootPhaseFixture: View {
         defer { window.close() }
         try await Task.sleep(for: .milliseconds(300))
         let url = try png()
-        defer { try? FileManager.default.removeItem(at: url) }
         await RemoteImageDecoder.shared.clear()
         let inline = try await RemoteImageDecoder.shared.decode(url, maxPixel: 1600)
         let viewer = try await RemoteImageDecoder.shared.decode(url, maxPixel: 3072)

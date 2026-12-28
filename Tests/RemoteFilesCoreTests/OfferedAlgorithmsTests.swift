@@ -12,8 +12,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
     private static let strictMarkers = ["kex-strict-c", "kex-strict-c-v00@openssh.com"]
 
     func testBrowsingOffersOnlyAESGCM() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offered-\(UUID().uuidString)")
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let folder = temporaryURL()
         let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
         let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
         let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
@@ -32,8 +31,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
 
     /// A connection that requires a post-quantum key exchange offers nothing else, so no classical one can be agreed.
     func testRequiringPostQuantumOffersOnlyTheHybrids() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offered-\(UUID().uuidString)")
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let folder = temporaryURL()
         let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
         let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
         let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
@@ -56,9 +54,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
     }
 
     func testPublicKeyInstallationOffersOnlyAESGCM() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("offered-\(UUID().uuidString)")
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
+        let trust = try HostTrustStore(fileURL: temporaryURL().appendingPathComponent("trust.json"))
         let identity = try await IdentityStore(secretStore: FixtureIdentitySecrets()).generate(name: "Offer")
         let installer = SSHPublicKeyInstaller(trust: trust, timeoutSeconds: 60)
         let offer = try await capture { port in

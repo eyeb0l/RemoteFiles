@@ -288,9 +288,7 @@ import RemoteFilesCore
     }
 
     func testCoordinatorRestoresPersistedPassageAtNewWidthAndAfterLiveResize() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), connectionID = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), connectionID = UUID()
         let first = DocumentReadingPosition()
         await first.prepare(text: prose, store: ReadingPositionStore(fileURL: file), connectionID: connectionID, path: "/report.html")
         let fixture = try await host()
@@ -393,9 +391,7 @@ import RemoteFilesCore
     }
 
     func testFailedInspectionFlushesNewCoordinatesInsteadOfStaleAnchor() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), connectionID = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), connectionID = UUID()
         let position = DocumentReadingPosition()
         await position.prepare(text: prose, store: ReadingPositionStore(fileURL: file), connectionID: connectionID, path: "/report.html")
         let fixture = try await host()
@@ -421,9 +417,7 @@ import RemoteFilesCore
     }
 
     func testDetachFlushesLastNonTouchHTMLScroll() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), connectionID = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), connectionID = UUID()
         let store = ReadingPositionStore(fileURL: file)
         let position = DocumentReadingPosition()
         await position.prepare(text: prose, store: store, connectionID: connectionID, path: "/report.html")
@@ -448,9 +442,7 @@ import RemoteFilesCore
     }
 
     func testKeptHTMLViewResumesTrackingAfterDiscardedPreparationAndReopensNewPosition() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), connectionID = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), connectionID = UUID()
         let store = ReadingPositionStore(fileURL: file)
         let position = DocumentReadingPosition()
         await position.prepare(text: prose, store: store, connectionID: connectionID, path: "/report.html")
@@ -565,9 +557,7 @@ import RemoteFilesCore
     }
 
     func testReusedCoordinatorCapturesTheChangedRevisionAfterPreparationResetsItsSession() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), connectionID = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), connectionID = UUID()
         let store = ReadingPositionStore(fileURL: file)
         let position = DocumentReadingPosition()
         await position.prepare(text: prose, store: store, connectionID: connectionID, path: "/report.html")
@@ -610,9 +600,7 @@ import RemoteFilesCore
     }
 
     func testHTMLHistoryRecreatesIndependentModesAndResetsChangedContent() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), connectionID = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), connectionID = UUID()
         let original = DocumentReadingPosition()
         await original.prepare(text: prose, store: ReadingPositionStore(fileURL: file), connectionID: connectionID, path: "/report.html")
         original.htmlAnchor = .init(kind: "html-text", ordinal: 1, character: 412, viewportY: 18)

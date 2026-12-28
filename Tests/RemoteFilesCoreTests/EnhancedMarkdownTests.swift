@@ -349,9 +349,8 @@ import WebKit
         let image = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
             UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
         }
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        let file = temporaryURL(extension: "png")
         try image.write(to: file)
-        defer { try? FileManager.default.removeItem(at: file) }
         let resolver = MarkdownImageResolver(file: file)
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "test", identityID: UUID())
         let location = RemoteDocumentLocation(profile: profile, path: "/docs/index.md")

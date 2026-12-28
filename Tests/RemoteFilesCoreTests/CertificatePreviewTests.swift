@@ -549,9 +549,7 @@ final class CertificatePreviewTests: XCTestCase {
     }
 
     func testSavedFileIsReadWithinTheLimit() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let small = directory.appendingPathComponent("chain.pem"), large = directory.appendingPathComponent("large.pem")
         try Data(DemoCertificates.issuer.utf8).write(to: small)
         try Data(count: CertificatePreview.maximumFileBytes + 10).write(to: large)

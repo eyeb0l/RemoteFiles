@@ -166,13 +166,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     private let first = ConnectionProfile(name: "Web", host: "web.invalid", username: "deploy", identityID: UUID(), startingDirectory: "/srv")
     private let second = ConnectionProfile(name: "Backup", host: "backup.invalid", username: "deploy", identityID: UUID(), startingDirectory: "/data")
 
-    private func libraryDirectory() -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("model-transfers-" + UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
-        return directory
-    }
     private func makeModel(_ service: HostService, directory: URL? = nil) async throws -> AppModel {
-        let directory = directory ?? libraryDirectory()
+        let directory = directory ?? temporaryURL()
         let model = try AppModel(directory: directory, fileService: service)
         await model.load()
         model.metadata.connections = [first, second]
@@ -244,7 +239,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     }
 
     func testRemovingAnIndexInAnotherWindowClearsSavedContentsWithoutALiveWalk() async throws {
-        let directory = libraryDirectory(), service = HostService(), profile = first
+        let directory = temporaryURL(), service = HostService(), profile = first
         let model = try await makeModel(service, directory: directory)
         let other = try await makeModel(HostService(), directory: directory)
         let root = "/srv"
@@ -429,9 +424,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         model.connectionStates[profile.id] = "Connected"
     }
     private func file(_ name: String) throws -> URL {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("model-upload-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let folder = try temporaryFolder()
         let url = folder.appendingPathComponent(name)
         try Data("contents of \(name)".utf8).write(to: url)
         return url
@@ -602,7 +595,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     /// another may be showing, and that window must hear of it too.
     func testAFinishedTransferRefreshesItsFolderInEveryWindow() async throws {
         let service = HostService()
-        let directory = libraryDirectory()
+        let directory = temporaryURL()
         let window = try await makeModel(service, directory: directory)
         let beside = try await makeModel(service, directory: directory)
         XCTAssertTrue(window.transfers === beside.transfers)
@@ -615,7 +608,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     }
 
     func testBatchCopyConflictsApplyOnlyToTheReviewedByteName() async throws {
-        let model = try AppModel(directory: libraryDirectory(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
         await model.load()
         model.metadata.connections = [first, second]
         let names = ["café.txt", "cafe\u{301}.txt"]
@@ -690,9 +683,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     /// A photo or video copied out of the library and never queued, as when the app is closed while it asks
     /// about a taken name, has no transfer to own it. The next launch removes it and nothing else.
     func testCopiesOfLibraryItemsLeftByAnEarlierRunAreRemoved() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("picked-sweep-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let abandoned = directory.appendingPathComponent(PickedLibraryFile.folderPrefix + UUID().uuidString)
         let other = directory.appendingPathComponent("something-else")
         for folder in [abandoned, other] {
@@ -707,11 +698,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     /// What a drag from another app hands over: files are copied out under their own names while the
     /// provider's copy still exists, and a dragged link or piece of selected text is not taken for a file.
     func testDroppedFilesAreCopiedUnderTheirNamesAndLinksAndSelectedTextAreLeftOut() async throws {
-        let sources = FileManager.default.temporaryDirectory.appendingPathComponent("drop-sources-" + UUID().uuidString)
-        let incoming = FileManager.default.temporaryDirectory.appendingPathComponent("drop-incoming-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: sources); try? FileManager.default.removeItem(at: incoming) }
+        let sources = try temporaryFolder()
+        let incoming = try temporaryFolder()
         let report = sources.appendingPathComponent("Quarterly report.pdf"), notes = sources.appendingPathComponent("notes.txt")
         let pdf = Data((0..<50_000).map { UInt8(truncatingIfNeeded: $0 &* 13) })
         try pdf.write(to: report); try Data("plain notes".utf8).write(to: notes)
@@ -781,9 +769,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         }
         let list = try XCTUnwrap(found), coordinator = try XCTUnwrap(target(on: list))
         XCTAssertTrue(list.interactions.filter { $0 is UIDropInteraction }.count == 1, "One drop interaction, the list's own: \(list.interactions)")
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("dropped-" + UUID().uuidString + ".bin")
+        let file = temporaryURL(extension: "bin")
         try Data([1, 2, 3]).write(to: file)
-        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
         let session = DropSession(items: [UIDragItem(itemProvider: try XCTUnwrap(NSItemProvider(contentsOf: file)))])
 
         XCTAssertTrue(coordinator.collectionView(list, canHandle: session))
@@ -872,9 +859,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         foreign.dropDelegate = listsOwn
         coordinator.attach(to: foreign)
         XCTAssertTrue(target(on: foreign) === coordinator)
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("dropped-" + UUID().uuidString + ".bin")
+        let file = temporaryURL(extension: "bin")
         try Data([1]).write(to: file)
-        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
         let session = DropSession(items: [UIDragItem(itemProvider: try XCTUnwrap(NSItemProvider(contentsOf: file)))])
         XCTAssertFalse(coordinator.takes(session, on: foreign))
         XCTAssertEqual(coordinator.collectionView(foreign, dropSessionDidUpdate: session, withDestinationIndexPath: nil).operation, .forbidden)
@@ -931,9 +917,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         for _ in 0..<40 { checkOwnership(); try await Task.sleep(for: .milliseconds(25)) }
         let second = try XCTUnwrap(visibleTarget(rows: 7))
         XCTAssertFalse(try XCTUnwrap(second.coordinator.marker?.screen) === firstScreen, "A pushed folder is a screen of its own, which is what bounds each target's search")
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("dropped-" + UUID().uuidString + ".bin")
+        let file = temporaryURL(extension: "bin")
         try Data([1]).write(to: file)
-        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
         let session = DropSession(items: [UIDragItem(itemProvider: try XCTUnwrap(NSItemProvider(contentsOf: file)))])
         XCTAssertTrue(second.coordinator.takes(session, on: second.list))
         second.coordinator.collectionView(second.list, performDropWith: DropCoordinator(session: session))
@@ -1216,8 +1201,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     /// A download that finishes with the device locked has all its bytes and waits for the unlock to be
     /// secured and listed as completed. Its background task is told it succeeded, not that it failed.
     func testADownloadReceivedWhileTheDeviceIsLockedIsItsTasksSuccess() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("locked-download-" + UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = HostService()
         let manager = try DownloadManager(service: service, directory: directory)
         var unlocked = false

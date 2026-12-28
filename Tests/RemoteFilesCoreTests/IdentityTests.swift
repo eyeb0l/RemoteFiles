@@ -18,9 +18,7 @@ final class IdentityTests: XCTestCase {
         XCTAssertEqual(wrapper.fileAttributes[FileAttributeKey.type.rawValue] as? String, FileAttributeType.typeRegular.rawValue)
         XCTAssertEqual(wrapper.fileAttributes[FileAttributeKey.posixPermissions.rawValue] as? Int, 0o600)
         XCTAssertEqual(wrapper.fileAttributes[FileAttributeKey.protectionKey.rawValue] as? String, FileProtectionType.complete.rawValue)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let destination = directory.appendingPathComponent("synthetic-key")
         try wrapper.write(to: destination, options: .atomic, originalContentsURL: nil)
         XCTAssertEqual(try Data(contentsOf: destination), bytes)
@@ -108,9 +106,7 @@ final class IdentityTests: XCTestCase {
     }
 
     func testTrustRequiresAcceptancePersistsAndNeverSilentlyReplacesAKey() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let url = folder.appendingPathComponent("trusted-hosts.json")
+        let url = temporaryURL().appendingPathComponent("trusted-hosts.json")
         let store = try HostTrustStore(fileURL: url)
         let endpoint = HostEndpoint(host: "TEST.EXAMPLE", port: 2222)
         let key = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
@@ -144,8 +140,7 @@ final class IdentityTests: XCTestCase {
     }
 
     func testCorruptTrustStoreBlocksInsteadOfForgettingTrust() throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: url) }
+        let url = temporaryURL()
         try Data("invalid".utf8).write(to: url)
         XCTAssertThrowsError(try HostTrustStore(fileURL: url)) {
             guard case HostTrustError.invalidStore = $0 else { return XCTFail("Expected invalid-store error") }
@@ -154,8 +149,7 @@ final class IdentityTests: XCTestCase {
 
     #if os(iOS)
     func testTrustStoreWritesUseCompleteFileProtection() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: folder) }
+        let folder = temporaryURL()
         let url = folder.appendingPathComponent("known-hosts-v1.json")
         let store = try HostTrustStore(fileURL: url)
         let endpoint = HostEndpoint(host: "protected.example", port: 22)
@@ -290,9 +284,8 @@ final class IdentityTests: XCTestCase {
     func testGeneratedPrivateExportIsAcceptedBySystemOpenSSH() async throws {
         let store = IdentityStore(secretStore: FixtureIdentitySecrets())
         let identity = try await store.generate(name: "OpenSSH interoperability")
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = temporaryURL()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("key")
         let bytes = try await store.exportOpenSSH(identity)
         try bytes.write(to: file)
@@ -433,10 +426,9 @@ final class IdentityTests: XCTestCase {
 
     private func withGeneratedKey(passphrase: String, type: String = "ed25519", options: [String] = [],
                                   body: (String, String, String) async throws -> Void) async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = temporaryURL()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: folder) }
         let key = folder.appendingPathComponent("id_ed25519")
         _ = try runSSHKeygen(["-q", "-t", type, "-N", passphrase, "-C", "", "-f", key.path] + options)
         let text = try String(contentsOf: key, encoding: .utf8)
@@ -648,8 +640,7 @@ final class BiometricUnlockTests: XCTestCase {
 
     #if os(iOS)
     @MainActor func testDismissingTheSheetWhileTurningOnFaceIDDoesNotReconnect() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let biometrics = FakeBiometricStore(), identities = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: biometrics)
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), identities: identities)
         let identity = try await encryptedIdentity(identities)

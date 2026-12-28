@@ -2,12 +2,12 @@ import XCTest
 @testable import RemoteFilesCore
 
 final class ReadingPositionStoreTests: XCTestCase {
-    private func location() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("positions.json") }
+    private func location() -> URL { temporaryURL().appendingPathComponent("positions.json") }
     private func position(_ text: String, y: Double = 700) -> SavedReadingPosition {
         .init(revision: SavedReadingPosition.revision(for: text), rendered: .init(x: 8, y: y), source: .init(x: 22, y: 320))
     }
     func testRecreationRestoresIndependentModesOnlyForExactContent() async throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         let id = UUID(), original = position("Report\r\n東京")
         let store = ReadingPositionStore(fileURL: url)
         try await store.save(original, connectionID: id, path: "/Reports/report.md")
@@ -36,7 +36,7 @@ final class ReadingPositionStoreTests: XCTestCase {
         XCTAssertNil(otherServer)
     }
     func testPathKeysPreserveExactUnicodeBytesAndCase() async throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         let store = ReadingPositionStore(fileURL: url), id = UUID()
         let composed = "/caf\u{e9}.md", decomposed = "/cafe\u{301}.md"
         try await store.save(position("same", y: 100), connectionID: id, path: composed)
@@ -47,7 +47,7 @@ final class ReadingPositionStoreTests: XCTestCase {
         XCTAssertEqual(first?.rendered.y, 100); XCTAssertEqual(second?.rendered.y, 200); XCTAssertNil(uppercase)
     }
     func testAnchorsRoundTripAndLegacyCoordinatesRemainReadable() async throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         let id = UUID(), store = ReadingPositionStore(fileURL: url)
         var value = position("report", y: 300)
         value.renderedAnchor = .init(kind: "prose", ordinal: 2, character: 230, viewportY: 40)
@@ -68,7 +68,7 @@ final class ReadingPositionStoreTests: XCTestCase {
 
     func testAPlaceInALongDocumentRoundTrips() async throws {
         // The store keeps only the kinds of anchor it knows; one it didn't know lost the whole place.
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         let id = UUID(), store = ReadingPositionStore(fileURL: url)
         var value = position("long", y: 300_000)
         value.renderedAnchor = .init(kind: LongDocument.placeKind, ordinal: 311, character: 4_200, fraction: 0.4)
@@ -82,7 +82,7 @@ final class ReadingPositionStoreTests: XCTestCase {
     }
 
     func testHTMLAnchorsRoundTripWithoutDocumentContents() async throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         let id = UUID(), store = ReadingPositionStore(fileURL: url)
         for kind in ["html-text", "html-block"] {
             var value = position("Private HTML document text", y: 900)
@@ -107,7 +107,7 @@ final class ReadingPositionStoreTests: XCTestCase {
     }
 
     func testCapacityEvictsOldestAndUpdatingExistingRecordRetainsIt() async throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         let store = ReadingPositionStore(fileURL: url, capacity: 2), id = UUID(), value = position("report")
         try await store.save(value, connectionID: id, path: "/a")
         try await store.save(value, connectionID: id, path: "/b")
@@ -120,7 +120,7 @@ final class ReadingPositionStoreTests: XCTestCase {
         XCTAssertEqual(a?.rendered.y, 99); XCTAssertNil(b); XCTAssertEqual(c, value)
     }
     func testRemovalPersistsAndRejectsLateReaderSaves() async throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         let store = ReadingPositionStore(fileURL: url), removed = UUID(), retained = UUID(), value = position("report")
         try await store.save(value, connectionID: removed, path: "/a")
         try await store.save(value, connectionID: retained, path: "/a")
@@ -132,7 +132,7 @@ final class ReadingPositionStoreTests: XCTestCase {
         XCTAssertNil(missing); XCTAssertEqual(present, value)
     }
     func testCorruptHistoryAndInvalidCoordinatesDoNotPreventNewValidSaves() async throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("corrupt history".utf8).write(to: url)
         let store = ReadingPositionStore(fileURL: url), id = UUID(), valid = position("report")
@@ -149,7 +149,7 @@ final class ReadingPositionStoreTests: XCTestCase {
     }
 
     func testPDFPageAnchorsRoundTripAndRejectInvalidPagePositions() async throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         let id = UUID(), store = ReadingPositionStore(fileURL: url)
         var value = SavedReadingPosition(revision: SavedReadingPosition.revision(for: "%PDF bytes"))
         value.renderedAnchor = .init(kind: "pdf-page", ordinal: 7, fraction: 0.35)
@@ -166,7 +166,7 @@ final class ReadingPositionStoreTests: XCTestCase {
     }
 
     func testFileRevisionHashesEveryChunkLikeInMemoryContents() throws {
-        let url = location(); defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let url = location()
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Larger than two read chunks, with a change only in the final partial chunk.
         let text = String(repeating: "page text ", count: 260_000) + "end"

@@ -129,9 +129,7 @@ final class FileContentSearchTests: XCTestCase {
         XCTAssertEqual(final.skippedFiles, 3)
         let read = await service.reads.map(\.path)
         XCTAssertEqual(read, [plain], "A file the index can't keep isn't read")
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = SearchIndexStore(directory: directory)
+        let store = SearchIndexStore(directory: temporaryURL())
         try await store.save(snapshot, profile: profile, root: "/r")
         let loaded = try await store.load(profile: profile, root: "/r")
         XCTAssertEqual(loaded?.documents.map(\.entry.path), [plain])

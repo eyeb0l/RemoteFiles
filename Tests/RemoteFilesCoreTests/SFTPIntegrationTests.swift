@@ -194,9 +194,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// holds the close until then, so the download is always refused; the refusal then waits for that close
     /// before the connection decides how to make room.
     func testOneChannelDownloadRefusedAfterBrowsingClosedAsksAgain() async throws {
-        let scripts = FileManager.default.temporaryDirectory.appendingPathComponent("remotefiles-slow-exit-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: scripts) }
+        let scripts = try temporaryFolder()
         let slowExit = scripts.appendingPathComponent("sftp")
         try "#!/bin/sh\n/usr/libexec/sftp-server\nexec </dev/null >/dev/null 2>&1\nsleep 1\n".write(to: slowExit, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowExit.path)
@@ -407,8 +405,7 @@ final class SFTPIntegrationTests: XCTestCase {
         try Data("nested bytes".utf8).write(to: URL(fileURLWithPath: tree + "/Nested/child.txt"))
         try FileManager.default.createSymbolicLink(atPath: tree + "/link", withDestinationPath: fixture.files + "/original.txt")
         let canonical = try await service.listDirectory(profile: profile, path: tree).path
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent("offline-tree-store-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: local) }
+        let local = temporaryURL()
         let store = try OfflineFileStore(directory: local)
         let folder = try await store.pinFolder(profile: profile, path: canonical, service: service)
         XCTAssertEqual(folder.fileIDs.count, 2); XCTAssertEqual(folder.directories.count, 3); XCTAssertEqual(folder.skippedLinks, 1)
@@ -443,9 +440,7 @@ final class SFTPIntegrationTests: XCTestCase {
         let canonical = try await service.listDirectory(profile: profile, path: tree).path
         // Folders listed ahead of the walk use the session's walk channel, which prefetch has normally opened by now.
         _ = try await service.listDirectoryInBackground(profile: profile, path: canonical)
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent("offline-batch-" + UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: local) }
-        let store = try OfflineFileStore(directory: local)
+        let store = try OfflineFileStore(directory: temporaryURL())
         for round in 0..<2 {
             let before = await service.metrics()
             let folder = try await store.pinFolder(profile: profile, path: canonical, service: service)
@@ -494,9 +489,7 @@ final class SFTPIntegrationTests: XCTestCase {
                 // Once listed, perhaps ahead of the walk, before its files start: each file's own checks refuse it.
                 hook.onListed = { path in if path == canonical + "/folder 2" { replace(tree + "/folder 2", with: decoy) } }
             }
-            let local = FileManager.default.temporaryDirectory.appendingPathComponent("offline-replaced-" + UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: local) }
-            let store = try OfflineFileStore(directory: local)
+            let store = try OfflineFileStore(directory: temporaryURL())
             let before = await base.metrics()
             do {
                 _ = try await store.pinFolder(profile: profile, path: canonical, service: HookedOfflineService(base: base, hook: hook))
@@ -519,9 +512,7 @@ final class SFTPIntegrationTests: XCTestCase {
         let (fixture, base, profile) = try await connectedToOpenSSH(name: "Offline interrupted")
         let tree = try Self.offlineTree(in: fixture, folders: 2, files: 10)
         let canonical = try await base.listDirectory(profile: profile, path: tree).path
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent("offline-interrupted-" + UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: local) }
-        let store = try OfflineFileStore(directory: local)
+        let store = try OfflineFileStore(directory: temporaryURL())
         for interrupts in [true, false] {
             let hook = OfflineSaveHook(), saving = SavingTask()
             // Its first report comes after the checks and before any read: that file, at least, is mid-transfer.
@@ -943,8 +934,7 @@ final class SFTPIntegrationTests: XCTestCase {
     func testManagedDownloadStreamsWithProgressAndPreservesRootAndByteBounds() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Managed transfer fixture")
         let managed: any ManagedRemoteFileDownloading = service
-        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: target) }
+        let target = temporaryURL()
         let progress = ProgressRecorder()
         await service.setProgressInterval(.zero)
         let entry = try await managed.downloadManagedFile(profile: profile, path: fixture.files + "/oversized.txt",
@@ -970,8 +960,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     func testResourceStreamUsesSessionAndKeepsToItsRootAndByteCap() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Resource test")
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: temp) }
+        let temp = temporaryURL()
         _ = try await service.listDirectory(profile: profile, path: fixture.files)
         let result = try await service.downloadFile(profile: profile, path: fixture.files + "/report-link.md", allowedRoot: fixture.files, destination: temp, limit: 1024)
         XCTAssertEqual(result.path, fixture.files + "/report.md")
@@ -1004,8 +993,7 @@ final class SFTPIntegrationTests: XCTestCase {
         let profile = try await stores.profile(identity: key)
         try await stores.trustFixtureHost()
         let service = stores.service()
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         addTeardownBlock { await service.disconnect() }
         let resolver = RemoteResourceResolver(service: service, directory: directory)
         let document = RemoteDocumentLocation(profile: profile, path: fixture.files + "/docs/source.md")
@@ -1071,9 +1059,9 @@ final class SFTPIntegrationTests: XCTestCase {
 
         let fm = FileManager.default
         let tree = fixture.files + "/managed-queue-" + UUID().uuidString
-        let local = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let local = temporaryURL()
         try fm.createDirectory(atPath: tree, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(atPath: tree); try? fm.removeItem(at: local) }
+        defer { try? fm.removeItem(atPath: tree) }
         let manager = try DownloadManager(service: service, directory: local)
         var jobs = [(UUID, Data)]()
         for i in 0..<20 {
@@ -1098,8 +1086,8 @@ final class SFTPIntegrationTests: XCTestCase {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Queued window")
         let root = try await service.resolveEntry(profile: profile, path: fixture.files).path
         let path = root + "/window-" + UUID().uuidString, bytes = Data(repeating: 3, count: 8 << 20)
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(atPath: path); try? FileManager.default.removeItem(at: destination) }
+        let destination = temporaryURL()
+        defer { try? FileManager.default.removeItem(atPath: path) }
         try bytes.write(to: URL(fileURLWithPath: path))
         func managed(_ batch: SnapshotTransferBatch?) async throws -> Int {
             _ = try await service.downloadManagedFile(profile: profile, path: path, allowedRoot: root, destination: destination, limit: 1 << 30,
@@ -1136,9 +1124,9 @@ final class SFTPIntegrationTests: XCTestCase {
     func testIndexedManagedDownloadsRejectFileAndRootRedirectsWithinConnection() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Indexed managed redirects")
         let tree = fixture.files + "/managed-index-" + UUID().uuidString
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let local = temporaryURL()
         let fm = FileManager.default
-        defer { try? fm.removeItem(atPath: tree); try? fm.removeItem(at: local) }
+        defer { try? fm.removeItem(atPath: tree) }
         for folder in ["index", "replacement"] {
             try fm.createDirectory(atPath: tree + "/" + folder, withIntermediateDirectories: true)
             try Data(folder.utf8).write(to: URL(fileURLWithPath: tree + "/" + folder + "/report.bin"))
@@ -1196,11 +1184,10 @@ final class SFTPIntegrationTests: XCTestCase {
         let managed = stores.service(), fallback = CoalescingFileService(base: stores.service())
         addTeardownBlock { await managed.disconnect(); await fallback.disconnect() }
         let tree = fixture.files + "/managed-boundaries-" + UUID().uuidString, alias = tree + "-alias"
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let local = temporaryURL()
         let fm = FileManager.default
         defer {
             for path in [alias, tree] { try? fm.removeItem(atPath: path) }
-            try? fm.removeItem(at: local)
         }
         for folder in ["projects", "private"] {
             try fm.createDirectory(atPath: tree + "/" + folder, withIntermediateDirectories: true)
@@ -1243,11 +1230,10 @@ final class SFTPIntegrationTests: XCTestCase {
         let service = CoalescingFileService(base: stores.service())
         addTeardownBlock { await service.disconnect() }
         let tree = fixture.files + "/export-index-" + UUID().uuidString, alias = tree + "-alias"
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let local = temporaryURL()
         let fm = FileManager.default
         defer {
             for path in [alias, tree] { try? fm.removeItem(atPath: path) }
-            try? fm.removeItem(at: local)
         }
         for folder in ["projects", "private"] {
             try fm.createDirectory(atPath: tree + "/" + folder, withIntermediateDirectories: true)
@@ -1288,8 +1274,8 @@ final class SFTPIntegrationTests: XCTestCase {
         var profile = connection
         let fm = FileManager.default
         let start = fixture.files + "/start-" + UUID().uuidString, outside = fixture.files + "/outside-" + UUID().uuidString
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { for path in [start, outside] { try? fm.removeItem(atPath: path) }; try? fm.removeItem(at: local) }
+        let local = temporaryURL()
+        defer { for path in [start, outside] { try? fm.removeItem(atPath: path) } }
         try fm.createDirectory(atPath: start, withIntermediateDirectories: true)
         try fm.createDirectory(atPath: outside + "/nested", withIntermediateDirectories: true)
         try Data("outside bytes".utf8).write(to: URL(fileURLWithPath: outside + "/notes.txt"))
@@ -1369,13 +1355,12 @@ final class SFTPIntegrationTests: XCTestCase {
         addTeardownBlock { await service.disconnect() }
         let root = fixture.files + "/indexed-results", original = root + "-original"
         let outside = fixture.files + "/replacement-results"
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let local = temporaryURL()
         let fm = FileManager.default
         try fm.createDirectory(atPath: root, withIntermediateDirectories: false)
         try fm.createDirectory(atPath: outside, withIntermediateDirectories: false)
         defer {
             for path in [root, original, outside] { try? fm.removeItem(atPath: path) }
-            try? fm.removeItem(at: local)
         }
         let demo = DemoRemoteFileService(delayNanoseconds: 0)
         let originals = ["report.txt": Data("SEARCHABLE INVOICE in the indexed folder".utf8),
@@ -1497,8 +1482,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     func testOriginalStreamingPreservesBytesAndRejectsCanonicalEscape() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Original streaming")
-        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: target) }
+        let target = temporaryURL()
         let expected = Data("é 東京\r\n\ttrailing spaces  \r\n".utf8)
         _ = try await service.downloadFile(profile: profile, path: fixture.files + "/original.txt", allowedRoot: profile.startingDirectory, destination: target, limit: expected.count)
         XCTAssertEqual(try Data(contentsOf: target), expected)
@@ -1512,9 +1496,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     func testOfflinePinUsesCanonicalRootAndReadsSavedBytesAfterDisconnect() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Offline original")
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("offline-sftp-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = try OfflineFileStore(directory: directory)
+        let store = try OfflineFileStore(directory: temporaryURL())
         let original = RemoteEntry(name: "original.txt", path: fixture.files + "/original.txt", kind: .file)
         let pin = try await store.pin(profile: profile, entry: original, allowedRoot: original.selectionRoot, service: service)
         await service.disconnect()
@@ -1563,9 +1545,7 @@ final class SFTPIntegrationTests: XCTestCase {
         try await stores.trustFixtureHost()
         let service = stores.service()
         addTeardownBlock { await service.disconnect() }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let resolver = RemoteResourceResolver(service: service, directory: directory)
+        let resolver = RemoteResourceResolver(service: service, directory: temporaryURL())
         // Resource resolution is independent of decoding, so these needn't be real video. They are
         // named as media because the cache refuses to keep anything else that isn't an image.
         let clip = URL(fileURLWithPath: fixture.files + "/clip.mp4")
@@ -1613,8 +1593,7 @@ final class SFTPIntegrationTests: XCTestCase {
         try await stores.trustFixtureHost()
         let connected = stores.service(), other = stores.service()
         addTeardownBlock { await connected.disconnect(); await other.disconnect() }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let clip = URL(fileURLWithPath: fixture.files + "/host-key-clip.mp4")
         try Data("fixture server bytes".utf8).write(to: clip)
         defer { try? FileManager.default.removeItem(at: clip) }
@@ -1831,8 +1810,7 @@ final class SFTPIntegrationTests: XCTestCase {
         let (fixture, proxy, service, profile) = try await connectedThroughProxy(name: "Stalled managed download")
         await service.setTransferTimings(idle: .seconds(2), closeGrace: .seconds(1))
         let source = try stallFixtureFile(fixture)
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("stalled-" + UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: destination) }
+        let destination = temporaryURL()
         let before = await service.metrics()
         let guardTask = watchdog(proxy)
         let started = ContinuousClock.now
@@ -1865,7 +1843,7 @@ final class SFTPIntegrationTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false)
         try FileManager.default.moveItem(atPath: source, toPath: folder + "/large.bin")
         addTeardownBlock { try? FileManager.default.removeItem(atPath: folder) }
-        let store = try OfflineFileStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent("stalled-save-" + UUID().uuidString))
+        let store = try OfflineFileStore(directory: temporaryURL())
         addTeardownBlock { await store.cancelAndDrain() }
         let stalled = LockedTestFlag()
         let guardTask = watchdog(proxy)
@@ -1899,8 +1877,7 @@ final class SFTPIntegrationTests: XCTestCase {
         await service.setTransferTimings(idle: .seconds(2), closeGrace: .seconds(1))
         let source = try stallFixtureFile(fixture)
         let original = try Data(contentsOf: URL(fileURLWithPath: source))
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("resumed-" + UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: destination) }
+        let destination = temporaryURL()
         let starts = ResumeStartRecorder()
         let record: ManagedDownloadStartHandler = { await starts.record(version: $0, offset: $1) }
         func download(resuming version: RemoteFileVersion?, progress: @escaping DownloadProgressHandler = { _ in }) async throws {
@@ -1970,8 +1947,7 @@ final class SFTPIntegrationTests: XCTestCase {
         await service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(1))
         let source = try stallFixtureFile(fixture)
         let root = try await service.listDirectory(profile: profile, path: fixture.files).path
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("cancelled-" + UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: destination) }
+        let destination = temporaryURL()
         let transfer = Task {
             try await service.downloadSnapshotFile(profile: profile, path: root + "/" + RemotePath.name(of: source),
                 canonicalRoot: root, destination: destination, limit: 16_777_216, progress: stallAfterFirstBytes(proxy))
@@ -2000,8 +1976,7 @@ final class SFTPIntegrationTests: XCTestCase {
         let (fixture, _, service, profile) = try await connectedThroughProxy(name: "Cancelled answered transfer")
         await service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(2))
         let source = try stallFixtureFile(fixture)
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent("answered-" + UUID().uuidString)
-        addTeardownBlock { try? FileManager.default.removeItem(at: destination) }
+        let destination = temporaryURL()
         let before = await service.metrics()
         let started = LockedFlag()
         let transfer = Task {

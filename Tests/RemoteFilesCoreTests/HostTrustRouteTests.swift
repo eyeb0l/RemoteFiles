@@ -16,9 +16,7 @@ final class HostTrustRouteTests: XCTestCase {
     }
 
     private func trustFile() -> URL {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("trust-routes-\(UUID().uuidString)")
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        return folder.appendingPathComponent("trusted-hosts.json")
+        return temporaryURL().appendingPathComponent("trusted-hosts.json")
     }
 
     private func connection(_ name: String, host: String = "10.0.0.5", through jump: HostEndpoint? = nil) -> ConnectionProfile {

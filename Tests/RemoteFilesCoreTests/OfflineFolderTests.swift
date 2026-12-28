@@ -362,12 +362,11 @@ final class OfflineFolderTests: XCTestCase {
 
     private let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/root")
     private let path = "/root/Docs"
-    private func directory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("offline-folder-" + UUID().uuidString) }
     private func setup(fileLimit: Int = 128 * 1_024 * 1_024, storageLimit: Int = 512 * 1_024 * 1_024,
                        countLimit: Int = 100) throws -> (URL, OfflineFileStore, FolderFixture) {
-        let dir = directory(), service = FolderFixture()
+        let dir = temporaryURL(), service = FolderFixture()
         let store = try OfflineFileStore(directory: dir, fileLimit: fileLimit, storageLimit: storageLimit, countLimit: countLimit)
-        addTeardownBlock { await service.release(); await store.cancelAndDrain(); try? FileManager.default.removeItem(at: dir) }
+        addTeardownBlock { await service.release(); await store.cancelAndDrain() }
         return (dir, store, service)
     }
     func testTheServersRootIsSavedUnderANameOfItsOwn() async throws {

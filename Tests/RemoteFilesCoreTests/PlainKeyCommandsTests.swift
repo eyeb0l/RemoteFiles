@@ -11,9 +11,7 @@ import RemoteFilesCore
     private let focusTimeout: TimeInterval = 30
 
     func testRetainedBackCommandsCanRepeatAtDepthOne() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory)
+        let model = try AppModel(directory: temporaryURL())
         model.routes = [.folder(UUID(), "/")]
         let back = try XCTUnwrap(AppNavigation.stackBack(model))
         back(); back()
@@ -68,9 +66,7 @@ import RemoteFilesCore
     // XCTest types Escape as text. Exercise UIKit's installed command and the real app delegate
     // in each SwiftUI presentation, including the states in which Escape must pass through.
     func testEscapeCancelsQuickOpenAndLeavesEditorFullScreenOnlyWhenInFront() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory)
+        let model = try AppModel(directory: temporaryURL())
         let root = UIViewController(), window = try TestWindow.show(root)
         defer { window.close() }
         let delegate = RemoteFilesAppDelegate()

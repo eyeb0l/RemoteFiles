@@ -89,9 +89,7 @@ private struct BottomBarFixture: View {
             ("rich.md", "Inline math: $x^2$.\n\n" + lines.joined(separator: "\n\n"), { ($0 as? WKWebView)?.scrollView }),
         ]
         for document in documents {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let model = try AppModel(directory: directory, fileService: FixedFileService(text: document.text))
+            let model = try AppModel(directory: temporaryURL(), fileService: FixedFileService(text: document.text))
             let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "fixture", identityID: UUID(), startingDirectory: "/")
             model.metadata.connections = [profile]
             let entry = RemoteEntry(name: document.name, path: "/" + document.name, kind: .file)

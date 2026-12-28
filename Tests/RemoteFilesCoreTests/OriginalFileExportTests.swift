@@ -4,9 +4,6 @@ import XCTest
 
 final class OriginalFileExportTests: XCTestCase {
     private let profile = ConnectionProfile(name: "Export fixture", host: "fixture.invalid", username: "reader", identityID: UUID())
-    private func directory() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("original-export-tests-" + UUID().uuidString, isDirectory: true)
-    }
     private func entry(_ name: String = "Notes — 東京.txt", kind: RemoteEntry.Kind = .file,
                        size: UInt64? = nil) -> RemoteEntry {
         .init(name: name, path: "/fixture/" + name, kind: kind, size: size)
@@ -48,8 +45,7 @@ final class OriginalFileExportTests: XCTestCase {
         let profile = ConnectionProfile(name: "Demo", host: "demo.invalid", username: "demo", identityID: UUID(), startingDirectory: "/Projects")
         let listing = try await demo.listDirectory(profile: profile, path: "/Projects/Thousand files")
         let report = try XCTUnwrap(listing.entries.first)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let exporter = RemoteOriginalExporter(service: demo, directory: directory.appendingPathComponent("exports"))
         let prepared = try await exporter.prepare(profile: profile, entry: report.selectedForTransfer, allowedRoot: report.selectionRoot)
         XCTAssertEqual(prepared.filename, report.name)
@@ -65,7 +61,7 @@ final class OriginalFileExportTests: XCTestCase {
             ("Archive.zip", Data([0, 255, 13, 10, 0, 128, 1, 254]))
         ]
         for (name, bytes) in cases {
-            let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+            let dir = temporaryURL()
             let service = OriginalExportTransportMock(bytes: bytes, canonicalName: "different-name.bin")
             let exporter = RemoteOriginalExporter(service: service, directory: dir)
             let selected = entry(name, kind: .symlink)
@@ -85,7 +81,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testCanonicalReaderEntryRetainsTappedAliasFilenameForExport() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let bytes = Data("original alias bytes\r\n".utf8)
         let exporter = RemoteOriginalExporter(service: OriginalExportTransportMock(bytes: bytes), directory: dir)
         let canonical = RemoteEntry(name: "canonical.txt", path: "/fixture/canonical.txt", kind: .file,
@@ -98,7 +94,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testEmptyFileWithoutSizeMetadataIsExported() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data())
         let exporter = RemoteOriginalExporter(service: service, directory: dir, fileLimit: 8)
         let result = try await exporter.prepare(profile: profile, entry: entry("Empty.bin"), allowedRoot: "/fixture")
@@ -108,7 +104,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testOversizedAdvertisedMetadataStartsNoDownload() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data([1]))
         let exporter = RemoteOriginalExporter(service: service, directory: dir, fileLimit: 8)
         do {
@@ -122,7 +118,7 @@ final class OriginalFileExportTests: XCTestCase {
 
     func testReceiveGrowthFailureAndOversizedFinalResultAreCleaned() async throws {
         for enforceLimit in [true, false] {
-            let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+            let dir = temporaryURL()
             let service = OriginalExportTransportMock(bytes: Data(repeating: 0x41, count: 9), enforceLimit: enforceLimit)
             let exporter = RemoteOriginalExporter(service: service, directory: dir, fileLimit: 8)
             do {
@@ -136,7 +132,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testNonRegularEntriesAndEscapingSymlinkCannotBeExported() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data([1]), resultKind: .directory)
         let exporter = RemoteOriginalExporter(service: service, directory: dir)
         for kind in [RemoteEntry.Kind.directory, .other] {
@@ -167,7 +163,7 @@ final class OriginalFileExportTests: XCTestCase {
     /// A file prepared for Save Original and never handed over, such as after a crash, was
     /// removed only by the next export. It is also removed at launch.
     func testAbandonedExportsOfAPreviousProcessAreRemovedAndThisProcessesAreKept() throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let fm = FileManager.default
         let abandoned = ["export-" + UUID().uuidString, "export-" + UUID().uuidString + "-" + UUID().uuidString]
         let id = UUID().uuidString
@@ -183,7 +179,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testUnsafeLocalFilenamesDoNotStartTransfers() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data([1]))
         let exporter = RemoteOriginalExporter(service: service, directory: dir)
         for name in ["", ".", "..", "../secret", "folder/file", "folder\\file", "A\0B", "A\nB", "invoice\u{202E}fdp.html"] {
@@ -196,7 +192,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testCancellationRejectsLatePublicationAndPreventsOverlappingTransfers() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data("original".utf8), holdFirstTransfer: true)
         let exporter = RemoteOriginalExporter(service: service, directory: dir)
         let selected = entry()
@@ -219,7 +215,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testDisconnectCancellationAndReleaseOnlyDeleteTheOwnedOutput() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data([1]))
         let exporter = RemoteOriginalExporter(service: service, directory: dir)
         let first = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture")
@@ -233,7 +229,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testCancelAndDrainWaitsForTheActiveTransportBeforeReuse() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data([1]), holdFirstTransfer: true)
         let exporter = RemoteOriginalExporter(service: service, directory: dir)
         let selected = entry()
@@ -252,7 +248,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testExpiryAndAbandonedCleanupBoundTemporaryLifetime() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let abandoned = dir.appendingPathComponent("export-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: true)
         try Data([1]).write(to: abandoned.appendingPathComponent("old.bin"))
@@ -273,7 +269,7 @@ final class OriginalFileExportTests: XCTestCase {
     /// Each window has an exporter, and each makes a new one after a return from the background. They share
     /// one directory, so the first export of one must leave alone what another is writing or has ready.
     func testAnotherExportersFirstUseKeepsThisProcesssFilesAndClearsEarlierOnes() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let earlierProcess = dir.appendingPathComponent("export-" + UUID().uuidString + "-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: earlierProcess, withIntermediateDirectories: true)
         try Data([1]).write(to: earlierProcess.appendingPathComponent("old.bin"))
@@ -303,7 +299,7 @@ final class OriginalFileExportTests: XCTestCase {
     }
 
     func testTimeoutCancelsPromptlyAndCleansLateResult() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data([1]), holdFirstTransfer: true)
         let exporter = RemoteOriginalExporter(service: service, directory: dir, timeoutSeconds: 0.05)
         do { _ = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture"); XCTFail() }
@@ -317,7 +313,7 @@ final class OriginalFileExportTests: XCTestCase {
 
     /// A folder save's file may take longer than the timeout in all while bytes keep arriving.
     func testIdleTimeoutLetsASlowButSteadyTransferFinish() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = SteppedTransportMock(steps: 15, interval: .milliseconds(200), stallAfter: nil)
         let exporter = RemoteOriginalExporter(service: service, directory: dir, timeoutSeconds: 2, idleTimeout: true)
         let started = ContinuousClock.now
@@ -330,7 +326,7 @@ final class OriginalFileExportTests: XCTestCase {
     /// The SFTP transport ends an ordinary download after three minutes in all, whatever this exporter allows, so
     /// one timed by idleness has to be asked for as a managed download. One with a fixed limit is not.
     func testIdleTimeoutAsksTheTransportForADownloadWithoutAFixedLimit() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let indexed = RemoteEntry(name: "a.txt", path: "/fixture/a.txt", kind: .file, canonicalRoot: "/fixture")
         for (idle, entry, expected) in [(true, entry(), "managed"), (true, indexed, "managed snapshot"),
                                         (false, entry(), "ordinary"), (false, indexed, "ordinary snapshot")] {
@@ -350,7 +346,7 @@ final class OriginalFileExportTests: XCTestCase {
 
     /// Bytes stop arriving: the transfer ends one idle interval after the last, even if the transport never does.
     func testIdleTimeoutEndsAStalledTransfer() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = SteppedTransportMock(steps: 15, interval: .milliseconds(200), stallAfter: 3)
         let exporter = RemoteOriginalExporter(service: service, directory: dir, timeoutSeconds: 2, idleTimeout: true)
         do { _ = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture"); XCTFail("A stalled transfer finished") }
@@ -364,7 +360,7 @@ final class OriginalFileExportTests: XCTestCase {
 
     /// The wait doesn't suspend the deadline for good: a transfer that stalls after it still ends.
     func testIdleTimeoutEndsATransferThatStallsAfterWaitingForAChannel() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let service = SteppedTransportMock(steps: 5, interval: .milliseconds(200), stallAfter: 0, queued: .seconds(3))
         let exporter = RemoteOriginalExporter(service: service, directory: dir, timeoutSeconds: 2, idleTimeout: true)
         do { _ = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture"); XCTFail("A stalled transfer finished") }

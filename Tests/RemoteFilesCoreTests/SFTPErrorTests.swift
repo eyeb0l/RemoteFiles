@@ -90,7 +90,7 @@ final class SFTPErrorTests: XCTestCase {
     }
 
     func testMissingSavedIdentityNeverPermitsCachedPlayback() async throws {
-        let library = try MetadataStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let library = try MetadataStore(fileURL: temporaryURL())
         do {
             _ = try await library.identity(id: profile.identityID)
             XCTFail("A deleted identity cannot be used")

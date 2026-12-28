@@ -5,19 +5,16 @@ import XCTest
 final class TransferManagerTests: XCTestCase {
     private let profile = ConnectionProfile(name: "Destination", host: "destination.invalid", username: "writer", identityID: UUID(), startingDirectory: "/srv")
     private let other = ConnectionProfile(name: "Source", host: "source.invalid", username: "reader", identityID: UUID(), startingDirectory: "/data")
-    private func directory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("transfer-tests-" + UUID().uuidString) }
     /// A file the queue may take, as a picker's copy is.
     private func file(_ name: String, _ bytes: Data = Data("contents".utf8)) throws -> URL {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("transfer-sources-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let folder = try temporaryFolder()
         let url = folder.appendingPathComponent(name)
         try bytes.write(to: url)
         return url
     }
 
     func testCopyFallbackStagesOffMainAndHonoursInterruptionsDuringTheCopy() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture()
         let manager = try TransferManager(directory: directory)
         manager.renameUpload = { _, _ in false } // EXDEV, even on a single-volume simulator.
@@ -51,7 +48,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testInterruptSynchronouslySupersedesBackgroundProgressSave() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["large.bin"], confirmsBeforeHolding: true)
         let manager = try TransferManager(directory: directory)
         manager.progressSaveInterval = .zero
@@ -86,7 +83,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testPauseKeepsRemotePartialAndResumeWaitsForForeground() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["a"], confirmsBeforeHolding: true)
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: file("a", Data(repeating: 9, count: 2000)), named: "a", to: profile, directory: "/srv", service: service)
@@ -116,7 +113,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testRemovingAPausedUploadWhileItDrainsCleansUpExactlyOnce() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["a"], confirmsBeforeHolding: true)
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: file("a"), named: "a", to: profile, directory: "/srv", service: service)
@@ -132,7 +129,7 @@ final class TransferManagerTests: XCTestCase {
 
     func testDisconnectCancelsAnActiveCleanupAndDiscardsQueuedCleanups() async throws {
         for scoped in [true, false] {
-            let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+            let directory = temporaryURL()
             let service = UploadFixture(held: ["a", "b"], confirmsBeforeHolding: true)
             await service.holdCleanups()
             let manager = try TransferManager(directory: directory)
@@ -154,7 +151,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testAnUploadTakesItsFileSendsItAndKeepsNothingOnceItIsThere() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture()
         let manager = try TransferManager(directory: directory)
         let bytes = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
@@ -185,7 +182,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testABatchSharesItsConnectionsUntilTheQueueIsEmpty() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["c.txt"])
         let manager = try TransferManager(directory: directory)
         for name in ["a.txt", "b.txt", "c.txt"] {
@@ -205,7 +202,7 @@ final class TransferManagerTests: XCTestCase {
     /// The queue closes its connections when it has nothing left for them. A transfer queued at that moment
     /// must not start on a connection that is being closed under it.
     func testATransferQueuedWhileItsConnectionsCloseWaitsForThemToClose() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(holdsClose: true)
         let manager = try TransferManager(directory: directory)
         try await manager.enqueueUpload(consuming: try file("first.txt"), named: "first.txt", to: profile, directory: "/srv", service: service)
@@ -222,7 +219,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testAnInterruptedTransferKeepsWhatWasSentAndRetryContinuesFromThatVersion() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(failures: ["video.mov": [RemoteFileError.connectionEnded]])
         let manager = try TransferManager(directory: directory)
         var failures: [String] = []
@@ -253,7 +250,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testATakenNameKeepsTheBytesOnTheServerUntilItIsAnswered() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(failures: ["notes.txt": [RemoteUploadError.destinationExists("notes.txt")]], published: ["notes.txt": "notes 2.txt"])
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: try file("notes.txt"), named: "notes.txt", to: profile, directory: "/srv", service: service)
@@ -280,7 +277,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testCancellingAndRefusalsRemoveThePartialCopyFromTheServer() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["held.bin"], failures: ["denied.bin": [RemoteFileError.permissionDenied]])
         let manager = try TransferManager(directory: directory)
         let held = try await manager.enqueueUpload(consuming: try file("held.bin"), named: "held.bin", to: profile, directory: "/srv", service: service)
@@ -311,7 +308,7 @@ final class TransferManagerTests: XCTestCase {
     /// Clear Finished takes a cancelled transfer out of the list. One cancelled a moment ago still has the
     /// worker's slot, and it is the worker that asks the server to drop the partial copy.
     func testClearingFinishedTransfersLeavesOneStillStoppingToRemoveItsPartialCopy() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["held.bin"])
         let manager = try TransferManager(directory: directory)
         let held = try await manager.enqueueUpload(consuming: try file("held.bin"), named: "held.bin", to: profile, directory: "/srv", service: service)
@@ -341,7 +338,7 @@ final class TransferManagerTests: XCTestCase {
     /// A full list gives up its oldest finished transfer for a new one. One cancelled a moment ago still has
     /// the worker's slot, and giving it up would leave its partial copy on the server with nothing to remove it.
     func testAFullListKeepsATransferThatIsStillStopping() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["held.bin"])
         let manager = try TransferManager(directory: directory)
         let held = try await manager.enqueueUpload(consuming: try file("held.bin"), named: "held.bin", to: profile, directory: "/srv", service: service)
@@ -366,7 +363,7 @@ final class TransferManagerTests: XCTestCase {
     /// A folder's list may be some time old when a file is copied from it. What is sent is the file as it is
     /// when the copy starts, and the progress and the time asked of iOS are measured by that.
     func testACopyWhoseSourceHasGrownSinceItWasListedIsMeasuredByWhatIsSent() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let bytes = Data((0..<70_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
         let service = UploadFixture(held: ["grown.log"], remoteFiles: ["/data/grown.log": bytes])
         let manager = try TransferManager(directory: directory)
@@ -382,7 +379,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testACopyReadsFromItsSourceConnectionAndIsBoundedByTheFolderItWasChosenFrom() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let bytes = Data((0..<70_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
         let service = UploadFixture(remoteFiles: ["/data/exports/dump.sql": bytes])
         let manager = try TransferManager(directory: directory)
@@ -416,7 +413,7 @@ final class TransferManagerTests: XCTestCase {
     /// returns the list, in memory and as saved, must already say what happened. Only the connection closing
     /// is left to wait for.
     func testAnInterruptionIsInTheSavedListBeforeItsConnectionHasClosed() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["held.bin"])
         let manager = try TransferManager(directory: directory)
         _ = try await manager.enqueueUpload(consuming: try file("held.bin"), named: "held.bin", to: profile, directory: "/srv", service: service)
@@ -436,7 +433,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testInterruptingOneConnectionsTransfersLeavesOthersRunning() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let third = ConnectionProfile(name: "Third", host: "third.invalid", username: "writer", identityID: UUID(), startingDirectory: "/srv")
         let service = UploadFixture(held: ["held.bin", "third-held.bin"], remoteFiles: ["/data/copy.bin": Data([1, 2, 3])])
         let manager = try TransferManager(directory: directory)
@@ -472,7 +469,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testDisconnectStopsEverythingAndNothingStartsInTheBackground() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["held.bin"])
         let manager = try TransferManager(directory: directory)
         let scene = UUID()
@@ -498,7 +495,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testRelaunchInterruptsPendingTransfersAndFailsAnUploadWhoseStagedFileIsGone() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["first.bin"])
         let manager = try TransferManager(directory: directory)
         let first = try await manager.enqueueUpload(consuming: try file("first.bin"), named: "first.bin", to: profile, directory: "/srv", service: service)
@@ -527,7 +524,7 @@ final class TransferManagerTests: XCTestCase {
     /// The partial copy is on the server, so what the list shows after the app was closed mid-transfer is what
     /// it had saved: progress is saved while a transfer runs, not only when it stops.
     func testATransferTheAppWasClosedOnStillShowsWhatWasSent() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["large.bin"], confirmsBeforeHolding: true)
         let manager = try TransferManager(directory: directory)
         manager.progressSaveInterval = .zero
@@ -551,7 +548,7 @@ final class TransferManagerTests: XCTestCase {
     /// The saved list can't be written while the device is locked. What a transfer did then is kept in memory
     /// and written when the app is back, so closing the app afterwards doesn't forget it.
     func testAListThatCouldNotBeSavedIsSavedWhenTheAppReturns() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["report.txt"])
         let manager = try TransferManager(directory: directory)
         manager.setForeground(true)
@@ -593,7 +590,7 @@ final class TransferManagerTests: XCTestCase {
     /// iPhone that left the copy listed as interrupted part-way though the server held all of it, and Retry
     /// would have sent it again. What couldn't be saved to the list is written beside it and read at the next launch.
     func testATransferThatFinishedWhileTheListCouldNotBeSavedIsListedAsFinishedAtTheNextLaunch() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["report.txt"], confirmsBeforeHolding: true)
         let manager = try TransferManager(directory: directory)
         manager.progressSaveInterval = .zero
@@ -630,7 +627,7 @@ final class TransferManagerTests: XCTestCase {
     /// from the files' dates, so an older one is never opened, to sweep the staged file of an upload queued
     /// since and then be saved over the newer.
     func testOfTheListAndTheCopyBesideItTheLaterSaveIsOpenedWhateverTheirDatesSay() async throws {
-        let template = directory(); defer { try? FileManager.default.removeItem(at: template) }
+        let template = temporaryURL()
         let service = UploadFixture(held: ["first.txt", "second.txt"])
         let manager = try TransferManager(directory: template)
         _ = try await manager.enqueueUpload(consuming: try file("first.txt"), named: "first.txt", to: profile, directory: "/srv", service: service)
@@ -643,10 +640,9 @@ final class TransferManagerTests: XCTestCase {
         let now = Date(), before = now.addingTimeInterval(-3_600)
         func opened(list: TransferManager.SavedList, copy: TransferManager.SavedList, listDated: Date, copyDated: Date,
                     copyReadable: Bool = true) throws -> (directory: URL, manager: Result<TransferManager, Error>) {
-            let fresh = directory()
+            let fresh = temporaryURL()
             addTeardownBlock {
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fresh.appendingPathComponent(TransferManager.unsavedListName).path)
-                try? FileManager.default.removeItem(at: fresh)
             }
             try FileManager.default.copyItem(at: template, to: fresh)
             for (name, saved, date) in [(TransferManager.listName, list, listDated), (TransferManager.unsavedListName, copy, copyDated)] {
@@ -683,11 +679,10 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertTrue(staged(in: folder))
         XCTAssertEqual(try XCTUnwrap(TransferManager.readList(folder.appendingPathComponent(TransferManager.listName))).revision, earlier.revision)
         // Nor is a file that can't even be looked at taken for one that isn't there.
-        let closed = directory()
+        let closed = temporaryURL()
         try FileManager.default.createDirectory(at: closed, withIntermediateDirectories: false)
         addTeardownBlock {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: closed.path)
-            try? FileManager.default.removeItem(at: closed)
         }
         try JSONEncoder().encode(later).write(to: closed.appendingPathComponent(TransferManager.unsavedListName))
         XCTAssertNil(try TransferManager.readList(closed.appendingPathComponent(TransferManager.listName)))
@@ -696,7 +691,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testOnlyOrdinaryNamesAndRegularFilesAreQueuedAndFinishedTransfersCanBeCleared() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture()
         let manager = try TransferManager(directory: directory)
         let source = try file("fine.txt")
@@ -737,7 +732,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testRemovingAPausedUploadAfterDisconnectStillDeletesItsServerPartial() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["paused.bin"])
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: try file("paused.bin"), named: "paused.bin", to: profile, directory: "/srv", service: service)
@@ -752,7 +747,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testPausingJustAsUploadPublishesRecordsCompletionInsteadOfLeavingStalePause() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let manager = try TransferManager(directory: directory)
         let published = PublishRaceFixture()
         var completed = false
@@ -769,7 +764,7 @@ final class TransferManagerTests: XCTestCase {
     }
 
     func testCancelActiveFollowedByDisconnectDropsItsCleanupInsteadOfReconnecting() async throws {
-        let directory = directory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = UploadFixture(held: ["active.bin"])
         let manager = try TransferManager(directory: directory)
         let id = try await manager.enqueueUpload(consuming: try file("active.bin"), named: "active.bin", to: profile, directory: "/srv", service: service)

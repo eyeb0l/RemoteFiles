@@ -70,17 +70,15 @@ final class LatencyBenchmarkTests: XCTestCase {
         try await measure("reopen unchanged 173 KB report") {
             _ = try await warm.readFileIfChanged(profile: profile, path: files + "/large-report.md", allowedRoot: nil, limit: 2_097_152, since: version)
         }
-        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: temp) }
+        let temp = temporaryURL()
         try await measure("download 3 MiB file") {
             _ = try await warm.downloadFile(profile: profile, path: files + "/oversized.txt", allowedRoot: files, destination: temp, limit: 4 * 1024 * 1024)
         }
         // Uploads: each goes to a new name in a folder of this run's own, under its partial name first.
         let uploads = files + "/benchmark-uploads-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: uploads, withIntermediateDirectories: false)
-        let sources = FileManager.default.temporaryDirectory.appendingPathComponent("benchmark-sources-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: uploads); try? FileManager.default.removeItem(at: sources) }
+        let sources = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(atPath: uploads) }
         let small = sources.appendingPathComponent("small"), large = sources.appendingPathComponent("large")
         try Data(repeating: 0x41, count: 50).write(to: small)
         try Data((0..<3 * 1024 * 1024).map { UInt8(truncatingIfNeeded: $0 &* 31) }).write(to: large)

@@ -20,15 +20,8 @@ final class StateAndPersistenceTests: XCTestCase {
         .init(id: id, name: "Fixture Mac", host: "fixture.invalid", username: "fixture", identityID: UUID(), startingDirectory: "/Approved fixtures")
     }
 
-    private func temporaryDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("RemoteFiles-tests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }
-
     func testMetadataConnectionsFavouritesAndRecentsSurviveRelaunchWithoutSecrets() async throws {
-        let directory = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let url = directory.appendingPathComponent("nested/library-v1.json")
         let store = try MetadataStore(fileURL: url)
         let connection = profile()
@@ -58,8 +51,7 @@ final class StateAndPersistenceTests: XCTestCase {
     }
 
     func testCorruptAndFutureMetadataFailClosedWithoutOverwritingExistingBytes() throws {
-        let directory = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let url = directory.appendingPathComponent("library-v1.json")
         let corrupt = Data("{\"connections\": incomplete".utf8)
         try corrupt.write(to: url)
@@ -77,8 +69,7 @@ final class StateAndPersistenceTests: XCTestCase {
     /// Each window keeps a copy of the library. A change is made to what is saved now, so it can't
     /// undo what another window saved after that copy was taken.
     func testLibraryChangesApplyToWhatIsSavedAndReachEveryObserver() async throws {
-        let directory = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let url = directory.appendingPathComponent("library-v1.json")
         let store = try MetadataStore.shared(fileURL: url)
         let sameFile = try MetadataStore.shared(fileURL: directory.appendingPathComponent("nested/../library-v1.json"))
@@ -148,8 +139,7 @@ final class StateAndPersistenceTests: XCTestCase {
     }
 
     func testASharedStoreIsReadAgainOnceNothingHoldsIt() async throws {
-        let directory = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let url = directory.appendingPathComponent("library-v1.json")
         var store: MetadataStore? = try MetadataStore.shared(fileURL: url)
         let saved = profile()
@@ -168,8 +158,7 @@ final class StateAndPersistenceTests: XCTestCase {
     }
 
     func testFailedMetadataWriteDoesNotPublishAnUnsavedSnapshot() async throws {
-        let directory = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let blocked = directory.appendingPathComponent("not-a-directory")
         try Data("blocking file".utf8).write(to: blocked)
         let store = try MetadataStore(fileURL: blocked.appendingPathComponent("library.json"))

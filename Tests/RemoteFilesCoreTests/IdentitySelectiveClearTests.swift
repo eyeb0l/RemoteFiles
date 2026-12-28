@@ -44,8 +44,7 @@ private final class GatedBiometrics: BiometricKeyStore, @unchecked Sendable {
 /// A connection change closes the connection but not the session: keys other connections use stay unlocked.
 final class IdentitySelectiveClearTests: XCTestCase {
     func testSharedIdentityStoreIsScopedToItsLibraryAndHeldWeakly() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         weak var observed: IdentityStore?
         do {
             let store = IdentityStore.shared(directory: directory)

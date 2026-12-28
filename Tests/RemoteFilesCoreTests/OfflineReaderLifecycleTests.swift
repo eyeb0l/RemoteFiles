@@ -55,8 +55,7 @@ private struct OfflineReaderFixture: View {
 
 @MainActor final class OfflineReaderLifecycleTests: XCTestCase {
     func testLinkedReadersReleaseCoveredLeasesAndReverifyOnBackAndForeground() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let store = try OfflineFileStore(directory: directory)
         let profile = ConnectionProfile(name: "Offline fixture", host: "fixture.invalid", username: "reader",
                                         identityID: UUID(), startingDirectory: "/docs")

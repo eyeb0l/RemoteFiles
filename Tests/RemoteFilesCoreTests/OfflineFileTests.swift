@@ -32,7 +32,7 @@ final class OfflineFileTests: XCTestCase {
     /// An update whose bytes stop arriving fails after one idle interval, not after three minutes in all,
     /// and the copy saved before it stays.
     func testAnUpdateThatStopsReceivingBytesFailsAfterTheIdleInterval() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let idle = OfflineFileStore.fileIdleSeconds
         OfflineFileStore.fileIdleSeconds = 1
         defer { OfflineFileStore.fileIdleSeconds = idle }
@@ -55,8 +55,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testAKeyInASavedCopyIsHiddenWhileItsOriginalBytesStay() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir)
+        let store = try OfflineFileStore(directory: temporaryURL())
         let key = SyntheticKey.pem(), fragments = SyntheticKey.fragments(of: key)
         for (name, text, keyOnly) in [("id_rsa", key, true), (".server.key", key, true), ("server.pem.txt", key, true),
                                       ("notes.txt", "first\n" + key + "\nneedle\n", false)] {
@@ -76,7 +75,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testDocumentLinksUseOnlyStandaloneCopiesFromTheSameSavedRouteAfterRelaunch() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let store = try OfflineFileStore(directory: dir), service = OfflineTransport()
         let source = try await save(store, service, "guide.md")
         var other = profile; other.host = "other.invalid"
@@ -101,8 +100,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testDocumentLinksRejectUnsafeReferencesAndStaleOrRemovedSources() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir), service = OfflineTransport()
+        let store = try OfflineFileStore(directory: temporaryURL()), service = OfflineTransport()
         let source = try await save(store, service, "guide.md")
         for reference in ["file:///root/guide.md", "/root/guide.md", "//server/guide.md", "guide%00.md",
                           "../../guide.md", "guide.md?download=1", "Archive.zip", "missing.md"] {
@@ -118,7 +116,6 @@ final class OfflineFileTests: XCTestCase {
     }
 
     private let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/root")
-    private func directory() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("offline-tests-" + UUID().uuidString) }
     private func entry(_ name: String = "Notes — 東京.txt", size: UInt64? = nil) -> RemoteEntry {
         .init(name: name, path: "/root/" + name, kind: .file, size: size)
     }
@@ -127,7 +124,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testSharedStoreReusesDirectoryAfterCreationAndAcrossURLVariants() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
         let first = try await OfflineFileStore.shared(directory: dir)
         let pin = try await save(first, OfflineTransport())
@@ -163,7 +160,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testOriginalBytesAndAliasPersistWithPrivateFilesAndBoundedPreview() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let bytes = Data(" \tCafé 東京\r\nsecond line  \r\n".utf8), service = OfflineTransport(Data(" \tCafé 東京\r\nsecond line  \r\n".utf8))
         let store = try OfflineFileStore(directory: dir)
         let pin = try await save(store, service)
@@ -185,7 +182,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testSelectedAliasKeepsOriginalNameButUsesCanonicalPreviewFormat() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let store = try OfflineFileStore(directory: dir)
         let service = OfflineTransport(Data("# Canonical report\n".utf8), canonicalName: "report.md")
         let alias = RemoteEntry(name: "Latest report", path: "/root/Latest report", kind: .symlink)
@@ -206,7 +203,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testRelaunchUsesSavedCopyWithoutTransportAndKeepsBinaryOriginal() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let bytes = Data([0, 255, 128, 1]), service = OfflineTransport(Data([0, 255, 128, 1]))
         let store = try OfflineFileStore(directory: dir)
         let pin = try await save(store, service, "Archive.zip")
@@ -222,8 +219,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testRefreshIsAtomicAndExistingLeaseRetainsOldBytes() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir), service = OfflineTransport(Data("old".utf8))
+        let store = try OfflineFileStore(directory: temporaryURL()), service = OfflineTransport(Data("old".utf8))
         let first = try await save(store, service), old = try await store.lease(first.id)
         await service.configure(bytes: Data("new".utf8))
         let second = try await save(store, service), fresh = try await store.lease(second.id)
@@ -242,8 +238,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testCancellationReturnsPromptlyButKeepsSlotUntilLateWorkerDrains() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir), service = OfflineTransport()
+        let store = try OfflineFileStore(directory: temporaryURL()), service = OfflineTransport()
         await service.configure(hold: true)
         let work = Task { try await self.save(store, service) }
         try await waitUntil { await service.waiting() }
@@ -263,8 +258,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testRemovingPinDuringRefreshDoesNotResurrectItAndPreservesOpenLease() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir), service = OfflineTransport(Data("old".utf8))
+        let store = try OfflineFileStore(directory: temporaryURL()), service = OfflineTransport(Data("old".utf8))
         let pin = try await save(store, service), lease = try await store.lease(pin.id)
         await service.configure(bytes: Data("new".utf8), hold: true)
         let work = Task { try await self.save(store, service) }
@@ -279,8 +273,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testPerFileStorageAndCountLimitsIncludeActualBytes() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir, fileLimit: 8, storageLimit: 10, countLimit: 2)
+        let store = try OfflineFileStore(directory: temporaryURL(), fileLimit: 8, storageLimit: 10, countLimit: 2)
         let service = OfflineTransport(Data(repeating: 1, count: 6))
         _ = try await save(store, service, "one.bin")
         do { _ = try await save(store, service, "two.bin"); XCTFail("Actual bytes exceed remaining quota") }
@@ -299,8 +292,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testOversizedMetadataAndDirectoriesStartNoTransfer() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir, fileLimit: 8), service = OfflineTransport()
+        let store = try OfflineFileStore(directory: temporaryURL(), fileLimit: 8), service = OfflineTransport()
         do { _ = try await store.pin(profile: profile, entry: entry(size: 9), allowedRoot: "/root", service: service); XCTFail() }
         catch OfflineFileError.tooLarge(8) { }
         do { _ = try await store.pin(profile: profile, entry: .init(name: "folder", path: "/root/folder", kind: .directory), allowedRoot: "/root", service: service); XCTFail() }
@@ -311,7 +303,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testTamperedBytesAndSymlinkedBlobAreRejected() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let store = try OfflineFileStore(directory: dir), service = OfflineTransport(Data("old".utf8))
         let pin = try await save(store, service)
         let original = dir.appendingPathComponent(pin.blobID.uuidString).appendingPathComponent("original")
@@ -324,7 +316,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testManifestFailurePreservesPreviousCopyAndUnrelatedFiles() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let store = try OfflineFileStore(directory: dir), service = OfflineTransport(Data("old".utf8))
         let pin = try await save(store, service)
         let index = dir.appendingPathComponent("index-v1.json")
@@ -345,7 +337,7 @@ final class OfflineFileTests: XCTestCase {
     /// joiner sat beside it. A copy saved under such a name could never be opened. It still can't,
     /// but it no longer takes the rest of the library with it.
     func testACopySavedUnderANameHoldingASeparatorFailsAloneAndNeverMakesAPath() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let store = try OfflineFileStore(directory: dir), service = OfflineTransport(Data("kept".utf8))
         let affected = try await save(store, service, "first.txt"), other = try await save(store, service, "second.txt")
         let index = dir.appendingPathComponent("index-v1.json")
@@ -367,7 +359,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testInvalidManifestCannotRedirectLocalFilesAndPreservesExistingBytes() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let store = try OfflineFileStore(directory: dir), service = OfflineTransport(Data("kept".utf8))
         let pin = try await save(store, service)
         let index = dir.appendingPathComponent("index-v1.json")
@@ -392,7 +384,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testIndexCannotGrowBeyondItsReadableLimitDuringRefresh() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = temporaryURL()
         let store = try OfflineFileStore(directory: dir), service = OfflineTransport(Data("old".utf8))
         let first = try await save(store, service)
         var large = profile; large.name = String(repeating: "n", count: 2 * 1_024 * 1_024)
@@ -407,8 +399,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testLeaseCountIsBoundedAndReleasedLeaseIsRemoved() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir), service = OfflineTransport()
+        let store = try OfflineFileStore(directory: temporaryURL()), service = OfflineTransport()
         let pin = try await save(store, service)
         var leases: [OfflineFileLease] = []
         for _ in 0..<4 { leases.append(try await store.lease(pin.id)) }
@@ -421,8 +412,7 @@ final class OfflineFileTests: XCTestCase {
     }
 
     func testTextPreviewDoesNotReadAnUnboundedOriginal() async throws {
-        let dir = directory(); defer { try? FileManager.default.removeItem(at: dir) }
-        let store = try OfflineFileStore(directory: dir)
+        let store = try OfflineFileStore(directory: temporaryURL())
         let service = OfflineTransport(Data(repeating: 65, count: DocumentPolicy.previewByteLimit + 100))
         let pin = try await save(store, service), lease = try await store.lease(pin.id)
         let preview = try await store.textPreview(lease)
