@@ -101,10 +101,11 @@ final class AutomaticSearchIndexUpdater {
     private func run(_ saved: SearchIndexSnapshot, profile: ConnectionProfile, root: String, key: String, token: UUID,
                      revision: Int, store: SearchIndexStore, service: any RemoteFileService, model: AppModel) async {
         var final = RemoteFolderSearch.Update()
-        let shown = LatestProgressRelay<RemoteFolderSearch.Update> { [weak self] update in
+        let shown = newestProgress { [weak self] (update: RemoteFolderSearch.Update) in
             guard let self, self.tasks[key]?.token == token else { return }
             self.progress[key] = update
         }
+        defer { shown.finish() }
         do {
             // Refused as superseded while a build someone asked for is under way, in any window.
             let generation = try await store.beginBuild(profile: profile, root: root, automatic: true)
@@ -116,7 +117,7 @@ final class AutomaticSearchIndexUpdater {
             let snapshot = try await RemoteFolderSearch.buildIndex(below: root, profile: profile, service: service,
                 includeHidden: saved.includeHidden, limits: RemoteFolderSearch.indexLimits, extraction: saved.extraction, reusing: saved) { update in
                 final = update
-                shown.offer(update)
+                shown.yield(update)
             }
             try Task.checkCancellation()
             guard tasks[key]?.token == token, canRun(profile, model: model), model.sessionRevision == revision else {
