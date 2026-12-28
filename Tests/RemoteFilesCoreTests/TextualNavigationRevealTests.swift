@@ -230,6 +230,7 @@ private struct PreparedRevealFixture: View {
         }.value
         XCTAssertEqual(partial, .init(preparedTypes: 3, completed: false, ranOnMainThread: false))
         XCTAssertEqual(StructuredText.prepareRendering(shouldContinue: { false }), 0)
+        XCTAssertEqual(StructuredText.prepareRendering(), RenderingWarmUp.viewTypes.count + RenderingWarmUp.modifierTypes.count)
         let task = ReaderWarmUp.start()
         ReaderWarmUp.cancel()
         let outcome = await task.value

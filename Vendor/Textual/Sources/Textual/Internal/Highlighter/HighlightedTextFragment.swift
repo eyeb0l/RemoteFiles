@@ -55,16 +55,6 @@ struct HighlightedTextFragment: View {
         overflowMode: overflowMode,
         textEnvironment: textEnvironment
       )
-    } else if theme.tokenProperties[.plain] != nil {
-      AsyncHighlightedCodeFragment(
-        content,
-        languageHint: nil,
-        theme: theme,
-        overflowReadinessTracking: overflowReadinessTracking,
-        overflowViewport: overflowViewport,
-        overflowMode: overflowMode,
-        textEnvironment: textEnvironment
-      )
     } else {
       PlainCodeFragment(
         content,
@@ -114,13 +104,8 @@ private struct PlainCodeFragment: View {
         overflowReadinessTracking: overflowReadinessTracking
       )
     } else {
-      let readiness = overflowReadinessTracking
-        ? OverflowContentReadiness(ready: true)
-        : OverflowContentReadiness()
       TextFragment(content)
         .foregroundStyle(theme.foregroundColor)
-        .environment(\.navigationRevealGeometryReady, true)
-        .transformPreference(OverflowContentReadyKey.self) { $0.merge(readiness) }
     }
   }
 
@@ -237,9 +222,6 @@ private struct AsyncHighlightedCodeFragment: View {
   // only the caller's active navigation range and its contrast colors, leaving
   // the syntax theme and pasteboard presentation intent intact elsewhere.
   private func navigationMarked(_ highlighted: AttributedString) -> AttributedString {
-    guard content.runs.contains(where: { $0[TextualNavigationTarget.self] != nil }) else {
-      return highlighted
-    }
     let marked = content.runs.filter { $0[TextualNavigationTarget.self] != nil }
     guard !marked.isEmpty, highlighted.characters.elementsEqual(content.characters) else { return highlighted }
     var result = highlighted

@@ -17,7 +17,6 @@ import SwiftUI
 // copy is made while the view's body is evaluated, so the text is there for the first layout.
 
 struct WithInlineStyle<Content: View>: View {
-  @Environment(\.overflowReadinessTracking) private var overflowReadinessTracking
   @Environment(\.inlineStyle) private var style
   @Environment(\.textEnvironment) private var environment
 
@@ -35,10 +34,7 @@ struct WithInlineStyle<Content: View>: View {
   }
 
   var body: some View {
-    let readiness = overflowReadinessTracking
-      ? OverflowContentReadiness(ready: true) : OverflowContentReadiness()
     content(resolved.output(for: Tuple(input, style, environment)))
-      .transformPreference(OverflowContentReadyKey.self) { $0.merge(readiness) }
   }
 }
 

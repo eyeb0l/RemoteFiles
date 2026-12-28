@@ -84,7 +84,7 @@ Local changes:
   body fonts into the existing lock-isolated provider cache. It creates no views, evaluates
   no bodies, reads no environment and performs no I/O; repeated calls only hit runtime
   caches. Types missing from its lists are simply resolved on first display as before.
-  Focused tests are in `Tests/HighlighterTests/RenderingWarmUpTests.swift`.
+  `TextualNavigationRevealTests` covers it.
 - Accessibility: headings carry the heading trait; decorative unordered-list
   markers are hidden from assistive technologies. The transparent UIKit text
   selection overlay is hidden from accessibility so VoiceOver reads the underlying
@@ -97,9 +97,10 @@ Local changes:
   their child link targets. Header cells carry the heading trait. These changes target the iOS reader; selection gestures remain
   on the existing overlay. Actual iOS VoiceOver regressions use the production
   package through the `RemoteFilesAccessibility` scheme.
-- Package manifest: omit the snapshot-testing dependency and upstream full test
-  target from the app distribution. Retain focused upstream tokenizer tests in
-  a dependency-free `HighlighterTests` target.
+- Package manifest: omit the snapshot-testing dependency, the upstream test target and watchOS, which has
+  no JavaScriptCore. The tokenizer tests kept from upstream are in the app's `CodeTokenizerTests`.
+- `Internal/Helpers/LRUCache.swift`: the one bounded cache behind code tokens, highlighted code, laid-out
+  prose and its lines.
 
 - `OverflowGeometryCache.swift`: wait for a replacement viewport/selection model
   before starting the bounded five-second reading-anchor correction window.
@@ -241,15 +242,15 @@ upstream package when an equivalent verified fix is available.
   `UITextInteractionView.swift`, `UITextInteractionView+UITextInput.swift`, `TextLayoutCollection.swift`:
   `StructuredText.Style` adds an optional `proseStyle: StructuredText.ProseStyle?` (cleared by
   downstream custom block, inline, and `listItemSpacing` modifiers). On iOS, eligible prose-only
-  prepared documents (no code blocks, tables, images or attachments) with text selection on render via a single
-  main-actor CoreText leaf view (`ProseText` / `ProsePieceView`) with bounded LRU piece and
+  prepared documents (no code blocks, tables, images or attachments) with text selection on render
+  via a single main-actor CoreText leaf view (`ProseText` / `ProsePieceView`) with bounded LRU piece and
   per-block line caches (`StructuredText.clearProseLayoutCache()`; a piece is keyed by its text,
   width, style and traits, not by its place in the document), viewport-gated 768 pt drawing
   strips backed by a shared per-scroll-view observer, logical grapheme-cluster `ProseLayoutCollection`
   slices and per-`CTRun` visual span geometry for LTR/RTL/mixed bidi/Indic/ligatures/ZWJ emoji,
   O(log B + log L) link hit-testing (`TextLayoutCollection.url(for:)`), deferred `UITextInteraction`
-  installation (`deferInteractionSetup`), disarmed reveal probes, and VoiceOver headings, ordered-list markers, merged link actions,
-  `accessibilityActivate()` and Links rotor.
+  installation (`deferInteractionSetup`), disarmed reveal probes, and VoiceOver headings,
+  ordered-list markers, merged link actions, `accessibilityActivate()` and Links rotor.
 - `LiveTextLayoutCollection.swift`, `TextSelectionModel.swift`: `LiveTextLayoutCollection.isEqual(to:)`
   compares each layout's `Text.Layout` and resolved origin instead of the `Text.LayoutKey` anchors,
   and `LiveTextLayout` snaps a resolved origin to 1/1024 pt. In a scroll view the anchors change on

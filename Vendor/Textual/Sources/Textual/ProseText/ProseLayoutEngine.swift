@@ -349,7 +349,7 @@
 
     static func clearCaches() {
       fontCache.removeAll(keepingCapacity: false)
-      blockLinesCache.clear()
+      blockLinesCache.removeAll()
     }
 
     struct ResolvedFonts {
@@ -521,49 +521,10 @@
       let maxLineWidth: CGFloat
       let firstLineCenterY: CGFloat?
       let estimatedBytes: Int
-      var stamp: UInt64
     }
 
-    @MainActor
-    private final class BlockLinesCache {
-      private var entries: [BlockLinesKey: BlockLinesValue] = [:]
-      private var totalBytes = 0
-      private var clock: UInt64 = 0
-      private let maxEntries = 4_000
-      private let maxBytes = 24 * 1024 * 1024
-
-      func get(_ key: BlockLinesKey) -> BlockLinesValue? {
-        guard var value = entries[key] else { return nil }
-        clock &+= 1
-        value.stamp = clock
-        entries[key] = value
-        return value
-      }
-
-      func insert(_ value: BlockLinesValue, for key: BlockLinesKey) {
-        if entries[key] != nil { return }
-        clock &+= 1
-        var stamped = value
-        stamped.stamp = clock
-        entries[key] = stamped
-        totalBytes += value.estimatedBytes
-        while entries.count > maxEntries || totalBytes > maxBytes {
-          guard let oldestKey = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key,
-            let removed = entries.removeValue(forKey: oldestKey)
-          else {
-            break
-          }
-          totalBytes = max(0, totalBytes - removed.estimatedBytes)
-        }
-      }
-
-      func clear() {
-        entries.removeAll(keepingCapacity: false)
-        totalBytes = 0
-      }
-    }
-
-    private static let blockLinesCache = BlockLinesCache()
+    private static var blockLinesCache = LRUCache<BlockLinesKey, BlockLinesValue>(
+      maximumEntries: 4_000, maximumCost: 24 * 1024 * 1024)
 
     private static let presentationIntentNSKey = NSAttributedString.Key(
       AttributeScopes.FoundationAttributes.PresentationIntentAttribute.name
@@ -999,7 +960,7 @@
       let firstLineCenterY: CGFloat?
       let blockBytes: Int
 
-      if let cached = Self.blockLinesCache.get(linesKey) {
+      if let cached = Self.blockLinesCache.value(for: linesKey) {
         lines = cached.lines
         blockHeight = cached.height
         maxLineWidth = cached.maxLineWidth
@@ -1069,10 +1030,10 @@
             height: roundedHeight,
             maxLineWidth: maxW,
             firstLineCenterY: firstCenter,
-            estimatedBytes: est,
-            stamp: 0
+            estimatedBytes: est
           ),
-          for: linesKey
+          for: linesKey,
+          cost: est
         )
         lines = builtLines
         blockHeight = roundedHeight
@@ -1538,16 +1499,7 @@
       }
     }
 
-    private struct Entry {
-      let layout: ProseLayout
-      var stamp: UInt64
-    }
-
-    private var entries: [Key: Entry] = [:]
-    private var totalBytes = 0
-    private var clock: UInt64 = 0
-    private let maxEntries = 160
-    private let maxBytes = 16 * 1024 * 1024
+    private var layouts = LRUCache<Key, ProseLayout>(maximumEntries: 160, maximumCost: 16 * 1024 * 1024)
 
     func layout(
       for document: AttributedString,
@@ -1562,12 +1514,7 @@
         style: style,
         traits: traits
       )
-      if var existing = entries[key] {
-        clock &+= 1
-        existing.stamp = clock
-        entries[key] = existing
-        return existing.layout
-      }
+      if let existing = layouts.value(for: key) { return existing }
 
       let computed = ProseLayoutEngine.layout(
         document,
@@ -1579,30 +1526,13 @@
       // Avoid caching transient Find/navigation-decorated whole-document layouts (which carry one-off
       // UUIDs and would evict steady-state entries; their unchanged blocks already hit blockLinesCache).
       let isTransientLargeOverlay = computed.hasHighlightsOrTargets && computed.blocks.count > 48
-      if !isTransientLargeOverlay, entries[key] == nil {
-        clock &+= 1
-        entries[key] = Entry(layout: computed, stamp: clock)
-        totalBytes += computed.estimatedBytes
-        evictIfNeeded()
-      }
+      if !isTransientLargeOverlay { layouts.insert(computed, for: key, cost: computed.estimatedBytes) }
       return computed
     }
 
     func clear() {
-      entries.removeAll(keepingCapacity: false)
-      totalBytes = 0
+      layouts.removeAll()
       ProseLayoutEngine.clearCaches()
-    }
-
-    private func evictIfNeeded() {
-      while entries.count > maxEntries || totalBytes > maxBytes {
-        guard let oldestKey = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key,
-          let removed = entries.removeValue(forKey: oldestKey)
-        else {
-          break
-        }
-        totalBytes = max(0, totalBytes - removed.layout.estimatedBytes)
-      }
     }
   }
 
@@ -1611,9 +1541,5 @@
     public static func clearProseLayoutCache() {
       ProseLayoutCache.shared.clear()
     }
-  }
-#else
-  extension StructuredText {
-    public static func clearProseLayoutCache() {}
   }
 #endif
