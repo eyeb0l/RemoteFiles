@@ -136,7 +136,6 @@ private struct TransferRow: View {
                     Text("\(stateText) · \(route)")
                         .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .contentTransition(.numericText())
                     if let origin {
                         Text(origin).font(.footnote).foregroundStyle(.secondary)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
@@ -212,13 +211,11 @@ struct TransferStatusButton: View {
         let pending = model.transfers?.items.filter(\.isPending) ?? []
         let problems = model.unseenTransferProblems
         let finished = model.transferNotice
-        let downloads = model.downloads?.items.filter { $0.state == .queued || $0.state == .downloading } ?? []
+        let downloads = model.downloads?.items.filter(\.isPending) ?? []
         Button { model.sheet = pending.isEmpty && !downloads.isEmpty ? .downloads : .transfers } label: {
             Group {
                 if !pending.isEmpty { TransferRing(symbol: downloads.isEmpty ? "arrow.up" : "arrow.up.arrow.down", fraction: Self.fraction(of: pending)) }
-                else if let first = downloads.first {
-                    TransferRing(symbol: "arrow.down", fraction: first.expectedBytes.flatMap { $0 == 0 ? nil : min(1, Double(first.receivedBytes) / Double($0)) })
-                }
+                else if let first = downloads.first { TransferRing(symbol: "arrow.down", fraction: first.progress.fraction) }
                 else if problems > 0 { Image(systemName: "exclamationmark.circle").foregroundStyle(.orange) }
                 else if finished != nil { Image(systemName: "checkmark.circle").foregroundStyle(.green) }
                 else { Image(systemName: "arrow.up.arrow.down.circle") }
@@ -612,8 +609,11 @@ private struct TransferDestinationFolder: View {
                             .listRowSeparator(.hidden)
                     }
                     ForEach(folders, id: \.pathKey) { row in
+                        // A link to a folder says so, as it does in the folder itself: it leads somewhere else.
+                        let linked = row.entry.kind == .symlink
                         NavigationLink(value: TransferDestinationPicker.Place(connectionID: profile.id, path: row.entry.followingLink()?.path ?? row.entry.path)) {
-                            LocationRow(name: row.entry.name, subtitle: "Folder", symbol: "folder.fill", color: RemoteFilesStyle.accent, visibleSubtitle: .some(nil))
+                            LocationRow(name: row.entry.name, subtitle: linked ? "Link to folder" : "Folder", symbol: "folder.fill",
+                                        color: RemoteFilesStyle.accent, visibleSubtitle: .some(linked ? "Link to folder" : nil))
                         }
                     }
                 }

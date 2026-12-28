@@ -110,7 +110,7 @@ struct ReaderView: View {
         VStack(spacing: 0) {
             if isMedia {
                 RemoteMediaView(model: model, profile: profile, entry: entry,
-                                kind: DocumentPolicy.kind(filename: entry.name), refreshID: refreshID,
+                                kind: kind, refreshID: refreshID,
                                 readingPosition: readingPosition, pdfNavigation: pdfNavigation)
             } else if kind == .certificate {
                 RemoteCertificateView(model: model, profile: profile, entry: entry, refreshID: refreshID)
@@ -282,8 +282,7 @@ struct ReaderView: View {
         }
         .alert("Restore unsaved changes?", isPresented: Binding(get: { recovery != nil }, set: { if !$0 { recovery = nil } }), presenting: recovery) { found in
             Button("Restore") {
-                var document = found.document
-                document.recovered = found.draft.text
+                let document = found.document
                 editing = EditorDocument(text: document.text, format: document.format, version: found.draft.baseVersion ?? document.version,
                                          recovered: found.draft.text, opening: document.opening)
             }
@@ -352,11 +351,11 @@ struct ReaderView: View {
         if case .text = preview { return true }
         return pdfNavigation.ready
     }
-    private var hasRenderedMode: Bool { [.markdown, .html, .svg].contains(DocumentPolicy.kind(filename: entry.name)) }
-    private var findTitle: String { [.html, .svg].contains(DocumentPolicy.kind(filename: entry.name)) ? "Find in Source" : "Find in Document" }
+    private var hasRenderedMode: Bool { [.markdown, .html, .svg].contains(kind) }
+    private var findTitle: String { [.html, .svg].contains(kind) ? "Find in Source" : "Find in Document" }
     private func startFind() {
         // Static HTML/SVG keep their native preview; search their literal source.
-        if [.html, .svg].contains(DocumentPolicy.kind(filename: entry.name)) { source = true }
+        if [.html, .svg].contains(kind) { source = true }
         navigation.startFind()
     }
     private var commands: ReaderCommandActions {
@@ -380,13 +379,7 @@ struct ReaderView: View {
     /// Text the reader shows in full can be edited: not media, not a file whose keys it hides, and not one
     /// with lines so long a text view can't keep up.
     private var canEdit: Bool { showsEditableText && editObstacle == nil }
-    private var showsEditableText: Bool {
-        guard model.fileEditor != nil, !loadsOwnContent else { return false }
-        switch preview {
-        case .text, .empty: return true
-        default: return false
-        }
-    }
+    private var showsEditableText: Bool { model.fileEditor != nil && !loadsOwnContent && showsText }
     /// Why text on screen can't be edited from here, for the menu to say. A save is checked against the
     /// version that was read, so text is edited only when the server has just given it with one.
     private var editObstacle: String? {
@@ -498,9 +491,7 @@ struct ReaderView: View {
     /// Media and certificates read their own bytes. A certificate file's never reach `preview`, the
     /// document cache, Find or Copy Source, because it can hold a private key.
     private var loadsOwnContent: Bool { isMedia || kind.isCertificateFile }
-    private var showsSource: Bool {
-        source || ![.markdown, .html, .svg].contains(DocumentPolicy.kind(filename: entry.name))
-    }
+    private var showsSource: Bool { source || !hasRenderedMode }
     static func largeDocumentMessage(size: UInt64?) -> String {
         let limit = "The document exceeds the 2 MiB preview limit."
         if let size, size > UInt64(DownloadManager.maximumFileBytes) { return limit }
@@ -621,7 +612,7 @@ struct ReaderView: View {
             if preview == nil { error = "Connection paused while the app is in the background." }
             return
         }
-        guard DocumentPolicy.kind(filename: entry.name) != .unsupported else { preview = .unsupportedFileType; loading = false; return }
+        guard kind != .unsupported else { preview = .unsupportedFileType; loading = false; return }
         model.noteForegroundConnection(profile.id)
         // Opening, returning to the foreground and unlocking revalidate; an explicit Refresh always reads.
         let explicitRefresh = lastRefreshID >= 0 && lastRefreshID != refreshID

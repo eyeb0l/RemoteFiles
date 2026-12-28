@@ -621,7 +621,6 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let transfers = try XCTUnwrap(model.transfers)
         XCTAssertEqual(transfers.items.map(\.conflict), [.replace, .fail])
         XCTAssertEqual(transfers.items.map { RemotePathKey($0.filename) }, names.map(RemotePathKey.init))
-        XCTAssertNotEqual(MovePlace(path: entries[0].path), MovePlace(path: entries[1].path))
         XCTAssertNotEqual(TransferDestinationPicker.Place(connectionID: second.id, path: names[0]),
                           TransferDestinationPicker.Place(connectionID: second.id, path: names[1]))
         await transfers.interrupt(reason: "Reviewed policies recorded before sending")

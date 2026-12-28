@@ -41,11 +41,9 @@ struct OfflineFolderLibraryActions: View {
 /// Byte-sensitive identity preserves distinct SFTP names with different Unicode normalization.
 struct OfflineFolderRoute: Hashable {
     let folderID: UUID
-    let path: String
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.folderID == rhs.folderID && lhs.path.utf8.elementsEqual(rhs.path.utf8)
-    }
-    func hash(into hasher: inout Hasher) { hasher.combine(folderID); hasher.combine(Data(path.utf8)) }
+    private let key: RemotePathKey
+    var path: String { key.path }
+    init(folderID: UUID, path: String) { self.folderID = folderID; key = RemotePathKey(path) }
 }
 
 struct OfflineFolderView: View {

@@ -28,7 +28,6 @@ struct FileActivityBar: View {
                     ThinProgress(fraction: nil)
                     Text(count)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(lines).monospacedDigit()
-                        .contentTransition(.numericText())
                         .accessibilityAddTraits(.updatesFrequently)
                 }
                 .padding(.horizontal, 16).padding(.bottom, 10)
@@ -199,7 +198,7 @@ struct MoveDestinationPicker: View {
     let entries: [RemoteEntry]
     /// Whether the folder the move was asked from shows hidden files, so that the same folders are offered.
     @State private var showHidden: Bool
-    @State private var path: [MovePlace]
+    @State private var path: [RemotePathKey]
     @State private var working = false
 
     init(model: AppModel, profile: ConnectionProfile, folder: String, entries: [RemoteEntry], showHidden: Bool = false) {
@@ -208,13 +207,8 @@ struct MoveDestinationPicker: View {
     }
 
     /// Every folder on the way down to `folder`, itself last.
-    static func ancestors(of folder: String) -> [MovePlace] {
-        var places: [MovePlace] = [], current = ""
-        for component in RemotePath.components(of: folder) {
-            current += "/" + component
-            places.append(MovePlace(path: current))
-        }
-        return places
+    static func ancestors(of folder: String) -> [RemotePathKey] {
+        RemotePath.selfAndAncestors(of: folder).dropLast().reversed().map(RemotePathKey.init)
     }
 
     private var title: String {
@@ -224,18 +218,12 @@ struct MoveDestinationPicker: View {
     var body: some View {
         NavigationStack(path: $path) {
             MoveDestinationFolder(model: model, profile: profile, source: folder, entries: entries, requestedPath: "/", title: title, showHidden: $showHidden, working: $working)
-                .navigationDestination(for: MovePlace.self) { place in
+                .navigationDestination(for: RemotePathKey.self) { place in
                     MoveDestinationFolder(model: model, profile: profile, source: folder, entries: entries, requestedPath: place.path, title: title, showHidden: $showHidden, working: $working)
                 }
         }
         .interactiveDismissDisabled(working)
     }
-}
-
-struct MovePlace: Hashable {
-    private let key: RemotePathKey
-    var path: String { key.path }
-    init(path: String) { key = RemotePathKey(path) }
 }
 
 private struct MoveDestinationFolder: View {
@@ -291,7 +279,7 @@ private struct MoveDestinationFolder: View {
                         // A row that can't be chosen says why: nothing is moved into itself.
                         let moving = isBeingMoved(target) || isBeingMoved(row.entry.path)
                         let reason = !moving ? nil : linked ? "Link to a folder being moved" : "Being moved"
-                        NavigationLink(value: MovePlace(path: target)) {
+                        NavigationLink(value: RemotePathKey(target)) {
                             LocationRow(name: row.entry.name, subtitle: reason ?? (linked ? "Link to folder" : "Folder"), symbol: "folder.fill",
                                         color: RemoteFilesStyle.accent, visibleSubtitle: .some(reason ?? (linked ? "Link to folder" : nil)))
                         }
