@@ -209,7 +209,6 @@ struct EnhancedMarkdownWebView: UIViewRepresentable {
                             scroll.setContentOffset(target, animated: false)
                         }
                         self.finishedLoading = true
-                        self.markLoadSucceeded()
                         self.resumeTrackingIfNeeded()
                         if self.readingPosition.htmlAnchor != nil || restoreAfterCommit { self.restorePosition() }
                         else { self.captureSettledPosition() }

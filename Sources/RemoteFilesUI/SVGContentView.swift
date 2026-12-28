@@ -95,7 +95,6 @@ struct StaticSVGWebView: UIViewRepresentable {
         """
     }
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
-        coordinator.cancelRearm()
         view.stopLoading(); view.navigationDelegate = nil
     }
     final class Coordinator: NSObject, WKNavigationDelegate {
@@ -103,14 +102,8 @@ struct StaticSVGWebView: UIViewRepresentable {
         var revision: UUID?
         private var navigation: WKNavigation?
         private var recovered = false
-        private var recoveryCount = 0
-        private static let maximumRecoveries = 3
-        private var rearmTask: Task<Void, Never>?
-        func cancelRearm() { rearmTask?.cancel(); rearmTask = nil }
         func load(_ svg: String, in view: WKWebView, recovering: Bool = false) {
-            cancelRearm()
             self.svg = svg; recovered = recovering
-            recoveryCount = recovering ? recoveryCount + 1 : 0
             navigation = view.loadHTMLString(StaticSVGWebView.html(svg), baseURL: nil)
         }
         let onFinish: () -> Void
@@ -124,15 +117,6 @@ struct StaticSVGWebView: UIViewRepresentable {
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard navigation === self.navigation else { return }
-            if recovered, recoveryCount < Self.maximumRecoveries {
-                cancelRearm()
-                let finishedNavigation = navigation
-                rearmTask = Task { @MainActor [weak self] in
-                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                    guard let self, self.navigation === finishedNavigation else { return }
-                    self.recovered = false; self.rearmTask = nil
-                }
-            }
             onFinish()
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
