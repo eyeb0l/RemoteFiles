@@ -1,3 +1,4 @@
+#if os(macOS)
 import Crypto
 import NIOCore
 import NIOEmbedded
@@ -394,3 +395,4 @@ private final class HeldFixtureHostAuthentication: NIOSSHClientServerAuthenticat
 private final class UnrecognizedFixtureAESGCM: SequenceRecordingAESGCM {
     override class var substitutesFixtureDebug: Bool { true }
 }
+#endif

@@ -685,16 +685,6 @@ private extension SSHChildChannel {
     private func deliverPendingWrites() {
         while self.pendingWritesFromChannel.hasMark, self.writabilityManager.windowSpaceOnNetwork > 0, var write = self.pendingWritesFromChannel.first {
             let maxWriteLength = min(self.writabilityManager.windowSpaceOnNetwork, Int(self.peerMaxMessageSize))
-            guard maxWriteLength > 0 || write.0.readableBytes == 0 else {
-                self.errorEncountered(
-                    error: NIOSSHError.protocolViolation(
-                        protocolName: "channel",
-                        violation: "peer maximum packet size cannot make forward progress"
-                    )
-                )
-                return
-            }
-
             let (actualWrite, excess) = write.0.trim(maxLength: maxWriteLength)
             write.0 = actualWrite
 

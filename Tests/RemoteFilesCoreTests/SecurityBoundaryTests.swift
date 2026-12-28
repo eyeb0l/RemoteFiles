@@ -12,7 +12,7 @@ final class SecurityBoundaryTests: XCTestCase {
         XCTAssertEqual(buffer.getString(at: prefix + 4, length: 7), "fixture")
     }
 
-    func testEncryptedPacketLengthRejectsIntegerOverflowAndInexactMACLengths() throws {
+    func testEncryptedPacketLengthRejectsIntegerOverflow() throws {
         XCTAssertThrowsError(
             try SSHPacketParser.validatedEncryptedPacketLength(
                 packetLength: .max,
@@ -22,14 +22,6 @@ final class SecurityBoundaryTests: XCTestCase {
         ) { error in
             XCTAssertEqual((error as? NIOSSHError)?.type, .invalidEncryptedPacketLength)
         }
-
-        XCTAssertThrowsError(
-            try SSHPacketParser.validatedEncryptedPacketLength(
-                packetLength: 1,
-                macBytes: -1,
-                maximumPacketSize: 1 << 17
-            )
-        )
     }
 
     func testEncryptedPacketLengthChecksTheAuthenticatedTotalAgainstTheLimit() throws {

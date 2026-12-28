@@ -2,7 +2,7 @@
 
 Vendored from https://github.com/Wellz26/swift-nio-ssh at pinned revision
 `d88989f3d3bb1dfb2a38ce4af598afbf7fc3095c`. Original license and notices are retained.
-The NIOSSH library target is included, with `CNIOSSHSntrup761` and a test target added here; examples, upstream tests, the documentation catalogue and its plugin are omitted. Trailing whitespace is normalized for repository checks.
+The NIOSSH library target is included, with `CNIOSSHSntrup761` added here; examples, upstream tests, the documentation catalogue and its plugin are omitted. Trailing whitespace is normalized for repository checks.
 
 ## Where the pinned revision comes from
 
@@ -52,13 +52,15 @@ The pinned commit exists only in that personal fork. If it disappears, start fro
 
 ## Local changes
 
+Their tests are in the app's `Tests/RemoteFilesCoreTests`, which CI runs; this package has no test target.
+
 Local fix: `NIOSSHHandler` holds application writes while a rekey is waiting for local
 `NEWKEYS`. The queue is bounded by message count and payload size. It drains in order after
 the outbound keys change. Peer channel closure discards that channel’s unsent writes while
 preserving its close acknowledgement and the other channels’ order. The composite SSH string
 writer grows the buffer for its length placeholder, following Apple's #150, so payload sizing
-can serialise channel requests safely. `SFTPIntegrationTests` covers an SFTP request crossing a
-server-initiated rekey.
+can serialise channel requests safely. `RekeyWriteQueueTests` covers a peer closing its channel during a
+rekey, and `SFTPIntegrationTests` an SFTP request crossing a server-initiated rekey.
 
 Local change: custom public keys expose a defaulted `authenticationAlgorithm` distinct from
 `publicKeyPrefix`. Client user-authentication payloads and requests use it while the public-key
@@ -73,15 +75,15 @@ widened its own range the same way (#233, #259). No source change was needed for
 Local security hardening validates encrypted packet-length arithmetic before sizing a read,
 rejects a peer channel maximum packet size of zero while preserving small nonzero values, and
 validates ECDSA signature mpints as canonical positive, nonzero, curve-width-bounded integers
-before copying them into fixed-width storage. The package retains a focused local test target for
-these untrusted wire-format boundaries.
+before copying them into fixed-width storage. `SecurityBoundaryTests` covers these untrusted wire-format
+boundaries.
 
 Local security hardening also bounds what the packet parser buffers. `SSHPacketParser.append`,
 and `bufferInboundData` above it, now throw a protocol violation once the bytes left over from
 parsing exceed the maximum packet size plus 1,024 bytes. Parsing leaves at most one incomplete
 packet, so more than that is data nothing is consuming: upstream kept a packet that failed to
 decrypt, retried it on every read and appended each read behind it without limit.
-`NIOSSHHandler.channelRead` reports the error as it reports a parsing error. The local test target
+`NIOSSHHandler.channelRead` reports the error as it reports a parsing error. `SecurityBoundaryTests`
 covers the bound.
 
 The version parser returns the server's identification string alone. A server may send other
