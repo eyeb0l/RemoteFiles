@@ -2022,7 +2022,7 @@ extension SFTPRemoteFileService: BatchedTransferring {
                 case .other: throw RemoteUploadError.destinationExists(request.name)
                 case .file, .symlink:
                     if atomicReplace {
-                        do { try await sftp.posixRename(at: partialPath, to: path); return (request.name, false) }
+                        do { try await sftp.sendPosixRename(at: partialPath, to: path).get(); return (request.name, false) }
                         catch let status as SFTPMessage.Status where status.errorCode == .unsupportedOperation {}
                     }
                     var aside: String?

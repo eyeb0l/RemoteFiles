@@ -333,7 +333,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
         addTeardownBlock {
             if file.isActive { try? await file.close() }
         }
-        let attributes = try await file.readAttributes()
+        let attributes = try await file.sendReadAttributes().get()
         XCTAssertEqual(attributes.size, 42)
         try await file.close()
         XCTAssertEqual(server.recorder.requests, ["open", "fstat", "close"])

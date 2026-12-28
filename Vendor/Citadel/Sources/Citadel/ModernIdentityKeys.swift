@@ -176,7 +176,6 @@ extension P256.Signing.PrivateKey: OpenSSHPrivateKey {
         guard key.publicKey.x963Representation == point else { throw InvalidOpenSSHKey.invalidLayout }; return key
     }
     func write(to buffer: inout ByteBuffer) -> Int { 0 }
-    public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey).privateKey }
     public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(container: container, decryptionKey: decryptionKey).privateKey }
 }
 extension P384.Signing.PublicKey: ByteBufferConvertible {
@@ -197,7 +196,6 @@ extension P384.Signing.PrivateKey: OpenSSHPrivateKey {
         guard key.publicKey.x963Representation == point else { throw InvalidOpenSSHKey.invalidLayout }; return key
     }
     func write(to buffer: inout ByteBuffer) -> Int { 0 }
-    public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey).privateKey }
     public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(container: container, decryptionKey: decryptionKey).privateKey }
 }
 extension P521.Signing.PublicKey: ByteBufferConvertible {
@@ -218,6 +216,5 @@ extension P521.Signing.PrivateKey: OpenSSHPrivateKey {
         guard key.publicKey.x963Representation == point else { throw InvalidOpenSSHKey.invalidLayout }; return key
     }
     func write(to buffer: inout ByteBuffer) -> Int { 0 }
-    public init(sshOpenSSH text: String, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(string: text, decryptionKey: decryptionKey).privateKey }
     public init(openSSHContainer container: Data, decryptionKey: Data? = nil) throws { self = try OpenSSH.PrivateKey<Self>(container: container, decryptionKey: decryptionKey).privateKey }
 }

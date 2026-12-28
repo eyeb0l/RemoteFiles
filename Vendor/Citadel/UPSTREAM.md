@@ -27,6 +27,8 @@ calls. All of it is in the pinned upstream commit.
 - The SSH and SFTP server, with its exec, shell and forwarding delegates, and the example server.
 - Remote port forwarding, PTY and TTY sessions, automatic reconnecting, connection pool settings and key
   type detection. `SSHClient.connect(to:)` and `jump(to:)` are the only ways to connect.
+- SFTP calls with a `send…` form that RemoteFiles uses instead, and calls it has no use for: `getAttributes`,
+  `setAttributes`, `readAttributes`, `readAll`, `write`, `rmdir`, `withFile` and `withSFTP`.
 - `SSHAlgorithms`, with the `diffie-hellman-group14` key exchanges, the `aes128-ctr` cipher and the
   SHA-1 RSA keys it could switch on. None was ever enabled: a server without AES-GCM is refused. The cipher
   also compared packet MACs with `==`, which isn't constant-time, so restore it only with that fixed.
@@ -146,7 +148,7 @@ a listing running indefinitely.
 queue a request and return a future without waiting. They expose the existing `sendRequestFuture` ordering, so
 RemoteFiles can send requests together and still judge each answer in whichever order is safe.
 
-`SFTPFile.readAttributes()` sends `FSTAT` for the open handle rather than repeating pathname `STAT`.
+`SFTPFile.sendReadAttributes()` sends `FSTAT` for the open handle, where upstream's `readAttributes()` repeated pathname `STAT`.
 RemoteFiles uses those attributes to validate size and type after `OPEN`, so they now describe the opened
 object if a pathname is concurrently replaced. This is defense in depth for path races; SFTP v3 still has
 no portable handle-relative open operation and this change alone does not make canonicalize-then-open
@@ -248,15 +250,15 @@ must not read to the end of its input.
 
 ### Read-only descriptor identity lookup
 
-`SFTPClient.readSymbolicLink` exposes the existing SFTP READLINK request and requires one
-returned name. Its request enum wiring is added, and the dormant serializer is corrected
+`SFTPClient.sendReadSymbolicLink` queues the existing SFTP READLINK request without waiting, like
+`sendRealPath`, and requires one returned name. Its request enum wiring is added, and the dormant serializer is corrected
 to emit READLINK (19), rather than SYMLINK (20). An OpenSSH regression verifies the raw
 relative target. Server search uses it to require live directory descriptors and obtain the
 SFTP process's mount namespace through its own procfs entries. No new SFTP write operations
 or protocol extensions are introduced.
 
-`SFTPClient.sendReadSymbolicLink` queues the same READLINK without waiting, like `sendRealPath`, so
-server search can look up the descriptors either side of the search root's OPEN in one round trip.
+Because it doesn't wait, server search can look up the descriptors either side of the search root's OPEN
+in one round trip.
 
 ### Streamed search output
 
@@ -279,7 +281,7 @@ upload to one slice per round trip. RemoteFiles keeps a window of writes in flig
 itself (32 KiB of data). `SFTPFile.sendSetAttributes(to:)` queues `SSH_FXP_FSETSTAT` the same way, so the
 modification time goes out with the `CLOSE` that follows it. Both fail unless the status is `ok`.
 
-`SFTPClient.posixRename(at:to:)` sends `posix-rename@openssh.com` and `SFTPClient.hardLink(at:to:)` sends
+`SFTPClient.sendPosixRename(at:to:)` sends `posix-rename@openssh.com` and `SFTPClient.hardLink(at:to:)` sends
 `hardlink@openssh.com`, both `SSH_FXP_EXTENDED` requests naming two paths, through a new
 `SFTPMessage.PosixRename` (whose `request` says which) and its serializer case. RemoteFiles names
 an uploaded file with the hard link, which refuses an existing name in one step whatever the server's RENAME does, and replaces one, when asked, with the
@@ -304,8 +306,8 @@ request and returns its future without waiting, so that RemoteFiles can send man
 directory reads in one round trip when deleting, moving and saving. `sendOpenFile` takes the attributes
 for a file it creates, which gives a saved edit's hidden copy a private mode from its first byte.
 `sendReadDirectory` rejects a `NAME` reply with no names, which would otherwise keep a caller reading for
-as long as the server liked. `rmdir` now requires an `ok` status like the calls above: upstream discarded
-the reply, so a directory the server refused to remove counted as removed.
+as long as the server liked. `sendRemoveDirectory` requires an `ok` status like the calls above: upstream's
+`rmdir` discarded the reply, so a directory the server refused to remove counted as removed.
 `SFTPFileManagementIntegrationTests` exercises these against real OpenSSH.
 
 `SFTPUploadIntegrationTests` exercises all of these against real OpenSSH, including replacement with

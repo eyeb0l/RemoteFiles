@@ -2,7 +2,7 @@
 
 Vendored from https://github.com/Wellz26/swift-nio-ssh at pinned revision
 `d88989f3d3bb1dfb2a38ce4af598afbf7fc3095c`. Original license and notices are retained.
-Only the NIOSSH library target is included; examples, upstream tests, the documentation catalogue and its plugin are omitted. Trailing whitespace is normalized for repository checks.
+The NIOSSH library target is included, with `CNIOSSHSntrup761` and a test target added here; examples, upstream tests, the documentation catalogue and its plugin are omitted. Trailing whitespace is normalized for repository checks.
 
 ## Where the pinned revision comes from
 
@@ -40,14 +40,7 @@ to AES-GCM on every connection.
 
 ### Checking the local changes
 
-On 1 December 2026, with both post-quantum key exchanges and the key-exchange reporting, `Sources/NIOSSH`
-differed from the fork at the pinned revision in fourteen files (467 lines added, 38 removed, ignoring
-trailing whitespace): `SSHChildChannel.swift`, `SSHConnectionStateMachine.swift`, `HybridKeyExchange.swift`
-and `HybridKEMs.swift` (both new), `SSHKeyExchangeStateMachine.swift`, `CustomKeys.swift`,
-`NIOSSHPublicKey.swift`, `NIOSSHSignature.swift`, `NIOSSHError.swift`, `NIOSSHHandler.swift`,
-`SSHClientConfiguration.swift`, `SSHMessages.swift`, `SSHPacketParser.swift` and
-`UserAuthSignablePayload.swift`. Those are the changes described below, and nothing else. The `CNIOSSHSntrup761`
-target is also new; its source is described at the end. To repeat the comparison:
+Every difference from the fork at the pinned revision is described below. To list them:
 
 ```sh
 git clone https://github.com/Wellz26/swift-nio-ssh fork && git -C fork checkout d88989f3d3bb1dfb2a38ce4af598afbf7fc3095c
@@ -108,7 +101,7 @@ platforms only). `SSHKeyExchangeStateMachine.bundledKeyExchangeImplementations` 
 that order, which makes them the client's first offers; the order of the elliptic-curve exchanges after
 them is unchanged. Unlike those, they hash the shared secret as an SSH `string`, not an `mpint`, in the
 exchange hash and in key derivation, and they reject an all-zero X25519 secret. Only the negotiated
-exchange generates a key. The state machine and message formats are untouched: the hybrids reuse
+exchange generates a key. The hybrids change neither the state machine nor the message formats: they reuse
 message numbers 30 and 31 and their single-string payloads. `HybridKeyExchangeTests` and
 `SFTPIntegrationTests` cover them; see [key exchange](../../docs/KEY_SUPPORT.md#key-exchange).
 

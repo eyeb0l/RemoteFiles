@@ -44,34 +44,6 @@ public final class SFTPFile {
             self.logger.warning("SFTPFile deallocated without being closed first")
         }
     }
-    
-    /// Read the attributes of the open file handle. This is equivalent to the `fstat()` system call.
-    ///
-    /// - Returns: File attributes including size, permissions, etc
-    /// - Throws: SFTPError if the file handle is invalid or request fails
-    ///
-    /// ## Example
-    /// ```swift
-    /// let file = try await sftp.withFile(filePath: "test.txt", flags: .read) { file in
-    ///     let attrs = try await file.readAttributes()
-    ///     print("File size:", attrs.size ?? 0)
-    ///     print("Modified:", attrs.modificationTime)
-    ///     print("Permissions:", String(format: "%o", attrs.permissions))
-    /// }
-    /// ```
-    public func readAttributes() async throws -> SFTPFileAttributes {
-        guard self.isActive else { throw SFTPError.fileHandleInvalid }
-        
-        guard case .attributes(let attributes) = try await self.client.sendRequest(.fstat(.init(
-            requestId: self.client.allocateRequestId(),
-            handle: handle
-        ))) else {
-            self.logger.warning("SFTP server returned bad response to read file request, this is a protocol error")
-            throw SFTPError.invalidResponse
-        }
-                                                                                         
-        return attributes.attributes
-    }
 
     /// RemoteFiles: queues FSTAT at once and returns without waiting, so that it travels ahead of the next
     /// request. It describes the opened object, whatever has since happened to the path.
@@ -87,40 +59,7 @@ public final class SFTPFile {
     public func sendClose() -> EventLoopFuture<Void> {
         guard isActive else { return client.eventLoop.makeFailedFuture(SFTPError.fileHandleInvalid) }
         isActive = false
-        return client.sendRequestFuture(.closeFile(.init(requestId: client.allocateRequestId(), handle: handle))).flatMapThrowing { response in
-            guard case .status(let status) = response else { throw SFTPError.invalidResponse }
-            guard status.errorCode == .ok else { throw SFTPError.errorStatus(status) }
-        }
-    }
-
-    /// Sets the attributes on the file handle represented by this `SFTPFile`.
-    ///
-    /// - Parameter attributes: The new file attributes to set (such as permissions, size, or timestamps).
-    /// - Throws: `SFTPError.fileHandleInvalid` if the file handle has been closed or is invalid,
-    ///           `SFTPError.invalidResponse` if the SFTP server returns an unexpected response,
-    ///           or `SFTPError.errorStatus` if the server returns a non-success status.
-    ///
-    /// ## Example
-    /// ```swift
-    /// let file = try await sftp.openFile(filePath: "test.txt", flags: .readWrite)
-    /// try await file.setAttributes(to: .init(permissions: 0o644))
-    /// ```
-    public func setAttributes(to attributes: SFTPFileAttributes) async throws {
-        guard self.isActive else { throw SFTPError.fileHandleInvalid }
-
-        let response = try await self.client.sendRequest(.fsetstat(.init(
-            requestId: self.client.allocateRequestId(),
-            handle: self.handle,
-            attributes: attributes
-        )))
-
-        guard case .status(let status) = response else {
-            throw SFTPError.invalidResponse
-        }
-
-        guard status.errorCode == .ok else {
-            throw SFTPError.errorStatus(status)
-        }
+        return client.sendRequestFuture(.closeFile(.init(requestId: client.allocateRequestId(), handle: handle))).flatMapThrowing { try SFTPClient.requireOK($0) }
     }
     
     /// Read up to the given number of bytes from the file, starting at the given byte offset.
@@ -133,16 +72,10 @@ public final class SFTPFile {
     ///
     /// ## Example
     /// ```swift
-    /// let file = try await sftp.withFile(filePath: "test.txt", flags: .read) { file in
-    ///     // Read first 1024 bytes
-    ///     let start = try await file.read(from: 0, length: 1024)
-    /// 
-    ///     // Read next 1024 bytes
-    ///     let middle = try await file.read(from: 1024, length: 1024)
-    /// 
-    ///     // Read remaining bytes (up to 4GB)
-    ///     let rest = try await file.read(from: 2048)
-    /// }
+    /// let file = try await sftp.openFile(filePath: "test.txt", flags: .read)
+    /// let start = try await file.read(from: 0, length: 1024)
+    /// let middle = try await file.read(from: 1024, length: 1024)
+    /// try await file.close()
     /// ```
     public func read(from offset: UInt64 = 0, length: UInt32 = .max) async throws -> ByteBuffer {
         guard self.isActive else { throw SFTPError.fileHandleInvalid }
@@ -163,132 +96,20 @@ public final class SFTPFile {
             throw SFTPError.invalidResponse
         }
     }
-    
-    /// Read all bytes in the file into a single in-memory buffer.
-    ///
-    /// - Returns: ByteBuffer containing the entire file contents
-    /// - Throws: SFTPError if the file handle is invalid or read fails
-    ///
-    /// ## Example
-    /// ```swift
-    /// try await sftp.withFile(filePath: "test.txt", flags: .read) { file in
-    ///     // Read entire file
-    ///     let contents = try await file.readAll()
-    ///     print("File size:", contents.readableBytes)
-    /// 
-    ///     // Convert to string if text file
-    ///     if let text = String(buffer: contents) {
-    ///         print("Contents:", text)
-    ///     }
-    /// }
-    /// ```
-    public func readAll() async throws -> ByteBuffer {
-        let attributes = try await self.readAttributes()
-        
-        var buffer = ByteBuffer()
-
-        self.logger.debug("SFTP starting chunked read operation on file \(self.handle.sftpHandleDebugDescription)")
-
-        do {
-            if var readableBytes = attributes.size {
-                while readableBytes > 0 {
-                    let consumed = Swift.min(readableBytes, UInt64(UInt32.max))
-                    
-                    var data = try await self.read(
-                        from: numericCast(buffer.writerIndex),
-                        length: UInt32(consumed)
-                    )
-                    
-                    readableBytes -= UInt64(data.readableBytes)
-                    buffer.writeBuffer(&data)
-                }
-            } else {
-                while var data = try await self.read(
-                    from: numericCast(buffer.writerIndex)
-                ).nilIfUnreadable() {
-                    buffer.writeBuffer(&data)
-                }
-            }
-        } catch let error as SFTPMessage.Status where error.errorCode == .eof {
-            // EOF is not an error, don't treat it as one.
-        }
-
-        self.logger.debug("SFTP completed chunked read operation on file \(self.handle.sftpHandleDebugDescription)")
-        return buffer
-    }
-    
-    /// Write data to the file at the specified offset.
-    ///
-    /// - Parameters:
-    ///   - data: ByteBuffer containing the data to write
-    ///   - offset: Position in file to start writing (defaults to 0)
-    /// - Throws: SFTPError if the file handle is invalid or write fails
-    ///
-    /// ## Example
-    /// ```swift
-    /// try await sftp.withFile(
-    ///     filePath: "test.txt",
-    ///     flags: [.write, .create]
-    /// ) { file in
-    ///     // Write string data
-    ///     try await file.write(ByteBuffer(string: "Hello World\n"))
-    /// 
-    ///     // Append more data
-    ///     let moreData = ByteBuffer(string: "More content")
-    ///     try await file.write(moreData, at: 12) // After newline
-    /// 
-    ///     // Write large data in chunks
-    ///     let chunk1 = ByteBuffer(string: "First chunk")
-    ///     let chunk2 = ByteBuffer(string: "Second chunk")
-    ///     try await file.write(chunk1, at: 0)
-    ///     try await file.write(chunk2, at: UInt64(chunk1.readableBytes))
-    /// }
-    /// ```
-    public func write(_ data: ByteBuffer, at offset: UInt64 = 0) async throws -> Void {
-        guard self.isActive else { throw SFTPError.fileHandleInvalid }
-        
-        var data = data
-        let sliceLength = 32_000 // https://github.com/apple/swift-nio-ssh/issues/99
-        
-        while data.readableBytes > 0, let slice = data.readSlice(length: Swift.min(sliceLength, data.readableBytes)) {
-            let result = try await self.client.sendRequest(.write(.init(
-                requestId: self.client.allocateRequestId(),
-                handle: self.handle, offset: offset + UInt64(data.readerIndex) - UInt64(slice.readableBytes), data: slice
-            )))
-            
-            guard case .status(let status) = result else {
-                throw SFTPError.invalidResponse
-            }
-            
-            guard status.errorCode == .ok else {
-                throw SFTPError.errorStatus(status)
-            }
-            
-            self.logger.debug("SFTP wrote \(slice.readableBytes) @ \(Int(offset) + data.readerIndex - slice.readableBytes) to file \(self.handle.sftpHandleDebugDescription)")
-        }
-
-        self.logger.debug("SFTP finished writing \(data.readerIndex) bytes @ \(offset) to file \(self.handle.sftpHandleDebugDescription)")
-    }
 
     /// RemoteFiles: queues one WRITE of the whole buffer at `offset` and returns without waiting, so a caller
     /// can keep several in flight. The caller chooses a size every server takes in one request (32 KiB of data
     /// fits the 34,000-byte packet the protocol asks servers to accept). The result fails unless the status is `ok`.
     public func sendWrite(_ data: ByteBuffer, at offset: UInt64) -> EventLoopFuture<Void> {
         guard isActive else { return client.eventLoop.makeFailedFuture(SFTPError.fileHandleInvalid) }
-        return client.sendRequestFuture(.write(.init(requestId: client.allocateRequestId(), handle: handle, offset: offset, data: data))).flatMapThrowing { response in
-            guard case .status(let status) = response else { throw SFTPError.invalidResponse }
-            guard status.errorCode == .ok else { throw SFTPError.errorStatus(status) }
-        }
+        return client.sendRequestFuture(.write(.init(requestId: client.allocateRequestId(), handle: handle, offset: offset, data: data))).flatMapThrowing { try SFTPClient.requireOK($0) }
     }
 
     /// RemoteFiles: queues FSETSTAT at once and returns without waiting, so it can go out with the CLOSE
     /// that follows it. The result fails unless the status is `ok`.
     public func sendSetAttributes(to attributes: SFTPFileAttributes) -> EventLoopFuture<Void> {
         guard isActive else { return client.eventLoop.makeFailedFuture(SFTPError.fileHandleInvalid) }
-        return client.sendRequestFuture(.fsetstat(.init(requestId: client.allocateRequestId(), handle: handle, attributes: attributes))).flatMapThrowing { response in
-            guard case .status(let status) = response else { throw SFTPError.invalidResponse }
-            guard status.errorCode == .ok else { throw SFTPError.errorStatus(status) }
-        }
+        return client.sendRequestFuture(.fsetstat(.init(requestId: client.allocateRequestId(), handle: handle, attributes: attributes))).flatMapThrowing { try SFTPClient.requireOK($0) }
     }
 
     /// Close the file handle.
@@ -303,25 +124,13 @@ public final class SFTPFile {
         self.logger.debug("SFTP closing and invalidating file \(self.handle.sftpHandleDebugDescription)")
         
         self.isActive = false
-        let result = try await self.client.sendRequest(.closeFile(.init(requestId: self.client.allocateRequestId(), handle: self.handle)))
-        
-        guard case .status(let status) = result else {
-            throw SFTPError.invalidResponse
-        }
-        
-        guard status.errorCode == .ok else {
-            throw SFTPError.errorStatus(status)
-        }
+        try SFTPClient.requireOK(try await self.client.sendRequest(.closeFile(.init(requestId: self.client.allocateRequestId(), handle: self.handle))))
         
         self.logger.debug("SFTP closed file \(self.handle.sftpHandleDebugDescription)")
     }
 }
 
 extension ByteBuffer {
-    /// Returns `nil` if the buffer has no readable bytes, otherwise returns the buffer.
-    internal func nilIfUnreadable() -> ByteBuffer? {
-        return self.readableBytes > 0 ? self : nil
-    }
 
     /// Assumes the buffer contains an SFTP file handle (usually a file descriptor number, but can be
     /// any arbitrary identifying value the server cares to use, such as the integer representation of
