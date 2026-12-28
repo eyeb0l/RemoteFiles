@@ -83,7 +83,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
     /// Runs `connect` against a listener that greets like an SSH server, reads the client's first
     /// packet and hangs up. The client's connection fails; what it offered first is the result.
     private func capture(_ connect: (Int) async throws -> Void) async throws -> KeyExchangeOffer {
-        let captured = CapturedOffer()
+        let captured = LockedList<KeyExchangeOffer>()
         let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .childChannelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture { try channel.pipeline.syncOperations.addHandler(OfferReader(captured)) }
@@ -91,8 +91,8 @@ final class OfferedAlgorithmsTests: XCTestCase {
         addTeardownBlock { try? await listener.close() }
         try await connect(try XCTUnwrap(listener.localAddress?.port))
         // The client has failed by now, but its packet may still be on its way through the listener.
-        try await waitUntil("The client sent no key-exchange packet") { captured.offer != nil }
-        return try XCTUnwrap(captured.offer)
+        try await waitUntil("The client sent no key-exchange packet") { !captured.values.isEmpty }
+        return try XCTUnwrap(captured.values.first)
     }
 }
 
@@ -121,19 +121,12 @@ private struct KeyExchangeOffer: Equatable {
     }
 }
 
-private final class CapturedOffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: KeyExchangeOffer?
-    var offer: KeyExchangeOffer? { lock.lock(); defer { lock.unlock() }; return stored }
-    func keep(_ offer: KeyExchangeOffer) { lock.lock(); if stored == nil { stored = offer }; lock.unlock() }
-}
-
 private final class OfferReader: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
-    private let captured: CapturedOffer
+    private let captured: LockedList<KeyExchangeOffer>
     private var received = ByteBuffer()
 
-    init(_ captured: CapturedOffer) { self.captured = captured }
+    init(_ captured: LockedList<KeyExchangeOffer>) { self.captured = captured }
 
     func channelActive(context: ChannelHandlerContext) {
         context.writeAndFlush(NIOAny(ByteBuffer(string: "SSH-2.0-OfferReader\r\n")), promise: nil)
@@ -143,7 +136,7 @@ private final class OfferReader: ChannelInboundHandler {
         var bytes = unwrapInboundIn(data)
         received.writeBuffer(&bytes)
         guard let offer = KeyExchangeOffer(reading: received) else { return }
-        captured.keep(offer)
+        captured.add(offer)
         context.close(promise: nil)
     }
 }

@@ -32,7 +32,7 @@ actor TreeService: FakeFileService {
     }
 }
 
-/// Holds a folder's listing until the test lets it through.
+/// Holds whatever waits for it until the test opens it, and lets anything later straight through.
 actor ListingGate {
     private var isOpen = false
     private var waiting: [CheckedContinuation<Void, Never>] = []

@@ -2003,11 +2003,11 @@ final class SFTPIntegrationTests: XCTestCase {
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent("answered-" + UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: destination) }
         let before = await service.metrics()
-        let started = LockedTestFlag()
+        let started = LockedFlag()
         let transfer = Task {
             try await service.downloadManagedFile(profile: profile, path: source, allowedRoot: fixture.files,
                 destination: destination, limit: 16_777_216, progress: { update in
-                    if update.receivedBytes > 0 { _ = started.setOnce() }
+                    if update.receivedBytes > 0 { started.set() }
                 })
         }
         while !started.isSet { try await Task.sleep(for: .milliseconds(5)) }
@@ -2149,7 +2149,7 @@ final class SFTPIntegrationTests: XCTestCase {
 
     func testListingHandsOverPartialRowsAndCompletes() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Partial rows")
-        let partials = PartialSnapshots()
+        let partials = LockedList<DirectorySnapshot>()
         let final = try await service.listDirectory(profile: profile, path: fixture.files + "/thousand") { partials.add($0) }
         let seen = partials.values
         XCTAssertGreaterThan(seen.count, 1, "OpenSSH answers about 100 names at a time")
@@ -2160,7 +2160,7 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertFalse(final.entries.contains { $0.name == "." || $0.name == ".." })
 
         // Links arrive unresolved, then resolved in the result.
-        let linked = PartialSnapshots()
+        let linked = LockedList<DirectorySnapshot>()
         let result = try await service.listDirectory(profile: profile, path: fixture.files) { linked.add($0) }
         let link = "report-link.md"
         XCTAssertNil(linked.values.last?.entries.first { $0.name == link }?.link)
@@ -2614,12 +2614,11 @@ private struct HookedOfflineService: RemoteFileService, SnapshotBatchDownloading
     }
     func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
                               batch: SnapshotTransferBatch, overlapped: Bool, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        let call = hook.next(), hook = hook, first = LockedCount()
+        let call = hook.next(), hook = hook, reported = LockedTestFlag()
         await hook.onStart?(call, path)
         return try await base.downloadSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot, destination: destination,
                                                    limit: limit, batch: batch, overlapped: overlapped) { update in
-            first.increment()
-            if first.value == 1 { await hook.onFirstProgress?(call) }
+            if reported.setOnce() { await hook.onFirstProgress?(call) }
             await progress(update)
         }
     }
@@ -3148,7 +3147,7 @@ final class BoundedPreviewReaderTests: XCTestCase {
     }
 
     func testDetachedDeadlineReturnsOnCancellationWhileOperationDrains() async throws {
-        let gate = LookupGate(), finished = expectation(description: "The operation still finishes and can release its channel")
+        let gate = ListingGate(), finished = expectation(description: "The operation still finishes and can release its channel")
         let started = expectation(description: "The operation started")
         let task = Task {
             try await SFTPRemoteFileService.detachedDeadline(seconds: 10, onTimeout: {}) {
@@ -3167,7 +3166,7 @@ final class BoundedPreviewReaderTests: XCTestCase {
         await fulfillment(of: [finished], timeout: 10)
 
         // The deadline outlives a cancelled caller, so an unanswered request still releases its channel.
-        let unanswered = LookupGate(), asked = expectation(description: "The request was sent")
+        let unanswered = ListingGate(), asked = expectation(description: "The request was sent")
         let released = expectation(description: "onTimeout still runs for work that ignores cancellation")
         let abandoned = Task {
             try await SFTPRemoteFileService.detachedDeadline(seconds: 1, onTimeout: { released.fulfill() }) {
@@ -3245,10 +3244,10 @@ final class LinkResolutionSchedulingTests: XCTestCase {
     }
 
     func testCancelledListingStopsSchedulingLookups() async throws {
-        let lookups = LookupCounter(), gate = LookupGate()
+        let lookups = LockedCount(), gate = ListingGate()
         let task = Task {
             try await SFTPRemoteFileService.resolvingLinks(in: links(300)) { link in
-                await lookups.started()
+                lookups.increment()
                 // Like Citadel's requests, a sent lookup ignores task cancellation. Each one waits until the
                 // listing has been cancelled, so the first wave is still out then however slow the machine.
                 await gate.wait()
@@ -3256,24 +3255,24 @@ final class LinkResolutionSchedulingTests: XCTestCase {
             }
         }
         let window = SFTPRemoteFileService.linkResolutionWindow
-        try await waitUntil { await lookups.count >= window }
+        try await waitUntil { lookups.value >= window }
         task.cancel()
         // Every lookup sent then answers; one started after the cancellation would be counted too.
         await gate.open()
         do { _ = try await task.value; XCTFail("A cancelled listing must not return") } catch is CancellationError { }
-        let started = await lookups.count
+        let started = lookups.value
         XCTAssertEqual(started, window, "Only the first wave was sent before cancellation, and none after it")
     }
 
     func testTimeBudgetLeavesLaterLinksUnresolvedWithoutFailingTheListing() async throws {
-        let lookups = LookupCounter()
+        let lookups = LockedCount()
         // The budget ends while the first wave is still out, so nothing can follow it.
         let entries = try await SFTPRemoteFileService.resolvingLinks(in: links(300), budget: .milliseconds(100)) { link in
-            await lookups.started()
+            lookups.increment()
             try? await Task.sleep(for: .milliseconds(200))
             return .target(RemoteEntry(name: "t", path: "/t/" + link.name, kind: .file))
         }
-        let started = await lookups.count
+        let started = lookups.value
         let resolved = entries.filter { $0.link != nil }.count
         XCTAssertEqual(resolved, started, "Every lookup that was sent still completes")
         XCTAssertEqual(started, SFTPRemoteFileService.linkResolutionWindow, "No new lookups start after the budget")
@@ -3281,50 +3280,8 @@ final class LinkResolutionSchedulingTests: XCTestCase {
     }
 }
 
-private actor LookupCounter {
-    private(set) var count = 0
-    func started() { count += 1 }
-}
-
-/// Holds lookups until it is opened, and lets any that arrive later straight through.
-private actor LookupGate {
-    private var isOpen = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
-    func wait() async {
-        guard !isOpen else { return }
-        await withCheckedContinuation { waiting.append($0) }
-    }
-    func open() {
-        isOpen = true
-        let released = waiting; waiting = []
-        released.forEach { $0.resume() }
-    }
-}
-
-private final class LockedTestFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    var isSet: Bool { lock.withLock { value } }
-    /// Returns true only for the first caller.
-    func setOnce() -> Bool { lock.withLock { defer { value = true }; return !value } }
-}
-
 private actor ResumeStartRecorder {
     struct Start { let version: RemoteFileVersion?; let offset: UInt64 }
     private(set) var values: [Start] = []
     func record(version: RemoteFileVersion?, offset: UInt64) { values.append(.init(version: version, offset: offset)) }
-}
-
-private final class PartialSnapshots: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: [DirectorySnapshot] = []
-    var values: [DirectorySnapshot] { lock.lock(); defer { lock.unlock() }; return stored }
-    func add(_ value: DirectorySnapshot) { lock.lock(); stored.append(value); lock.unlock() }
-}
-
-private final class LockedCount: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored = 0
-    var value: Int { lock.lock(); defer { lock.unlock() }; return stored }
-    func increment() { lock.lock(); stored += 1; lock.unlock() }
 }

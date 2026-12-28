@@ -485,7 +485,7 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
     func testProgressShowsTheFirstFileAndTheFinishedFolderAndAtMostTenOthersASecond() async throws {
         let (store, service) = try setup()
         await service.make(root: root, folders: 4, files: 20)
-        let reports = ProgressReports(), started = ContinuousClock.now
+        let reports = LockedList<OfflineFolderProgress>(), started = ContinuousClock.now
         _ = try await store.pinFolder(profile: profile, path: root, service: service) { reports.add($0) }
         let values = reports.values, elapsed = started.duration(to: .now)
         XCTAssertTrue(values.contains { $0.files == 1 }, "The first finished file always shows")
@@ -666,11 +666,4 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
         XCTAssertTrue(saved.files.isEmpty); XCTAssertTrue(saved.folders.isEmpty)
     }
 
-}
-
-private final class ProgressReports: @unchecked Sendable {
-    private let lock = NSLock()
-    private var reports: [OfflineFolderProgress] = []
-    var values: [OfflineFolderProgress] { lock.lock(); defer { lock.unlock() }; return reports }
-    func add(_ value: OfflineFolderProgress) { lock.lock(); reports.append(value); lock.unlock() }
 }

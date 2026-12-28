@@ -71,7 +71,7 @@ final class RemoteFileManagementTests: XCTestCase {
     func testDemoDeletesFilesAndFoldersAndReportsProgress() async throws {
         let before = try await names("/Projects")
         XCTAssertTrue(before.isSuperset(of: ["Example.swift", "Thousand files", "Empty"]))
-        let progress = ProgressLog()
+        let progress = LockedList<RemoteDeleteProgress>()
         let outcome = try await service.deleteItems(profile: profile, items: [.init(path: "/Projects/Example.swift", kind: .file),
                                                                                 .init(path: "/Projects/Thousand files", kind: .directory)]) { progress.add($0) }
         XCTAssertTrue(outcome.isComplete)
@@ -270,7 +270,7 @@ final class RemoteFileManagementTests: XCTestCase {
     /// Progress is shown no more than ten times a second. A deletion that stops is described from what
     /// was last shown, so the counts are shown once more as it ends.
     func testADeletionThatStopsHasShownEverythingItRemoved() {
-        let seen = ProgressLog()
+        let seen = LockedList<RemoteDeleteProgress>()
         let tally = DeleteTally { seen.add($0) }
         tally.fail("/refused", .other)
         for _ in 0..<5 { tally.removedOne() }
@@ -393,13 +393,6 @@ final class RemoteFileManagementTests: XCTestCase {
         let back = try await names("/Projects")
         XCTAssertTrue(back.contains("Example.swift"))
     }
-}
-
-private final class ProgressLog: @unchecked Sendable {
-    private let lock = NSLock()
-    private var kept: [RemoteDeleteProgress] = []
-    func add(_ value: RemoteDeleteProgress) { lock.withLock { kept.append(value) } }
-    var values: [RemoteDeleteProgress] { lock.withLock { kept } }
 }
 
 private final class Kept: @unchecked Sendable {
