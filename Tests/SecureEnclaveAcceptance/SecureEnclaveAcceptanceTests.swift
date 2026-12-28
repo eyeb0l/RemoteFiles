@@ -17,9 +17,9 @@ final class SecureEnclaveAcceptanceTests: XCTestCase {
 
     func testSecureEnclaveKeySignsInToOpenSSHAndNeverLeavesTheDevice() async throws {
         try requireSecureEnclave()
-        // OpenSSHFixture skips without a server, and here that must fail.
-        _ = try XCTUnwrap(ProcessInfo.processInfo.environment["REMOTEFILES_SFTP_FIXTURE"], "Run under scripts/test-openssh.sh")
-        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
+        // Without a server OpenSSHFixture asks for a skip, and here that must fail.
+        guard let fixture = try? OpenSSHFixture() else { return XCTFail("Run under scripts/test-openssh.sh") }
+        let stores = try OpenSSHStores(fixture: fixture)
         let secrets = FixtureIdentitySecrets()
         let identities = IdentityStore(secretStore: secrets, biometricStore: nil, secureEnclave: enclave)
         let identity = try await identities.generateSecureEnclaveKey(name: "Secure Enclave", requiringUserPresence: false)
