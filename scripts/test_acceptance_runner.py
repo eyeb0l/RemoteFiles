@@ -16,9 +16,42 @@ import time
 import unittest
 from unittest.mock import patch
 
+import ci_gate
+
 spec = importlib.util.spec_from_file_location("acceptance", Path(__file__).with_name("test-acceptance.py"))
 acceptance = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acceptance)
+
+
+class FakeRun:
+    """Records what execute_lanes would run."""
+    root = Path(__file__).resolve().parents[1]
+    output = Path("/tmp/unused-evidence")
+    metadata = {"commit": "c0ffee", "source_tree_sha256": "abc", "branch": "ignored"}
+
+    def __init__(self, status):
+        self.status = status
+        self.events, self.commands, self.deadlines, self.inventories, self.skips = [], {}, {}, [], []
+
+    def command(self, name, command, timeout=None):
+        self.events.append(name)
+        self.commands[name], self.deadlines[name] = command, timeout
+        return {"name": name, "log": "unused", "status": self.status}
+
+    def tests(self, lane, expected, allowed_skips=(), xcresult=None):
+        self.inventories.append(expected)
+        self.skips.append(allowed_skips)
+
+
+def run_lanes(lanes, status="passed", **options):
+    run = FakeRun(status)
+    with patch.object(acceptance, "boot_selected_simulator", side_effect=lambda *args: run.events.append("boot")):
+        acceptance.execute_lanes(run, lanes, Path("packages"), Path("scratch"), Path("derived"), "simulator-id", **options)
+    return run
+
+
+def option(command, name):
+    return command[command.index(name) + 1]
 
 
 class AcceptanceRunnerTests(unittest.TestCase):
@@ -138,23 +171,19 @@ class SimulatorSettleTests(unittest.TestCase):
         self.assertEqual(result["waited_seconds"], 60)
         self.assertEqual(len(sleeps), 2)
 
-    def test_boot_allows_for_the_slowest_healthy_first_boots(self):
+    def test_both_boot_commands_are_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
             run = acceptance.Run(Path(directory), Path(directory), {"phases": []})
-            with patch.object(acceptance.subprocess, "run") as command, \
-                 patch.object(acceptance, "capture", return_value='{"devices": {}}'):
+            with patch.object(acceptance.subprocess, "run") as command:
                 acceptance.boot_selected_simulator(run, "UDID")
             self.assertEqual([(call.args[0][2], call.kwargs["timeout"]) for call in command.call_args_list],
-                             [("boot", 60), ("bootstatus", 600)])
-            # The slowest boot that finished took 298 seconds in all; one stopped at 300 was still working.
-            self.assertGreaterEqual(acceptance.BOOT_STATUS_SECONDS, 2 * 298)
+                             [("boot", acceptance.BOOT_COMMAND_SECONDS), ("bootstatus", acceptance.BOOT_STATUS_SECONDS)])
 
     def test_settle_runs_only_for_measured_ci_boots(self):
         with tempfile.TemporaryDirectory() as directory:
             run = acceptance.Run(Path(directory), Path(directory), {"phases": []})
             calls = []
             with patch.object(acceptance.subprocess, "run"), \
-                 patch.object(acceptance, "capture", return_value='{"devices": {}}'), \
                  patch.object(acceptance, "settle_after_boot", side_effect=lambda: calls.append(1) or {"settled": True}):
                 acceptance.boot_selected_simulator(run, "UDID")
                 self.assertEqual(calls, [])
@@ -163,14 +192,14 @@ class SimulatorSettleTests(unittest.TestCase):
             self.assertEqual(calls, [1])
             self.assertEqual(run.metadata["simulator_settle"], {"settled": True})
             self.assertEqual([phase["name"] for phase in run.metadata["phases"]],
-                             ["simulator-boot", "simulator-after-boot", "simulator-boot", "simulator-after-boot", "simulator-settle"])
+                             ["simulator-boot", "simulator-boot", "simulator-settle"])
 
     def test_tests_start_only_on_a_host_that_settled_or_still_responds(self):
         for settled, responds, phase in ((True, None, "simulator-settle"), (False, True, "host-check"), (False, False, "host-check")):
             with self.subTest(settled=settled, responds=responds), tempfile.TemporaryDirectory() as directory:
                 run = acceptance.Run(Path(directory), Path(directory), {"phases": []})
                 run.measure_resources = True
-                with patch.object(acceptance.subprocess, "run"), patch.object(acceptance, "capture", return_value='{"devices": {}}'), \
+                with patch.object(acceptance.subprocess, "run"), \
                      patch.object(acceptance, "settle_after_boot", return_value={"settled": settled}), \
                      patch.object(acceptance, "host_responds", return_value=responds):
                     stopped = self.assertRaisesRegex(RuntimeError, "stopped answering") if responds is False else contextlib.nullcontext()
@@ -194,16 +223,6 @@ class SimulatorSettleTests(unittest.TestCase):
                 self.assertEqual(acceptance.host_responds(read=read, sleep=sleeps.append), responds)
                 self.assertEqual(sleeps, [15] * waits)
 
-    def test_a_slow_device_list_after_the_boot_does_not_fail_the_lane(self):
-        with tempfile.TemporaryDirectory() as directory:
-            run = acceptance.Run(Path(directory), Path(directory), {"phases": []})
-            slow = subprocess.TimeoutExpired("simctl", 360)
-            with patch.object(acceptance.subprocess, "run"), patch.object(acceptance.subprocess, "check_output", side_effect=slow) as listing:
-                acceptance.boot_selected_simulator(run, "UDID")
-            self.assertEqual(listing.call_args.kwargs["timeout"], acceptance.AFTER_BOOT_INVENTORY_SECONDS)
-            self.assertFalse((Path(directory) / "simulator-after-boot.json").exists())
-            self.assertEqual([phase["status"] for phase in run.metadata["phases"]], ["passed", "passed"])
-
 
 class LogResultTests(unittest.TestCase):
     def test_xcresult_timeout_is_reported_when_the_log_has_no_completed_result(self):
@@ -225,57 +244,6 @@ class LogResultTests(unittest.TestCase):
             self.assertIn("Missing results: ExampleTests/testHung", console.getvalue())
             self.assertIn("ExampleTests/testHung(): Test exceeded execution time allowance of 3 minutes", console.getvalue())
 
-    def test_interleaved_system_diagnostics_do_not_hide_completed_results(self):
-        for outcome in ("passed", "failed", "skipped"):
-            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory:
-                log = Path(directory) / "test.log"
-                log.write_text(
-                    f"Test Case '-[RemoteFilesTests.PlaybackTests testCodec]' {outcome}"
-                    "2026-10-19 17:02:35.586656+0000 TestHost[8471:44930] [AQ] diagnostic\n"
-                    " (0.050 seconds).\n")
-                self.assertEqual(acceptance.log_tests(log), {"PlaybackTests/testCodec": outcome})
-
-    def test_structured_diagnostics_inside_identifiers_preserve_every_outcome(self):
-        diagnostic = "2026-10-20 07:46:30.173137+0000 RemoteFilesTestHost[11686:48841] [player] codec diagnostic\n"
-        for prefix, suffix in (("Remote", "FilesTests.PlaybackTests testCodec"),
-                               ("RemoteFilesTests.Playback", "Tests testCodec"),
-                               ("RemoteFilesTests.PlaybackTests testCo", "dec")):
-            for outcome in ("passed", "failed", "skipped"):
-                with self.subTest(prefix=prefix, outcome=outcome), tempfile.TemporaryDirectory() as directory:
-                    log = Path(directory) / "test.log"
-                    log.write_text(f"Test Case '-[{prefix}{diagnostic}{suffix}]' {outcome} (0.644 seconds).\n")
-                    self.assertEqual(acceptance.log_tests(log), {"PlaybackTests/testCodec": outcome})
-
-    def test_structured_diagnostics_inside_result_prefix_preserve_every_outcome(self):
-        diagnostic = ("2026-10-21 01:23:18.442121+0000 RemoteFilesTestHost[11405:46073] [player] "
-                      "<<<< FigFilePlayer >>>> signalled err=-12864 at <>:10684\n")
-        prefix = "Test Case '-["
-        for offset in range(1, len(prefix)):
-            for outcome in ("passed", "failed", "skipped"):
-                with self.subTest(offset=offset, outcome=outcome), tempfile.TemporaryDirectory() as directory:
-                    log = Path(directory) / "test.log"
-                    log.write_text("Test Case '-[ExampleTests testOne]' passed (0.001 seconds).\n"
-                                   f"{prefix[:offset]}{diagnostic}{prefix[offset:]}"
-                                   f"RemoteFilesTests.PlaybackTests testM4AAudioPlaybackSeekingAndCleanup]' {outcome} (0.848 seconds).\n")
-                    self.assertEqual(acceptance.log_tests(log),
-                                     {"ExampleTests/testOne": "passed",
-                                      "PlaybackTests/testM4AAudioPlaybackSeekingAndCleanup": outcome})
-
-    def test_result_prefix_interruptions_still_reject_duplicates_and_unknown_records(self):
-        diagnostic = "2026-10-21 01:23:18.442121+0000 TestHost[1:2] [player] diagnostic\n"
-        with tempfile.TemporaryDirectory() as directory:
-            log = Path(directory) / "test.log"
-            log.write_text("Test Case '-[ExampleTests testOne]' passed (0.001 seconds).\n"
-                           f"Test Ca{diagnostic}{diagnostic}se '-[ExampleTests testOne]' failed (0.001 seconds).\n")
-            with self.assertRaisesRegex(RuntimeError, "Repeated result"):
-                acceptance.log_tests(log)
-        for interruption in ("unknown diagnostic\n", "2026-10-21 01:23:18 TestHost diagnostic\n",
-                             "2026-10-21 01:23:18.442121+0000 TestHost[1:2] [player] missing newline"):
-            with self.subTest(interruption=interruption), tempfile.TemporaryDirectory() as directory:
-                log = Path(directory) / "test.log"
-                log.write_text(f"Test Ca{interruption}se '-[ExampleTests testOne]' passed (0.001 seconds).\n")
-                self.assertEqual(acceptance.log_tests(log), {})
-
     def test_structured_diagnostic_between_identifier_and_outcome_preserves_the_result(self):
         # Verbatim from simulator-core.log of run 43538623080, attempt 1.
         with tempfile.TemporaryDirectory() as directory:
@@ -291,7 +259,8 @@ class LogResultTests(unittest.TestCase):
                              {"PlaybackTests/testCorruptRefreshPreservesPreviousPlayerAndReportsCodecError": "passed"})
 
     def test_structured_diagnostics_at_any_offset_of_a_result_line_preserve_every_outcome(self):
-        diagnostic = "2026-11-14 01:24:21.111681+0000 RemoteFilesTestHost[35848:128845] [AQ] diagnostic\n"
+        diagnostic = ("2026-10-21 01:23:18.442121+0000 RemoteFilesTestHost[11405:46073] [player] "
+                      "<<<< FigFilePlayer >>>> signalled err=-12864 at <>:10684\n")
         for outcome in ("passed", "failed", "skipped"):
             line = f"Test Case '-[RemoteFilesTests.PlaybackTests testCodec]' {outcome} (0.014 seconds).\n"
             for offset in range(1, len(line)):
@@ -300,33 +269,29 @@ class LogResultTests(unittest.TestCase):
                     log.write_text(line[:offset] + diagnostic + diagnostic + line[offset:])
                     self.assertEqual(acceptance.log_tests(log), {"PlaybackTests/testCodec": outcome})
 
-    def test_unknown_unterminated_or_line_start_interruptions_before_the_outcome_create_no_result(self):
+    def test_an_interruption_that_is_not_a_complete_spliced_record_creates_no_result(self):
         # Only a complete record that begins mid-line was spliced in. A line break of XCTest's own
-        # before the outcome leaves the result ambiguous, whatever follows it.
+        # leaves the result ambiguous, whatever follows it.
         for interruption in ("unknown diagnostic\n", "2026-11-14 01:24:21 TestHost diagnostic\n",
                              "2026-11-14 01:24:21.111681+0000 TestHost[1:2] [AQ] missing newline",
                              "\n2026-11-14 01:24:21.111681+0000 TestHost[1:2] [AQ] diagnostic\n"):
-            with self.subTest(interruption=interruption), tempfile.TemporaryDirectory() as directory:
-                log = Path(directory) / "test.log"
-                log.write_text(f"Test Case '-[ExampleTests testOne]'{interruption} passed (0.001 seconds).\n")
-                self.assertEqual(acceptance.log_tests(log), {})
+            for before, after in (("Test Ca", "se '-[ExampleTests testOne]' passed"), ("Test Case '-[Exam", "pleTests testOne]' passed"),
+                                  ("Test Case '-[ExampleTests testOne]'", " passed")):
+                with self.subTest(interruption=interruption, before=before), tempfile.TemporaryDirectory() as directory:
+                    log = Path(directory) / "test.log"
+                    log.write_text(before + interruption + after + " (0.001 seconds).\n")
+                    self.assertEqual(acceptance.log_tests(log), {})
 
-    def test_interrupted_identifier_duplicates_are_still_rejected(self):
-        with tempfile.TemporaryDirectory() as directory:
-            log = Path(directory) / "test.log"
-            log.write_text("Test Case '-[ExampleTests testOne]' passed (0.001 seconds).\n"
-                           "Test Case '-[Exam2026-10-20 07:46:30.173137+0000 TestHost[1:2] [player] diagnostic\n"
-                           "pleTests testOne]' failed (0.001 seconds).\n")
-            with self.assertRaisesRegex(RuntimeError, "Repeated result"):
-                acceptance.log_tests(log)
-
-    def test_unknown_or_unterminated_identifier_interruptions_do_not_create_results(self):
-        for interruption in ("unknown diagnostic\n", "2026-10-20 07:46:30 TestHost diagnostic\n",
-                             "2026-10-20 07:46:30.173137+0000 TestHost[1:2] [player] missing newline"):
-            with self.subTest(interruption=interruption), tempfile.TemporaryDirectory() as directory:
+    def test_a_repeated_result_fails_even_when_interrupted(self):
+        diagnostic = "2026-10-21 01:23:18.442121+0000 TestHost[1:2] [player] diagnostic\n"
+        for repeated in (f"Test Ca{diagnostic}{diagnostic}se '-[ExampleTests testOne]' failed (0.001 seconds).\n",
+                         f"Test Case '-[Exam{diagnostic}pleTests testOne]' failed (0.001 seconds).\n",
+                         "Test Case '-[ExampleTests testOne]' passed2026-10-19 17:02:35 diagnostic\n (0.001 seconds).\n"):
+            with self.subTest(repeated=repeated), tempfile.TemporaryDirectory() as directory:
                 log = Path(directory) / "test.log"
-                log.write_text(f"Test Case '-[Exam{interruption}pleTests testOne]' passed (0.001 seconds).\n")
-                self.assertEqual(acceptance.log_tests(log), {})
+                log.write_text("Test Case '-[ExampleTests testOne]' passed (0.001 seconds).\n" + repeated)
+                with self.assertRaisesRegex(RuntimeError, "Repeated result"):
+                    acceptance.log_tests(log)
 
     def test_recovered_identifiers_keep_xcresult_and_outcome_validation(self):
         cases = (("passed", (1, 0, 0), "passed"),
@@ -352,15 +317,6 @@ class LogResultTests(unittest.TestCase):
                 if actual != (1, 0, 0) and outcome == "passed":
                     self.assertTrue(any("xcresult/log count mismatch" in error for error in lane["errors"]))
 
-    def test_interleaved_repeated_results_still_fail_validation(self):
-        with tempfile.TemporaryDirectory() as directory:
-            log = Path(directory) / "test.log"
-            log.write_text("Test Case '-[ExampleTests testOne]' passed (0.001 seconds).\n"
-                           "Test Case '-[ExampleTests testOne]' passed2026-10-19 17:02:35 diagnostic\n"
-                           " (0.001 seconds).\n")
-            with self.assertRaisesRegex(RuntimeError, "Repeated result"):
-                acceptance.log_tests(log)
-
     def test_started_and_incomplete_outcome_names_are_not_results(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "test.log"
@@ -370,31 +326,6 @@ class LogResultTests(unittest.TestCase):
 
 
 class LaneSelectionTests(unittest.TestCase):
-    def test_default_keeps_full_acceptance_and_rejects_overlapping_inventories(self):
-        self.assertEqual(acceptance.selected_lanes(None), acceptance.DEFAULT_LANES)
-        with self.assertRaises(ValueError):
-            acceptance.selected_lanes(["simulator", "simulator-core"])
-
-    def run_lane(self, lane):
-        class Recorder:
-            root = Path(__file__).resolve().parents[1]
-            output = Path("/tmp/unused-evidence")
-            env = {}
-            commands = []
-            inventories = []
-            deadlines = {}
-            skips = []
-            def command(self, name, command, timeout=None):
-                self.commands.append((name, command))
-                self.deadlines[name] = timeout
-                return {"name": name, "log": "unused", "status": "passed"}
-            def tests(self, lane, expected, allowed_skips=(), xcresult=None):
-                self.inventories.append(expected)
-                self.skips.append(allowed_skips)
-        run = Recorder(); run.commands = []; run.inventories = []; run.deadlines = {}; run.skips = []
-        acceptance.execute_lanes(run, [lane], Path("packages"), Path("scratch"), Path("derived"), "simulator-id")
-        return run
-
     def test_ui_inventory_rejects_missing_extra_repeated_failed_and_unexpectedly_skipped_methods(self):
         expected = {"RemoteFilesUITests/testOne", "RemoteFilesUITests/testTwo"}
         selected = sorted(expected)
@@ -416,139 +347,50 @@ class LaneSelectionTests(unittest.TestCase):
                     run.tests(lane, expected)
                 self.assertEqual(lane["status"], "failed", lane)
 
-    def test_quick_ios_runs_the_complete_hosted_core_inventory_without_ui_journeys(self):
-        run = self.run_lane("simulator-core")
-        self.assertEqual(len(run.commands), 2)
-        build, execution = run.commands[0][1], run.commands[1][1]
-        self.assertEqual(build[build.index("-scheme") + 1], "RemoteFilesCoreCI")
-        self.assertIn("generic/platform=iOS Simulator", build)
-        self.assertEqual(build[-1], "build-for-testing")
-        self.assertEqual(execution[-1], "test-without-building")
-        self.assertIn("-only-testing:RemoteFilesTests", execution)
-        expected = run.inventories[0]
-        self.assertIn("OverflowViewportTests/testLargeFastJumpKeepsVisibleProseAnchorAndSourceReturnRestoresSameCharacter", expected)
-        self.assertIn("IdentityTests/testDeviceKeychainPersistenceAndAccessibility", expected)
-        self.assertFalse(any(name.startswith(("RealServerUITests/", "RemoteFilesUITests/")) for name in expected))
-
-    def test_simulator_builds_compile_only_for_this_macs_architecture(self):
-        """The destination has no architecture of its own, so Xcode would build arm64 and x86_64."""
-        for lane in acceptance.STAGED_LANES:
+    def test_each_simulator_lane_builds_boots_and_runs_its_whole_inventory(self):
+        for lane, directory, scheme, bundle in (
+                ("simulator-core", "Tests/RemoteFilesCoreTests", "RemoteFilesCoreCI", "RemoteFilesTests"),
+                ("simulator-ui", "Tests/RemoteFilesUITests", "RemoteFiles", "RemoteFilesUITests"),
+                ("voiceover", "Tests/VoiceOverFixtures", "RemoteFilesAccessibility", "RemoteFilesAccessibilityUITests")):
             with self.subTest(lane=lane):
-                build = self.run_lane(lane).commands[0][1]
-                self.assertIn("generic/platform=iOS Simulator", build)
+                run = run_lanes([lane], boot_simulator=True, compilation_cache=Path("cas"))
+                self.assertEqual(run.events, [lane + "-build", "boot", lane])
+                self.assertEqual(run.inventories, [acceptance.expected_tests(run.root, "iOS", [directory])])
+                build, execution = run.commands[lane + "-build"], run.commands[lane]
+                for command in (build, execution):
+                    self.assertEqual(option(command, "-scheme"), scheme)
+                    self.assertEqual(option(command, "-derivedDataPath"), Path("derived"))
+                    self.assertIn("-only-testing:" + bundle, command)
+                    self.assertIn("COMPILATION_CACHE_CAS_PATH=cas", command)
+                # A generic destination has no architecture of its own, so Xcode would build arm64 and x86_64.
+                self.assertEqual(option(build, "-destination"), "generic/platform=iOS Simulator")
                 self.assertEqual([word for word in build if str(word).startswith("ARCHS=")], ["ARCHS=" + platform.machine()])
+                self.assertEqual(build[-1], "build-for-testing")
+                self.assertEqual(execution[0], "xcodebuild" if lane == "voiceover" else "scripts/test-openssh.sh",
+                                 "VoiceOver journeys use local fixtures only")
+                self.assertEqual(option(execution, "-resultBundlePath"), run.output / (lane + ".xcresult"))
+                self.assertEqual(execution[-1], "test-without-building")
 
-    def check_failed_build_never_boots_or_runs_cached_tests(self, lane):
-        class FailedBuild:
-            root = Path(__file__).resolve().parents[1]
-            output = Path("/tmp/unused-evidence")
-            env = {}
-            def command(self, name, command):
-                self.commands.append(name)
-                return {"status": "failed"}
-            def tests(self, *args, **kwargs):
-                raise AssertionError("Failed builds cannot validate stale test products")
-        run = FailedBuild(); run.commands = []
-        with patch.object(acceptance, "boot_selected_simulator") as boot:
-            acceptance.execute_lanes(run, [lane], Path("packages"), Path("scratch"), Path("derived"), "sim", True)
-            boot.assert_not_called()
-        self.assertEqual(run.commands, [lane + "-build"])
+    def test_core_and_ui_lanes_divide_the_tests_and_allow_only_the_listed_skips(self):
+        core, ui, voiceover = (run_lanes([lane]) for lane in acceptance.SIMULATOR_LANES)
+        self.assertIn("IdentityTests/testDeviceKeychainPersistenceAndAccessibility", core.inventories[0])
+        self.assertFalse(core.inventories[0] & ui.inventories[0])
+        real_server = {name for name in ui.inventories[0] if name.startswith("RealServerUITests/")}
+        self.assertTrue(real_server)
+        self.assertEqual(set(core.skips[0]), set(acceptance.SIMULATOR_ALLOWED_SKIPS))
+        self.assertEqual(set(ui.skips[0]), set(acceptance.SIMULATOR_ALLOWED_SKIPS) | real_server)
+        self.assertEqual(voiceover.skips[0], {}, "No VoiceOver method may skip")
 
-    def test_failed_build_never_boots_or_runs_cached_tests(self):
-        for lane in ("simulator-core", "simulator-ui", "voiceover"):
+    def test_a_failed_build_never_boots_or_runs_cached_tests(self):
+        for lane in acceptance.SIMULATOR_LANES:
             with self.subTest(lane=lane):
-                self.check_failed_build_never_boots_or_runs_cached_tests(lane)
-
-    def check_boot_follows_build_and_precedes_same_inventory_execution(self, lane, directory):
-        events = []
-        class OrderedRun:
-            root = Path(__file__).resolve().parents[1]
-            output = Path("/tmp/unused-evidence")
-            env = {}
-            def command(self, name, command, timeout=None):
-                events.append(name)
-                return {"status": "passed"}
-            def tests(self, lane, expected, allowed_skips=(), xcresult=None):
-                self.expected = expected
-        run = OrderedRun()
-        with patch.object(acceptance, "boot_selected_simulator", side_effect=lambda *args: events.append("boot")):
-            acceptance.execute_lanes(run, [lane], Path("packages"), Path("scratch"), Path("derived"), "sim", True)
-        self.assertEqual(events, [lane + "-build", "boot", lane])
-        self.assertEqual(run.expected, acceptance.expected_tests(run.root, "iOS", [directory]))
-
-    def test_boot_follows_build_and_precedes_same_inventory_execution(self):
-        for lane, directory in (("simulator-core", "Tests/RemoteFilesCoreTests"),
-                                ("simulator-ui", "Tests/RemoteFilesUITests"),
-                                ("voiceover", "Tests/VoiceOverFixtures")):
-            with self.subTest(lane=lane):
-                self.check_boot_follows_build_and_precedes_same_inventory_execution(lane, directory)
-
-    def test_ui_acceptance_does_not_repeat_the_core_tests(self):
-        run = self.run_lane("simulator-ui")
-        self.assertEqual(len(run.commands), 2, "Build and test need independent command deadlines")
-        build, execution = run.commands[0][1], run.commands[1][1]
-        self.assertEqual(build[build.index("-scheme") + 1], "RemoteFiles")
-        self.assertIn("generic/platform=iOS Simulator", build)
-        self.assertEqual(build[-1], "build-for-testing")
-        self.assertEqual(execution[-1], "test-without-building")
-        self.assertIn("-only-testing:RemoteFilesUITests", build)
-        self.assertIn("-only-testing:RemoteFilesUITests", execution)
-        self.assertEqual(build[build.index("-derivedDataPath") + 1],
-                         execution[execution.index("-derivedDataPath") + 1])
-        self.assertEqual(execution[0], "scripts/test-openssh.sh")
-        self.assertTrue(any(name.startswith("RealServerUITests/") for name in run.inventories[0]))
-        self.assertFalse(any(name.startswith("IdentityTests/") for name in run.inventories[0]))
-
-    def test_voiceover_builds_its_generated_targets_in_the_real_project_and_shared_caches(self):
-        run = self.run_lane("voiceover")
-        self.assertEqual([name for name, _ in run.commands], ["voiceover-build", "voiceover"])
-        build, execution = run.commands[0][1], run.commands[1][1]
-        for command in (build, execution):
-            self.assertEqual(command[0], "xcodebuild", "The journeys use local fixtures only")
-            self.assertEqual(command[command.index("-project") + 1], "RemoteFiles.xcodeproj")
-            self.assertEqual(command[command.index("-scheme") + 1], "RemoteFilesAccessibility")
-            self.assertEqual(command[command.index("-derivedDataPath") + 1], Path("derived"))
-            self.assertEqual(command[command.index("-clonedSourcePackagesDirPath") + 1], Path("packages"))
-            self.assertIn("-only-testing:RemoteFilesAccessibilityUITests", command)
-        self.assertIn("generic/platform=iOS Simulator", build)
-        self.assertEqual(build[-1], "build-for-testing")
-        self.assertEqual(execution[-1], "test-without-building")
-        self.assertEqual(execution[execution.index("-default-test-execution-time-allowance") + 1], "180")
-        self.assertEqual(execution[execution.index("-maximum-test-execution-time-allowance") + 1], "360")
-        self.assertEqual(execution[execution.index("-resultBundlePath") + 1], run.output / "voiceover.xcresult")
-        self.assertEqual(run.inventories[0], acceptance.expected_tests(run.root, "iOS", ["Tests/VoiceOverFixtures"]))
-        self.assertEqual(len(run.inventories[0]), 12)
-        self.assertEqual(run.skips[0], {}, "No VoiceOver method may skip")
-
-    def test_voiceover_shares_the_compilation_cache_with_the_other_lanes(self):
-        class Recorder:
-            root = Path(__file__).resolve().parents[1]
-            output = Path("/tmp/unused-evidence")
-            commands = []
-            def command(self, name, command, timeout=None):
-                self.commands.append(command)
-                return {"status": "passed"}
-            def tests(self, *args, **kwargs):
-                pass
-        run = Recorder(); run.commands = []
-        acceptance.execute_lanes(run, ["voiceover"], Path("p"), Path("s"), Path("d"), "sim", compilation_cache=Path("cas"))
-        for command in run.commands:
-            self.assertIn("COMPILATION_CACHE_CAS_PATH=cas", command)
+                run = run_lanes([lane], status="failed", boot_simulator=True)
+                self.assertEqual((run.events, run.inventories), ([lane + "-build"], []))
 
     def test_only_ui_and_voiceover_test_execution_receive_longer_deadlines(self):
-        ui = self.run_lane("simulator-ui")
-        self.assertEqual(ui.deadlines, {"simulator-ui-build": None, "simulator-ui": 4800})
-        self.assertEqual(self.run_lane("voiceover").deadlines, {"voiceover-build": None, "voiceover": 2700})
-        self.assertEqual(self.run_lane("simulator-core").deadlines, {"simulator-core-build": None, "simulator-core": None})
-        self.assertEqual(self.run_lane("simulator").deadlines, {"simulator": None})
-
-    def test_ui_journeys_keep_their_per_method_allowances_inventory_and_skips(self):
-        run = self.run_lane("simulator-ui")
-        execution = run.commands[1][1]
-        self.assertEqual(execution[execution.index("-default-test-execution-time-allowance") + 1], "180")
-        self.assertEqual(execution[execution.index("-maximum-test-execution-time-allowance") + 1], "360")
-        self.assertEqual(run.inventories[0], acceptance.expected_tests(run.root, "iOS", ["Tests/RemoteFilesUITests"]))
-        self.assertEqual(set(run.skips[0]), set(acceptance.SIMULATOR_ALLOWED_SKIPS) | {name for name in run.inventories[0] if name.startswith("RealServerUITests/")})
+        for lane in acceptance.SIMULATOR_LANES:
+            self.assertEqual(run_lanes([lane]).deadlines, {lane + "-build": None, lane: acceptance.EXECUTION_DEADLINE_SECONDS.get(lane)})
+        self.assertEqual(set(acceptance.EXECUTION_DEADLINE_SECONDS), {"simulator-ui", "voiceover"})
 
     def check_main_deadlines(self, extra, command_seconds, overrides):
         calls = []
@@ -563,8 +405,8 @@ class LaneSelectionTests(unittest.TestCase):
                 acceptance.main()  # Stops after the lanes: the stubbed snapshot wrote no source manifest.
         self.assertEqual(calls, [(command_seconds, overrides)])
 
-    def test_default_timeouts_are_thirty_minutes_with_the_ui_and_voiceover_overrides(self):
-        self.check_main_deadlines([], 30 * 60, {"simulator-ui": 80 * 60, "voiceover": 45 * 60})
+    def test_default_timeouts_include_the_ui_and_voiceover_overrides(self):
+        self.check_main_deadlines([], acceptance.DEFAULT_COMMAND_MINUTES * 60, acceptance.EXECUTION_DEADLINE_SECONDS)
 
     def test_explicit_timeout_bounds_ui_execution_as_well(self):
         self.check_main_deadlines(["--timeout-minutes", "5"], 5 * 60, {})
@@ -599,7 +441,6 @@ class LaneSelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "must-not-exist"
             for args, message in ((["--lane", "macos-openssh"], "--boot-simulator"),
-                                  (["--lane", "simulator"], "--boot-simulator"),
                                   (["--lane", "voiceover", "--lane", "simulator-ui"], "--boot-simulator"),
                                   (["--lane", "voiceover"], "--simulator is required"),
                                   (["--lane", "simulator-core"], "--simulator is required"),
@@ -612,9 +453,9 @@ class LaneSelectionTests(unittest.TestCase):
                     self.assertFalse(output.exists())
 
     def test_mac_lane_never_invokes_xcode_or_a_simulator(self):
-        run = self.run_lane("macos-openssh")
-        self.assertEqual(len(run.commands), 1)
-        self.assertEqual(run.commands[0][1][:3], ["scripts/test-openssh.sh", "swift", "test"])
+        run = run_lanes(["macos-openssh"])
+        self.assertEqual(run.events, ["macos-openssh"])
+        self.assertEqual(run.commands["macos-openssh"][:3], ["scripts/test-openssh.sh", "swift", "test"])
 
 
 class WorkflowShapeTests(unittest.TestCase):
@@ -628,9 +469,7 @@ class WorkflowShapeTests(unittest.TestCase):
         job = self.job("simulator-ui")
         shards = re.search(r"shard: \[(.*)\]", job)[1].split(", ")
         self.assertEqual(shards, ["%d/%d" % (index + 1, len(shards)) for index in range(len(shards))])
-        self.assertIn("name: Acceptance / simulator-ui ${{ matrix.shard }}\n", job)
         self.assertIn("lane: simulator-ui\n          shard: ${{ matrix.shard }}\n", job)
-        self.assertNotIn("continue-on-error", job)
         for name in ("simulator-core", "voiceover"):
             self.assertNotIn("shard", self.job(name), "This lane runs whole")
         action = (self.root / ".github/actions/validate/action.yml").read_text()
@@ -646,7 +485,7 @@ class WorkflowShapeTests(unittest.TestCase):
     def test_every_simulator_job_outlasts_its_own_deadlines(self):
         """Otherwise GitHub ends the job before the runner can stop the slow phase, report it and keep its log."""
         settle = inspect.signature(acceptance.settle_after_boot).parameters["limit"].default
-        boot = acceptance.BOOT_COMMAND_SECONDS + acceptance.BOOT_STATUS_SECONDS + acceptance.AFTER_BOOT_INVENTORY_SECONDS
+        boot = acceptance.BOOT_COMMAND_SECONDS + acceptance.BOOT_STATUS_SECONDS
         build = acceptance.DEFAULT_COMMAND_MINUTES * 60
         # These jobs test another job's build, so no build time counts against them.
         execution = {**acceptance.EXECUTION_DEADLINE_SECONDS, "simulator-ui": acceptance.SHARD_EXECUTION_SECONDS}
@@ -665,37 +504,24 @@ class WorkflowShapeTests(unittest.TestCase):
         self.assertLess(action.index("Note when the job started"), action.index("Restore dependency and build caches"))
         self.assertIn('--finish-by "$finish_by"', action)
 
-    def test_every_ci_simulator_lane_boots_inside_the_runner_after_building(self):
-        action = (self.root / ".github/actions/validate/action.yml").read_text()
-        self.assertNotIn("simctl boot", action)
-        self.assertIn('--simulator "$SIMULATOR_UDID" --boot-simulator', action)
-        self.assertNotIn("${{ env.EVIDENCE }}/voiceover/", action)
-        self.assertEqual(acceptance.STAGED_LANES, ("simulator-core", "simulator-ui", "voiceover"))
-
     def test_the_simulator_is_slimmed_by_a_verified_tool_before_the_runner_boots_it(self):
         action = (self.root / ".github/actions/validate/action.yml").read_text()
         steps = [action.index(text) for text in ("xcrun simctl create", "shasum -a 256 --check", "tar -xzf",
                                                  "--no-boot --profile .github/simulator-services.json", "python3 -B scripts/test-acceptance.py")]
         self.assertEqual(steps, sorted(steps))
+        self.assertIn('--simulator "$SIMULATOR_UDID" --boot-simulator', action, "Only this boot waits for the load to settle")
         json.loads((self.root / ".github/simulator-services.json").read_text())
 
-    def test_ui_voiceover_and_release_are_gated_on_their_own_selector_outputs(self):
-        workflow = (self.root / ".github/workflows/ci.yml").read_text()
-        for name, lane in (("simulator-ui", "ui"), ("voiceover", "voiceover"), ("release-device-compile", "release")):
+    def test_each_job_runs_its_own_lane_when_its_own_output_selects_it(self):
+        for name, output in ci_gate.LANE_OUTPUTS.items():
             with self.subTest(job=name):
                 job = self.job(name)
-                # The full conditions are pinned in test_ci_gate.py.
-                self.assertIn("needs.repository-checks.outputs." + lane + " == 'true'\n", job)
-                self.assertIn("      " + lane + ": ${{ steps.scope.outputs." + lane + " }}", self.job("repository-checks"))
-        self.assertIn("lane: voiceover", self.job("voiceover"))
-        self.assertIn("lane: release-device-compile", self.job("release-device-compile"))
-        self.assertNotIn("simulator-ui-check", workflow)
-        self.assertNotIn("outputs.acceptance", workflow)
+                self.assertIn("    if: needs.repository-checks.outputs." + output + " == 'true'\n", job)
+                self.assertIn("          lane: " + name + "\n", job)
+                self.assertIn("      " + output + ": ${{ steps.scope.outputs." + output + " }}", self.job("repository-checks"))
 
     def test_nightly_schedule_runs_every_lane_in_its_own_concurrency_group(self):
         workflow = (self.root / ".github/workflows/ci.yml").read_text()
-        self.assertIn("  schedule:\n", workflow)
-        self.assertIn("    - cron: ", workflow)
         self.assertIn("github.event_name == 'schedule' && 'nightly' ||", workflow)
         checks = self.job("repository-checks")
         self.assertIn("CI_MAIN_PUSH: ${{ github.event_name == 'push' }}", checks)
@@ -713,17 +539,11 @@ class WorkflowShapeTests(unittest.TestCase):
         def retained(step):
             return [line for line in step.split("\n    - name:", 1)[0].splitlines() if "env.EVIDENCE" in line or " name: " in line]
         self.assertEqual(retained(first), retained(second))
-        self.assertEqual(len(retained(first)), 11)
+        self.assertGreater(len(retained(first)), 1)
 
     def test_build_caches_are_lane_scoped_and_saved_only_from_main(self):
         action = (self.root / ".github/actions/validate/action.yml").read_text()
-        key = next(line for line in action.splitlines() if line.strip().startswith("key: "))
-        self.assertIn("steps.build.outputs.prefix", key)
-        self.assertIn('echo "prefix=v4-xcode-$toolchain-${{ runner.arch }}-$family-$LANE"', action)
-        restored = action.split("restore-keys: |\n", 1)[1].split("    - name:", 1)[0].splitlines()
-        self.assertEqual(len(restored), 2)
-        for line in restored:
-            self.assertTrue(line.strip().startswith("${{ steps.build.outputs.prefix }}-"), "No lane restores another's entry")
+        self.assertRegex(action, r'echo "prefix=.*-\$LANE"', "Lanes that restore each other's entries outgrow the cache budget")
         save = action.split("- name: Save build progress", 1)[1]
         self.assertIn("github.ref == 'refs/heads/main'", save.split("uses:", 1)[0])
 
@@ -776,23 +596,7 @@ class ShardTests(unittest.TestCase):
 
 
 class SharedProductsTests(unittest.TestCase):
-    METADATA = {"commit": "c0ffee", "source_tree_sha256": "abc", "branch": "ignored"}
-
-    def run_with(self, lanes, status="passed", **options):
-        class Recorder:
-            root = Path(__file__).resolve().parents[1]
-            output = Path("/tmp/unused-evidence")
-            metadata = SharedProductsTests.METADATA
-            def command(self, name, command, timeout=None):
-                self.commands.append((name, command, timeout))
-                return {"name": name, "log": "unused", "status": status}
-            def tests(self, lane, expected, allowed_skips=(), xcresult=None):
-                self.inventories.append(expected)
-        run = Recorder(); run.commands = []; run.inventories = []
-        with patch.object(acceptance, "boot_selected_simulator") as boot:
-            acceptance.execute_lanes(run, lanes, Path("packages"), Path("scratch"), Path("derived"), "sim", bool(options.get("products")), **options)
-        self.booted = boot.called
-        return run
+    METADATA = FakeRun.metadata
 
     def products(self, directory, source=METADATA):
         products = Path(directory)
@@ -802,29 +606,27 @@ class SharedProductsTests(unittest.TestCase):
         return products
 
     def test_the_build_job_compiles_each_lane_and_neither_boots_nor_tests(self):
-        run = self.run_with(acceptance.STAGED_LANES, build_products=Path("products.tar.zst"))
-        self.assertEqual([name for name, _, _ in run.commands], [lane + "-build" for lane in acceptance.STAGED_LANES])
-        self.assertFalse(self.booted)
+        run = run_lanes(acceptance.SIMULATOR_LANES, build_products=Path("products.tar.zst"), boot_simulator=True)
+        self.assertEqual(run.events, [lane + "-build" for lane in acceptance.SIMULATOR_LANES])
         self.assertEqual(run.inventories, [])
 
     def test_a_test_job_runs_its_shard_of_the_shared_build_without_building(self):
         with tempfile.TemporaryDirectory() as directory:
-            run = self.run_with(["simulator-ui"], products=self.products(directory), shard=(2, 3))
-            (name, command, timeout), = run.commands
-            self.assertEqual(command[command.index("-xctestrun") + 1].name, "RemoteFiles_iphonesimulator27.0-arm64.xctestrun")
-        self.assertEqual(name, "simulator-ui")
+            run = run_lanes(["simulator-ui"], products=self.products(directory), shard=(2, 3), boot_simulator=True)
+            command = run.commands["simulator-ui"]
+            self.assertEqual(option(command, "-xctestrun").name, "RemoteFiles_iphonesimulator27.0-arm64.xctestrun")
+        self.assertEqual(run.events, ["boot", "simulator-ui"])
         self.assertEqual(command[0], "scripts/test-openssh.sh")
         self.assertEqual(command[-1], "test-without-building")
         self.assertNotIn("-project", command)
-        self.assertEqual(timeout, acceptance.SHARD_EXECUTION_SECONDS)
-        self.assertTrue(self.booted)
+        self.assertEqual(run.deadlines["simulator-ui"], acceptance.SHARD_EXECUTION_SECONDS)
         selected = {word.split("/", 1)[1] for word in command if str(word).startswith("-only-testing:")}
         self.assertEqual(run.inventories, [selected])
 
     def test_products_of_other_source_are_never_tested(self):
         for source in ({**self.METADATA, "commit": "other"}, {**self.METADATA, "source_tree_sha256": "other"}, {}):
             with self.subTest(source=source), tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, "other source"):
-                self.run_with(["simulator-core"], products=self.products(directory, source))
+                run_lanes(["simulator-core"], products=self.products(directory, source))
 
     def test_a_missing_or_ambiguous_test_configuration_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:

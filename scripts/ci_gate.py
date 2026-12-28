@@ -19,27 +19,21 @@ BUILD_OUTPUTS = ("quick", "ui", "voiceover")
 
 
 def validate(needs):
-    """Validate GitHub's needs context without treating missing outputs as false."""
-    if not isinstance(needs, dict):
-        return ["Expected a needs object"]
-    errors = []
+    """List what is wrong with GitHub's needs context. A missing selection is an error, never a skip."""
     expected = {"repository-checks", BUILD_JOB, *LANE_OUTPUTS}
     if set(needs) != expected:
-        errors.append("Expected dependencies: " + ", ".join(sorted(expected)))
-    repository = needs.get("repository-checks")
-    if not isinstance(repository, dict) or repository.get("result") != "success":
+        return ["Expected dependencies: " + ", ".join(sorted(expected))]
+    errors = []
+    if needs["repository-checks"]["result"] != "success":
         errors.append("repository-checks must succeed")
-    outputs = repository.get("outputs") if isinstance(repository, dict) else None
-    if not isinstance(outputs, dict):
-        outputs = {}
+    outputs = needs["repository-checks"]["outputs"]
     selections = {job: outputs.get(output) for job, output in LANE_OUTPUTS.items()}
     selections[BUILD_JOB] = "true" if any(outputs.get(output) == "true" for output in BUILD_OUTPUTS) else "false"
     for job, selected in selections.items():
         if selected not in ("true", "false"):
             errors.append(f"{LANE_OUTPUTS[job]}: expected an explicit true/false selection")
             continue
-        dependency = needs.get(job)
-        result = dependency.get("result") if isinstance(dependency, dict) else None
+        result = needs[job]["result"]
         # Even an unselected job must not hide a failure or cancellation if it ran.
         allowed = ("success",) if selected == "true" else ("success", "skipped")
         if result not in allowed:
@@ -48,15 +42,10 @@ def validate(needs):
 
 
 def main():
-    try:
-        needs = json.loads(os.environ["CI_NEEDS"])
-    except (KeyError, ValueError) as error:
-        print("CI gate failed: invalid CI_NEEDS: " + str(error), file=sys.stderr)
-        return 1
-    errors = validate(needs)
+    errors = validate(json.loads(os.environ["CI_NEEDS"]))
+    for error in errors:
+        print("CI gate failed: " + error, file=sys.stderr)
     if errors:
-        for error in errors:
-            print("CI gate failed: " + error, file=sys.stderr)
         return 1
     print("CI gate passed: repository checks and all selected lanes succeeded; other lanes succeeded or intentionally skipped")
     return 0

@@ -159,7 +159,7 @@ lane, which receives 40 minutes for each shard, or 80 for the whole
 journey inventory run locally. Job ceilings are 55 minutes for the macOS lane, 45 for Release, 75 for the
 build and the core lane, 85 for each UI shard and 90 for VoiceOver, each longer than its phases may take together. GitHub keeps no log or evidence from
 a job it ends itself, so the runner also stops a build or test command still running 15 minutes before the
-ceiling, and reports it as a failure. Booting and settling keep their own limits, about 27 minutes in all; methods receive 180/360-second allowances, and the Document actions
+ceiling, and reports it as a failure. Booting and settling keep their own limits, about 20 minutes in all; methods receive 180/360-second allowances, and the Document actions
 VoiceOver journey asks for the 360-second maximum. The OpenSSH
 fixture surrounds core and UI test execution.
 
@@ -270,10 +270,8 @@ python3 -B scripts/test-acceptance.py --lane simulator-ui \
   --simulator SIMULATOR_UDID --output /private/tmp/remotefiles-ui-NEW_RUN
 ```
 
-Other choices are `voiceover`, `release-device-compile`, and the combined
-`simulator` lane. Repeat `--lane` to select disjoint inventories; the
-combined Simulator lane cannot be mixed with its core/UI subsets. Omit `--lane`
-to retain the complete local acceptance run. Use `--allow-dirty` only when the
+Other choices are `voiceover` and `release-device-compile`. Repeat `--lane` to run
+several, or omit it to run them all. Use `--allow-dirty` only when the
 report should identify a working-tree snapshot rather than an exact commit.
 
 ## Investigating a failure

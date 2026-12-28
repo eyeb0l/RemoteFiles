@@ -24,7 +24,7 @@ results describe a working-tree snapshot and must not be attributed to HEAD.
 
 Retain the output directory: `SUMMARY.md` is the readable report; `summary.json`
 contains commands, exit codes, timing, suite counts, test identifiers, source
-identity and exclusions. Compiler/test logs, source/lockfile copies, simulator
+identity. Compiler/test logs, source/lockfile copies, simulator
 inventory, raw xcresult summaries and the signed Simulator/VoiceOver xcresults
 remain available for investigation. The runner checks that builds did not alter
 captured source or lockfiles. Dependencies use the checked-in resolved versions.
@@ -70,7 +70,7 @@ allows its fixture cleanup trap to finish before escalation to termination.
 | Lane | What it establishes | Required outcome |
 |---|---|---|
 | macOS + loopback OpenSSH | All host core tests, key import/trust, read/stream caps, cancellation and generated server fixtures; actual large-image decode | Every inventoried method runs, no failures or skips; benchmark operations run once on loopback |
-| Signed iOS Simulator | Hosted Keychain/UI lifecycle tests, loopback SFTP, generated large-image decode and ordinary demo UI journeys | Every inventoried method runs; only real-server opt-in methods, the physical-device Data Protection assertion and the opt-in Face ID checks may skip |
+| Signed iOS Simulator (core and UI lanes) | Hosted Keychain/UI lifecycle tests, loopback SFTP, generated large-image decode and ordinary demo UI journeys | Every inventoried method runs; only real-server opt-in methods, the physical-device Data Protection assertion and the opt-in Face ID checks may skip |
 | Actual VoiceOver service | `XCUIVoiceOverService` speech/focus checks against production reader/image views in the generated `RemoteFilesAccessibility` fixture app | Every VoiceOver method passes; original VoiceOver enabled state is restored |
 | Release generic iOS compile | Optimized device-target compilation | Build succeeds; this is not an installable/signed device run |
 

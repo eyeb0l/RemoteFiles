@@ -28,11 +28,18 @@ defaults:
   run:
     shell: bash
 
+env:  # For the Mac jobs.
+  DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+  EVIDENCE: /private/tmp/remotefiles-validation
+  CI_CACHE: /private/tmp/remotefiles-ci-cache
+
 jobs:
   repository-checks:
     name: Repository checks
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
     outputs:
       quick: ${{ steps.scope.outputs.quick }}
       ui: ${{ steps.scope.outputs.ui }}
@@ -48,13 +55,10 @@ jobs:
           python3 scripts/generate-project.py
           git diff --exit-code -- RemoteFiles.xcodeproj
       - name: Test repository contracts, CI scope, inventories and runner cleanup
-        env:
-          PROVENANCE_BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Classify the complete change
         id: scope
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
           CI_HEAD_SHA: ${{ github.sha }}
           CI_MAIN_PUSH: ${{ github.event_name == 'push' }}
           CI_FORCE_QUICK: ${{ github.event_name == 'workflow_dispatch' }}
@@ -62,14 +66,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/ci_scope.py
       - name: Check changed whitespace
-        env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
-        run: |
-          if [[ -n "$CI_BASE_SHA" && ! "$CI_BASE_SHA" =~ ^0+$ ]]; then
-            git diff --check "$CI_BASE_SHA" HEAD
-          else
-            git diff --check HEAD^ HEAD
-          fi
+        run: git diff --check "$CI_BASE_SHA" HEAD
 
   macos-openssh:
     name: Quick / macos-openssh
@@ -78,10 +75,6 @@ jobs:
     runs-on: xcode-27
     # Tests 30 minutes, plus checkout, caches and evidence upload.
     timeout-minutes: 55
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
-      EVIDENCE: /private/tmp/remotefiles-validation
-      CI_CACHE: /private/tmp/remotefiles-ci-cache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -101,10 +94,6 @@ jobs:
     # The simulator lanes test these products, so the app is compiled once per run instead of once per lane.
     # Builds up to 30 minutes each, stopped 15 minutes before this limit, plus checkout, caches and upload.
     timeout-minutes: 75
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
-      EVIDENCE: /private/tmp/remotefiles-validation
-      CI_CACHE: /private/tmp/remotefiles-ci-cache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -123,12 +112,8 @@ jobs:
     needs: [repository-checks, simulator-build]
     if: needs.repository-checks.outputs.quick == 'true'
     runs-on: xcode-27
-    # Boot 11, device list 6, settle 8 and test execution 30 minutes, plus checkout, download and evidence upload.
+    # Boot 11, settle 8 and test execution 30 minutes, plus checkout, download and evidence upload.
     timeout-minutes: 75
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
-      EVIDENCE: /private/tmp/remotefiles-validation
-      CI_CACHE: /private/tmp/remotefiles-ci-cache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -143,16 +128,12 @@ jobs:
     needs: [repository-checks, simulator-build]
     if: needs.repository-checks.outputs.ui == 'true'
     runs-on: xcode-27
-    # Boot 11, device list 6, settle 8 and test execution 40 minutes, plus checkout, download and evidence upload.
+    # Boot 11, settle 8 and test execution 40 minutes, plus checkout, download and evidence upload.
     timeout-minutes: 85
     strategy:
       fail-fast: false
       matrix:
         shard: [1/3, 2/3, 3/3]
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
-      EVIDENCE: /private/tmp/remotefiles-validation
-      CI_CACHE: /private/tmp/remotefiles-ci-cache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -168,12 +149,8 @@ jobs:
     needs: [repository-checks, simulator-build]
     if: needs.repository-checks.outputs.voiceover == 'true'
     runs-on: xcode-27
-    # Boot 11, device list 6, settle 8 and test execution 45 minutes, plus checkout, download and evidence upload.
+    # Boot 11, settle 8 and test execution 45 minutes, plus checkout, download and evidence upload.
     timeout-minutes: 90
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
-      EVIDENCE: /private/tmp/remotefiles-validation
-      CI_CACHE: /private/tmp/remotefiles-ci-cache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -189,10 +166,6 @@ jobs:
     if: needs.repository-checks.outputs.release == 'true'
     runs-on: xcode-27
     timeout-minutes: 45
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
-      EVIDENCE: /private/tmp/remotefiles-validation
-      CI_CACHE: /private/tmp/remotefiles-ci-cache
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
