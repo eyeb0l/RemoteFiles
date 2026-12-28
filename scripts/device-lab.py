@@ -122,7 +122,8 @@ def stream(command, log, timeout, on_line=None, cwd=None, env=None):
     with open(log, "w") as out:
         process = None
         def signal_group(number):
-            with contextlib.suppress(ProcessLookupError):
+            # macOS answers "not permitted" for a group that has exited and has not been waited for.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, number)
         killer = threading.Timer(STOP_GRACE, signal_group, (signal.SIGKILL,))
         killer.daemon = True
@@ -147,8 +148,7 @@ def stream(command, log, timeout, on_line=None, cwd=None, env=None):
             timer.cancel()
             killer.cancel()
             if process is not None and process.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
+                signal_group(signal.SIGKILL)
                 process.wait()
 
 
