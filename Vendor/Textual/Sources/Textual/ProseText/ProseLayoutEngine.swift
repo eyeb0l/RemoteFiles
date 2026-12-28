@@ -187,26 +187,17 @@
     let typographicBounds: CGRect
     /// UTF-16 character range inside the owning block's `attributedString`.
     let stringRange: Range<Int>
-    let ascent: CGFloat
-    let descent: CGFloat
-    let leading: CGFloat
 
     init(
       ctLine: CTLine,
       origin: CGPoint,
       typographicBounds: CGRect,
-      stringRange: Range<Int>,
-      ascent: CGFloat,
-      descent: CGFloat,
-      leading: CGFloat
+      stringRange: Range<Int>
     ) {
       self.ctLine = ctLine
       self.origin = origin
       self.typographicBounds = typographicBounds
       self.stringRange = stringRange
-      self.ascent = ascent
-      self.descent = descent
-      self.leading = leading
     }
   }
 
@@ -237,12 +228,6 @@
     }
   }
 
-  struct ProseNavigationTarget: Sendable {
-    let id: UUID
-    /// Rect in piece coordinates.
-    let rect: CGRect
-  }
-
   /// One merged logical link span inside a block (consecutive runs sharing a URL are coalesced).
   struct ProseLinkSpan: Sendable {
     let url: URL
@@ -260,12 +245,10 @@
     let attributedString: NSAttributedString
     let lines: [ProseLine]
     let headingLevel: Int?
-    let isQuoted: Bool
     /// Highlight rects in piece coordinates (drawn behind text).
     let highlightRects: [ProseHighlightRect]
     /// Strikethrough segments in piece coordinates (drawn over text).
     let strikeSegments: [ProseStrikeSegment]
-    let navigationTargets: [ProseNavigationTarget]
     let linkSpans: [ProseLinkSpan]
 
     init(
@@ -273,20 +256,16 @@
       attributedString: NSAttributedString,
       lines: [ProseLine],
       headingLevel: Int?,
-      isQuoted: Bool,
       highlightRects: [ProseHighlightRect],
       strikeSegments: [ProseStrikeSegment] = [],
-      navigationTargets: [ProseNavigationTarget],
       linkSpans: [ProseLinkSpan]
     ) {
       self.frame = frame
       self.attributedString = attributedString
       self.lines = lines
       self.headingLevel = headingLevel
-      self.isQuoted = isQuoted
       self.highlightRects = highlightRects
       self.strikeSegments = strikeSegments
-      self.navigationTargets = navigationTargets
       self.linkSpans = linkSpans
     }
   }
@@ -294,7 +273,7 @@
   enum ProseDecoration {
     case blockQuoteBar(CGRect)
     case bulletMarker(center: CGPoint, radius: CGFloat, isQuoted: Bool)
-    case orderedMarker(ordinal: Int, ctLine: CTLine, origin: CGPoint, bounds: CGRect, isQuoted: Bool)
+    case orderedMarker(ordinal: Int, ctLine: CTLine, origin: CGPoint, bounds: CGRect)
     case thematicBreak(CGRect)
 
     var boundingRect: CGRect {
@@ -302,7 +281,7 @@
       case .blockQuoteBar(let rect): rect
       case .bulletMarker(let center, let radius, _):
         CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-      case .orderedMarker(_, _, _, let bounds, _): bounds
+      case .orderedMarker(_, _, _, let bounds): bounds
       case .thematicBreak(let rect): rect
       }
     }
@@ -312,7 +291,6 @@
   final class ProseLayout {
     let size: CGSize
     let width: CGFloat
-    let edgeSpacing: StructuredText.BlockSpacing
     let blocks: [ProseBlockLayout]
     let decorations: [ProseDecoration]
     let navigationTargets: [UUID: CGRect]
@@ -323,7 +301,6 @@
     init(
       size: CGSize,
       width: CGFloat,
-      edgeSpacing: StructuredText.BlockSpacing,
       blocks: [ProseBlockLayout],
       decorations: [ProseDecoration],
       navigationTargets: [UUID: CGRect],
@@ -332,7 +309,6 @@
     ) {
       self.size = size
       self.width = width
-      self.edgeSpacing = edgeSpacing
       self.blocks = blocks
       self.decorations = decorations
       self.navigationTargets = navigationTargets
@@ -646,8 +622,6 @@
 
     private struct LayoutResult {
       var height: CGFloat
-      /// Raw `BlockSpacingKey` preference union of all descendant leaf blocks (before any list override).
-      var rawSpacing: StructuredText.BlockSpacing
       /// Y offset from this node's top to the vertical center of its first text line (for list marker alignment).
       var firstLineCenterY: CGFloat?
     }
@@ -657,8 +631,7 @@
       _ document: AttributedString,
       width: CGFloat,
       style: StructuredText.ProseStyle,
-      traits: ProseTraits,
-      fragment: StructuredText.Fragment?
+      traits: ProseTraits
     ) -> ProseLayout {
       let safeWidth = normalizedWidth(width, displayScale: traits.displayScale) ?? 1
       let fonts = resolvedFonts(for: style, traits: traits)
@@ -688,22 +661,9 @@
         estimatedBytes: &estimatedBytes
       )
 
-      let edgeSpacing: StructuredText.BlockSpacing
-      if let fragment {
-        edgeSpacing = ProseBlockSpacing.edgeSpacing(
-          for: document,
-          style: style,
-          bodySize: fonts.bodySize,
-          fragment: fragment
-        )
-      } else {
-        edgeSpacing = rootResult.rawSpacing
-      }
-
       return ProseLayout(
         size: CGSize(width: safeWidth, height: max(0, ceil(rootResult.height))),
         width: safeWidth,
-        edgeSpacing: edgeSpacing,
         blocks: blocks,
         decorations: decorations,
         navigationTargets: navTargets,
@@ -732,7 +692,7 @@
     ) -> LayoutResult {
       let runs = content.blockRuns(parent: parent)
       guard !runs.isEmpty else {
-        return LayoutResult(height: 0, rawSpacing: .init(), firstLineCenterY: nil)
+        return LayoutResult(height: 0, firstLineCenterY: nil)
       }
 
       let listOverride = StructuredText.BlockSpacing(top: style.listItemTopSpacing * fonts.bodySize)
@@ -740,7 +700,6 @@
 
       var currentY: CGFloat = 0
       var previousEffectiveSpacing: StructuredText.BlockSpacing?
-      var unionRawSpacing = StructuredText.BlockSpacing()
       var firstLineCenterY: CGFloat?
 
       for index in runs.indices {
@@ -781,12 +740,11 @@
         if firstLineCenterY == nil, let center = childResult.firstLineCenterY {
           firstLineCenterY = currentY + center
         }
-        unionRawSpacing = unionRawSpacing.union(childResult.rawSpacing)
         previousEffectiveSpacing = childEffectiveSpacing
         currentY += childResult.height
       }
 
-      return LayoutResult(height: currentY, rawSpacing: unionRawSpacing, firstLineCenterY: firstLineCenterY)
+      return LayoutResult(height: currentY, firstLineCenterY: firstLineCenterY)
     }
 
     private static func layoutSingleBlock(
@@ -810,13 +768,11 @@
       switch intent?.kind {
       case .header(let level):
         let clamped = min(max(level, 1), 6)
-        let spacing = ProseBlockSpacing.leafSpacing(for: .header(level: clamped), style: style, bodySize: fonts.bodySize)
         return layoutLeafText(
           content,
           headingLevel: clamped,
           // Matches ReaderHeadingStyle: lineSpacing(.fontScaled(...)) resolves against outer bodySize.
           lineSpacing: style.headingLineSpacing * fonts.bodySize,
-          rawSpacing: spacing,
           originX: originX,
           originY: originY,
           width: width,
@@ -900,18 +856,15 @@
         )
 
       case .thematicBreak:
-        let spacing = ProseBlockSpacing.leafSpacing(for: .thematicBreak, style: style, bodySize: fonts.bodySize)
         let rect = CGRect(x: originX, y: originY, width: width, height: 1)
         decorations.append(.thematicBreak(rect))
-        return LayoutResult(height: 1, rawSpacing: spacing, firstLineCenterY: 0.5)
+        return LayoutResult(height: 1, firstLineCenterY: 0.5)
 
       default:
-        let spacing = ProseBlockSpacing.leafSpacing(for: .paragraph, style: style, bodySize: fonts.bodySize)
         return layoutLeafText(
           content,
           headingLevel: nil,
           lineSpacing: (isQuoted ? style.blockQuoteLineSpacing : style.paragraphLineSpacing) * fonts.bodySize,
-          rawSpacing: spacing,
           originX: originX,
           originY: originY,
           width: width,
@@ -945,7 +898,7 @@
       estimatedBytes: inout Int
     ) -> LayoutResult {
       let items = content.blockRuns(parent: intent)
-      guard !items.isEmpty else { return LayoutResult(height: 0, rawSpacing: .init(), firstLineCenterY: nil) }
+      guard !items.isEmpty else { return LayoutResult(height: 0, firstLineCenterY: nil) }
 
       let markerWidth = style.listMarkerMinWidth * fonts.bodySize
       let markerGap = style.listMarkerSpacing * fonts.bodySize
@@ -956,7 +909,6 @@
       let bulletRadius = max(2, style.unorderedMarkerScale * fonts.bodySize * 0.5)
 
       var currentY: CGFloat = 0
-      var unionRawSpacing = StructuredText.BlockSpacing()
       var firstLineCenterY: CGFloat?
 
       for idx in items.indices {
@@ -989,11 +941,10 @@
         if firstLineCenterY == nil {
           firstLineCenterY = currentY + (itemResult.firstLineCenterY ?? (fonts.defaultLineHeight * 0.5))
         }
-        unionRawSpacing = unionRawSpacing.union(itemResult.rawSpacing)
         currentY += itemResult.height
       }
 
-      return LayoutResult(height: currentY, rawSpacing: unionRawSpacing, firstLineCenterY: firstLineCenterY)
+      return LayoutResult(height: currentY, firstLineCenterY: firstLineCenterY)
     }
 
     private static func layoutOrderedList(
@@ -1014,7 +965,7 @@
       estimatedBytes: inout Int
     ) -> LayoutResult {
       let items = content.blockRuns(parent: intent)
-      guard !items.isEmpty else { return LayoutResult(height: 0, rawSpacing: .init(), firstLineCenterY: nil) }
+      guard !items.isEmpty else { return LayoutResult(height: 0, firstLineCenterY: nil) }
 
       let markerColor = isQuoted ? colors.secondaryLabel : colors.label
       let markerAttrs: [NSAttributedString.Key: Any] = [
@@ -1044,7 +995,6 @@
       let contentX = isRTL ? originX : originX + markerColWidth + markerGap
 
       var currentY: CGFloat = 0
-      var unionRawSpacing = StructuredText.BlockSpacing()
       var firstLineCenterY: CGFloat?
 
       for idx in items.indices {
@@ -1083,26 +1033,23 @@
             ordinal: marker.ordinal,
             ctLine: marker.ctLine,
             origin: CGPoint(x: markerX, y: baselineY),
-            bounds: markerBounds,
-            isQuoted: isQuoted
+            bounds: markerBounds
           )
         )
 
         if firstLineCenterY == nil {
           firstLineCenterY = currentY + (itemResult.firstLineCenterY ?? (markerHeight * 0.5))
         }
-        unionRawSpacing = unionRawSpacing.union(itemResult.rawSpacing)
         currentY += itemResult.height
       }
 
-      return LayoutResult(height: currentY, rawSpacing: unionRawSpacing, firstLineCenterY: firstLineCenterY)
+      return LayoutResult(height: currentY, firstLineCenterY: firstLineCenterY)
     }
 
     private static func layoutLeafText(
       _ content: AttributedSubstring,
       headingLevel: Int?,
       lineSpacing: CGFloat,
-      rawSpacing: StructuredText.BlockSpacing,
       originX: CGFloat,
       originY: CGFloat,
       width: CGFloat,
@@ -1208,7 +1155,7 @@
       }
 
       guard utf16Offset > 0 else {
-        return LayoutResult(height: 0, rawSpacing: rawSpacing, firstLineCenterY: nil)
+        return LayoutResult(height: 0, firstLineCenterY: nil)
       }
 
       let immutableNS: NSAttributedString
@@ -1292,10 +1239,7 @@
               ctLine: ctLine,
               origin: CGPoint(x: lineX, y: baselineY),
               typographicBounds: bounds,
-              stringRange: index..<(index + safeCount),
-              ascent: ascent,
-              descent: descent,
-              leading: leading
+              stringRange: index..<(index + safeCount)
             )
           )
           maxW = max(maxW, bounds.maxX)
@@ -1337,7 +1281,6 @@
         }
       }
 
-      var blockNavTargets: [ProseNavigationTarget] = []
       if !targetRanges.isEmpty {
         for item in targetRanges {
           let rects = rectsForRange(item.range, in: lines, blockOrigin: blockFrame.origin)
@@ -1353,7 +1296,6 @@
               width: max(1, firstLineUnion.width),
               height: max(1, firstLineUnion.height)
             )
-            blockNavTargets.append(ProseNavigationTarget(id: item.id, rect: safeRect))
             if navTargets[item.id] == nil {
               navTargets[item.id] = safeRect
             }
@@ -1420,15 +1362,13 @@
           attributedString: immutableNS,
           lines: lines,
           headingLevel: headingLevel,
-          isQuoted: isQuoted,
           highlightRects: highlightRects,
           strikeSegments: strikeSegments,
-          navigationTargets: blockNavTargets,
           linkSpans: blockLinkSpans
         )
       )
       estimatedBytes += blockBytes
-      return LayoutResult(height: blockHeight, rawSpacing: rawSpacing, firstLineCenterY: firstLineCenterY)
+      return LayoutResult(height: blockHeight, firstLineCenterY: firstLineCenterY)
     }
 
     /// Computes exact visual rectangles for logical UTF-16 `nsRange` across `lines`, handling LTR,
@@ -1750,27 +1690,23 @@
       let widthBits: UInt64
       let style: StructuredText.ProseStyle
       let traits: ProseTraits
-      let fragment: StructuredText.Fragment?
 
       init(
         document: AttributedString,
         normalizedWidth: CGFloat,
         style: StructuredText.ProseStyle,
-        traits: ProseTraits,
-        fragment: StructuredText.Fragment?
+        traits: ProseTraits
       ) {
         self.document = document
         self.scalarCount = document.unicodeScalars.count
         self.widthBits = Double(normalizedWidth).bitPattern
         self.style = style
         self.traits = traits
-        self.fragment = fragment
       }
 
       static func == (lhs: Key, rhs: Key) -> Bool {
         lhs.scalarCount == rhs.scalarCount
           && lhs.widthBits == rhs.widthBits
-          && lhs.fragment == rhs.fragment
           && lhs.traits == rhs.traits
           && lhs.style == rhs.style
           && lhs.document == rhs.document
@@ -1782,7 +1718,6 @@
       func hash(into hasher: inout Hasher) {
         hasher.combine(scalarCount)
         hasher.combine(widthBits)
-        hasher.combine(fragment)
         hasher.combine(traits)
         hasher.combine(style)
         // O(1) Hashable-compliant content fingerprint (consistent with Key.== requiring scalar equality).
@@ -1806,7 +1741,6 @@
     private var entries: [Key: Entry] = [:]
     private var totalBytes = 0
     private var clock: UInt64 = 0
-    private var generation: UInt64 = 0
     private let maxEntries = 160
     private let maxBytes = 16 * 1024 * 1024
 
@@ -1814,16 +1748,14 @@
       for document: AttributedString,
       width: CGFloat,
       style: StructuredText.ProseStyle,
-      traits: ProseTraits,
-      fragment: StructuredText.Fragment?
+      traits: ProseTraits
     ) -> ProseLayout {
       let normalized = ProseLayoutEngine.normalizedWidth(width, displayScale: traits.displayScale) ?? 1
       let key = Key(
         document: document,
         normalizedWidth: normalized,
         style: style,
-        traits: traits,
-        fragment: fragment
+        traits: traits
       )
       if var existing = entries[key] {
         clock &+= 1
@@ -1832,19 +1764,17 @@
         return existing.layout
       }
 
-      let startGen = generation
       let computed = ProseLayoutEngine.layout(
         document,
         width: normalized,
         style: style,
-        traits: traits,
-        fragment: fragment
+        traits: traits
       )
 
       // Avoid caching transient Find/navigation-decorated whole-document layouts (which carry one-off
       // UUIDs and would evict steady-state entries; their unchanged blocks already hit blockLinesCache).
       let isTransientLargeOverlay = computed.hasHighlightsOrTargets && computed.blocks.count > 48
-      if startGen == generation, !isTransientLargeOverlay, entries[key] == nil {
+      if !isTransientLargeOverlay, entries[key] == nil {
         clock &+= 1
         entries[key] = Entry(layout: computed, stamp: clock)
         totalBytes += computed.estimatedBytes
@@ -1854,7 +1784,6 @@
     }
 
     func clear() {
-      generation &+= 1
       entries.removeAll(keepingCapacity: false)
       totalBytes = 0
       ProseLayoutEngine.clearCaches()

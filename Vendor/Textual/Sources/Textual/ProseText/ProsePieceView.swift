@@ -625,7 +625,7 @@
             ctx.fillEllipse(in: local)
             ctx.restoreGState()
 
-          case .orderedMarker(_, let ctLine, let origin, _, _):
+          case .orderedMarker(_, let ctLine, let origin, _):
             let snappedY = ((origin.y - yOffset) * pixelScale).rounded() / pixelScale
             ctx.saveGState()
             ctx.scaleBy(x: 1, y: -1)
@@ -747,7 +747,7 @@
         orderedGroups.reserveCapacity(layout.blocks.count)
 
         for (decorationIndex, decoration) in layout.decorations.enumerated() {
-          if case .orderedMarker(let ordinal, _, _, let bounds, _) = decoration {
+          if case .orderedMarker(let ordinal, _, _, let bounds) = decoration {
             let markerElement = ProseAccessibilityElement(
               accessibilityContainer: self,
               elementKey: .orderedMarker(decorationIndex: decorationIndex, ordinal: ordinal)

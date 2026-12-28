@@ -69,7 +69,6 @@
         document: document,
         style: style,
         traits: traits,
-        fragment: fragment,
         openURL: openURL,
         selectionEnabled: selectionEnabled,
         selectionGroup: selectionGroup,
@@ -91,7 +90,6 @@
     let document: AttributedString
     let style: StructuredText.ProseStyle
     let traits: ProseTraits
-    let fragment: StructuredText.Fragment?
     let openURL: OpenURLAction
     let selectionEnabled: Bool
     let selectionGroup: StructuredText.SelectionGroup?
@@ -106,7 +104,6 @@
         let document: AttributedString
         let style: StructuredText.ProseStyle
         let traits: ProseTraits
-        let fragment: StructuredText.Fragment?
         let openURL: OpenURLAction
         let selectionEnabled: Bool
         let selectionGroup: StructuredText.SelectionGroup?
@@ -122,15 +119,13 @@
       var lastDocument: AttributedString?
       var lastStyle: StructuredText.ProseStyle?
       var lastTraits: ProseTraits?
-      var lastFragment: StructuredText.Fragment?
       var lastLayout: ProseLayout?
 
       func resolvedLayout(
         document: AttributedString,
         normalizedWidth: CGFloat,
         style: StructuredText.ProseStyle,
-        traits: ProseTraits,
-        fragment: StructuredText.Fragment?
+        traits: ProseTraits
       ) -> ProseLayout {
         let widthBits = Double(normalizedWidth).bitPattern
         let scalarCount = document.unicodeScalars.count
@@ -139,7 +134,6 @@
           lastScalarCount == scalarCount,
           lastStyle == style,
           lastTraits == traits,
-          lastFragment == fragment,
           let lastDocument,
           lastDocument == document,
           lastDocument.unicodeScalars.elementsEqual(document.unicodeScalars)
@@ -150,15 +144,13 @@
           for: document,
           width: normalizedWidth,
           style: style,
-          traits: traits,
-          fragment: fragment
+          traits: traits
         )
         self.lastWidthBits = widthBits
         self.lastScalarCount = scalarCount
         self.lastDocument = document
         self.lastStyle = style
         self.lastTraits = traits
-        self.lastFragment = fragment
         self.lastLayout = layout
         return layout
       }
@@ -171,8 +163,7 @@
           document: inputs.document,
           normalizedWidth: normalized,
           style: inputs.style,
-          traits: inputs.traits,
-          fragment: inputs.fragment
+          traits: inputs.traits
         )
         uiView.apply(
           layout: layout,
@@ -213,8 +204,7 @@
         document: document,
         normalizedWidth: width,
         style: style,
-        traits: traits,
-        fragment: fragment
+        traits: traits
       )
       if uiView.layout !== layout {
         context.coordinator.inputs = currentInputs()
@@ -244,7 +234,6 @@
         document: document,
         style: style,
         traits: traits,
-        fragment: fragment,
         openURL: openURL,
         selectionEnabled: selectionEnabled,
         selectionGroup: selectionGroup,
