@@ -250,7 +250,8 @@ upstream package when an equivalent verified fix is available.
   slices and per-`CTRun` visual span geometry for LTR/RTL/mixed bidi/Indic/ligatures/ZWJ emoji,
   O(log B + log L) link hit-testing (`TextLayoutCollection.url(for:)`), deferred `UITextInteraction`
   installation (`deferInteractionSetup`), disarmed reveal probes, and VoiceOver headings,
-  ordered-list markers, merged link actions, `accessibilityActivate()` and Links rotor.
+  ordered-list markers, merged link actions, `accessibilityActivate()`, activation points on the
+  link's text and Links rotor.
 - `LiveTextLayoutCollection.swift`, `TextSelectionModel.swift`: `LiveTextLayoutCollection.isEqual(to:)`
   compares each layout's `Text.Layout` and resolved origin instead of the `Text.LayoutKey` anchors,
   and `LiveTextLayout` snaps a resolved origin to 1/1024 pt. In a scroll view the anchors change on

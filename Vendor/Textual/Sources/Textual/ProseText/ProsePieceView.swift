@@ -124,21 +124,36 @@
   private final class ProseLinkAccessibilityElement: ProseAccessibilityElement {
     let url: URL
     weak var host: ProsePieceView?
+    private let firstLine: CGRect?
 
+    /// - Parameter firstLine: The link's text on its first line, in the host's coordinates.
     init(
       accessibilityContainer container: Any,
       elementKey: ProseAccessibilityKey,
       url: URL,
-      host: ProsePieceView
+      host: ProsePieceView,
+      firstLine: CGRect?
     ) {
       self.url = url
       self.host = host
+      self.firstLine = firstLine
       super.init(accessibilityContainer: container, elementKey: elementKey)
     }
 
     override func accessibilityActivate() -> Bool {
       host?.openLinkURL(url)
       return true
+    }
+
+    // The frame of a wrapped link covers all its lines, so its middle can be beside the text, where
+    // a tap opens nothing.
+    override var accessibilityActivationPoint: CGPoint {
+      get {
+        guard let host, let firstLine else { return super.accessibilityActivationPoint }
+        let rect = UIAccessibility.convertToScreenCoordinates(firstLine, in: host)
+        return CGPoint(x: rect.midX, y: rect.midY)
+      }
+      set { super.accessibilityActivationPoint = newValue }
     }
   }
 
@@ -697,11 +712,14 @@
           var groupElements: [UIAccessibilityElement] = []
 
           if isLinkOnly {
+            let rects = ProseLayoutEngine.rectsForRange(
+              block.linkSpans[0].range, in: block.lines, blockOrigin: block.frame.origin)
             let linkElem = ProseLinkAccessibilityElement(
               accessibilityContainer: self,
               elementKey: .link(blockIndex: blockIndex, spanIndex: 0, url: block.linkSpans[0].url),
               url: block.linkSpans[0].url,
-              host: self
+              host: self,
+              firstLine: rects.first
             )
             linkElem.accessibilityTraits = block.headingLevel != nil ? [.header, .link] : .link
             linkElem.accessibilityLabel = text
@@ -742,7 +760,8 @@
                 accessibilityContainer: self,
                 elementKey: .link(blockIndex: blockIndex, spanIndex: spanIndex, url: span.url),
                 url: span.url,
-                host: self
+                host: self,
+                firstLine: rects.first
               )
               linkElem.accessibilityLabel = span.text
               linkElem.accessibilityTraits = .link
