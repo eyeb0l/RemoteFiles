@@ -147,8 +147,10 @@ def push_command(key, commit, tag, environ=None):
 
 
 def check_runs(commit):
-    return json.loads(capture("gh", "api", "repos/" + REPOSITORY + "/commits/" + commit +
-                              "/check-runs?per_page=100&app_id=" + str(GITHUB_ACTIONS_APP_ID)))["check_runs"]
+    # Every CI run that finishes adds a check to main's newest commit (rerun-lost-macs.yml), so read every page.
+    pages = json.loads(capture("gh", "api", "--paginate", "--slurp", "repos/" + REPOSITORY + "/commits/" + commit +
+                               "/check-runs?per_page=100&app_id=" + str(GITHUB_ACTIONS_APP_ID)))
+    return [run for page in pages for run in page["check_runs"]]
 
 
 def skipped_on_evidence(commit, runs):

@@ -11,9 +11,9 @@ import sys
 
 from ci_scope import INFRASTRUCTURE, matches
 
-# The workflow and its actions, the scripts that choose and judge the lanes, this check, and the
+# The workflow and its actions, the scripts that choose, judge and repeat the lanes, this check, and the
 # Xcode Cloud scripts, which run with signing access and start no lane at all.
-GATE = INFRASTRUCTURE + ("scripts/gate_guard.py", "ci_scripts/*")
+GATE = INFRASTRUCTURE + ("scripts/gate_guard.py", "scripts/rerun_lost_macs.py", "ci_scripts/*")
 # GitHub lists at most this many files for a pull request; beyond it some would go unseen.
 LISTING_LIMIT = 3000
 

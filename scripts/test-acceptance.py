@@ -143,6 +143,8 @@ def host_responds(interval=15, read=read_ps, sleep=time.sleep):
 
 def require_host():
     if not host_responds():
+        # .github/workflows/rerun-lost-macs.yml runs a job again when it finds this title.
+        print("::error title=Runner stopped answering::No test was started, so this says nothing about the code.", flush=True)
         raise RuntimeError("The runner stopped answering after the simulator booted. No test was started, "
                            "so this says nothing about the code. Run the job again.")
 

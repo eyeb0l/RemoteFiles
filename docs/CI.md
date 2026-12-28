@@ -108,7 +108,7 @@ on `pull_request_target`, so its definition and `scripts/gate_guard.py` come fro
 branch and the pull request cannot alter them. It checks out only the base branch's `scripts`,
 never the pull request's code, holds a read-only token and uses no secret. It lists the pull
 request's changed files through the API and fails if any is part of the gate: everything
-`ci_scope.py` lists as `INFRASTRUCTURE`, `scripts/gate_guard.py` itself, and `ci_scripts/`. A
+`ci_scope.py` lists as `INFRASTRUCTURE`, `scripts/gate_guard.py` itself, `scripts/rerun_lost_macs.py`, and `ci_scripts/`. A
 file renamed out of the gate counts, and a pull request with too many files to list in full
 fails as well. It runs again when a pull request's base changes, because retargeting a stacked
 pull request can bring gate changes from its old base into its diff without a new commit. It also
@@ -131,6 +131,23 @@ startup failure with no job, so a pull request shows no **Gate unchanged** check
 than a failed one, and nothing marks it unstable. A pull request with no such check has not been
 looked at by the guard; see
 [18 December 2026](CI_HISTORY.md#18-december-2026-gate-guard-had-not-run-since-2-december).
+
+## Lost Macs
+
+GitHub sometimes loses contact with a hosted Mac, usually about 47 minutes into a simulator job, and on others the
+Mac stops answering before any test starts
+([why](CI_HISTORY.md#26-december-2026-some-runners-stop-answering-once-the-simulator-boots)). Neither says anything
+about the code. When a CI run fails, `.github/workflows/rerun-lost-macs.yml` reads why each job failed, and runs
+the failed ones again if all of them ended that way. It recognises GitHub's own "lost communication with the
+server" annotation, and the "Runner stopped answering" one that `scripts/test-acceptance.py` leaves.
+
+It leaves a run alone if any job failed for another reason, after its third attempt, if it came from a fork, or if a
+newer run exists that the re-run would cancel. So a test that ran and failed is never given a second chance, and a person still sees it.
+
+The workflow runs from `main`, never checks out a pull request's code, and holds a token that can re-run and cancel
+workflow runs but not write to the repository. A change to it takes effect only after it merges.
+[Its script](../scripts/rerun_lost_macs.py) prints the reason for each decision in the job log;
+`scripts/test_rerun_lost_macs.py` covers each rule.
 
 ## Lanes
 
@@ -178,7 +195,7 @@ app around the production reader and image views and the
 they share DerivedData and the compilation cache with the app and UI targets. Its
 journeys use local fixtures only, so no OpenSSH fixture runs and no method may skip.
 The Release lane compiles the app for `generic/platform=iOS` without signing.
-There are no automatic retries anywhere.
+No test is ever retried automatically. The one automatic re-run is for [a Mac that was lost](#lost-macs).
 
 ## Runner timing budgets
 
