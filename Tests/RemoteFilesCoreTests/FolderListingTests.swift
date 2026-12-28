@@ -7,7 +7,8 @@ import Foundation
 final class FolderListingTests: XCTestCase {
     func testSelectAndDeselectAllOnlyChangeVisibleMarks() {
         let rows = ["café", "cafe\u{301}", "c"].map { FolderRow(.init(name: $0, path: "/" + $0, kind: .file)) }
-        var marks = FolderMarks(all: [rows[0]])
+        var marks = FolderMarks()
+        marks.toggle(rows[0].pathKey)
         let visible = Array(rows.dropFirst())
         marks = marks.reconciled(listing: rows, visible: visible)
         marks.setVisible(visible, selected: true)
@@ -42,7 +43,8 @@ final class FolderListingTests: XCTestCase {
         XCTAssertLessThanOrEqual(reads, 6)
         cursor.reconcile(rows.reversed())
         XCTAssertEqual(cursor.offset, 0)
-        var marks = FolderMarks(all: Array(rows.prefix(2)))
+        var marks = FolderMarks()
+        marks.setVisible(Array(rows.prefix(2)), selected: true)
         XCTAssertEqual(marks.entries(in: rows).map { RemotePathKey($0.path) }, Array(rows.prefix(2)).map(\.pathKey))
         marks = marks.reconciled(listing: rows, visible: [rows[1], rows[2]])
         XCTAssertEqual(marks.hidden, 1)
@@ -230,15 +232,15 @@ final class FolderListingTests: XCTestCase {
     /// then the newest at most once an interval, and always the last one.
     @MainActor func testProgressRelayPassesTheFirstReportAtOnceThenTheNewestAndNeverDropsTheLast() async throws {
         var shown: [Int] = []
-        let relay = LatestProgressRelay<Int>(interval: .milliseconds(200)) { shown.append($0) }
-        relay.offer(1)
+        let relay = newestProgress(every: .milliseconds(200)) { (value: Int) in shown.append(value) }
+        relay.yield(1)
         try await waitUntil { !shown.isEmpty }
         XCTAssertEqual(shown, [1], "The first report doesn't wait for an interval")
         // Reported from other tasks, as a build does, far faster than the screen is told.
         await withTaskGroup(of: Void.self) { group in
-            for batch in 0..<4 { group.addTask { for value in 0..<250 { relay.offer(2 + batch * 250 + value) } } }
+            for batch in 0..<4 { group.addTask { for value in 0..<250 { relay.yield(2 + batch * 250 + value) } } }
         }
-        relay.offer(5_000)
+        relay.yield(5_000)
         try await waitUntil { shown.last == 5_000 }
         XCTAssertEqual(shown.last, 5_000, "The last report always arrives")
         // One for each interval that passed, however loaded the machine: never one for each report.
@@ -246,9 +248,13 @@ final class FolderListingTests: XCTestCase {
         let settled = shown
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(shown, settled, "Nothing is passed on twice")
-        relay.offer(5_001)
+        relay.yield(5_001)
         try await waitUntil { shown.last == 5_001 }
         XCTAssertEqual(shown, settled + [5_001])
+        relay.yield(5_002)
+        relay.finish()
+        try await waitUntil { shown.last == 5_002 }
+        XCTAssertEqual(shown, settled + [5_001, 5_002], "A report made just before the end still arrives")
     }
 
     @MainActor func testSearchBatcherShowsFirstMatchesAndEverythingElseSoonAfter() async throws {

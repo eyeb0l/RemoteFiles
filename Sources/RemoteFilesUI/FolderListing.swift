@@ -279,35 +279,17 @@ final class PartialListingGate: @unchecked Sendable {
 /// An index build reports after every folder and every file, over a thousand times and on a fast
 /// link within a fraction of a second; each one sent on its own was a main-actor task and a redraw
 /// of the sheet. The first report goes at once and the last is never dropped. Reports may come
-/// from any task.
-final class LatestProgressRelay<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private let interval: Duration
-    private let deliver: @MainActor (Value) -> Void
-    private var pending: Value?
-    private var scheduled = false
-    private var lastDelivery: ContinuousClock.Instant?
-    init(interval: Duration = .milliseconds(100), deliver: @escaping @MainActor (Value) -> Void) {
-        self.interval = interval; self.deliver = deliver
-    }
-    func offer(_ value: Value) {
-        lock.lock()
-        pending = value
-        guard !scheduled else { lock.unlock(); return }
-        scheduled = true
-        let wait = lastDelivery.map { interval - $0.duration(to: .now) } ?? .zero
-        lock.unlock()
-        Task { @MainActor in
-            if wait > .zero { try? await Task.sleep(for: wait) }
-            if let value = self.take() { self.deliver(value) }
+/// from any task. The caller must finish the continuation, which is what ends the waiting task.
+func newestProgress<Value: Sendable>(every interval: Duration = .milliseconds(100),
+                                     deliver: @escaping @MainActor (Value) -> Void) -> AsyncStream<Value>.Continuation {
+    let (values, continuation) = AsyncStream<Value>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    Task { @MainActor in
+        for await value in values {
+            deliver(value)
+            try? await Task.sleep(for: interval)
         }
     }
-    private func take() -> Value? {
-        lock.lock(); defer { lock.unlock() }
-        scheduled = false; lastDelivery = .now
-        defer { pending = nil }
-        return pending
-    }
+    return continuation
 }
 
 /// Gathers a search's reports so the screen refreshes at most ten times a second. The first matches
@@ -352,35 +334,28 @@ final class LatestProgressRelay<Value: Sendable>: @unchecked Sendable {
     }
 }
 
-/// In the common case Select All just retains the displayed array. Before changing
-/// revisions we materialise its keys off the main actor. New arrivals never join.
+/// The rows marked by their bytes. Select All marks those shown at the tap, so new arrivals never join.
 struct FolderMarks: Sendable {
-    private var frozen: [FolderRow]?
     private var keys: Set<RemotePathKey> = []
     private(set) var hidden = 0
-    var count: Int { frozen.map { $0.count - keys.count } ?? keys.count }
-    func contains(_ key: RemotePathKey) -> Bool { (frozen != nil) != keys.contains(key) }
+    var count: Int { keys.count }
+    func contains(_ key: RemotePathKey) -> Bool { keys.contains(key) }
     mutating func toggle(_ key: RemotePathKey) {
         if !keys.insert(key).inserted { keys.remove(key) }
     }
-    init(all rows: [FolderRow]? = nil) { frozen = rows }
-    /// A filter only changes which marks the button can touch. The common case stays O(1).
+    /// Takes a sixth of a second for 250,000 rows, so call it away from the main actor.
     mutating func setVisible(_ visible: [FolderRow], selected: Bool) {
-        guard hidden > 0 else { self = Self(all: selected ? visible : nil); return }
-        // Reconciliation has already materialised the keys when there are hidden marks.
         if selected { keys.formUnion(visible.lazy.map(\.pathKey)) }
         else { keys.subtract(visible.lazy.map(\.pathKey)) }
     }
     func reconciled(listing: [FolderRow], visible: [FolderRow]) -> Self {
         var result = Self()
-        let selected = frozen.map { Set($0.lazy.map(\.pathKey).filter { !keys.contains($0) }) } ?? keys
-        result.keys = selected.intersection(listing.lazy.map(\.pathKey))
+        result.keys = keys.intersection(listing.lazy.map(\.pathKey))
         result.hidden = result.keys.subtracting(visible.lazy.map(\.pathKey)).count
         return result
     }
     func entries(in rows: [FolderRow]) -> [RemoteEntry] {
-        // A frozen Select All can only export names present at the time of the tap.
-        (frozen ?? rows).compactMap { contains($0.pathKey) ? $0.entry : nil }
+        rows.compactMap { contains($0.pathKey) ? $0.entry : nil }
     }
 }
 

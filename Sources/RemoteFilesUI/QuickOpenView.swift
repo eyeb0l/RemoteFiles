@@ -20,22 +20,8 @@ struct QuickOpenSources: Sendable {
         }
         var seen = Set<Hit.ID>(), hits: [Hit] = [], approximate: [Hit] = []
         let short = words.count == 1 && (3...40).contains(query.utf8.count) ? Array(query.lowercased()) : []
-        let shortBytes = short.isEmpty ? nil : terms.first?.1
         func fuzzy(_ name: String) -> Bool {
             guard !short.isEmpty, approximate.count < 20 else { return false }
-            // Typical filenames are ASCII. Avoid allocating a lowercase string
-            // and walking grapheme clusters for each row of a large listing.
-            if let shortBytes {
-                var offset = 0, ascii = true
-                for byte in name.utf8 {
-                    guard byte < 128 else { ascii = false; break }
-                    if offset < shortBytes.count,
-                       ((65...90).contains(byte) ? byte + 32 : byte) == shortBytes[offset] {
-                        offset += 1
-                    }
-                }
-                if ascii { return offset == shortBytes.count }
-            }
             var i = 0
             for c in name.lowercased() where c == short[i] {
                 i += 1

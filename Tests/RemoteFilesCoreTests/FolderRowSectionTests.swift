@@ -73,6 +73,54 @@ final class FolderRowSectionTests: XCTestCase {
         XCTAssertEqual(after.row, before.row, "The same row stays at the top")
         XCTAssertEqual(after.y, before.y, accuracy: 1, "at the same height")
     }
+
+    /// A rename that finishes while a filter is still being applied takes over from it. The rows it shows
+    /// are the filter's, and clearing the search must bring the rest of the folder back.
+    @MainActor func testARenameThatOvertakesAFilterStillLetsTheSearchBeCleared() async throws {
+        let service = RenamedFolderService()
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
+        let profile = ConnectionProfile(name: "Rows", host: "fixture.invalid", username: "rows", identityID: UUID(), startingDirectory: "/rows")
+        let window = try TestWindow.show(NavigationStack {
+            FolderView(model: model, profile: profile, requestedPath: "/rows")
+        })
+        defer { window.close() }
+        func shows(_ count: Int) -> Bool {
+            window.views(UICollectionView.self).contains { list in
+                (0..<list.numberOfSections).reduce(0) { $0 + list.numberOfItems(inSection: $1) } == count
+            }
+        }
+        try await waitUntil("the whole folder") { shows(601) && !window.views(UISearchBar.self).isEmpty }
+        let bar = try XCTUnwrap(window.views(UISearchBar.self).first)
+        func enter(_ query: String) {
+            bar.text = query
+            bar.delegate?.searchBar?(bar, textDidChange: query)
+        }
+        enter("File 000")
+        // A folder this long waits 70 ms for typing to pause; the rename lands within that.
+        try await Task.sleep(for: .milliseconds(20))
+        await service.rename()
+        model.files.noteMoved(profile.id, from: "/rows", [(from: "/rows/old.txt", to: "/rows/new.txt")])
+        model.itemsChanged(on: profile.id, in: ["/rows"], gone: ["/rows/old.txt"])
+        try await waitUntil("the filtered rows") { shows(10) }
+        // The check that follows a rename finds the same rows, so nothing else puts the list right.
+        await service.answerCheck()
+        try await Task.sleep(for: .milliseconds(200))
+        enter("")
+        try await waitUntil("the whole folder again", within: .seconds(20)) { shows(601) }
+    }
+}
+
+private actor RenamedFolderService: FakeFileService {
+    private var last = "old.txt"
+    private var holdsCheck = false
+    /// The listing that follows waits, as a server's would, until the rename is on screen.
+    func rename() { last = "new.txt"; holdsCheck = true }
+    func answerCheck() { holdsCheck = false }
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
+        while holdsCheck { try await Task.sleep(for: .milliseconds(5)) }
+        let names = (0..<600).map { String(format: "File %04d.txt", $0) } + [last]
+        return .init(path: path, entries: names.map { RemoteEntry(name: $0, path: path + "/" + $0, kind: .file, size: 1) })
+    }
 }
 
 /// Lists a folder of `count` files, and one more, sorted last, each time after the first.

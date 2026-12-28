@@ -117,34 +117,6 @@ struct FolderSearchState {
     }
 }
 
-/// Hands each listing's partial rows to the screen one at a time, skipping any overtaken while the
-/// previous ones were being prepared.
-private final class PartialRowsUpdate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var waiting: DirectorySnapshot?
-    private var running = false
-    private let show: @MainActor (DirectorySnapshot) async -> Void
-    init(show: @escaping @MainActor (DirectorySnapshot) async -> Void) { self.show = show }
-    func submit(_ snapshot: DirectorySnapshot) {
-        lock.lock()
-        waiting = snapshot
-        let start = !running
-        running = true
-        lock.unlock()
-        guard start else { return }
-        Task { @MainActor in
-            while let next = self.next() { await self.show(next) }
-        }
-    }
-    private func next() -> DirectorySnapshot? {
-        lock.lock(); defer { lock.unlock() }
-        let value = waiting
-        waiting = nil
-        if value == nil { running = false }
-        return value
-    }
-}
-
 /// Keeps a user's sort choice while an initial listing is still resolving its canonical path.
 @MainActor struct FolderSortSelection {
     private let model: AppModel
@@ -198,10 +170,7 @@ struct FolderView: View {
     @State private var showHidden = false
     @State private var filter = ""
     @State private var sort: FolderSortSelection
-    @State private var appliedFilter = ""
-    @State private var appliedShowHidden = false
-    @State private var appliedSearchOptions = SearchQueryOptions()
-    @State private var appliedSortOrder: FolderSortOrder
+    @State private var applied = VisibleWork()
     @State private var refreshID = 0
     @State private var requestID = UUID()
     @State private var sortID = UUID()
@@ -248,8 +217,7 @@ struct FolderView: View {
     @State private var preparingSelection = false
     @State private var deleteRevision: Int?
     private var ready: Bool {
-        marksRevision == visibleRevision && !preparingSelection && appliedFilter == filter
-            && appliedShowHidden == showHidden && appliedSearchOptions == searchOptions && !searchingSubfolders
+        marksRevision == visibleRevision && !preparingSelection && applied == wanted && !searchingSubfolders
     }
     /// Changes with `selecting` and `marked`, so that the rows are drawn again.
     @State private var markRevision = 0
@@ -266,7 +234,6 @@ struct FolderView: View {
         // Views are made often, so this stays constant time. Another sort follows away from the main actor.
         _visible = State(initialValue: cached?.defaultRows ?? [])
         _sort = State(initialValue: FolderSortSelection(model: model, connectionID: profile.id, canonicalPath: cached?.path))
-        _appliedSortOrder = State(initialValue: .name)
         _lastSessionRevision = State(initialValue: model.sessionRevision)
     }
     var path: String { listing?.path ?? requestedPath }
@@ -491,7 +458,7 @@ struct FolderView: View {
             }
         }
         .onDisappear { resolveTask?.cancel(); resolveTask = nil }
-        .task(id: VisibleWork(filter: filter, showHidden: showHidden, order: sortOrder, options: searchOptions)) { await updateVisible() }
+        .task(id: wanted) { await updateVisible() }
         // A saved index of this folder set to update automatically refreshes once it is old enough,
         // whether the folder was listed again or shown from the cache.
         .task(id: SettledWork(path: listing?.path, loading: loading, failed: error != nil, foreground: model.isForeground, session: model.sessionRevision)) {
@@ -508,11 +475,7 @@ struct FolderView: View {
             Button("Cancel", role: .cancel) {}
         } message: { Text("Separate extensions with commas. Leave blank for all types.") }
         .task(id: indexWork) { await observeIndex() }
-        .task(id: SearchWork(source: contentSource, savedAt: savedIndex?.createdAt,
-                             savedGeneration: contentSource == .saved ? contentIndex.generation : 0,
-                             options: searchOptions, extraction: extraction, scope: searchScope, filter: filter,
-                             showHidden: showHidden, path: listing?.path, foreground: model.isForeground,
-                             session: model.sessionRevision, refresh: lastRefreshID)) {
+        .task(id: searchKey) {
             await searchSubfolders()
         }
         .task {
@@ -562,7 +525,15 @@ struct FolderView: View {
         }
         if taken.isEmpty { send(nil) } else { uploadConflict = .init(names: taken, total: files.count, resolve: send, cancel: discard) }
     }
-    private struct VisibleWork: Equatable { let filter: String, showHidden: Bool, order: FolderSortOrder, options: SearchQueryOptions }
+    /// What decides which of the listing's rows are shown, and in what order.
+    private struct VisibleWork: Equatable {
+        var filter = "", showHidden = false, order = FolderSortOrder.name, options = SearchQueryOptions()
+        func rows(of listing: FolderListing) -> [FolderRow] {
+            listing.visible(query: filter, showHidden: showHidden, order: order, options: options)
+        }
+    }
+    /// What is asked for now; `applied` is what the rows on screen were made for.
+    private var wanted: VisibleWork { .init(filter: filter, showHidden: showHidden, order: sortOrder, options: searchOptions) }
     private struct SettledWork: Equatable { let path: String?, loading: Bool, failed: Bool, foreground: Bool, session: Int }
     private func observeIndex() async {
         guard let work = indexWork else {
@@ -604,10 +575,13 @@ struct FolderView: View {
         searchScope == .contents ? contentIndex.source(for: indexWork) : .live
     }
     private var savedIndex: SearchIndexSnapshot? { contentSource == .saved ? contentIndex.snapshot : nil }
-    private struct SearchWork: Equatable {
-        let source: FolderContentIndex.Source?, savedAt: Date?, savedGeneration: Int
-        let options: SearchQueryOptions, extraction: SearchExtractionOptions, scope: FolderSearchScope, filter: String
-        let showHidden: Bool, path: String?, foreground: Bool, session: Int, refresh: Int
+    /// What a wider search would run for now, or nil while there is nothing to search for or in.
+    private var searchKey: FolderSearchState.Key? {
+        guard searchingSubfolders, model.isForeground, let root = listing?.path, let contentSource else { return nil }
+        let saved = contentSource == .saved
+        return .init(query: searchQuery, root: root, includeHidden: showHidden, sessionRevision: model.sessionRevision,
+                     refresh: lastRefreshID, scope: searchScope, options: searchOptions, extraction: extraction,
+                     saved: saved, savedAt: savedIndex?.createdAt, savedGeneration: saved ? contentIndex.generation : 0)
     }
     /// The workspace always shows its folder column; a stack has only its top route on screen.
     /// A library sheet covers it; sheets it presents itself use `coversKeyboardCommands()`.
@@ -804,10 +778,6 @@ struct FolderView: View {
         marked.toggle(RemotePathKey(id)); markRevision &+= 1
     }
     private func markAll(_ all: Bool) {
-        guard marked.hidden > 0 else {
-            marked.setVisible(visible, selected: all); markRevision &+= 1
-            return
-        }
         let snapshot = marked, displayed = visible, revision = visibleRevision, generation = markRevision
         preparingSelection = true
         Task {
@@ -849,8 +819,7 @@ struct FolderView: View {
     private func finishReview(_ value: SelectionReview, action: SelectionAction) {
         review = nil
         guard selecting, value.generation == markRevision, value.revision == visibleRevision,
-              appliedFilter == filter, appliedShowHidden == showHidden, appliedSearchOptions == searchOptions,
-              let listing, canManage, model.files.deletion == nil else { return }
+              applied == wanted, let listing, canManage, model.files.deletion == nil else { return }
         switch action {
         case .visible: marked = value.visibleMarks; markRevision &+= 1
         case .move: model.sheet = .move(profile, listing.path, value.entries, showHidden)
@@ -899,18 +868,17 @@ struct FolderView: View {
         guard !moves.isEmpty else { return }
         // A rename stays in this folder under its new name; anything else has left it.
         let renamed = moves.count == 1 && RemotePath.parent(of: moves[0].to).utf8.elementsEqual(listing.path.utf8) ? moves[0] : nil
-        let query = filter, hidden = showHidden, order = sortOrder, options = searchOptions
+        let work = wanted
         let token = UUID(); sortID = token
         Task {
             let prepared = await Task.detached(priority: .userInitiated) { () -> (FolderListing, [FolderRow]) in
                 let value = renamed.map { listing.renaming($0.from, to: $0.to) } ?? listing.removing(Set(moves.map { RemotePathKey($0.from) }))
-                return (value, value.visible(query: query, showHidden: hidden, order: order, options: options))
+                return (value, work.rows(of: value))
             }.value
             // A listing that arrived meanwhile is the server's own word, and newer.
-            guard sortID == token, self.listing?.rows.count == listing.rows.count, self.listing?.path == listing.path,
-                  query == filter, hidden == showHidden, order == sortOrder, options == searchOptions else { return }
+            guard sortID == token, self.listing?.rows.count == listing.rows.count, self.listing?.path == listing.path, work == wanted else { return }
             self.listing = prepared.0
-            withAnimation(RemoteFilesStyle.contentFade) { setVisible(prepared.1) }
+            withAnimation(RemoteFilesStyle.contentFade) { setVisible(prepared.1, for: work) }
             model.cache(prepared.0, id: profile.id, requestedPath: requestedPath)
         }
     }
@@ -1040,16 +1008,12 @@ struct FolderView: View {
             if let current { model.cache(current, id: profile.id, requestedPath: requestedPath) }
             return
         }
-        let query = filter, hidden = showHidden, order = sortOrder, options = searchOptions
-        let rows = await Task.detached(priority: .userInitiated) {
-            prepared.visible(query: query, showHidden: hidden, order: order, options: options)
-        }.value
+        let work = wanted
+        let rows = await Task.detached(priority: .userInitiated) { work.rows(of: prepared) }.value
         guard !Task.isCancelled, token == requestID, !model.isDisconnecting, model.sessionRevision == revision,
-              model.listingGeneration(profile.id) == generation,
-              query == filter, hidden == showHidden, order == sortOrder, options == searchOptions else { return }
+              model.listingGeneration(profile.id) == generation, work == wanted else { return }
         sortID = UUID()
-        listing = prepared; setVisible(rows)
-        appliedFilter = query; appliedShowHidden = hidden; appliedSortOrder = order; appliedSearchOptions = options
+        listing = prepared; setVisible(rows, for: work)
         model.cache(prepared, id: profile.id, requestedPath: requestedPath)
     }
     private func reload() async {
@@ -1072,21 +1036,19 @@ struct FolderView: View {
             let value = try await listShowingPartialRows(token: token)
             let pending = pendingDeletion
             let prepared = await Task.detached(priority: .userInitiated) { FolderListing(value).removing(pending) }.value
-            let query = filter, hidden = showHidden, order = sort.orderForListing(at: prepared.path), options = searchOptions
-            let rows = await Task.detached(priority: .userInitiated) {
-                prepared.visible(query: query, showHidden: hidden, order: order, options: options)
-            }.value
+            var work = wanted
+            work.order = sort.orderForListing(at: prepared.path)
+            let rows = await Task.detached(priority: .userInitiated) { [work] in work.rows(of: prepared) }.value
             try Task.checkCancellation()
             guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
             // This connection failed verification while the listing was on its way.
             guard model.listingGeneration(profile.id) == generation else { loading = false; return }
             sortID = UUID() // Supersede a filter task based on the previous listing.
             sort.receiveListing(at: prepared.path)
-            listing = prepared; setVisible(rows)
-            appliedFilter = query; appliedShowHidden = hidden; appliedSortOrder = order; appliedSearchOptions = options
+            listing = prepared; setVisible(rows, for: work)
             model.cache(prepared, id: profile.id, requestedPath: requestedPath)
             model.markConnected(profile.id)
-            if query != filter || hidden != showHidden || order != sortOrder || options != searchOptions { await updateVisible() }
+            await updateVisible() // For anything typed or chosen meanwhile.
         } catch {
             guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
             if !Task.isCancelled && !(error is CancellationError) {
@@ -1107,52 +1069,43 @@ struct FolderView: View {
             return try await model.service.listDirectory(profile: profile, path: requestedPath)
         }
         let gate = PartialListingGate()
-        let update = PartialRowsUpdate { snapshot in await showPartialRows(snapshot, token: token) }
+        // Rows overtaken while the previous ones were being prepared are skipped.
+        let (partial, continuation) = AsyncStream<DirectorySnapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { continuation.finish() }
+        Task { for await snapshot in partial { await showPartialRows(snapshot, token: token) } }
         return try await progressive.listDirectory(profile: profile, path: requestedPath) { snapshot in
-            if gate.shouldShow(count: snapshot.entries.count) { update.submit(snapshot) }
+            if gate.shouldShow(count: snapshot.entries.count) { continuation.yield(snapshot) }
         }
     }
     private func showPartialRows(_ snapshot: DirectorySnapshot, token: UUID) async {
-        let query = filter, hidden = showHidden, options = searchOptions
-        let order = sort.orderForListing(at: snapshot.path)
-        let pending = pendingDeletion
-        let (prepared, rows) = await Task.detached(priority: .userInitiated) { () -> (FolderListing, [FolderRow]) in
+        let asked = wanted, pending = pendingDeletion
+        var work = asked
+        work.order = sort.orderForListing(at: snapshot.path)
+        let (prepared, rows) = await Task.detached(priority: .userInitiated) { [work] () -> (FolderListing, [FolderRow]) in
             let value = FolderListing(snapshot).removing(pending)
-            return (value, value.visible(query: query, showHidden: hidden, order: order, options: options))
+            return (value, work.rows(of: value))
         }.value
-        guard !Task.isCancelled, token == requestID, loading, !model.isDisconnecting, query == filter, hidden == showHidden,
-              options == searchOptions, prepared.rows.count > listing?.rows.count ?? 0 else { return }
+        guard !Task.isCancelled, token == requestID, loading, !model.isDisconnecting, asked == wanted,
+              prepared.rows.count > listing?.rows.count ?? 0 else { return }
         sort.receiveListing(at: prepared.path)
         sortID = UUID() // Supersede a filter task based on the previous rows.
-        listing = prepared; setVisible(rows)
-        appliedFilter = query; appliedShowHidden = hidden; appliedSortOrder = order; appliedSearchOptions = options
-        if order != sortOrder { await updateVisible() }
+        listing = prepared; setVisible(rows, for: work)
     }
     /// Lists subfolders of the canonical folder once typing pauses; a new query, scope, refresh,
     /// disconnect or backgrounding cancels the walk.
     private func searchSubfolders() async {
-        let query = searchQuery
-        guard searchScope != .folder, !query.isEmpty, let root = listing?.path,
-              model.isForeground, !model.isDisconnecting else { search = FolderSearchState(); return }
-        let revision = model.sessionRevision
-        var key = FolderSearchState.Key(query: query, root: root, includeHidden: showHidden,
-                                        sessionRevision: revision, refresh: lastRefreshID, scope: searchScope, options: searchOptions, extraction: extraction)
-        guard let contentSource else { search = FolderSearchState(); return }
-        let saved = contentSource == .saved
-        key.saved = saved
-        key.savedAt = saved ? savedIndex?.createdAt : nil
-        key.savedGeneration = saved ? contentIndex.generation : 0
+        guard let key = searchKey, !model.isDisconnecting else { search = FolderSearchState(); return }
         guard !search.isFinished(for: key) else { return }
         cursor = FolderCursor()
         search = FolderSearchState(key: key)
-        if saved {
+        if key.saved {
             guard let savedIndex else { search.error = "Saved text is unavailable. Choose Live to search the server."; return }
             do {
                 try await Task.sleep(for: .milliseconds(100))
-                for try await batch in RemoteFolderSearch.savedResults(matching: query, snapshot: savedIndex,
-                        includeHidden: showHidden, options: searchOptions, root: root) {
+                for try await batch in RemoteFolderSearch.savedResults(matching: key.query, snapshot: savedIndex,
+                        includeHidden: key.includeHidden, options: key.options, root: key.root) {
                     try Task.checkCancellation()
-                    guard revision == model.sessionRevision else { return }
+                    guard model.sessionRevision == key.sessionRevision else { return }
                     search.apply(batch, for: key)
                 }
             } catch { if !Task.isCancelled { search.error = error.localizedDescription } }
@@ -1160,26 +1113,26 @@ struct FolderView: View {
         }
         do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
         do {
-            let updates = searchScope == .contents
-                ? RemoteFolderSearch.contents(matching: query, below: root, profile: profile, service: model.searchService, includeHidden: showHidden,
-                    contentLimits: .init(maxFileBytes: extraction.includePDF || extraction.includeOCR ? DocumentPolicy.previewByteLimit : 256 * 1_024),
-                    options: searchOptions, extraction: extraction)
-                : RemoteFolderSearch.names(matching: query, below: root, profile: profile, service: model.searchService, includeHidden: showHidden, options: searchOptions)
+            let updates = key.scope == .contents
+                ? RemoteFolderSearch.contents(matching: key.query, below: key.root, profile: profile, service: model.searchService, includeHidden: key.includeHidden,
+                    contentLimits: .init(maxFileBytes: key.extraction.includePDF || key.extraction.includeOCR ? DocumentPolicy.previewByteLimit : 256 * 1_024),
+                    options: key.options, extraction: key.extraction)
+                : RemoteFolderSearch.names(matching: key.query, below: key.root, profile: profile, service: model.searchService, includeHidden: key.includeHidden, options: key.options)
             // The walk can report over a hundred folders a second, far more often than anyone can read
             // and each report re-evaluates this view, so reports are gathered up between refreshes.
             let batcher = FolderSearchBatcher { update in
-                guard !Task.isCancelled, model.sessionRevision == revision else { return }
+                guard !Task.isCancelled, model.sessionRevision == key.sessionRevision else { return }
                 search.apply(update, for: key)
             }
             // A failure still shows the matches found before it.
             defer { batcher.flush() }
             for try await update in updates {
-                guard !Task.isCancelled, model.sessionRevision == revision else { return }
+                guard !Task.isCancelled, model.sessionRevision == key.sessionRevision else { return }
                 batcher.add(update)
             }
         } catch {
             guard !Task.isCancelled, !(error is CancellationError), !model.isDisconnecting,
-                  model.sessionRevision == revision, search.key == key else { return }
+                  model.sessionRevision == key.sessionRevision, search.key == key else { return }
             search.error = error.localizedDescription
             model.handle(error, profile: profile)
         }
@@ -1196,32 +1149,29 @@ struct FolderView: View {
         guard let target = pendingFolderSelection else { return }
         // A subsequent search supersedes this reveal, including during a slow listing.
         guard filter.isEmpty, searchOptions == .init(), searchScope == .folder else { pendingFolderSelection = nil; return }
-        guard listing != nil, !loading, appliedFilter.isEmpty, appliedSearchOptions == .init(), appliedShowHidden == showHidden else { return }
+        guard listing != nil, !loading, applied == wanted else { return }
         pendingFolderSelection = nil
         if let index = visible.firstIndex(where: { $0.pathKey == target }) { cursor.select(visible[index], at: index) }
     }
-    private func setVisible(_ rows: [FolderRow]) {
+    /// `work` is what the rows were made for; without it they are a cut of those already shown.
+    private func setVisible(_ rows: [FolderRow], for work: VisibleWork? = nil) {
         visible = rows; visibleRevision &+= 1
+        if let work { applied = work }
         if !searchingSubfolders { cursor.reconcile(rows) }
         review = nil
     }
     private func updateVisible() async {
-        guard let listing else { return }
-        guard filter != appliedFilter || showHidden != appliedShowHidden || sortOrder != appliedSortOrder || searchOptions != appliedSearchOptions else { return }
+        guard let listing, applied != wanted else { return }
         let token = UUID()
         sortID = token
         // Large folders wait for typing to pause, rather than filter on every keystroke.
         if listing.rows.count > 500 {
             do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
         }
-        let query = filter, hidden = showHidden, order = sortOrder, options = searchOptions
-        let results = await Task.detached(priority: .userInitiated) {
-            listing.visible(query: query, showHidden: hidden, order: order, options: options)
-        }.value
-        guard !Task.isCancelled, token == sortID, query == filter, hidden == showHidden, order == sortOrder, options == searchOptions else { return }
-        setVisible(results)
-        appliedSearchOptions = options
-        appliedFilter = query; appliedShowHidden = hidden; appliedSortOrder = order
+        let work = wanted
+        let rows = await Task.detached(priority: .userInitiated) { work.rows(of: listing) }.value
+        guard !Task.isCancelled, token == sortID, work == wanted else { return }
+        setVisible(rows, for: work)
     }
 }
 
