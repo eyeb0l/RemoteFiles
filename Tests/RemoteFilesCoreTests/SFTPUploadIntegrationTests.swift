@@ -814,7 +814,7 @@ private struct StallingSource: TransferSource {
     func read(at offset: UInt64, count: Int) async throws -> Data { try await base.read(at: offset, count: count) }
     func send(from offset: UInt64, expecting version: TransferSourceVersion,
               to sink: @escaping @Sendable (Data) async throws -> Void) async throws {
-        let handed = ByteCount()
+        let handed = LockedCount()
         do {
             try await base.send(from: offset, expecting: version) { chunk in
                 guard handed.add(chunk.count) <= limit else { throw Stalled() }
@@ -826,7 +826,6 @@ private struct StallingSource: TransferSource {
     }
 }
 
-/// Hands on a file a small chunk at a time with a pause before each, as a slow server would.
 /// A remote source whose file is written over, at the same length and with a later date, once its first
 /// bytes have been handed on.
 private struct RewrittenSource: TransferSource {
@@ -837,9 +836,9 @@ private struct RewrittenSource: TransferSource {
     func read(at offset: UInt64, count: Int) async throws -> Data { try await base.read(at: offset, count: count) }
     func send(from offset: UInt64, expecting version: TransferSourceVersion,
               to sink: @escaping @Sendable (Data) async throws -> Void) async throws {
-        let once = OnceFlag()
+        let once = LockedTestFlag()
         try await base.send(from: offset, expecting: version) { chunk in
-            if once.take() {
+            if once.setOnce() {
                 let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
                 try handle.write(contentsOf: bytes); try handle.close()
                 try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_790_000_600)], ofItemAtPath: path)
@@ -852,12 +851,8 @@ private actor Collected {
     private(set) var data = Data()
     func append(_ chunk: Data) { data.append(chunk) }
 }
-private final class OnceFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var taken = false
-    func take() -> Bool { lock.withLock { if taken { return false }; taken = true; return true } }
-}
 
+/// Hands on a file a small chunk at a time with a pause before each, as a slow server would.
 private struct PacedSource: TransferSource {
     let base: LocalFileTransferSource
     let chunk: Int
@@ -873,10 +868,4 @@ private struct PacedSource: TransferSource {
             }
         }
     }
-}
-
-private final class ByteCount: @unchecked Sendable {
-    private let lock = NSLock()
-    private var total = 0
-    func add(_ count: Int) -> Int { lock.withLock { total += count; return total } }
 }

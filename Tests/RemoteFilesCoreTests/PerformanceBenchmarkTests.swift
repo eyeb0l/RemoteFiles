@@ -635,15 +635,15 @@ final class PerformanceBenchmarkTests: XCTestCase {
                                   recorder: BenchmarkRecorder) async throws {
         let gate = PartialListingGate()
         let started = ContinuousClock.now
-        let shown = FirstRowsBox()
+        let shown = LockedList<Double>()
         let snapshot = try await service.listDirectory(profile: profile, path: path) { snapshot in
-            guard !shown.isSet, gate.shouldShow(count: snapshot.entries.count) else { return }
+            guard shown.values.isEmpty, gate.shouldShow(count: snapshot.entries.count) else { return }
             blackHole(FolderListing(snapshot).visible(query: "", showHidden: false, order: .name).count)
-            shown.set(started.elapsedMilliseconds)
+            shown.add(started.elapsedMilliseconds)
         }
         let listing = await Task.detached(priority: .userInitiated) { FolderListing(snapshot) }.value
         blackHole(listing.visible(query: "", showHidden: false, order: .name).count)
-        recorder.add(scenario + ".rows", value: shown.value ?? started.elapsedMilliseconds)
+        recorder.add(scenario + ".rows", value: shown.values.first ?? started.elapsedMilliseconds)
     }
 
     /// Building a saved index of a whole folder tree, with how long a folder tap takes meanwhile.
@@ -1217,14 +1217,6 @@ enum OfflineBenchmarkArm {
         }
         throw XCTSkip("No offline arm called \(name)")
     }
-}
-
-private final class FirstRowsBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: Double?
-    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return stored != nil }
-    var value: Double? { lock.lock(); defer { lock.unlock() }; return stored }
-    func set(_ value: Double) { lock.lock(); stored = value; lock.unlock() }
 }
 
 @MainActor private final class MainActorCounter {

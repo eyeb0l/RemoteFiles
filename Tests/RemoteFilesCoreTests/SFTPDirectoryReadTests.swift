@@ -128,13 +128,13 @@ final class SFTPDirectoryReadTests: XCTestCase {
             let server = try await FakeSFTPServer.start(FakeDirectory(entries: ["a"], closeStatus: status))
             let client = try await server.connect()
             let sftp = try await client.openSFTP(logger: FakeSFTPServer.quietLogger)
-            let closes = HandedOverCloses(), batches = HandedOverNames()
+            let closes = LockedList<EventLoopFuture<Void>>(), batches = LockedList<[String]>()
             let returned = try await sftp.listDirectory(atPath: "/fake", resolvingPath: false, concurrentReads: 8, onBatch: { batches.add($0.map(\.filename)) },
                                                         deferringClose: { closes.add($0) })
             XCTAssertTrue(returned.isEmpty, "Batches went to the caller, not into a second copy")
-            XCTAssertEqual(batches.names, ["a"])
-            let close = try XCTUnwrap(closes.futures.first)
-            XCTAssertEqual(closes.futures.count, 1)
+            XCTAssertEqual(batches.values.flatMap { $0 }, ["a"])
+            let close = try XCTUnwrap(closes.values.first)
+            XCTAssertEqual(closes.values.count, 1)
             do {
                 try await close.get()
                 XCTAssertTrue(succeeds)
@@ -154,10 +154,11 @@ final class SFTPDirectoryReadTests: XCTestCase {
             let server = try await FakeSFTPServer.start(directory)
             let client = try await server.connect()
             let sftp = try await client.openSFTP(logger: FakeSFTPServer.quietLogger)
-            let batches = HandedOverNames()
+            let batches = LockedList<[String]>()
             _ = try await sftp.listDirectory(atPath: "/fake", resolvingPath: false, concurrentReads: 8, onBatch: { batches.add($0.map(\.filename)) })
-            XCTAssertEqual(batches.names.count, 1_000)
-            XCTAssertEqual(Set(batches.names), Set(thousand))
+            let names = batches.values.flatMap { $0 }
+            XCTAssertEqual(names.count, 1_000)
+            XCTAssertEqual(Set(names), Set(thousand))
             try await client.close()
             try await server.stop()
         }
@@ -365,20 +366,6 @@ final class SFTPDirectoryReadTests: XCTestCase {
         try await server.stop()
         return server.recorder
     }
-}
-
-private final class HandedOverCloses: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: [EventLoopFuture<Void>] = []
-    var futures: [EventLoopFuture<Void>] { lock.lock(); defer { lock.unlock() }; return stored }
-    func add(_ future: EventLoopFuture<Void>) { lock.lock(); stored.append(future); lock.unlock() }
-}
-
-private final class HandedOverNames: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: [String] = []
-    var names: [String] { lock.lock(); defer { lock.unlock() }; return stored }
-    func add(_ names: [String]) { lock.lock(); stored += names; lock.unlock() }
 }
 
 private struct FakeDirectory: Sendable {

@@ -4,7 +4,7 @@ import XCTest
 final class TransferIdleDeadlineTests: XCTestCase {
 
     func testPositiveProgressAllowsTransferBeyondOriginalTotalBudget() async throws {
-        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = TestCounter()
+        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount()
         let task = Task {
             try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) {
                 try await transfer.run($0)
@@ -27,7 +27,7 @@ final class TransferIdleDeadlineTests: XCTestCase {
     }
 
     func testIdleDeadlineClosesAndWaitsForOperationToDrain() async throws {
-        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = TestCounter(), returned = TestCounter()
+        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount(), returned = LockedCount()
         let task = Task {
             defer { returned.increment() }
             return try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) {
@@ -46,7 +46,7 @@ final class TransferIdleDeadlineTests: XCTestCase {
     }
 
     func testEmptyReadsAndLateBytesCannotExtendAnExpiredDeadline() async throws {
-        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = TestCounter()
+        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount()
         let task = Task {
             try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) {
                 try await transfer.run($0)
@@ -65,7 +65,7 @@ final class TransferIdleDeadlineTests: XCTestCase {
     }
 
     func testProgressMovesIdleDeadlineButSubsequentStallStillTimesOut() async throws {
-        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = TestCounter()
+        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount()
         let task = Task {
             try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) {
                 try await transfer.run($0)
@@ -83,7 +83,7 @@ final class TransferIdleDeadlineTests: XCTestCase {
     }
 
     func testCancellationClosesImmediatelyAndDrainsBeforeReturning() async throws {
-        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = TestCounter(), returned = TestCounter()
+        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount(), returned = LockedCount()
         let task = Task {
             defer { returned.increment() }
             return try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) {
@@ -114,13 +114,6 @@ private actor ControlledTransfer {
     }
     func receive(_ bytes: Int) { activity?.receivedBytes(bytes) }
     func finish(_ result: Result<Int, Error>) { continuation?.resume(with: result); continuation = nil }
-}
-
-private final class TestCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
-    func increment() { lock.lock(); defer { lock.unlock() }; count += 1 }
 }
 
 /// A monotonic clock whose sleeps are driven entirely by the test. Timer cancellation

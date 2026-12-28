@@ -59,8 +59,8 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
         try files.createSymbolicLink(atPath: tree + "/broken", withDestinationPath: tree + "/nowhere"); made += 1
         try Data("sibling".utf8).write(to: URL(fileURLWithPath: server.folder + "/sibling.txt"))
 
-        let reports = Reports()
-        let outcome = try await server.service.deleteItems(profile: server.profile, items: [.init(path: tree, kind: .directory)]) { reports.record($0) }
+        let reports = LockedList<RemoteDeleteProgress>()
+        let outcome = try await server.service.deleteItems(profile: server.profile, items: [.init(path: tree, kind: .directory)]) { reports.add($0) }
 
         XCTAssertEqual(outcome, RemoteDeleteOutcome(removed: made))
         XCTAssertFalse(files.fileExists(atPath: tree))
@@ -228,8 +228,8 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
             for index in 0..<10 { files.createFile(atPath: tree + "/b\(branch)/x/y/f\(index)", contents: nil) }
         }
         let service = server.service, profile = server.profile
-        let first = Reports()
-        let task = Task { try await service.deleteItems(profile: profile, items: [.init(path: tree, kind: .directory)]) { first.record($0) } }
+        let first = LockedList<RemoteDeleteProgress>()
+        let task = Task { try await service.deleteItems(profile: profile, items: [.init(path: tree, kind: .directory)]) { first.add($0) } }
         while first.values.isEmpty, !task.isCancelled { try await Task.sleep(for: .milliseconds(1)) }
         task.cancel()
         do {
@@ -634,11 +634,4 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(atPath: folder) }
         return Connected(service: service, profile: profile, folder: folder)
     }
-}
-
-private final class Reports: @unchecked Sendable {
-    private let lock = NSLock()
-    private var reported: [RemoteDeleteProgress] = []
-    var values: [RemoteDeleteProgress] { lock.withLock { reported } }
-    func record(_ progress: RemoteDeleteProgress) { lock.withLock { reported.append(progress) } }
 }
