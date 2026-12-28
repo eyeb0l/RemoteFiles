@@ -88,13 +88,13 @@ public struct OfflineLibrarySnapshot: Sendable {
 extension OfflineFolderPin {
     /// A remote path as the server names it. A backslash is a byte of a name to the server, as in a file copied
     /// from Windows, so it is allowed here; only a name that becomes a file on this device refuses it
-    /// (`OfflineFileStore.validFilename`), as a link's reference does (`RemoteDocumentLinkPath`).
+    /// (`RemotePath.isSafeLocalFilename`), as a link's reference does (`RemoteDocumentLinkPath`).
     static func validPath(_ path: String) -> Bool {
         // By bytes: a slash beside a combining mark is still a slash to the server.
         RemotePath.isAbsolute(path) && !RemotePath.hasDoubledSeparator(path) &&
         (path.utf8.elementsEqual("/".utf8) || !RemotePath.endsWithSeparator(path)) &&
         !RemotePath.components(of: path).contains(where: RemotePath.isDotName) &&
-        !path.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 })
+        !RemotePath.hasControlCharacter(path)
     }
 }
 

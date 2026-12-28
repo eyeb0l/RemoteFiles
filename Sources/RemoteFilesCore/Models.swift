@@ -427,6 +427,12 @@ public enum RemotePath {
     /// Whether any byte is a C0 control character or DEL, as `OfflineFolderPin.validPath` refuses in a saved path.
     /// Every such character is one byte below 0x80 in UTF-8, so its scalar and its byte are the same.
     public static func hasControlCharacter<Name: StringProtocol>(_ name: Name) -> Bool { name.utf8.contains { $0 < 0x20 || $0 == 0x7F } }
+    /// Whether a file on this device may be given this name. By bytes: a slash beside a combining mark still
+    /// separates folders. A direction control would save the file under a name that reads as another type.
+    static func isSafeLocalFilename(_ name: String) -> Bool {
+        !name.isEmpty && !isDotName(name) && !hasSeparator(name) && !hasControlCharacter(name) &&
+        !name.unicodeScalars.contains(where: isDirectionControl)
+    }
     /// Whether this is one name from a listing: not empty, "." or "..", and holding no slash byte. A backslash
     /// is a byte of the name.
     public static func isSingleName<Name: StringProtocol>(_ name: Name) -> Bool {

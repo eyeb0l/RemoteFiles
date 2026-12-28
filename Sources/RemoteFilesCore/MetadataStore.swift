@@ -67,12 +67,7 @@ public actor MetadataStore {
     public func save(_ value: AppMetadata, origin: UUID? = nil) throws -> Saved {
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let bytes = try JSONEncoder().encode(value)
-        #if os(iOS)
-        try bytes.write(to: fileURL, options: [.atomic, .completeFileProtection])
-        #else
-        // iOS Data Protection is not supported by the macOS test host's filesystem.
-        try bytes.write(to: fileURL, options: .atomic)
-        #endif
+        try bytes.write(to: fileURL, options: [.atomic, .protected])
         metadata = value
         revision += 1; lastOrigin = origin
         let saved = current()

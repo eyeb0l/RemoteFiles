@@ -110,7 +110,7 @@ public enum DocumentPolicy {
               parts.scheme == nil, parts.host == nil, parts.user == nil, parts.password == nil,
               let path = parts.percentEncodedPath.removingPercentEncoding,
               !RemotePath.isAbsolute(path), !RemotePath.hasBackslash(path),
-              !path.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
+              !RemotePath.hasControlCharacter(path),
               !RemotePath.startsWithDoubledSeparator(url.absoluteString) else { return false }
         // Keep fragments/queries actionable so the navigation policy can explain their limitation.
         return !path.isEmpty || parts.fragment != nil || parts.query != nil

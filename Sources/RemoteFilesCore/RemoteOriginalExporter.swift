@@ -87,7 +87,7 @@ public actor RemoteOriginalExporter {
         try Task.checkCancellation()
         guard transfer == nil, prepared == nil else { throw OriginalFileExportError.alreadyPreparing }
         guard entry.kind == .file || entry.kind == .symlink else { throw OriginalFileExportError.notRegularFile }
-        guard Self.validFilename(entry.exportFilename ?? entry.name) else { throw OriginalFileExportError.invalidFilename }
+        guard RemotePath.isSafeLocalFilename(entry.exportFilename ?? entry.name) else { throw OriginalFileExportError.invalidFilename }
         if let size = entry.size, size > UInt64(fileLimit) { throw OriginalFileExportError.tooLarge(fileLimit) }
         let id = UUID()
         let activity = ExportActivity()
@@ -214,11 +214,8 @@ public actor RemoteOriginalExporter {
         }
         try fm.createDirectory(at: temporaryDirectory, withIntermediateDirectories: false,
                                attributes: [.posixPermissions: 0o700])
-        var excluded = URLResourceValues(); excluded.isExcludedFromBackup = true
-        var privateDirectory = temporaryDirectory; try privateDirectory.setResourceValues(excluded)
-        #if os(iOS)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: temporaryDirectory.path)
-        #endif
+        try temporaryDirectory.excludeFromBackup()
+        try fm.protect(temporaryDirectory)
         let file = temporaryDirectory.appendingPathComponent(entry.exportFilename ?? entry.name, isDirectory: false)
         let managed = idleTimeout ? service as? any ManagedRemoteFileDownloading : nil
         let remote: RemoteEntry
@@ -256,9 +253,7 @@ public actor RemoteOriginalExporter {
         guard let count = attributes[.size] as? NSNumber, count.uint64Value <= UInt64(fileLimit) else {
             throw OriginalFileExportError.tooLarge(fileLimit)
         }
-        #if os(iOS)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: file.path)
-        #endif
+        try fm.protect(file)
         let version = RemoteFileVersion(size: remote.size, modifiedAt: remote.modifiedAt)
         return PreparedOriginalFile(id: id, url: file, filename: entry.exportFilename ?? entry.name, sourceFilename: remote.name,
                                     version: version?.size == count.uint64Value ? version : nil, expiresAt: Date().addingTimeInterval(retentionSeconds))
@@ -285,11 +280,6 @@ public actor RemoteOriginalExporter {
         if UUID(uuidString: String(parts)) != nil { return true }
         return parts.count == 73 && UUID(uuidString: String(parts.prefix(36))) != nil
             && parts.dropFirst(36).first == "-" && UUID(uuidString: String(parts.suffix(36))) != nil
-    }
-
-    private static func validFilename(_ value: String) -> Bool {
-        !value.isEmpty && !RemotePath.isDotName(value) && !RemotePath.hasSeparator(value)
-            && !value.unicodeScalars.contains { $0.value < 32 || $0.value == 127 || RemotePath.isDirectionControl($0) }
     }
 
     private static func exportError(_ error: Error) -> Error {

@@ -53,10 +53,10 @@ final class RemotePathBoundaryTests: XCTestCase {
             XCTAssertFalse(OfflineFolderPin.validPath(path), path.debugDescription)
         }
         for name in ["a" + prepended + "/b", "../" + accent + "b", "a\\" + accent, ".", "..", "", "a/b"] {
-            XCTAssertFalse(OfflineFileStore.validFilename(name), name.debugDescription)
+            XCTAssertFalse(RemotePath.isSafeLocalFilename(name), name.debugDescription)
         }
-        XCTAssertTrue(OfflineFileStore.validFilename(accent + "x"))
-        XCTAssertTrue(OfflineFileStore.validFilename("..." + accent))
+        XCTAssertTrue(RemotePath.isSafeLocalFilename(accent + "x"))
+        XCTAssertTrue(RemotePath.isSafeLocalFilename("..." + accent))
     }
 
     /// `invoice` + U+202E + `fdp.html` is drawn as `invoicelmth.pdf`: the name is HTML and reads as a PDF.
@@ -69,13 +69,13 @@ final class RemotePathBoundaryTests: XCTestCase {
                         "\u{200E}", "\u{200F}", "\u{061C}"] {
             let name = "a" + control + "b.txt"
             XCTAssertEqual(RemotePath.displayName(name), "a\u{FFFD}b.txt", name.debugDescription)
-            XCTAssertFalse(OfflineFileStore.validFilename(name), name.debugDescription)
+            XCTAssertFalse(RemotePath.isSafeLocalFilename(name), name.debugDescription)
         }
         // Joiners and the marks real names in other scripts depend on are left alone, as are right-to-left letters.
         for name in ["family 👨‍👩‍👧.png", "می‌خواهم.txt", "שלום.txt", "مرحبا.pdf", "e\u{301}.md", "plain.txt"] {
             XCTAssertFalse(RemotePath.hasDirectionControl(name), name)
             XCTAssertEqual(Array(RemotePath.displayName(name).utf8), Array(name.utf8), name)
-            XCTAssertTrue(OfflineFileStore.validFilename(name), name)
+            XCTAssertTrue(RemotePath.isSafeLocalFilename(name), name)
         }
     }
 
@@ -108,7 +108,7 @@ final class RemotePathBoundaryTests: XCTestCase {
             XCTAssertFalse(RemotePath.wasAcceptedAsPath(path), path.debugDescription)
         }
         for name in ["C:\\notes.txt", "\\", "..\\x"] {
-            XCTAssertFalse(OfflineFileStore.validFilename(name), name.debugDescription)
+            XCTAssertFalse(RemotePath.isSafeLocalFilename(name), name.debugDescription)
             XCTAssertFalse(RemotePath.wasAcceptedAsFilename(name), name.debugDescription)
         }
 

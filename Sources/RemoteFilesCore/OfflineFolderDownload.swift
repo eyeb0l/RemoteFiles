@@ -248,7 +248,7 @@ actor OfflineFolderDownload {
                     case .file:
                         // A saved file takes its own name on this device. One that can't, such as a name holding a
                         // backslash, is left out and counted rather than failing the folder.
-                        guard OfflineFileStore.validFilename(entry.name) else { result.skippedNames += 1; continue }
+                        guard RemotePath.isSafeLocalFilename(entry.name) else { result.skippedNames += 1; continue }
                         guard OfflineFolderPin.validPath(entry.path) else { throw RemoteFileError.invalidPath }
                         guard found < countLimit else { throw OfflineFileError.tooManyFiles }
                         if planning { result.planned.append(entry) }

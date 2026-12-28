@@ -184,11 +184,7 @@ public actor SearchIndexStore {
         let temporary = directory.appendingPathComponent(Self.pendingPrefix + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         // The rename below is what replaces the index, so the temporary file needn't be written atomically too.
-        #if os(iOS)
-        try bytes.write(to: temporary, options: .completeFileProtection)
-        #else
-        try bytes.write(to: temporary)
-        #endif
+        try bytes.write(to: temporary, options: .protected)
         try OfflineFileStore.protectFile(temporary)
         try Task.checkCancellation()
         // Evict oldest writes, using the hash as a stable tie-breaker. Never evict the copy being
@@ -459,8 +455,7 @@ public actor SearchIndexStore {
                              startingDirectory: profile.startingDirectory, usesTailscale: profile.usesTailscale,
                              requiresPostQuantumKeyExchange: profile.requiresPostQuantumKeyExchange)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-        return SHA256.hash(data: try encoder.encode(Identity(profile: fields, root: root)))
-            .map { String(format: "%02x", $0) }.joined()
+        return SHA256.hash(data: try encoder.encode(Identity(profile: fields, root: root))).hex
     }
 
     private static func validPath(_ path: String) -> Bool { OfflineFolderPin.validPath(path) }
@@ -548,11 +543,7 @@ public actor SearchIndexStore {
         } else {
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
             let bytes = try encoder.encode(keys)
-            #if os(iOS)
-            try bytes.write(to: file, options: [.atomic, .completeFileProtection])
-            #else
-            try bytes.write(to: file, options: .atomic)
-            #endif
+            try bytes.write(to: file, options: [.atomic, .protected])
             try OfflineFileStore.protectFile(file)
         }
         automaticKeys = keys
