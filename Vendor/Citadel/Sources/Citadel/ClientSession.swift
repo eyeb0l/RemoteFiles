@@ -8,7 +8,7 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
 
     private let promise: EventLoopPromise<Void>
     private let hasAuthenticated = NIOLockedValueBox(false)
-    private let timeoutTask = NIOLockedValueBox<Scheduled<Void>?>(nil)
+    private let timeoutTask: Scheduled<Void>
     let logger = Logger(label: "nl.orlandos.citadel.handshake")
 
     /// A future that will be fulfilled when the handshake is complete.
@@ -20,30 +20,21 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
         let promise = eventLoop.makePromise(of: Void.self)
         self.promise = promise
 
-        let scheduled = eventLoop.scheduleTask(deadline: .now() + loginTimeout) {
+        self.timeoutTask = eventLoop.scheduleTask(deadline: .now() + loginTimeout) {
             promise.fail(ChannelError.connectTimeout(loginTimeout))
         }
-        self.timeoutTask.withLockedValue { $0 = scheduled }
-    }
-
-    private func cancelTimeout() {
-        self.timeoutTask.withLockedValue { task in
-            let current = task
-            task = nil
-            return current
-        }?.cancel()
     }
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         if event is UserAuthSuccessEvent {
             self.hasAuthenticated.withLockedValue { $0 = true }
-            self.cancelTimeout()
+            self.timeoutTask.cancel()
             self.promise.succeed(())
         }
     }
 
     func errorCaught(context: ChannelHandlerContext, error: any Error) {
-        self.cancelTimeout()
+        self.timeoutTask.cancel()
         self.promise.fail(error)
         // RemoteFiles: NIOSSHHandler reports a transport failure, such as a packet that does not
         // decrypt, and leaves the connection open. Before login the failed promise ends the
@@ -57,20 +48,15 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
     func handlerAdded(context: ChannelHandlerContext) {
         // NIOSSHHandler consumes channelInactive rather than forwarding it. Observe
         // closure directly so a retained handshake cannot wait for the login timeout.
-        let timeoutTask = self.timeoutTask
-        context.channel.closeFuture.whenComplete { [promise] _ in
-            timeoutTask.withLockedValue { task in
-                let current = task
-                task = nil
-                return current
-            }?.cancel()
+        context.channel.closeFuture.whenComplete { [promise, timeoutTask] _ in
+            timeoutTask.cancel()
             promise.fail(ChannelError.ioOnClosedChannel)
         }
     }
     
     deinit {
         struct Disconnected: Error {}
-        self.cancelTimeout()
+        self.timeoutTask.cancel()
         self.promise.fail(Disconnected())
     }
 }

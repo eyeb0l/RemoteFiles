@@ -126,35 +126,6 @@ public final class SFTPClient: Sendable {
             }
         }
     }
-
-    /// Set the attributes of a file on the SFTP server.
-    ///
-    /// - Parameters:
-    ///   - filePath: Path to the file
-    ///   - attributes: The new file attributes to set (such as permissions, size, or timestamps).
-    /// - Throws: SFTPError if the request fails
-    ///
-    /// ## Example
-    /// ```swift
-    /// try await sftp.setAttributes(at: "test.txt", to: .init(permissions: 0o644))
-    /// ```
-    public func setAttributes(at filePath: String, to attributes: SFTPFileAttributes) async throws {
-        self.logger.info("SFTP requesting to set attributes at '\(filePath)' to \(attributes)")
-
-        let response = try await sendRequest(.setstat(.init(
-            requestId: allocateRequestId(),
-            path: filePath,
-            attributes: attributes
-        )))
-
-        guard case .status(let status) = response else {
-            throw SFTPError.invalidResponse
-        }
-
-        guard status.errorCode == .ok else {
-            throw SFTPError.errorStatus(status)
-        }
-    }
     
     /// List the contents of a directory on the SFTP server.
     ///
@@ -303,18 +274,10 @@ public final class SFTPClient: Sendable {
         let close = closing ?? self.sendRequestFuture(.closeFile(.init(requestId: self.allocateRequestId(), handle: handle.handle)))
         if let deferringClose {
             // The listing is complete. The caller retires the channel if this fails.
-            deferringClose(close.flatMapThrowing { response in
-                guard case .status(let status) = response else { throw SFTPError.invalidResponse }
-                guard status.errorCode == .ok else { throw SFTPError.errorStatus(status) }
-            })
+            deferringClose(close.flatMapThrowing { try Self.requireOK($0) })
             return names
         }
-        guard case .status(let status) = try await close.get() else {
-            throw SFTPError.invalidResponse
-        }
-        guard status.errorCode == .ok else {
-            throw SFTPError.errorStatus(status)
-        }
+        try Self.requireOK(try await close.get())
 
         return names
     }
@@ -371,7 +334,8 @@ public final class SFTPClient: Sendable {
             .flatMapThrowing { try Self.requireOK($0) }
     }
 
-    /// RemoteFiles: queues `posix-rename@openssh.com` at once and returns without waiting.
+    /// RemoteFiles: queues `posix-rename@openssh.com`, which replaces an existing `newPath` atomically, and
+    /// returns without waiting. A server without the extension answers `unsupportedOperation` (thrown as its status).
     public func sendPosixRename(at oldPath: String, to newPath: String) -> EventLoopFuture<Void> {
         sendRequestFuture(.posixRename(.init(requestId: allocateRequestId(), oldPath: oldPath, newPath: newPath)))
             .flatMapThrowing { try Self.requireOK($0) }
@@ -412,37 +376,6 @@ public final class SFTPClient: Sendable {
                 guard case .handle(let handle) = response else { throw SFTPError.invalidResponse }
                 return SFTPFile(client: self, path: filePath, handle: handle.handle)
             }
-    }
-
-    /// Get the attributes of a file on the SFTP server.
-    ///
-    /// - Parameter filePath: Path to the file
-    /// - Returns: File attributes including size, permissions, etc
-    /// - Throws: SFTPError if the file doesn't exist or request fails
-    ///
-    /// ## Example
-    /// ```swift
-    /// let attrs = try await sftp.getAttributes(at: "test.txt")
-    /// print("Size:", attrs.size)
-    /// print("Permissions:", attrs.permissions)
-    /// print("Modified:", attrs.modificationTime)
-    /// ```
-    public func getAttributes(
-        at filePath: String
-    ) async throws -> SFTPFileAttributes {
-        self.logger.info("SFTP requesting file attributes at '\(filePath)'")
-        
-        let response = try await sendRequest(.stat(.init(
-            requestId: allocateRequestId(),
-            path: filePath
-        )))
-        
-        guard case .attributes(let attributes) = response else {
-            self.logger.warning("SFTP server returned bad response to open file request, this is a protocol error")
-            throw SFTPError.invalidResponse
-        }
-        
-        return attributes.attributes
     }
     
     /// Open a file at the specified path on the SFTP server.
@@ -489,52 +422,6 @@ public final class SFTPClient: Sendable {
             
         self.logger.debug("SFTP opened file \(filePath), file handle \(handle.handle.sftpHandleDebugDescription)")
         return SFTPFile(client: self, path: filePath, handle: handle.handle)
-    }
-    
-    /// Open and automatically close a file with the given closure.
-    ///
-    /// - Parameters:
-    ///   - filePath: Path to the file
-    ///   - flags: File open flags (.read, .write, .create, etc)
-    ///   - attributes: File attributes to set if creating file
-    ///   - closure: Operation to perform with the open file
-    /// - Returns: The value returned by the closure
-    /// - Throws: SFTPError if open fails or closure throws
-    ///
-    /// ## Example
-    /// ```swift
-    /// // Read file contents
-    /// let contents = try await sftp.withFile(
-    ///     filePath: "test.txt",
-    ///     flags: .read
-    /// ) { file in
-    ///     try await file.readToEnd()
-    /// }
-    /// 
-    /// // Write file contents
-    /// try await sftp.withFile(
-    ///     filePath: "new.txt",
-    ///     flags: [.write, .create]
-    /// ) { file in
-    ///     try await file.write(ByteBuffer(string: "Hello World"))
-    /// }
-    /// ```
-    public func withFile<R>(
-        filePath: String,
-        flags: SFTPOpenFileFlags,
-        attributes: SFTPFileAttributes = .none,
-        _ closure: @escaping @Sendable (SFTPFile) async throws -> R
-    ) async throws -> R {
-        let file = try await self.openFile(filePath: filePath, flags: flags, attributes: attributes)
-        
-        do {
-            let result = try await closure(file)
-            try await file.close() // should we ignore errors from this? always been a question for the close(2) syscall too
-            return result
-        } catch {
-            try await file.close() // if this errors, should we throw it as an underlying error? or just ignore?
-            throw error
-        }
     }
     
     /// Create a directory at the specified path.
@@ -592,29 +479,6 @@ public final class SFTPClient: Sendable {
         self.logger.debug("SFTP removed file at \(filePath)")
     }
 
-    /// Remove a directory at the specified path.
-    ///
-    /// - Parameter filePath: Path to the directory to remove
-    /// - Throws: SFTPError if removal fails
-    ///
-    /// ## Example
-    /// ```swift
-    /// try await sftp.rmdir(at: "empty_directory")
-    /// ```
-    public func rmdir(
-        at filePath: String
-    ) async throws {
-        self.logger.info("SFTP requesting remove directory at '\(filePath)'")
-
-        // RemoteFiles: upstream discarded the reply, so a directory the server refused to remove counted as removed.
-        try Self.requireOK(try await sendRequest(.rmdir(.init(
-            requestId: allocateRequestId(),
-            filePath: filePath
-        ))))
-
-        self.logger.debug("SFTP removed directory at \(filePath)")
-    }
-
     /// Rename a file or directory.
     ///
     /// - Parameters:
@@ -667,16 +531,6 @@ public final class SFTPClient: Sendable {
         ))))
     }
 
-    /// RemoteFiles: renames with `posix-rename@openssh.com`, which replaces an existing `newPath` atomically.
-    /// A server without the extension answers `unsupportedOperation` (thrown as its status).
-    public func posixRename(at oldPath: String, to newPath: String) async throws {
-        try Self.requireOK(try await sendRequest(.posixRename(.init(
-            requestId: allocateRequestId(),
-            oldPath: oldPath,
-            newPath: newPath
-        ))))
-    }
-
     /// RemoteFiles: gives `oldPath` a second name with `hardlink@openssh.com`. Unlike RENAME, whose handling
     /// of a taken name differs between servers, this refuses an existing `newPath` in one step wherever it
     /// is supported. A server without the extension answers `unsupportedOperation` (thrown as its status).
@@ -691,7 +545,7 @@ public final class SFTPClient: Sendable {
 
     /// RemoteFiles: the inbound handler lets `eof` through as well as `ok`, and a request that changes the
     /// server must not count anything but `ok` as done.
-    private static func requireOK(_ response: SFTPResponse) throws {
+    static func requireOK(_ response: SFTPResponse) throws {
         guard case .status(let status) = response else { throw SFTPError.invalidResponse }
         guard status.errorCode == .ok else { throw SFTPError.errorStatus(status) }
     }
@@ -718,60 +572,10 @@ public final class SFTPClient: Sendable {
         return realpath.path
     }
 
-    /// Reads a symbolic link target without resolving it.
-    public func readSymbolicLink(atPath path: String) async throws -> String {
-        guard case let .name(target) = try await sendRequest(.readlink(.init(requestId: self.allocateRequestId(), path: path))),
-              target.components.count == 1 else { throw SFTPError.invalidResponse }
-        return target.path
-    }
-
 
 }
 
 extension SSHClient {
-    /// Open a SFTP subchannel over the SSH connection using the `sftp` subsystem.
-    ///
-    /// - Parameters:
-    ///   - logger: A logger to use for logging SFTP operations. Creates a new logger by default.
-    ///   - closure: A closure to execute with the opened SFTP client. The client is automatically closed when the closure returns.
-    ///
-    /// ## Logging levels
-    /// Several events in the lifetime of an SFTP connection are logged to the provided logger at various levels:
-    /// - `.critical`, `.error`: Unused.
-    /// - `.warning`: Logs non-`ok` SFTP status responses and SSH-level errors.
-    /// - `.info`: Logs major interesting events in the SFTP connection lifecycle (opened, closed, etc.)
-    /// - `.debug`: Logs detailed connection events (opened file, read from file, wrote to file, etc.)
-    /// - `.trace`: Logs a protocol-level packet trace.
-    ///
-    /// ## Example
-    /// ```swift
-    /// let client = try await SSHClient(/* ... */)
-    /// 
-    /// try await client.withSFTP { sftp in
-    ///     // List directory contents
-    ///     let contents = try await sftp.listDirectory(atPath: "/home/user")
-    ///     
-    ///     // Read a file
-    ///     try await sftp.withFile(filePath: "test.txt", flags: .read) { file in
-    ///         let data = try await file.readToEnd()
-    ///         print(String(buffer: data))
-    ///     }
-    /// }
-    /// ```
-    public func withSFTP<ReturnType>(
-        logger: Logger = .init(label: "nl.orlandos.citadel.sftp"),
-        _ closure: @escaping @Sendable (SFTPClient) async throws -> ReturnType
-    ) async throws -> ReturnType {
-        let client = try await self.openSFTP(logger: logger)
-        do {
-            let result = try await closure(client)
-            try await client.close()
-            return result
-        } catch {
-            try await client.close()
-            throw error
-        }
-    }
     
     /// Open a SFTP subchannel over the SSH connection using the `sftp` subsystem.
     ///

@@ -11,7 +11,7 @@
 
 Nothing here passes or fails on a timing: shared machines are too noisy for that.
 """
-import argparse, json, os, pathlib, platform, random, shlex, statistics, subprocess, sys, time
+import argparse, contextlib, json, os, pathlib, platform, random, shlex, statistics, subprocess, sys, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SWIFT_FLAGS = ["-c", "release", "-Xswiftc", "-enable-testing"]
@@ -112,6 +112,24 @@ def generate_fixture(bench, include_huge):
             handle.write(rng.randbytes(1 << 20))
 
 
+@contextlib.contextmanager
+def latency_proxy(target, rtt, mbit, bind=None):
+    """The port to connect to: `target` itself, or a proxy's in front of it that adds the delay and limits the rate."""
+    if not (rtt or mbit or bind):
+        yield target
+        return
+    port = target + 1000
+    command = [sys.executable, "-B", str(ROOT / "scripts/latency_proxy.py"), "--listen", str(port), "--target", str(target),
+               "--rtt-ms", str(rtt), "--mbit", str(mbit), *(["--bind", bind] if bind else [])]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proxy:
+        try:
+            if not proxy.stdout.readline().startswith("proxy ready"):
+                raise SystemExit(f"The latency proxy could not listen on port {port}")
+            yield port
+        finally:
+            proxy.terminate()
+
+
 def inside_fixture(args):
     """Runs under scripts/test-openssh.sh, which exported the fixture's location."""
     fixture = pathlib.Path(os.environ["REMOTEFILES_SFTP_FIXTURE"])
@@ -127,21 +145,11 @@ def inside_fixture(args):
                    REMOTEFILES_BENCHMARK_LABEL=f"{args.label}@rtt{rtt}" + (f"-{args.mbit:g}mbit" if args.mbit else ""), REMOTEFILES_BENCHMARK_OUTPUT=str(output))
         if args.only:
             env["REMOTEFILES_BENCHMARK_ONLY"] = args.only
-        proxy = None
-        if rtt > 0 or args.mbit:
-            port = int(os.environ["REMOTEFILES_SFTP_PORT"]) + 1000
-            proxy = subprocess.Popen([sys.executable, "-B", str(ROOT / "scripts/latency_proxy.py"), "--listen", str(port),
-                                      "--target", os.environ["REMOTEFILES_SFTP_PORT"], "--rtt-ms", str(rtt), "--mbit", str(args.mbit)],
-                                     stdout=subprocess.DEVNULL)
+        with latency_proxy(int(os.environ["REMOTEFILES_SFTP_PORT"]), rtt, args.mbit) as port:
             env["REMOTEFILES_SFTP_PORT"] = str(port)
-            time.sleep(0.5)
-        try:
             subprocess.run(["swift", "test", *SWIFT_FLAGS, "--skip-build", "--filter",
                             "PerformanceBenchmarkTests/testTransport"], cwd=args.checkout, env=env, check=True,
                            stdout=subprocess.DEVNULL if not args.verbose else None)
-        finally:
-            if proxy:
-                proxy.terminate(); proxy.wait()
 
 
 def inside_device_fixture(args):
@@ -157,27 +165,22 @@ def inside_device_fixture(args):
         handle.write("restrict " + key.with_suffix(".pub").read_text())
     output = pathlib.Path(args.output).resolve()
     for rtt in [int(value) for value in args.rtt.split(",")]:
-        port = int(os.environ["REMOTEFILES_SFTP_PORT"]) + 1000
-        proxy = subprocess.Popen([sys.executable, "-B", str(ROOT / "scripts/latency_proxy.py"), "--bind", args.address, "--listen", str(port),
-                                  "--target", os.environ["REMOTEFILES_SFTP_PORT"], "--rtt-ms", str(rtt), "--mbit", str(args.mbit)],
-                                 stdout=subprocess.DEVNULL)
-        time.sleep(0.5)
         env = dict(os.environ)
         env.update(TEST_RUNNER_REMOTEFILES_PERFORMANCE_BENCHMARK="1", TEST_RUNNER_REMOTEFILES_BENCHMARK_RUNS=str(args.runs),
                    TEST_RUNNER_REMOTEFILES_BENCHMARK_ROOT=str(bench.resolve()),
                    TEST_RUNNER_REMOTEFILES_BENCHMARK_LABEL=f"{args.label}@device+{rtt}ms",
                    TEST_RUNNER_REMOTEFILES_BENCHMARK_PRIVATE_KEY=key.read_text(),
                    TEST_RUNNER_REMOTEFILES_BENCHMARK_HOST_KEY=(fixture / "host.pub").read_text(),
-                   TEST_RUNNER_REMOTEFILES_SFTP_HOST=args.address, TEST_RUNNER_REMOTEFILES_SFTP_PORT=str(port),
+                   TEST_RUNNER_REMOTEFILES_SFTP_HOST=args.address,
                    TEST_RUNNER_REMOTEFILES_SFTP_USER=os.environ["REMOTEFILES_SFTP_USER"])
         if args.only:
             env["TEST_RUNNER_REMOTEFILES_BENCHMARK_ONLY"] = args.only
-        try:
+        # The phone reaches the daemon through the proxy, so there is one even without a delay.
+        with latency_proxy(int(os.environ["REMOTEFILES_SFTP_PORT"]), rtt, args.mbit, bind=args.address) as port:
+            env["TEST_RUNNER_REMOTEFILES_SFTP_PORT"] = str(port)
             result = subprocess.run(["xcodebuild", "test-without-building", "-xctestrun", args.xctestrun, "-destination", f"id={args.udid}",
                                      "-only-testing:RemoteFilesTests/PerformanceBenchmarkTests/testTransport", "-parallel-testing-enabled", "NO",
                                      "-collect-test-diagnostics", "never"], env=env, capture_output=True, text=True, timeout=args.timeout)
-        finally:
-            proxy.terminate(); proxy.wait()
         lines = [line.split("BENCHJSON ", 1)[1] for line in result.stdout.splitlines() if "BENCHJSON " in line]
         with open(output, "a") as handle:
             handle.writelines(line + "\n" for line in lines)
@@ -239,27 +242,19 @@ def server(args):
     for index in range(args.passes):
         for rtt in [int(value) for value in args.rtt.split(",")]:
             for label, checkout in (checkouts if index % 2 == 0 else list(reversed(checkouts))):
-                port, proxy = args.port, None
-                if rtt or args.mbit:
-                    port = args.port + 1000
-                    proxy = subprocess.Popen([sys.executable, "-B", str(ROOT / "scripts/latency_proxy.py"), "--listen", str(port), "--target",
-                                              str(args.port), "--rtt-ms", str(rtt), "--mbit", str(args.mbit)], stdout=subprocess.DEVNULL)
-                    time.sleep(0.5)
                 env = dict(os.environ)
                 env.update(REMOTEFILES_PERFORMANCE_BENCHMARK="1", REMOTEFILES_BENCHMARK_RUNS=str(args.runs), REMOTEFILES_BENCHMARK_ROOT=args.root,
                            REMOTEFILES_BENCHMARK_LABEL=f"{label}@rtt{rtt}" + (f"-{args.mbit:g}mbit" if args.mbit else ""),
                            REMOTEFILES_BENCHMARK_OUTPUT=output, REMOTEFILES_BENCHMARK_ONLY=args.only,
                            REMOTEFILES_BENCHMARK_PRIVATE_KEY=pathlib.Path(args.key).read_text(),
                            REMOTEFILES_BENCHMARK_HOST_KEY=pathlib.Path(args.host_key).read_text(),
-                           REMOTEFILES_SFTP_HOST="127.0.0.1", REMOTEFILES_SFTP_PORT=str(port), REMOTEFILES_SFTP_USER=args.user)
+                           REMOTEFILES_SFTP_HOST="127.0.0.1", REMOTEFILES_SFTP_USER=args.user)
                 if args.cold_command:
                     env["REMOTEFILES_BENCHMARK_COLD_COMMAND"] = args.cold_command
-                try:
+                with latency_proxy(args.port, rtt, args.mbit) as port:
+                    env["REMOTEFILES_SFTP_PORT"] = str(port)
                     result = subprocess.run(["swift", "test", *SWIFT_FLAGS, "--skip-build", "--filter", "PerformanceBenchmarkTests/testTransport"],
                                             cwd=str(pathlib.Path(checkout).resolve()), env=env, capture_output=True, text=True)
-                finally:
-                    if proxy:
-                        proxy.terminate(); proxy.wait()
                 print(f"pass {index} rtt {rtt} {label}: exit {result.returncode}", file=sys.stderr, flush=True)
                 if result.returncode:
                     print("\n".join(line for line in result.stdout.splitlines() if " error:" in line)[:2000], file=sys.stderr)

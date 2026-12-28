@@ -567,7 +567,7 @@ final class SFTPIntegrationTests: XCTestCase {
             hostKeyValidator: .custom(TrustValidator(store: stores.trust, endpoint: fixture.endpoint))))
         addTeardownBlock { try? await client.close() }
         let sftp = try await client.openSFTP()
-        let link = try await sftp.readSymbolicLink(atPath: fixture.files + "/report-link.md")
+        let link = try await sftp.sendReadSymbolicLink(atPath: fixture.files + "/report-link.md").get()
         XCTAssertEqual(link, "report.md", "READLINK must return the raw target")
         // Commands that must finish get the production allowance: the search time limit plus one
         // second and the service's 15-second timeout, as `serverSearch` computes it. The cancellation
