@@ -13,7 +13,7 @@
 
     init(proseLayout: ProseLayout) {
       self.proseLayout = proseLayout
-      self.layouts = proseLayout.blocks.map(ProseTextLayout.init)
+      self.layouts = proseLayout.blocks.map { ProseTextLayout(block: $0) }
     }
 
     func isEqual(to other: any TextLayoutCollection) -> Bool {
@@ -39,17 +39,20 @@
 
   final class ProseTextLayout: TextLayout {
     private let block: ProseBlockLayout
+    private let offset: CGPoint
 
     var attributedString: NSAttributedString { block.attributedString }
-    var origin: CGPoint { block.frame.origin }
+    var origin: CGPoint { CGPoint(x: offset.x + block.frame.minX, y: offset.y + block.frame.minY) }
     var bounds: CGRect { CGRect(origin: .zero, size: block.frame.size) }
     private(set) lazy var lines: [any TextLine] = {
       let nsString = block.attributedString.string as NSString
       return block.lines.map { ProseTextLine(line: $0, nsString: nsString) }
     }()
 
-    init(block: ProseBlockLayout) {
+    /// - Parameter offset: Where the prose is within the text the collection covers.
+    init(block: ProseBlockLayout, offset: CGPoint = .zero) {
       self.block = block
+      self.offset = offset
     }
   }
 

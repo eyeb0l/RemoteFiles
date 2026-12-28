@@ -166,6 +166,7 @@
   ///   documents allocate zero offscreen backing stores and zero offscreen rasterization).
   /// - Hosts Textual's own `UITextInteractionView` backed by `ProseLayoutCollection` with deferred
   ///   `UITextInteraction` installation. `StructuredText` uses this view only where selection is on.
+  ///   In a `MixedContent` one such view covers every segment, and this has none of its own.
   final class ProsePieceView: UIView {
     private static let stripHeight: CGFloat = 768
 
@@ -228,6 +229,7 @@
       revealID: UUID?,
       revealCoordinator: NavigationRevealCoordinator?,
       geometryCache: OverflowGeometryCache?,
+      isSelectable: Bool = true,
       onSelectionChanged: ((Bool) -> Void)?
     ) {
       let layoutChanged = self.layout !== layout
@@ -236,11 +238,41 @@
       self.traits = traits
       self.openURL = openURL
 
+      if isSelectable {
+        updateSelection(layout: layout, openURL: openURL, group: selectionGroup, onSelectionChanged: onSelectionChanged)
+      }
+
+      if layoutChanged || traitsChanged {
+        invalidateAccessibilityCaches()
+        if superview != nil {
+          attachScrollObserverIfNeeded()
+          updateVisibleStrips(forceReconfigure: true)
+        }
+      }
+
+      if let interactionView {
+        bringSubviewToFront(interactionView)
+      }
+
+      updateRevealProbe(
+        revealID: revealID,
+        coordinator: revealCoordinator,
+        geometryCache: geometryCache,
+        layout: layout
+      )
+    }
+
+    private func updateSelection(
+      layout: ProseLayout,
+      openURL: OpenURLAction,
+      group: StructuredText.SelectionGroup?,
+      onSelectionChanged: ((Bool) -> Void)?
+    ) {
       self.onSelectionChanged = onSelectionChanged
-      if self.selectionGroup !== selectionGroup {
-        self.selectionGroup = selectionGroup
-        selectionCoordinator.group = selectionGroup
-        selectionGroup?.join(selectionCoordinator)
+      if selectionGroup !== group {
+        selectionGroup = group
+        selectionCoordinator.group = group
+        group?.join(selectionCoordinator)
       }
       selectionModel.setCoordinator(selectionCoordinator)
       if let interactionView {
@@ -262,25 +294,6 @@
         selectionModelLayout = layout
       }
       installSelectionObserverIfNeeded()
-
-      if layoutChanged || traitsChanged {
-        invalidateAccessibilityCaches()
-        if superview != nil {
-          attachScrollObserverIfNeeded()
-          updateVisibleStrips(forceReconfigure: true)
-        }
-      }
-
-      if let interactionView {
-        bringSubviewToFront(interactionView)
-      }
-
-      updateRevealProbe(
-        revealID: revealID,
-        coordinator: revealCoordinator,
-        geometryCache: geometryCache,
-        layout: layout
-      )
     }
 
     private var observingSelection = false

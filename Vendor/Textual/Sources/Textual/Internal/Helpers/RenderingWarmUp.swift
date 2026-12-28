@@ -50,7 +50,7 @@ enum RenderingWarmUp {
   >
 
   static var viewTypes: [any View.Type] {
-    [
+    var types: [any View.Type] = [
       StructuredText.self,
       Selection.self,
       StructuredText.BlockContent<AttributedString>.self,
@@ -83,6 +83,10 @@ enum RenderingWarmUp {
       StructuredText.ResolvedTableCellStyle<StructuredText.DefaultTableCellStyle>.self,
       StructuredText.ResolvedThematicBreakStyle<StructuredText.DividerThematicBreakStyle>.self,
     ]
+    #if os(iOS)
+      types += [ProseText.self, StructuredText.MixedContent.self]
+    #endif
+    return types
   }
 
   static var modifierTypes: [any ViewModifier.Type] {

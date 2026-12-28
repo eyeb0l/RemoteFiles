@@ -7,9 +7,9 @@ import SwiftUI
 extension StructuredText {
   /// Typography and spacing metrics for the native CoreText prose renderer.
   ///
-  /// When supplied alongside a matching ``StructuredText/Style``, eligible prose-only fragments
-  /// render through a single native view backed by CoreText rather than a nested SwiftUI block
-  /// view hierarchy, while preserving Textual's selection, copy/HTML formatting, link routing,
+  /// When supplied alongside a matching ``StructuredText/Style``, prose, including the prose around
+  /// code blocks and tables, renders through native views backed by CoreText rather than a nested
+  /// SwiftUI block view hierarchy, while preserving Textual's selection, copy/HTML formatting, link routing,
   /// Find reveal, and VoiceOver semantics.
   public struct ProseStyle: Hashable, Sendable {
     public var headingFontScales: [CGFloat] = [1.65, 1.38, 1.18, 1.06, 1.0, 0.94]

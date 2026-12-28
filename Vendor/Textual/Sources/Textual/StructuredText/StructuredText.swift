@@ -26,6 +26,13 @@ public struct StructuredText: View {
       if let proseStyle, textSelection.allowsSelection, ProseEligibility.canRender(document) {
         ProseText(document, style: proseStyle)
           .coordinateSpace(.textContainer)
+      } else if let proseStyle, textSelection.allowsSelection {
+        // The prose view draws the text around the blocks it can't.
+        MixedContent(document: document, style: proseStyle)
+          .modifier(TextSelectionInteraction(mixesProse: true))
+          .modifier(TextSelectionCoordination())
+          .coordinateSpace(.textContainer)
+          .lineLimit(nil)
       } else {
         swiftUIBody
       }

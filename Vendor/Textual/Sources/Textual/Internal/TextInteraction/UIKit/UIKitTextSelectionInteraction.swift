@@ -15,10 +15,12 @@
   struct UIKitTextSelectionInteraction: ViewModifier {
     private let model: TextSelectionModel
     private let coordinator: TextSelectionCoordinator?
+    private let mixesProse: Bool
     @State private var overflowFrames: [CGRect] = []
 
-    init(model: TextSelectionModel, coordinator: TextSelectionCoordinator?) {
+    init(model: TextSelectionModel, coordinator: TextSelectionCoordinator?, mixesProse: Bool) {
       self.model = model
+      self.mixesProse = mixesProse
       self.coordinator = coordinator
     }
 
@@ -27,7 +29,7 @@
         .onPreferenceChange(OverflowFrameKey.self) { @MainActor frames in
           overflowFrames = frames
         }
-        .overlayTextLayoutCollection { layoutCollection in
+        .overlayTextLayoutCollection(mixesProse: mixesProse) { layoutCollection in
           UIKitTextInteractionOverlay(model: model, layoutCollection: layoutCollection,
                                       coordinator: coordinator, overflowFrames: overflowFrames)
             .accessibilityHidden(true)
