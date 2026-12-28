@@ -32,8 +32,7 @@ private actor CachedPlaybackService: FakeFileService {
 
 @MainActor final class PlaybackTests: XCTestCase {
     func testCachedMediaViewKeepsDisconnectedStatusAndStopsAfterSecurityFailure() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = CachedPlaybackService()
         let model = try AppModel(directory: directory, fileService: service)
         let profile = ConnectionProfile(name: "Cached playback", host: "fixture.invalid", username: "fixture", identityID: UUID())
@@ -67,7 +66,6 @@ private actor CachedPlaybackService: FakeFileService {
 
     func testFullscreenPresentsNativeControllerAndRestoresSamePlayer() async throws {
         let source = try await downloaded("Sample video.mp4")
-        defer { try? FileManager.default.removeItem(at: source) }
         let playback = RemotePlaybackController()
         defer { playback.stop() }
         try await playback.prepare(source, filename: "clip.mp4")
@@ -107,14 +105,13 @@ private actor CachedPlaybackService: FakeFileService {
 
     private func downloaded(_ name: String) async throws -> URL {
         let profile = ConnectionProfile(name: "Playback fixture", host: "fixture.invalid", username: "fixture", identityID: UUID())
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".resource")
+        let url = temporaryURL(extension: "resource")
         _ = try await DemoRemoteFileService(delayNanoseconds: 0).downloadFile(profile: profile,
             path: "/Projects/" + name, allowedRoot: "/Projects", destination: url, limit: 128 * 1024 * 1024)
         return url
     }
     private func checkPlayback(_ name: String, mediaType: AVMediaType) async throws {
         let source = try await downloaded(name)
-        defer { try? FileManager.default.removeItem(at: source) }
         let controller = RemotePlaybackController()
         defer { controller.stop() }
         try await controller.prepare(source, filename: name)
@@ -158,8 +155,7 @@ private actor CachedPlaybackService: FakeFileService {
         try await checkPlayback("Sample video.mov", mediaType: .video)
     }
     func testRapidSkipsAccumulateAndOnlyTheLastPreciseSeekWins() async throws {
-        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
-        defer { try? FileManager.default.removeItem(at: source) }
+        let source = temporaryURL(extension: "wav")
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1))
         let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000 * 45))
         silence.frameLength = silence.frameCapacity
@@ -197,7 +193,6 @@ private actor CachedPlaybackService: FakeFileService {
 
     func testInterruptionResumeRequiresPermissionAndRouteLossOrManualPauseCancelsIt() async throws {
         let source = try await downloaded("Sample audio.m4a")
-        defer { try? FileManager.default.removeItem(at: source) }
         let playback = RemotePlaybackController()
         defer { playback.stop() }
         try await playback.prepare(source, filename: "audio.m4a")
@@ -256,7 +251,6 @@ private actor CachedPlaybackService: FakeFileService {
 
     func testAudioControlsPublishTimeSeekPauseAndReplay() async throws {
         let source = try await downloaded("Sample audio.m4a")
-        defer { try? FileManager.default.removeItem(at: source) }
         let controller = RemotePlaybackController()
         defer { controller.stop() }
         try await controller.prepare(source, filename: "audio.m4a")
@@ -276,7 +270,6 @@ private actor CachedPlaybackService: FakeFileService {
     func testVideoPublishesItsShapeAndAudioHasNone() async throws {
         let video = try await downloaded("Sample video.mp4")
         let audio = try await downloaded("Sample audio.m4a")
-        defer { try? FileManager.default.removeItem(at: video); try? FileManager.default.removeItem(at: audio) }
         let playback = RemotePlaybackController()
         defer { playback.stop() }
         try await playback.prepare(video, filename: "clip.mp4")
@@ -290,8 +283,7 @@ private actor CachedPlaybackService: FakeFileService {
     /// A playback file goes with its player. One found from another process was left by a crash.
     func testPlaybackFilesLeftByAPreviousProcessAreRemovedAndALivePlayersIsKept() async throws {
         let fm = FileManager.default
-        let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? fm.removeItem(at: directory) }
+        let directory = temporaryURL()
         let leftovers = ["RemotePlayback-" + UUID().uuidString, "RemotePlayback-" + UUID().uuidString + "-" + UUID().uuidString]
         for name in leftovers + ["unrelated"] {
             try fm.createDirectory(at: directory.appendingPathComponent(name), withIntermediateDirectories: true)
@@ -302,7 +294,6 @@ private actor CachedPlaybackService: FakeFileService {
 
         // This process's own file, in the real temporary directory, survives the same sweep.
         let source = try await downloaded("Sample audio.m4a")
-        defer { try? fm.removeItem(at: source) }
         let controller = RemotePlaybackController()
         defer { controller.stop() }
         try await controller.prepare(source, filename: "recording.m4a")
@@ -316,8 +307,7 @@ private actor CachedPlaybackService: FakeFileService {
     }
     func testCorruptRefreshPreservesPreviousPlayerAndReportsCodecError() async throws {
         let source = try await downloaded("Sample audio.m4a")
-        let corrupt = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: source); try? FileManager.default.removeItem(at: corrupt) }
+        let corrupt = temporaryURL()
         try Data("damaged media".utf8).write(to: corrupt)
         let controller = RemotePlaybackController()
         defer { controller.stop() }
@@ -334,7 +324,6 @@ private actor CachedPlaybackService: FakeFileService {
     }
     func testStopDuringPreparationCannotPublishAPlayer() async throws {
         let source = try await downloaded("Sample video.mp4")
-        defer { try? FileManager.default.removeItem(at: source) }
         let controller = RemotePlaybackController()
         let task = Task { try await controller.prepare(source, filename: "clip.mp4") }
         await Task.yield()
@@ -345,7 +334,7 @@ private actor CachedPlaybackService: FakeFileService {
         XCTAssertNil(controller.player)
     }
     func testCancelledFilePreparationErrorIsCancellation() async throws {
-        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let missing = temporaryURL()
         let controller = RemotePlaybackController()
         defer { controller.stop() }
         let task = Task {
@@ -365,7 +354,6 @@ private actor CachedPlaybackService: FakeFileService {
     }
     private func checkCancelledPlayableLoad(throwing error: Error?) async throws {
         let source = try await downloaded("Sample video.mp4")
-        defer { try? FileManager.default.removeItem(at: source) }
         let controller = RemotePlaybackController()
         defer { controller.stop() }
         let entered = expectation(description: "Preparation reached the playable load")
@@ -390,7 +378,6 @@ private actor CachedPlaybackService: FakeFileService {
     }
     func testRuntimePlaybackFailureRemovesPlayerAndLocalCopy() async throws {
         let source = try await downloaded("Sample video.mp4")
-        defer { try? FileManager.default.removeItem(at: source) }
         let controller = RemotePlaybackController()
         try await controller.prepare(source, filename: "clip.mp4")
         let item = try XCTUnwrap(controller.player?.currentItem)
@@ -402,8 +389,7 @@ private actor CachedPlaybackService: FakeFileService {
         XCTAssertTrue(controller.failure?.contains("save the original") == true)
     }
     func testConnectedAndOfflineReadersRestorePausedPlaybackAfterBackground() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let service = DemoRemoteFileService(delayNanoseconds: 0)
         let model = try AppModel(directory: directory, fileService: service)
         let profile = ConnectionProfile(name: "Playback", host: "fixture.invalid", username: "fixture", identityID: UUID())
@@ -455,9 +441,7 @@ private actor CachedPlaybackService: FakeFileService {
     }
 
     func testMediaViewStopsWhenAppBackgrounds() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
         let profile = ConnectionProfile(name: "Playback UI", host: "fixture.invalid", username: "fixture", identityID: UUID())
         let entry = RemoteEntry(name: "Sample video.mp4", path: "/Projects/Sample video.mp4", kind: .file)
         let window = try TestWindow.show(RemoteMediaView(model: model, profile: profile,

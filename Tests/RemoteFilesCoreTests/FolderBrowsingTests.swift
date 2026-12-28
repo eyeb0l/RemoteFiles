@@ -307,8 +307,7 @@ final class FolderBrowsingTests: XCTestCase {
     }
 
     @MainActor func testCancellingASearchNeverCancelsTheSameFolderOpenedMeanwhile() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let tree = TreeService(["/r": [RemoteEntry(name: "a", path: "/r/a", kind: .directory)],
                                 "/r/a": [RemoteEntry(name: "needle", path: "/r/a/needle", kind: .file)]], delay: .milliseconds(300))
         let model = try AppModel(directory: directory, fileService: CoalescingFileService(base: tree))
@@ -328,10 +327,10 @@ final class FolderBrowsingTests: XCTestCase {
     }
 
     @MainActor func testSortChosenBeforeInitialListingIsSavedUnderItsCanonicalPath() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = temporaryURL()
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { try? FileManager.default.removeItem(at: directory); preferences.removePersistentDomain(forName: suite) }
+        defer { preferences.removePersistentDomain(forName: suite) }
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
         let id = UUID(), other = UUID()
         let canonical = "/home/reader/Projects", requested = "/project-alias"
@@ -360,10 +359,10 @@ final class FolderBrowsingTests: XCTestCase {
 
     /// Earlier versions kept sort choices, and so remote folder paths, in the preferences file.
     @MainActor func testSortChoicesMoveFromPreferencesToAProtectedFileOutsideBackups() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = temporaryURL()
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { try? FileManager.default.removeItem(at: directory); preferences.removePersistentDomain(forName: suite) }
+        defer { preferences.removePersistentDomain(forName: suite) }
         let id = UUID()
         preferences.set([[id.uuidString + "|/srv/reports", "size"], ["malformed"]], forKey: "folderSortOrders-v1")
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
@@ -399,10 +398,10 @@ final class FolderBrowsingTests: XCTestCase {
     }
 
     @MainActor func testUnreadableSortFileIsNotOverwrittenAndRecoversWhenReadable() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = temporaryURL()
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { try? FileManager.default.removeItem(at: directory); preferences.removePersistentDomain(forName: suite) }
+        defer { preferences.removePersistentDomain(forName: suite) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let id = UUID()
         let file = directory.appendingPathComponent("folder-sort-orders-v1.json")
@@ -424,10 +423,10 @@ final class FolderBrowsingTests: XCTestCase {
     }
 
     @MainActor func testSortAfterPartialListingPersistsAndCompleteListingKeepsTheLatestChoice() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = temporaryURL()
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { try? FileManager.default.removeItem(at: directory); preferences.removePersistentDomain(forName: suite) }
+        defer { preferences.removePersistentDomain(forName: suite) }
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
         let id = UUID(), path = "/Projects"
         model.setFolderSortOrder(.size, id: id, path: path)
@@ -453,10 +452,10 @@ final class FolderBrowsingTests: XCTestCase {
     }
 
     @MainActor func testEarlySortChoiceInDemoRemainsTemporary() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = temporaryURL()
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { try? FileManager.default.removeItem(at: directory); preferences.removePersistentDomain(forName: suite) }
+        defer { preferences.removePersistentDomain(forName: suite) }
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
         await model.setDemo(true)
         let id = UUID(), path = "/Projects"
@@ -470,10 +469,10 @@ final class FolderBrowsingTests: XCTestCase {
     }
 
     @MainActor func testSortChoicesAreRememberedPerFolderBoundedAndNeverInDemo() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = temporaryURL()
         let suite = "FolderBrowsingTests-" + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { try? FileManager.default.removeItem(at: directory); preferences.removePersistentDomain(forName: suite) }
+        defer { preferences.removePersistentDomain(forName: suite) }
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
         let profile = ConnectionProfile(name: "Studio", host: "studio", username: "reader", identityID: UUID())
         let other = UUID()
@@ -514,9 +513,7 @@ final class FolderBrowsingTests: XCTestCase {
     }
 
     @MainActor func testEditingAndRemovingConnectionsDeleteTheirIndexesWithoutAffectingAnotherConnection() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
         let profile = ConnectionProfile(name: "Studio", host: "studio", username: "reader", identityID: UUID())
         let other = ConnectionProfile(name: "Archive", host: "archive", username: "reader", identityID: UUID())
         model.metadata.connections = [profile, other]
@@ -542,8 +539,7 @@ final class FolderBrowsingTests: XCTestCase {
     }
 
     @MainActor func testTrustResetStillForgetsDestinationAndJumpKeysWhenIndexCleanupFails() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0))
         let profile = ConnectionProfile(name: "Studio", host: "studio.invalid", username: "reader", identityID: UUID(),
             jumpHost: JumpHost(host: "jump.invalid", port: 2222, username: "jump", identityID: UUID()))

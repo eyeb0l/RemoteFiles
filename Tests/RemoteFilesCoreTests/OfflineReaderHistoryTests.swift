@@ -164,7 +164,7 @@ private struct OfflineHistoryFixture: View {
     }
 
     func testDemoAndRemovedConnectionsGiveOfflineCopiesNoHistory() async throws {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let model = try AppModel(directory: directory, fileService: OfflineHistoryTransport(pdf: Data(), text: ""))
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID())
         let pin = OfflinePin(id: UUID(), connectionID: profile.id, connectionName: profile.name, routeKey: OfflinePin.routeKey(profile),
@@ -180,7 +180,7 @@ private struct OfflineHistoryFixture: View {
     // MARK: - Helpers
 
     private func makeFixture() async throws -> Fixture {
-        let directory = try temporaryDirectory()
+        let directory = try temporaryFolder()
         let store = try OfflineFileStore(directory: directory.appendingPathComponent("Offline", isDirectory: true))
         let profile = ConnectionProfile(name: "Offline fixture", host: "fixture.invalid", username: "reader",
                                         identityID: UUID(), startingDirectory: "/docs")
@@ -200,12 +200,6 @@ private struct OfflineHistoryFixture: View {
                 ("Page \(index + 1)" as NSString).draw(at: CGPoint(x: 72, y: 72), withAttributes: [.font: UIFont.systemFont(ofSize: 48)])
             }
         }
-    }
-    private func temporaryDirectory() throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
-        return url
     }
     private func writeTemporary(_ data: Data, in directory: URL) throws -> URL {
         let url = directory.appendingPathComponent(UUID().uuidString)

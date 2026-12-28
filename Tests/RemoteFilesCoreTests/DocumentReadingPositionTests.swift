@@ -49,9 +49,7 @@ private struct ReadingPositionFixture: View {
 
 @MainActor final class DocumentReadingPositionTests: XCTestCase {
     func testPersistedRenderedAnchorRestoresPassageAtDifferentWidth() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), id = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
         let first = ReadingFixtureState(); first.width = 360
         await first.position.prepare(text: first.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
         let window = try TestWindow.show(ReadingPositionFixture(state: first))
@@ -92,9 +90,7 @@ private struct ReadingPositionFixture: View {
     }
 
     func testPersistedSourceAnchorRestoresCharacterAtDifferentWidth() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), id = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
         let first = ReadingFixtureState(); first.width = 360; first.source = true
         await first.position.prepare(text: first.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
         let window = try TestWindow.show(ReadingPositionFixture(state: first))
@@ -165,9 +161,7 @@ private struct ReadingPositionFixture: View {
     }
 
     func testUnwrappedSourceAnchorClampsHorizontalOffsetAfterLayoutShrinks() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), id = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
         let text = (0..<100).map { "row \($0) " + String(repeating: "abcdefghij", count: 8) }.joined(separator: "\n")
         let first = ReadingFixtureState()
         first.source = true; first.wrapLines = false; first.width = 240; first.typeSize = .xxxLarge; first.text = text
@@ -240,8 +234,7 @@ private struct ReadingPositionFixture: View {
     }
 
     func testDemoReadingDoesNotCreatePersistentHistory() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = temporaryURL()
         let model = try AppModel(directory: directory)
         await model.setDemo(true)
         let profile = try XCTUnwrap(model.metadata.connections.first)
@@ -297,9 +290,7 @@ private struct ReadingPositionFixture: View {
     }
 
     func testRecreatedReaderRestoresActualRenderedAndSourceViewportsFromDisk() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), id = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
         let first = ReadingFixtureState()
         await first.position.prepare(text: first.text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/guide.md")
         let firstWindow = try TestWindow.show(ReadingPositionFixture(state: first))
@@ -332,9 +323,7 @@ private struct ReadingPositionFixture: View {
     }
 
     func testRecreatedShortUnwrappedSourceRestoresActualHorizontalAndVerticalOffsets() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let file = directory.appendingPathComponent("positions.json"), id = UUID()
+        let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
         let text = (0..<120).map { "row \($0) " + String(repeating: "1234567890 ", count: 25) }.joined(separator: "\r\n")
         XCTAssertFalse(SourceLayout.needsBoundedLayout(text), "This must exercise ordinary short unwrapped source")
         let first = ReadingFixtureState()

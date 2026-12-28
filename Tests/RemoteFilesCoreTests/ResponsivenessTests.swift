@@ -58,9 +58,8 @@ private struct SourceFixture: View {
 @MainActor final class ResponsivenessTests: XCTestCase {
     private let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "fixture", identityID: UUID(), startingDirectory: "/p")
 
-    private func model(_ service: CountingFolderService) throws -> (AppModel, URL) {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        return (try AppModel(directory: directory, fileService: service), directory)
+    private func model(_ service: CountingFolderService) throws -> AppModel {
+        try AppModel(directory: temporaryURL(), fileService: service)
     }
     private func listing(_ folders: [String], path: String = "/p") -> FolderListing {
         FolderListing(DirectorySnapshot(path: path, entries: folders.map { .init(name: $0, path: path + "/" + $0, kind: .directory) }))
@@ -166,8 +165,7 @@ private struct SourceFixture: View {
 
     func testPrefetchListsLeadingSubfoldersOnceAndFillsTheCache() async throws {
         let service = CountingFolderService()
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         let folders = (1...9).map { "Folder \($0)" } + [".hidden"]
         let shown = listing(folders)
         model.noteForegroundConnection(profile.id)
@@ -192,8 +190,7 @@ private struct SourceFixture: View {
     func testAnotherFolderReplacesWaitingPrefetchesWithoutCancellingTheOneInFlight() async throws {
         let service = CountingFolderService()
         await service.hold("/p/A")
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.noteForegroundConnection(profile.id)
         model.prefetchFolders(in: listing(["A", "B", "C"]), profile: profile)
         try await waitUntil { await service.listed == ["/p/A"] }
@@ -209,8 +206,7 @@ private struct SourceFixture: View {
     func testPrefetchStopsWhenTheSessionEnds() async throws {
         let service = CountingFolderService()
         await service.hold("/p/A")
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.noteForegroundConnection(profile.id)
         model.prefetchFolders(in: listing(["A", "B"]), profile: profile)
         try await waitUntil { await service.listed == ["/p/A"] }
@@ -225,8 +221,7 @@ private struct SourceFixture: View {
     func testOpeningAnotherServerStopsPrefetchForTheFirstImmediately() async throws {
         let service = CountingFolderService()
         await service.hold("/p/A")
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.noteForegroundConnection(profile.id)
         model.prefetchFolders(in: listing(["A", "B", "C"]), profile: profile)
         try await waitUntil { await service.listed == ["/p/A"] }
@@ -241,8 +236,7 @@ private struct SourceFixture: View {
     func testAFailedPrefetchStopsAndLeavesTheRestUnlisted() async throws {
         let service = CountingFolderService()
         await service.fail("/p/A")
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.noteForegroundConnection(profile.id)
         model.prefetchFolders(in: listing(["A", "B", "C"]), profile: profile)
         try await waitUntil { await service.listed == ["/p/A"] }
@@ -253,8 +247,7 @@ private struct SourceFixture: View {
 
     func testAFailedHostKeyForgetsWhatWasSeenThroughThatConnection() async throws {
         let service = CountingFolderService()
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         let other = UUID()
         model.cache(listing([]), id: profile.id, requestedPath: "/p")
         model.cache(listing([]), id: other, requestedPath: "/p")
@@ -277,8 +270,7 @@ private struct SourceFixture: View {
     func testAPrefetchFinishingLateDoesNotReplaceWhatOpeningTheFolderFound() async throws {
         let service = CountingFolderService()
         await service.hold("/p/A")
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.noteForegroundConnection(profile.id)
         model.prefetchFolders(in: listing(["A", "B"]), profile: profile)
         try await waitUntil { await service.listed == ["/p/A"] }
@@ -292,8 +284,7 @@ private struct SourceFixture: View {
     func testAListingFinishingAfterAFailedHostKeyIsNotRemembered() async throws {
         let service = CountingFolderService()
         await service.hold("/p/A")
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.noteForegroundConnection(profile.id)
         model.prefetchFolders(in: listing(["A", "B"]), profile: profile)
         try await waitUntil { await service.listed == ["/p/A"] }
@@ -308,8 +299,7 @@ private struct SourceFixture: View {
     func testAReadFinishingAfterAFailedHostKeyIsNotPublished() async throws {
         let service = CountingFolderService()
         await service.holdReads()
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.metadata.connections = [profile]
         let entry = RemoteEntry(name: "report.md", path: "/p/report.md", kind: .file)
         let window = try TestWindow.show(NavigationStack { ReaderView(model: model, profile: profile, entry: entry) })
@@ -324,9 +314,7 @@ private struct SourceFixture: View {
     }
 
     func testReturningFromADiscardedRevisionKeepsTheDocumentsPlace() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try temporaryFolder()
         let store = ReadingPositionStore(fileURL: directory.appendingPathComponent("positions.json"))
         let position = DocumentReadingPosition(), id = UUID(), path = "/p/report.md"
         let kept = "# Kept", discarded = "# Discarded"
@@ -342,8 +330,7 @@ private struct SourceFixture: View {
 
     func testOpeningAnotherServerClearsTheFirstServersState() throws {
         let service = CountingFolderService()
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.noteForegroundConnection(profile.id)
         model.connectionStates[profile.id] = "Connected"
         model.noteForegroundConnection(profile.id)
@@ -354,8 +341,7 @@ private struct SourceFixture: View {
 
     func testBackgroundKeepsFolderNamesButNotDocumentsAndDisconnectForgetsBoth() async throws {
         let service = CountingFolderService()
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         model.cache(listing([]), id: profile.id, requestedPath: "/p")
         model.cache(Data("report".utf8), id: profile.id, path: "/p/report.md")
         model.isForeground = false
@@ -371,8 +357,7 @@ private struct SourceFixture: View {
     /// Two names that differ only in Unicode normalisation are two folders on the server.
     func testListingsOfNamesThatDifferOnlyInNormalisationAreRememberedApart() throws {
         let service = CountingFolderService()
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         let composed = "/p/caf\u{E9}", decomposed = "/p/cafe\u{301}"
         model.cache(listing(["one"], path: composed), id: profile.id, requestedPath: composed)
         XCTAssertNil(model.cachedListing(profile.id, path: decomposed), "The other folder's rows must not be shown for it")
@@ -383,8 +368,7 @@ private struct SourceFixture: View {
 
     func testListingCacheBoundsFoldersAndNames() throws {
         let service = CountingFolderService()
-        let (model, directory) = try model(service)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = try model(service)
         for index in 0..<(AppModel.listingLimit + 5) {
             model.cache(listing([]), id: profile.id, requestedPath: "/p/\(index)")
         }

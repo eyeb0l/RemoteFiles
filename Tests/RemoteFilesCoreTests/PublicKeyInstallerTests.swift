@@ -73,11 +73,6 @@ final class PublicKeyInstallerTests: XCTestCase {
         }
     }
     #if os(macOS)
-    private func fixture() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("RemoteFiles-key-command-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
-    }
     private func run(_ request: PublicKeyInstallationRequest, home: URL) throws -> (Int32, String) {
         // Redirect only the script's home lookup; never replace the process/system HOME.
         let script = PublicKeyInstallCommand.script.replacingOccurrences(of: "${HOME:-}", with: "${REMOTEFILES_FIXTURE_HOME:-}")
@@ -93,7 +88,7 @@ final class PublicKeyInstallerTests: XCTestCase {
         return (process.terminationStatus, String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
     }
     func testOwnedLocalFixtureFirstInstallRepeatAndPreserveExistingBytesWithoutNewline() throws {
-        let home = try fixture(); defer { try? FileManager.default.removeItem(at: home) }
+        let home = try temporaryFolder()
         let ssh = home.appendingPathComponent(".ssh"); try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let file = ssh.appendingPathComponent("authorized_keys")
         let original = Data((try request(seed: 9).publicKey + " previous-key-without-newline").utf8)
@@ -108,7 +103,7 @@ final class PublicKeyInstallerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: ssh.appendingPathComponent(".remotefiles-key-install.lock").path))
     }
     func testOwnedLocalFixtureRestrictedDuplicateAndCommentMentionAreDistinguished() throws {
-        let home = try fixture(); defer { try? FileManager.default.removeItem(at: home) }
+        let home = try temporaryFolder()
         let ssh = home.appendingPathComponent(".ssh"); try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let file = ssh.appendingPathComponent("authorized_keys"); let key = try request().publicKey
         let restricted = Data(("command=\"echo hello world\",no-pty " + key + " fixture\r\n").utf8)
@@ -124,7 +119,7 @@ final class PublicKeyInstallerTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file).prefix(mentioned.count), mentioned)
     }
     func testOwnedLocalFixtureSymlinkAndBusyLockFailWithoutChangingExistingBytes() throws {
-        let home = try fixture(); defer { try? FileManager.default.removeItem(at: home) }
+        let home = try temporaryFolder()
         let ssh = home.appendingPathComponent(".ssh"); try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let original = home.appendingPathComponent("original"); let bytes = Data("owned untouched fixture".utf8); try bytes.write(to: original)
         let file = ssh.appendingPathComponent("authorized_keys"); try FileManager.default.createSymbolicLink(at: file, withDestinationURL: original)
@@ -135,7 +130,7 @@ final class PublicKeyInstallerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: lock.path), "Never remove another operation’s lock")
     }
     func testOwnedLocalFixtureInterruptedPartialAppendIsSafelyRetried() throws {
-        let home = try fixture(); defer { try? FileManager.default.removeItem(at: home) }
+        let home = try temporaryFolder()
         let ssh = home.appendingPathComponent(".ssh"); try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let file = ssh.appendingPathComponent("authorized_keys")
         let previous = try request(seed: 9).publicKey

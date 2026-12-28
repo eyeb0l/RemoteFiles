@@ -180,9 +180,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
         let root = try environment["REMOTEFILES_BENCHMARK_ROOT"] ?? Self.makeSmokeTree(in: dir ?? "")
         let recorder = BenchmarkRecorder(label: environment["REMOTEFILES_BENCHMARK_LABEL"] ?? "unlabelled")
         let host = environment["REMOTEFILES_SFTP_HOST"] ?? "127.0.0.1"
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let folder = try temporaryFolder()
         let identity = IdentityStore(secretStore: FixtureIdentitySecrets())
         let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
         let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
@@ -857,9 +855,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
         for size in sizes {
             let service = BenchmarkFolderService(entries: BenchmarkData.entries(count: size))
             for _ in 0..<runs {
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                defer { try? FileManager.default.removeItem(at: directory) }
-                let model = try AppModel(directory: directory, fileService: service)
+                let model = try AppModel(directory: temporaryURL(), fileService: service)
                 let profile = ConnectionProfile(name: "Bench", host: "fixture.invalid", username: "bench", identityID: UUID(), startingDirectory: "/bench")
                 let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
                 let previous = scene.windows.first { $0.isKeyWindow }
@@ -928,9 +924,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 max(1, listing.visible(query: query, showHidden: false, order: .name).count)
             }
             for _ in 0..<runs {
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                defer { try? FileManager.default.removeItem(at: directory) }
-                let model = try AppModel(directory: directory, fileService: service)
+                let model = try AppModel(directory: temporaryURL(), fileService: service)
                 let profile = ConnectionProfile(name: "Bench", host: "fixture.invalid", username: "bench", identityID: UUID(), startingDirectory: "/bench")
                 let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
                 let previous = scene.windows.first { $0.isKeyWindow }
@@ -982,9 +976,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
         for size in sizes {
             let service = BenchmarkArrivingFolderService(entries: BenchmarkData.entries(count: size))
             for _ in 0..<runs {
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-                defer { try? FileManager.default.removeItem(at: directory) }
-                let model = try AppModel(directory: directory, fileService: service)
+                let model = try AppModel(directory: temporaryURL(), fileService: service)
                 let profile = ConnectionProfile(name: "Bench", host: "fixture.invalid", username: "bench", identityID: UUID(), startingDirectory: "/bench")
                 let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
                 let previous = scene.windows.first { $0.isKeyWindow }

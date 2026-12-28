@@ -773,10 +773,9 @@ final class SFTPUploadIntegrationTests: XCTestCase {
     }
 
     private func stage(_ bytes: Data, modified: Date) throws -> URL {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("upload-source-" + UUID().uuidString)
+        let url = temporaryURL()
         try bytes.write(to: url)
         try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
-        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url
     }
 

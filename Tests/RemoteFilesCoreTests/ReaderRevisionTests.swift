@@ -41,9 +41,7 @@ private actor RevisionFileService: FakeFileService {
         let text = source ? (0..<700).map { "Line \($0) of original source\n" }.joined() :
             (0..<70).map { "## Original section \($0)\n\nA paragraph of original report content to create a long reader.\n\n" }.joined()
         let changed = text.replacingOccurrences(of: "original", with: "updated").replacingOccurrences(of: "Original", with: "Updated")
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let service = RevisionFileService(text), model = try AppModel(directory: directory, fileService: service)
+        let service = RevisionFileService(text), model = try AppModel(directory: temporaryURL(), fileService: service)
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "fixture", identityID: UUID(), startingDirectory: "/")
         model.metadata.connections = [profile]
         let entry = RemoteEntry(name: source ? "source.txt" : "report.md", path: source ? "/source.txt" : "/report.md", kind: .file)

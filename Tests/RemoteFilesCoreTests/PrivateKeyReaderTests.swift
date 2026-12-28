@@ -20,9 +20,7 @@ private actor FixedTextService: FakeFileService {
     }
     /// Publishing a read records the recent item after it has updated the preview and the cache.
     private func open(_ name: String, text: String, check: (AppModel, UIWindow) async throws -> Void) async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = try AppModel(directory: directory, fileService: FixedTextService(text))
+        let model = try AppModel(directory: temporaryURL(), fileService: FixedTextService(text))
         model.metadata.connections = [profile]
         let entry = RemoteEntry(name: name, path: "/" + name, kind: .file)
         let window = try TestWindow.show(NavigationStack { ReaderView(model: model, profile: profile, entry: entry) })
