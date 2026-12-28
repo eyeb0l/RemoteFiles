@@ -1507,19 +1507,22 @@ CRASH_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}-\d{6})")
 
 
 def crash_reports(device, since, destination):
-    """Copy the device's crash reports for RemoteFiles processes written at or after `since`."""
-    with tempfile.TemporaryDirectory() as directory:
-        devicectl("device", "copy", "from", "--device", device["udid"], "--domain-type", "systemCrashLogs",
-                  "--source", ".", "--destination", directory, timeout=300)
-        kept = []
-        for path in Path(directory).rglob("*"):
-            match = CRASH_TIME.search(path.name)
-            if not path.is_file() or "RemoteFiles" not in path.name or not match:
-                continue
-            if datetime.datetime.strptime(match[1], "%Y-%m-%d-%H%M%S") >= since.replace(microsecond=0) - datetime.timedelta(seconds=5):
-                destination.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, destination / path.name)
-                kept.append(path.name)
+    """Copy the device's crash reports for RemoteFiles processes written at or after `since`.
+
+    They are picked from a listing: the whole folder can hold gigabytes of other diagnostics."""
+    logs = ("--device", device["udid"], "--domain-type", "systemCrashLogs")
+    since = since.replace(microsecond=0) - datetime.timedelta(seconds=5)
+    kept = []
+    for entry in devicectl("device", "info", "files", *logs, timeout=120).get("files", []):
+        path = Path(entry["relativePath"])
+        match = CRASH_TIME.search(path.name)
+        if entry["resources"]["isDirectory"] or "RemoteFiles" not in path.name or not match:
+            continue
+        if datetime.datetime.strptime(match[1], "%Y-%m-%d-%H%M%S") >= since:
+            destination.mkdir(parents=True, exist_ok=True)
+            devicectl("device", "copy", "from", *logs, "--source", str(path),
+                      "--destination", str(destination / path.name), timeout=300)
+            kept.append(path.name)
     return kept
 
 

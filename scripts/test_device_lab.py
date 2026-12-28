@@ -897,6 +897,27 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
             lab.Hooks(fixture=True)("Test Case '-[RemoteFilesUITests.RealServerUITests testPreparePublicIdentity]' started.")
         self.assertEqual(sent, [f"22360 shape 0ms 0ms 0% {lab.TRANSFER_RATE}"])
 
+    def test_only_the_apps_own_recent_crash_reports_are_copied(self):
+        def entry(path, directory=False):
+            return {"relativePath": path, "resources": {"isDirectory": directory}}
+
+        listing = {"files": [entry("RemoteFiles-2026-12-28-120000.ips"), entry("Retired/RemoteFiles-2026-12-28-120001.ips"),
+                             entry("RemoteFiles-2026-12-28-115900.ips"), entry("Gmail-2026-12-28-120000.ips"),
+                             entry("RemoteFiles-2026-12-28-120002", directory=True), entry("RemoteFiles.ips")]}
+        copied = []
+
+        def devicectl(*args, **_):
+            if args[:3] == ("device", "info", "files"):
+                return listing
+            copied.append((args[args.index("--source") + 1], args[args.index("--destination") + 1]))
+            return {}
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "devicectl", devicectl):
+            kept = lab.crash_reports({"udid": "U"}, lab.datetime.datetime(2026, 12, 28, 12, 0, 3), Path(directory) / "crashes")
+        self.assertEqual(kept, ["RemoteFiles-2026-12-28-120000.ips", "RemoteFiles-2026-12-28-120001.ips"])
+        self.assertEqual(copied, [(name, str(Path(directory) / "crashes" / Path(name).name)) for name in
+                                  ("RemoteFiles-2026-12-28-120000.ips", "Retired/RemoteFiles-2026-12-28-120001.ips")])
+
     def test_evidence_folders_started_in_the_same_second_are_separate(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "LOGS", Path(directory)):
             first, second = lab.evidence_dir("test-ui"), lab.evidence_dir("test-ui")
