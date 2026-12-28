@@ -139,7 +139,7 @@ Mac stops answering before any test starts
 ([why](CI_HISTORY.md#26-december-2026-some-runners-stop-answering-once-the-simulator-boots)). Neither says anything
 about the code. When a CI run fails, `.github/workflows/rerun-lost-macs.yml` reads why each job failed, and runs
 the failed ones again if all of them ended that way. It recognises GitHub's own "lost communication with the
-server" annotation, and the "Runner stopped answering" one that `scripts/test-acceptance.py` leaves.
+server" annotation, if nothing else in the job is recorded as failed, and the "Runner stopped answering" one that `scripts/test-acceptance.py` leaves.
 
 It leaves a run alone if any job failed for another reason, after its third attempt, if it came from a fork, or if a
 newer run exists that the re-run would cancel. So a test that ran and failed is never given a second chance, and a person still sees it.

@@ -11,20 +11,21 @@ import gate_guard
 import rerun_lost_macs
 
 ROOT = Path(__file__).resolve().parents[1]
-EXIT = {"title": "", "message": "Process completed with exit code 1."}
-LOST = {"title": "", "message": rerun_lost_macs.LOST + " Anything in your workflow that terminates the runner process can cause this error."}
-STOPPED = {"title": rerun_lost_macs.STOPPED, "message": "No test was started."}
+EXIT = {"annotation_level": "failure", "title": "", "message": "Process completed with exit code 1."}
+LOST = {"annotation_level": "failure", "title": "", "message": rerun_lost_macs.LOST + " Anything in your workflow that terminates the runner process can cause this error."}
+STOPPED = {"annotation_level": "failure", "title": rerun_lost_macs.STOPPED, "message": "No test was started."}
 
 
 class RerunLostMacsTests(unittest.TestCase):
-    def decide(self, failed, others=(), **changes):
+    def decide(self, failed, others=(), steps=("success", None), **changes):
         """Run the script over failed jobs, given as {name: annotations}, and return (whether it re-ran them, output)."""
         run = {"id": 100, "status": "completed", "conclusion": "failure", "run_attempt": 1, "workflow_id": 9, "event": "pull_request",
                "head_branch": "fix/a&b", "repository": {"full_name": "owner/repository"},
                "head_repository": {"full_name": "owner/repository"}, **changes}
         jobs = [{"id": 1, "name": "Repository checks", "conclusion": "success"}, {"id": 2, "name": "Acceptance / voiceover", "conclusion": "skipped"},
                 {"id": 3, "name": "CI gate", "conclusion": "failure"}]
-        jobs += [{"id": 10 + index, "name": name, "conclusion": "failure"} for index, name in enumerate(failed)]
+        jobs += [{"id": 10 + index, "name": name, "conclusion": "failure", "steps": [{"conclusion": step} for step in steps]}
+                 for index, name in enumerate(failed)]
         root = "repos/owner/repository/"
         answers = {root + "actions/runs/100": run,
                    root + "actions/runs/100/jobs?filter=latest&per_page=100": {"total_count": len(jobs), "jobs": jobs},
@@ -55,6 +56,12 @@ class RerunLostMacsTests(unittest.TestCase):
                 self.assertFalse(reran)
                 self.assertIn("simulator-ui 1/3 failed for another reason", output)
         self.assertFalse(self.decide({})[0])
+
+    def test_a_failure_before_the_mac_was_lost_still_counts(self):
+        self.assertFalse(self.decide({"Quick / simulator-core": [EXIT, LOST]})[0])
+        self.assertFalse(self.decide({"Quick / simulator-core": [LOST]}, steps=("failure", None))[0])
+        warning = {"annotation_level": "warning", "title": "", "message": "No files were found"}
+        self.assertTrue(self.decide({"Quick / simulator-core": [warning, LOST]})[0])
 
     def test_runs_that_are_not_ours_to_repeat_are_left_alone(self):
         for changes in ({"run_attempt": 3}, {"status": "in_progress", "conclusion": None}, {"conclusion": "cancelled"},

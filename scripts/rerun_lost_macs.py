@@ -25,8 +25,13 @@ def gh_api(path, *options):
     return json.loads(output) if output.strip() else None
 
 
-def lost_its_mac(annotations):
-    return any(item["message"].startswith(LOST) or item["title"] == STOPPED for item in annotations)
+def lost_its_mac(job, annotations):
+    """Whether the Mac is all that failed. A test can fail and the Mac be lost afterwards, during the upload."""
+    if any(item["title"] == STOPPED for item in annotations):
+        return True  # No test started, so the exit code beside it is the same failure.
+    failures = [item["message"] for item in annotations if item["annotation_level"] == "failure"]
+    return (bool(failures) and all(message.startswith(LOST) for message in failures)
+            and all(step["conclusion"] != "failure" for step in job["steps"]))
 
 
 def reason_to_leave(root, run_id, api):
@@ -45,7 +50,7 @@ def reason_to_leave(root, run_id, api):
     if not failed:
         return "no job but the gate failed"
     for job in failed:
-        if not lost_its_mac(api(f"{root}check-runs/{job['id']}/annotations?per_page=100")):
+        if not lost_its_mac(job, api(f"{root}check-runs/{job['id']}/annotations?per_page=100")):
             return f"{job['name']} failed for another reason"
         print(f"{job['name']} lost its Mac")
     # A re-run joins its concurrency group again and would cancel a newer commit's run. Nightly runs have their own group.
