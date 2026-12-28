@@ -12,6 +12,9 @@ import SwiftUI
 // remain independent.
 
 struct TextSelectionInteraction: ViewModifier {
+  /// Whether the content is a `MixedContent`, which publishes its text with `MixedTextKey`.
+  var mixesProse = false
+
   #if TEXTUAL_ENABLE_TEXT_SELECTION
     @Environment(\.textSelection) private var textSelection
     @Environment(TextSelectionCoordinator.self) private var coordinator: TextSelectionCoordinator?
@@ -27,7 +30,7 @@ struct TextSelectionInteraction: ViewModifier {
           // A separate onChange overlay can leave a short document's model empty.
           content
             .environment(\.localTextSelectionModel, model)
-            .modifier(PlatformTextSelectionInteraction(model: model, coordinator: coordinator))
+            .modifier(PlatformTextSelectionInteraction(model: model, coordinator: coordinator, mixesProse: mixesProse))
         #else
           content
             .environment(\.localTextSelectionModel, model)

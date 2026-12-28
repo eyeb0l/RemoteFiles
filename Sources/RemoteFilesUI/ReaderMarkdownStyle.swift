@@ -43,10 +43,33 @@ struct ReaderHeadingStyle: StructuredText.HeadingStyle {
 
 struct ReaderParagraphStyle: StructuredText.ParagraphStyle {
     func makeBody(configuration: Configuration) -> some View {
-        let metrics = ReaderMarkdownStyle.proseMetrics
-        configuration.label
-            .textual.lineSpacing(.fontScaled(metrics.paragraphLineSpacing))
-            .textual.blockSpacing(.fontScaled(top: metrics.paragraphTopSpacing))
+        ReaderParagraph(label: configuration.label)
+            .textual.blockSpacing(.fontScaled(top: ReaderMarkdownStyle.proseMetrics.paragraphTopSpacing))
+    }
+}
+
+private struct ReaderParagraph<Label: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let label: Label
+
+    /// What a line of SwiftUI's `Text` is short of one drawn by the native prose renderer. `Text` leaves out the body
+    /// font's own leading, and at the largest sizes, where that is negative, takes it off.
+    private var leading: (points: CGFloat, scale: CGFloat) {
+        #if os(iOS)
+        let traits = UITraitCollection(preferredContentSizeCategory: .init(dynamicTypeSize))
+        let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits)
+        let points = abs(CTFontGetLeading(font))
+        return (points, points / font.pointSize)
+        #else
+        return (0, 0)
+        #endif
+    }
+
+    var body: some View {
+        let leading = leading
+        label
+            .textual.lineSpacing(.fontScaled(ReaderMarkdownStyle.proseMetrics.paragraphLineSpacing + leading.scale))
+            .padding(.bottom, leading.points)
     }
 }
 

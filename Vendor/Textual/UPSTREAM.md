@@ -252,6 +252,12 @@ upstream package when an equivalent verified fix is available.
   installation (`deferInteractionSetup`), disarmed reveal probes, and VoiceOver headings,
   ordered-list markers, merged link actions, `accessibilityActivate()`, activation points on the
   link's text and Links rotor.
+- `ProseText/MixedContent.swift`, `StructuredText.swift`, `TextSelectionInteraction.swift`,
+  `UIKitTextSelectionInteraction.swift`, `View+TextLayoutCollection.swift`: a document that would be
+  eligible but for some top-level blocks, such as code blocks, tables or a list with a listing in it, is
+  drawn as runs of `ProseText` with those blocks between them as SwiftUI views. One selection overlay
+  covers them all, over a `MixedTextLayoutCollection` of the prose layouts and SwiftUI's own, so
+  selection, copying, link taps and reading anchors span the document as they do in `BlockContent`.
 - `LiveTextLayoutCollection.swift`, `TextSelectionModel.swift`: `LiveTextLayoutCollection.isEqual(to:)`
   compares each layout's `Text.Layout` and resolved origin instead of the `Text.LayoutKey` anchors,
   and `LiveTextLayout` snaps a resolved origin to 1/1024 pt. In a scroll view the anchors change on

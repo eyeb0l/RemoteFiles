@@ -352,6 +352,35 @@ main run loop instead:
 
 A finger scrolls at 120 Hz on that phone, so before the change almost every frame was late.
 
+### Follow-up: text around code blocks and tables (28 December 2026)
+
+**What was wrong.** The native prose renderer drew a text only if all of it was prose. One code block or
+table sent the whole of an undivided document through SwiftUI's text, so on an iPhone 17 Pro a 60 KB file
+took about 0.67 s to appear, where one of 1.5 MB, which is divided, took 0.06 s.
+
+**What changed.** The runs of prose between those blocks are now drawn natively (`MixedContent`,
+[Textual patches](../Vendor/Textual/UPSTREAM.md)), and only the blocks themselves by SwiftUI. One selection
+still covers the document, and the positions the reader saves count the same characters. A list or
+quotation with a code block or table inside it is one block, so SwiftUI still draws all of it.
+
+SwiftUI's text also left out the body font's leading, which put its lines about 1.7 pt closer together
+than the native renderer's at the default size. `ReaderParagraphStyle` now adds it, so text is spaced alike
+wherever it is drawn. `LongDocumentViewTests.testTextIsSpacedAlikeByBothRenderers` compares the two.
+
+| Time to appear, and longest main-thread turn in a scroll | Before | After |
+| --- | ---: | ---: |
+| 60 KB, one code block | 748 / 45 ms | 135 / 12 ms |
+| 60 KB, one table | 792 / 61 ms | 151 / 17 ms |
+| 60 KB, a code block every 20 paragraphs | 792 / 64 ms | 204 / 15 ms |
+| 120 KB, a code block every 20 paragraphs | 1,494 / 388 ms | 320 / 31 ms |
+| 10 KB, a code block every 20 paragraphs | 167 / 16 ms | 69 / 15 ms |
+| 60 KB, text only | same | 106 / 6 ms |
+
+Medians of six, from three generated documents opened twice each in one process, in a Release build with
+testability on a simulator (iOS 27) with a temporary harness that is not kept. "Before" is the same build with the
+native renderer off. As the first document a process opens, after the app's warm-up, the 60 KB file with one
+code block took 867 to 1,113 ms before and 237 to 258 ms after, in three processes each.
+
 ## Markdown preparation: one parse (14 November 2026)
 
 Measured on a MacBook Air (M3, 8 cores, 16 GB) with macOS 27.2.1 and Xcode 27.2, in a release

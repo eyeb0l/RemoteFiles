@@ -854,13 +854,104 @@ private extension UIAccessibilityCustomRotor {
         }
         XCTAssertTrue(linkFoundAfterReflow, "Link hit-testing must stay accurate after Dynamic Type reflow")
 
-        // 7. Verify non-prose Markdown (fenced code block) falls back cleanly off ProsePieceView.
-        let codeMarkdown = "# Code Fallback\n\n```swift\nlet answer = 42\n```\n"
-        let codeState = LongDocumentFixtureState()
-        let (codeWindow, _) = try await openUndivided(codeMarkdown, codeState)
-        try await waitUntil(4, { codeWindow.views(UITextInteractionView.self).contains { $0.model.hasText } }, "Code document must render")
-        XCTAssertFalse(codeWindow.subtree.contains { $0 is ProsePieceView }, "Code block document must fall back to SwiftUI BlockContent")
         StructuredText.clearProseLayoutCache()
+    }
+
+    private static let mixedMarkdown = """
+    # Mixed
+
+    First paragraph with a [first link](https://example.com/first), and enough words after it to need a second line on a phone.
+
+    ```swift
+    let ignored = "outside the document's selection"
+    ```
+
+    A [second link](https://example.com/second) in a paragraph below the listing, with **bold** text and enough words to need a second line.
+
+    - One item
+    - Another item
+
+    | A | B |
+    | - | - |
+    | one | two |
+
+    1. A step with a listing of its own
+
+       ```sh
+       make
+       ```
+
+    > A quotation, long enough that it too is wrapped onto a second line in a column as narrow as this.
+
+    Last paragraph.
+    """
+
+    /// Shows a document with the reader's style, with or without the native prose renderer, and returns its outer text.
+    private func show(_ markdown: String, native: Bool, size: DynamicTypeSize = .large) async throws -> (window: TestWindow, text: UITextInteractionView) {
+        let prepared = try DocumentPolicy.prepareMarkdown(markdown).document
+        let window = try TestWindow.show(ScrollView {
+            StructuredText(prepared)
+                .transformEnvironment(\.proseStyle) { if !native { $0 = nil } }
+                .textual.structuredTextStyle(.reader)
+                .textual.textSelection(.enabled)
+                .frame(width: 350, alignment: .leading)
+        }
+        .environment(\.dynamicTypeSize, size))
+        addTeardownBlock { @MainActor in window.close() }
+        let outer = { window.views(UITextInteractionView.self).first { $0.model.hasText && !self.isInsideHorizontalScroll($0, window) } }
+        try await waitUntil(8, { outer() != nil }, "The document's text must mount")
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(window.subtree.contains { $0 is ProsePieceView }, native)
+        return (window, try XCTUnwrap(outer()))
+    }
+
+    /// A code block or table is drawn by SwiftUI and the prose around it natively, but the document is still one text to
+    /// select, copy and tap links in.
+    func testProseAroundListingsAndTablesIsDrawnNativelyAsOneText() async throws {
+        let (window, text) = try await show(Self.mixedMarkdown, native: true)
+        let (_, reference) = try await show(Self.mixedMarkdown, native: false)
+        XCTAssertEqual(window.views(ProsePieceView.self).count, 3, "The prose above the listing, below it, and below the table and the step")
+        XCTAssertEqual(window.views(UITextInteractionView.self).filter { !isInsideHorizontalScroll($0, window) }.count, 1)
+
+        func whole(_ model: TextSelectionModel) -> TextRange { TextRange(start: model.startPosition, end: model.endPosition) }
+        let copy = Formatter(text.model.attributedText(in: whole(text.model)))
+        let expected = Formatter(reference.model.attributedText(in: whole(reference.model)))
+        XCTAssertEqual(copy.plainText(), expected.plainText())
+        // SwiftUI's text doesn't say which of its words are bold, so its copy is without the tags.
+        XCTAssertEqual(copy.html().replacingOccurrences(of: "<strong>bold</strong>", with: "bold"), expected.html())
+
+        // Each paragraph's rectangles, which the selection, the reading position and taps all go by.
+        let string = text.model.text(in: whole(text.model)) as NSString
+        let model = text.model
+        for words in ["first link", "second link", "Another item", "A step with a listing", "Last paragraph"] {
+            let range = string.range(of: words)
+            // From the second character: the place before a paragraph's first is the end of the one above.
+            let start = try XCTUnwrap(model.position(from: model.startPosition, offset: range.location + 1))
+            let end = try XCTUnwrap(model.position(from: model.startPosition, offset: NSMaxRange(range)))
+            let rect = model.firstRect(for: TextRange(start: start, end: end))
+            let middle = CGPoint(x: rect.midX, y: rect.midY)
+            let hit = try XCTUnwrap(model.closestPosition(to: middle))
+            XCTAssertTrue(NSLocationInRange(model.offset(from: model.startPosition, to: hit), range), words)
+            XCTAssertEqual(model.url(for: middle)?.lastPathComponent, words.hasSuffix("link") ? words.components(separatedBy: " ").first : nil)
+        }
+
+        // A sideways scroll starts on the listing, not on the text over it.
+        let listing = try XCTUnwrap(window.views(UIScrollView.self).first { $0 !== window.views(UIScrollView.self).first })
+        XCTAssertFalse(text.point(inside: text.convert(CGPoint(x: listing.bounds.midX, y: listing.bounds.midY), from: listing), with: nil))
+    }
+
+    /// Text SwiftUI draws, such as a step with a listing in it, is spaced as the text drawn natively around it.
+    func testTextIsSpacedAlikeByBothRenderers() async throws {
+        let paragraph = String(repeating: "words that fill a line ", count: 7) + "end.\n\n"
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            for (name, markdown) in [("paragraphs", String(repeating: paragraph, count: 5)), ("steps", (1...5).map { "\($0). " + paragraph }.joined()),
+                                     ("quotations", String(repeating: "> " + paragraph, count: 5)), ("mixed", Self.mixedMarkdown)] {
+                let native = try await show(markdown, native: true, size: size).text.bounds.height
+                let swiftUI = try await show(markdown, native: false, size: size).text.bounds.height
+                // Each block's height is rounded, to a whole point natively and to a pixel by SwiftUI.
+                XCTAssertEqual(native, swiftUI, accuracy: 6, "\(name) at \(size)")
+            }
+        }
     }
 
     func testProseWithoutTextSelectionKeepsTheSwiftUIRenderer() async throws {

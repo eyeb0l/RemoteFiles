@@ -80,7 +80,7 @@
   /// Fast eligibility check for whether a prepared `AttributedString` can render through the
   /// native CoreText prose path without falling back to SwiftUI `BlockContent`.
   enum ProseEligibility {
-    static func canRender(_ document: AttributedString) -> Bool {
+    static func canRender(_ document: some AttributedStringProtocol) -> Bool {
       guard !document.characters.isEmpty else { return false }
       for run in document.runs {
         if run.imageURL != nil || run.textual.attachment != nil {
