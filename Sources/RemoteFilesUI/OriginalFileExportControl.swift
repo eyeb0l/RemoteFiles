@@ -49,10 +49,9 @@ struct OriginalFileExportControl: ViewModifier {
                 .frame(width: 0, height: 0)
                 .accessibilityHidden(true)
         }
-        .alert("Couldn’t Export File", isPresented: Binding(
-            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-                Button("OK", role: .cancel) { errorMessage = nil }
-            } message: { Text(errorMessage ?? "") }
+        .alert("Couldn’t Export File", item: $errorMessage) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { Text($0) }
         .onChange(of: request) { _, _ in cancel() }
         .onChange(of: ObjectIdentifier(exporter)) { _, _ in cancel() }
         .onChange(of: isEnabled) { _, enabled in if !enabled { cancel() } }

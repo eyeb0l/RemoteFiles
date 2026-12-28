@@ -10,7 +10,7 @@ struct ExternalLinkConfirmation: ViewModifier {
     @Environment(\.openURL) private var openURL
 
     func body(content: Content) -> some View {
-        content.alert("Open This Link?", isPresented: Binding(get: { link != nil }, set: { if !$0 { link = nil } }), presenting: link) { url in
+        content.alert("Open This Link?", item: $link) { url in
             Button("Open in Browser") { openURL(url) }
             Button("Cancel", role: .cancel) {}
         } message: { url in

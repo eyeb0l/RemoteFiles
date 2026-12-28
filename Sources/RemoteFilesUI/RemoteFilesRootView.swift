@@ -141,7 +141,6 @@ struct RootWindowPrivacyInstaller: UIViewRepresentable {
     @MainActor final class Coordinator {
         private weak var window: UIWindow?
         private var desiredVisibility = false
-        private var revision = 0
         private let shield: UIView = {
             let shield = UIView(frame: .zero)
             shield.backgroundColor = .systemBackground
@@ -173,14 +172,10 @@ struct RootWindowPrivacyInstaller: UIViewRepresentable {
 
         func update(anchor: UIView, isVisible: Bool) {
             desiredVisibility = isVisible
-            revision &+= 1
-            let scheduledRevision = revision
             guard isVisible else { removeShield(); return }
             guard let target = anchor.window else {
                 DispatchQueue.main.async { [weak self, weak anchor] in
-                    guard let self, let anchor else { return }
-                    guard self.desiredVisibility, self.revision == scheduledRevision,
-                          let target = anchor.window else { return }
+                    guard let self, self.desiredVisibility, let target = anchor?.window else { return }
                     self.install(in: target)
                 }
                 return
@@ -201,7 +196,6 @@ struct RootWindowPrivacyInstaller: UIViewRepresentable {
 
         func dismantle() {
             desiredVisibility = false
-            revision &+= 1
             removeShield()
         }
 
@@ -700,9 +694,8 @@ struct HomeView: View {
             if !Task.isCancelled { ReaderWarmUp.start() }
         }
         .navigationTitle("RemoteFiles")
-        .confirmationDialog("Delete “\(connectionToDelete?.name ?? "")”?", isPresented: Binding(
-            get: { connectionToDelete != nil }, set: { if !$0 { connectionToDelete = nil } }),
-            titleVisibility: .visible, presenting: connectionToDelete) { profile in
+        .confirmationDialog("Delete “\(connectionToDelete?.name ?? "")”?", item: $connectionToDelete,
+                            titleVisibility: .visible) { profile in
             let count = model.downloads(from: profile).count
             if count > 0 {
                 Button("Delete Connection and Its Downloads", role: .destructive) {

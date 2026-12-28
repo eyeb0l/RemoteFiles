@@ -202,7 +202,7 @@ final class DocumentTextIndexTests: XCTestCase {
         let results = await Task.detached {
             withUnsafeCurrentTask { $0?.cancel() }
             return (Result { try DocumentTextIndex(text: text, markdown: true) },
-                    Result { try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true) })
+                    Result { try DocumentPolicy.prepareMarkdown(text) })
         }.value
         XCTAssertThrowsError(try results.0.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
         XCTAssertThrowsError(try results.1.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
@@ -289,10 +289,9 @@ final class DocumentTextIndexTests: XCTestCase {
             let plain = try AttributedString(markdown: text)
             XCTAssertEqual(positioned, plain, name)
             XCTAssertEqual(positioned.runs.count, plain.runs.count, name)
-            if let prepared = try? DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true,
-                                                                  checkingEnhancedRendering: true).document {
+            if let prepared = try? DocumentPolicy.prepareMarkdown(text).document {
                 XCTAssertFalse(prepared.runs.contains { $0.markdownSourcePosition != nil }, name)
-                XCTAssertEqual(prepared, try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true), name)
+                XCTAssertEqual(prepared, try ReferenceMarkdownIndex.prepare(text), name)
             }
         }
     }
@@ -390,7 +389,7 @@ private struct ReferenceMarkdownIndex {
         return count
     }
 
-    private static func prepare(_ source: String) throws -> AttributedString {
+    static func prepare(_ source: String) throws -> AttributedString {
         try MarkdownLimits.checkSource(source)
         var document = try AttributedString(markdown: source)
         let runs = Array(document.runs)

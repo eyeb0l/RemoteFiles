@@ -65,8 +65,7 @@ public struct DocumentTextIndex: Sendable {
         let plan: LongDocument.Plan
         do {
             let enhanced: Bool
-            (document, enhanced) = try DocumentPolicy.prepareMarkdown(text, preserveImages: true, preserveDocumentLinks: true,
-                                                                      checkingEnhancedRendering: true, keepingSourcePositions: mappingSource)
+            (document, enhanced) = try DocumentPolicy.prepareMarkdown(text, keepingSourcePositions: mappingSource)
             // The rich renderer lays its page out itself: it has no pieces, and what one may cost is no
             // bound on it.
             plan = enhanced ? LongDocument.Plan() : try LongDocument.plan(document, dividedAbove: dividedAbove)

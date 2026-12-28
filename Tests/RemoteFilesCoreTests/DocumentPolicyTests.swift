@@ -77,7 +77,7 @@ final class DocumentPolicyTests: XCTestCase {
         XCTAssertFalse(DocumentPolicy.allowsExternalLink(URL(string: "report", relativeTo: URL(string: "https://example.com")!)!))
     }
 
-    func testImagesNeverReachRendererAsLoadableURLsAndUnsafeLinksLoseActions() throws {
+    func testTextNeverHoldsImageURLsAndUnsafeLinksLoseActions() throws {
         let markdown = """
         ![External alt](https://example.invalid/should-never-load.png)
         ![Local alt](file:///private/secret.png)
@@ -86,14 +86,18 @@ final class DocumentPolicyTests: XCTestCase {
 
         [Allowed](https://example.com) [Relative](other.md) [Unsafe](javascript:alert%281%29)
         """
-        let prepared = try DocumentPolicy.prepareMarkdown(markdown)
-        let text = String(prepared.characters)
-        XCTAssertTrue(text.contains("External alt — preview unavailable"))
-        XCTAssertTrue(text.contains("Local alt — preview unavailable"))
-        XCTAssertTrue(text.contains("Relative alt — preview unavailable"))
-        XCTAssertTrue(text.contains("Image preview unavailable"))
-        XCTAssertFalse(prepared.runs.contains(where: { $0.imageURL != nil }))
-        XCTAssertEqual(prepared.runs.compactMap(\.link), [URL(string: "https://example.com")!])
+        var texts: [AttributedString] = [], images: [String] = []
+        for part in try DocumentTextIndex(text: markdown, markdown: true).parts {
+            switch part.content {
+            case .text(let text): texts.append(text)
+            case .image(let reference, _): images.append(reference)
+            }
+        }
+        // Each image is a part of its own, which the app loads by its own rules; the text names none.
+        XCTAssertEqual(images, ["https://example.invalid/should-never-load.png", "file:///private/secret.png",
+                                "images/report.png", "data:image/png;base64,aGVsbG8="])
+        XCTAssertFalse(texts.contains { $0.runs.contains { $0.imageURL != nil } })
+        XCTAssertEqual(texts.flatMap { $0.runs.compactMap(\.link) }.map(\.absoluteString), ["https://example.com", "other.md"])
     }
 
     private func assertLimit(_ expected: MarkdownLimitError, _ source: String, file: StaticString = #filePath, line: UInt = #line) {
@@ -128,7 +132,7 @@ final class DocumentPolicyTests: XCTestCase {
             let row = "|" + String(repeating: "a|", count: columns)
             return [row, "|" + String(repeating: "-|", count: columns), row].joined(separator: "\n")
         }
-        let widest = try DocumentPolicy.prepareMarkdown(table(columns: MarkdownLimits.maximumBarsPerLine - 1))
+        let widest = try DocumentPolicy.prepareMarkdown(table(columns: MarkdownLimits.maximumBarsPerLine - 1)).document
         XCTAssertTrue(widest.runs.contains { run in
             run.presentationIntent?.components.contains { if case .table = $0.kind { return true }; return false } == true
         })
@@ -175,6 +179,7 @@ final class DocumentPolicyTests: XCTestCase {
 
     func testImagesBeyondTheLimitBecomeTheirAlternativeText() throws {
         let source = (0..<(MarkdownLimits.maximumImages + 2)).map { "![alt \($0)](images/\($0).png)" }.joined(separator: "\n\n")
+            + "\n\n![](images/unnamed.png)"
         let parts = try DocumentTextIndex(text: source, markdown: true).parts
         let references = parts.compactMap { part -> String? in
             if case .image(let reference, _) = part.content { return reference }; return nil
@@ -184,6 +189,7 @@ final class DocumentPolicyTests: XCTestCase {
         let text = String(last.characters)
         XCTAssertTrue(text.contains("alt \(MarkdownLimits.maximumImages) — preview unavailable"), text)
         XCTAssertTrue(text.contains("alt \(MarkdownLimits.maximumImages + 1) — preview unavailable"), text)
+        XCTAssertTrue(text.contains("[Image preview unavailable]"), text)
         XCTAssertFalse(last.runs.contains { $0.imageURL != nil })
     }
 
@@ -211,7 +217,7 @@ final class DocumentPolicyTests: XCTestCase {
         | Read | Passed |
 
         ---
-        """)
+        """).document
         let text = String(prepared.characters)
         XCTAssertTrue(text.contains("☑ Complete"))
         XCTAssertTrue(text.contains("☐ Pending"))
@@ -225,7 +231,7 @@ final class DocumentPolicyTests: XCTestCase {
     }
 
     func testHTMLInsideMarkdownRemainsInactiveText() throws {
-        let prepared = try DocumentPolicy.prepareMarkdown("<script>alert('never')</script>\n\n<iframe src=\"https://example.invalid\"></iframe>\n\n<img src=\"https://example.invalid/pixel.png\">")
+        let prepared = try DocumentPolicy.prepareMarkdown("<script>alert('never')</script>\n\n<iframe src=\"https://example.invalid\"></iframe>\n\n<img src=\"https://example.invalid/pixel.png\">").document
         XCTAssertFalse(prepared.runs.contains(where: { $0.imageURL != nil || $0.link != nil }))
         // Textual renders attributed text, never an HTML document or a web view.
         XCTAssertTrue(String(prepared.characters).contains("<script>"))

@@ -123,20 +123,14 @@ public enum DocumentPolicy {
     /// Throws `MarkdownLimitError` for a document whose structure costs far more than its size
     /// suggests; the reader then offers its source instead. Throws `CancellationError` when the
     /// task is cancelled: preparation stops between its phases, though not inside Foundation's parse.
-    public static func prepareMarkdown(_ source: String, preserveImages: Bool = false, preserveDocumentLinks: Bool = false) throws -> AttributedString {
-        try prepareMarkdown(source, preserveImages: preserveImages, preserveDocumentLinks: preserveDocumentLinks,
-                            checkingEnhancedRendering: false).document
-    }
-
-    /// The prepared document and, from the same parse, whether it needs the rich renderer, so the
-    /// reader parses a document once however much it derives from it.
-    static func prepareMarkdown(_ source: String, preserveImages: Bool, preserveDocumentLinks: Bool,
-                                checkingEnhancedRendering: Bool, keepingSourcePositions: Bool = false) throws -> (document: AttributedString, requiresEnhancedRendering: Bool) {
+    ///
+    /// The same parse tells whether the document needs the rich renderer, so the reader parses it once.
+    static func prepareMarkdown(_ source: String, keepingSourcePositions: Bool = false) throws -> (document: AttributedString, requiresEnhancedRendering: Bool) {
         try Task.checkCancellation()
         try MarkdownLimits.checkSource(source)
         // A passage needs source positions to map the actual hit to visible text.
         // Ordinary readers only pay for positions for a potential rich document.
-        let checkRenderer = checkingEnhancedRendering && EnhancedMarkdownPolicy.mayRequireEnhancedRendering(source)
+        let checkRenderer = EnhancedMarkdownPolicy.mayRequireEnhancedRendering(source)
         let positions = keepingSourcePositions || checkRenderer
         var document = try AttributedString(markdown: source, options: .init(appliesSourcePositionAttributes: positions))
         // The parse can take seconds. A reader that has gone since needs nothing more.
@@ -149,15 +143,13 @@ public enum DocumentPolicy {
         try Task.checkCancellation()
         let runs = Array(document.runs)
         try MarkdownLimits.checkStructure(runs)
-        // Each kept image becomes a view of its own and divides the text around it.
-        var extraImages = preserveImages ? max(0, runs.count { $0.imageURL != nil } - MarkdownLimits.maximumImages) : 0
-        // Replace image runs with readable alt text, including for relative/data/file image URLs.
-        // The renderer loads nothing itself.
+        // Each image becomes a view of its own and divides the text around it. Those past the limit
+        // become readable alt text.
+        var extraImages = max(0, runs.count { $0.imageURL != nil } - MarkdownLimits.maximumImages)
         for run in runs.reversed() {
             try Task.checkCancellation()
-            let isExtraImage = run.imageURL != nil && extraImages > 0
-            if isExtraImage { extraImages -= 1 }
-            if run.imageURL != nil && (!preserveImages || isExtraImage) {
+            if run.imageURL != nil, extraImages > 0 {
+                extraImages -= 1
                 // Foundation uses an object-replacement character for an image with no alt text.
                 let alt = String(document[run.range].characters)
                     .replacingOccurrences(of: "\u{FFFC}", with: "")
@@ -168,8 +160,7 @@ public enum DocumentPolicy {
                 replacement.link = nil
                 replacement.inlinePresentationIntent = .emphasized
                 document.replaceSubrange(run.range, with: replacement)
-            } else if let link = run.link, !allowsExternalLink(link),
-                      !(preserveDocumentLinks && isRelativeDocumentLink(link)) {
+            } else if let link = run.link, !allowsExternalLink(link), !isRelativeDocumentLink(link) {
                 document[run.range].link = nil
             }
         }

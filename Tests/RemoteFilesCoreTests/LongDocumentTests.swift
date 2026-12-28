@@ -125,7 +125,7 @@ final class LongDocumentTests: XCTestCase {
         XCTAssertTrue(index.isSourceOnly)
         XCTAssertNil(index.renderableParts)
         XCTAssertEqual(try index.matches("a7 ", inSource: true).targets.count, 1)
-        XCTAssertThrowsError(try LongDocument.plan(try DocumentPolicy.prepareMarkdown(large))) {
+        XCTAssertThrowsError(try LongDocument.plan(DocumentPolicy.prepareMarkdown(large).document)) {
             XCTAssertEqual($0 as? MarkdownLimitError, .blockTooLarge)
         }
         // One within it is laid out at once on its own, and is one piece of a long document.

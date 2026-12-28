@@ -74,10 +74,9 @@ struct DeleteAllLocalFilesAction: ViewModifier {
                     }
                 }
             }
-            .alert("Couldn’t delete all items", isPresented: Binding(
-                get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-                Button("OK") { failure = nil }
-            } message: { Text(failure ?? "") }
+            .alert("Couldn’t delete all items", item: $failure) { _ in
+                Button("OK") {}
+            } message: { Text($0) }
     }
 }
 

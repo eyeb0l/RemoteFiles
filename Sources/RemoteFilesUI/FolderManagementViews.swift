@@ -339,12 +339,9 @@ private struct MoveDestinationFolder: View {
         .modifier(NewFolderPrompt(model: model, profile: profile, listing: listing, presented: $newFolder) { attempt += 1 })
         .task(id: attempt) { await load() }
         .transferConflictDialog($conflict)
-        .alert(failure?.title ?? "", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-            Button("OK") {
-                failure = nil
-                if closesAfterFailure { model.sheet = nil }
-            }
-        } message: { Text(failure?.message ?? "") }
+        .alert(failure?.title ?? "", item: $failure) { _ in
+            Button("OK") { if closesAfterFailure { model.sheet = nil } }
+        } message: { Text($0.message) }
     }
     private func load() async {
         error = nil
@@ -516,9 +513,9 @@ struct NewFolderPrompt: ViewModifier {
         } message: {
             Text(problem ?? "Enter a name for the new folder.")
         }
-        .alert("Couldn’t create folder", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
-            Button("OK") { failure = nil }
-        } message: { Text(failure ?? "") }
+        .alert("Couldn’t create folder", item: $failure) { _ in
+            Button("OK") {}
+        } message: { Text($0) }
     }
 }
 

@@ -189,9 +189,9 @@ struct DocumentEditorView: View {
             Button("Save Copy") { saveCopy() }.disabled(!UploadRequest.isValidName(copyName) || saving)
             Button("Cancel", role: .cancel) {}
         } message: { Text("The original and its draft will stay unchanged. Choose an unused name in this folder.") }
-        .alert("Save a Copy", isPresented: Binding(get: { copyNotice != nil }, set: { if !$0 { copyNotice = nil } })) {
-            Button("OK") { copyNotice = nil }
-        } message: { Text(copyNotice ?? "") }
+        .alert("Save a Copy", item: $copyNotice) { _ in
+            Button("OK") {}
+        } message: { Text($0) }
         .sheet(isPresented: $compare) {
             EditorReview(model: model, profile: profile, entry: entry, draft: session.text,
                          canLoad: model.canEditFiles && !saving, load: loadServerCopy) { version in
