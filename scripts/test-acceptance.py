@@ -480,7 +480,7 @@ class Run:
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
                     try:
                         os.killpg(process.pid, sig)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):  # macOS refuses a group that has just exited.
                         break
                     try:
                         process.wait(timeout=30 if sig == signal.SIGINT else 10)

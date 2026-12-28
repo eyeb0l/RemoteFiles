@@ -893,6 +893,17 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
             self.assertNotEqual(code, 0)
             self.assertLess(time.monotonic() - begun, 10)
 
+    def test_a_command_that_exits_as_it_is_stopped_does_not_hide_why(self):
+        def exited(group, _):
+            os.kill(group, signal.SIGKILL)
+            raise PermissionError("Operation not permitted")  # What macOS says of an exited group.
+
+        def interrupt(_):
+            raise KeyboardInterrupt
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab.os, "killpg", side_effect=exited), \
+                self.assertRaises(KeyboardInterrupt):
+            lab.stream(["/bin/sh", "-c", "echo ready; exec sleep 30"], Path(directory) / "log", 60, on_line=interrupt)
+
     def test_fixture_daemons_do_not_inherit_an_agents_session(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "agent", "SOME_TOKEN": "secret", "PATH": "/usr/bin:/bin"}):

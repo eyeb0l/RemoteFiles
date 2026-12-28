@@ -2,11 +2,13 @@
 """Acceptance environment and skip-policy regressions; no builds or server needed."""
 import importlib.util
 import contextlib
+import errno
 import inspect
 import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -420,6 +422,18 @@ class LaneSelectionTests(unittest.TestCase):
             self.assertEqual(lane["deadline_seconds"], 1)
             self.assertIn("exceeded 1 seconds", lane["errors"][0])
             self.assertEqual(run.command("default", ["true"])["deadline_seconds"], 1800)
+
+    def test_a_command_that_exits_as_its_deadline_passes_is_still_recorded(self):
+        def exited(group, _):
+            os.kill(group, signal.SIGKILL)
+            raise PermissionError(errno.EPERM, "Operation not permitted")  # What macOS says of an exited group.
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(acceptance.os, "killpg", side_effect=exited):
+            root = Path(directory)
+            run = acceptance.Run(root, root, {"commit": "fixture", "mode": "test", "source_tree_sha256": "fixture"})
+            lane = run.command("exited", ["sleep", "30"], timeout=1)
+            self.assertEqual((lane["status"], lane["exit_code"]), ("failed", -signal.SIGKILL))
+            self.assertIn("exceeded 1 seconds", lane["errors"][0])
 
     def test_a_command_stops_in_time_for_the_job_to_report(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
