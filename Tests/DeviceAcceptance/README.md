@@ -37,7 +37,7 @@ holds a `large` folder of many files containing `needle`, as in [Linux search ac
 ```sh
 snapshot=$(mktemp -d /private/tmp/remotefiles-device.XXXXXX)
 git archive HEAD | tar -x -C "$snapshot"
-cp Tests/DeviceAcceptance/DeviceChannelAcceptanceTests.swift "$snapshot/Tests/RemoteFilesCoreTests/"
+cp Tests/DeviceAcceptance/*.swift "$snapshot/Tests/RemoteFilesCoreTests/"
 cd "$snapshot" && python3 -B scripts/generate-project.py
 xcodebuild build-for-testing -project RemoteFiles.xcodeproj -scheme RemoteFilesCoreCI -configuration Debug \
   -destination 'id=DEVICE' -derivedDataPath DD -allowProvisioningUpdates

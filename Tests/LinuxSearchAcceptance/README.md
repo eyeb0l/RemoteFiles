@@ -111,60 +111,18 @@ qemu-system-aarch64 -M virt -accel hvf -cpu host -smp 4 -m 2048 \
 Then start the fixture daemon on 22401 inside the guest as above; no tunnel is needed. A second
 drive with `throttling.iops-total=150` models a slow disk for cold-cache timings.
 
-## Recorded validation: 2026-12-27
+## Last passes
 
-An unreadable folder no longer turns the helper off for the rest of the connection. The eight tests of
-`LinuxServerSearchAcceptanceTests` passed with no failures or skips on a disposable guest: Ubuntu 24.04, Linux
-`6.8.0-155-generic`, OpenSSH `9.6p1`, Python `3.12.3`. With the adapter as it was before, only the new test
-failed. The channel-limit class was not run; the change does not touch how channels are opened.
+No CI job runs this suite. Every test passed with no skips in each run below. "Channel limits" is
+`LinuxServerChannelLimitAcceptanceTests`.
 
-## Recorded validation: 2026-11-14
+| Date | Server | Search tests | Channel limits |
+|---|---|---|---|
+| 27 December 2026 | Ubuntu 24.04 guest, Linux 6.8.0-155, OpenSSH 9.6p1, Python 3.12.3 | 8 | not run |
+| 14 November 2026 | Ubuntu 26.04, Linux 7.0.0-42, OpenSSH 10.2p1, Python 3.14.4 | 7 | not run |
+| 9 November 2026 | the same, Python 3.14 | 7 at `MaxSessions` 10 and 3 | passed at 10, 3, 2 and 1 |
+| 7 November 2026 | Ubuntu 24.04.5 guest, Linux 6.8.0-147, OpenSSH 9.6p1, Python 3.12.3 | 7; the adapter tests also with `internal-sftp` | not written yet |
+| 22 October 2026 | Ubuntu, Linux 7.0.0-1013-oracle, OpenSSH 10.2p1, Python 3.14.4 | 5 | not written yet |
 
-After the helper's request moved from its command line to its standard input: the seven tests of
-`LinuxServerSearchAcceptanceTests` passed with no failures or skips against a loopback daemon at the
-default `MaxSessions`, on Ubuntu 26.04, Linux `7.0.0-42-generic`, OpenSSH `10.2p1`, Python `3.14.4`,
-reached through one SSH forward. The channel-limit class was not run; the change does not touch
-how channels are opened.
-
-## Recorded validation: 2026-11-09
-
-Ubuntu 26.04.1, Linux `7.0.0-42-generic`, OpenSSH `10.2p1`, Python `3.14`, with loopback daemons at
-`MaxSessions` 10, 3, 2 and 1 reached through one SSH forward. Before the channel-limit changes, the
-cancellation test failed at 3 (the search after the cancelled one found the helper disabled for the
-connection), and at 1 a search threw `channelSetupRejected`. After them the channel-limit test passed at
-all four limits, using the helper twice at 10 and 3 and SFTP after one attempt at 2 and 1, with one
-connection each; the seven tests above passed at 10 and 3. At 2 and 1 those of the seven that search
-after browsing fail by design: the helper never fits beside browsing there. See [server compatibility](../../docs/SERVER_COMPATIBILITY.md#the-linux-search-helper).
-
-## Recorded validation: 2026-11-07
-
-Seven tests passed with no failures or skips on such a guest: Ubuntu 24.04.5, Linux
-`6.8.0-147-generic`, OpenSSH `9.6p1`, Python `3.12.3`. Besides the five below, results arrive before
-the search finishes (200 content matches, none twice, zero SFTP reads; they share a folder, so they
-arrive together, before the final line), and the match
-limit ends the helper with browsing and a further server search still working. The production-adapter
-tests also passed with `Subsystem sftp internal-sftp`. This was after the helper's setup became four
-pipelined round trips and its output a line per batch.
-
-## Recorded validation: 2026-10-22
-
-Five tests passed with no failures or skips on Ubuntu, Linux
-`7.0.0-1013-oracle`, OpenSSH `10.2p1`, and Python `3.14.4`, using a separate
-loopback-only daemon accessed through SSH forwarding:
-
-- Production adapter: three completed server searches, zero SFTP file reads,
-  one reused SSH connection; names, literal contents, Unicode snippets and
-  hidden-file policy checked.
-- Forced SFTP-only key: one failed capability attempt, zero completed server
-  searches, two SFTP reads across repeated searches, one reused connection.
-- Server file/time limits and exclusion of symlink escape contents.
-- Cancellation followed by successful browsing and another server search.
-- Incorrect inode, mount ID, mount namespace and root substitution rejected
-  with zero folders/files/bytes/candidates read.
-
-The initial run caught OpenSSH REALPATH accepting a missing descriptor's final
-component, and normal OpenSSH denying cross-process procfs inspection. The
-adapter now requires live READLINK descriptors and compares kernel identities
-obtained by each process from its own procfs entries while SFTP pins the root.
-No process-inspection protections were relaxed. This is transport/helper
-acceptance, not physical-device or interactive UI validation.
+At `MaxSessions` 2 and 1, the search tests that browse first fail by design, because the helper needs three
+channels ([server compatibility](../../docs/SERVER_COMPATIBILITY.md#the-linux-search-helper)).

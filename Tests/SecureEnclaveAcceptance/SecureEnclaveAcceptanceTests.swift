@@ -1,7 +1,6 @@
 import XCTest
 import Foundation
 import Crypto
-import NIOSSH
 import Security
 @testable import RemoteFilesCore
 
@@ -18,27 +17,20 @@ final class SecureEnclaveAcceptanceTests: XCTestCase {
 
     func testSecureEnclaveKeySignsInToOpenSSHAndNeverLeavesTheDevice() async throws {
         try requireSecureEnclave()
-        let fixture = try FixtureServer()
-        let folder = URL(fileURLWithPath: fixture.directory).appendingPathComponent("secure-enclave-" + UUID().uuidString)
+        // Without a server OpenSSHFixture asks for a skip, and here that must fail.
+        guard let fixture = try? OpenSSHFixture() else { return XCTFail("Run under scripts/test-openssh.sh") }
+        let stores = try OpenSSHStores(fixture: fixture)
         let secrets = FixtureIdentitySecrets()
         let identities = IdentityStore(secretStore: secrets, biometricStore: nil, secureEnclave: enclave)
         let identity = try await identities.generateSecureEnclaveKey(name: "Secure Enclave", requiringUserPresence: false)
         print("SECURE ENCLAVE KEY \(identity.fingerprint)")
         try fixture.authorize(identity.publicKey)
 
-        let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
-        let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-        let hostKey = try String(contentsOfFile: fixture.directory + "/host.pub", encoding: .utf8)
-        try await trust.trustUnknown(endpoint: HostEndpoint(host: "127.0.0.1", port: fixture.port),
-                                     key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: hostKey)))
-        let profile = ConnectionProfile(name: "Secure Enclave", host: "127.0.0.1", port: fixture.port, username: fixture.username,
-                                        identityID: identity.id, startingDirectory: fixture.directory + "/files")
-        var saved = AppMetadata(); saved.identities = [identity]; saved.connections = [profile]
-        try await metadata.save(saved)
-
-        let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
+        try await stores.trustFixtureHost()
+        let profile = try await stores.profile(identity: identity)
+        let service = SFTPRemoteFileService(identityStore: identities, trustStore: stores.trust, metadataStore: stores.metadata, timeoutSeconds: 60)
         addTeardownBlock { await service.disconnect() }
-        let listing = try await service.listDirectory(profile: profile, path: fixture.directory + "/files")
+        let listing = try await service.listDirectory(profile: profile, path: fixture.files)
         XCTAssertTrue(listing.entries.contains { $0.name == "report.md" })
         let log = try String(contentsOfFile: fixture.directory + "/sshd.log", encoding: .utf8)
         XCTAssertTrue(log.split(whereSeparator: \.isNewline).contains {
@@ -110,21 +102,5 @@ final class SecureEnclaveAcceptanceTests: XCTestCase {
     private func assertMissingSecret(_ identity: IdentityMetadata, from identities: IdentityStore) async {
         do { _ = try await identities.unlock(identity); XCTFail("The deleted handle must not reopen") }
         catch { XCTAssertEqual(error as? IdentityError, .missingSecret) }
-    }
-}
-
-private struct FixtureServer {
-    let directory: String, port: Int, username: String
-    init() throws {
-        let env = ProcessInfo.processInfo.environment
-        directory = try XCTUnwrap(env["REMOTEFILES_SFTP_FIXTURE"], "Run under scripts/test-openssh.sh")
-        port = try XCTUnwrap(Int(env["REMOTEFILES_SFTP_PORT"] ?? ""))
-        username = try XCTUnwrap(env["REMOTEFILES_SFTP_USER"])
-    }
-    func authorize(_ publicKey: String) throws {
-        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: directory + "/authorized_keys"))
-        defer { try? file.close() }
-        try file.seekToEnd()
-        try file.write(contentsOf: Data((publicKey + "\n").utf8))
     }
 }

@@ -1,6 +1,4 @@
 import XCTest
-import Foundation
-import Crypto
 import NIOSSH
 import Citadel
 @testable import RemoteFilesCore
@@ -49,16 +47,10 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
     /// and leaves the authenticated connection browsing and searching.
     func testCancellationOnThePhone() async throws {
         try await fault(environment.port, "shape 0ms 0ms 0% 8mbit")
-        let (service, profile) = try await connection(port: environment.port)
+        let connection = try await fixture(environment.port).connect(for: self), service = connection.service, profile = connection.profile
         _ = try await service.listDirectory(profile: profile, path: environment.root)
 
-        let received = Counter()
-        let download = Task { [environment, state] in
-            try await service.downloadManagedFile(profile: profile, path: environment!.root + "/big.bin", allowedRoot: environment!.root,
-                destination: state!.appendingPathComponent("cancelled.bin"), limit: 16 << 20, resumeVersion: nil,
-                started: { _, _ in }, progress: { received.set($0.receivedBytes) })
-        }
-        try await waitUntil { received.value >= 1 << 20 }
+        let download = try await connection.startDownload(to: state.appendingPathComponent("cancelled.bin"), until: 1 << 20)
         var cancelled = ContinuousClock.now
         download.cancel()
         let downloadResult = await download.result
@@ -67,11 +59,7 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
 
         let store = try OfflineFileStore(directory: state.appendingPathComponent("offline"))
         addTeardownBlock { await store.cancelAndDrain() }
-        let files = Counter()
-        let save = Task { [environment] in
-            try await store.pinFolder(profile: profile, path: environment!.root + "/tree", service: service, progress: { files.set(UInt64($0.files)) })
-        }
-        try await waitUntil { files.value >= 2 }
+        let save = try await connection.startSave(in: store)
         cancelled = .now
         save.cancel()
         let saveResult = await save.result
@@ -93,7 +81,7 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(150))
         } else {
             // No helper: cancel once the SFTP content walk is reading files, not while it is still deciding.
-            try await waitUntilAsync { await service.metrics().readRequests > readsBefore }
+            try await waitUntil { await service.metrics().readRequests > readsBefore }
         }
         cancelled = .now
         search.cancel()
@@ -123,70 +111,34 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
     /// from the kept bytes; a short outage is ridden out; cancelling during an outage returns after the close grace.
     func testOutagesOnThePhonesSocket() async throws {
         try await fault(environment.port, "shape 0ms 0ms 0% 6mbit")
-        let (service, profile) = try await connection(port: environment.port)
-        await service.setTransferTimings(idle: .seconds(10), closeGrace: .seconds(5))
-        let path = environment.root + "/big.bin", root = environment.root
-        let destination = state.appendingPathComponent("resumable.bin")
-        let received = Counter(), version = VersionBox()
-        let first = Task {
-            try await service.downloadManagedFile(profile: profile, path: path, allowedRoot: root, destination: destination, limit: 16 << 20,
-                resumeVersion: nil, started: { found, _ in version.set(found) }, progress: { received.set($0.receivedBytes) })
-        }
-        try await waitUntil { received.value >= 2 << 20 }
-        try await fault(environment.port, "blackhole")
-        var outage = ContinuousClock.now
-        let firstResult = await first.result
-        let idleEnded = outage.duration(to: .now)
-        guard case .failure(let error) = firstResult else { return XCTFail("The download finished during the outage") }
-        XCTAssertTrue(Self.isTimeout(error) || Self.isConnectionEnded(error), "\(error)")
-        XCTAssertLessThan(idleEnded, .seconds(10 + 5 + 15))
-        try await fault(environment.port, "restore")
-        let offset = Counter()
-        _ = try await service.downloadManagedFile(profile: profile, path: path, allowedRoot: root, destination: destination, limit: 16 << 20,
-            resumeVersion: version.value, started: { _, start in offset.set(start) }, progress: { _ in })
-        XCTAssertGreaterThan(offset.value, 0, "The retry continues from the kept bytes")
-        XCTAssertEqual(try sha(destination), try expected("big.bin"))
+        let connection = try await fixture(environment.port).connect(for: self), service = connection.service, profile = connection.profile
+        let resumed = try await connection.checkDownloadResumesAfterAnOutage()
 
         // Production allowances from here: these must succeed or end by cancellation.
         await service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(5))
-        received.set(0)
-        let brief = Task {
-            try await service.downloadManagedFile(profile: profile, path: path, allowedRoot: root, destination: self.state.appendingPathComponent("brief.bin"),
-                limit: 16 << 20, resumeVersion: nil, started: { _, _ in }, progress: { received.set($0.receivedBytes) })
-        }
-        try await waitUntil { received.value >= 2 << 20 }
-        try await fault(environment.port, "blackhole")
-        try await Task.sleep(for: .seconds(5))
-        try await fault(environment.port, "restore")
-        _ = try await brief.value
-        XCTAssertEqual(try sha(state.appendingPathComponent("brief.bin")), try expected("big.bin"))
+        try await connection.checkDownloadRidesOutABriefOutage()
 
-        received.set(0)
-        let stuck = Task {
-            try await service.downloadManagedFile(profile: profile, path: path, allowedRoot: root, destination: self.state.appendingPathComponent("stuck.bin"),
-                limit: 16 << 20, resumeVersion: nil, started: { _, _ in }, progress: { received.set($0.receivedBytes) })
-        }
-        try await waitUntil { received.value >= 2 << 20 }
+        let stuck = try await connection.startDownload(to: state.appendingPathComponent("stuck.bin"))
         try await fault(environment.port, "blackhole")
         try await Task.sleep(for: .seconds(2))
-        outage = .now
+        let cancelled = ContinuousClock.now
         stuck.cancel()
         let stuckResult = await stuck.result
-        let cancelEnded = outage.duration(to: .now)
+        let cancelEnded = cancelled.duration(to: .now)
         XCTAssertTrue(Self.isCancellation(stuckResult), "\(stuckResult)")
         XCTAssertLessThan(cancelEnded, .seconds(5 + 5), "The close grace, with room for a loaded phone")
         try await fault(environment.port, "clear")
         let listing = try await service.listDirectory(profile: profile, path: environment.root + "/tree")
         XCTAssertEqual(listing.entries.count, 4)
         let metrics = await service.metrics()
-        print("DEVICE_OUTAGE idle=\(idleEnded) resumedFrom=\(offset.value) cancelDuringOutage=\(cancelEnded) connections=\(metrics.connections)")
+        print("DEVICE_OUTAGE idle=\(resumed.ended) resumedFrom=\(resumed.resumedFrom) cancelDuringOutage=\(cancelEnded) connections=\(metrics.connections)")
     }
 
     /// A server allowing one session channel: search before browsing, browsing during a folder save, a download, and
     /// cancelling a save that borrowed browsing's channel, all on one connection from the phone.
     func testOneChannelServerOnThePhone() async throws {
         try await fault(environment.oneChannelPort, "shape 0ms 0ms 0% 20mbit")
-        let (service, profile) = try await connection(port: environment.oneChannelPort)
+        let connection = try await fixture(environment.oneChannelPort).connect(for: self), service = connection.service, profile = connection.profile
         var found: [String] = []
         for try await update in RemoteFolderSearch.names(matching: "file-11", below: environment.root + "/tree", profile: profile,
                                                          service: service, includeHidden: false) {
@@ -198,7 +150,7 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
         let store = try OfflineFileStore(directory: state.appendingPathComponent("one-channel"))
         addTeardownBlock { await store.cancelAndDrain() }
         let saving = Task { try await store.pinFolder(profile: profile, path: tree, service: service) }
-        try await waitForLoan(service)
+        try await waitUntil { await service.metrics().foregroundLoans > 0 }
         let browsed = ContinuousClock.now
         let listing = try await service.listDirectory(profile: profile, path: tree + "/folder 3")
         let browseWaited = browsed.duration(to: .now)
@@ -206,23 +158,18 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
         let folder = try await saving.value
         let loans = await service.metrics().foregroundLoans
         XCTAssertGreaterThanOrEqual(loans, 2, "The save gave the channel back for browsing, then borrowed it again")
-        XCTAssertEqual(folder.fileIDs.count, 48)
-        for id in folder.fileIDs {
-            let lease = try await store.lease(id)
-            XCTAssertEqual(try sha(lease.url), try expected(String(lease.pin.path.dropFirst(environment.root.count + 1))))
-        }
+        try await connection.assertComplete(folder, in: store)
         _ = try await service.listDirectory(profile: profile, path: tree)
         let destination = state.appendingPathComponent("one-channel.bin")
         _ = try await service.downloadSnapshotFile(profile: profile, path: environment.root + "/big.bin", canonicalRoot: environment.root,
                                                    destination: destination, limit: 16 << 20, progress: { _ in })
-        XCTAssertEqual(try sha(destination), try expected("big.bin"))
+        try connection.fixture.assertIntact(destination, "big.bin")
 
         let cancelStore = try OfflineFileStore(directory: state.appendingPathComponent("one-channel-cancelled"))
         addTeardownBlock { await cancelStore.cancelAndDrain() }
         let before = await service.metrics().foregroundLoans
         let cancelling = Task { try await cancelStore.pinFolder(profile: profile, path: tree, service: service) }
-        let deadline = ContinuousClock.now + .seconds(60)
-        while await service.metrics().foregroundLoans == before, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try await waitUntil { await service.metrics().foregroundLoans > before }
         let cancelled = ContinuousClock.now
         cancelling.cancel()
         let result = await cancelling.result
@@ -241,20 +188,10 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
 
     // MARK: - Fixture
 
-    private func connection(port: Int) async throws -> (SFTPRemoteFileService, ConnectionProfile) {
-        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
-        let identity = try await identities.importKey(name: "Device fixture", openSSH: environment.clientKey)
-        let metadata = try MetadataStore(fileURL: state.appendingPathComponent("metadata-\(port).json"))
-        let trust = try HostTrustStore(fileURL: state.appendingPathComponent("trust-\(port).json"))
-        try await trust.trustUnknown(endpoint: .init(host: environment.host, port: port),
-                                     key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: environment.hostKey)))
-        let profile = ConnectionProfile(name: "Device fixture", host: environment.host, port: port, username: environment.user,
-                                        identityID: identity.id, startingDirectory: environment.root)
-        var saved = AppMetadata(); saved.identities = [identity]; saved.connections = [profile]
-        try await metadata.save(saved)
-        let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadata, timeoutSeconds: 15)
-        addTeardownBlock { await service.disconnect() }
-        return (service, profile)
+    private func fixture(_ port: Int) -> FaultFixture {
+        FaultFixture(host: environment.host, port: port, user: environment.user, root: environment.root,
+                     clientKey: environment.clientKey, hostKey: environment.hostKey, manifest: environment.manifest,
+                     state: state, fault: { try await self.fault(port, $0) })
     }
 
     /// The control daemon runs only a gate script that accepts these fault actions for the fixture ports.
@@ -272,58 +209,8 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
         _ = try await SFTPRemoteFileService.executeSearchCommand(client: try XCTUnwrap(control), command: "\(port) \(action)", timeout: 20)
     }
 
-    private func waitForLoan(_ service: SFTPRemoteFileService) async throws {
-        try await waitUntilAsync { await service.metrics().foregroundLoans > 0 }
-    }
-
-    private func expected(_ relative: String) throws -> String {
-        for line in environment.manifest.split(separator: "\n") {
-            let parts = line.split(separator: " ", maxSplits: 1)
-            if parts.count == 2, parts[1].trimmingCharacters(in: .whitespaces) == "./" + relative { return String(parts[0]) }
-        }
-        throw RemoteFileError.notFound
-    }
-
-    private func sha(_ url: URL) throws -> String {
-        SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func waitUntil(_ condition: @escaping @Sendable () -> Bool) async throws {
-        try await waitUntilAsync { condition() }
-    }
-
-    private func waitUntilAsync(_ condition: @escaping @Sendable () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(120)
-        while !(await condition()) {
-            guard ContinuousClock.now < deadline else { XCTFail("Condition not reached"); throw RemoteFileError.timedOut }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
     private static func isCancellation<T>(_ result: Result<T, Error>) -> Bool {
         if case .failure(let error) = result { return error is CancellationError }
         return false
     }
-
-    private static func isTimeout(_ error: Error) -> Bool {
-        if case RemoteFileError.timedOut = error { return true }
-        return false
-    }
-
-    private static func isConnectionEnded(_ error: Error) -> Bool {
-        if case RemoteFileError.connectionEnded = error { return true }
-        return false
-    }
-}
-
-private final class Counter: @unchecked Sendable {
-    private let lock = NSLock(); private var stored: UInt64 = 0
-    var value: UInt64 { lock.withLock { stored } }
-    func set(_ value: UInt64) { lock.withLock { stored = value } }
-}
-
-private final class VersionBox: @unchecked Sendable {
-    private let lock = NSLock(); private var stored: RemoteFileVersion?
-    var value: RemoteFileVersion? { lock.withLock { stored } }
-    func set(_ value: RemoteFileVersion?) { lock.withLock { stored = value } }
 }

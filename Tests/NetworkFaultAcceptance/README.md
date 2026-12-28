@@ -52,10 +52,11 @@ sees only stalls. Prefer a direct path; a per-process firewall on the Mac must a
 ## Run
 
 From a fresh snapshot, as for [Linux search acceptance](../LinuxSearchAcceptance/README.md), copy this
-suite into the test target and run it:
+suite and the fixture it shares with the device suite into the test target, and run it:
 
 ```sh
-cp Tests/NetworkFaultAcceptance/NetworkFaultAcceptanceTests.swift "$snapshot/Tests/RemoteFilesCoreTests/"
+cp Tests/NetworkFaultAcceptance/NetworkFaultAcceptanceTests.swift Tests/DeviceAcceptance/FaultFixture.swift \
+   "$snapshot/Tests/RemoteFilesCoreTests/"
 NETWORK_FAULT_LOCAL=/private/tmp/KEY_DIRECTORY NETWORK_FAULT_HOST=ADDRESS NETWORK_FAULT_PORT=22360 \
 NETWORK_FAULT_USER=USER NETWORK_FAULT_ROOT=/tmp/FIXTURE/files NETWORK_FAULT_CONTROL="..." \
   swift test --package-path "$snapshot" --filter NetworkFaultAcceptanceTests
