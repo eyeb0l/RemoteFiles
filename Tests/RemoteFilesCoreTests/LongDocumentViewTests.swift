@@ -874,6 +874,34 @@ private extension UIAccessibilityCustomRotor {
         XCTAssertEqual(window.views(ProsePieceView.self).count, 1, "The prose view has no link handling without selection")
     }
 
+    /// Voice Control and Switch Control can tap a link's activation point, so it must be on the text.
+    func testALinksActivationPointIsOnItsText() async throws {
+        let markdown = """
+        [Go](https://example.com/short)
+
+        [A link long enough to need a second line for its last word](https://example.com/wrapped)
+
+        Some words before [a link that starts part-way along a line and wraps](https://example.com/inline) and after.
+        """
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            let state = LongDocumentFixtureState()
+            state.typeSize = size
+            let (window, _) = try await openUndivided(markdown, state)
+            try await waitUntil(4, { window.views(UITextInteractionView.self).contains { $0.model.hasText } })
+            let prose = try XCTUnwrap(window.views(ProsePieceView.self).first)
+            let overlay = try XCTUnwrap(window.views(UITextInteractionView.self).first { $0.model.hasText })
+            let elements = try XCTUnwrap(prose.accessibilityElements as? [UIAccessibilityElement])
+            // UIKit leaves these conversions undone while no assistive technology runs, so undo the same one.
+            let origin = UIAccessibility.convertToScreenCoordinates(overlay.bounds, in: overlay).origin
+            let opened = elements.filter { $0.accessibilityTraits.contains(.link) }.map { link in
+                let point = link.accessibilityActivationPoint
+                return overlay.model.url(for: CGPoint(x: point.x - origin.x, y: point.y - origin.y))?.lastPathComponent
+            }
+            XCTAssertEqual(opened, ["short", "wrapped", "inline"], "At \(size)")
+            window.close()
+        }
+    }
+
     /// Covers the adversarial review invariants: RTL & Indic selection/copy/Find highlight geometry,
     /// layout position parity vs SwiftUI ReaderMarkdownStyle, VoiceOver link activation & merged
     /// styled links, cache normalization/width guards, and UTF-16 `"prose"` upgrade migration.

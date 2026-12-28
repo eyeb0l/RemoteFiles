@@ -27,6 +27,12 @@ extension XCUIApplication {
         return app
     }
 
+    /// The button back to Home. iOS 27.3 can label it "Back" instead of with Home's title.
+    var homeButton: XCUIElement {
+        navigationBars.buttons.matching(NSPredicate(
+            format: "label == 'RemoteFiles' OR (identifier == 'BackButton' AND label == 'Back')")).firstMatch
+    }
+
     /// The connection form keeps its port and jump-host options under Advanced.
     func expandAdvancedConnectionOptions() {
         let advanced = buttons["Advanced"]
@@ -866,7 +872,7 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertFalse(app.navigationBars.buttons["Projects"].exists)
         XCTAssertTrue(projects.isHittable); projects.tap()
         XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.navigationBars.buttons["RemoteFiles"].exists)
+        XCTAssertTrue(app.homeButton.exists)
     }
     /// Copy to Server puts a file in the folder chosen for it without leaving the folder it was started
     /// from, asks before taking a name that is already there, and lists both copies in Transfers.
@@ -903,7 +909,7 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Reports"].waitForExistence(timeout: 15), app.debugDescription)
 
         // Home is a screen back on a stack, and the library column in the workspace.
-        let back = app.navigationBars.buttons["RemoteFiles"]
+        let back = app.homeButton
         if back.exists { back.tap() }
         let transfers = app.buttons["transfer-manager"].firstMatch
         revealWorkspaceColumn(containing: transfers, in: app)
@@ -1487,7 +1493,7 @@ final class RemoteFilesUITests: XCTestCase {
         app.navigationBars.buttons["Projects"].tap()
         XCTAssertTrue(report.waitForExistence(timeout: 5))
         attachScreenshot("Physical folder after back")
-        app.navigationBars.buttons["RemoteFiles"].tap()
+        app.homeButton.tap()
         XCTAssertTrue(projects.waitForExistence(timeout: 5))
     }
 
@@ -3024,7 +3030,7 @@ extension RealServerUITests {
         }
         let report = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "images.md,")).firstMatch
         XCTAssertTrue(report.waitForExistence(timeout: 25), "Re-enabling permission should permit the LAN SFTP read.\n" + app.debugDescription)
-        app.navigationBars.buttons["RemoteFiles"].tap()
+        app.homeButton.tap()
         localProfile.press(forDuration: 1)
         app.buttons["Delete Connection"].tap()
         XCTAssertFalse(localProfile.exists)
@@ -3274,7 +3280,7 @@ extension RealServerUITests {
         let app = XCUIApplication.underTest()
         app.launch()
         openTransferFixture(in: app, server)
-        let home = app.navigationBars.buttons["RemoteFiles"]
+        let home = app.homeButton
         if home.exists { home.tap() }
         openTransferFixture(in: app, server, inbox: true)
         if home.exists { home.tap() }
