@@ -563,7 +563,7 @@ extension SFTPRemoteFileService {
 
     public func moveItems(profile: ConnectionProfile, moves: [RemoteMove]) async throws -> [RemoteMoveResult] {
         guard !moves.isEmpty else { return [] }
-        let progress = DeadlineExtension(), atomicReplace = replacesAtomically
+        let progress = DeadlineExtension(), atomicReplace = replacesWithPosixRename
         // What the server has answered so far, kept where a failure can still reach it: a move that stops
         // part-way must not forget the items that did move.
         let answered = AnsweredMoves(count: moves.count)
@@ -818,7 +818,7 @@ extension SFTPRemoteFileService: RemoteFileEditing {
                          limit: Int) async throws -> RemoteSaveResult {
         guard contents.count <= limit else { throw RemoteSaveError.tooLarge(limit) }
         guard let target = ManagedPath(path) else { throw RemoteFileError.invalidPath }
-        let progress = DeadlineExtension(), atomicReplace = replacesAtomically
+        let progress = DeadlineExtension(), atomicReplace = replacesWithPosixRename
         return try await manage(profile: profile, progress: progress) { sftp in
             do {
                 return try await Self.save(contents, to: target, expecting: expecting, atomicReplace: atomicReplace, sftp: sftp, progress: progress)

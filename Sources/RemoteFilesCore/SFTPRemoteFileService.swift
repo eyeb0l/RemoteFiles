@@ -11,7 +11,8 @@ import NIOSSH
 /// (`deleteItems`, `moveItems`, `saveFile`) only reads. The SSH connection is reused, and
 /// listings, metadata and document reads share one SFTP channel per session. Streaming downloads and
 /// uploads own a child channel, so cancelling one also releases all of its remote file handles.
-public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, HostKeyAttesting {
+public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, HostKeyAttesting,
+    SnapshotBatchDownloading, ManagedRemoteFileDownloading {
     private let identityStore: IdentityStore
     private let trustStore: HostTrustStore
     private let metadataStore: MetadataStore
@@ -49,7 +50,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     func setProgressInterval(_ interval: Duration) { progressInterval = interval }
     /// Lets a test replace a file as a server without `posix-rename@openssh.com` has to.
     func setReplacesWithPosixRename(_ value: Bool) { replacesWithPosixRename = value }
-    private var replacesWithPosixRename = true
+    private(set) var replacesWithPosixRename = true
     /// Lets a test name a file as a server without `hardlink@openssh.com` has to.
     func setPublishesWithHardLinks(_ value: Bool) { publishesWithHardLinks = value }
     private var publishesWithHardLinks = true
@@ -74,8 +75,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             do {
                 let timeout = UInt64(limits.timeLimit.components.seconds + 1) + timeoutSeconds
                 let helperChannels = session.helperChannels
-                let (update, bytes) = try await performOnDedicatedChannel(session: session, timeout: timeout, purpose: .search(expectsRoom: expectsRoom),
-                                                                                         closesInBackground: true) { sftp in
+                let (update, bytes) = try await performOnDedicatedChannel(session: session, timeout: timeout, purpose: .search(expectsRoom: expectsRoom)) { sftp in
                     let identity = try await Self.searchIdentity(root: root, sftp: sftp)
                     // The root stays held until the helper has finished with it.
                     defer { _ = identity.directory.sendClose() }
@@ -178,7 +178,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                                              after: [String: String]) throws -> String {
         let added = after.filter { before[$0.key] == nil }
         guard searchProcessPath(process), added.count == 1, let descriptor = added.first,
-              !descriptor.key.isEmpty, descriptor.key.allSatisfy({ $0.isASCII && $0.isNumber }),
               descriptor.value.utf8.elementsEqual(root.utf8) else { throw ServerFolderSearch.Failure.unsupported }
         return process + "/fd/" + descriptor.key
     }
@@ -414,8 +413,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 if let partial { partial(DirectorySnapshot(path: canonical, entries: entries)) }
             }, deferringClose: closes.map { closes in { closes.add($0) } })
             listed = .success(())
-        } catch SFTPError.directoryListingMetadataLimitExceeded, SFTPError.directoryListingEntryLimitExceeded {
-            listed = .failure(RemoteFileError.listingTooLarge)
         } catch {
             listed = .failure(error)
         }
@@ -554,8 +551,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     let currentRoot = try await rootCheck.get()
                     let currentTarget = try await targetCheck.get()
                     guard currentRoot.utf8.elementsEqual(canonicalRoot.utf8),
-                          currentTarget.utf8.elementsEqual(target.utf8),
-                          RemoteResourcePath.contains(currentTarget, in: currentRoot) else {
+                          currentTarget.utf8.elementsEqual(target.utf8) else {
                         throw RemoteDocumentLinkError.outsideConnection
                     }
                 } else {
@@ -685,8 +681,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 let currentRoot = try await rootCheck.get()
                 let currentTarget = try await targetCheck.get()
                 guard currentRoot.utf8.elementsEqual(root.utf8),
-                      currentTarget.utf8.elementsEqual(canonical.utf8),
-                      RemoteResourcePath.contains(currentTarget, in: currentRoot) else {
+                      currentTarget.utf8.elementsEqual(canonical.utf8) else {
                     throw RemoteResourceError.outsideDocument
                 }
                 let attributes = try await handleAttributes.get()
@@ -864,10 +859,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         if let pending, pending.profile == profile, pending.join() { return try await session(from: pending) }
         // Retire a previous endpoint without clearing an identity the UI has just
         // unlocked for this attempt. Explicit disconnect/backgrounding clears it.
-        generation &+= 1
-        pending?.abandon()
-        active?.control.close()
-        active = nil
+        closeTransport()
         let control = SocketControl()
         let identityStore = self.identityStore
         let metadataStore = self.metadataStore
@@ -982,7 +974,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     /// What a failed connection is reported as, to the caller that started it and to any that joined it.
     nonisolated static func connectionFailure(_ error: Error, profile: ConnectionProfile) -> Error {
-        if profile.jumpHost != nil, let sshError = error as? NIOSSHError, sshError.type == .channelSetupRejected {
+        if profile.jumpHost != nil, isChannelRefusal(error) {
             return RemoteFileError.unavailable("The jump host couldn't reach the destination. Check its hostname and port, and that the jump host permits TCP forwarding to it.")
         }
         if let sshError = error as? NIOSSHError, sshError.type == .keyExchangeNegotiationFailure {
@@ -1137,9 +1129,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// Streaming transfers own a child SFTP channel. Cancelling or timing out closes it, releasing
     /// its handles without delaying browsing requests queued behind bulk reads.
     private func performOnDedicatedChannel<T: Sendable>(session: LiveSession, timeout: UInt64, purpose: DedicatedChannelPurpose = .transfer,
-                                                        closesInBackground: Bool = false,
                                                         operation: @escaping @Sendable (SFTPClient) async throws -> T) async throws -> T {
-        try await performOnDedicatedChannel(session: session, budget: .total(timeout), purpose: purpose, closesInBackground: closesInBackground) { sftp, _ in
+        try await performOnDedicatedChannel(session: session, budget: .total(timeout), purpose: purpose) { sftp, _ in
             try await operation(sftp)
         }
     }
@@ -1150,14 +1141,14 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// refuses it a channel. The search helper does neither here: `searchFolders` decides what its refusal means.
     private enum DedicatedChannelPurpose: Equatable { case transfer, search(expectsRoom: Bool) }
 
-    /// `closesInBackground` returns as soon as the operation has what its caller needs, instead of waiting a
-    /// round trip for the channel to close. Only for work that leaves nothing behind that a later write could hit.
+    /// A search returns as soon as it has what its caller needs, instead of waiting a round trip for the channel
+    /// to close. Only for work that leaves nothing behind that a later write could hit.
     private func performOnDedicatedChannel<T: Sendable>(session: LiveSession, budget: DedicatedChannelBudget,
-        purpose: DedicatedChannelPurpose = .transfer, closesInBackground: Bool = false,
+        purpose: DedicatedChannelPurpose = .transfer,
         operation: @escaping @Sendable (SFTPClient, TransferActivity) async throws -> T) async throws -> T {
         let channel = SFTPChannelControl()
         measurements.sftpChannels += 1
-        let drained = LockedFlag(), grace = dedicatedCloseGrace
+        let drained = LockedFlag(), grace = dedicatedCloseGrace, closesInBackground = purpose != .transfer
         // The caller waits for `work` to drain, so a late write cannot follow a cancelled or
         // expired transfer. Closing the SFTP channel needs the server's reply, which never
         // arrives over a dead network, and the drain would then wait for TCP to give up or the
@@ -1440,7 +1431,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         } catch {
             if session.openingSFTP[role] == opening { session.openingSFTP[role] = nil }
             // A server allowing few channels may refuse a second one. A walk then shares the first.
-            if role == .walk, let refusal = error as? NIOSSHError, refusal.type == .channelSetupRejected {
+            if role == .walk, Self.isChannelRefusal(error) {
                 session.walkUsesForeground = true
                 return try await acquireSFTP(for: session, role: .foreground, madeRoom: madeRoom)
             }
@@ -1674,7 +1665,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
 // MARK: - Uploads and copies between servers
 
-extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
+extension SFTPRemoteFileService: BatchedTransferring {
     /// File bytes in one WRITE. Every server takes a request this size: the protocol asks for 34,000-byte packets.
     static let uploadChunkBytes = 32 * 1024
     /// Writes an upload starts with (1 MiB in flight), and the most it grows to on a fast, distant connection
@@ -1696,16 +1687,12 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
     /// to continue or remove with `removePartialUpload`.
     public func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                            started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await upload(profile: profile, request: request, source: source, batch: nil, started: started, progress: progress)
+        try await uploadFile(profile: profile, request: request, source: source, batch: nil, started: started, progress: progress)
     }
     /// As `uploadFile`, over the batch's SFTP channel: a queue of files then opens and closes one channel,
     /// which is four of each file's round trips. Every other request is the same, in the same order.
-    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch,
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch?,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await upload(profile: profile, request: request, source: source, batch: batch, started: started, progress: progress)
-    }
-    private func upload(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch?,
-                        started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         guard UploadRequest.isValidName(request.name), UploadRequest.isPartialName(request.partialName) else { throw RemoteUploadError.invalidName }
         let directory = try Self.validated(request.directory)
         guard RemotePath.isAbsolute(directory) else { throw RemoteUploadError.destinationMoved }
@@ -2107,8 +2094,6 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
         return value
     }
 
-    var replacesAtomically: Bool { replacesWithPosixRename }
-
     /// Opens a regular file whose root and path must both still be exactly canonical, checked again once
     /// it is open, as a saved-index download does.
     private nonisolated static func openCanonicalFile(_ path: String, root: String, sftp: SFTPClient) async throws
@@ -2171,16 +2156,13 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
         guard count >= 0, count <= Self.resumeOverlapBytes else { throw RemoteFileError.tooLarge(Self.resumeOverlapBytes) }
         let session = try await session(for: profile)
         let bytes: Data
-        do { bytes = try await readSourceRange(session: session, path: path, canonicalRoot: canonicalRoot, offset: offset, count: count) }
-        catch { throw Self.sourceFailure(error) }
+        do {
+            bytes = try await performOnDedicatedChannel(session: session, timeout: 180) { sftp in
+                try await Self.readRange(of: path, root: canonicalRoot, offset: offset, count: count, sftp: sftp)
+            }
+        } catch { throw Self.sourceFailure(error) }
         measurements.bytesReceived += bytes.count
         return bytes
-    }
-
-    private func readSourceRange(session: LiveSession, path: String, canonicalRoot: String, offset: UInt64, count: Int) async throws -> Data {
-        try await performOnDedicatedChannel(session: session, timeout: 180) { sftp in
-            try await Self.readRange(of: path, root: canonicalRoot, offset: offset, count: count, sftp: sftp)
-        }
     }
 
     private nonisolated static func readRange(of path: String, root: String, offset: UInt64, count: Int, sftp: SFTPClient) async throws -> Data {
@@ -2489,28 +2471,16 @@ protocol SnapshotBatchDownloading: RemoteFileService {
     func endSnapshotBatch(_ batch: SnapshotTransferBatch) async
 }
 
-extension SFTPRemoteFileService: SnapshotBatchDownloading {}
-
-extension SFTPRemoteFileService: ManagedRemoteFileDownloading {}
-
-/// Uploads a queue's files over one SFTP channel of their own. See `SnapshotTransferBatch`.
-protocol BatchedUploading: RemoteFileUploading {
-    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch,
+/// Uploads a queue's files over one SFTP channel of their own, and reads its copies over one of their own on
+/// the server they come from. See `SnapshotTransferBatch`.
+protocol BatchedTransferring: RemoteFileUploading, RemoteFileStreaming {
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch?,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
-    func endSnapshotBatch(_ batch: SnapshotTransferBatch) async
-}
-
-extension SFTPRemoteFileService: BatchedUploading {}
-
-/// Reads a queue's copies over one SFTP channel of their own on the server they come from.
-protocol BatchedStreaming: RemoteFileStreaming {
     func streamFile(profile: ConnectionProfile, path: String, canonicalRoot: String, from offset: UInt64,
                     expecting version: TransferSourceVersion, batch: SnapshotTransferBatch?,
                     consume: @escaping @Sendable (Data) async throws -> Void) async throws
     func endSnapshotBatch(_ batch: SnapshotTransferBatch) async
 }
-
-extension SFTPRemoteFileService: BatchedStreaming {}
 
 /// The files of one offline folder share an SFTP channel, opened by the first of them and closed by
 /// `endSnapshotBatch`. Each file still sends every request it sent on a channel of its own, in the same order
@@ -2989,14 +2959,12 @@ enum BoundedPreviewReader {
                 }
                 while let head = order.first, let buffer = received.removeValue(forKey: head) {
                     order.removeFirst()
-                    let request = issued.removeValue(forKey: head)!
+                    issued[head] = nil
                     if buffer.readableBytes == 0 {
                         group.cancelAll()
                         return (consumed, sent, settledWindow)
                     }
-                    guard buffer.readableBytes <= request.amount, buffer.readableBytes <= limit - consumed else {
-                        throw RemoteFileError.tooLarge(limit)
-                    }
+                    guard buffer.readableBytes <= limit - consumed else { throw RemoteFileError.tooLarge(limit) }
                     try await consume(buffer)
                     consumed += buffer.readableBytes
                 }

@@ -397,7 +397,7 @@ public final class TransferManager {
             guard !more else { continue }
             for (key, batch) in batches where key.transport == ObjectIdentifier(transport as AnyObject) {
                 batches[key] = nil
-                await (transport as? any BatchedUploading)?.endSnapshotBatch(batch)
+                await (transport as? any BatchedTransferring)?.endSnapshotBatch(batch)
             }
             await Self.close(transport, lockingKeys: (!isForeground || stopped) && !hasForegroundWindow())
         }
@@ -503,7 +503,7 @@ public final class TransferManager {
             }
             var remote = RemoteFileTransferSource(service: streaming, profile: profile, path: path, canonicalRoot: canonicalRoot)
             remote.sameConnection = profile == item.destination
-            if !remote.sameConnection, service is any BatchedStreaming {
+            if !remote.sameConnection, service is any BatchedTransferring {
                 remote.batch = batch(.init(transport: ObjectIdentifier(service as AnyObject), connection: profile.id, reads: true))
             }
             source = remote
@@ -520,7 +520,7 @@ public final class TransferManager {
                 let started: UploadStartHandler = { [weak self] version, offset in await self?.recordStart(version: version, offset: offset, id: item.id) }
                 let progress: DownloadProgressHandler = { [weak self] progress in await self?.updateProgress(progress, id: item.id) }
                 let entry: RemoteEntry
-                if let batched = service as? any BatchedUploading {
+                if let batched = service as? any BatchedTransferring {
                     let batch = self.batch(.init(transport: ObjectIdentifier(service as AnyObject), connection: item.destination.id, reads: false))
                     entry = try await batched.uploadFile(profile: item.destination, request: request, source: source, batch: batch,
                                                         started: started, progress: progress)
