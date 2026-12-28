@@ -28,9 +28,8 @@ and target; symlinks escaping the canonical root are rejected before opening byt
 
 This is a client resource policy on a trusted SSH server, not a server-side filesystem
 jail or protection against a malicious server changing paths during an operation.
-Manually browsing other account-readable folders remains allowed. Linked local
-Markdown documents are not implemented yet; they can use this same resolver/address
-model in a later navigation change.
+Manually browsing other account-readable folders remains allowed. Links to other
+documents follow [rules of their own](DOCUMENT_LINKS.md).
 
 ## Loading and cache policy
 

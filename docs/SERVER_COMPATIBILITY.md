@@ -201,8 +201,8 @@ Findings:
   `chacha20-poly1305@openssh.com`, `aes128-ctr` and `aes256-ctr`, while AES-GCM is the only cipher family
   the app's SSH stack (swift-nio-ssh) implements. Every connection ends in key exchange (the server logs
   `No matching algo enc c->s`). The app now says it has no secure connection method in common with the
-  server and lists what it needs, AES-GCM included, instead of a generic error. The SSH stack reports a cipher,
-  key-exchange, host-key or MAC mismatch as one error, so the message cannot name which one failed.
+  server and lists what it needs, AES-GCM included, instead of a generic error. The SSH stack tells a missing key
+  exchange from the rest, but the message names no single cause.
   `testServerWithoutAESGCMReportsNoCommonAlgorithms` covers it with OpenSSH offering Dropbear's ciphers, and
   `testServerWithoutCommonKeyExchangeReportsNoCommonAlgorithms` with AES-GCM offered but no shared key exchange. Routers and small embedded storage often run Dropbear.
   Supporting it would need ChaCha20-Poly1305 in the vendored SSH stack; no algorithm was added or weakened.

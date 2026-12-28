@@ -1,13 +1,11 @@
 # RemoteFiles roadmap
 
-RemoteFiles is an SFTP browser: browsing is read-only, and uploads, copies between servers, renames, moves, deletions and edits are explicit. This page separates work that remains to be done from features already available. It is a list of possibilities and outstanding checks, not a release schedule.
+RemoteFiles is an SFTP browser: browsing is read-only, and uploads, copies between servers, renames, moves, deletions and edits are explicit. This page lists possibilities and outstanding checks, not a release schedule. The [guides](docs/README.md) describe what is available.
 
 ## Acceptance still needed
 
 Automated and Simulator results do not establish behavior on every physical device or server. Still unchecked are use away from home and a production bastion. The [manual acceptance guide](docs/MANUAL_ACCEPTANCE.md) has the steps, and the [acceptance record](docs/REAL_SERVER_ACCEPTANCE.md) what has passed on the iPhone and iPad and the smaller gaps.
 
-<a id="implemented-navigation-and-routing"></a>
-<a id="later-possibilities"></a>
 Citadel is maintained locally with its cancellation and safety fixes. Upstream review
 does not block RemoteFiles; see [its provenance and upstream status](Vendor/Citadel/UPSTREAM.md#upstream-status).
 
@@ -18,29 +16,6 @@ does not block RemoteFiles; see [its provenance and upstream status](Vendor/Cita
 - Updating saved search indexes while the app is closed. Indexes set to **Update Automatically** update only while the app is open and connected; see [folder search](docs/FOLDER_BROWSING.md#updating-automatically).
 - Offline synchronization, File Provider, multiple jump hops, other protocols such as FTP/FTPS, optional terminal handoff, deeper Tailscale onboarding and additional iPad multiwindow workflows. Keyboard shortcuts, arrow-key selection in folder lists and Escape to close Find are available; see [iPad workspace](docs/IPAD.md#keyboard-shortcuts).
 - Physical-device acceptance of multi-gigabyte downloads and of resuming after iOS ends a background transfer. Managed downloads continue interrupted files from their received bytes while the remote file is unchanged; on the iPhone this [passed](docs/REAL_SERVER_ACCEPTANCE.md#2-november-2026-download-resume) after Airplane Mode and a force quit. See [downloads](docs/DOWNLOADS.md#resuming-interrupted-downloads).
-
-<a id="separate-write-capable-iteration"></a>
-## Newly implemented
-
-- Long Markdown documents of 60- to 140-line syntax-highlighted code listings now scroll and land as cheaply as prose: verified by hand on an iPhone 17 Pro in a Release build (11.7–12.2 ms median / 31.0–36.5 ms max landing turns with zero turns ≥ 40 ms across 87 code-listing flicks, against 26.6 ms median / 32.5 ms max for prose and the previous 41 + 71 ms double-frame landings). See [code listings follow-up](docs/READER_PERFORMANCE.md#follow-up-code-listings-as-cheap-as-prose-6-december-2026).
-- Connection Details shows whether an open connection's key exchange is post-quantum, and Require Post-Quantum Key Exchange refuses servers without one. See [seeing and requiring it](docs/KEY_SUPPORT.md#seeing-and-requiring-it).
-- Secure Enclave keys: an ECDSA P-256 key created in the device's Secure Enclave, which can't be exported, optionally confirmed with Face ID, Touch ID or the passcode before use. See [Secure Enclave keys](docs/KEY_SUPPORT.md#secure-enclave-keys).
-- Post-quantum key exchange: connections offer `mlkem768x25519-sha256` first, then `sntrup761x25519-sha512`, which OpenSSH servers from 8.5 agree on, so a session recorded now can't be decrypted later by a quantum computer alone. See [key exchange](docs/KEY_SUPPORT.md#key-exchange).
-- Uploads, and copies from one server to another, with a taken name always asked about and interrupted transfers continued from the bytes the server kept. See [uploads and copies](docs/TRANSFERS.md).
-- Several servers stay connected at once, each where it was left, so switching between them in the iPad library is immediate. See [iPad workspace](docs/IPAD.md#several-servers-at-once).
-- Downloads accept files up to 16 GiB and hold up to 64 GiB in total, always leaving 1 GiB of device storage free. See [downloads](docs/DOWNLOADS.md).
-- **Update Automatically** keeps a saved search index current: opening its folder updates it in the background, while the app is open and connected, once it is more than 15 minutes old. See [folder search](docs/FOLDER_BROWSING.md#updating-automatically).
-- **Update Index** refreshes a saved search index by reading only new files and files whose size or modification date changed, and drops removed files. See [folder search](docs/FOLDER_BROWSING.md#updating-an-index).
-- Retry continues interrupted downloads from the bytes already received when the remote file's size, modification time and final received bytes are unchanged. See [downloads](docs/DOWNLOADS.md#resuming-interrupted-downloads).
-- Offline copies have Find, Headings, the image zoom viewer and shared reading positions for text and PDFs. See [offline files](docs/OFFLINE_FILES.md#offline-reader).
-- PDF search results open at their matching page, and remote PDFs remember their page position. See [reader behavior](docs/READER.md) and [folder search](docs/FOLDER_BROWSING.md).
-- Private-key export through Files, with device authentication and a separate confirmation; imported encryption is preserved. See [key support](docs/KEY_SUPPORT.md).
-- Opt-in public-key installation while saving a direct connection, using the existing reviewed installer. See [public-key installation](docs/PUBLIC_KEY_INSTALLATION.md).
-- Locally rendered Mermaid, mathematical notation and static HTML inside Markdown. Standalone HTML keeps its [static preview](docs/HTML_PREVIEWS.md).
-- Native [certificate previews](docs/CERTIFICATE_PREVIEWS.md) that never show a private key, and don't claim a certificate is trusted.
-- A persistent [download queue](docs/DOWNLOADS.md) with progress, cancellation, retry and Files export, plus system-managed continuation of active SSH transfers in the background.
-
-What has been checked on a device is in the [acceptance record](docs/REAL_SERVER_ACCEPTANCE.md) and in each guide; what has not is in [manual acceptance](docs/MANUAL_ACCEPTANCE.md).
 
 ## Remote editing
 

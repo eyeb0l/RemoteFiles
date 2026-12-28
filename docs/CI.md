@@ -288,15 +288,6 @@ was taken down; the assertion before it is the failure. A UI or VoiceOver failur
 belongs to that merge: fix it forward or show it unrelated. Known failures,
 by symptom, are in [CI history](CI_HISTORY.md).
 
-## Jump-host fixture
-
-The isolated OpenSSH launcher also starts a loopback bastion with its own host key and
-an independent authorized identity. The main fixture port defaults to 22222; its bastion
-uses the next port, or `REMOTEFILES_TEST_JUMP_PORT` when set. Reserve both when running
-lanes locally in parallel. Hosted tests receive both ports through `TEST_RUNNER_` variables.
-The bastion permits forwarding only to loopback test listeners. Both servers are stopped
-on exit; `<lane>-sshd-jump.log` retains the bastion log beside the destination log.
-
 ## Local VoiceOver fixture state
 
 Use a fresh disposable simulator for a full VoiceOver lane. The small-feature fixtures retain
