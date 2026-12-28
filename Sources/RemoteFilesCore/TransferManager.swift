@@ -123,9 +123,9 @@ public final class TransferManager {
         return created
     }
     private var batches: [BatchKey: SnapshotTransferBatch] = [:]
-    /// Partial copies to remove from servers once the worker's slot is free. See `discardRemotePartial`.
     private var cleanupEpoch: UInt64 = 0
     private var activeCleanupEpoch: UInt64?
+    /// Partial copies to remove from servers once the worker's slot is free. See `discardRemotePartial`.
     private var cleanups: [(item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64)] = []
     private var activeCleanup: (item: ManagedTransfer, task: Task<Void, Never>)?
     /// Free bytes on the staging volume, or nil when the system cannot say. Injectable for fixtures.
@@ -419,13 +419,10 @@ public final class TransferManager {
     }
     public func removeScene(_ id: UUID) { sceneStates.removeValue(forKey: id) }
 
-    /// Used for explicit disconnect, background expiration and lock. No automatic reconnect.
+    /// Marks every pending transfer interrupted and waits for the worker to drain. No automatic reconnect.
     public func interrupt(reason: String) async { await interruptNow(reason: reason).value }
 
-    /// The part of an interruption that can't wait, done before this returns: every pending transfer is
-    /// marked interrupted, the one under way is told to stop, and the list is saved. What is left, closing
-    /// the connection and letting the worker drain, is the task returned. iOS suspends an app as soon as it
-    /// gives back its background time, so a caller about to do that must have the list right first.
+    /// The part of an interruption that can't wait, done before this returns: see `DownloadManager.interruptNow`.
     @discardableResult public func interruptNow(reason: String) -> Task<Void, Never> {
         staging.removeAll()
         stopped = true

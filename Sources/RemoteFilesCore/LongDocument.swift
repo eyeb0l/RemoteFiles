@@ -429,13 +429,9 @@ public struct LongDocumentLayout: Equatable, Sendable {
         return (held, apart)
     }
 
-    /// Where the top of the screen belongs in this layout, having been at `top` in `old`, so that
-    /// what is on screen stays where it is: the first piece in view whose height is unchanged keeps
-    /// its place, and before any other a piece that `hasViews`. Pieces above it that took a new
-    /// height then move nothing the reader can see. A piece given views can change height more
-    /// than once on the way, as every piece did when the renderer first laid its text out empty:
-    /// were the empty piece above it the one kept in place, the screen would be left higher by
-    /// the difference each time.
+    /// Where the top of the screen belongs in this layout, having been at `top` in `old`, so that what is on screen
+    /// stays where it is: the first piece in view whose height is unchanged keeps its place, and before any other a
+    /// piece that `hasViews`, since one just given views can change height more than once on the way.
     public func top(keeping top: CGFloat, viewport: CGFloat, from old: LongDocumentLayout, hasViews: (Int) -> Bool = { _ in true }) -> CGFloat {
         guard !old.isEmpty, old.tops.count == tops.count, top > 0 else { return top }
         let visible = old.pieces(from: top, to: top + max(0, viewport))
@@ -460,9 +456,7 @@ public struct LongDocumentEstimate: Sendable {
     public init(width: CGFloat, fontSize: CGFloat) { self.width = width; self.fontSize = fontSize }
 
     public func height(blocks: Int, proseCharacters: Int, codeBlocks: Int = 0, codeLines: Int = 0) -> CGFloat {
-        // Prose wraps to the column width; code blocks scroll horizontally at 0.86x font scale
-        // with 0.35x line spacing and 24 pt vertical padding, so count hard code lines directly
-        // rather than estimating them from character width.
+        // Prose wraps to the column width. Code scrolls horizontally, so its hard lines are counted instead.
         let proseBlocks = CGFloat(max(0, blocks - codeBlocks))
         let lines = CGFloat(proseCharacters) / max(8, width / (fontSize * 0.5)) + proseBlocks * 0.5
         let proseHeight = lines * fontSize * 1.5 + proseBlocks * fontSize * 0.8
@@ -472,11 +466,9 @@ public struct LongDocumentEstimate: Sendable {
         return max(1, (proseHeight + codeHeight) * correction)
     }
 
-    /// Lines to draw where the text of a piece will be, while a scroll crosses it too fast for the
-    /// text to be built: a bar for each line the estimate expects, ragged on the right and short
-    /// at the end of each block, within `height`. They say nothing of what the text is; drawn in
-    /// grey they are what text looks like at that speed. `piece` makes the same piece look the
-    /// same each time it is passed.
+    /// Lines to draw where the text of a piece will be, while a scroll crosses it too fast for the text to be built:
+    /// a bar for each line the estimate expects, ragged on the right and short at the end of each block, within
+    /// `height`. `piece` makes the same piece look the same each time it is passed.
     public func lines(piece: Int, blocks: Int, characters: Int, height: CGFloat) -> [CGRect] {
         guard height > 0, width > 0, fontSize > 0 else { return [] }
         let blocks = max(1, blocks), perLine = max(8, width / (fontSize * 0.5))

@@ -4,13 +4,10 @@ import UIKit
 import Textual
 import RemoteFilesCore
 
-/// A long rendered document, with views only for the pieces near the screen. The renderer builds a
-/// view for every block it is given, so a document of thousands of blocks laid out at once took
-/// seconds and gigabytes. Each piece away from the screen is an empty space of the height it had
-/// when last shown, or of an estimate until it has been shown; see "Long documents" in docs/READER.md.
-///
-/// Only the pieces with views are in the view tree. A slot for every piece, most of them empty, made
-/// each change of which pieces have views cost time in proportion to the length of the document.
+/// A long rendered document, with views only for the pieces near the screen: see "Long documents" in
+/// docs/READER.md. Each piece away from it is an empty space of the height it had when last shown, or of an
+/// estimate until then. Only the pieces with views are in the view tree: a slot for every piece made each
+/// change cost time in proportion to the length of the document.
 struct LongDocumentView<Header: View, Piece: View>: View {
     let parts: [MarkdownPart]
     let viewportHeight: CGFloat
@@ -716,11 +713,8 @@ struct LongDocumentStack: Layout {
         sketchMissing()
     }
 
-    /// Draws the lines of the pieces a scroll is crossing that have no views. A flick carries the
-    /// screen past more text than can be built on the way, and what isn't built would be bare
-    /// screen: at that speed lines of grey are what text looks like. One drawn stays until its
-    /// piece has views, as a scroll caught by a finger gives it, or is off the screen; none is
-    /// begun with the document still, when the pieces themselves are a moment away.
+    /// Draws grey lines for the pieces without views that a scroll is crossing. One drawn stays until its piece
+    /// has views or is off the screen; none is begun with the document still, when the pieces are a moment away.
     func sketchMissing() {
         guard let scroll, let bridge, bridge.window != nil, let top, !layout.isEmpty, activeHold == nil else { sketch.clear(); return }
         // A screen either side, for a scroll that covers that much in a frame.
@@ -759,7 +753,6 @@ struct LongDocumentStack: Layout {
         bridge?.setNeedsLayout()
     }
 
-    /// The place at the top of the screen.
     func place() -> LongDocumentLayout.Place? { top.flatMap { layout.place(at: $0) } }
 
     /// Whether every piece on screen is among `current`.
@@ -797,12 +790,10 @@ struct LongDocumentStack: Layout {
     func fingerCame() { touched = CACurrentMediaTime(); landing = nil; observedSpeed = 0; onLandingPredicted?([]) }
     var fingerHasJustCome: Bool { CACurrentMediaTime() - touched < 0.15 }
 
-    /// A finger come down where a flick has carried the screen past everything built. It is more
-    /// likely to flick on than to stop and read, and text built for it would be there for a moment
-    /// and gone again, a long frame just as the finger starts to move. So none is built for a
-    /// moment, nor while the finger moves as fast as a flick does; the lines are there meanwhile.
-    /// A finger that stops dead is told of by nothing, and the gesture goes on giving the speed
-    /// of its last move: with nothing moved for a twentieth of a second it has stopped.
+    /// A finger come down where a flick has carried the screen past everything built. It will more likely flick on
+    /// than stop to read, so no text is built for a moment, nor while the finger moves as fast as a flick does.
+    /// Nothing tells of a finger that stops dead, and the gesture goes on giving its last speed: with nothing moved
+    /// for a twentieth of a second it has stopped.
     var fingerMayFlickOn: Bool {
         guard let scroll, fingerIsDown || scroll.isTracking, activeHold == nil, !layout.isEmpty, let top else { return false }
         guard !layout.pieces(from: top, to: top + height).contains(where: shown.contains) else { return false }

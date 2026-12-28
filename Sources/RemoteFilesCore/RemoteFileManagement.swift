@@ -133,13 +133,10 @@ struct FolderBackOff {
     /// else open, when the server simply won't open it.
     mutating func retry(startedAtWidth: Int, running: Int, refusals: inout Int, limit: Int) -> Bool {
         if running > 0 {
-            // Others hold the handles: half as many at once, and the folder again when there is room for
-            // it. Of the many refused together only the second narrows it. One burst then can't take it
-            // to the floor, and halving stops within a half of what the server allows, where counting
-            // what is open at this instant could stop far below it. A folder refused on its own, between
-            // others that open, says nothing about handles: the server won't open that one for some
-            // other reason, and the rest of the deletion keeps its width. None of this counts against the
-            // folder, which has yet to be tried with the server's handles free.
+            // Others hold the handles: half as many at once, and this folder again when there is room. Only the second of
+            // many refused together narrows it, so one burst can't take it to the floor and halving stops within a half
+            // of what the server allows, where counting what is open at this instant could stop far below. A folder
+            // refused alone says nothing about handles, so the width stays. None of this counts against the folder.
             mayRetry = false
             if startedAtWidth == width {
                 refusedTogether += 1

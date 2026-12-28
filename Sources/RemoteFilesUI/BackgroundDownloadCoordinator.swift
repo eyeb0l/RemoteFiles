@@ -55,24 +55,15 @@ extension TransferManager: BackgroundTransferQueue {
     var wording: (one: String, doing: String, all: String) { ("transfer", "transferring", "Transfers") }
 }
 
-/// Each request describes one foreground-initiated SSH transfer. iOS owns its
-/// visible progress/cancel UI and may expire it; it never relaunches SSH silently.
+/// Each request describes one foreground-initiated SSH transfer. iOS owns its visible progress and cancel
+/// UI and may expire it; it never relaunches SSH silently.
 ///
-/// iOS shows a continued processing task in its own way for as long as it runs, and for some seconds after.
-/// On an iPad that is a banner across the top of the screen, over a folder's title and buttons, until it is
-/// swiped away. So a transfer that will be over in a moment asks for none: it holds the short time iOS gives
-/// any app to finish what it is doing when it leaves the screen, which shows nothing. A transfer with more
-/// to move, or of unknown size, asks as it starts, while the app is in front: iOS refuses a request made
-/// once the screen has begun to lock, and a transfer left running then would stop. A short transfer that
-/// turns out slow asks once that is plain.
-///
-/// What that costs: any transfer that the app is locked on, or left, before iOS has handed it a task
-/// has only the short time. That is so before its first look, after looks that found it near its end, and
-/// after a look that asked where iOS has not yet answered or has refused: a task that arrives with the app
-/// away is turned down. Nothing can be asked for while the app is away, so if the transfer is slow or stops
-/// moving and the short time runs out, it is interrupted and takes a Retry, where a task asked for as it
-/// started could have carried it. iOS does not say how long the short time is; `backgroundTimeRemaining`
-/// reports it once the app is in the background.
+/// iOS shows a continued processing task for as long as it runs and for some seconds after, on an iPad as a
+/// banner over a folder's title and buttons. So a transfer that will be over in a moment asks for none and
+/// holds the short time iOS gives any app leaving the screen. A larger one, or one of unknown size, asks as
+/// it starts, because iOS refuses a request made once the screen has begun to lock. A short transfer that
+/// turns out slow asks then. One caught by a lock before iOS has handed it a task has only the short time,
+/// and is interrupted when that runs out (docs/TRANSFERS.md).
 @MainActor @Observable
 final class BackgroundDownloadCoordinator {
     private static var coordinators: [ObjectIdentifier: BackgroundDownloadCoordinator] = [:]
@@ -100,9 +91,8 @@ final class BackgroundDownloadCoordinator {
         backgroundTask != nil || (canContinue && inBackground)
     }
 
-    /// A transfer with less than this left holds the short time and asks for no task as it starts. These
-    /// three are choices and not measurements: small enough that an ordinary connection moves it in a few
-    /// seconds, looked at soon enough that few locks come first, and near enough its end to be worth no banner.
+    /// A transfer with less than this left holds the short time and asks for no task as it starts. This and the
+    /// next two are choices, not measurements.
     static let shortBytes: UInt64 = 8 * 1024 * 1024
     /// How near its end a short transfer must be, at the rate it has kept, to go on without a task.
     static let nearlyDone: TimeInterval = 10
@@ -170,9 +160,8 @@ final class BackgroundDownloadCoordinator {
         slowWatch?.cancel(); slowWatch = nil
         if let held = shortTime { shortTime = nil; endShortTime(held) }
     }
-    /// iOS is about to suspend the app with the transfer unfinished and no task to carry it. The app may be
-    /// suspended as soon as the short time is given back, so the list is put right first: the transfer is
-    /// marked interrupted, told to stop, and saved, and only then is the time given back.
+    /// iOS is about to suspend the app with the transfer unfinished and no task to carry it, and may do so as
+    /// soon as the short time is given back: the list is put right and saved first.
     private func shortTimeExpired(for id: UUID) {
         guard transferID == id, shortTime != nil else { return }
         guard backgroundTask == nil else { releaseShortTime(); return }

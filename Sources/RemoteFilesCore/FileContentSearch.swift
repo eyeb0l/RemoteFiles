@@ -114,7 +114,8 @@ public extension RemoteFolderSearch {
         }
     }
 
-    /// Uses server assistance when available, otherwise reads candidate UTF-8 files one at a time.
+    /// Uses server assistance when available, otherwise reads candidate UTF-8 files, several at once where the
+    /// transport allows it.
     /// Rich-document extraction uses bounded SFTP reads. Canonical reads stay within root.
     static func contents(matching query: String, below root: String, profile: ConnectionProfile,
                          service: any RemoteFileService, includeHidden: Bool,

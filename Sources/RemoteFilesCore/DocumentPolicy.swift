@@ -92,7 +92,7 @@ public enum DocumentPolicy {
         return .text(redacted.text, markdown: kind == .markdown, hiddenKeys: redacted.hiddenKeys)
     }
 
-    /// Called only in response to the reader's link-tap action. No relative resource resolution.
+    /// Whether a link is an absolute web address without credentials. No relative resource resolution.
     public static func allowsExternalLink(_ url: URL) -> Bool {
         guard url.baseURL == nil,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),

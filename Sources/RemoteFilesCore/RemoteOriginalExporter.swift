@@ -144,8 +144,8 @@ public actor RemoteOriginalExporter {
         try? FileManager.default.removeItem(at: value.url.deletingLastPathComponent())
     }
 
-    /// Used on leaving a reader, disconnect, and background. A late network completion
-    /// cannot publish a file after cancellation, even if that transport ignores it.
+    /// A late network completion cannot publish a file after cancellation, even if that
+    /// transport ignores it.
     public func cancelAll() {
         if let id = transfer?.id { cancel(id: id, error: CancellationError()) }
         if let id = prepared?.id { release(id) }

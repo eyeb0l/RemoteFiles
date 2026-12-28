@@ -3,8 +3,8 @@ import SwiftUI
 import Textual
 import RemoteFilesCore
 
-/// The sole integration boundary for the Markdown renderer. Source is never editable here: editing is
-/// `DocumentEditorView`'s, which the reader presents over this.
+/// A document's text, rendered or as source, and never editable here: editing is `DocumentEditorView`'s,
+/// which the reader presents over this.
 struct DocumentContentView: View {
     let text: String
     let markdown: Bool

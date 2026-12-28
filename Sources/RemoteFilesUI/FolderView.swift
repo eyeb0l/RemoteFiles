@@ -208,8 +208,6 @@ struct FolderView: View {
     @State private var lastChangeCount = 0
     /// Marking several rows, to move or delete them together.
     @State private var selecting = false
-    /// By their bytes, as a server tells names apart: marking one never marks another that differs from it
-    /// only in how an accent is written.
     @State private var marked = FolderMarks()
     @State private var marksRevision = 0
     @State private var review: SelectionReview?
@@ -491,8 +489,6 @@ struct FolderView: View {
         }
     }
     private struct ReloadWork: Equatable { let foreground: Bool, session: Int, refresh: Int, changes: Int }
-    /// Sends files this app holds copies of to this folder. A name the folder already shows is asked about
-    /// first; one that appears on the server meanwhile is asked about in Transfers, never written over.
     /// Files dragged in from another app are uploaded to the folder whose list they are dropped on.
     private var fileDrop: FileDrop {
         FileDrop(accepts: { listing != nil && model.canTransfer }, targeted: { dropTargeted = $0 }) { providers in
@@ -507,6 +503,8 @@ struct FolderView: View {
         }
     }
 
+    /// Sends files this app holds copies of to this folder. A name the folder already shows is asked about
+    /// first; one that appears on the server meanwhile is asked about in Transfers, never written over.
     private func beginUpload(_ files: [URL], staging: [URL] = []) {
         func discard() {
             for file in files { try? FileManager.default.removeItem(at: file) }
@@ -825,8 +823,6 @@ struct FolderView: View {
         case .review: break
         }
     }
-    /// Starts the deletion and takes its rows off the screen at once. What the server refuses comes back
-    /// when the folder is listed again at the end, with an explanation.
     /// One deletion runs at a time, and a second is turned away before it is confirmed, not after.
     private func askToDelete(_ entries: [RemoteEntry]) {
         guard !entries.isEmpty else { return }
@@ -837,6 +833,8 @@ struct FolderView: View {
         deleteRevision = selecting ? visibleRevision : nil
         deleteRequest = DeleteRequest(entries: entries)
     }
+    /// Starts the deletion and takes its rows off the screen at once. What the server refuses comes back
+    /// when the folder is listed again at the end, with an explanation.
     private func delete(_ entries: [RemoteEntry]) {
         guard let listing, canManage, model.files.deletion == nil, !entries.isEmpty else { return }
         if let deleteRevision {
@@ -876,8 +874,8 @@ struct FolderView: View {
             model.cache(prepared.0, id: profile.id, requestedPath: requestedPath)
         }
     }
-    /// A listing without the rows a deletion still under way is removing, so that a check made meanwhile
-    /// doesn't bring back what is about to go.
+    /// The rows a deletion still under way is removing, left out so that a check made meanwhile doesn't
+    /// bring back what is about to go.
     private var pendingDeletion: Set<RemotePathKey> {
         guard let deletion = model.files.deletion, deletion.connectionID == profile.id else { return [] }
         return deletion.paths
@@ -1328,14 +1326,9 @@ struct FileDropTarget: UIViewRepresentable {
         }
     }
 
-    /// Answers for the list as its drop delegate, in front of the one SwiftUI gave it.
-    ///
-    /// A collection view with a drop delegate has a drop interaction of its own, and SwiftUI's list always
-    /// gives it one, which forbids a drop on a row. A second interaction beside that one lost to it wherever
-    /// there was a row: it took a file dropped on the empty part of a folder and never one dropped on a row,
-    /// which is where a file dropped on a folder with anything in it lands (found on an iPad; the callbacks
-    /// were enter, one update, exit, and no drop). So there is one interaction, the list's, and this answers
-    /// it for files while the folder can take them and hands everything else to SwiftUI's delegate.
+    /// Answers for the list as its drop delegate, in front of the one SwiftUI gave it, which forbids a drop on a
+    /// row. A second drop interaction beside the list's loses to it wherever there is a row, so there is only the
+    /// list's: this answers it for files while the folder can take them and hands the rest to SwiftUI's delegate.
     @MainActor final class Coordinator: NSObject, UICollectionViewDropDelegate {
         var drop: FileDrop?
         weak var marker: Marker?

@@ -279,7 +279,7 @@ public final class DownloadManager {
         sceneStates.removeValue(forKey: id)
     }
 
-    /// Used for explicit disconnect, background expiration and lock. No automatic reconnect.
+    /// Marks every pending download interrupted and waits for the worker to drain. No automatic reconnect.
     public func interrupt(reason: String) async { await interruptNow(reason: reason).value }
 
     /// The part of an interruption that can't wait, done before this returns: every queued or active

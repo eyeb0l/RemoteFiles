@@ -127,16 +127,6 @@ actor OfflineFolderDownload {
     private struct FileJob: Sendable { let index: Int; let entry: RemoteEntry; var exact = false }
     private enum FileOutcome: Sendable { case saved(OfflinePin), tooLarge, needsFullDownload, failed(Error) }
 
-    /// Lists the folder breadth first and saves its files in that order, up to `window` at once. However they
-    /// overlap, the outcome is that of saving one file after another: results are committed strictly in order,
-    /// each against the byte limit it would have had then, and the first failure in that order is the one
-    /// reported, once everything started before it has finished.
-    ///
-    /// A file whose listed size fits one starting read window may run beside others, given its size and a read
-    /// more from a pool no larger than one growing transfer's reads, with a window that doesn't grow. Any other
-    /// file runs alone, as before, with exactly the limit it would have had and the growing window. One that grew
-    /// past what it was given is saved again alone when its turn comes, and everything after it is redone, so
-    /// staging never holds more than the byte limit.
     private nonisolated func reusable(_ entry: RemoteEntry) -> OfflinePin? {
         guard let pin = oldFiles[RemotePathKey(entry.path)], entry.kind == .file, entry.link == nil,
               let date = entry.modifiedAt, pin.remoteModifiedAt == date, entry.size == UInt64(pin.byteCount),
@@ -161,6 +151,13 @@ actor OfflineFolderDownload {
                      downloads: needed.count, bytes: bytes)
     }
 
+    /// Lists the folder breadth first and saves its files in that order, up to `window` at once. The outcome is
+    /// that of saving one file after another: results are committed strictly in order, each against the byte limit
+    /// it would have had then, and the first failure in that order is the one reported.
+    ///
+    /// A file whose listed size fits one starting read window may run beside others, on a share of a pool no larger
+    /// than one growing transfer's reads. Any other file runs alone. One that grew past its share is saved again
+    /// alone when its turn comes, and everything after it is redone, so staging never exceeds the byte limit.
     private func transfer(batch: SnapshotTransferBatch?, window: Int, planning: Bool = false) async throws -> PreparedOfflineFolder {
         // The chosen folder is the boundary, wherever it is. Each listing must report exactly
         // the path requested, so a folder replaced by a symbolic link is rejected, and every
@@ -175,14 +172,11 @@ actor OfflineFolderDownload {
         var finished: [Int: (job: FileJob, limit: Int, outcome: FileOutcome)] = [:]
         // Listings started early, by queue position. Each is taken up only where the walk would have listed that
         // folder, and only if it succeeded. One that failed is listed again, alone, once every file before it has
-        // finished: a failure among those comes first in walk order and is reported without listing anything more,
-        // so the walk's outcome and the error it reports are those of listing one folder at a time. Nothing is
-        // listed ahead that isn't already queued, so the depth and directory limits hold for listings as for the walk.
+        // finished, so the walk's outcome and the error it reports are those of listing one folder at a time. Only
+        // queued folders are listed ahead, so the depth and directory limits hold as for the walk.
         var ahead: [Int: Task<DirectorySnapshot, Error>] = [:], failedAhead = Set<Int>()
-        // They hold nothing of the save, so they're cancelled rather than waited for. They go over a session that
-        // is already open and never open one: after the connection drops, the files in flight fail and that is
-        // reported at once, rather than after an early listing connected again. They also keep off the channel
-        // folders open on. A transport that can't list that way lists one folder at a time, as before.
+        // They hold nothing of the save, so they're cancelled rather than waited for. They never open a session: after
+        // the connection drops, the files' failure is reported at once, not after an early listing connected again.
         defer { ahead.values.forEach { $0.cancel() } }
         let service = (service as? CoalescingFileService)?.base ?? service
         let profile = profile, background = service as? any BackgroundFolderListing
@@ -432,7 +426,6 @@ actor OfflineFolderDownload {
             if verifyOnly { return .needsFullDownload }
             let adapter = SnapshotDownloadService(base: service, root: path, batch: batch, overlapped: overlapped)
             // A directory of its own: an exporter clears abandoned output from its directory when it starts.
-            // A file fails after a minute without bytes, as a managed download does, not after three minutes in all.
             let exporter = RemoteOriginalExporter(service: adapter, directory: directory.appendingPathComponent(".download-" + UUID().uuidString),
                                                   fileLimit: limit, timeoutSeconds: OfflineFileStore.fileIdleSeconds, idleTimeout: true)
             await began(job, exporter: exporter)
