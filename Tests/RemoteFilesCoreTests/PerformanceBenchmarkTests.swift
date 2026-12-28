@@ -102,7 +102,7 @@ final class PerformanceBenchmarkTests: XCTestCase {
             }
             if selected("sortname") {
                 try recorder.time("sortname.\(size)", runs: repeats) {
-                    blackHole(entries.sorted { FolderListing.precedes($0, $1, by: .name) }.count)
+                    blackHole(FolderListing.sortedByName(entries).count)
                 }
             }
             if selected("rows") {
@@ -1189,22 +1189,21 @@ private final class OfflineProgressCounter: @unchecked Sendable {
     func finish() { lock.lock(); done = true; lock.unlock() }
 }
 
-/// Offline transfer policies a benchmark can switch between in one process: `current` as shipped, or a
-/// channel per file (`dedicated`) or one shared channel (`shared`), followed by how many files run at once.
+/// Offline transfer policies a benchmark can switch between in one process: `current` as shipped,
+/// `ahead` followed by how many folders are listed ahead, or `shared` followed by how many files share the channel at once.
 enum OfflineBenchmarkArm {
     static func apply(_ name: String) throws {
         if name == "current" {
-            OfflineFolderDownload.sharesChannel = true; OfflineFolderDownload.concurrentFiles = 16; OfflineFolderDownload.listingsAhead = 4
+            OfflineFolderDownload.concurrentFiles = 16; OfflineFolderDownload.listingsAhead = 4
             return
         }
         // Folders listed ahead of the walk, with files as shipped.
         if name.hasPrefix("ahead"), let count = Int(name.dropFirst(5)), count >= 0 {
-            OfflineFolderDownload.sharesChannel = true; OfflineFolderDownload.concurrentFiles = 16; OfflineFolderDownload.listingsAhead = count
+            OfflineFolderDownload.concurrentFiles = 16; OfflineFolderDownload.listingsAhead = count
             return
         }
-        for (prefix, shares) in [("dedicated", false), ("shared", true)] where name.hasPrefix(prefix) {
-            guard let count = Int(name.dropFirst(prefix.count)), count > 0 else { break }
-            OfflineFolderDownload.sharesChannel = shares; OfflineFolderDownload.concurrentFiles = count
+        if name.hasPrefix("shared"), let count = Int(name.dropFirst(6)), count > 0 {
+            OfflineFolderDownload.concurrentFiles = count
             return
         }
         throw XCTSkip("No offline arm called \(name)")

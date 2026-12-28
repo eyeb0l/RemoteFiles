@@ -30,13 +30,6 @@ import RemoteFilesCore
         return valid(anchor) ? anchor : nil
     }
 
-    static func restore(_ anchor: SavedReadingPosition.Anchor, in view: WKWebView) async throws -> Bool {
-        guard let point = try await target(for: anchor, in: view) else { return false }
-        try Task.checkCancellation()
-        view.scrollView.setContentOffset(point, animated: false)
-        return true
-    }
-
     /// Resolving geometry never scrolls in the web process. A coordinator can
     /// check its generation and user-interaction state after the await before
     /// applying this point, so a stale evaluation cannot move a newer reader.

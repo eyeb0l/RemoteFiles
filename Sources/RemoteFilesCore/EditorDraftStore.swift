@@ -133,10 +133,6 @@ public actor EditorDraftStore {
         for url in files() where url.lastPathComponent.hasPrefix(connectionID.uuidString + "-") { try? FileManager.default.removeItem(at: url) }
     }
 
-    public func removeAll() {
-        for url in files() { try? FileManager.default.removeItem(at: url) }
-    }
-
     public var count: Int { files().count }
 
     private func files() -> [URL] {

@@ -185,8 +185,8 @@ extension View {
     /// Shows `failure` above the content at once, or `progress` floating over it once the work has
     /// taken long enough to be worth mentioning. VoiceOver users hear about progress at once, since
     /// they can't see that nothing has changed yet, and failures are announced.
-    func contentStatus(progress: String?, failure: String?, retry: @escaping () -> Void, delay: Duration = .milliseconds(450)) -> some View {
-        modifier(ContentStatusModifier(progress: progress, failure: failure, retry: retry, delay: delay))
+    func contentStatus(progress: String?, failure: String?, retry: @escaping () -> Void) -> some View {
+        modifier(ContentStatusModifier(progress: progress, failure: failure, retry: retry))
     }
 }
 
@@ -194,7 +194,6 @@ private struct ContentStatusModifier: ViewModifier {
     let progress: String?
     let failure: String?
     let retry: () -> Void
-    let delay: Duration
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shownProgress: String?
     @State private var dismissedFailure: String?
@@ -218,7 +217,7 @@ private struct ContentStatusModifier: ViewModifier {
             .task(id: progress) {
                 guard let progress else { shownProgress = nil; return }
                 if shownProgress == nil, !UIAccessibility.isVoiceOverRunning {
-                    do { try await Task.sleep(for: delay) } catch { return }
+                    do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
                 }
                 shownProgress = progress
             }
@@ -303,7 +302,7 @@ struct LoadingPlaceholder: View {
 struct PDFPageBadge: View {
     let page: Int
     let count: Int
-    var onJump: ((Int) -> Void)? = nil
+    let onJump: (Int) -> Void
     @State private var jumping = false
     @State private var input = ""
 
@@ -319,7 +318,7 @@ struct PDFPageBadge: View {
             .glassEffect(.regular, in: .capsule)
             .accessibilityIdentifier("PDF page indicator")
             .overlay {
-                if count > 1, let onJump {
+                if count > 1 {
                     Button { input = ""; jumping = true } label: {
                         Color.clear.contentShape(Capsule())
                     }
@@ -335,7 +334,7 @@ struct PDFPageBadge: View {
                 }
             }
             .padding(12)
-            .allowsHitTesting(count > 1 && onJump != nil)
+            .allowsHitTesting(count > 1)
     }
 }
 
@@ -356,9 +355,8 @@ struct BarLabel: View {
 /// A square tap target for an icon button, whatever size the icon itself is.
 struct IconTarget: View {
     let symbol: String
-    var size: CGFloat = 44
     var body: some View {
-        Image(systemName: symbol).frame(width: size, height: size).contentShape(Rectangle())
+        Image(systemName: symbol).frame(width: 44, height: 44).contentShape(Rectangle())
     }
 }
 

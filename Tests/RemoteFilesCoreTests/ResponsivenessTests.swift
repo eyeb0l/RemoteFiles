@@ -78,12 +78,7 @@ private struct SourceFixture: View {
         XCTAssertTrue(sameBytes(large, String(decoding: Array(large.utf8), as: UTF8.self)), "Separate storage still compares by content")
     }
 
-    func testPlainFoldersShowOnlyTheirNameButStillSayWhatTheyAre() {
-        let folder = FolderRow(.init(name: "Reports", path: "/p/Reports", kind: .directory))
-        XCTAssertNil(folder.visibleSubtitle)
-        XCTAssertEqual(folder.subtitle, "Folder")
-        let file = FolderRow(.init(name: "a.md", path: "/p/a.md", kind: .file, size: 2_048))
-        XCTAssertEqual(file.visibleSubtitle, file.subtitle)
+    func testFileNamesHaveTheirOwnIcons() {
         XCTAssertEqual(FileSymbol.name(forFilename: "main.swift"), "chevron.left.forwardslash.chevron.right")
         XCTAssertEqual(FileSymbol.name(forFilename: "backup.tar"), "archivebox")
         XCTAssertEqual(FileSymbol.name(forFilename: "notes.txt"), "doc.text")

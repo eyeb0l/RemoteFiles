@@ -168,9 +168,6 @@ public actor HostTrustStore {
         return current
     }
 
-    /// The key trusted for this endpoint now, if any.
-    public func trustedKey(for endpoint: HostEndpoint) -> HostKeyDetails? { keys[endpoint] }
-
     /// The keys trusted now for a connection's server and its jump host, read together, or nil
     /// while either has none.
     public func trustedKeys(for profile: ConnectionProfile) -> ServerHostKeys? {

@@ -1,9 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import RemoteFilesCore
-#if canImport(UIKit)
 import UIKit
-#endif
 
 /// Carries a window's scene phases to its model: going to the background closes what the window holds
 /// open, and becoming active again, once that has finished, opens it again.
@@ -115,10 +113,7 @@ public struct RemoteFilesRootView: View {
             }
             lifecycle.changed(to: phase, model: model)
         }
-        #if canImport(UIKit)
         .background(RootWindowPrivacyInstaller(isVisible: scenePhase != .active))
-        #endif
-        #if canImport(UIKit)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             model?.clearCaches()
             Task {
@@ -128,11 +123,9 @@ public struct RemoteFilesRootView: View {
                 await SourceHighlighting.shared.clear()
             }
         }
-        #endif
     }
 }
 
-#if canImport(UIKit)
 /// SwiftUI overlays live beneath a presented sheet. This zero-sized bridge also
 /// installs the same shield directly on the window, above every presentation,
 /// so connection editors and readers cannot leak through an app-switcher snapshot.
@@ -221,7 +214,6 @@ struct RootWindowPrivacyInstaller: UIViewRepresentable {
         }
     }
 }
-#endif
 
 struct AppNavigation: View {
     @Bindable var model: AppModel

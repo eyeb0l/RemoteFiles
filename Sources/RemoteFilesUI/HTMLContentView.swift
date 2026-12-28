@@ -10,7 +10,6 @@ struct PreviewRequest: Equatable {
 
 struct HTMLContentView: View {
     let text: String
-    let filename: String
     let readingPosition: DocumentReadingPosition
     var openDocumentLink: ((URL) -> Void)? = nil
     @Environment(\.openURL) private var openURL
@@ -32,7 +31,7 @@ struct HTMLContentView: View {
                     Button("Try Again") { retry &+= 1 }
                 }
             } else if let rules {
-                StaticHTMLWebView(text: text, filename: filename, rules: rules, readingPosition: readingPosition, fontScale: fontSize / 17,
+                StaticHTMLWebView(text: text, rules: rules, readingPosition: readingPosition, fontScale: fontSize / 17,
                     onFinish: { needsScripts = $0; loaded = true },
                     onFailure: { error = $0 }, openExternalLink: { openURL($0) }, confirmExternalLink: { linkToConfirm = $0 },
                     openDocumentLink: openDocumentLink)
@@ -71,7 +70,6 @@ struct HTMLContentView: View {
 /// load resources; user-tapped HTTP links open outside this ephemeral renderer.
 struct StaticHTMLWebView: UIViewRepresentable {
     let text: String
-    let filename: String
     let rules: WKContentRuleList
     let readingPosition: DocumentReadingPosition
     var fontScale: Double = 1

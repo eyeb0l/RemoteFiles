@@ -125,7 +125,6 @@ public enum PrivateKeyRedaction {
         let runs: [Range<Int>]
         let visibleBytes: Int
         let isBlank: Bool
-        var longestRun: Int { runs.map(\.count).max() ?? 0 }
 
         init(_ range: Range<Int>, in bytes: [UInt8]) {
             self.range = range

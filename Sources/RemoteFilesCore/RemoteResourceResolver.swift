@@ -85,14 +85,10 @@ public enum RemoteResourceError: LocalizedError, Sendable {
 /// use the same normalized remote address without granting web/file URLs network access.
 public protocol RemoteResourceResolving: Sendable {
     func localFile(for reference: String, in document: RemoteDocumentLocation) async throws -> URL
-    func localFile(for reference: String, in document: RemoteDocumentLocation, progress: @escaping DownloadProgressHandler) async throws -> URL
     func localFileForOpening(for reference: String, in document: RemoteDocumentLocation) async throws -> URL
     func invalidate(_ reference: String, in document: RemoteDocumentLocation) async
 }
 public extension RemoteResourceResolving {
-    func localFile(for reference: String, in document: RemoteDocumentLocation, progress: @escaping DownloadProgressHandler) async throws -> URL {
-        try await localFile(for: reference, in: document)
-    }
     func localFileForOpening(for reference: String, in document: RemoteDocumentLocation) async throws -> URL {
         try await localFile(for: reference, in: document)
     }

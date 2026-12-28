@@ -697,7 +697,6 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             request: .init(directory: folder, name: "copied.bin", conflict: .fail, partialName: UploadRequest.partialName(for: UUID()), limit: 64 * 1024 * 1024),
             source: remote, started: { _, _ in }, progress: { _ in })
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: copied.path)), bytes)
-        XCTAssertEqual(pool.connectionIDs, [source.id, destination.id])
         let sourceMetrics = await pool.host(source).metrics(), destinationMetrics = await pool.host(destination).metrics()
         XCTAssertEqual(sourceMetrics.connections, 1)
         XCTAssertEqual(destinationMetrics.connections, 1)
@@ -742,7 +741,6 @@ final class SFTPUploadIntegrationTests: XCTestCase {
 
         // Closing one connection leaves the other open.
         await pool.closeSession(of: source.id)
-        XCTAssertEqual(pool.connectionIDs, [destination.id])
         let still = try await pool.listDirectoryInBackground(profile: destination, path: folder)
         XCTAssertNotNil(still, "The destination's session is still there to list over")
         let closed = try await pool.listDirectoryInBackground(profile: source, path: fixture.files)

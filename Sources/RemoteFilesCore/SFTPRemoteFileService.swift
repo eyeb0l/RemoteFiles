@@ -114,7 +114,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     // The server limits session channels: a question of room, not of what it can run. The helper
                     // needs two beside browsing. Free what this connection can and try once more; remember the
                     // refusal only when browsing alone left no room, since transfers and closing channels pass.
-                    await fallBackFromHelper(session)
+                    await awaitHelperChannels(session)
                     if !retried {
                         retried = true
                         if earlier > 0 { continue }
@@ -138,10 +138,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// After a refusal, lets the helper's channels close before SFTP search takes over, so that the slots they held
     /// are free for it. Bounded: a peer can hold a close until its process exits. (After other failures, browsing
     /// waits for them itself if the server refuses its channel; see `acquireSFTP`.)
-    private func fallBackFromHelper(_ session: LiveSession) async {
-        await awaitHelperChannels(session)
-    }
-
     private func awaitHelperChannels(_ session: LiveSession) async {
         _ = await session.helperChannels.closed(within: dedicatedCloseGrace)
     }
@@ -303,7 +299,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     nonisolated static func executeSearchCommand(client: SSHClient, command: String, input: Data? = nil, timeout: UInt64,
                                                  maxResponseSize: Int = ServerFolderSearch.outputLimit,
                                                  onOutput: (@Sendable (ByteBuffer) -> Void)? = nil,
-                                                 onChannelCreated: @escaping @Sendable () -> Void = {},
                                                  onChannel: @escaping @Sendable (Channel) -> Void = { _ in }) async throws -> ByteBuffer {
         let control = SocketControl()
         return try await withTaskCancellationHandler {
@@ -312,7 +307,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 try Task.checkCancellation()
                 return try await client.executeBoundedCommand(command, standardInput: input.map { ByteBuffer(bytes: $0) },
                                                               maxResponseSize: maxResponseSize, onOutput: onOutput, onChannelCreated: {
-                    onChannel($0); control.install($0); onChannelCreated()
+                    onChannel($0); control.install($0)
                 })
             }
         } onCancel: { control.close() }
@@ -753,7 +748,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
         }
         let result: (RemoteEntry, Int, WindowSample)
-        if let batch, batch.sharesChannel {
+        if let batch {
             result = try await performOnBatchChannel(session: session, batch: batch, operation: operation)
         } else {
             result = try await performOnDedicatedChannel(session: session, budget: managed ? .idle(managedTransferIdle) : .total(180), operation: operation)
@@ -1349,8 +1344,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             let shared = session.sftp.removeValue(forKey: .walk)
             let opening = session.openingSFTP.removeValue(forKey: .walk)
             draining = Task {
-                if let shared { await self.drain(shared, in: session) }
-                if let opening, let shared = try? await opening.value { await self.drain(shared, in: session) }
+                if let shared { await self.drain(shared) }
+                if let opening, let shared = try? await opening.value { await self.drain(shared) }
             }
             session.walkReclamation = draining
         }
@@ -1360,7 +1355,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     /// Lets a shared channel's current work finish, closes it, and waits until it has closed.
-    private func drain(_ shared: SharedSFTPChannel, in session: LiveSession) async {
+    private func drain(_ shared: SharedSFTPChannel) async {
         shared.retired = true
         if shared.users > 0 { await withCheckedContinuation { shared.idleWaiters.append($0) } }
         await shared.close().value
@@ -1381,9 +1376,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         session.foregroundLoan = loan
         do {
             if session.foregroundUsers > 0 { await withCheckedContinuation { loan.drained = $0 } }
-            if let shared = session.sftp.removeValue(forKey: .foreground) { await drain(shared, in: session) }
+            if let shared = session.sftp.removeValue(forKey: .foreground) { await drain(shared) }
             if let opening = session.openingSFTP.removeValue(forKey: .foreground), let shared = try? await opening.value {
-                await drain(shared, in: session)
+                await drain(shared)
             }
             try Task.checkCancellation()
             guard session.client.isConnected else { throw RemoteFileError.connectionEnded }
@@ -1847,7 +1842,7 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
         }
         let result: (entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool)
         do {
-            if let batch, batch.sharesChannel {
+            if let batch {
                 result = try await performOnBatchChannel(session: session, batch: batch, operation: operation)
             } else {
                 result = try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
@@ -2257,7 +2252,7 @@ extension SFTPRemoteFileService: RemoteFileUploading, RemoteFileStreaming {
             try await Self.streamOpen(path, root: canonicalRoot, offset: offset, version: version, windowFloor: windowFloor,
                                       windowLimit: windowLimit, sftp: sftp, activity: activity, consume: consume)
         }
-        if let batch, batch.sharesChannel { return try await performOnBatchChannel(session: session, batch: batch, operation: operation) }
+        if let batch { return try await performOnBatchChannel(session: session, batch: batch, operation: operation) }
         return try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
     }
 
@@ -2523,8 +2518,6 @@ extension SFTPRemoteFileService: BatchedStreaming {}
 /// nine round trips. Files may overlap on it. One that fails closes only its own handle, so those beside it
 /// finish and the folder reports what a save of one file at a time would have.
 final class SnapshotTransferBatch: @unchecked Sendable {
-    /// Benchmarks only: false gives each file a channel of its own, as before.
-    let sharesChannel: Bool
     // Actor-isolated to SFTPRemoteFileService.
     fileprivate var session: LiveSession?
     fileprivate var openingID = UUID()
@@ -2538,7 +2531,6 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     var settledWindow: Int?
     private let lock = NSLock()
     private var files = 0, bytes = 0, mostFiles = 0, mostBytes = 0
-    init(sharesChannel: Bool = true) { self.sharesChannel = sharesChannel }
     deinit { Self.close(control, opening: opening) }
 
     var peakFiles: Int { lock.lock(); defer { lock.unlock() }; return mostFiles }

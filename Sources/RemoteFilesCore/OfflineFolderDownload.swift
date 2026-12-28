@@ -15,13 +15,9 @@ actor OfflineFolderDownload {
     /// Files saved at once, on a transport that can share one channel between them (`SnapshotBatchDownloading`).
     /// Benchmarks and tests change it; see docs/PERFORMANCE.md for why it is 16.
     nonisolated(unsafe) static var concurrentFiles = 16
-    /// Benchmarks only: false gives each file a channel of its own.
-    nonisolated(unsafe) static var sharesChannel = true
     /// Folders listed ahead of the walk, beyond the one it is taking up. Benchmarks and tests change it; see
     /// docs/PERFORMANCE.md for why it is this.
     nonisolated(unsafe) static var listingsAhead = 4
-    /// How long a file may go without receiving bytes before the save fails. Tests change it.
-    nonisolated(unsafe) static var fileIdleSeconds: TimeInterval = 60
     /// The largest listed size that may overlap other files: one starting read window. Larger files, and files
     /// of unknown size, go alone.
     static let overlappedFileBytes = SFTPRemoteFileService.transferReadWindow * 64 * 1024
@@ -113,7 +109,7 @@ actor OfflineFolderDownload {
         try Task.checkCancellation()
         try OfflineFileStore.protectDirectory(directory)
         let batched = service as? any SnapshotBatchDownloading
-        let batch = batched.map { _ in SnapshotTransferBatch(sharesChannel: Self.sharesChannel) }
+        let batch = batched.map { _ in SnapshotTransferBatch() }
         defer { pendingReport?.cancel(); pendingReport = nil }
         do {
             let result = try await transfer(batch: batch, window: batch == nil ? 1 : max(1, Self.concurrentFiles))
@@ -438,7 +434,7 @@ actor OfflineFolderDownload {
             // A directory of its own: an exporter clears abandoned output from its directory when it starts.
             // A file fails after a minute without bytes, as a managed download does, not after three minutes in all.
             let exporter = RemoteOriginalExporter(service: adapter, directory: directory.appendingPathComponent(".download-" + UUID().uuidString),
-                                                  fileLimit: limit, timeoutSeconds: Self.fileIdleSeconds, idleTimeout: true)
+                                                  fileLimit: limit, timeoutSeconds: OfflineFileStore.fileIdleSeconds, idleTimeout: true)
             await began(job, exporter: exporter)
             let prepared: PreparedOriginalFile
             do {

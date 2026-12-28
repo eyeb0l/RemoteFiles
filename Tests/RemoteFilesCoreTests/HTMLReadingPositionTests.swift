@@ -30,7 +30,7 @@ import RemoteFilesCore
         }
         let position = DocumentReadingPosition()
         try await refresh({ count in
-            HTMLContentView(text: String(repeating: "<p>Updated</p>", count: count), filename: "page.html", readingPosition: position)
+            HTMLContentView(text: String(repeating: "<p>Updated</p>", count: count), readingPosition: position)
         }, counting: "p")
         try await refresh({ count in
             let shapes = String(repeating: "<rect width='10' height='10'/>", count: count)
@@ -58,7 +58,7 @@ import RemoteFilesCore
             let width = try await self.number("window.innerWidth", in: fixture.view)
             return abs(width - 240) < 2 && fixture.view.scrollView.contentSize.height > originalHeight * 1.4
         }
-        let restored = try await HTMLReadingAnchor.restore(anchor, in: fixture.view)
+        let restored = try await restore(anchor, in: fixture.view)
         XCTAssertTrue(restored)
         try await waitUntil {
             abs(try await self.characterY(anchor.character, in: fixture.view) - anchor.viewportY) < 3
@@ -80,7 +80,7 @@ import RemoteFilesCore
         try await waitUntil {
             try await self.number("window.visualViewport.width", in: fixture.view) < 300
         }
-        let restored = try await HTMLReadingAnchor.restore(anchor, in: fixture.view)
+        let restored = try await restore(anchor, in: fixture.view)
         XCTAssertTrue(restored)
         try await waitUntil {
             abs(try await self.characterY(anchor.character, in: fixture.view) - anchor.viewportY) < 3
@@ -104,7 +104,7 @@ import RemoteFilesCore
             StaticHTMLWebView.applyTextScale(to, in: fixture.view)
             try await waitUntil { to > from ? scroll.contentSize.height > height * 1.5 : scroll.contentSize.height < height / 1.5 }
             XCTAssertLessThanOrEqual(scroll.contentSize.width, fixture.view.bounds.width + 1, "Text size must reflow, not widen")
-            let restored = try await HTMLReadingAnchor.restore(anchor, in: fixture.view)
+            let restored = try await restore(anchor, in: fixture.view)
             XCTAssertTrue(restored)
             try await waitUntil {
                 abs(try await self.characterY(anchor.character, in: fixture.view) - anchor.viewportY) < 3
@@ -153,7 +153,7 @@ import RemoteFilesCore
 
         _ = try await evaluate("document.getElementById('picture').style.height='4500px'", in: fixture.view)
         try await waitUntil { fixture.view.scrollView.contentSize.height > 4400 }
-        let restored = try await HTMLReadingAnchor.restore(anchor, in: fixture.view)
+        let restored = try await restore(anchor, in: fixture.view)
         XCTAssertTrue(restored)
         try await waitUntil {
             let point = try await self.number("""
@@ -172,7 +172,7 @@ import RemoteFilesCore
         fixture.view.scrollView.setContentOffset(CGPoint(x: 0, y: 700), animated: false)
         try await waitUntil { abs(try await self.number("window.scrollY", in: fixture.view) - 700) < 2 }
         let invalid = SavedReadingPosition.Anchor(kind: "html-text", ordinal: 19_999, character: 20)
-        let restored = try await HTMLReadingAnchor.restore(invalid, in: fixture.view)
+        let restored = try await restore(invalid, in: fixture.view)
         XCTAssertFalse(restored)
         XCTAssertEqual(fixture.view.scrollView.contentOffset.y, 700, accuracy: 2)
     }
@@ -187,7 +187,7 @@ import RemoteFilesCore
         let anchor = try XCTUnwrap(captured)
         XCTAssertEqual(anchor.kind, "html-text")
         _ = try await evaluate("document.getElementById('passage').style.visibility='hidden'", in: fixture.view)
-        let restored = try await HTMLReadingAnchor.restore(anchor, in: fixture.view)
+        let restored = try await restore(anchor, in: fixture.view)
         XCTAssertFalse(restored)
         XCTAssertEqual(fixture.view.scrollView.contentOffset.y, 700, accuracy: 2)
     }
@@ -639,10 +639,17 @@ import RemoteFilesCore
         }
     }
 
+    /// Scrolls to where the reader would take `anchor`, or returns false where it has nowhere to go.
+    private func restore(_ anchor: SavedReadingPosition.Anchor, in view: WKWebView) async throws -> Bool {
+        guard let point = try await HTMLReadingAnchor.target(for: anchor, in: view) else { return false }
+        view.scrollView.setContentOffset(point, animated: false)
+        return true
+    }
+
     /// Mount the production representable so preparation must reach updateUIView itself.
     private func hostReader(_ position: DocumentReadingPosition, text: String) async throws -> Fixture {
         let rules = try await SVGResourceBlocker.rules()
-        let controller = UIHostingController(rootView: StaticHTMLWebView(text: text, filename: "report.html",
+        let controller = UIHostingController(rootView: StaticHTMLWebView(text: text,
             rules: rules, readingPosition: position, onFinish: { XCTAssertFalse($0) },
             onFailure: { XCTFail($0) }, openExternalLink: { _ in XCTFail("Unexpected external link") })
             .frame(width: 360, height: 400))

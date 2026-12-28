@@ -215,7 +215,6 @@ public struct RemoteFilesCommands: Commands {
     }
     var offlineFilesShows: Bool { activeOfflineSession != nil }
     var offlineReader: ReaderCommandActions? { activeOfflineSession?.readers.values.first }
-    var offlineCloseFind: (() -> Void)? { offlineReader?.closeFind }
 
     func setOfflineBack(_ action: (() -> Void)?, in scope: UUID) {
         objectWillChange.send()

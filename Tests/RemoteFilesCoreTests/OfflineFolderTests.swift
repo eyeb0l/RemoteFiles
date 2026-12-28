@@ -178,7 +178,7 @@ final class OfflineFolderTests: XCTestCase {
             return try await store.estimateUpdate(profile: self.profile, folder: folder, service: service)
         }
         try await waitUntil { await service.waiting() }
-        await store.cancelAll()
+        estimate.cancel()
         await fulfillment(of: [returned], timeout: 3)
         await service.release()
         do { _ = try await estimate.value; XCTFail("Cancelled estimate must not publish") }
@@ -190,19 +190,19 @@ final class OfflineFolderTests: XCTestCase {
         XCTAssertEqual(saved.files, before)
     }
 
-    func testStoreCancellationAndRemovalReturnWhileListingIgnoresCancellation() async throws {
+    func testCancellingASaveAndRemovingItsFolderReturnWhileListingIgnoresCancellation() async throws {
         for removing in [false, true] {
             let (_, store, service) = try setup()
             let folder = try await store.pinFolder(profile: profile, path: path, service: service)
             await service.configure(holdListing: true)
-            let returned = expectation(description: "Store cancellation returns before the listing finishes")
+            let returned = expectation(description: "The save returns before the listing finishes")
             let saving = Task {
                 defer { returned.fulfill() }
                 return try await store.pinFolder(profile: self.profile, path: self.path, service: service)
             }
             try await waitUntil { await service.waiting() }
             if removing { try await store.removeFolder(folder.id) }
-            else { await store.cancelAll() }
+            else { saving.cancel() }
             await fulfillment(of: [returned], timeout: 3)
             let saved = await store.librarySnapshot()
             XCTAssertEqual(saved.folders.map(\.id), removing ? [] : [folder.id])
