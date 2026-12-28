@@ -104,7 +104,12 @@ xcodebuild test -project RemoteFiles.xcodeproj -scheme RemoteFilesAccessibility 
 
 ## UI journeys on an iPad
 
-CI runs the demo UI journeys on an iPhone simulator only. Thirteen of them are iPhone-only and fail
+CI runs the demo UI journeys on an iPhone simulator only. Four need an iPad's workspace, so an iPhone skips them:
+run them on an iPad simulator after changing the workspace, the resizing of a window or full screen
+(`testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad`, `testFullScreenGivesTheReaderTheWholeWorkspace`,
+`testLastFolderRowCanOpenAfterOpeningAReader`, `testTheEditorKeepsWhatWasTypedWhileTheWindowIsResized`).
+
+Thirteen others are iPhone-only and fail
 on an iPad. Six are written for the iPhone's stack: they tap Back or wait for a pushed screen's title
 (`testBrowseReadRefreshAndReturn`,
 `testDisconnectFromNestedFolderClearsStackAndReconnectsFromHome`,
@@ -117,8 +122,7 @@ layout, such as a sheet's Close button or a folder row clear of the bars
 `testOriginalExportSystemPickerCancellationKeepsReaderUsable`,
 `testSavedPDFAndOCRIndexPersistsRecognizedContents`, and the two `testSavedSearchIndex…` journeys).
 Their reasons come from the step each fails at, not from investigating them one by one, so check
-that step by hand before treating an iPad failure in one of them as an app bug. The workspace
-journey, `testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad`, covers the iPad layout itself.
+that step by hand before treating an iPad failure in one of them as an app bug.
 
 CI runs VoiceOver on an iPhone too. On an iPad simulator the two landing checks,
 `testFolderRowReaderLanding` and `testImageFileRowReaderLanding`, passed, but on 18 November 2026 at

@@ -29,6 +29,10 @@ SIMULATOR_ALLOWED_SKIPS = {
     "IdentityTests/testSimulatedFaceIDReadsTheStoredKey": "Requires a host-sent Face ID match.",
     "IdentityTests/testCancellingFaceIDDismissesThePromptWithoutReading": "Requires an enrolled Face ID fixture.",
     "IdentityTests/testSimulatedEnrolmentChangeInvalidatesTheStoredKey": "Requires changing enrolment on a physical device.",
+    "FileManagementUITests/testFullScreenGivesTheReaderTheWholeWorkspace": "Requires an iPad's workspace.",
+    "FileManagementUITests/testTheEditorKeepsWhatWasTypedWhileTheWindowIsResized": "Requires an iPad's workspace.",
+    "RemoteFilesUITests/testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad": "Requires an iPad's workspace.",
+    "RemoteFilesUITests/testLastFolderRowCanOpenAfterOpeningAReader": "Requires an iPad's workspace.",
 }
 # Each simulator lane's inventoried sources, scheme and XCTest selection, in execution order. Each
 # builds first, and may boot its disposable device between the build and the tests.

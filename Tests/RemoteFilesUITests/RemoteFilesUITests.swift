@@ -12,7 +12,41 @@ extension XCUIElement {
     }
 }
 
+extension XCTestCase {
+    /// Keeps a screenshot from a passing run too, for a picture in `docs` or evidence from a real server.
+    /// XCTest records a failing run by itself.
+    @MainActor func attachScreenshot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    /// Turns an iPad to landscape for one test, where the app shows the workspace: the library, the folder
+    /// and the reader side by side. CI's iPhone skips these tests by name (scripts/test-acceptance.py).
+    @MainActor func requireLandscapeIPad() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Requires an iPad's workspace.")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        addTeardownBlock { @MainActor in XCUIDevice.shared.orientation = .portrait }
+    }
+}
+
 extension XCUIApplication {
+    /// Chooses `action` from the menu a long press on a folder's `row` opens. A slow runner can take the
+    /// press for a tap, which opens the row instead, so then this goes back and presses again.
+    func choose(_ action: String, fromMenuOf row: XCUIElement) {
+        XCTAssertTrue(row.waitForExistence(timeout: 10), debugDescription)
+        let item = buttons[action]
+        row.press(forDuration: 1.2)
+        if !item.waitForExistence(timeout: 10), !row.isHittable {
+            print("UI LONG PRESS opened \(row) instead of its menu")
+            navigationBars.buttons.firstMatch.tap()
+            XCTAssertTrue(row.waitForExistence(timeout: 10), debugDescription)
+            row.press(forDuration: 1.2)
+        }
+        XCTAssertTrue(item.waitForExistence(timeout: 10), debugDescription); item.tap()
+    }
+
     /// The app under test, without Xcode's console mirroring of unified logs.
     ///
     /// XCTest answers each accessibility query on the app's main thread and logs every
@@ -169,7 +203,6 @@ final class RemoteFilesUITests: XCTestCase {
             XCTAssertTrue(popup.cells["Save to Files"].waitForExistence(timeout: 30), app.debugDescription)
             let dismiss = app.otherElements["PopoverDismissRegion"].firstMatch
             XCTAssertTrue(dismiss.exists)
-            attachScreenshot("Offline original native share sheet")
             dismiss.tap()
             XCTAssertTrue(popup.waitForNonExistence(timeout: 5))
             XCTAssertTrue(app.scrollViews["Rendered Markdown document"].firstMatch.waitForExistence(timeout: 15))
@@ -250,7 +283,6 @@ final class RemoteFilesUITests: XCTestCase {
         expectFindStatus("1 of 10", in: app)
         app.typeKey("g", modifierFlags: .command); expectFindStatus("2 of 10", in: app)
         app.typeKey("g", modifierFlags: [.command, .shift]); expectFindStatus("1 of 10", in: app)
-        attachScreenshot("Find in an offline copy driven from the keyboard")
         app.buttons["Done"].tap()
         XCTAssertTrue(query.waitForNonExistence(timeout: 20))
         // Closing Find publishes the reader's commands again, so ⌘F reopens it.
@@ -413,78 +445,47 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(app.sliders["Playback position"].waitForExistence(timeout: 20), app.debugDescription)
         app.buttons["Play"].tap()
         XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5)); app.buttons["Pause"].tap()
-        attachScreenshot("Offline local audio playback")
         app.navigationBars.buttons["Offline Files"].tap()
         XCTAssertTrue(file.waitForExistence(timeout: 5)); file.press(forDuration: 1)
         app.buttons["Remove Offline Copy"].tap()
     }
 
     func testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad() throws {
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        if isPad { XCUIDevice.shared.orientation = .landscapeLeft }
-        defer { if isPad { XCUIDevice.shared.orientation = .portrait } }
+        try requireLandscapeIPad()
         let app = XCUIApplication.underTest(); app.launchArguments = ["--demo"]; app.launch()
         let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         // With no folder chosen the library opens itself, even where it has to overlay.
         waitUntilHittable(projects); projects.tap()
         XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 10))
-        // Layout follows size classes, so an unfolded iPhone Duo shows the workspace too.
-        let usesWorkspace = app.staticTexts["Choose a file"].waitForExistence(timeout: 2)
-        if isPad { XCTAssertTrue(usesWorkspace, "A landscape iPad shows the split workspace") }
+        XCTAssertTrue(app.staticTexts["Choose a file"].waitForExistence(timeout: 2), "A landscape iPad shows the split workspace")
         let report = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Latest report")).firstMatch
-        // An iPad window tiles all three columns; an unfolded iPhone Duo overlays the library,
-        // which closes once it has opened the folder.
-        if usesWorkspace && isPad { XCTAssertTrue(projects.isHittable, "A tiled library stays open") }
-        if usesWorkspace && !isPad {
-            let closed = expectation(for: NSPredicate(format: "hittable == false"), evaluatedWith: projects)
-            closed.expectationDescription = "An overlaid library closes once it opens a folder"
-            wait(for: [closed], timeout: 10)
-        }
+        XCTAssertTrue(projects.isHittable, "A tiled library stays open")
         // Centre the row before opening it so the hit test below checks whether the
         // folder column is still visible alongside the reader.
-        revealFolderRow(report, in: app, keepingNearCentre: usesWorkspace && isPad).tap()
+        revealFolderRow(report, in: app, keepingNearCentre: true).tap()
         let reader = app.scrollViews["Rendered Markdown document"]
         XCTAssertTrue(reader.waitForExistence(timeout: 15))
-        if usesWorkspace {
-            waitUntilHittable(reader, "An overlaid folder closes once it opens a file")
-            if isPad {
-                XCTAssertTrue(projects.isHittable, "Library remains available alongside the reader")
-                XCTAssertLessThan(projects.frame.midX, report.frame.midX)
-            }
-            // A portrait iPhone Duo overlays the folder too; elsewhere it stays beside the reader.
-            if isPad { XCTAssertTrue(report.isHittable, "Opening a preview keeps its folder visible") }
-            if report.isHittable { XCTAssertLessThan(report.frame.midX, reader.frame.midX) }
-            attachScreenshot("Workspace library folder and reader")
-            let reports = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Reports, Folder")).firstMatch
-            revealWorkspaceColumn(containing: app.navigationBars["Projects"], in: app)
-            revealFolderRow(reports, in: app, searchingDown: false).tap()
-            XCTAssertTrue(app.navigationBars["Reports"].waitForExistence(timeout: 10))
-            XCTAssertTrue(app.staticTexts["Choose a file"].waitForExistence(timeout: 5), "Changing folders clears the old preview")
-            app.buttons["Previous Folder"].tap()
-            XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 5))
-            revealWorkspaceColumn(containing: projects, in: app); projects.tap()
-            XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 5))
-        } else {
-            app.navigationBars.buttons["Projects"].tap()
-            XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 5))
-        }
+        waitUntilHittable(reader)
+        XCTAssertTrue(projects.isHittable, "Library remains available alongside the reader")
+        XCTAssertLessThan(projects.frame.midX, report.frame.midX)
+        XCTAssertTrue(report.isHittable, "Opening a preview keeps its folder visible")
+        XCTAssertLessThan(report.frame.midX, reader.frame.midX)
+        attachScreenshot("Workspace library folder and reader")
+        let reports = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Reports, Folder")).firstMatch
+        revealFolderRow(reports, in: app, searchingDown: false).tap()
+        XCTAssertTrue(app.navigationBars["Reports"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Choose a file"].waitForExistence(timeout: 5), "Changing folders clears the old preview")
+        app.buttons["Previous Folder"].tap()
+        XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 5))
+        projects.tap()
+        XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 5))
     }
 
-    func testLastFolderRowCanOpenAfterOpeningAReader() {
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        if isPad { XCUIDevice.shared.orientation = .landscapeLeft }
-        defer { if isPad { XCUIDevice.shared.orientation = .portrait } }
+    func testLastFolderRowCanOpenAfterOpeningAReader() throws {
+        try requireLandscapeIPad()
         let app = launchDemoReader(filename: "Navigation guide.md")
         XCTAssertTrue(app.buttons["Find in Document"].waitForExistence(timeout: 10))
-        // The workspace reader stays in the hierarchy even when the folder is closed on Duo.
-        let usesWorkspace = app.otherElements["workspace-reader"].firstMatch.exists
-        if isPad { XCTAssertTrue(usesWorkspace, "A landscape iPad shows the split workspace") }
-        if usesWorkspace {
-            revealWorkspaceColumn(containing: app.navigationBars["Projects"], in: app)
-        } else {
-            app.navigationBars.buttons["Projects"].tap()
-        }
-        let folder = usesWorkspace ? app.otherElements["workspace-folder"].collectionViews.firstMatch : app.collectionViews.firstMatch
+        let folder = app.otherElements["workspace-folder"].collectionViews.firstMatch
         XCTAssertTrue(folder.waitForExistence(timeout: 5))
         let lastFile = folder.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Weekly review.md,")).firstMatch
         folder.swipeUp(velocity: .fast)
@@ -507,7 +508,6 @@ final class RemoteFilesUITests: XCTestCase {
         expectFindStatus("1 of 1", in: app)
         app.buttons["Next result"].tap() // Dismiss keyboard and reveal the active match.
         XCTAssertTrue(app.staticTexts["Reading marker 20"].isHittable, app.debugDescription)
-        attachScreenshot("Find matching rendered heading")
         app.buttons["Done"].tap()
     }
 
@@ -523,7 +523,6 @@ final class RemoteFilesUITests: XCTestCase {
         link.tap()
         XCTAssertTrue(app.navigationBars["Heading notes.md"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Details"].waitForExistence(timeout: 10) && app.staticTexts["Details"].isHittable, app.debugDescription)
-        attachScreenshot("Linked document heading navigation")
     }
 
     func testHardwareKeyboardShortcutsDriveFoldersReaderAndLibrary() throws {
@@ -575,7 +574,6 @@ final class RemoteFilesUITests: XCTestCase {
         app.typeKey("g", modifierFlags: .command); expectFindStatus("2 of 10", in: app)
         app.typeKey("g", modifierFlags: [.command, .shift]); expectFindStatus("1 of 10", in: app)
         query.typeText("\n"); expectFindStatus("2 of 10", in: app)
-        attachScreenshot("Find driven from the keyboard")
         // ⌘F returns focus to an open Find field.
         app.typeKey("f", modifierFlags: .command)
         wait(for: [expectation(for: NSPredicate(format: "hasKeyboardFocus == true"), evaluatedWith: query)], timeout: 20)
@@ -677,7 +675,6 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(finished.waitForExistence(timeout: 60), "The subfolder search finishes")
         leaveSearchField()
         select(nested, pressing: .downArrow, 0)
-        attachScreenshot("Subfolder search result selected with the arrow keys")
     }
 
     func testWrapLinesToggleAndPreferenceSurviveReopeningSource() throws {
@@ -700,7 +697,6 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(source.waitForExistence(timeout: 5))
         let original = source.value as? String
         XCTAssertNotNil(original)
-        attachScreenshot("Source after toggling line wrapping")
         app.buttons["Document actions"].tap()
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         let changed = toggle.isSelected
@@ -724,14 +720,12 @@ final class RemoteFilesUITests: XCTestCase {
         let rendering: TimeInterval = 35
         XCTAssertTrue(app.webViews.staticTexts["HTML preview"].waitForExistence(timeout: rendering), app.debugDescription)
         XCTAssertTrue(app.webViews.staticTexts["Sample table"].exists, app.debugDescription)
-        attachScreenshot("HTML rendered page")
         app.buttons["Source"].tap()
         let source = app.textViews["Bounded source text"]
         XCTAssertTrue(source.waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertTrue((source.value as? String ?? "").hasPrefix("<!doctype html>"))
         XCTAssertTrue((source.value as? String ?? "").contains("café 東京 🌍"))
         XCTAssertTrue((source.value as? String ?? "").hasSuffix("</body></html>"))
-        attachScreenshot("HTML original highlighted source")
         app.buttons["Rendered"].tap()
         XCTAssertTrue(app.webViews.staticTexts["HTML preview"].waitForExistence(timeout: rendering), app.debugDescription)
         app.buttons["Document actions"].tap(); app.buttons["Refresh"].tap()
@@ -748,7 +742,6 @@ final class RemoteFilesUITests: XCTestCase {
             let play = app.buttons["Play"]
             XCTAssertTrue(play.waitForExistence(timeout: 20), app.debugDescription)
             XCTAssertTrue(play.isHittable, app.debugDescription)
-            attachScreenshot(filename + " native controls")
             play.tap()
             XCTAssertTrue(app.buttons["Pause"].waitForExistence(timeout: 5), app.debugDescription)
             app.buttons["Pause"].tap()
@@ -760,7 +753,6 @@ final class RemoteFilesUITests: XCTestCase {
                 let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "Done"])).firstMatch
                 XCTAssertTrue(close.waitForExistence(timeout: 10), app.debugDescription)
                 XCTAssertFalse(app.sliders["Playback position"].exists, "Fullscreen must use native iOS transport controls")
-                attachScreenshot("Native iOS fullscreen player")
                 close.tap()
                 XCTAssertTrue(app.buttons["Full Screen"].waitForExistence(timeout: 10), app.debugDescription)
                 app.buttons["Full Screen"].tap()
@@ -781,7 +773,6 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(source.waitForExistence(timeout: 15))
         XCTAssertTrue((source.value as? String)?.hasPrefix("{\n  \"version\": 1,") == true)
         XCTAssertTrue((source.value as? String)?.hasSuffix("\"ready\": true\n}\n") == true)
-        attachScreenshot("Long JSON bounded source")
         app.navigationBars.buttons["Projects"].tap()
         let svg = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Icon.svg,")).firstMatch
         XCTAssertTrue(app.navigationBars["Projects"].waitForExistence(timeout: 10))
@@ -814,7 +805,6 @@ final class RemoteFilesUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.25)
             purple = try purplePixels()
         }
-        attachScreenshot("SVG rendered image")
         XCTAssertGreaterThan(purple, 5_000, "Wait for visible SVG pixels, not just a WebKit accessibility element")
         let canvas = app.buttons["svg-canvas-toggle"]
         XCTAssertTrue(canvas.waitForExistence(timeout: 5))
@@ -822,14 +812,12 @@ final class RemoteFilesUITests: XCTestCase {
         canvas.tap()
         XCTAssertEqual(canvas.label, "Switch to light canvas")
         XCTAssertTrue(image.isHittable)
-        attachScreenshot("SVG on dark canvas")
         canvas.tap()
         XCTAssertEqual(canvas.label, "Switch to dark canvas")
         app.buttons["Source"].tap()
         let xml = app.textViews["Bounded source text"]
         XCTAssertTrue(xml.waitForExistence(timeout: 10))
         XCTAssertTrue((xml.value as? String ?? "").hasPrefix("<svg xmlns="))
-        attachScreenshot("SVG original source")
         app.buttons["Find in Source"].tap()
         let query = app.textFields["reader-find-query"]
         XCTAssertTrue(query.waitForExistence(timeout: 5))
@@ -883,9 +871,7 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Reports"].waitForExistence(timeout: 10))
         let file = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Linked notes.md")).firstMatch
         func copyToEmptyFolder() {
-            XCTAssertTrue(file.waitForExistence(timeout: 10)); file.press(forDuration: 1.2)
-            let copy = app.buttons["Copy to Server…"]
-            XCTAssertTrue(copy.waitForExistence(timeout: 10), app.debugDescription); copy.tap()
+            app.choose("Copy to Server…", fromMenuOf: file)
             let server = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Studio Server · Demo, demo.invalid")).firstMatch
             XCTAssertTrue(server.waitForExistence(timeout: 10), app.debugDescription); server.tap()
             let empty = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Empty,")).firstMatch
@@ -951,7 +937,7 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(summary.waitForExistence(timeout: 10), "Projects, its five folders and Reports/2026; the link to Reports is not followed")
         XCTAssertTrue(summary.isHittable, "The summary stays visible above the keyboard")
         search.typeText("\n")
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Subfolder search results"; capture.lifetime = .keepAlways; add(capture)
+        attachScreenshot("Subfolder search results")
 
         // Tap the title itself: the combined accessibility row's center falls between its
         // two text lines on the physical iPhone and does not activate the link.
@@ -1353,7 +1339,6 @@ final class RemoteFilesUITests: XCTestCase {
             }
         }
         checkSavedMatches()
-        attachScreenshot("Saved PDF and OCR search results")
         revealFolderRow(result("Text sample.pdf"), in: app).tap()
         let indicator = app.staticTexts["PDF page indicator"]
         XCTAssertTrue(indicator.waitForExistence(timeout: 15), "A saved PDF result opens its current remote preview")
@@ -1399,7 +1384,6 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(highlighted.waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertTrue((highlighted.value as? String ?? "").hasPrefix("# A little closer to home"))
         app.swipeUp()
-        attachScreenshot("Syntax highlighted Markdown source")
         let originalSource = highlighted.value as? String
         XCUIDevice.shared.press(.home)
         waitForBackground(app)
@@ -1481,7 +1465,6 @@ final class RemoteFilesUITests: XCTestCase {
         revealFolderRow(report, in: app).tap()
         let rendered = app.scrollViews["Rendered Markdown document"]
         XCTAssertTrue(rendered.waitForExistence(timeout: 15))
-        attachScreenshot("Physical reader")
 
         app.buttons["Source"].tap()
         XCTAssertTrue(app.textViews["Bounded source text"].waitForExistence(timeout: 5))
@@ -1492,7 +1475,6 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(rendered.waitForExistence(timeout: 10))
         app.navigationBars.buttons["Projects"].tap()
         XCTAssertTrue(report.waitForExistence(timeout: 5))
-        attachScreenshot("Physical folder after back")
         app.homeButton.tap()
         XCTAssertTrue(projects.waitForExistence(timeout: 5))
     }
@@ -1504,7 +1486,6 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(add.waitForExistence(timeout: 15))
         XCTAssertTrue(add.isHittable)
         XCTAssertLessThan(add.frame.height, 150, "The setup action must not expand into an unreadable vertical capsule.")
-        attachScreenshot("Physical normal Home")
         add.tap()
         XCTAssertTrue(app.textFields["Hostname or IP address"].waitForExistence(timeout: 5))
         app.expandAdvancedConnectionOptions()
@@ -1603,7 +1584,6 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertEqual(digest.count, 43, "Unpadded base64 SHA-256 digest: \(digest)")
         let publicKey = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "ssh-ed25519 AAAA")).firstMatch
         XCTAssertTrue(publicKey.exists, app.debugDescription)
-        attachScreenshot("Key details")
 
         let delete = app.buttons["Delete Identity"]
         for _ in 0..<5 where !delete.isHittable { app.swipeUp() }
@@ -1639,7 +1619,6 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertEqual(marker.frame.minY, markerY, accuracy: 4)
         XCTAssertFalse(app.staticTexts["Updating…"].exists,
                        "Returning to an unchanged reader should not refetch it")
-        attachScreenshot("Relative document native Back position")
 
         // The nested document may reach its parent within the connection's starting folder.
         restored.tap()
@@ -1671,7 +1650,6 @@ final class RemoteFilesUITests: XCTestCase {
             XCTAssertTrue(documentLink(label, in: scroll).isHittable,
                           "Dismissing the error should retain the current document and reading position")
         }
-        attachScreenshot("Relative document errors retain reader")
     }
 
     func testOriginalExportSystemPickerCancellationKeepsReaderUsable() throws {
@@ -1682,7 +1660,6 @@ final class RemoteFilesUITests: XCTestCase {
             export.tap()
             XCTAssertTrue(app.buttons["Save"].waitForExistence(timeout: 45),
                           "The original should prepare and open the system Save to Files picker.\n" + app.debugDescription)
-            attachScreenshot("Original file native Save to Files picker")
             cancelOriginalExport(in: app)
             XCTAssertTrue(app.navigationBars["Example.swift"].waitForExistence(timeout: 5))
             XCTAssertTrue(app.textViews["Bounded source text"].exists)
@@ -1880,12 +1857,6 @@ final class RemoteFilesUITests: XCTestCase {
         }
         waitUntilHittable(element)
     }
-    private func attachScreenshot(_ name: String) {
-        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
 }
 
 /// Renaming, moving, deleting and editing in Demo, whose sample server keeps changes for one run of the app.
@@ -1900,18 +1871,14 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(row("Example.swift", in: app).waitForExistence(timeout: 15), app.debugDescription)
         return app
     }
-    /// On an iPad, a landscape window as wide as the screen, so that it shows the workspace. The
-    /// simulator keeps a window's size between launches, so the window is widened at the start and
-    /// again at the end, before the device turns back to portrait.
-    private func launchInAWideWindow() -> XCUIApplication {
-        guard UIDevice.current.userInterfaceIdiom == .pad else { return launch() }
-        XCUIDevice.shared.orientation = .landscapeLeft
+    /// A landscape iPad window as wide as the screen, so that it shows the workspace. The simulator keeps
+    /// a window's size between launches, so the window is widened at the start and again at the end,
+    /// before the device turns back to portrait.
+    private func launchInAWideWindow() throws -> XCUIApplication {
+        try requireLandscapeIPad()
         let app = launch()
         resizeWindow(of: app, toWidthFraction: 1)
-        addTeardownBlock { @MainActor in
-            self.resizeWindow(of: app, toWidthFraction: 1)
-            XCUIDevice.shared.orientation = .portrait
-        }
+        addTeardownBlock { @MainActor in self.resizeWindow(of: app, toWidthFraction: 1) }
         return app
     }
     /// Full Screen is a button at the leading end of a regular-width reader bar, and in Document
@@ -1975,11 +1942,7 @@ final class FileManagementUITests: XCTestCase {
     }
     /// A row's menu, opened where the row is on screen. Rows used here are in the folder's first screenful.
     private func choose(_ action: String, for name: String, in app: XCUIApplication) {
-        let target = row(name, in: app)
-        XCTAssertTrue(target.waitForExistence(timeout: 10), app.debugDescription)
-        target.press(forDuration: 1.0)
-        let item = app.buttons[action]
-        XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription); item.tap()
+        app.choose(action, fromMenuOf: row(name, in: app))
     }
 
     func testEditorOptionsSaveACopyAndKeepTheOriginalOpen() throws {
@@ -2158,14 +2121,17 @@ final class FileManagementUITests: XCTestCase {
         row("Example.swift", in: app).tap()
         let edit = app.buttons["reader-edit"]
         XCTAssertTrue(edit.waitForExistence(timeout: 15), app.debugDescription)
+        // Where the reader is pushed over its folder, full screen hides the way back too.
+        let isPushed = !app.otherElements["workspace-reader"].firstMatch.exists
         enterReaderFullScreen(in: app, checkingPlacement: true)
         let exit = app.buttons["reader-exit-full-screen"]
         XCTAssertTrue(exit.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(edit.waitForNonExistence(timeout: 5), "the navigation bar goes: " + app.debugDescription)
         XCTAssertFalse(app.buttons["Document actions"].exists)
         XCTAssertFalse(app.buttons["Find in Document"].exists, "and so does the bottom bar")
+        if isPushed { XCTAssertFalse(app.navigationBars.buttons["Projects"].exists, "no way back shows in full screen: " + app.debugDescription) }
         XCTAssertTrue(app.textViews["Bounded source text"].firstMatch.exists, app.debugDescription)
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Full-screen reader"; capture.lifetime = .keepAlways; add(capture)
+        attachScreenshot("Full-screen reader")
 
         // Edit from full screen opens the editor full screen too, with Save beside Exit.
         app.buttons["full-screen-edit"].tap()
@@ -2177,7 +2143,7 @@ final class FileManagementUITests: XCTestCase {
         text.tap()
         text.typeText("// full screen ")
         XCTAssertTrue(save.isEnabled)
-        let editing = XCTAttachment(screenshot: app.screenshot()); editing.name = "Full-screen editor"; editing.lifetime = .keepAlways; add(editing)
+        attachScreenshot("Full-screen editor")
         save.tap()
         let saved = expectation(for: NSPredicate(format: "exists == true AND enabled == false"), evaluatedWith: save)
         wait(for: [saved], timeout: 10)
@@ -2194,6 +2160,10 @@ final class FileManagementUITests: XCTestCase {
         let source = app.textViews["Bounded source text"].firstMatch
         let shown = expectation(for: NSPredicate(format: "value CONTAINS %@", "// full screen"), evaluatedWith: source)
         wait(for: [shown], timeout: 10)
+        if isPushed {
+            app.navigationBars.buttons["Projects"].tap()
+            wait(for: [expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: row("Example.swift", in: app))], timeout: 5)
+        }
     }
 
     /// ⌃⌘F goes into and out of full screen in the reader and in the editor, and ⌘S still saves there.
@@ -2213,7 +2183,6 @@ final class FileManagementUITests: XCTestCase {
         let query = app.descendants(matching: .any).matching(identifier: "reader-find-query").firstMatch
         XCTAssertTrue(app.openFindWithShortcut(expecting: query), "⌘F opens Find in full screen: " + app.debugDescription)
         XCTAssertTrue(exit.isHittable, app.debugDescription)
-        let finding = XCTAttachment(screenshot: app.screenshot()); finding.name = "Find in a full-screen reader"; finding.lifetime = .keepAlways; add(finding)
         app.buttons["Done"].tap()
         XCTAssertTrue(query.waitForNonExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(exit.exists, "closing Find stays in full screen")
@@ -2285,29 +2254,26 @@ final class FileManagementUITests: XCTestCase {
     }
 
     func testTheEditorKeepsWhatWasTypedWhileTheWindowIsResized() throws {
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let app = launchInAWideWindow()
+        let app = try launchInAWideWindow()
         row("Example.swift", in: app).tap()
-        if isPad { XCTAssertTrue(app.otherElements["workspace-reader"].firstMatch.waitForExistence(timeout: 15), app.debugDescription) }
+        XCTAssertTrue(app.otherElements["workspace-reader"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
         let text = edit(in: app)
         text.tap()
         text.typeText("// typed before a resize ")
         let save = app.buttons["editor-save"]
         XCTAssertTrue(save.isEnabled, app.debugDescription)
-        if isPad {
-            // Narrowing the window past the workspace builds the reader again in a stack, and widening
-            // it builds the workspace again; the editor stays open over both, with what was typed. The
-            // keyboard spans the screen, over a narrow window's resize handle, so it is put away first.
-            app.buttons["Hide Keyboard"].tap()
-            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), app.debugDescription)
-            for fraction: CGFloat in [0.35, 1] {
-                resizeWindow(of: app, toWidthFraction: fraction)
-                let width = app.windows.firstMatch.frame.width
-                XCTAssertTrue(fraction < 1 ? width < 500 : width > 900, "the window was resized: \(width)")
-                XCTAssertTrue(text.waitForExistence(timeout: 10), "the editor is still open: " + app.debugDescription)
-                XCTAssertTrue((text.value as? String)?.contains("// typed before a resize") == true, "with what was typed: " + app.debugDescription)
-                XCTAssertTrue(save.isEnabled, "and still to save: " + app.debugDescription)
-            }
+        // Narrowing the window past the workspace builds the reader again in a stack, and widening
+        // it builds the workspace again; the editor stays open over both, with what was typed. The
+        // keyboard spans the screen, over a narrow window's resize handle, so it is put away first.
+        app.buttons["Hide Keyboard"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), app.debugDescription)
+        for fraction: CGFloat in [0.35, 1] {
+            resizeWindow(of: app, toWidthFraction: fraction)
+            let width = app.windows.firstMatch.frame.width
+            XCTAssertTrue(fraction < 1 ? width < 500 : width > 900, "the window was resized: \(width)")
+            XCTAssertTrue(text.waitForExistence(timeout: 10), "the editor is still open: " + app.debugDescription)
+            XCTAssertTrue((text.value as? String)?.contains("// typed before a resize") == true, "with what was typed: " + app.debugDescription)
+            XCTAssertTrue(save.isEnabled, "and still to save: " + app.debugDescription)
         }
         save.tap()
         XCTAssertTrue(app.staticTexts["Saved"].waitForExistence(timeout: 10), app.debugDescription)
@@ -2319,55 +2285,39 @@ final class FileManagementUITests: XCTestCase {
         wait(for: [expectation(for: NSPredicate(format: "value CONTAINS %@", "// typed before a resize"), evaluatedWith: source)], timeout: 10)
     }
 
-    /// In the workspace (a landscape iPad) full screen closes the library and folder columns and leaving
-    /// brings both back. Where the reader is pushed over its folder (an iPhone) leaving keeps the way back.
+    /// In the workspace full screen closes the library and folder columns, and leaving brings both back.
     func testFullScreenGivesTheReaderTheWholeWorkspace() throws {
-        let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let app = launchInAWideWindow()
+        let app = try launchInAWideWindow()
         let file = row("Example.swift", in: app)
         let library = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         file.tap()
         XCTAssertTrue(app.buttons["reader-edit"].waitForExistence(timeout: 15), app.debugDescription)
-        let usesWorkspace = app.otherElements["workspace-reader"].firstMatch.exists
-        if isPad { XCTAssertTrue(usesWorkspace, "A landscape iPad shows the split workspace") }
-        if usesWorkspace {
-            XCTAssertTrue(file.isHittable, "the folder is beside the reader: " + app.debugDescription)
-            XCTAssertTrue(library.isHittable, "and so is the library: " + app.debugDescription)
-        }
+        let reader = app.otherElements["workspace-reader"].firstMatch
+        XCTAssertTrue(reader.exists, "A landscape iPad shows the split workspace")
+        XCTAssertTrue(file.isHittable, "the folder is beside the reader: " + app.debugDescription)
+        XCTAssertTrue(library.isHittable, "and so is the library: " + app.debugDescription)
         enterReaderFullScreen(in: app)
         XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 5), app.debugDescription)
         let gone = expectation(for: NSPredicate(format: "exists == false OR hittable == false"), evaluatedWith: file)
         wait(for: [gone], timeout: 5)
         XCTAssertFalse(library.exists && library.isHittable, app.debugDescription)
-        if !usesWorkspace {
-            XCTAssertFalse(app.navigationBars.buttons["Projects"].exists, "no way back shows in full screen: " + app.debugDescription)
-        }
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Full-screen reader"; capture.lifetime = .keepAlways; add(capture)
-        if usesWorkspace {
-            // Narrowing the window past the workspace builds the reader again in a stack, and widening
-            // it builds the workspace again; full screen holds through both.
-            resizeWindow(of: app, toWidthFraction: 0.35)
-            let reader = app.otherElements["workspace-reader"].firstMatch
-            XCTAssertTrue(reader.waitForNonExistence(timeout: 10), "the narrow window uses the stack: " + app.debugDescription)
-            XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 10), "and stays full screen: " + app.debugDescription)
-            XCTAssertFalse(app.buttons["reader-edit"].exists, app.debugDescription)
-            resizeWindow(of: app, toWidthFraction: 1)
-            XCTAssertTrue(reader.waitForExistence(timeout: 10), "the wide window uses the workspace again: " + app.debugDescription)
-            XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 10), "still full screen: " + app.debugDescription)
-            wait(for: [expectation(for: NSPredicate(format: "exists == false OR hittable == false"), evaluatedWith: file)], timeout: 5)
-            XCTAssertFalse(library.exists && library.isHittable, "with its columns closed: " + app.debugDescription)
-        }
+        attachScreenshot("Full-screen reader")
+        // Narrowing the window past the workspace builds the reader again in a stack, and widening
+        // it builds the workspace again; full screen holds through both.
+        resizeWindow(of: app, toWidthFraction: 0.35)
+        XCTAssertTrue(reader.waitForNonExistence(timeout: 10), "the narrow window uses the stack: " + app.debugDescription)
+        XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 10), "and stays full screen: " + app.debugDescription)
+        XCTAssertFalse(app.buttons["reader-edit"].exists, app.debugDescription)
+        resizeWindow(of: app, toWidthFraction: 1)
+        XCTAssertTrue(reader.waitForExistence(timeout: 10), "the wide window uses the workspace again: " + app.debugDescription)
+        XCTAssertTrue(app.buttons["reader-exit-full-screen"].waitForExistence(timeout: 10), "still full screen: " + app.debugDescription)
+        wait(for: [expectation(for: NSPredicate(format: "exists == false OR hittable == false"), evaluatedWith: file)], timeout: 5)
+        XCTAssertFalse(library.exists && library.isHittable, "with its columns closed: " + app.debugDescription)
         app.buttons["reader-exit-full-screen"].tap()
         XCTAssertTrue(app.buttons["reader-edit"].waitForExistence(timeout: 5), app.debugDescription)
-        if usesWorkspace {
-            let back = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
-            let libraryBack = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: library)
-            wait(for: [back, libraryBack], timeout: 5)
-        } else {
-            app.navigationBars.buttons["Projects"].tap()
-            let folder = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
-            wait(for: [folder], timeout: 5)
-        }
+        let back = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: file)
+        let libraryBack = expectation(for: NSPredicate(format: "exists == true AND hittable == true"), evaluatedWith: library)
+        wait(for: [back, libraryBack], timeout: 5)
     }
 
     func testFilteredDeletionRequiresReviewAndCanKeepVisibleItems() throws {
@@ -2507,8 +2457,7 @@ final class FileManagementUITests: XCTestCase {
 
     func testCopyPickerJumpsToRootAndCancelsWithoutChangingTheSource() {
         let app = launch()
-        row("Example.swift", in: app).press(forDuration: 1)
-        app.buttons["Copy to Server…"].tap()
+        choose("Copy to Server…", for: "Example.swift", in: app)
         let server = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Studio Server · Demo, demo.invalid")).firstMatch
         XCTAssertTrue(server.waitForExistence(timeout: 10)); server.tap()
         let options = app.buttons["Folder Options"]
@@ -2790,7 +2739,7 @@ extension RealServerUITests {
         XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 10))
         let first = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "initial connection")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 10), app.debugDescription)
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Real server rendered report"; capture.lifetime = .keepAlways; add(capture)
+        attachScreenshot("Real server rendered report")
         app.buttons["Source"].tap()
         XCTAssertTrue(app.textViews["Bounded source text"].waitForExistence(timeout: 5))
         print("REMOTEFILES_READY_FOR_SERVER_UPDATE")
@@ -2803,7 +2752,7 @@ extension RealServerUITests {
         XCTAssertTrue(updated.exists, "Refresh must fetch the changed real-server bytes")
         app.buttons["Rendered"].tap()
         XCTAssertTrue(updated.waitForExistence(timeout: 5))
-        let refreshed = XCTAttachment(screenshot: app.screenshot()); refreshed.name = "Real server refreshed report"; refreshed.lifetime = .keepAlways; add(refreshed)
+        attachScreenshot("Real server refreshed report")
         app.navigationBars.buttons["Fixtures"].tap()
         XCTAssertTrue(report.waitForExistence(timeout: 5))
     }
@@ -2832,7 +2781,7 @@ extension RealServerUITests {
         XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 10))
         let heading = app.staticTexts["Cold-reader performance investigation"]
         XCTAssertTrue(heading.waitForExistence(timeout: 10))
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Real project report over SFTP"; capture.lifetime = .keepAlways; add(capture)
+        attachScreenshot("Real project report over SFTP")
     }
 }
 
@@ -2862,7 +2811,7 @@ extension RealServerUITests {
 
         open("sample.pdf")
         XCTAssertTrue(app.staticTexts.matching(identifier: "PDF page indicator").matching(NSPredicate(format: "label == %@", "Page 1 of 1")).firstMatch.waitForExistence(timeout: 30), app.debugDescription)
-        let pdf = XCTAttachment(screenshot: app.screenshot()); pdf.name = "Real SFTP PDF preview"; pdf.lifetime = .keepAlways; add(pdf)
+        attachScreenshot("Real SFTP PDF preview")
         back()
 
         open("sample.csv")
@@ -2901,7 +2850,7 @@ extension RealServerUITests {
             if missing.exists && missing.isHittable { break }; app.swipeUp()
         }
         XCTAssertTrue(app.buttons["Tap to retry"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
-        let failure = XCTAttachment(screenshot: app.screenshot()); failure.name = "Image failure with retry and open"; failure.lifetime = .keepAlways; add(failure)
+        attachScreenshot("Image failure with retry and open")
         let large = app.buttons["Open image large-70mb.png"]
         for _ in 0..<4 { if large.exists && large.isHittable { break }; app.swipeUp() }
         XCTAssertTrue(large.waitForExistence(timeout: 160), app.debugDescription)
@@ -2912,7 +2861,7 @@ extension RealServerUITests {
         let ready = NSPredicate(format: "enabled == true")
         expectation(for: ready, evaluatedWith: share)
         waitForExpectations(timeout: 30)
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = "Seventy MB SFTP image downsampled"; capture.lifetime = .keepAlways; add(capture)
+        attachScreenshot("Seventy MB SFTP image downsampled")
         app.buttons["Done"].tap()
     }
 }
@@ -2942,10 +2891,7 @@ extension RealServerUITests {
         XCTAssertTrue(updated.waitForExistence(timeout: 25),
                       "Foregrounding must make a new SFTP read and display the changed server file.\n" + app.debugDescription)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Connection paused while the app is in the background")).firstMatch.exists)
-        let capture = XCTAttachment(screenshot: app.screenshot())
-        capture.name = "Foreground reconnect fetched changed server document"
-        capture.lifetime = .keepAlways
-        add(capture)
+        attachScreenshot("Foreground reconnect fetched changed server document")
     }
 
     func testLocalNetworkDeniedAndRestored() throws {
@@ -3014,10 +2960,7 @@ extension RealServerUITests {
         let retainedFile = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "images.md,")).firstMatch
         XCTAssertTrue(app.buttons["Try Again"].exists || retainedFile.exists,
                       "The folder must remain navigable, with either retry or its previously loaded entries.")
-        let failure = XCTAttachment(screenshot: app.screenshot())
-        failure.name = "Local Network denied with Settings guidance"
-        failure.lifetime = .keepAlways
-        add(failure)
+        attachScreenshot("Local Network denied with Settings guidance")
 
         settings.activate()
         permissionToggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
@@ -3139,9 +3082,7 @@ extension RealServerUITests {
     /// the same connection, or to the second connection, which starts in it.
     private func copyBigFileToInbox(in app: XCUIApplication, answering answer: String? = nil, overSecondConnection: Bool = false) {
         let file = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "big.bin,")).firstMatch
-        file.press(forDuration: 1.2)
-        let copy = app.buttons["Copy to Server…"]
-        XCTAssertTrue(copy.waitForExistence(timeout: 10), app.debugDescription); copy.tap()
+        app.choose("Copy to Server…", fromMenuOf: file)
         // The window's own list of connections stays in the tree behind the chooser; its rows end with their state.
         let name = overSecondConnection ? Self.inboxConnection : Self.transferConnection
         let server = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND NOT (label ENDSWITH %@)", name + ",", "nected")).firstMatch
@@ -3221,10 +3162,6 @@ extension RealServerUITests {
         return retried
     }
 
-    private func attach(_ name: String, of app: XCUIApplication) {
-        let capture = XCTAttachment(screenshot: app.screenshot()); capture.name = name; capture.lifetime = .keepAlways; add(capture)
-    }
-
     func testTransferStopsWhenItsNetworkIsCutAndRetryContinuesIt() throws {
         try enabled()
         let server = try transferServer()
@@ -3243,10 +3180,10 @@ extension RealServerUITests {
         let kept = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Retry continues from there")).firstMatch
         XCTAssertTrue(kept.waitForExistence(timeout: 15), "What was sent is kept for Retry. " + app.debugDescription)
         print("REMOTEFILES_TRANSFER_INTERRUPTED \(kept.label)")
-        attach("Transfer interrupted with bytes kept", of: app)
+        attachScreenshot("Transfer interrupted with bytes kept")
         // The network comes back shortly; a Retry before then fails again and is offered again.
         _ = finishTransfers(in: app, within: 480)
-        attach("Transfer finished after Retry", of: app)
+        attachScreenshot("Transfer finished after Retry")
     }
 
     func testTransferLeftInTheBackgroundGoesOnOrStopsAndCanBeFinished() throws {
@@ -3266,10 +3203,10 @@ extension RealServerUITests {
         XCTAssertTrue(status.waitForExistence(timeout: 20), app.debugDescription)
         putAwayTransferBanner(covering: status); status.tap()
         XCTAssertTrue(app.navigationBars["Transfers"].waitForExistence(timeout: 10))
-        attach("Transfers after thirty seconds in the background", of: app)
+        attachScreenshot("Transfers after thirty seconds in the background")
         let retried = finishTransfers(in: app, within: 480)
         print("REMOTEFILES_BACKGROUND=\(retried ? "stopped and finished by Retry" : "went on")")
-        attach("Transfers finished", of: app)
+        attachScreenshot("Transfers finished")
     }
 
     /// Two connections stay open side by side, the first folder is back at once, and a file copies from one
@@ -3289,7 +3226,7 @@ extension RealServerUITests {
         }
         XCTAssertTrue(connected(Self.transferConnection).waitForExistence(timeout: 10), "The first server stays connected. " + app.debugDescription)
         XCTAssertTrue(connected(Self.inboxConnection).exists, app.debugDescription)
-        attach("Two servers connected", of: app)
+        attachScreenshot("Two servers connected")
         // Going back to the first server needs no new connection, so its folder is there at once.
         let returned = Date()
         connected(Self.transferConnection).tap()
@@ -3303,7 +3240,7 @@ extension RealServerUITests {
         XCTAssertTrue(app.navigationBars["Transfers"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["From " + Self.transferConnection].waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertFalse(finishTransfers(in: app, within: 480), "A copy between two connected servers needs no Retry.")
-        attach("Copy between two servers finished", of: app)
+        attachScreenshot("Copy between two servers finished")
         app.buttons["Done"].tap()
         if home.waitForExistence(timeout: 5) { home.tap() }
         XCTAssertTrue(connected(Self.transferConnection).waitForExistence(timeout: 10), app.debugDescription)
@@ -3344,7 +3281,7 @@ extension RealServerUITests {
         let kept = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Retry continues from there")).firstMatch
         XCTAssertTrue(kept.waitForExistence(timeout: 20), "What was sent before \(what) is kept for Retry. " + app.debugDescription)
         print("REMOTEFILES_TRANSFER_INTERRUPTED \(kept.label)")
-        attach("Transfer kept after \(what)", of: app)
+        attachScreenshot("Transfer kept after \(what)")
     }
 
     func testTransferStoppedByDisconnectKeepsItsBytesAndRetryContinuesIt() throws {
@@ -3425,7 +3362,7 @@ extension RealServerUITests {
         if open.waitForExistence(timeout: 5), open.isEnabled { open.tap() }
         // The folder stays on screen and lists the file once it has arrived.
         XCTAssertTrue(row.waitForExistence(timeout: 120), "The uploaded file appears in the folder without a refresh. " + app.debugDescription)
-        attach("Uploaded through the Files picker", of: app)
+        attachScreenshot("Uploaded through the Files picker")
     }
 
     /// `REMOTEFILES_TRANSFER_PHOTO=1` says the photo library holds nothing private, as a simulator's doesn't:
@@ -3458,7 +3395,7 @@ extension RealServerUITests {
         let row = app.buttons.matching(NSPredicate(format: "label MATCHES %@", ".+, [0-9.,]+ (bytes|KB|MB|GB) · .+")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 120), "The photo appears in the folder without a refresh. " + app.debugDescription)
         XCTAssertFalse(empty.exists, app.debugDescription)
-        attach("Uploaded through the photo picker", of: app)
+        attachScreenshot("Uploaded through the photo picker")
     }
 
     /// `REMOTEFILES_TRANSFER_LOCK=1` says the device has no passcode, as a simulator hasn't, so that it can be
@@ -3491,7 +3428,7 @@ extension RealServerUITests {
         XCTAssertTrue(status.waitForExistence(timeout: 30), app.debugDescription)
         putAwayTransferBanner(covering: status); status.tap()
         XCTAssertTrue(app.navigationBars["Transfers"].waitForExistence(timeout: 10))
-        attach("Transfers after thirty seconds locked", of: app)
+        attachScreenshot("Transfers after thirty seconds locked")
         let retried = finishTransfers(in: app, within: 480)
         print("REMOTEFILES_LOCKED=\(retried ? "stopped and finished by Retry" : "went on")")
     }
@@ -3523,7 +3460,7 @@ extension RealServerUITests {
             XCTAssertTrue(Self.isTheOneFinished(rows), "The one transfer is listed as finished: \(rows)")
             XCTAssertTrue(app.staticTexts[expected].exists, "It is “\(expected)”. " + app.debugDescription)
             if relaunched { XCTAssertEqual(rows, returned) } else { returned = rows }
-            attach(relaunched ? "Transfers after a relaunch" : "Transfers on return", of: app)
+            attachScreenshot(relaunched ? "Transfers after a relaunch" : "Transfers on return")
             app.buttons["Done"].tap()
         }
     }
@@ -3609,11 +3546,11 @@ extension RealServerUITests {
             .map(\.frame).filter { list.contains(CGPoint(x: $0.midX, y: $0.midY)) && $0.maxY < window.minY - 10 }
         let target = rows.last.map { point($0.midX, $0.midY) } ?? point(list.midX, min(list.minY + 160, window.minY - 40))
         print("REMOTEFILES_DRAG onto \(rows.isEmpty ? "the empty list" : "a row, of \(rows.count) in reach") screen \(screen) files \(window) list \(list) source \(source.frame)")
-        attach("Before the drag", of: files)
+        attachScreenshot("Before the drag")
         source.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
             .press(forDuration: 1.2, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 1.0)
         app.activate()
         XCTAssertTrue(row.waitForExistence(timeout: 120), "The dropped file appears in the folder. " + app.debugDescription)
-        attach("Dropped file in the folder", of: app)
+        attachScreenshot("Dropped file in the folder")
     }
 }
