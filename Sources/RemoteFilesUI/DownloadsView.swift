@@ -69,7 +69,7 @@ struct DownloadsView: View {
             isAvailable: model.downloads?.items.isEmpty == false) { [store = model.downloads] in
             try store?.removeAll()
         })
-        .sheet(item: $saving) { value in DownloadSavePicker(url: value.url) }
+        .sheet(item: $saving) { value in SaveToFilesPicker(url: value.url) }
     }
 }
 private struct DownloadRow: View {
@@ -162,7 +162,8 @@ private struct DownloadRow: View {
     }
 }
 private struct DownloadSaveFile: Identifiable { let id = UUID(); let url: URL }
-private struct DownloadSavePicker: UIViewControllerRepresentable {
+/// The system's sheet for saving a copy of a local file to Files.
+struct SaveToFilesPicker: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let controller = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
