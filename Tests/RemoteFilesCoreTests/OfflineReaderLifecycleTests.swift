@@ -5,61 +5,19 @@ import WebKit
 @testable import RemoteFilesCore
 @testable import RemoteFilesUI
 
-private actor OfflineReaderTransport: RemoteFileService {
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
-        .init(path: path, entries: ["README.md", "notes.md"].map {
-            .init(name: $0, path: "/docs/" + $0, kind: .file)
-        })
-    }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
-        .init(name: "docs", path: path, kind: .directory)
-    }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data {
-        throw RemoteFileError.unsupportedFile
-    }
-    func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
-                      limit: Int) async throws -> RemoteEntry {
-        let target = path.hasSuffix("README.md") ? "notes.md" : "README.md"
-        // Math selects the WebKit Markdown renderer so the test can inspect real
-        // rendered scroll restoration without driving asynchronous JavaScript navigation.
-        let text = "# \(RemotePath.name(of: path))\n\n[Next](\(target))\n\n$x$\n\n" +
-            (0..<80).map { "Paragraph \($0) of the saved document.\n\n" }.joined()
-        try Data(text.utf8).write(to: destination)
-        return .init(name: RemotePath.name(of: path), path: path, kind: .file)
-    }
-    func disconnect() {}
-    func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,
-                              limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await downloadFile(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination, limit: limit)
-    }
-}
-
-@MainActor @Observable private final class OfflineReaderFixtureState {
-    var path: [OfflineDocumentRoute] = []
-    var phase = ScenePhase.active
-}
-
-private struct OfflineReaderFixture: View {
-    @Bindable var state: OfflineReaderFixtureState
-    let store: OfflineFileStore
-    var body: some View {
-        NavigationStack(path: $state.path) {
-            Text("Offline library")
-                .navigationDestination(for: OfflineDocumentRoute.self) { route in
-                    OfflineReaderView(pin: route.pin, store: store, initialFragment: route.fragment,
-                                      openDocument: { state.path.append($0) })
-                }
-        }.environment(\.scenePhase, state.phase)
-    }
-}
-
 @MainActor final class OfflineReaderLifecycleTests: XCTestCase {
     func testLinkedReadersReleaseCoveredLeasesAndReverifyOnBackAndForeground() async throws {
         let directory = temporaryURL()
         let store = try OfflineFileStore(directory: directory)
         let profile = ConnectionProfile(name: "Offline fixture", host: "fixture.invalid", username: "reader",
                                         identityID: UUID(), startingDirectory: "/docs")
-        _ = try await store.pinFolder(profile: profile, path: "/docs", service: OfflineReaderTransport())
+        // Math selects the WebKit Markdown renderer so the test can inspect real
+        // rendered scroll restoration without driving asynchronous JavaScript navigation.
+        let paragraphs = (0..<80).map { "Paragraph \($0) of the saved document.\n\n" }.joined()
+        _ = try await store.pinFolder(profile: profile, path: "/docs", service: OfflineReaderTransport(files: [
+            "README.md": Data("# README.md\n\n[Next](notes.md)\n\n$x$\n\n\(paragraphs)".utf8),
+            "notes.md": Data("# notes.md\n\n[Next](README.md)\n\n$x$\n\n\(paragraphs)".utf8),
+        ]))
         let pins = await store.snapshot()
         let first = try XCTUnwrap(pins.first { $0.filename == "README.md" })
         let state = OfflineReaderFixtureState()
@@ -75,7 +33,7 @@ private struct OfflineReaderFixture: View {
         let renderer = try XCTUnwrap(web.scrollView.delegate as? EnhancedMarkdownWebView.Coordinator)
         XCTAssertEqual(renderer.parent.readingPosition.rendered.y, 500, accuracy: 1,
                        "The initial scroll must be recorded before following a link")
-        let originalURL = try XCTUnwrap(leaseURLs(directory).first)
+        let originalURL = try XCTUnwrap(offlineLeaseURLs(directory).first)
         for hop in 1...12 {
             let previousWeb = web
             let source = try XCTUnwrap(state.path.last?.pin)
@@ -86,21 +44,21 @@ private struct OfflineReaderFixture: View {
             state.path.append(.init(pin: target))
             try await waitUntil { previousWeb.window == nil }
             web = try await reader(in: window, named: hop.isMultiple(of: 2) ? "README.md" : "notes.md")
-            try await waitUntil { self.leaseURLs(directory).count == 1 }
+            try await waitUntil { offlineLeaseURLs(directory).count == 1 }
             XCTAssertFalse(FileManager.default.fileExists(atPath: originalURL.path),
                            "Covered reader must release its lease at hop \(hop)")
         }
-        try await waitUntil { self.leaseURLs(directory).count == 1 }
+        try await waitUntil { offlineLeaseURLs(directory).count == 1 }
         XCTAssertFalse(FileManager.default.fileExists(atPath: originalURL.path), "The first covered reader must release its file")
 
         // Covered destinations must not reopen on scene changes. The visible reader alone
         // gets a new verified lease, while the navigation history remains intact.
         state.phase = .background
-        try await waitUntil { self.leaseURLs(directory).isEmpty }
+        try await waitUntil { offlineLeaseURLs(directory).isEmpty }
         try await waitUntil { web.window == nil }
         state.phase = .active
         web = try await reader(in: window, named: "README.md")
-        try await waitUntil { self.leaseURLs(directory).count == 1 }
+        try await waitUntil { offlineLeaseURLs(directory).count == 1 }
         XCTAssertEqual(state.path.count, 13)
 
         let previousWeb = web
@@ -111,14 +69,14 @@ private struct OfflineReaderFixture: View {
             Back to the first reader's place: y=\(web.scrollView.contentOffset.y) height=\(web.scrollView.contentSize.height) \
             inWindow=\(web.window != nil) isLast=\(window.views(WKWebView.self).last === web) views=\(window.views(WKWebView.self).count)
             """) { abs(web.scrollView.contentOffset.y - 500) < 5 }
-        XCTAssertNotEqual(leaseURLs(directory).first, originalURL, "Back must acquire a new verified lease")
+        XCTAssertNotEqual(offlineLeaseURLs(directory).first, originalURL, "Back must acquire a new verified lease")
 
         // A new directory alone does not prove verification. Cover this route again,
         // corrupt its committed bytes without changing their length, then go Back.
         let target = try await store.resolveDocumentLink(from: first, reference: "notes.md")
         state.path.append(.init(pin: target))
         let coveredWeb = try await reader(in: window, named: "notes.md")
-        try await waitUntil { self.leaseURLs(directory).count == 1 }
+        try await waitUntil { offlineLeaseURLs(directory).count == 1 }
         let original = directory.appendingPathComponent(first.blobID.uuidString).appendingPathComponent("original")
         var damaged = try Data(contentsOf: original)
         damaged[0] ^= 1
@@ -127,7 +85,7 @@ private struct OfflineReaderFixture: View {
         try await waitUntil { coveredWeb.window == nil }
         // Observe the protected resources, not SwiftUI's private accessibility tree.
         // A cached preview/lease must not survive a failed verification on Back.
-        try await waitUntil { self.leaseURLs(directory).isEmpty }
+        try await waitUntil { offlineLeaseURLs(directory).isEmpty }
         XCTAssertTrue(window.views(WKWebView.self).isEmpty, "Back must not render unverified bytes")
         do {
             _ = try await store.lease(first.id)
@@ -135,7 +93,7 @@ private struct OfflineReaderFixture: View {
         } catch OfflineFileError.damaged { }
 
         state.path.removeAll()
-        try await waitUntil { self.leaseURLs(directory).isEmpty }
+        try await waitUntil { offlineLeaseURLs(directory).isEmpty }
     }
 
     func testReaderWaitsForRichMarkdownRestorationBeforeRecordingScroll() async throws {
@@ -192,13 +150,6 @@ private struct OfflineReaderFixture: View {
         XCTAssertEqual(position.rendered.y, 500, accuracy: 1, "The reader must be recording its first scroll")
     }
 
-    private func leaseURLs(_ directory: URL) -> [URL] {
-        let base = directory.appendingPathComponent(".leases")
-        return (try? FileManager.default.contentsOfDirectory(at: base,
-            includingPropertiesForKeys: [.isDirectoryKey]))?.filter {
-                (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-            } ?? []
-    }
     /// Returns once the reader has finished: its document is rendered, its saved position is
     /// applied and it records scrolling. Skeleton placeholders need not contain a spinner,
     /// so readiness comes from the renderer itself; an early offset would be restored away.

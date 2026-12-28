@@ -290,7 +290,7 @@ final class IdentityTests: XCTestCase {
         let bytes = try await store.exportOpenSSH(identity)
         try bytes.write(to: file)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-        let publicKey = try runSSHKeygen(["-y", "-f", file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let publicKey = try GeneratedKey.keygen(["-y", "-f", file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertEqual(publicKey, identity.publicKey)
     }
 
@@ -426,31 +426,8 @@ final class IdentityTests: XCTestCase {
 
     private func withGeneratedKey(passphrase: String, type: String = "ed25519", options: [String] = [],
                                   body: (String, String, String) async throws -> Void) async throws {
-        let folder = temporaryURL()
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
-        let key = folder.appendingPathComponent("id_ed25519")
-        _ = try runSSHKeygen(["-q", "-t", type, "-N", passphrase, "-C", "", "-f", key.path] + options)
-        let text = try String(contentsOf: key, encoding: .utf8)
-        let publicFields = try String(contentsOf: key.appendingPathExtension("pub"), encoding: .utf8).split(separator: " ")
-        let publicKey = publicFields.prefix(2).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = try runSSHKeygen(["-l", "-E", "sha256", "-f", key.appendingPathExtension("pub").path])
-        let fingerprint = String(result.split(separator: " ")[1])
-        try await body(text, publicKey, fingerprint)
-    }
-
-    private func runSSHKeygen(_ arguments: [String]) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-        process.arguments = arguments
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw IdentityError.unsupportedFormat("The system key fixture command failed.") }
-        return String(decoding: data, as: UTF8.self)
+        let key = try GeneratedKey(type: type, passphrase: passphrase, options: options)
+        try await body(key.text, key.publicKey, key.fingerprint)
     }
     #endif
 }

@@ -104,11 +104,7 @@ final class RemoteResourceTests: XCTestCase {
     func testAnImageWithAnUnusualNameStillLoads() async throws {
         let dir = temporaryURL()
         let image = temporaryURL(extension: "png")
-        let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(image as CFURL, "public.png" as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        XCTAssertTrue(writeImage("public.png", to: image, width: 8, height: 8))
         let bytes = try Data(contentsOf: image)
         let resolver = RemoteResourceResolver(service: FixedBytesTransportMock(bytes: bytes), directory: dir)
         for name in ["favicon.ico", "logo"] {
@@ -122,12 +118,8 @@ final class RemoteResourceTests: XCTestCase {
         let dir = temporaryURL()
         let doc = location
         // A real image is fetched first, to learn where this reference's copy is kept.
-        let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         let image = temporaryURL(extension: "png")
-        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(image as CFURL, "public.png" as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        XCTAssertTrue(writeImage("public.png", to: image, width: 8, height: 8))
         let resolver = RemoteResourceResolver(service: FixedBytesTransportMock(bytes: try Data(contentsOf: image)), directory: dir)
         let kept = try await resolver.localFile(for: "id_rsa", in: doc)
         try Data(SyntheticKey.pem().utf8).write(to: kept)
@@ -439,12 +431,7 @@ final class RemoteResourceTests: XCTestCase {
 
     func testDecoderDownsamplesLargeDimensionsAndRejectsCorruptData() async throws {
         let file = temporaryURL(extension: "png")
-        let context = try XCTUnwrap(CGContext(data: nil, width: 4096, height: 1024, bitsPerComponent: 8,
-            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        let source = try XCTUnwrap(context.makeImage())
-        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(file as CFURL, "public.png" as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, source, nil)
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        XCTAssertTrue(writeImage("public.png", to: file, width: 4096, height: 1024))
         let decoded = try await RemoteImageDecoder.shared.decode(file, maxPixel: 400)
         XCTAssertEqual(decoded.image.width, 400)
         XCTAssertEqual(decoded.image.height, 100)
@@ -457,8 +444,8 @@ final class RemoteResourceTests: XCTestCase {
         catch RemoteResourceError.notImage { }
     }
 
-    private func writeImage(_ type: String, to file: URL, side: Int = 16) -> Bool {
-        guard let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+    private func writeImage(_ type: String, to file: URL, width: Int = 16, height: Int = 16) -> Bool {
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
               let image = context.makeImage(),
               let destination = CGImageDestinationCreateWithURL(file as CFURL, type as CFString, 1, nil) else { return false }
@@ -1073,11 +1060,7 @@ final class RemoteResourceTests: XCTestCase {
         let dir = try temporaryFolder()
         let first = dir.appendingPathComponent("first.png"), second = dir.appendingPathComponent("second.png")
         func writeImage(_ file: URL, width: Int) throws {
-            let context = try XCTUnwrap(CGContext(data: nil, width: width, height: 2, bitsPerComponent: 8,
-                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-            let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(file as CFURL, "public.png" as CFString, 1, nil))
-            CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
-            XCTAssertTrue(CGImageDestinationFinalize(destination))
+            XCTAssertTrue(self.writeImage("public.png", to: file, width: width, height: 2))
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: file.path)
         }
         try writeImage(first, width: 2); try writeImage(second, width: 3)

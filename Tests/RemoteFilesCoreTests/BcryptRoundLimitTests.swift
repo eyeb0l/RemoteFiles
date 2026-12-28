@@ -200,7 +200,7 @@ enum EncryptedContainer {
 
 #if os(macOS)
 /// A key made by `ssh-keygen` in a private temporary folder that is removed once the file has been read.
-private struct GeneratedKey {
+struct GeneratedKey {
     let text: String
     let publicKey: String
     let fingerprint: String
@@ -217,7 +217,7 @@ private struct GeneratedKey {
         fingerprint = String(try Self.keygen(["-l", "-E", "sha256", "-f", key.appendingPathExtension("pub").path]).split(separator: " ")[1])
     }
 
-    private static func keygen(_ arguments: [String]) throws -> String {
+    static func keygen(_ arguments: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
         process.arguments = arguments

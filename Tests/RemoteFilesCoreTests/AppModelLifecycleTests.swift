@@ -176,14 +176,20 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
 }
 
 @MainActor final class AppModelLifecycleTests: XCTestCase {
-    func testFileErrorsLeaveTheSessionAndPendingMediaCheckAlone() async throws {
-        let directory = temporaryURL()
+    /// A model that has fetched one media file, which is still cached.
+    private func loadedMedia() async throws
+        -> (MediaConnectionService, AppModel, ConnectionProfile, RemoteDocumentLocation, first: RemoteResourcePreview) {
         let service = MediaConnectionService()
-        let model = try AppModel(directory: directory, fileService: service)
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
         let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
         let location = RemoteDocumentLocation(profile: profile, path: "/media/a.mp4")
         let first = try await model.loadMediaResource(for: "a.mp4", in: location)
-        defer { try? FileManager.default.removeItem(at: first.file) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: first.file) }
+        return (service, model, profile, location, first)
+    }
+
+    func testFileErrorsLeaveTheSessionAndPendingMediaCheckAlone() async throws {
+        let (service, model, profile, location, first) = try await loadedMedia()
         await service.holdNextCheck()
         let check = Task { try await model.loadMediaResource(for: "a.mp4", in: location) }
         try await waitUntil { await service.isWaiting() }
@@ -362,13 +368,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testCachedMediaAfterFailedConnectionCheckStaysDisconnectedAndRecoversWithoutDownloading() async throws {
-        let directory = temporaryURL()
-        let service = MediaConnectionService()
-        let model = try AppModel(directory: directory, fileService: service)
-        let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
-        let location = RemoteDocumentLocation(profile: profile, path: "/media/a.mp4")
-        let first = try await model.loadMediaResource(for: "a.mp4", in: location)
-        defer { try? FileManager.default.removeItem(at: first.file) }
+        let (service, model, profile, location, first) = try await loadedMedia()
         XCTAssertEqual(model.connectionStates[profile.id], "Connected")
         await service.fail(RemoteFileError.timedOut)
         model.handle(RemoteFileError.timedOut, profile: profile)
@@ -384,13 +384,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testFailedSecurityCheckBlocksCachedMediaUntilLiveVerification() async throws {
-        let directory = temporaryURL()
-        let service = MediaConnectionService()
-        let model = try AppModel(directory: directory, fileService: service)
-        let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
-        let location = RemoteDocumentLocation(profile: profile, path: "/media/a.mp4")
-        let first = try await model.loadMediaResource(for: "a.mp4", in: location)
-        defer { try? FileManager.default.removeItem(at: first.file) }
+        let (service, model, profile, location, first) = try await loadedMedia()
         for securityError in [HostTrustError.invalidStore as Error, IdentityError.missingSecret,
                               RemoteFileError.securityFailure("Key exchange failed"), RemoteFileError.authenticationFailed] {
             model.handle(securityError, profile: profile)
@@ -411,13 +405,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 
     func testMediaCheckOvertakenByAFailureCannotVerifyOrPublishCachedBytes() async throws {
-        let directory = temporaryURL()
-        let service = MediaConnectionService()
-        let model = try AppModel(directory: directory, fileService: service)
-        let profile = ConnectionProfile(name: "Media", host: "media.invalid", username: "reader", identityID: UUID())
-        let location = RemoteDocumentLocation(profile: profile, path: "/media/a.mp4")
-        let first = try await model.loadMediaResource(for: "a.mp4", in: location)
-        defer { try? FileManager.default.removeItem(at: first.file) }
+        let (service, model, profile, location, first) = try await loadedMedia()
         for error in [RemoteFileError.timedOut as Error, HostTrustError.invalidStore, RemoteFileError.authenticationFailed] {
             await service.holdNextCheck()
             let task = Task { try await model.loadMediaResource(for: "a.mp4", in: location) }

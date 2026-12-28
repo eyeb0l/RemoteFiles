@@ -90,11 +90,13 @@ final class FileContentSearchTests: XCTestCase {
     private func folder(_ path: String) -> RemoteEntry { .init(name: RemotePath.name(of: path), path: path, kind: .directory) }
     private func bytes(_ text: String) -> Data { Data(text.utf8) }
     private func search(_ service: ContentTreeService, query: String = "needle", hidden: Bool = false,
-                        limits: RemoteFolderSearch.Limits = .init(), content: RemoteFolderSearch.ContentLimits = .init()) async throws
+                        limits: RemoteFolderSearch.Limits = .init(), content: RemoteFolderSearch.ContentLimits = .init(),
+                        options: SearchQueryOptions = .init(), extraction: SearchExtractionOptions = .init()) async throws
         -> (matches: [RemoteFolderSearch.ContentMatch], final: RemoteFolderSearch.Update) {
         var matches: [RemoteFolderSearch.ContentMatch] = [], final: RemoteFolderSearch.Update?
         for try await update in RemoteFolderSearch.contents(matching: query, below: "/r", profile: profile, service: service,
-                                                            includeHidden: hidden, limits: limits, contentLimits: content) {
+                                                            includeHidden: hidden, limits: limits, contentLimits: content,
+                                                            options: options, extraction: extraction) {
             XCTAssertNil(final, "Nothing follows the final update")
             XCTAssertTrue(update.matches.isEmpty, "A content search never includes a name-only match")
             matches += update.contentMatches
@@ -396,11 +398,7 @@ final class FileContentSearchTests: XCTestCase {
         let service = ContentTreeService(["/r": paths.map { file($0) } + [file("/r/notes.txt")]],
             contents: Dictionary(uniqueKeysWithValues: paths.map { ($0, keyed) }).merging(["/r/notes.txt": bytes("needle")]) { _, new in new })
         // The live search, with hidden files too, and every kind of extraction on.
-        var matches: [RemoteFolderSearch.ContentMatch] = []
-        for try await update in RemoteFolderSearch.contents(matching: "needle", below: "/r", profile: profile, service: service, includeHidden: true,
-                                                            extraction: .init(includePDF: true, includeOCR: true)) {
-            matches += update.contentMatches
-        }
+        let matches = try await search(service, hidden: true, extraction: .init(includePDF: true, includeOCR: true)).matches
         XCTAssertEqual(matches.map(\.entry.path), ["/r/notes.txt"])
         // A saved index keeps text on disk, so this is where a key would last longest.
         let snapshot = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: service, includeHidden: true,
@@ -543,11 +541,7 @@ final class FileContentSearchTests: XCTestCase {
                     "/r/c.txt": bytes("a needle here"), "/r/d.md": bytes("needle")]
         let options = SearchQueryOptions(caseSensitive: true, wholeWord: true, fileExtension: "txt")
         let live = ContentTreeService(tree, contents: data)
-        var matches: [RemoteFolderSearch.ContentMatch] = []
-        for try await update in RemoteFolderSearch.contents(matching: "needle", below: "/r", profile: profile,
-                                                            service: live, includeHidden: false, options: options) {
-            matches += update.contentMatches
-        }
+        let matches = try await search(live, options: options).matches
         XCTAssertEqual(matches.map(\.entry.path), ["/r/c.txt"])
         let reads = await live.reads
         XCTAssertEqual(reads.map(\.path), ["/r/a.txt", "/r/b.txt", "/r/c.txt"], "Extension filtering happens before a remote read")
@@ -616,11 +610,7 @@ final class FileContentSearchTests: XCTestCase {
         }
         context.closePDF()
         let service = ContentTreeService(["/r": [file("/r/report.pdf")]], contents: ["/r/report.pdf": pdf as Data])
-        var matches: [RemoteFolderSearch.ContentMatch] = []
-        for try await update in RemoteFolderSearch.contents(matching: "needle", below: "/r", profile: profile,
-            service: service, includeHidden: false, extraction: .init(includePDF: true)) {
-            matches += update.contentMatches
-        }
+        let matches = try await search(service, extraction: .init(includePDF: true)).matches
         XCTAssertEqual(matches.count, 1); XCTAssertEqual(matches.first?.page, 2)
         XCTAssertTrue(matches.first?.snippet.contains("second page") == true)
         let snapshot = try await RemoteFolderSearch.buildIndex(below: "/r", profile: profile, service: service, includeHidden: false)

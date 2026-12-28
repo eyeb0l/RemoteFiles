@@ -121,19 +121,6 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(disconnects, 0, "Stopping some downloads must not lock keys the others use")
     }
 
-    func testIndexedDownloadsRejectUnsupportedSnapshotAdapterWithoutOrdinaryFallback() async throws {
-        let directory = temporaryURL()
-        let service = IndexedDownloadFixture(supportsSnapshots: false)
-        let manager = try DownloadManager(service: service, directory: directory)
-        let id = try manager.enqueue(profile: profile, entry: .init(name: "report.bin", path: "/safe/index/report.bin", kind: .file, canonicalRoot: "/safe/index"))
-        try await waitUntil { manager.activeID == nil }
-        XCTAssertEqual(manager.items.first?.state, .failed)
-        XCTAssertThrowsError(try manager.completedURL(id))
-        let ordinary = await service.ordinaryRequests
-        XCTAssertEqual(ordinary, 0)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
-    }
-
     func testIndexedDownloadRootSurvivesQueuedRelaunchFailureAndRetry() async throws {
         let directory = temporaryURL()
         let selected = RemoteEntry(name: "report.bin", path: "/safe/index/report.bin", kind: .file, canonicalRoot: "/safe/index")
@@ -149,6 +136,10 @@ final class DownloadManagerTests: XCTestCase {
         try await waitUntil { restored.activeID == nil }
         XCTAssertEqual(restored.items.first?.state, .failed)
         XCTAssertEqual(restored.items.first?.canonicalRoot, selected.canonicalRoot)
+        XCTAssertThrowsError(try restored.completedURL(id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
+        let fallbacks = await unsupported.ordinaryRequests
+        XCTAssertEqual(fallbacks, 0, "A service without snapshots must not fall back to an ordinary download")
         let supported = IndexedDownloadFixture()
         try restored.retry(id, profile: profile, service: supported)
         try await waitUntil { restored.activeID == nil }
