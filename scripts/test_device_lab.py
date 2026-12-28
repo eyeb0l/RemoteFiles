@@ -520,6 +520,24 @@ class FixtureFileTests(unittest.TestCase):
         self.assertEqual(self.canary.read_bytes(), b"outside")
         self.assertEqual((self.transfer / "big.bin").read_bytes(), b"source", "a regular source is kept")
 
+    def test_the_document_changes_only_when_its_journey_is_in_the_background(self):
+        document = self.transfer / "lifecycle.md"
+        self.transfer.mkdir(parents=True)
+        document.symlink_to(self.canary)
+        self.prepare()
+        self.assertEqual(document.read_text(), "# Before the background\n")
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            lab.Hooks(fixture=True)("REMOTEFILES_LIFECYCLE_BACKGROUND_READY")
+            self.assertEqual(document.read_text(), "# Before the background\n", "a run without the transfer fixture leaves it")
+            hooks = lab.Hooks(fixture=True, transfer_port=22360)
+            hooks("REMOTEFILES_LIFECYCLE_BACKGROUND_READY\n")
+        self.assertEqual(document.read_text(), "# Changed in the background\n")
+        self.assertEqual(hooks.handled[-1]["reply"], "lifecycle.md changed")
+        self.assertEqual(self.canary.read_bytes(), b"outside")
+        journey = (Path(__file__).resolve().parents[1] / "Tests/RemoteFilesUITests/RemoteFilesUITests.swift").read_text()
+        for text in ("REMOTEFILES_LIFECYCLE_BACKGROUND_READY", "Before the background", "Changed in the background"):
+            self.assertIn(f'"{text}"', journey)
+
     def test_a_linked_transfer_folder_is_refused(self):
         (self.server / "files").mkdir(parents=True)
         self.transfer.symlink_to(self.outside)

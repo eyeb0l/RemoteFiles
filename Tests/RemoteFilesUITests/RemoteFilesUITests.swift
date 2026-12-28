@@ -2867,33 +2867,6 @@ extension RealServerUITests {
 }
 
 extension RealServerUITests {
-    func testBackgroundReconnectsToChangedRealServerDocument() throws {
-        try enabled()
-        let app = XCUIApplication.underTest()
-        app.launch()
-        let connection = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Image checks,")).firstMatch
-        XCTAssertTrue(connection.waitForExistence(timeout: 10), app.debugDescription)
-        connection.tap()
-        let report = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "lifecycle.md,")).firstMatch
-        XCTAssertTrue(report.waitForExistence(timeout: 20), app.debugDescription)
-        report.tap()
-        XCTAssertTrue(app.staticTexts["Initial lifecycle revision"].waitForExistence(timeout: 15), app.debugDescription)
-
-        print("REMOTEFILES_LIFECYCLE_CONNECTED_READY")
-        Thread.sleep(forTimeInterval: 4)
-        XCUIDevice.shared.press(.home)
-        print("REMOTEFILES_LIFECYCLE_BACKGROUND_READY")
-        // The host test harness changes the remote fixture while this app is backgrounded.
-        Thread.sleep(forTimeInterval: 15)
-        app.activate()
-
-        let updated = app.staticTexts["Updated while backgrounded"]
-        XCTAssertTrue(updated.waitForExistence(timeout: 25),
-                      "Foregrounding must make a new SFTP read and display the changed server file.\n" + app.debugDescription)
-        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Connection paused while the app is in the background")).firstMatch.exists)
-        attachScreenshot("Foreground reconnect fetched changed server document")
-    }
-
     func testLocalNetworkDeniedAndRestored() throws {
         try enabled()
         let env = ProcessInfo.processInfo.environment
@@ -3184,6 +3157,25 @@ extension RealServerUITests {
         // The network comes back shortly; a Retry before then fails again and is offered again.
         _ = finishTransfers(in: app, within: 480)
         attachScreenshot("Transfer finished after Retry")
+    }
+
+    /// A document open when the app leaves the screen is read again over a new connection when it comes back.
+    /// The device lab puts the document back before each run and changes it when it reads the line this prints.
+    func testTransferServerDocumentChangedInTheBackgroundIsReadAgainOnReturn() throws {
+        try enabled()
+        let server = try transferServer()
+        let app = XCUIApplication.underTest(); app.launch()
+        openTransferFixture(in: app, server)
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "lifecycle.md,")).firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Before the background"].waitForExistence(timeout: 30), app.debugDescription)
+        XCUIDevice.shared.press(.home)
+        print("REMOTEFILES_LIFECYCLE_BACKGROUND_READY")
+        // Long enough for the app to close its connection as well as for the lab to change the file.
+        sleep(15)
+        app.activate()
+        XCTAssertTrue(app.staticTexts["Changed in the background"].waitForExistence(timeout: 30),
+                      "Returning reads the changed file without a manual refresh. " + app.debugDescription)
+        attachScreenshot("Changed document after returning")
     }
 
     func testTransferLeftInTheBackgroundGoesOnOrStopsAndCanBeFinished() throws {

@@ -110,7 +110,8 @@ On 23 September, two more journeys passed. Declining Local Network permission bl
 before host trust, and turning it on in Settings let **Try Again** connect
 (`testLocalNetworkDeniedAndRestored`). Three seconds after the app went to the background, the server
 had no SSH socket from it, and on return the reader showed a file changed meanwhile without a manual
-refresh (`testBackgroundReconnectsToChangedRealServerDocument`).
+refresh. The device lab now runs that journey
+(`testTransferServerDocumentChangedInTheBackgroundIsReadAgainOnReturn`).
 
 ## 31 October 2026 iPhone session
 

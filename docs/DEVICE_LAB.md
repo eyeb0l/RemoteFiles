@@ -53,7 +53,8 @@ markers the tests printed, what the lab did). Nothing goes to `/private/tmp`, wh
 - **transfers** — the real-server journeys of 21 November ([record](REAL_SERVER_ACCEPTANCE.md#21-november-2026-transfers-on-ipad)).
   The lab makes a 96 MiB file and an empty `inbox`, shapes the link to 16 Mbit/s, puts a 5 MiB file in RF Lab's
   Documents for the Files picker, authorises the key the app generates when the test prints it, cuts the network
-  for 25 seconds once the partial copy on the server reaches 25 MiB, and afterwards compares every copy in
+  for 25 seconds once the partial copy on the server reaches 25 MiB, changes a document while the app that has
+  it open is in the background, and afterwards compares every copy in
   `inbox` with its source. It fails on a leftover `.rf-upload-` file, and unless every journey that passed left
   its file there: one intact `big.bin` per copy journey, the upload, and a photo for the optional photo journey
   (counted only, as its source is unknown). A journey chosen alone with `--only` runs after
@@ -80,7 +81,8 @@ extend the interval manually for that session and restore it afterwards.
 ### Test output the lab acts on
 
 While a run holds the fixture, the lab reads the tests' output as it streams: a `REMOTEFILES_PUBLIC_KEY=` line
-authorises that key on the fixture, and the network-cut journey's start arms the cut described above. Add a new
+authorises that key on the fixture, the network-cut journey's start arms the cut described above, and
+`REMOTEFILES_LIFECYCLE_BACKGROUND_READY` changes the document that journey has open. Add a new
 reaction to `Hooks` in `scripts/device-lab.py` rather than writing a watcher; a test must still wait for its
 effect (for example by polling the server), because the lab acts after the line arrives.
 
@@ -133,8 +135,8 @@ without a person; "building blocks" means the lab has the pieces but no journey 
 | Step | Status |
 | --- | --- |
 | 2 Cellular over Tailscale | Person: iOS cannot turn Wi-Fi off. The lab shows whether the route is direct or relayed. |
-| 3 Refresh after a server change; interrupted refresh | Building blocks: the fixture's files on this Mac and `fault`; no journey yet. |
-| 4 Background/foreground teardown; encrypted key prompts; lock | `app suspend/resume/terminate`; prompts are UI journeys. Lock with a passcode: person. |
+| 3 Refresh after a server change; interrupted refresh | Lab, on return from the background: `--suite transfers`. Building blocks for the rest: the fixture's files on this Mac and `fault`. |
+| 4 Background/foreground teardown; encrypted key prompts; lock | Teardown and the fresh read on return: `--suite transfers`; also `app suspend/resume/terminate`. Prompts are UI journeys. Lock with a passcode: person. |
 | 5 Local Network denial and recovery | Person once: the tailnet fixture avoids the prompt; denying it changes the device's settings. |
 | 6 Appearance, Dynamic Type, Reduce Motion/Transparency | Lab: `--look`. VoiceOver on/off is automated (`voiceover`); judging what it reads is not. |
 | 7 Profiling on the device | Person or a separate `xctrace` run; the lab does not profile. |
