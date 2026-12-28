@@ -576,16 +576,11 @@ struct FolderView: View {
                 guard !Task.isCancelled, work == indexWork else { return }
                 if !first { contentIndex.invalidate(search: &search) }
                 first = false
-                do {
-                    let value = try await store.load(profile: profile, root: work.root.path)
-                    guard !Task.isCancelled, work == indexWork else { return }
-                    if value == nil { contentIndex.invalidate(search: &search) }
-                    contentIndex.receive(value, for: work)
-                } catch {
-                    guard !Task.isCancelled, work == indexWork else { return }
-                    contentIndex.invalidate(search: &search)
-                    contentIndex.receive(nil, for: work, failed: true)
-                }
+                var value: SearchIndexSnapshot?, failed = false
+                do { value = try await store.load(profile: profile, root: work.root.path) } catch { failed = true }
+                guard !Task.isCancelled, work == indexWork else { return }
+                if value == nil { contentIndex.invalidate(search: &search) }
+                contentIndex.receive(value, for: work, failed: failed)
             }
         } catch {
             guard !Task.isCancelled, work == indexWork else { return }
@@ -678,7 +673,6 @@ struct FolderView: View {
                             Text(searchScope == .contents ? "Searching… \(search.progress.filesSearched.formatted()) files checked"
                                  : search.progress.foldersSearched == 0 ? "Searching subfolders…"
                                  : "Searching… \(search.progress.foldersSearched.formatted()) folders")
-                                .contentTransition(.numericText())
                         }
                     } else {
                         Text(search.summary)
@@ -1458,18 +1452,14 @@ struct FileDropTarget: UIViewRepresentable {
 
 /// Splits a folder's rows into header-less sections, which look the same as one long list.
 ///
-/// To draw each new cell's separator, SwiftUI's `List` finds the cell's row by counting the rows of
-/// its section from the start (`ListDiffable.rowIndex(at:)`), so in one long section a cell costs
-/// more the further down it is. Scrolled 70% of the way down on an iPad Simulator, the 95th
-/// percentile frame was 57 ms in 10,000 rows and 268 ms in 100,000; in sections it was 17 ms in both.
-/// Sections have a cost of their own: 2,000 sections of 50 rows took 1.9 s to show 100,000 rows'
-/// first cells. A power of two near the square root of the count keeps both small.
+/// To draw each new cell's separator, SwiftUI's `List` counts the rows of its section from the start,
+/// so in one long section a cell costs more the further down it is. Thousands of small sections are
+/// slow to appear. A power of two near the square root of the count keeps both costs small.
 ///
-/// Rows stay sorted, so a row arriving or filtered out shifts every row after it across section
-/// boundaries, which SwiftUI diffs as moves between sections: one update while 100,000 rows arrived
-/// took 958 ms. So each revision of the rows gets new section identities and replaces the sections
-/// whole, which costs about what one long section's update did (143 ms against 112 ms). UIKit keeps
-/// the scroll offset, so unchanged rows stay where they were.
+/// A row arriving or filtered out shifts every row after it across section boundaries, which SwiftUI
+/// diffs slowly, as moves between sections. So each revision of the rows gets new section identities
+/// and replaces the sections whole. UIKit keeps the scroll offset, so unchanged rows stay where they
+/// were. docs/PERFORMANCE.md has the measurements.
 enum FolderRowSections {
     struct Identity: Hashable { let revision: Int; let section: Int }
 

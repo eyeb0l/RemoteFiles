@@ -121,7 +121,6 @@ private struct DownloadRow: View {
                     Text("\(stateText) · \(item.profile.name)")
                         .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .contentTransition(.numericText())
                 }
                 Spacer(minLength: 8)
                 trailingAction

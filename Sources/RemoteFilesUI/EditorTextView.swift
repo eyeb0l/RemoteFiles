@@ -9,9 +9,7 @@ enum EditorTextKind {
     case prose, code
     private static let proseExtensions: Set<String> = ["md", "markdown", "mdown", "mkd", "txt", "text"]
     init(filename: String) {
-        let name = filename.lowercased()
-        let suffix = name.contains(".") ? (name as NSString).pathExtension : ""
-        self = Self.proseExtensions.contains(suffix) ? .prose : .code
+        self = Self.proseExtensions.contains((filename.lowercased() as NSString).pathExtension) ? .prose : .code
     }
 }
 
@@ -329,12 +327,8 @@ final class EditorTextView: UITextView {
         if rect.minX < visibleLeft {
             contentOffset.x = max(minOffsetX, rect.minX - adjustedContentInset.left - 8)
         } else if rect.maxX > bounds.maxX {
-            let usageWidth = textLayoutManager.map {
-                ceil($0.usageBoundsForTextContainer.maxX + textContainerInset.left + textContainerInset.right)
-            } ?? 0
-            let fullWidth = max(contentSize.width, usageWidth)
-            if contentSize.width < fullWidth { contentSize.width = fullWidth }
-            let maxOffsetX = max(minOffsetX, fullWidth - bounds.width + adjustedContentInset.right)
+            if contentSize.width < laidOutWidth { contentSize.width = laidOutWidth }
+            let maxOffsetX = max(minOffsetX, contentSize.width - bounds.width + adjustedContentInset.right)
             contentOffset.x = min(maxOffsetX, rect.maxX - bounds.width + 8)
         }
     }
@@ -445,18 +439,17 @@ final class EditorTextView: UITextView {
     }
     static var attributes: [NSAttributedString.Key: Any] { [.font: font, .foregroundColor: UIColor.label] }
 
+    /// How wide the unwrapped text laid out so far is, or nothing when it wraps.
+    private var laidOutWidth: CGFloat {
+        guard !wraps, let manager = textLayoutManager else { return 0 }
+        return ceil(manager.usageBoundsForTextContainer.maxX + textContainerInset.left + textContainerInset.right)
+    }
+
     /// TextKit 2's `UITextView` resets `contentSize.width` to the viewport width even when wrapping is
     /// off; preserve the laid-out unwrapped width so horizontal scrolling stays reachable.
     override var contentSize: CGSize {
         get { super.contentSize }
-        set {
-            guard !wraps, let manager = textLayoutManager else {
-                super.contentSize = newValue
-                return
-            }
-            let needed = ceil(manager.usageBoundsForTextContainer.maxX + textContainerInset.left + textContainerInset.right)
-            super.contentSize = CGSize(width: max(newValue.width, needed), height: newValue.height)
-        }
+        set { super.contentSize = CGSize(width: max(newValue.width, laidOutWidth), height: newValue.height) }
     }
 
     /// Text keeps a readable measure on a wide screen, and there is room to scroll the last line well
@@ -486,10 +479,7 @@ final class EditorTextView: UITextView {
             if textContainerInset != insets { textContainerInset = insets }
         }
         super.layoutSubviews()
-        if !wraps, let manager = textLayoutManager {
-            let needed = ceil(manager.usageBoundsForTextContainer.maxX + textContainerInset.left + textContainerInset.right)
-            if contentSize.width < needed { contentSize.width = needed }
-        }
+        if contentSize.width < laidOutWidth { contentSize.width = laidOutWidth }
         // Update contentInset.left after super.layoutSubviews() and contentSize expansion,
         // so UIScrollView does not clamp horizontal scroll against a stale viewport width.
         if let leftContentInset = targetLeftContentInset, contentInset.left != leftContentInset {

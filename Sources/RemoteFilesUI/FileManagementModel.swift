@@ -45,8 +45,6 @@ import RemoteFilesCore
     /// What the last move or rename took out of a folder, until the folder on screen has shown it.
     @ObservationIgnored private var departed: (key: String, moves: [(from: String, to: String)])?
 
-    nonisolated init() {}
-
     private static func key(_ id: UUID, _ path: String) -> String { id.uuidString + "|" + path }
     func changeCount(_ id: UUID, path: String) -> Int { changes[Self.key(id, path), default: 0] }
     func noteChange(_ id: UUID, path: String) { changes[Self.key(id, path), default: 0] += 1 }
@@ -378,14 +376,12 @@ extension AppModel {
                 let saved = try await editor.saveFile(profile: profile, path: path, contents: contents, expecting: expecting,
                                                       limit: DocumentPolicy.previewByteLimit)
                 result = .success(saved)
-                guard let self, self.demo == startedInDemo else { return }
-                self.itemsChanged(on: profile.id, in: [RemotePath.parent(of: path)])
             } catch {
                 result = .failure(error)
-                guard let self, self.demo == startedInDemo else { return }
-                // A save cut off part-way may have changed the file, or left it as it was.
-                self.itemsChanged(on: profile.id, in: [RemotePath.parent(of: path)])
             }
+            guard let self, self.demo == startedInDemo else { return }
+            // After a failure too: a save cut off part-way may have changed the file, or left it as it was.
+            self.itemsChanged(on: profile.id, in: [RemotePath.parent(of: path)])
         }.value
         return try result.get()
     }

@@ -883,7 +883,9 @@ final class RemoteFilesUITests: XCTestCase {
             let server = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Studio Server · Demo, demo.invalid")).firstMatch
             XCTAssertTrue(server.waitForExistence(timeout: 10), app.debugDescription); server.tap()
             let empty = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Empty,")).firstMatch
-            XCTAssertTrue(empty.waitForExistence(timeout: 15), app.debugDescription); empty.tap()
+            XCTAssertTrue(empty.waitForExistence(timeout: 15), app.debugDescription)
+            XCTAssertTrue(app.buttons["Current reports, Link to folder"].exists, app.debugDescription)
+            empty.tap()
             XCTAssertTrue(app.navigationBars["Empty"].waitForExistence(timeout: 15), app.debugDescription)
             let here = app.buttons["copy-here"]
             XCTAssertTrue(here.waitForExistence(timeout: 15), app.debugDescription)

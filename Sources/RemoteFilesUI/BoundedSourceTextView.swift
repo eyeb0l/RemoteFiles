@@ -113,8 +113,8 @@ struct BoundedSourceTextView: UIViewRepresentable {
             result.addAttribute(.foregroundColor, value: run.color, range: run.range)
         }
         coordinator.lastRevealRange = nil
-        // Refresh identity must remain literal even for canonically equivalent Unicode.
-        if view.attributedText.string.utf8.elementsEqual(text.utf8), view.attributedText.isEqual(to: result) {
+        // Refresh identity must remain literal even for canonically equivalent Unicode, which `isEqual(to:)` tells apart.
+        if view.attributedText.isEqual(to: result) {
             revealIfNeeded(view, coordinator: coordinator)
             return
         }

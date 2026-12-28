@@ -482,7 +482,7 @@ final class AppModel {
         guard isForeground, !isDisconnecting, disconnectWork == nil, let downloads else { return }
         do {
             try downloads.enqueue(profile: profile, entry: entry.selectedForTransfer, service: demo ? demoDownloadTransport : downloadTransport,
-                onFailure: downloadFailureHandler())
+                onFailure: queueFailureHandler())
             sheet = .downloads
         }
         catch { errorMessage = error.localizedDescription }
@@ -501,7 +501,7 @@ final class AppModel {
             do {
                 try downloads.enqueue(profile: profile, entry: entry.selectedForTransfer,
                                       service: demo ? demoDownloadTransport : downloadTransport,
-                                      onFailure: downloadFailureHandler())
+                                      onFailure: queueFailureHandler())
             } catch { failures.append("\(RemotePath.displayName(entry.name)) — \(error.localizedDescription)") }
         }
         if !failures.isEmpty { errorMessage = "\(failures.count) couldn’t be queued.\n" + failures.prefix(3).joined(separator: "\n") }
@@ -511,21 +511,21 @@ final class AppModel {
         guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id) else { return }
         do {
             try downloads?.resume(item.id, profile: profile, service: demo ? demoDownloadTransport : downloadTransport,
-                                  onFailure: downloadFailureHandler())
+                                  onFailure: queueFailureHandler())
         } catch { errorMessage = error.localizedDescription }
     }
     func retryDownload(_ item: ManagedDownload) {
         guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id) else { return }
         do {
             try downloads?.retry(item.id, profile: profile, service: demo ? demoDownloadTransport : downloadTransport,
-                onFailure: downloadFailureHandler())
+                onFailure: queueFailureHandler())
         }
         catch { errorMessage = error.localizedDescription }
     }
-    /// A download this window queued keeps its place if the window enters or leaves Demo, as when it goes to the
-    /// background, and other windows keep the queue going. Its failure is then shown only in Downloads: a trust
-    /// or unlock prompt for a real server doesn't appear over Demo, nor one for Demo's over the real library.
-    private func downloadFailureHandler() -> (Error, ConnectionProfile) -> Void {
+    /// A download or transfer this window queued keeps its place if the window enters or leaves Demo, as when it
+    /// goes to the background, and other windows keep the queue going. Its failure is then shown only in its list:
+    /// a trust or unlock prompt for a real server doesn't appear over Demo, nor one for Demo's over the real library.
+    private func queueFailureHandler() -> (Error, ConnectionProfile) -> Void {
         let queuedInDemo = demo
         return { [weak self] error, profile in
             guard let self, self.demo == queuedInDemo else { return }
@@ -578,7 +578,7 @@ final class AppModel {
             used.insert(name)
             do {
                 try await transfers.enqueueUpload(consuming: file, named: name, to: profile, directory: directory, conflict: conflict,
-                                                  service: transport, onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
+                                                  service: transport, onFailure: queueFailureHandler(), onCompletion: transferCompletionHandler())
             } catch is CancellationError { return }
             catch { errorMessage = "“\(RemotePath.displayName(name))” wasn’t queued. \(error.localizedDescription)" }
         }
@@ -599,7 +599,7 @@ final class AppModel {
             used.insert(key)
             do {
                 try transfers.enqueueCopy(of: entry.selectedForTransfer, from: source, to: profile, directory: directory, conflict: conflict,
-                                          service: transport, onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
+                                          service: transport, onFailure: queueFailureHandler(), onCompletion: transferCompletionHandler())
             } catch { errorMessage = "“\(RemotePath.displayName(name))” wasn’t queued. \(error.localizedDescription)" }
         }
     }
@@ -608,7 +608,7 @@ final class AppModel {
         guard canTransfer, let transport = uploadTransport else { return }
         do {
             try transfers?.resume(item.id, profiles: item.profiles.compactMap { profile($0.id) }, service: transport,
-                                  onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
+                                  onFailure: queueFailureHandler(), onCompletion: transferCompletionHandler())
         } catch { errorMessage = error.localizedDescription }
     }
     /// Retry continues from the bytes the server kept. `conflict` answers a name that turned out to be taken.
@@ -617,7 +617,7 @@ final class AppModel {
         seenTransferProblems.remove(item.id)
         do {
             try transfers?.retry(item.id, profiles: item.profiles.compactMap { profile($0.id) }, conflict: conflict, service: transport,
-                                 onFailure: transferFailureHandler(), onCompletion: transferCompletionHandler())
+                                 onFailure: queueFailureHandler(), onCompletion: transferCompletionHandler())
         } catch { errorMessage = error.localizedDescription }
     }
     func removeTransfer(_ item: ManagedTransfer) { transfers?.remove(item.id, service: isForeground ? uploadTransport : nil) }
@@ -643,13 +643,6 @@ final class AppModel {
     /// The uploads and copies using a connection that are still in the Transfers list.
     func transfers(using profile: ConnectionProfile) -> [ManagedTransfer] {
         transfers?.items.filter { $0.profiles.contains { $0.id == profile.id } } ?? []
-    }
-    private func transferFailureHandler() -> (Error, ConnectionProfile) -> Void {
-        let queuedInDemo = demo
-        return { [weak self] error, profile in
-            guard let self, self.demo == queuedInDemo else { return }
-            self.handleDownloadFailure(error, profile: profile)
-        }
     }
     private func transferCompletionHandler() -> (ManagedTransfer) -> Void {
         let queuedInDemo = demo

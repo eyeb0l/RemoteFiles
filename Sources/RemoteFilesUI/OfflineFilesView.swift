@@ -149,7 +149,17 @@ struct OfflinePinActions: View {
 
 struct OfflinePinProgress: View {
     let model: AppModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// At the largest text sizes one line holds a word or two, so what is said gets room to be read.
+    private var lines: Int { dynamicTypeSize.isAccessibilitySize ? 3 : 1 }
+    private var progress: String {
+        var parts = [model.pinProgress.sizeLabel()]
+        if let folder = model.folderPinProgress {
+            parts += ["\(folder.files) files", "\(folder.folders) folders"]
+            if folder.skippedLinks > 0 { parts.append("\(folder.skippedLinks) links skipped") }
+        }
+        return parts.joined(separator: " · ")
+    }
     var body: some View {
         if let folder = model.offlineReview {
             OfflineUpdateReview(model: model, folder: folder).id(folder.id)
@@ -157,7 +167,7 @@ struct OfflinePinProgress: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
                     Text(model.cancellingPin ? "Cancelling save…" : "Saving \(RemotePath.displayName(name)) offline…")
-                        .font(.footnote.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        .font(.footnote.weight(.medium)).lineLimit(lines).truncationMode(.middle)
                     Spacer(minLength: 4)
                     Button { model.cancelOfflinePin() } label: {
                         Text("Cancel").font(.footnote).frame(minHeight: 44).padding(.leading, 12).contentShape(Rectangle())
@@ -166,15 +176,7 @@ struct OfflinePinProgress: View {
                     .disabled(model.cancellingPin)
                 }
                 ThinProgress(fraction: model.pinProgress.fraction)
-                HStack(spacing: 4) {
-                    Text(model.pinProgress.sizeLabel()).monospacedDigit()
-                    if let folder = model.folderPinProgress {
-                        Text("· \(folder.files) files · \(folder.folders) folders")
-                        if folder.skippedLinks > 0 { Text("· \(folder.skippedLinks) links skipped") }
-                    }
-                }
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                .contentTransition(.numericText())
+                Text(progress).font(.caption).foregroundStyle(.secondary).lineLimit(lines).monospacedDigit()
                 if let file = model.folderPinProgress?.currentFile {
                     Text(file).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
@@ -182,7 +184,8 @@ struct OfflinePinProgress: View {
             .padding(.horizontal, 16).padding(.bottom, 10)
             .glassEffect(.regular, in: .rect(cornerRadius: 20))
             .padding(.horizontal, 12).padding(.bottom, 4)
-            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+            // It stays over whatever is on screen until the save ends, so at the largest sizes it stops growing.
+            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("offline-save-progress")
         } else if let summary = model.offlineSummary {
@@ -318,7 +321,6 @@ struct OfflineFilesView: View {
         }
     }
     private var storedBytes: Int64 { Int64(model.offlinePins.reduce(0) { $0 + $1.byteCount }) }
-    private static let storageLimit: Int64 = 512 * 1024 * 1024
     /// In the limit's own unit: ByteCountFormatter's megabytes would show a full store as 536.9 MB.
     private var storedMebibytes: String {
         (Double(storedBytes) / 1_048_576).formatted(.number.precision(.fractionLength(1)))
@@ -384,8 +386,8 @@ struct OfflineFilesView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if !model.offlinePins.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
-                            ThinProgress(fraction: Double(storedBytes) / Double(Self.storageLimit))
-                            Text("\(model.offlinePins.count) of 100 files · \(storedMebibytes) of 512 MiB")
+                            ThinProgress(fraction: Double(storedBytes) / Double(OfflineFileStore.maximumStoredBytes))
+                            Text("\(model.offlinePins.count) of \(OfflineFileStore.maximumFiles) files · \(storedMebibytes) of \(OfflineFileStore.maximumStoredBytes / 1_048_576) MiB")
                                 .monospacedDigit()
                         }
                     }

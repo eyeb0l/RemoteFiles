@@ -106,22 +106,19 @@ struct FolderListing: Sendable {
     let rows: [FolderRow]
     let defaultRows: [FolderRow]
     init(_ snapshot: DirectorySnapshot) {
-        path = snapshot.path
-        rows = Self.sortedByName(snapshot.entries).map(FolderRow.init)
+        self.init(path: snapshot.path, rows: Self.sortedByName(snapshot.entries).map(FolderRow.init))
+    }
+    private init(path: String, rows: [FolderRow]) {
+        self.path = path; self.rows = rows
         // Without hidden names the two arrays share one buffer.
         defaultRows = rows.contains { RemotePath.isHidden($0.entry.name) } ? rows.filter { !RemotePath.isHidden($0.entry.name) } : rows
-    }
-    private init(path: String, rows: [FolderRow], defaultRows: [FolderRow]) {
-        self.path = path; self.rows = rows; self.defaultRows = defaultRows
     }
     /// This listing without the rows at `paths`, in the same order. With nothing to remove it is the same listing.
     /// Paths are told apart by their bytes, so a name is never taken out with another that differs from it
     /// only in how an accent is written.
     func removing(_ paths: Set<RemotePathKey>) -> FolderListing {
         guard !paths.isEmpty, rows.contains(where: { paths.contains(RemotePathKey($0.id)) }) else { return self }
-        let kept = rows.filter { !paths.contains(RemotePathKey($0.id)) }
-        return FolderListing(path: path, rows: kept,
-                             defaultRows: kept.contains { RemotePath.isHidden($0.entry.name) } ? kept.filter { !RemotePath.isHidden($0.entry.name) } : kept)
+        return FolderListing(path: path, rows: rows.filter { !paths.contains(RemotePathKey($0.id)) })
     }
     /// This listing with the row at `source` under the name it was just given, where that name sorts. The
     /// folder is listed again after a rename, which confirms it; this is what shows meanwhile.
