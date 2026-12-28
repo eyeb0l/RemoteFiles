@@ -1,4 +1,3 @@
-<a id="reader-and-preview-behavior"></a>
 # Reading and previewing files
 
 [Documentation](README.md) · [RemoteFiles](../README.md)
@@ -9,7 +8,6 @@ Choose **Document actions → Show in Folder** to reveal a remote file in its co
 
 With VoiceOver, opening a file moves focus to the reader's title heading, on both the phone's navigation stack and the iPad workspace. The title remains available while the loading placeholder becomes the document, so swiping forwards reaches the content instead of starting at the bottom toolbar. Bounded source previews also keep their first-line correction when syntax colouring replaces their accessibility elements.
 
-<a id="reader-scope"></a>
 ## What can I open?
 
 | File | Preview and limits |
@@ -38,7 +36,6 @@ Use fenced code with the language `mermaid` for diagrams. Use `$…$` or `\(…\
 
 Rich previews allow up to 32 diagrams (32 KiB and 250 edges each) and 128 equations (16 KiB each). Mermaid configuration directives and trusted TeX commands are disabled. Unsupported or oversized notation remains readable as literal text. Math uses native MathML; no remote fonts or renderer scripts are fetched. Rich-preview scroll restoration uses coordinates, and code fences remain plain code. Use Source to search literal notation that has become a diagram or equation.
 
-<a id="document-navigation-and-original-export"></a>
 ## Find your place
 
 - **Find:** Choose **Find** in the reader's bottom bar to search rendered Markdown, plain text or unlocked PDFs and move between matches. In Source mode it searches the literal source; HTML and SVG offer **Find in Source** (switching back to Rendered closes Find). Search is local, case- and diacritic-insensitive, and limited to 1,000 results in text and 500 in PDFs.
@@ -55,7 +52,6 @@ Deferred Markdown blocks keep the visible location when their measured heights
 arrive after a busy main-thread layout. The bounded correction applies the final
 measured change before stopping; an active scroll takes priority.
 
-<a id="long-documents"></a>
 ## Large logs
 
 For a larger **.log**, **.ndjson** or **.jsonl** file, **Last 200 Lines** reads a complete snapshot of up to 8 MiB. The viewer screens the whole file for private keys before selecting the last lines, and shows only the bytes it screened, so a log can be written to while it is open. It refuses a log with part of a key in it: a line that names a private key beside dashes, as a key's first and last lines do. A line that only mentions a private key is fine. A leading block of encoded lines can be part of a private key carried over during log rotation. The viewer withholds these logs, including indented continuations. This can also prevent a log that starts with ordinary encoded data from opening. **Load Earlier Lines** reveals 200 more lines from that snapshot. **Refresh** checks a new snapshot and **Follow** requests one every ten seconds while active. This can use up to 8 MiB per refresh. The viewer is read-only and the editor retains its 2 MiB limit.
@@ -126,10 +122,8 @@ Choose **Save Original to Files** in the reader toolbar to save a copy through t
 
 For a persistent queue of arbitrary originals, use **Download** in a file’s folder context menu and manage it in **Downloads**. See [managed downloads](DOWNLOADS.md).
 
-<a id="offline-copies"></a>
 For an on-device copy available without SFTP, choose **Document actions → Keep Offline**. To save a folder tree, choose **Folder actions → Keep Folder Offline**. Offline copies update only when requested. See [offline files and folders](OFFLINE_FILES.md) for limits, local links and preview differences.
 
-<a id="json-and-svg-previews"></a>
 ## SVG previews
 
 Rendered SVG supports a static subset (paths, shapes, groups, gradients, local references and text), up to 512 KiB, 10,000 elements and 64 levels. An unsupported, malformed or overly complex SVG shows an explanation while keeping source available.

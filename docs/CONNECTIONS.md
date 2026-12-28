@@ -22,7 +22,6 @@ RemoteFiles cannot turn on SSH or make the server reachable for you.
 
 Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.md) write only what you ask for. The optional [public-key installer](PUBLIC_KEY_INSTALLATION.md) is a separate operation that can add a key to the selected account's `~/.ssh/authorized_keys` after your confirmation.
 
-<a id="connect-a-unix-system"></a>
 ## Set up a connection
 
 1. **Enable SSH and SFTP.** On macOS, use **System Settings → General → Sharing → Remote Login**. On Linux or another Unix system, enable OpenSSH and its SFTP subsystem using that system's documentation. Keep the server awake and reachable, and ensure the account can read the project directory.
@@ -49,7 +48,7 @@ Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.
 
 SSH login uses the configured connection timeout, including when connecting through a jump host. The first connection on a local network may require iOS Local Network permission. A timeout alone does not tell you what failed. Check that the server is awake, SSH and SFTP are running, the hostname and port are correct, any VPN or tunnel is connected, network policy permits access, and the app has Local Network permission if needed. If you declined it, turn RemoteFiles on in Settings → Privacy & Security → Local Network.
 
-If the app says it and the server have no secure connection method in common, the server lacks at least one of the algorithm types RemoteFiles needs: AES-GCM encryption (`aes128-gcm@openssh.com` or `aes256-gcm@openssh.com`), Curve25519 or elliptic-curve Diffie-Hellman key exchange, or an Ed25519 or ECDSA host key. The SSH library does not report which one failed, and RemoteFiles does not fall back to weaker algorithms. A missing cipher is the usual cause: some servers, including Dropbear on routers and small storage devices, don't offer AES-GCM. The server's administrator has to enable what is missing. See [server compatibility](SERVER_COMPATIBILITY.md#nas-stand-ins-9-november-2026).
+If the app says it and the server have no secure connection method in common, the server lacks at least one of the algorithm types RemoteFiles needs: AES-GCM encryption (`aes128-gcm@openssh.com` or `aes256-gcm@openssh.com`), Curve25519 or elliptic-curve Diffie-Hellman key exchange, or an Ed25519 or ECDSA host key. The message lists all of them, and RemoteFiles does not fall back to weaker algorithms. A missing cipher is the usual cause: some servers, including Dropbear on routers and small storage devices, don't offer AES-GCM. The server's administrator has to enable what is missing. See [server compatibility](SERVER_COMPATIBILITY.md#nas-stand-ins-9-november-2026).
 
 If a host key changes, stop and verify the new fingerprint through a trusted channel before resetting trust. A changed key can be legitimate, but can also mean you reached a different server.
 

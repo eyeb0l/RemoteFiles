@@ -44,9 +44,7 @@ post-reflow scroll request competes with app-owned anchor restoration. The
 reader waits up to five seconds for WebKit's first native layout before restoring
 and tracking scrolls. DOM readiness can arrive earlier, and the first commit can
 reset the native offset to the top. On a simulator that commit came 3.7–6.9 seconds after
-load in four runs of five and later than 7 in the other, so the wait doesn't always cover it. Script-only pages skip this wait. Offline
-HTML keeps an in-session position but still does not persist history across
-launches.
+load in four runs of five and later than 7 in the other, so the wait doesn't always cover it. Script-only pages skip this wait.
 
 An entry file containing an empty root element and a module script, such as the
 React entry in the supplied screenshot, has no static page to display. The view
