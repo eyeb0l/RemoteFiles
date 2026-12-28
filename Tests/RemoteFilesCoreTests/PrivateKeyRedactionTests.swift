@@ -64,16 +64,16 @@ enum SyntheticKey {
 }
 
 final class PrivateKeyRedactionTests: XCTestCase {
-    private func assertHidden(_ text: String, key: String, file: StaticString = #filePath, line: UInt = #line) {
+    private func assertHidden(_ text: String, key: String, _ name: String = "", file: StaticString = #filePath, line: UInt = #line) {
         let result = PrivateKeyRedaction.redact(text)
-        XCTAssertGreaterThan(result.hiddenKeys, 0, "Found no key", file: file, line: line)
+        XCTAssertGreaterThan(result.hiddenKeys, 0, "Found no key \(name)", file: file, line: line)
         // A failure's message says where, never the text, so a real key can't reach a log.
         let survivors = SyntheticKey.fragments(of: key).filter { fragment in
             result.text.contains(fragment) || result.text.contains(fragment.replacingOccurrences(of: "/", with: "\\/"))
         }
-        XCTAssertEqual(survivors.count, 0, "\(survivors.count) fragments survived", file: file, line: line)
-        XCTAssertEqual(result.text.utf16.count, text.utf16.count, "UTF-16 length", file: file, line: line)
-        XCTAssertEqual(lineCount(result.text), lineCount(text), "Lines", file: file, line: line)
+        XCTAssertEqual(survivors.count, 0, "\(survivors.count) fragments survived \(name)", file: file, line: line)
+        XCTAssertEqual(result.text.utf16.count, text.utf16.count, "UTF-16 length \(name)", file: file, line: line)
+        XCTAssertEqual(lineCount(result.text), lineCount(text), "Lines \(name)", file: file, line: line)
     }
     private func lineCount(_ text: String) -> Int { text.reduce(1) { $1.isNewline ? $0 + 1 : $0 } }
 
@@ -168,17 +168,7 @@ final class PrivateKeyRedactionTests: XCTestCase {
                 ("Cut off, then prose", cut + "\n\nThat was cut off, sorry about that everyone.\n"),
                 ("Two keys", key + "\n" + SyntheticKey.pem("EC", seed: 99)),
             ]
-            for (name, text) in cases {
-                let result = PrivateKeyRedaction.redact(text)
-                XCTAssertGreaterThan(result.hiddenKeys, 0, name)
-                let isCut = name.hasPrefix("Cut")
-                let survivors = SyntheticKey.fragments(of: isCut ? cut : key).filter { fragment in
-                    result.text.contains(fragment) || result.text.contains(fragment.replacingOccurrences(of: "/", with: "\\/"))
-                }
-                XCTAssertEqual(survivors.count, 0, "\(name): \(survivors.count) fragments survived")
-                XCTAssertEqual(result.text.utf16.count, text.utf16.count, name)
-                XCTAssertEqual(lineCount(result.text), lineCount(text), name)
-            }
+            for (name, text) in cases { assertHidden(text, key: name.hasPrefix("Cut") ? cut : key, name) }
         }
     }
 

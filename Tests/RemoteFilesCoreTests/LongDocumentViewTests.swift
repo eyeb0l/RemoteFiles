@@ -27,6 +27,50 @@ private struct LongDocumentFixture: View {
     }
 }
 
+/// The widest band of the middle of the screen that none of `frames`, in the window's coordinates, covers.
+@MainActor private func widestBareBand(_ window: UIWindow, _ frames: [CGRect]) -> CGFloat {
+    var y: CGFloat = 200, widest: CGFloat = 0
+    let bottom = window.bounds.height - 200
+    for frame in frames.filter({ $0.height > 0 }).sorted(by: { $0.minY < $1.minY }) where frame.maxY > y {
+        if frame.minY > y { widest = max(widest, min(frame.minY, bottom) - y) }
+        y = frame.maxY
+        if y >= bottom { break }
+    }
+    return y < bottom ? max(widest, bottom - y) : widest
+}
+
+private func isListingOrTable(_ run: AttributedString.Runs.Run) -> Bool {
+    run.presentationIntent?.components.contains {
+        switch $0.kind {
+        case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
+        default: false
+        }
+    } ?? false
+}
+
+/// A part's UTF-16 length without its listings and tables. Counted here, not with the app's
+/// `selectableLength`, because it is what that is checked against.
+private func proseUnits(_ part: MarkdownPart) -> Int {
+    guard case .text(let text) = part.content else { return 0 }
+    return text.runs.filter { !isListingOrTable($0) }.reduce(0) { $0 + text[$1.range].utf16.count }
+}
+
+private extension ProsePieceView {
+    func show(_ layout: ProseLayout, traits: ProseTraits, openURL: OpenURLAction = .init { _ in .handled }, selectionEnabled: Bool = true) {
+        apply(layout: layout, traits: traits, openURL: openURL, selectionEnabled: selectionEnabled, selectionGroup: nil,
+              revealID: nil, revealCoordinator: nil, geometryCache: nil, onSelectionChanged: nil)
+    }
+}
+
+private extension UIAccessibilityCustomRotor {
+    func link(_ direction: UIAccessibilityCustomRotor.Direction, from element: UIAccessibilityElement) -> UIAccessibilityCustomRotorItemResult? {
+        let predicate = UIAccessibilityCustomRotorSearchPredicate()
+        predicate.searchDirection = direction
+        predicate.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: element, targetRange: nil)
+        return itemSearchBlock(predicate)
+    }
+}
+
 /// A long rendered document has views only for the pieces near the screen, and what is on screen
 /// stays where it is while the pieces around it take their heights. See "Long documents" in
 /// docs/READER.md.
@@ -109,18 +153,6 @@ private struct LongDocumentFixture: View {
         }
     }
 
-    /// The widest band of the middle of the screen that none of `frames`, in the window's coordinates, covers.
-    private func widestBareBand(_ window: UIWindow, _ frames: [CGRect]) -> CGFloat {
-        var y: CGFloat = 200, widest: CGFloat = 0
-        let bottom = window.bounds.height - 200
-        for frame in frames.filter({ $0.height > 0 }).sorted(by: { $0.minY < $1.minY }) where frame.maxY > y {
-            if frame.minY > y { widest = max(widest, min(frame.minY, bottom) - y) }
-            y = frame.maxY
-            if y >= bottom { break }
-        }
-        return y < bottom ? max(widest, bottom - y) : widest
-    }
-
     private func keeper(_ root: UIView) -> LongDocumentKeeper? {
         if let probe = root as? LongDocumentBridge.Probe { return probe.keeper }
         return root.subviews.lazy.compactMap { self.keeper($0) }.first
@@ -191,22 +223,12 @@ private struct LongDocumentFixture: View {
         func stop() { link?.invalidate(); link = nil }
         @objc private func tick() {
             var now: [ObjectIdentifier: CGRect] = [:]
-            var covered: [ClosedRange<CGFloat>] = []
             for text in views(window) {
                 let frame = text.convert(text.bounds, to: window)
                 guard frame.maxY > 0, frame.minY < window.bounds.height, frame.height > 0 else { continue }
                 now[ObjectIdentifier(text)] = frame
-                covered.append(frame.minY...frame.maxY)
             }
-            // The widest band of the middle of the screen with no text over it.
-            var y: CGFloat = 200
-            let bottom = window.bounds.height - 200
-            for range in covered.sorted(by: { $0.lowerBound < $1.lowerBound }) where range.upperBound > y {
-                if range.lowerBound > y { widestGap = max(widestGap, min(range.lowerBound, bottom) - y) }
-                y = range.upperBound
-                if y >= bottom { break }
-            }
-            if y < bottom { widestGap = max(widestGap, bottom - y) }
+            widestGap = max(widestGap, widestBareBand(window, Array(now.values)))
             let expected = lastScrolled - scrolled
             for (key, frame) in now {
                 guard let before = last[key], abs(before.height - frame.height) < 0.5 else { continue }
@@ -297,20 +319,26 @@ private struct LongDocumentFixture: View {
         XCTAssertLessThan(sampler.widestGap, 120, "The middle of the screen was without text")
     }
 
+    /// Reads two thirds of the way down, leaves the document and returns the place its history now holds.
+    private func placeLeftTwoThirdsDown(_ text: String, savedIn file: URL, id: UUID) async throws -> LongDocumentLayout.Place {
+        let state = LongDocumentFixtureState()
+        await state.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
+        let (window, scroll, _) = try await open(text, state)
+        try await settle(scroll)
+        scroll.contentOffset.y = (scroll.contentSize.height * 2 / 3).rounded()
+        try await settle(scroll, for: .milliseconds(1_500))
+        let left = try await place(state, scroll)
+        await state.position.flush()
+        window.close()
+        return left
+    }
+
     func testAPlaceReadBeforeIsShownWhenTheDocumentOpens() async throws {
         // Through the reader's history on disk, as leaving a document and opening it again goes.
         let text = Self.source(bytes: 600_000)
         let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
-        let first = LongDocumentFixtureState()
-        await first.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
-        let (firstWindow, firstScroll, _) = try await open(text, first)
-        try await settle(firstScroll)
-        firstScroll.contentOffset.y = (firstScroll.contentSize.height * 2 / 3).rounded()
-        try await settle(firstScroll, for: .milliseconds(1_500))
-        let saved = try await place(first, firstScroll)
+        let saved = try await placeLeftTwoThirdsDown(text, savedIn: file, id: id)
         XCTAssertGreaterThan(saved.piece, 100)
-        await first.position.flush()
-        firstWindow.close()
 
         let state = LongDocumentFixtureState()
         await state.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
@@ -358,15 +386,7 @@ private struct LongDocumentFixture: View {
     func testAHeadingAskedForWhileAPlaceIsBeingRestoredIsWhereTheScreenStays() async throws {
         let text = Self.source(bytes: 600_000)
         let file = temporaryURL().appendingPathComponent("positions.json"), id = UUID()
-        let first = LongDocumentFixtureState()
-        await first.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
-        let (firstWindow, firstScroll, _) = try await open(text, first)
-        try await settle(firstScroll)
-        firstScroll.contentOffset.y = (firstScroll.contentSize.height * 2 / 3).rounded()
-        try await settle(firstScroll, for: .milliseconds(1_500))
-        let saved = try await place(first, firstScroll)
-        await first.position.flush()
-        firstWindow.close()
+        let saved = try await placeLeftTwoThirdsDown(text, savedIn: file, id: id)
 
         let state = LongDocumentFixtureState()
         await state.position.prepare(text: text, store: ReadingPositionStore(fileURL: file), connectionID: id, path: "/long.md")
@@ -432,7 +452,7 @@ private struct LongDocumentFixture: View {
         scroll.contentOffset.y += scroll.bounds.height * 30
         XCTAssertGreaterThan(widestBareBand(window, texts()), 300, "The move did not leave the text behind, and shows nothing")
         XCTAssertEqual(lines().count, 0)
-        try await waitUntil(4, { self.widestBareBand(window, texts()) < 60 }, "The text was never built")
+        try await waitUntil(4, { widestBareBand(window, texts()) < 60 }, "The text was never built")
         XCTAssertEqual(lines().count, 0)
 
         // On the way somewhere, the same move has lines over all of the screen but the space between two pieces.
@@ -497,7 +517,7 @@ private struct LongDocumentFixture: View {
         // move; with nothing moved it has stopped, and the text is built.
         try await Task.sleep(for: .milliseconds(60))
         XCTAssertFalse(keeper.fingerMayFlickOn)
-        try await waitUntil(2, { self.widestBareBand(window, texts()) < 60 }, "A finger that stopped was given no text")
+        try await waitUntil(2, { widestBareBand(window, texts()) < 60 }, "A finger that stopped was given no text")
 
         // A finger that comes down and drags slowly has waited long enough after a moment.
         keeper.fingerSpeedForTests = 500
@@ -509,7 +529,7 @@ private struct LongDocumentFixture: View {
             scroll.contentOffset.y += 2
         }
         XCTAssertFalse(keeper.fingerMayFlickOn)
-        try await waitUntil(2, { self.widestBareBand(window, texts()) < 60 }, "A finger dragging slowly was given no text")
+        try await waitUntil(2, { widestBareBand(window, texts()) < 60 }, "A finger dragging slowly was given no text")
 
         // Fast scrollbar-thumb scrubbing moves contentOffset rapidly with zero pan velocity.
         keeper.fingerSpeedForTests = nil
@@ -522,7 +542,7 @@ private struct LongDocumentFixture: View {
         }
         try await Task.sleep(for: .milliseconds(60))
         XCTAssertFalse(keeper.fingerMayFlickOn, "Pausing the scrubber immediately allows text to build")
-        try await waitUntil(2, { self.widestBareBand(window, texts()) < 60 }, "A paused scrubber was given no text")
+        try await waitUntil(2, { widestBareBand(window, texts()) < 60 }, "A paused scrubber was given no text")
         keeper.fingerIsDown = false; keeper.isMoving = false; keeper.fingerSpeedForTests = nil
     }
 
@@ -803,10 +823,7 @@ private struct LongDocumentFixture: View {
         let nextFromParagraphElem = try XCTUnwrap(nextFromParagraph.targetElement as? UIAccessibilityElement)
         XCTAssertEqual(nextFromParagraphElem.accessibilityLabel, "Quote Link")
         XCTAssertTrue(axElements.contains { $0 === nextFromParagraphElem })
-        let prevPredicate = UIAccessibilityCustomRotorSearchPredicate()
-        prevPredicate.searchDirection = .previous
-        prevPredicate.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: midParagraph, targetRange: nil)
-        let prevFromParagraph = try XCTUnwrap(linkRotor.itemSearchBlock(prevPredicate))
+        let prevFromParagraph = try XCTUnwrap(linkRotor.link(.previous, from: midParagraph))
         XCTAssertEqual((prevFromParagraph.targetElement as? UIAccessibilityElement)?.accessibilityLabel, "Guide Link")
 
         // 5. Verify Find reveal scrolls into a tall tiled ProsePieceView to the distant needle,
@@ -994,17 +1011,7 @@ private struct LongDocumentFixture: View {
         let linkLayout = ProseLayoutEngine.layout(linkOnlyDoc, width: 320, style: style, traits: traits)
         let pieceView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: linkLayout.size.height))
         var openedURLs: [URL] = []
-        pieceView.apply(
-            layout: linkLayout,
-            traits: traits,
-            openURL: OpenURLAction { url in openedURLs.append(url); return .handled },
-            selectionEnabled: false,
-            selectionGroup: nil,
-            revealID: nil,
-            revealCoordinator: nil,
-            geometryCache: nil,
-            onSelectionChanged: nil
-        )
+        pieceView.show(linkLayout, traits: traits, openURL: OpenURLAction { url in openedURLs.append(url); return .handled }, selectionEnabled: false)
         // Selection disabled: no UITextInteractionView, but fallback tap recognizer is installed.
         XCTAssertFalse(pieceView.subtree.contains { $0 is UITextInteractionView })
         XCTAssertFalse(pieceView.gestureRecognizers?.isEmpty ?? true, "Links must keep a tap handler when selection is disabled")
@@ -1018,17 +1025,7 @@ private struct LongDocumentFixture: View {
         XCTAssertTrue(linkAX[2].accessibilityTraits.contains(.link))
         // Replace openURL and verify cached accessibility elements route to the NEW closure.
         var secondOpened: [URL] = []
-        pieceView.apply(
-            layout: linkLayout,
-            traits: traits,
-            openURL: OpenURLAction { url in secondOpened.append(url); return .handled },
-            selectionEnabled: true,
-            selectionGroup: nil,
-            revealID: nil,
-            revealCoordinator: nil,
-            geometryCache: nil,
-            onSelectionChanged: nil
-        )
+        pieceView.show(linkLayout, traits: traits, openURL: OpenURLAction { url in secondOpened.append(url); return .handled })
         XCTAssertTrue(linkAX[0].accessibilityActivate())
         XCTAssertTrue(linkAX[2].accessibilityActivate())
         XCTAssertTrue(openedURLs.isEmpty)
@@ -1045,17 +1042,7 @@ private struct LongDocumentFixture: View {
         )
         let sameLineLayout1 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 320, style: style, traits: traits)
         let sameLineView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: sameLineLayout1.size.height))
-        sameLineView.apply(
-            layout: sameLineLayout1,
-            traits: traits,
-            openURL: OpenURLAction { _ in .handled },
-            selectionEnabled: true,
-            selectionGroup: nil,
-            revealID: nil,
-            revealCoordinator: nil,
-            geometryCache: nil,
-            onSelectionChanged: nil
-        )
+        sameLineView.show(sameLineLayout1, traits: traits)
         let axBeforeRefresh = try XCTUnwrap(sameLineView.accessibilityElements as? [UIAccessibilityElement])
         let staleFirst = try XCTUnwrap(axBeforeRefresh.first { $0.accessibilityLabel == "First" })
         let staleSecond = try XCTUnwrap(axBeforeRefresh.first { $0.accessibilityLabel == "Second" })
@@ -1064,37 +1051,18 @@ private struct LongDocumentFixture: View {
         // Trigger a layout refresh that rebuilds cached accessibilityElements with new object identities.
         let sameLineLayout2 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 360, style: style, traits: traits)
         sameLineView.frame = CGRect(x: 0, y: 0, width: 360, height: sameLineLayout2.size.height)
-        sameLineView.apply(
-            layout: sameLineLayout2,
-            traits: traits,
-            openURL: OpenURLAction { _ in .handled },
-            selectionEnabled: true,
-            selectionGroup: nil,
-            revealID: nil,
-            revealCoordinator: nil,
-            geometryCache: nil,
-            onSelectionChanged: nil
-        )
+        sameLineView.show(sameLineLayout2, traits: traits)
         let refreshedRotor = try XCTUnwrap(sameLineView.accessibilityCustomRotors?.first { $0.systemRotorType == .link })
         let refreshedAX = try XCTUnwrap(sameLineView.accessibilityElements as? [UIAccessibilityElement])
-        let nextFromStaleFirst = UIAccessibilityCustomRotorSearchPredicate()
-        nextFromStaleFirst.searchDirection = .next
-        nextFromStaleFirst.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: staleFirst, targetRange: nil)
-        let rotorToSecond = try XCTUnwrap(refreshedRotor.itemSearchBlock(nextFromStaleFirst))
+        let rotorToSecond = try XCTUnwrap(refreshedRotor.link(.next, from: staleFirst))
         XCTAssertEqual((rotorToSecond.targetElement as? UIAccessibilityElement)?.accessibilityLabel, "Second",
                        "Links rotor .next from stale pre-refresh First must advance to Second without repeating First")
         XCTAssertTrue(refreshedAX.contains { $0 === (rotorToSecond.targetElement as AnyObject) })
 
-        let nextFromStaleSecond = UIAccessibilityCustomRotorSearchPredicate()
-        nextFromStaleSecond.searchDirection = .next
-        nextFromStaleSecond.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: staleSecond, targetRange: nil)
-        XCTAssertNil(refreshedRotor.itemSearchBlock(nextFromStaleSecond),
+        XCTAssertNil(refreshedRotor.link(.next, from: staleSecond),
                      "Links rotor .next from stale pre-refresh Second must not move backwards to First or repeat Second")
 
-        let prevFromStaleSecond = UIAccessibilityCustomRotorSearchPredicate()
-        prevFromStaleSecond.searchDirection = .previous
-        prevFromStaleSecond.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: staleSecond, targetRange: nil)
-        let rotorBackToFirst = try XCTUnwrap(refreshedRotor.itemSearchBlock(prevFromStaleSecond))
+        let rotorBackToFirst = try XCTUnwrap(refreshedRotor.link(.previous, from: staleSecond))
         XCTAssertEqual((rotorBackToFirst.targetElement as? UIAccessibilityElement)?.accessibilityLabel, "First",
                        "Links rotor .previous from stale pre-refresh Second must resolve to First")
 
@@ -1106,17 +1074,7 @@ private struct LongDocumentFixture: View {
         )
         let twoListsLayout1 = ProseLayoutEngine.layout(twoListsDoc, width: 320, style: style, traits: traits)
         let twoListsView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: twoListsLayout1.size.height))
-        twoListsView.apply(
-            layout: twoListsLayout1,
-            traits: traits,
-            openURL: OpenURLAction { _ in .handled },
-            selectionEnabled: true,
-            selectionGroup: nil,
-            revealID: nil,
-            revealCoordinator: nil,
-            geometryCache: nil,
-            onSelectionChanged: nil
-        )
+        twoListsView.show(twoListsLayout1, traits: traits)
         let twoListsAXBefore = try XCTUnwrap(twoListsView.accessibilityElements as? [UIAccessibilityElement])
         let firstMarkers = twoListsAXBefore.filter { $0.accessibilityLabel == "1." }
         XCTAssertEqual(firstMarkers.count, 2, "Expected two distinct '1.' ordered list markers in the piece")
@@ -1124,22 +1082,9 @@ private struct LongDocumentFixture: View {
 
         let twoListsLayout2 = ProseLayoutEngine.layout(twoListsDoc, width: 360, style: style, traits: traits)
         twoListsView.frame = CGRect(x: 0, y: 0, width: 360, height: twoListsLayout2.size.height)
-        twoListsView.apply(
-            layout: twoListsLayout2,
-            traits: traits,
-            openURL: OpenURLAction { _ in .handled },
-            selectionEnabled: true,
-            selectionGroup: nil,
-            revealID: nil,
-            revealCoordinator: nil,
-            geometryCache: nil,
-            onSelectionChanged: nil
-        )
+        twoListsView.show(twoListsLayout2, traits: traits)
         let twoListsRotor = try XCTUnwrap(twoListsView.accessibilityCustomRotors?.first { $0.systemRotorType == .link })
-        let nextFromSecondListMarker = UIAccessibilityCustomRotorSearchPredicate()
-        nextFromSecondListMarker.searchDirection = .next
-        nextFromSecondListMarker.currentItem = UIAccessibilityCustomRotorItemResult(targetElement: staleSecondListMarker, targetRange: nil)
-        let rotorToLate = try XCTUnwrap(twoListsRotor.itemSearchBlock(nextFromSecondListMarker))
+        let rotorToLate = try XCTUnwrap(twoListsRotor.link(.next, from: staleSecondListMarker))
         XCTAssertEqual((rotorToLate.targetElement as? UIAccessibilityElement)?.accessibilityLabel, "Late",
                        "Links rotor .next from stale second list's '1.' marker must advance to Late, not jump backwards to Early")
 
@@ -1149,12 +1094,7 @@ private struct LongDocumentFixture: View {
         let emojiIndex = try DocumentTextIndex(text: emojiDoc, markdown: true)
         XCTAssertTrue(emojiIndex.isDivided)
         let targetPart = emojiIndex.parts[emojiIndex.parts.count / 2]
-        var utf16BeforeTarget = 0
-        for part in emojiIndex.parts[..<targetPart.id] {
-            if case .text(let attr) = part.content {
-                for s in attr.unicodeScalars { utf16BeforeTarget += s.utf16.count }
-            }
-        }
+        let utf16BeforeTarget = emojiIndex.parts[..<targetPart.id].reduce(0) { $0 + proseUnits($1) }
         let migratedProse = try XCTUnwrap(
             LongDocumentPlace.saved(
                 .init(kind: "prose", ordinal: 0, character: utf16BeforeTarget + 20, fraction: 0, viewportY: 0),
@@ -1170,22 +1110,7 @@ private struct LongDocumentFixture: View {
         XCTAssertTrue(overflowIndex.isDivided)
         // Mixed prose+code `"prose"` migration excludes code block UTF-16 length (matching outer selection model).
         let mixedTargetPart = overflowIndex.parts[overflowIndex.parts.count / 2]
-        var proseOnlyUTF16Before = 0
-        for part in overflowIndex.parts[..<mixedTargetPart.id] {
-            if case .text(let attr) = part.content {
-                for run in attr.runs {
-                    let isOverflow = run.presentationIntent?.components.contains {
-                        switch $0.kind {
-                        case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
-                        default: false
-                        }
-                    } ?? false
-                    if !isOverflow {
-                        for s in attr[run.range].unicodeScalars { proseOnlyUTF16Before += s.utf16.count }
-                    }
-                }
-            }
-        }
+        let proseOnlyUTF16Before = overflowIndex.parts[..<mixedTargetPart.id].reduce(0) { $0 + proseUnits($1) }
         let migratedMixedProse = try XCTUnwrap(
             LongDocumentPlace.saved(.init(kind: "prose", ordinal: 0, character: proseOnlyUTF16Before + 10, fraction: 0, viewportY: 0), in: overflowIndex.parts)
         )
@@ -1210,36 +1135,9 @@ private struct LongDocumentFixture: View {
                 if case .codeBlock = $0.kind { return true }
                 return false
             } ?? false
-            var proseUTF16 = 0
-            for run in attr.runs {
-                let isOverflow = run.presentationIntent?.components.contains {
-                    switch $0.kind {
-                    case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
-                    default: false
-                    }
-                } ?? false
-                if !isOverflow {
-                    for s in attr[run.range].unicodeScalars { proseUTF16 += s.utf16.count }
-                }
-            }
-            return firstIsCode && proseUTF16 >= 2_400
+            return firstIsCode && proseUnits(part) >= 2_400
         })
-        var proseBeforeLeadingPart = 0
-        for part in leadingCodeIndex.parts[..<leadingCodePart.id] {
-            if case .text(let attr) = part.content {
-                for run in attr.runs {
-                    let isOverflow = run.presentationIntent?.components.contains {
-                        switch $0.kind {
-                        case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
-                        default: false
-                        }
-                    } ?? false
-                    if !isOverflow {
-                        for s in attr[run.range].unicodeScalars { proseBeforeLeadingPart += s.utf16.count }
-                    }
-                }
-            }
-        }
+        let proseBeforeLeadingPart = leadingCodeIndex.parts[..<leadingCodePart.id].reduce(0) { $0 + proseUnits($1) }
         // One unit into the first paragraph after the listing: the offset at the boundary itself is
         // the end of the previous part's text, where the undivided reader resolves it.
         let leadingSnapshot = OverflowGeometryCache.Snapshot(
@@ -1253,14 +1151,7 @@ private struct LongDocumentFixture: View {
         // Verify the real hosted LongDocumentView lands near the actual measured rendered prose.
         let expectedMarker: String
         if case .text(let attr) = leadingCodePart.content,
-           let firstProseRun = attr.runs.first(where: { run in
-               !(run.presentationIntent?.components.contains {
-                   switch $0.kind {
-                   case .codeBlock, .table, .tableHeaderRow, .tableRow, .tableCell: true
-                   default: false
-                   }
-               } ?? false)
-           }) {
+           let firstProseRun = attr.runs.first(where: { !isListingOrTable($0) }) {
             expectedMarker = String(String(attr[firstProseRun.range].characters).prefix(18))
         } else {
             XCTFail("Expected prose run after leading code block"); return

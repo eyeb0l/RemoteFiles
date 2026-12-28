@@ -6,52 +6,6 @@ import PDFKit
 @testable import RemoteFilesCore
 @testable import RemoteFilesUI
 
-/// Serves one folder holding a six-page PDF and a long plain-text file.
-private actor OfflineHistoryTransport: RemoteFileService {
-    let pdf: Data
-    let text: String
-    init(pdf: Data, text: String) { self.pdf = pdf; self.text = text }
-    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
-        .init(path: path, entries: ["report.pdf", "notes.txt"].map { .init(name: $0, path: "/docs/" + $0, kind: .file) })
-    }
-    func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
-        .init(name: "docs", path: path, kind: .directory)
-    }
-    func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data {
-        throw RemoteFileError.unsupportedFile
-    }
-    func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
-                      limit: Int) async throws -> RemoteEntry {
-        try (path.hasSuffix(".pdf") ? pdf : Data(text.utf8)).write(to: destination)
-        return .init(name: RemotePath.name(of: path), path: path, kind: .file)
-    }
-    func disconnect() {}
-    func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,
-                              limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await downloadFile(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination, limit: limit)
-    }
-}
-
-@MainActor @Observable private final class OfflineHistoryFixtureState {
-    var path: [OfflineDocumentRoute] = []
-    var phase = ScenePhase.active
-}
-
-private struct OfflineHistoryFixture: View {
-    @Bindable var state: OfflineHistoryFixtureState
-    let store: OfflineFileStore
-    let positions: ReadingPositionStore?
-    var body: some View {
-        NavigationStack(path: $state.path) {
-            Text("Offline library")
-                .navigationDestination(for: OfflineDocumentRoute.self) { route in
-                    OfflineReaderView(pin: route.pin, store: store, initialFragment: route.fragment,
-                                      readingPositions: positions, openDocument: { state.path.append($0) })
-                }
-        }.environment(\.scenePhase, state.phase)
-    }
-}
-
 @MainActor final class OfflineReaderHistoryTests: XCTestCase {
     private struct Fixture {
         let directory: URL
@@ -71,7 +25,7 @@ private struct OfflineHistoryFixture: View {
         let revision = try SavedReadingPosition.revision(forFileAt: writeTemporary(fixture.pdfBytes, in: fixture.directory))
         try await positions.save(.init(revision: revision, renderedAnchor: .init(kind: "pdf-page", ordinal: 3, fraction: 0.25)),
                                  connectionID: fixture.profile.id, path: "/docs/report.pdf")
-        let state = OfflineHistoryFixtureState()
+        let state = OfflineReaderFixtureState()
         let window = try host(state: state, store: fixture.store, positions: positions)
 
         state.path.append(.init(pin: fixture.pdf))
@@ -117,7 +71,7 @@ private struct OfflineHistoryFixture: View {
     func testOfflineTextRestoresItsSourcePositionAcrossReaders() async throws {
         let fixture = try await makeFixture()
         let positions = ReadingPositionStore(fileURL: fixture.directory.appendingPathComponent("positions.json"))
-        let state = OfflineHistoryFixtureState()
+        let state = OfflineReaderFixtureState()
         let window = try host(state: state, store: fixture.store, positions: positions)
 
         state.path.append(.init(pin: fixture.text))
@@ -145,7 +99,7 @@ private struct OfflineHistoryFixture: View {
 
     func testBackKeepsThePageWithoutSavedHistory() async throws {
         let fixture = try await makeFixture()
-        let state = OfflineHistoryFixtureState()
+        let state = OfflineReaderFixtureState()
         let window = try host(state: state, store: fixture.store, positions: nil)
         state.path.append(.init(pin: fixture.pdf))
         let view = try await restoredPDF(in: window)
@@ -165,7 +119,7 @@ private struct OfflineHistoryFixture: View {
 
     func testDemoAndRemovedConnectionsGiveOfflineCopiesNoHistory() async throws {
         let directory = try temporaryFolder()
-        let model = try AppModel(directory: directory, fileService: OfflineHistoryTransport(pdf: Data(), text: ""))
+        let model = try AppModel(directory: directory, fileService: OfflineReaderTransport(files: [:]))
         let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID())
         let pin = OfflinePin(id: UUID(), connectionID: profile.id, connectionName: profile.name, routeKey: OfflinePin.routeKey(profile),
                              path: "/docs/notes.txt", filename: "notes.txt", previewFilename: "notes.txt", byteCount: 1,
@@ -186,7 +140,7 @@ private struct OfflineHistoryFixture: View {
                                         identityID: UUID(), startingDirectory: "/docs")
         let pdf = Self.pdfData(pages: 6)
         let text = (1...600).map { "Line \($0) of the saved plain-text notes." }.joined(separator: "\n")
-        _ = try await store.pinFolder(profile: profile, path: "/docs", service: OfflineHistoryTransport(pdf: pdf, text: text))
+        _ = try await store.pinFolder(profile: profile, path: "/docs", service: OfflineReaderTransport(files: ["report.pdf": pdf, "notes.txt": Data(text.utf8)]))
         let pins = await store.snapshot()
         return Fixture(directory: directory, store: store, profile: profile,
                        pdf: try XCTUnwrap(pins.first { $0.filename == "report.pdf" }),
@@ -206,8 +160,8 @@ private struct OfflineHistoryFixture: View {
         try data.write(to: url)
         return url
     }
-    private func host(state: OfflineHistoryFixtureState, store: OfflineFileStore, positions: ReadingPositionStore?) throws -> UIWindow {
-        let window = try TestWindow.show(OfflineHistoryFixture(state: state, store: store, positions: positions))
+    private func host(state: OfflineReaderFixtureState, store: OfflineFileStore, positions: ReadingPositionStore?) throws -> UIWindow {
+        let window = try TestWindow.show(OfflineReaderFixture(state: state, store: store, positions: positions))
         addTeardownBlock { @MainActor in window.close() }
         return window
     }
@@ -232,11 +186,6 @@ private struct OfflineHistoryFixture: View {
         guard let document = view.document, let anchor = view.readingAnchor() else { return nil }
         return anchor.ordinal < document.pageCount ? anchor.ordinal : nil
     }
-    private func leaseURLs(_ directory: URL) -> [URL] {
-        let base = directory.appendingPathComponent("Offline/.leases")
-        return (try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: [.isDirectoryKey]))?.filter {
-            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-        } ?? []
-    }
+    private func leaseURLs(_ directory: URL) -> [URL] { offlineLeaseURLs(directory.appendingPathComponent("Offline")) }
 }
 #endif

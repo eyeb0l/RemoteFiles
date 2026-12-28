@@ -12,39 +12,12 @@ final class OfferedAlgorithmsTests: XCTestCase {
     private static let strictMarkers = ["kex-strict-c", "kex-strict-c-v00@openssh.com"]
 
     func testBrowsingOffersOnlyAESGCM() async throws {
-        let folder = temporaryURL()
-        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
-        let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
-        let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-        let identity = try await identities.generate(name: "Offer")
-        let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
-        addTeardownBlock { await service.disconnect() }
-        let offer = try await capture { port in
-            let profile = ConnectionProfile(name: "Offer", host: "127.0.0.1", port: port, username: "offer",
-                                            identityID: identity.id, startingDirectory: "/")
-            var saved = AppMetadata(); saved.identities = [identity]; saved.connections = [profile]
-            try await metadata.save(saved)
-            _ = try? await service.listDirectory(profile: profile, path: "/")
-        }
-        assertPinned(offer)
+        assertPinned(try await browsingOffer(requiresPostQuantum: false))
     }
 
     /// A connection that requires a post-quantum key exchange offers nothing else, so no classical one can be agreed.
     func testRequiringPostQuantumOffersOnlyTheHybrids() async throws {
-        let folder = temporaryURL()
-        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
-        let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
-        let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
-        let identity = try await identities.generate(name: "Offer")
-        let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
-        addTeardownBlock { await service.disconnect() }
-        let offer = try await capture { port in
-            let profile = ConnectionProfile(name: "Offer", host: "127.0.0.1", port: port, username: "offer",
-                                            identityID: identity.id, startingDirectory: "/", requiresPostQuantumKeyExchange: true)
-            var saved = AppMetadata(); saved.identities = [identity]; saved.connections = [profile]
-            try await metadata.save(saved)
-            _ = try? await service.listDirectory(profile: profile, path: "/")
-        }
+        let offer = try await browsingOffer(requiresPostQuantum: true)
         let methods = Array(offer.keyExchange.dropLast(Self.strictMarkers.count))
         XCTAssertEqual(methods, ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"])
         XCTAssertEqual(Set(methods), KeyExchangeAlgorithm.postQuantumNames, "The app's list of hybrids matches what the SSH stack offers")
@@ -62,6 +35,23 @@ final class OfferedAlgorithmsTests: XCTestCase {
             _ = try? await installer.install(request, password: "offer")
         }
         assertPinned(offer)
+    }
+
+    private func browsingOffer(requiresPostQuantum: Bool) async throws -> KeyExchangeOffer {
+        let folder = temporaryURL()
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
+        let metadata = try MetadataStore(fileURL: folder.appendingPathComponent("metadata.json"))
+        let trust = try HostTrustStore(fileURL: folder.appendingPathComponent("trust.json"))
+        let identity = try await identities.generate(name: "Offer")
+        let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadata, timeoutSeconds: 60)
+        addTeardownBlock { await service.disconnect() }
+        return try await capture { port in
+            let profile = ConnectionProfile(name: "Offer", host: "127.0.0.1", port: port, username: "offer", identityID: identity.id,
+                                            startingDirectory: "/", requiresPostQuantumKeyExchange: requiresPostQuantum)
+            var saved = AppMetadata(); saved.identities = [identity]; saved.connections = [profile]
+            try await metadata.save(saved)
+            _ = try? await service.listDirectory(profile: profile, path: "/")
+        }
     }
 
     private func assertPinned(_ offer: KeyExchangeOffer, file: StaticString = #filePath, line: UInt = #line) {
