@@ -107,9 +107,7 @@ public extension RemoteFolderSearch {
         public let page: Int?
         var anchor: PassageAnchor?
         public func passage(query: String, options: SearchQueryOptions) -> Passage {
-            var passage = Passage(query: query, options: options, line: line, snippet: snippet)
-            passage.anchor = anchor
-            return passage
+            Passage(query: query, options: options, snippet: snippet, anchor: anchor)
         }
         public init(entry: RemoteEntry, line: Int, snippet: String, page: Int? = nil) {
             self.entry = entry; self.line = line; self.snippet = snippet; self.page = page

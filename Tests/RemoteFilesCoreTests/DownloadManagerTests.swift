@@ -26,7 +26,8 @@ final class DownloadManagerTests: XCTestCase {
         let restored = try DownloadManager(service: service, directory: directory)
         XCTAssertEqual(restored.items.map(\.state), [.paused, .paused, .completed])
         restored.setForeground(false)
-        try restored.resume(active, profile: profile)
+        try restored.retry(active, profile: profile)
+        try restored.retry(active, profile: profile) // A second tap keeps the bytes the first is to continue from.
         let cancelled = try restored.enqueue(profile: profile, entry: entry("cancel.bin"))
         restored.cancel(cancelled)
         try restored.removeFinished()

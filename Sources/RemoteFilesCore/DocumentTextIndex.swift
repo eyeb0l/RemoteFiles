@@ -242,40 +242,22 @@ public struct DocumentTextIndex: Sendable {
     /// If that passage is gone, another occurrence of the query is not its replacement.
     public func locate(_ passage: Passage, preferRendered: Bool) throws -> (matches: DocumentTextMatches, selected: Int, source: Bool) {
         let raw = try matches(passage.query, inSource: true, options: passage.options)
-        var selected = 0
-        if let snippet = passage.snippet {
-            let changed = (DocumentTextMatches(targets: [], truncated: false), 0, true)
-            var found: Int?
-            var context: Range<String.Index>?
-            for (index, target) in raw.targets.enumerated() {
-                try Task.checkCancellation()
-                let start = String.Index(utf16Offset: target.range.location, in: source)
-                if let anchor = passage.anchor {
-                    guard let verified = anchor.verifiedContext(in: source, at: start) else { continue }
-                    context = verified
-                } else if !RemoteFolderSearch.snippet(in: source, at: start).utf8.elementsEqual(snippet.utf8) {
-                    continue
-                }
-                guard found == nil else { return changed }
-                found = index
-            }
-            guard let found else { return changed }
-            // Find stops at its limit and skips overlaps. A multiline context
-            // can overlap another on either side of the sole verified hit.
-            let multiline = passage.query.contains(where: \.isNewline)
-            if raw.truncated || multiline, let anchor = passage.anchor, let context,
-               anchor.hasDuplicate(of: context, in: source, includingEarlier: multiline) { return changed }
-            selected = found
-        } else if raw.targets.count > 1, passage.line > 1 {
-            var line = 1, offset = 0
-            for character in source {
-                if character.isNewline { line += 1 }
-                offset += character.utf16.count
-                if line >= passage.line { break }
-            }
-            if let target = raw.targets.firstIndex(where: { $0.range.location >= offset }) { selected = target }
+        let changed = (DocumentTextMatches(targets: [], truncated: false), 0, true)
+        var found: (index: Int, context: Range<String.Index>)?
+        for (index, target) in raw.targets.enumerated() {
+            try Task.checkCancellation()
+            let start = String.Index(utf16Offset: target.range.location, in: source)
+            guard let context = passage.anchor?.verifiedContext(in: source, at: start) else { continue }
+            guard found == nil else { return changed }
+            found = (index, context)
         }
-        guard preferRendered, !raw.targets.isEmpty else { return (raw, selected, true) }
+        guard let (selected, context) = found else { return changed }
+        // Find stops at its limit and skips overlaps. A multiline context
+        // can overlap another on either side of the sole verified hit.
+        let multiline = passage.query.contains(where: \.isNewline)
+        if raw.truncated || multiline,
+           passage.anchor?.hasDuplicate(of: context, in: source, includingEarlier: multiline) == true { return changed }
+        guard preferRendered else { return (raw, selected, true) }
         // Project the source occurrences themselves. An unrelated rendered phrase
         // may have the same spelling and count as a hidden link destination.
         var visible: [DocumentTextTarget] = []

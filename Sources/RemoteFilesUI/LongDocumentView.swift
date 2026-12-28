@@ -377,10 +377,10 @@ enum LongDocumentPlace {
         }
         let heights = blocks.map { block in
             switch block.kind {
-            case .prose: estimate.height(blocks: 1, characters: block.selectable, proseCharacters: block.selectable)
-            case .rule, .math: estimate.height(blocks: 1, characters: 0, proseCharacters: 0)
-            case .code: estimate.height(blocks: 1, characters: 0, codeBlocks: 1, codeLines: max(1, block.codeLines))
-            case .table: estimate.height(blocks: max(1, block.rows.count), characters: 0, proseCharacters: 0)
+            case .prose: estimate.height(blocks: 1, proseCharacters: block.selectable)
+            case .rule, .math: estimate.height(blocks: 1, proseCharacters: 0)
+            case .code: estimate.height(blocks: 1, proseCharacters: 0, codeBlocks: 1, codeLines: max(1, block.codeLines))
+            case .table: estimate.height(blocks: max(1, block.rows.count), proseCharacters: 0)
             }
         }
         var y: CGFloat = 0, units = 0
@@ -532,9 +532,8 @@ struct LongDocumentStack: Layout {
         /// Changes whenever anything else here does.
         var generation: Int
         func height(_ index: Int, _ piece: LongDocumentStack.Piece) -> CGFloat {
-            measured[index] ?? estimate.height(blocks: piece.blocks, characters: piece.length,
-                                               codeBlocks: piece.codeBlocks, codeLines: piece.codeLines,
-                                               proseCharacters: piece.proseLength)
+            measured[index] ?? estimate.height(blocks: piece.blocks, proseCharacters: piece.proseLength,
+                                               codeBlocks: piece.codeBlocks, codeLines: piece.codeLines)
         }
     }
     private struct Hold {
@@ -672,9 +671,8 @@ struct LongDocumentStack: Layout {
         var heights: CGFloat = 0, estimates: CGFloat = 0, count = 0
         for (index, height) in measured where !shown.contains(index) && index < pieces.count {
             heights += height
-            estimates += estimate.height(blocks: pieces[index].blocks, characters: pieces[index].length,
-                                         codeBlocks: pieces[index].codeBlocks, codeLines: pieces[index].codeLines,
-                                         proseCharacters: pieces[index].proseLength)
+            estimates += estimate.height(blocks: pieces[index].blocks, proseCharacters: pieces[index].proseLength,
+                                         codeBlocks: pieces[index].codeBlocks, codeLines: pieces[index].codeLines)
             count += 1
         }
         guard count >= 4, estimates > 0, heights > 0 else { return }

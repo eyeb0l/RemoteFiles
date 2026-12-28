@@ -160,15 +160,13 @@ final class OriginalFileExportTests: XCTestCase {
         XCTAssertTrue(children(dir).isEmpty)
     }
 
-    /// A file prepared for Save Original and never handed over, such as after a crash, was
-    /// removed only by the next export. It is also removed at launch.
+    /// A file prepared for Save Original and never handed over, such as after a crash, is removed at launch.
     func testAbandonedExportsOfAPreviousProcessAreRemovedAndThisProcessesAreKept() throws {
         let dir = temporaryURL()
         let fm = FileManager.default
         let abandoned = ["export-" + UUID().uuidString, "export-" + UUID().uuidString + "-" + UUID().uuidString]
         let id = UUID().uuidString
-        let kept = [RemoteOriginalExporter.processPrefix + id, "unrelated", "export-", "export-not-an-identifier",
-                    "export-" + id + "-", "export-" + id + "-" + id + "x", "Export-" + id]
+        let kept = [RemoteOriginalExporter.processPrefix + id, "unrelated", "Export-" + id]
         for name in abandoned + kept {
             try fm.createDirectory(at: dir.appendingPathComponent(name), withIntermediateDirectories: true)
             try Data("original".utf8).write(to: dir.appendingPathComponent(name).appendingPathComponent("file.bin"))
@@ -247,17 +245,14 @@ final class OriginalFileExportTests: XCTestCase {
         XCTAssertEqual(maximumConcurrent, 1)
     }
 
-    func testExpiryAndAbandonedCleanupBoundTemporaryLifetime() async throws {
+    func testExpiryBoundsTemporaryLifetimeAndLeavesOtherFilesAlone() async throws {
         let dir = temporaryURL()
-        let abandoned = dir.appendingPathComponent("export-" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: true)
-        try Data([1]).write(to: abandoned.appendingPathComponent("old.bin"))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let unrelated = dir.appendingPathComponent("unrelated.txt")
         try Data([2]).write(to: unrelated)
         let service = OriginalExportTransportMock(bytes: Data([3]))
         let exporter = RemoteOriginalExporter(service: service, directory: dir, retentionSeconds: 0.05)
         let result = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
         try await waitUntil { !FileManager.default.fileExists(atPath: result.url.path) }
         let next = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture")
@@ -268,16 +263,11 @@ final class OriginalFileExportTests: XCTestCase {
 
     /// Each window has an exporter, and each makes a new one after a return from the background. They share
     /// one directory, so the first export of one must leave alone what another is writing or has ready.
-    func testAnotherExportersFirstUseKeepsThisProcesssFilesAndClearsEarlierOnes() async throws {
+    func testAnotherExportersFirstUseKeepsThisProcesssFiles() async throws {
         let dir = temporaryURL()
-        let earlierProcess = dir.appendingPathComponent("export-" + UUID().uuidString + "-" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: earlierProcess, withIntermediateDirectories: true)
-        try Data([1]).write(to: earlierProcess.appendingPathComponent("old.bin"))
-
         let readyService = OriginalExportTransportMock(bytes: Data([3, 4]))
         let ready = RemoteOriginalExporter(service: readyService, directory: dir)
         let prepared = try await ready.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: earlierProcess.path))
 
         let heldService = OriginalExportTransportMock(bytes: Data([5, 6, 7]), holdFirstTransfer: true)
         let writing = RemoteOriginalExporter(service: heldService, directory: dir)

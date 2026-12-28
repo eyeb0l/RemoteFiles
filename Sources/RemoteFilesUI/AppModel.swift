@@ -507,13 +507,6 @@ final class AppModel {
         if !failures.isEmpty { errorMessage = "\(failures.count) couldn’t be queued.\n" + failures.prefix(3).joined(separator: "\n") }
     }
     func pauseDownload(_ id: UUID) { downloads?.pause(id) }
-    func resumeDownload(_ item: ManagedDownload) {
-        guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id) else { return }
-        do {
-            try downloads?.resume(item.id, profile: profile, service: demo ? demoDownloadTransport : downloadTransport,
-                                  onFailure: queueFailureHandler())
-        } catch { errorMessage = error.localizedDescription }
-    }
     func retryDownload(_ item: ManagedDownload) {
         guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id) else { return }
         do {
@@ -604,14 +597,7 @@ final class AppModel {
         }
     }
     func pauseTransfer(_ id: UUID) { transfers?.pause(id) }
-    func resumeTransfer(_ item: ManagedTransfer) {
-        guard canTransfer, let transport = uploadTransport else { return }
-        do {
-            try transfers?.resume(item.id, profiles: item.profiles.compactMap { profile($0.id) }, service: transport,
-                                  onFailure: queueFailureHandler(), onCompletion: transferCompletionHandler())
-        } catch { errorMessage = error.localizedDescription }
-    }
-    /// Retry continues from the bytes the server kept. `conflict` answers a name that turned out to be taken.
+    /// Continues from the bytes the server kept, after a pause or a failure. `conflict` answers a name that turned out to be taken.
     func retryTransfer(_ item: ManagedTransfer, conflict: UploadConflictPolicy? = nil) {
         guard canTransfer, let transport = uploadTransport else { return }
         seenTransferProblems.remove(item.id)

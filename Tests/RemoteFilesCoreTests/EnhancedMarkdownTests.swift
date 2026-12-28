@@ -46,8 +46,8 @@ final class EnhancedMarkdownPolicyTests: XCTestCase {
         }
     }
 
-    /// The quick pass over the bytes only answers no where the search it guards would have led to no.
-    func testTheQuickPreCheckAgreesWithTheSearchItGuards() throws {
+    /// The quick pass over the bytes answers as a plain search would, and only answers no where the full check would.
+    func testTheQuickPreCheckAgreesWithAPlainSearch() throws {
         func searched(_ source: String) -> Bool {
             source.contains("$") || source.contains("<") || source.contains("\\") || source.localizedCaseInsensitiveContains("mermaid")
         }

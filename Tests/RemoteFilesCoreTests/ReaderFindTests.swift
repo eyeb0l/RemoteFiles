@@ -111,7 +111,7 @@ private struct FindFixture: View {
 
     func testSwitchingModesDoesNotSelectAnUnrelatedRenderedOccurrence() async throws {
         let navigation = ReaderNavigationState()
-        let target = Passage(query: "needle", options: .init(), line: 1, snippet: "[label](needle.md)")
+        let target = try Passage.first("needle", in: "[label](needle.md)")
         await navigation.prepare(text: "[label](needle.md)\n\nnee**dle**", markdown: true, mappingSource: true)
         let index = try XCTUnwrap(navigation.index)
         navigation.locate(target, result: try index.locate(target, preferRendered: true))
@@ -149,7 +149,7 @@ private struct FindFixture: View {
 
     func testPassageStaysAnchoredThroughRepeatedFindTasksAndDocumentRefresh() async throws {
         let navigation = ReaderNavigationState()
-        let target = Passage(query: "needle", options: .init(), line: 1, snippet: "alpha needle")
+        let target = try Passage.first("needle", in: "alpha needle")
         await navigation.prepare(text: "new needle\nalpha needle", markdown: false)
         let index = try XCTUnwrap(navigation.index)
         navigation.locate(target, result: try index.locate(target, preferRendered: false))

@@ -105,7 +105,7 @@ final class TransferManagerTests: XCTestCase {
         let restored = try TransferManager(directory: directory)
         XCTAssertEqual(restored.items.map(\.state), [.paused, .paused, .completed])
         restored.setForeground(false)
-        try restored.resume(id, profiles: [profile], service: service)
+        try restored.retry(id, profiles: [profile], service: service)
         XCTAssertNil(restored.activeID)
         await service.release("a")
         restored.setForeground(true)

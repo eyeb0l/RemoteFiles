@@ -358,18 +358,18 @@ final class LongDocumentTests: XCTestCase {
 
     func testAnEstimateGrowsWithTheTextAndTheTypeAndShrinksWithTheColumn() {
         let phone = LongDocumentEstimate(width: 362, fontSize: 17)
-        XCTAssertGreaterThan(phone.height(blocks: 16, characters: 3_000), phone.height(blocks: 16, characters: 1_500))
-        XCTAssertGreaterThan(phone.height(blocks: 32, characters: 1_500), phone.height(blocks: 16, characters: 1_500))
-        XCTAssertGreaterThan(LongDocumentEstimate(width: 362, fontSize: 28).height(blocks: 16, characters: 1_500), phone.height(blocks: 16, characters: 1_500))
-        XCTAssertLessThan(LongDocumentEstimate(width: 720, fontSize: 17).height(blocks: 16, characters: 1_500), phone.height(blocks: 16, characters: 1_500))
+        XCTAssertGreaterThan(phone.height(blocks: 16, proseCharacters: 3_000), phone.height(blocks: 16, proseCharacters: 1_500))
+        XCTAssertGreaterThan(phone.height(blocks: 32, proseCharacters: 1_500), phone.height(blocks: 16, proseCharacters: 1_500))
+        XCTAssertGreaterThan(LongDocumentEstimate(width: 362, fontSize: 28).height(blocks: 16, proseCharacters: 1_500), phone.height(blocks: 16, proseCharacters: 1_500))
+        XCTAssertLessThan(LongDocumentEstimate(width: 720, fontSize: 17).height(blocks: 16, proseCharacters: 1_500), phone.height(blocks: 16, proseCharacters: 1_500))
         var corrected = phone; corrected.correction = 2
-        XCTAssertEqual(corrected.height(blocks: 16, characters: 1_500), phone.height(blocks: 16, characters: 1_500) * 2, accuracy: 0.01)
-        XCTAssertGreaterThanOrEqual(phone.height(blocks: 0, characters: 0), 1)
+        XCTAssertEqual(corrected.height(blocks: 16, proseCharacters: 1_500), phone.height(blocks: 16, proseCharacters: 1_500) * 2, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(phone.height(blocks: 0, proseCharacters: 0), 1)
     }
 
     func testAPieceNotYetBuiltIsDrawnAsTheLinesItIsExpectedToHave() throws {
         let phone = LongDocumentEstimate(width: 362, fontSize: 17)
-        let height = phone.height(blocks: 8, characters: 1_500)
+        let height = phone.height(blocks: 8, proseCharacters: 1_500)
         let lines = phone.lines(piece: 7, blocks: 8, characters: 1_500, height: height)
         // About 43 characters to a line: 35 lines of text and half a line more for each block.
         XCTAssertGreaterThan(lines.count, 30); XCTAssertLessThan(lines.count, 48)
@@ -427,8 +427,8 @@ final class LongDocumentTests: XCTestCase {
 
         // Height estimation uses unwrapped code lines rather than treating short code lines as prose.
         let phone = LongDocumentEstimate(width: 362, fontSize: 17)
-        let proseStyleEstimate = phone.height(blocks: 1, characters: 1_800)
-        let codeEstimate = phone.height(blocks: 1, characters: 1_800, codeBlocks: 1, codeLines: 100, proseCharacters: 0)
+        let proseStyleEstimate = phone.height(blocks: 1, proseCharacters: 1_800)
+        let codeEstimate = phone.height(blocks: 1, proseCharacters: 0, codeBlocks: 1, codeLines: 100)
         XCTAssertGreaterThan(codeEstimate, proseStyleEstimate * 1.8)
     }
 

@@ -17,12 +17,9 @@ public enum EnhancedMarkdownPolicy {
     /// with source positions.
     static func mayRequireEnhancedRendering(_ source: String) -> Bool {
         guard source.utf8.count <= maximumSourceBytes else { return false }
-        // Math needs `$` or `\`, HTML needs `<`, and a diagram's fence spells `mermaid` in ASCII letters
-        // unless a character reference, which needs `&`, spells it. Without any of these the check is
-        // false whatever follows, and a pass over the bytes costs far less than the localized search below.
-        let mayMatch = source.utf8.withContiguousStorageIfAvailable(mayHoldRichSyntax) ?? mayHoldRichSyntax(Array(source.utf8))
-        guard mayMatch else { return false }
-        return source.contains("$") || source.contains("<") || source.contains("\\") || source.localizedCaseInsensitiveContains("mermaid")
+        // Math needs `$` or `\`, HTML needs `<`, and a diagram's fence spells `mermaid` in ASCII letters.
+        // One pass over the bytes costs far less than a localized search.
+        return source.utf8.withContiguousStorageIfAvailable(mayHoldRichSyntax) ?? mayHoldRichSyntax(Array(source.utf8))
     }
 
     private static let diagramWord = Array("mermaid".utf8)
@@ -31,7 +28,7 @@ public enum EnhancedMarkdownPolicy {
         var index = bytes.startIndex
         while index < bytes.endIndex {
             switch bytes[index] {
-            case 0x24, 0x3C, 0x5C, 0x26: return true // $ < \ &
+            case 0x24, 0x3C, 0x5C: return true // $ < \
             case 0x4D, 0x6D: // M or m
                 // The length is checked here and not in a `where`, which would guard only the second
                 // pattern and let a capital M near the end read past it.

@@ -40,20 +40,14 @@ final class DocumentNavigationTests: XCTestCase {
     }
 
     func testAbsoluteSchemesAndMalformedReferencesFailClosed() {
-        for reference in ["/Projects/RemoteFiles/report.md", "%2FProjects/report.md", "//server/report.md", "https://example.com/report.md", "file:///secret.md", "data:text/plain,hello", "ssh://mac/report.md", "javascript:alert(1)", "..\\secret.md", "notes%5Csecret.md", "notes%00.md", "notes%0A.md", "", "folder/"] {
+        for reference in ["/Projects/RemoteFiles/report.md", "%2FProjects/report.md", "//server/report.md", "https://example.com/report.md", "file:///secret.md", "data:text/plain,hello", "ssh://mac/report.md", "javascript:alert(1)", "..\\secret.md", "notes%5Csecret.md", "notes%00.md", "notes%0A.md", "", "folder/", "#details", "notes.md#details", "notes.md#"] {
             XCTAssertThrowsError(try RemoteDocumentLinkPath.resolve(reference, relativeTo: document, connectionRoot: root)) {
                 XCTAssertEqual($0 as? RemoteDocumentLinkError, .invalidReference, reference)
             }
         }
     }
 
-    func testFragmentsQueriesAndUnsupportedTypesHaveActionableErrors() {
-        for reference in ["#details", "notes.md#details", "notes.md#"] {
-            XCTAssertThrowsError(try RemoteDocumentLinkPath.resolve(reference, relativeTo: document, connectionRoot: root)) {
-                XCTAssertEqual($0 as? RemoteDocumentLinkError, .anchorsUnsupported)
-                XCTAssertTrue($0.localizedDescription.contains("#"))
-            }
-        }
+    func testQueriesAndUnsupportedTypesHaveActionableErrors() {
         XCTAssertThrowsError(try RemoteDocumentLinkPath.resolve("notes.md?download=1", relativeTo: document, connectionRoot: root)) {
             XCTAssertEqual($0 as? RemoteDocumentLinkError, .queryUnsupported)
         }

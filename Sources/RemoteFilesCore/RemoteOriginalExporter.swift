@@ -53,7 +53,6 @@ public actor RemoteOriginalExporter {
     private var transfer: Transfer?
     private var prepared: PreparedOriginalFile?
     private var expiry: Task<Void, Never>?
-    private var cleanedAbandonedFiles = false
 
     /// `directory` must be a dedicated directory owned by this exporter. With `idleTimeout`, a transfer is
     /// abandoned after `timeoutSeconds` without receiving bytes, rather than after that long in all, so a slow
@@ -203,15 +202,6 @@ public actor RemoteOriginalExporter {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700])
-        // Previous-process leftovers are never a cache and must not survive the next use. This process's
-        // own are left alone: they belong to another window's exporter, or to this one's earlier self.
-        if !cleanedAbandonedFiles {
-            cleanedAbandonedFiles = true
-            for child in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            where Self.isAbandoned(child.lastPathComponent) {
-                try? fm.removeItem(at: child)
-            }
-        }
         try fm.createDirectory(at: temporaryDirectory, withIntermediateDirectories: false,
                                attributes: [.posixPermissions: 0o700])
         try temporaryDirectory.excludeFromBackup()
@@ -264,22 +254,13 @@ public actor RemoteOriginalExporter {
     /// so one window's first export doesn't delete the file another is writing or handing to Files.
     static let processPrefix = "export-" + UUID().uuidString + "-"
     /// Removes what a previous process left in `directory`: a file prepared for Save Original and
-    /// never handed over, such as after a crash. An exporter does this before its first export;
-    /// this does it at launch, for someone who never exports again.
+    /// never handed over, such as after a crash. Done once, at launch. `directory` holds nothing but exports.
     public static func removeAbandonedExports(in directory: URL) {
         let fm = FileManager.default
         for child in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        where isAbandoned(child.lastPathComponent) {
+        where child.lastPathComponent.hasPrefix("export-") && !child.lastPathComponent.hasPrefix(processPrefix) {
             try? fm.removeItem(at: child)
         }
-    }
-    static func isAbandoned(_ name: String) -> Bool {
-        guard name.hasPrefix("export-"), !name.hasPrefix(processPrefix) else { return false }
-        let parts = name.dropFirst(7)
-        // "export-<id>" from older versions, or "export-<process>-<id>".
-        if UUID(uuidString: String(parts)) != nil { return true }
-        return parts.count == 73 && UUID(uuidString: String(parts.prefix(36))) != nil
-            && parts.dropFirst(36).first == "-" && UUID(uuidString: String(parts.suffix(36))) != nil
     }
 
     private static func exportError(_ error: Error) -> Error {

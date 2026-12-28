@@ -91,13 +91,11 @@ public struct ConnectionIdentityUnlockRequired: LocalizedError, Sendable {
 }
 
 public struct Passage: Hashable, Sendable {
-    public let query: String, options: SearchQueryOptions, line: Int
+    public let query: String, options: SearchQueryOptions
     /// Bounded, display-safe context shown when the result was selected.
-    public let snippet: String?
-    var anchor: PassageAnchor?
-    public init(query: String, options: SearchQueryOptions, line: Int, snippet: String? = nil) {
-        self.query = query; self.options = options; self.line = line; self.snippet = snippet
-    }
+    public let snippet: String
+    /// Finds the same occurrence again. A PDF result has none: it opens at its page.
+    let anchor: PassageAnchor?
 }
 
 public struct RemoteEntry: Identifiable, Hashable, Sendable {

@@ -251,7 +251,7 @@ public final class TransferManager {
         }
     }
 
-    /// Queues an interrupted, failed or cancelled transfer again. `conflict` answers a taken name.
+    /// Queues a paused, interrupted, failed or cancelled transfer again. `conflict` answers a taken name.
     /// `profiles` are the connections as they are saved now: a transfer made for a connection that has
     /// since changed must be started again, so it can't reach a different server, account or folder.
     public func retry(_ id: UUID, profiles: [ConnectionProfile], conflict: UploadConflictPolicy? = nil,
@@ -276,12 +276,6 @@ public final class TransferManager {
         items[index].state = .paused; items[index].message = nil
         if activeID == id { worker?.cancel() } else { contexts.removeValue(forKey: id) }
         publish(); startNext()
-    }
-
-    public func resume(_ id: UUID, profiles: [ConnectionProfile], service: any RemoteFileUploading,
-                       onFailure: ((Error, ConnectionProfile) -> Void)? = nil, onCompletion: ((ManagedTransfer) -> Void)? = nil) throws {
-        guard let index = index(id), items[index].state == .paused else { return }
-        try retry(id, profiles: profiles, service: service, onFailure: onFailure, onCompletion: onCompletion)
     }
 
     public func cancel(_ id: UUID) {

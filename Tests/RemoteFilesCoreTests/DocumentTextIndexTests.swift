@@ -2,11 +2,19 @@ import Foundation
 import XCTest
 @testable import RemoteFilesCore
 
+extension Passage {
+    /// What opening a search result carries: the first hit for `query` in `text`.
+    static func first(_ query: String, in text: String, options: SearchQueryOptions = .init()) throws -> Passage {
+        let entry = RemoteEntry(name: "log.txt", path: "/log.txt", kind: .file)
+        return try XCTUnwrap(RemoteFolderSearch.firstMatch(in: text, query: query, entry: entry, options: options)).passage(query: query, options: options)
+    }
+}
+
 final class DocumentTextIndexTests: XCTestCase {
     func testEqualMatchCountsCannotSubstituteAnUnrelatedRenderedPhrase() throws {
         let source = "[label](needle.md)\n\nnee**dle**"
         let index = try DocumentTextIndex(text: source, markdown: true, mappingSource: true)
-        let target = Passage(query: "needle", options: .init(), line: 1, snippet: "[label](needle.md)")
+        let target = try Passage.first("needle", in: "[label](needle.md)")
         let result = try index.locate(target, preferRendered: true)
         XCTAssertTrue(result.source)
         XCTAssertEqual(result.matches.targets, [.init(partID: nil, range: NSRange(location: 8, length: 6))])
@@ -15,7 +23,7 @@ final class DocumentTextIndexTests: XCTestCase {
     func testRenderedPassagesUseParserPositionsAndPreserveUTF16Offsets() throws {
         let text = "# 🐱\n\nFirst **needle** here.\n\nSecond needle."
         let index = try DocumentTextIndex(text: text, markdown: true, mappingSource: true)
-        let target = Passage(query: "needle", options: .init(), line: 1, snippet: "Second needle.")
+        let target = try Passage.first("needle", in: "Second needle.")
         let result = try index.locate(target, preferRendered: true)
         XCTAssertFalse(result.source)
         XCTAssertEqual(result.selected, 1)
@@ -26,9 +34,7 @@ final class DocumentTextIndexTests: XCTestCase {
     }
 
     func testAResultFollowsItsOriginalContextAndNeverJumpsToASurvivingMatch() throws {
-        let entry = RemoteEntry(name: "log.txt", path: "/log.txt", kind: .file)
-        let hit = try XCTUnwrap(RemoteFolderSearch.firstMatch(in: "alpha needle\nbeta needle", query: "needle", entry: entry))
-        let target = Passage(query: "needle", options: .init(), line: hit.line, snippet: hit.snippet)
+        let target = try Passage.first("needle", in: "alpha needle\nbeta needle")
         let stale = try DocumentTextIndex(text: "alpha\nbeta needle", markdown: false)
         XCTAssertTrue(try stale.locate(target, preferRendered: false).matches.targets.isEmpty)
         let moved = try DocumentTextIndex(text: "new needle\nheading\nalpha needle\nbeta needle", markdown: false)
@@ -70,11 +76,9 @@ final class DocumentTextIndexTests: XCTestCase {
     }
 
     func testMultilinePassageRejectsOverlapsEvenWhenFindSkipsThem() throws {
-        let entry = RemoteEntry(name: "log.txt", path: "/log.txt", kind: .file)
         for newline in ["\n", "\r\n", "\u{2028}"] {
             let phrase = "needle" + newline + "needle"
-            let hit = try XCTUnwrap(RemoteFolderSearch.firstMatch(in: phrase, query: phrase, entry: entry))
-            let passage = hit.passage(query: phrase, options: .init())
+            let passage = try Passage.first(phrase, in: phrase)
             func locate(_ source: String) throws -> DocumentTextMatches {
                 let index = try DocumentTextIndex(text: source, markdown: false)
                 return try index.locate(passage, preferRendered: false).matches
@@ -102,7 +106,7 @@ final class DocumentTextIndexTests: XCTestCase {
         XCTAssertTrue(try index.matches("needle", inSource: false, options: options).targets.isEmpty)
         XCTAssertEqual(try index.matches("needle", inSource: true, options: options).targets.count, 1)
         let changed = try DocumentTextIndex(text: "[other](needle.md)\n\nneedle", markdown: true)
-        let target = try changed.locate(.init(query: "needle", options: options, line: 3), preferRendered: true)
+        let target = try changed.locate(.first("needle", in: "needle", options: options), preferRendered: true)
         XCTAssertTrue(target.source)
         XCTAssertEqual(target.selected, 1)
     }
