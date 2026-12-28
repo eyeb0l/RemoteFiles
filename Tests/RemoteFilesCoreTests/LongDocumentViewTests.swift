@@ -1483,5 +1483,40 @@ private extension UIAccessibilityCustomRotor {
         }
         return out
     }
+
+    func testAListMarkerStaysOnTheFirstLineOfAnItemWithSeveralBlocks() async throws {
+        /// How far below the top of the list its first marker's ink begins.
+        func markerTop(_ markdown: String) async throws -> CGFloat {
+            let window = try TestWindow.show(
+                StructuredText(try DocumentPolicy.prepareMarkdown(markdown).document).textual.structuredTextStyle(.reader)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(.white).environment(\.colorScheme, .light).ignoresSafeArea(), width: 320, height: 400)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(500))
+            // The marker's column alone, a byte of grey for each pixel.
+            let column = CGRect(x: 0, y: 0, width: 30, height: 400), scale = 3
+            let image = UIGraphicsImageRenderer(bounds: column).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let width = 30 * scale, height = 400 * scale
+            var grey = [UInt8](repeating: 255, count: width * height)
+            let context = try XCTUnwrap(CGContext(data: &grey, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            context.draw(try XCTUnwrap(image.cgImage), in: CGRect(x: 0, y: 0, width: width, height: height))
+            return CGFloat(try XCTUnwrap(grey.firstIndex { $0 < 128 }, "No marker was drawn") / width) / CGFloat(scale)
+        }
+        for marker in ["1.", "- "] {
+            let alone = try await markerTop("\(marker) A step")
+            for (name, rest) in [
+                ("a wrapped line", " that is long enough to go on to a second line in this column"),
+                ("a code block", "\n\n   ```\n   make\n   ```"),
+                ("a second paragraph", "\n\n   More about it"),
+                ("a nested list", "\n   - Nested\n   - Nested again"),
+            ] {
+                let top = try await markerTop("\(marker) A step\(rest)")
+                XCTAssertEqual(top, alone, accuracy: 1, "\(marker) with \(name)")
+            }
+        }
+    }
 }
 #endif

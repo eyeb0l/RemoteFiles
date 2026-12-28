@@ -189,6 +189,10 @@ upstream package when an equivalent verified fix is available.
   paragraph the item's stack offered a three-digit marker less than that, so "100." wrapped to
   "10" over "0." and reported the narrower width, and the marker column never grew. Seen in any
   numbered list of a hundred items, laid out at once or in pieces.
+- `BlockVStack.swift`: the marker of a list item with a code block in it is level with the item's first
+  line. Upstream worked out that line's height from the whole item's, less what its text baselines span.
+  A code block reports no baseline, so its height counted as the first line's and moved the marker down.
+  `LongDocumentViewTests.testAListMarkerStaysOnTheFirstLineOfAnItemWithSeveralBlocks` covers it.
 - `WithInlineStyle.swift`, `TextFragment.swift`, `TextBuilder.swift`: a paragraph's text is there
   for its first layout. Upstream styled the inline runs in an `onChange` after a first layout with
   an empty string, and built the `Text` in another after that, so each paragraph was laid out
