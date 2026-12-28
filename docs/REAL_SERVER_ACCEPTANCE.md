@@ -29,8 +29,10 @@ generated in the app and stays in that device's Keychain.
 `TEST_RUNNER_REMOTEFILES_REAL_SERVER=1`. The initial journey also requires
 `TEST_RUNNER_REMOTEFILES_REAL_HOST`, `..._USER`, `..._DIRECTORY` and `..._FINGERPRINT`, which reach
 the runner without the `TEST_RUNNER_` prefix. Never pass private keys or passwords through these
-variables. `testRelativeLargeAndMissingImages` reads `..._REAL_HOST` too when it has to create its
-"Image checks" connection.
+variables. `testRelativeLargeAndMissingImages` reads the first three too when it has to create its
+"Image checks" connection, to the [image fixtures](REMOTE_IMAGES.md#verification) in the
+`.test-server/remote-images` folder of that directory. `testLocalNetworkDeniedAndRestored` connects to
+the same folder and takes its host from `TEST_RUNNER_REMOTEFILES_LAN_HOST` and `..._FINGERPRINT`.
 
 Build the signed Release test target with `ENABLE_TESTABILITY=YES` as described in
 [READER_PERFORMANCE.md](READER_PERFORMANCE.md), then run one test with
