@@ -44,7 +44,6 @@ struct TransfersView: View {
                     ForEach(queue.items) { item in
                         TransferRow(item: item, isActive: queue.activeID == item.id, canRetry: model.canTransfer,
                                     pause: { model.pauseTransfer(item.id) },
-                                    resume: { model.resumeTransfer(item) },
                                     cancel: { queue.cancel(item.id) },
                                     retry: { model.retryTransfer(item, conflict: $0) },
                                     remove: { model.removeTransfer(item) })
@@ -90,7 +89,6 @@ private struct TransferRow: View {
     let isActive: Bool
     let canRetry: Bool
     let pause: () -> Void
-    let resume: () -> Void
     let cancel: () -> Void
     let retry: (UploadConflictPolicy?) -> Void
     let remove: () -> Void
@@ -164,7 +162,7 @@ private struct TransferRow: View {
             switch item.state {
             case .completed: EmptyView()
             case .paused:
-                Button(action: resume) { IconTarget(symbol: "play.circle") }.accessibilityLabel("Resume Transfer").disabled(!canRetry || isActive)
+                Button { retry(nil) } label: { IconTarget(symbol: "play.circle") }.accessibilityLabel("Resume Transfer").disabled(!canRetry || isActive)
             case .queued, .transferring:
                 Button(action: pause) { IconTarget(symbol: "pause.circle") }.accessibilityLabel("Pause Transfer")
                 Button(role: .destructive, action: cancel) { IconTarget(symbol: "xmark.circle") }.accessibilityLabel("Cancel")

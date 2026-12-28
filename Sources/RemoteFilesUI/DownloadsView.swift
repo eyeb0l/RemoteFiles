@@ -29,7 +29,6 @@ struct DownloadsView: View {
                                     },
                                     finish: { manager.finalizePendingDownloads() },
                                     pause: { model.pauseDownload(item.id) },
-                                    resume: { model.resumeDownload(item) },
                                     cancel: { manager.cancel(item.id) },
                                     retry: { model.retryDownload(item) },
                                     remove: {
@@ -82,7 +81,6 @@ private struct DownloadRow: View {
     let save: () -> Void
     let finish: () -> Void
     let pause: () -> Void
-    let resume: () -> Void
     let cancel: () -> Void
     let retry: () -> Void
     let remove: () -> Void
@@ -152,7 +150,7 @@ private struct DownloadRow: View {
             } else if item.state == .pendingFinalization {
                 Button(action: finish) { IconTarget(symbol: "lock.open") }.accessibilityLabel("Finish Download").disabled(!canRetry)
             } else if item.state == .paused {
-                Button(action: resume) { IconTarget(symbol: "play.circle") }.accessibilityLabel("Resume Download").disabled(!canRetry || isActive)
+                Button(action: retry) { IconTarget(symbol: "play.circle") }.accessibilityLabel("Resume Download").disabled(!canRetry || isActive)
             } else if item.state == .queued || item.state == .downloading {
                 Button(action: pause) { IconTarget(symbol: "pause.circle") }.accessibilityLabel("Pause Download")
                 Button(role: .destructive, action: cancel) { IconTarget(symbol: "xmark.circle") }.accessibilityLabel("Cancel")

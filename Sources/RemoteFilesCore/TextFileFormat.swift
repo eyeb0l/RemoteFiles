@@ -101,14 +101,9 @@ public enum DocumentEditing {
 
     /// The text to start editing from, or why the document can't be edited.
     public static func text(of preview: DocumentPreview, format: TextFileFormat) -> Result<String, Refusal> {
-        switch preview {
-        case .empty: return .success("")
-        case .text(let text, _, let hiddenKeys):
-            guard hiddenKeys == 0 else { return .failure(.hiddenKeys) }
-            guard !hasLongLine(text) else { return .failure(.longLine) }
-            return .success(format.editingText(for: text))
-        default: return .failure(.notText)
-        }
+        if let refusal = Self.refusal(for: preview) { return .failure(refusal) }
+        guard case .text(let text, _, _) = preview else { return .success("") }
+        return .success(format.editingText(for: text))
     }
 
     /// Where a UTF-16 offset into the text a preview shows falls in the text to edit, which has lost the

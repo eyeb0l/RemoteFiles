@@ -99,13 +99,8 @@ public enum LongDocument {
 
         mutating func finish() -> Int {
             guard active else { return 0 }
-            let lines: Int
-            if nonEmpty {
-                let effectiveNewlines = lastByte == 0x0A ? newlines - 1 : newlines
-                lines = max(1, effectiveNewlines + 1)
-            } else {
-                lines = 0
-            }
+            // A newline at the very end finishes its line rather than starting another.
+            let lines = nonEmpty ? newlines + (lastByte == 0x0A ? 0 : 1) : 0
             active = false; newlines = 0; nonEmpty = false; lastByte = 0
             return lines
         }
@@ -157,7 +152,6 @@ public enum LongDocument {
     struct Plan {
         /// Where the text divides, in order. Empty for a document laid out at once.
         var cuts: [Cut] = []
-        var blocks = 0
         var cost = 0
         var isDivided = false
     }
@@ -171,7 +165,7 @@ public enum LongDocument {
         for run in document.runs {
             let components = run.presentationIntent?.components ?? []
             let leaf = components.first?.identity
-            if !started || leaf != previousLeaf { plan.blocks += 1; plan.cost += cost(of: components) }
+            if !started || leaf != previousLeaf { plan.cost += cost(of: components) }
             if run.imageURL == nil, !isCodeBlock(components) { proseLength += utf16Length(document[run.range]) }
             started = true; previousLeaf = leaf
         }
@@ -183,6 +177,10 @@ public enum LongDocument {
 
         var count = 0, pieceCost = 0, pieceCodeLines = 0, pieceProse = 0, afterHeading = false
         var codeCounter = CodeLineCounter()
+        func add(_ range: Range<AttributedString.Index>) {
+            if codeCounter.active { codeCounter.feed(String(document[range].characters).utf8) }
+            else { pieceProse += utf16Length(document[range]) }
+        }
         // The last place the piece could have ended and didn't, and what it held by then.
         var passed: (cut: Cut, count: Int, cost: Int, codeLines: Int, prose: Int)?
         started = false; previousLeaf = nil
@@ -196,24 +194,15 @@ public enum LongDocument {
             let components = run.presentationIntent?.components ?? []
             let leaf = components.first?.identity
             let heading: Bool = { if case .header = components.first?.kind { return true }; return false }()
-            let runIsCode = isCodeBlock(components)
             defer { previous = components; previousLeaf = leaf; started = true; afterHeading = heading }
             if !started {
                 count = 1; pieceCost = cost(of: components); pieceCodeLines = 0; pieceProse = 0
-                if runIsCode {
-                    codeCounter.active = true
-                    codeCounter.feed(String(document[run.range].characters).utf8)
-                } else {
-                    pieceProse += utf16Length(document[run.range])
-                }
+                codeCounter.active = isCodeBlock(components)
+                add(run.range)
                 continue
             }
             if leaf == previousLeaf {
-                if codeCounter.active {
-                    codeCounter.feed(String(document[run.range].characters).utf8)
-                } else {
-                    pieceProse += utf16Length(document[run.range])
-                }
+                add(run.range)
                 continue
             }
             pieceCodeLines += codeCounter.finish()
@@ -233,12 +222,8 @@ public enum LongDocument {
                 }
             }
             count += 1; pieceCost += cost(of: components)
-            if runIsCode {
-                codeCounter.active = true
-                codeCounter.feed(String(document[run.range].characters).utf8)
-            } else {
-                pieceProse += utf16Length(document[run.range])
-            }
+            codeCounter.active = isCodeBlock(components)
+            add(run.range)
             guard pieceCost > maximumPieceCost else { continue }
             // A large table after a few paragraphs: the piece ends before it after all.
             if let earlier = passed {
@@ -474,28 +459,16 @@ public struct LongDocumentEstimate: Sendable {
     public var correction: CGFloat = 1
     public init(width: CGFloat, fontSize: CGFloat) { self.width = width; self.fontSize = fontSize }
 
-    public func height(blocks: Int, characters: Int, codeBlocks: Int = 0, codeLines: Int = 0, proseCharacters: Int? = nil) -> CGFloat {
+    public func height(blocks: Int, proseCharacters: Int, codeBlocks: Int = 0, codeLines: Int = 0) -> CGFloat {
         // Prose wraps to the column width; code blocks scroll horizontally at 0.86x font scale
         // with 0.35x line spacing and 24 pt vertical padding, so count hard code lines directly
         // rather than estimating them from character width.
-        let proseBlocks = max(0, blocks - codeBlocks)
-        let proseChars = max(0, proseCharacters ?? (codeBlocks > 0 ? 0 : characters))
-        let proseHeight: CGFloat
-        if proseBlocks > 0 || proseChars > 0 {
-            let perLine = max(8, width / (fontSize * 0.5))
-            let lines = CGFloat(proseChars) / perLine + CGFloat(proseBlocks) * 0.5
-            proseHeight = lines * fontSize * 1.5 + CGFloat(proseBlocks) * fontSize * 0.8
-        } else {
-            proseHeight = 0
-        }
-        let codeHeight: CGFloat
-        if codeBlocks > 0 || codeLines > 0 {
-            // 0.86 font scale * (~1.2 line height + 0.35 line spacing) ≈ 1.33 * fontSize per line,
-            // plus 24 pt vertical padding and 0.9 * fontSize block spacing per code block.
-            codeHeight = CGFloat(codeLines) * fontSize * 1.33 + CGFloat(codeBlocks) * (24 + fontSize * 0.9)
-        } else {
-            codeHeight = 0
-        }
+        let proseBlocks = CGFloat(max(0, blocks - codeBlocks))
+        let lines = CGFloat(proseCharacters) / max(8, width / (fontSize * 0.5)) + proseBlocks * 0.5
+        let proseHeight = lines * fontSize * 1.5 + proseBlocks * fontSize * 0.8
+        // 0.86 font scale * (~1.2 line height + 0.35 line spacing) ≈ 1.33 * fontSize per line,
+        // plus 24 pt vertical padding and 0.9 * fontSize block spacing per code block.
+        let codeHeight = CGFloat(codeLines) * fontSize * 1.33 + CGFloat(codeBlocks) * (24 + fontSize * 0.9)
         return max(1, (proseHeight + codeHeight) * correction)
     }
 

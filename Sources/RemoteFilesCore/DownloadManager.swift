@@ -179,9 +179,11 @@ public final class DownloadManager {
         return id
     }
 
+    /// Queues a paused, interrupted, failed or cancelled download again. One already queued is left alone: its
+    /// kept bytes would otherwise be thrown away.
     public func retry(_ id: UUID, profile: ConnectionProfile, service: (any RemoteFileService)? = nil,
                       onFailure: ((Error, ConnectionProfile) -> Void)? = nil) throws {
-        guard let index = index(id), activeID != id, !items[index].retainsDownloadedBytes else { return }
+        guard let index = index(id), activeID != id, !items[index].retainsDownloadedBytes, !items[index].isPending else { return }
         guard items[index].profile == profile else { throw DownloadManagerError.unavailable }
         guard let transport = service ?? self.service else { throw DownloadManagerError.unavailable }
         // Kept bytes stay for the transport to verify against the server before continuing.
@@ -202,12 +204,6 @@ public final class DownloadManager {
         items[index].state = .paused; items[index].message = nil
         if activeID == id { worker?.cancel() } else { contexts.removeValue(forKey: id) }
         publish(); startNext()
-    }
-
-    public func resume(_ id: UUID, profile: ConnectionProfile, service: (any RemoteFileService)? = nil,
-                       onFailure: ((Error, ConnectionProfile) -> Void)? = nil) throws {
-        guard let index = index(id), items[index].state == .paused else { return }
-        try retry(id, profile: profile, service: service, onFailure: onFailure)
     }
 
     public func cancel(_ id: UUID) {

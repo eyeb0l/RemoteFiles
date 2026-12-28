@@ -13,13 +13,13 @@ public enum RemoteDocumentLinkPath {
         }
         guard let components = URLComponents(string: reference), components.scheme == nil,
               components.host == nil, components.user == nil, components.password == nil,
+              components.fragment == nil, // Readers take a heading off first and go to it themselves.
               !RemotePath.startsWithDoubledSeparator(reference),
               let decoded = components.percentEncodedPath.removingPercentEncoding,
               !RemotePath.isAbsolute(decoded), !RemotePath.hasBackslash(decoded),
               !RemotePath.hasControlCharacter(decoded) else {
             throw RemoteDocumentLinkError.invalidReference
         }
-        guard components.fragment == nil else { throw RemoteDocumentLinkError.anchorsUnsupported }
         guard components.query == nil else { throw RemoteDocumentLinkError.queryUnsupported }
         guard !decoded.isEmpty, !RemotePath.endsWithSeparator(decoded) else { throw RemoteDocumentLinkError.invalidReference }
         // Names are split by bytes, so no ".." hides beside a combining mark and goes to the server unresolved.
@@ -53,15 +53,13 @@ public enum RemoteDocumentLinkPath {
 }
 
 public enum RemoteDocumentLinkError: LocalizedError, Equatable, Sendable {
-    case outsideConnection, invalidReference, anchorsUnsupported, queryUnsupported, unsupportedFile
+    case outsideConnection, invalidReference, queryUnsupported, unsupportedFile
     public var errorDescription: String? {
         switch self {
         case .outsideConnection:
             return "This link leaves the connection’s starting folder. Open the file from its folder instead."
         case .invalidReference:
             return "This link isn’t a relative file path. Open the file from its folder instead."
-        case .anchorsUnsupported:
-            return "Links to headings aren’t supported yet. Open the file using a link without the # heading fragment."
         case .queryUnsupported:
             return "File links with a query aren’t supported. Use a relative file path without the ? query."
         case .unsupportedFile:

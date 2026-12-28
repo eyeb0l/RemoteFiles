@@ -537,7 +537,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         let paused = try XCTUnwrap(queue.items.first)
         XCTAssertEqual(paused.state, .paused)
         await service.release("pause.txt")
-        model.resumeTransfer(paused)
+        model.retryTransfer(paused)
         try await waitUntil { queue.activeID == nil }
         XCTAssertEqual(queue.items.first?.state, .completed)
         XCTAssertEqual(model.folderChangeCount(first.id, path: "/srv"), 1)
