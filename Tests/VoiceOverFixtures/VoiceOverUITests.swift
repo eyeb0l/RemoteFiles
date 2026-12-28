@@ -14,9 +14,6 @@ extension XCUIApplication {
     func testLongJSONAndSVGHaveReadOnlyVoiceOverPreviews() throws {
         let app = XCUIApplication.underTest(); app.launchArguments = ["--demo"]
         let focusLog = recordFocus(of: app)
-        defer {
-            print("VO COMPLETE JSON SVG FOCUS\n\((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "")VO COMPLETE JSON SVG FOCUS END")
-        }
         app.launch()
         let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         XCTAssertTrue(projects.waitForExistence(timeout: 15)); projects.tap()
@@ -35,7 +32,7 @@ extension XCUIApplication {
         // establishes focus. Rows are staged in touch mode, then a VoiceOver
         // tap focuses the row and a double-tap opens it.
         try withVoiceOver {
-            try open(json, app, focusLog: focusLog)
+            try open(json, focusLog: focusLog)
             XCTAssertTrue(app.textViews["Bounded source text"].waitForExistence(timeout: 15))
             waitForFocusToSettle(focusLog)
             let utterances = try speech("LONG JSON", limit: 15)
@@ -59,7 +56,7 @@ extension XCUIApplication {
         XCTAssertTrue(svg.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(svg.isHittable, app.debugDescription)
         try withVoiceOver {
-            try open(svg, app, focusLog: focusLog)
+            try open(svg, focusLog: focusLog)
             XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "Rendered SVG image").firstMatch.waitForExistence(timeout: 15))
             // That element exists, hidden from VoiceOver, while the placeholder stands in for it. When the
             // placeholder goes, VoiceOver moves from it to the image, and a swipe before that move skips
@@ -67,7 +64,7 @@ extension XCUIApplication {
             let preparing = app.descendants(matching: .any).matching(identifier: "Preparing image…").firstMatch
             XCTAssertTrue(preparing.waitForNonExistence(timeout: 30), app.debugDescription)
             waitForFocusToSettle(focusLog, leaving: "Preparing image…")
-            print("VO FOCUS LOG\n\((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "")VO FOCUS LOG END")
+            printFocusLog(focusLog)
             let utterances = try speech("SVG", limit: 15)
             XCTAssertTrue(utterances.contains { $0.contains("Rendered SVG image") && $0.contains("Icon.svg") })
             XCTAssertTrue(utterances.contains { $0.contains("Source") && $0.contains("Button") })
@@ -120,7 +117,8 @@ extension XCUIApplication {
         let path = "/private/tmp/remotefiles-voiceover-focus-\(UUID().uuidString).log"
         app.launchEnvironment["VOICEOVER_FOCUS_LOG"] = path
         focusLogPath = path
-        addTeardownBlock {
+        addTeardownBlock { @MainActor in
+            self.printFocusLog(path)
             let requests = path + ".requests"
             if let log = try? String(contentsOfFile: requests, encoding: .utf8), !log.isEmpty { print(log) }
             try? FileManager.default.removeItem(atPath: requests)
@@ -128,6 +126,10 @@ extension XCUIApplication {
         }
         return path
     }
+    private func focusLogText(_ path: String) -> String { (try? String(contentsOfFile: path, encoding: .utf8)) ?? "" }
+    /// Printed in every teardown. A method that exceeds its time allowance is killed before that, so the
+    /// journeys most in need of the log also print it part way.
+    private func printFocusLog(_ path: String) { print("VO FOCUS LOG\n\(focusLogText(path))VO FOCUS LOG END") }
     /// A reader moves slower than this test can. Traversing while the reader still names where
     /// to start races that move, and a swipe during it can be lost; see "Reader loading focus".
     /// `placeholder` names an element that has gone but may still hold focus, which is not settled.
@@ -140,14 +142,14 @@ extension XCUIApplication {
             return last.contains("label='\(placeholder)'")
         }
         while Date() < deadline, Date().timeIntervalSince(changed) < quiet || onPlaceholder() {
-            let current = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            let current = focusLogText(path)
             if current != log { log = current; changed = Date() }
             Thread.sleep(forTimeInterval: 0.25)
         }
     }
     private func assertFocusReadTheStartOfLongJSON(_ path: String, file: StaticString = #filePath, line: UInt = #line) {
-        let log = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        print("VO FOCUS LOG\n\(log)VO FOCUS LOG END")
+        printFocusLog(path)
+        let log = focusLogText(path)
         // The document's lines, in the order VoiceOver focused them. A line's text is its value.
         let lines = log.split(separator: "\n").compactMap { entry -> String? in
             guard entry.contains("Paragraph"), let value = entry.range(of: "value='"),
@@ -170,7 +172,7 @@ extension XCUIApplication {
         var first: String?, landed: String?
         var latest = "no destination focus event"
         while Date() < deadline {
-            let entries = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n")
+            let entries = focusLogText(path).split(separator: "\n")
                 .dropFirst(offset).map(String.init).filter { !$0.contains("label='\(title),") }
             if first == nil { first = entries.first }
             if let last = entries.last { latest = last }
@@ -187,7 +189,7 @@ extension XCUIApplication {
             throw NSError(domain: "VoiceOverReaderLanding", code: 1)
         }
         waitForFocusToSettle(path, leaving: "Reading document…")
-        let settled = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "")
+        let settled = focusLogText(path)
             .split(separator: "\n").last.map(String.init) ?? "no focus event"
         print("VO READER SETTLED \(title): \(settled)")
         guard isTop(settled), !settled.contains("label='Reading document…'") else {
@@ -196,19 +198,16 @@ extension XCUIApplication {
         }
     }
     private func focusEventCount(_ path: String) -> Int {
-        ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").count
+        focusLogText(path).split(separator: "\n").count
     }
     private func withVoiceOver(_ body: () throws -> Void) throws {
-        let original = service.isEnabled
-        print("VO ORIGINAL enabled=\(original)")
         defer {
             do {
-                if original { try service.enable() } else { try service.disable() }
-                print("VO RESTORED enabled=\(service.isEnabled), expected=\(original)")
-                XCTAssertEqual(service.isEnabled, original)
+                try service.disable()
+                XCTAssertFalse(service.isEnabled)
             } catch { XCTFail("VoiceOver restore failed: \(error)") }
         }
-        if !original { try service.enable() }
+        try service.enable()
         awaitingFirstSpeech = true
         try body()
     }
@@ -275,7 +274,7 @@ extension XCUIApplication {
         }
         throw NSError(domain: "VoiceOverTargetNotReached", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not reach \(contains) in bounded \(name) traversal"])
     }
-    private func open(_ row: XCUIElement, _ app: XCUIApplication, landingLog: String? = nil, focusLog: String? = nil) throws {
+    private func open(_ row: XCUIElement, landingLog: String? = nil, focusLog: String? = nil) throws {
         let label = row.label.components(separatedBy: ",").first ?? row.label
         // A tap before VoiceOver answers is an ordinary tap, which opens the row too soon. iOS 27.2
         // first says "VoiceOver on", before anything in the app has focus.
@@ -286,15 +285,17 @@ extension XCUIApplication {
             if let value = try? service.currentSpeech().utterance { spoken = value }
         }
         row.tap()
-        // Speech keeps the previous phrase until VoiceOver handles the tap.
+        // Speech keeps the previous phrase until VoiceOver handles the tap, and then can be read part
+        // way through the new one. A double tap made before it has got to "Button" opens nothing.
         var activated = ""
+        func isWhole() -> Bool { activated.localizedCaseInsensitiveContains(label) && activated.contains("Button") }
         let focused = Date().addingTimeInterval(30)
-        while !activated.localizedCaseInsensitiveContains(label) {
+        while !isWhole() {
             guard Date() < focused else {
                 throw NSError(domain: "VoiceOverTargetNotReached", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tapping \(label) left VoiceOver on \(activated)"])
             }
             if let value = try? service.currentSpeech().utterance { activated = value }
-            if !activated.localizedCaseInsensitiveContains(label) { Thread.sleep(forTimeInterval: 0.25) }
+            if !isWhole() { Thread.sleep(forTimeInterval: 0.25) }
         }
         print("VO FOCUS open \(label): \(activated)")
         let offset = (landingLog ?? focusLog).map(focusEventCount)
@@ -307,7 +308,7 @@ extension XCUIApplication {
             let deadline = Date().addingTimeInterval(30)
             var latest = "no destination focus event"
             while Date() < deadline {
-                let events = ((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "")
+                let events = focusLogText(focusLog)
                     .split(separator: "\n").dropFirst(offset).map(String.init)
                 if let event = events.last { latest = event }
                 let stillOnRow = latest.contains("label='\(label),")
@@ -321,21 +322,19 @@ extension XCUIApplication {
             throw NSError(domain: "VoiceOverFocusNotMoved", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Actual focus stayed on \(latest) after opening \(label)"])
         }
-        // The loading placeholder is not the destination: traversal from there starts wherever
-        // VoiceOver lands when the placeholder goes, so also wait for the focus to leave it.
-        try waitForSpeechToLeave(activated, placeholder: "Reading document…", opening: label)
+        try waitForSpeechToLeave(activated, opening: label)
     }
     /// What an activated control opens can exist before VoiceOver handles the screen change. Until
     /// then speech still names the control, and a traversal started from that phrase skips the
     /// element focus lands on, so wait for the speech to move on before reading what opened.
     @discardableResult
-    private func waitForSpeechToLeave(_ activated: String, placeholder: String? = nil, opening label: String) throws -> String {
+    private func waitForSpeechToLeave(_ activated: String, opening label: String) throws -> String {
         let start = Date(), deadline = start.addingTimeInterval(30)
         var current = activated
         while Date() < deadline {
             // Speech is briefly unavailable while VoiceOver moves focus between screens.
             if let value = try? service.currentSpeech().utterance { current = value }
-            if current != activated && current != placeholder {
+            if current != activated {
                 print("VO FOCUS moved from \(label) after \(String(format: "%.1f", Date().timeIntervalSince(start))) s: \(current)")
                 return current
             }
@@ -369,13 +368,11 @@ extension XCUIApplication {
     }
     /// Document actions has its own journey: see `testDocumentActionsVoiceOverJourney`.
     func testDemoReaderVoiceOverJourney() throws {
-        continueAfterFailure = true
         let app = XCUIApplication.underTest(); app.launchArguments = ["--demo"]
         let focusLog = recordFocus(of: app)
-        defer { print("VO MARKDOWN FOCUS LOG\n\((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "")VO MARKDOWN FOCUS LOG END") }
         try withVoiceOver {
             _ = try openWeeklyReview(app, focusLog: focusLog)
-            print("VO MARKDOWN LANDING at=\(Date().timeIntervalSince1970): \(((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "").split(separator: "\n").last.map(String.init) ?? "none")")
+            print("VO MARKDOWN LANDING at=\(Date().timeIntervalSince1970): \(focusLogText(focusLog).split(separator: "\n").last.map(String.init) ?? "none")")
             let read = try speech("MARKDOWN")
             capture("VoiceOver rendered report", app)
             XCTAssertTrue(read.contains { $0.contains("A little closer to home") && $0.contains("Heading") })
@@ -401,7 +398,6 @@ extension XCUIApplication {
         }
     }
     func testDocumentActionsVoiceOverJourney() throws {
-        continueAfterFailure = true
         // On a starved runner the menu can open without XCTest's idle wait ever completing while it
         // stays open: the double tap that opens it and the next one, on Refresh, each wait their full
         // 60 s. The two waits add at most 120 s, and a hosted run that stalled took 239.6 s, so this
@@ -409,7 +405,6 @@ extension XCUIApplication {
         executionTimeAllowance = 360
         let app = XCUIApplication.underTest(); app.launchArguments = ["--demo"]
         let focusLog = recordFocus(of: app)
-        defer { print("VO ACTIONS FOCUS LOG\n\((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "")VO ACTIONS FOCUS LOG END") }
         try withVoiceOver {
             let report = try openWeeklyReview(app, focusLog: focusLog)
             // The menu's button follows the title.
@@ -452,7 +447,6 @@ extension XCUIApplication {
     func testFolderRowReaderLanding() throws {
         let app = XCUIApplication.underTest(); app.launchArguments = ["--demo"]
         let focusLog = recordFocus(of: app)
-        defer { print("VO ROW FOCUS LOG\n\((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "")VO ROW FOCUS LOG END") }
         app.launch()
         let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         XCTAssertTrue(projects.waitForExistence(timeout: 15)); projects.tap()
@@ -469,10 +463,10 @@ extension XCUIApplication {
         let workspace = app.descendants(matching: .any).matching(identifier: "workspace-reader").firstMatch.exists
         print("VO ROW LAYOUT workspace=\(workspace)")
         try withVoiceOver {
-            try open(row, app, landingLog: focusLog)
+            try open(row, landingLog: focusLog)
             XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 15))
             _ = try speech("ROW MARKDOWN", limit: 8)
-            let events = ((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "").split(separator: "\n")
+            let events = focusLogText(focusLog).split(separator: "\n")
             XCTAssertTrue(events.contains { $0.contains("label='A little closer to home'") && $0.contains("header=true") },
                           "Forward traversal must focus the first content heading; speech can lag it")
             if workspace { XCTAssertTrue(row.exists, "Opening the detail must retain its folder") }
@@ -482,7 +476,6 @@ extension XCUIApplication {
     func testImageFileRowReaderLanding() throws {
         let app = XCUIApplication.underTest(); app.launchArguments = ["--demo"]
         let focusLog = recordFocus(of: app)
-        defer { print("VO IMAGE FILE FOCUS LOG\n\((try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? "")VO IMAGE FILE FOCUS LOG END") }
         app.launch()
         let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         XCTAssertTrue(projects.waitForExistence(timeout: 15)); projects.tap()
@@ -491,22 +484,21 @@ extension XCUIApplication {
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Image sample.png,")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         try withVoiceOver {
-            try open(row, app, landingLog: focusLog)
+            try open(row, landingLog: focusLog)
             _ = try speech("IMAGE FILE", limit: 8)
-            let log = (try? String(contentsOfFile: focusLog, encoding: .utf8)) ?? ""
+            let log = focusLogText(focusLog)
             XCTAssertTrue(log.contains("label='Open image Image sample."), "Forward traversal must focus the file's image control")
             capture("VoiceOver image file reader landing", app)
         }
     }
     func testImageViewerFailureRetryShareAndReturn() throws {
-        continueAfterFailure = true
         let app = XCUIApplication.underTest(); app.launchArguments = ["--voiceover-image-fixture"]
         try withVoiceOver {
             // Keep VoiceOver enabled through launch, then explicitly focus the
             // asynchronously loaded image before querying speech, as for JSON/SVG.
             app.launch()
             XCTAssertTrue(app.buttons["Open image diagram.png"].waitForExistence(timeout: 10))
-            try open(app.buttons["Open image diagram.png"], app)
+            try open(app.buttons["Open image diagram.png"])
             XCTAssertTrue(app.buttons["Tap to retry"].waitForExistence(timeout: 10))
             XCTAssertFalse(app.buttons["Share"].isEnabled)
             let errors = try speech("IMAGE ERROR", limit: 15)
@@ -523,7 +515,6 @@ extension XCUIApplication {
             XCTAssertTrue(app.buttons["Share"].isEnabled)
             let image = try speech("IMAGE LOADED", limit: 15)
             capture("VoiceOver image loaded", app)
-            print("VO IMAGE DESCRIPTION PRESENT=\(image.contains { $0.localizedCaseInsensitiveContains("purple") || $0.localizedCaseInsensitiveContains("image") })")
             XCTAssertTrue(image.contains { $0.localizedCaseInsensitiveContains("purple") },
                           "Full-screen traversal should expose the image's alt description")
             for _ in 0..<8 { _ = try service.moveBackward() }
@@ -565,7 +556,7 @@ extension XCUIApplication {
         let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Long lines.json")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         try withVoiceOver {
-            try open(row, app, focusLog: focusLog)
+            try open(row, focusLog: focusLog)
             XCTAssertTrue(app.textViews["Bounded source text"].waitForExistence(timeout: 15))
             waitForFocusToSettle(focusLog)
             let utterances = try speech("SLOW JSON", limit: 10)
@@ -586,11 +577,8 @@ extension XCUIApplication {
             XCTAssertTrue(refreshing.contains { $0.contains("Updating") })
             let banner = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Too Large to Preview")).firstMatch
             XCTAssertTrue(banner.waitForExistence(timeout: 18))
-            // The banner has only just taken the place of "Updating…". Twice, on a slow simulator,
-            // VoiceOver stepped from the bar above the document straight to the bar below it, though the
-            // banner and the document were on screen, and a moment later it read them. So a pass that
-            // met nothing of the document is made again, three passes in all, and the banner must be
-            // read in the last of them.
+            // VoiceOver can step past a document whose banner has only just replaced "Updating…", and read
+            // it on another pass (docs/CI_HISTORY.md, 22 November 2026). The banner must be read by the third.
             var failed: [String] = []
             for pass in 1...3 {
                 for _ in 0..<8 { _ = try service.moveBackward() }
@@ -625,10 +613,7 @@ extension XCUIApplication {
         }
         // XCTest's touch synthesis does not reliably invoke a selected VoiceOver
         // custom action. Exercise the native swipe control in touch mode, then
-        // restore VoiceOver for the post-removal Home/focus checks. Teardown
-        // always restores the Simulator's original enabled state.
-        try service.disable()
-        XCTAssertFalse(service.isEnabled)
+        // restore VoiceOver for the post-removal Home/focus checks.
         let start = recent.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5))
         let end = recent.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.5))
         start.press(forDuration: 0.05, thenDragTo: end)
