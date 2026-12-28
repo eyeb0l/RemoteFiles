@@ -7,56 +7,27 @@ struct SVGContentView: View {
     let text: String
     let filename: String
     @AppStorage("svgDarkCanvas") private var darkCanvas = false
-    @State private var prepared: String?
-    @State private var revision = 0
-    @State private var rules: WKContentRuleList?
-    @State private var retry = 0
-    @State private var error: String?
-    @State private var loaded = false
     var body: some View {
-        ZStack {
-            if let error {
-                ContentUnavailableView {
-                    Label("Rendered Preview Unavailable", systemImage: "doc.text")
-                } description: {
-                    Text(error)
-                } actions: {
-                    Button("Try Again") { prepared = nil; retry &+= 1 }
-                }
-            } else if let prepared, let rules {
-                StaticSVGWebView(svg: prepared, revision: revision, rules: rules, filename: filename,
-                                 onFinish: { loaded = true }, onFailure: { error = $0 })
-                    // Keep the navigation title and status bar on the system background.
-                    .background(darkCanvas ? Color(white: 0.1) : Color.white, ignoresSafeAreaEdges: [])
-                    .overlay(alignment: .bottomTrailing) {
-                        Button { darkCanvas.toggle() } label: {
-                            Image(systemName: darkCanvas ? "sun.max" : "moon")
-                                .frame(width: 44, height: 44)
-                                .glassEffect(.regular, in: .circle)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .environment(\.colorScheme, darkCanvas ? .dark : .light)
-                        .accessibilityLabel(darkCanvas ? "Switch to light canvas" : "Switch to dark canvas")
-                        .accessibilityIdentifier("svg-canvas-toggle")
-                        .padding(12)
+        WebPreview(text: text, format: "SVG", preparing: "Preparing image…", rendering: "Preparing image…", shape: .plain, deadline: .seconds(15)) {
+            (svg: try await SVGPreparation.shared.prepare(text), rules: try await SVGResourceBlocker.rules(), revision: UUID())
+        } page: { prepared, onFinish, onFailure in
+            StaticSVGWebView(svg: prepared.svg, revision: prepared.revision, rules: prepared.rules, filename: filename,
+                             onFinish: onFinish, onFailure: onFailure)
+                // Keep the navigation title and status bar on the system background.
+                .background(darkCanvas ? Color(white: 0.1) : Color.white, ignoresSafeAreaEdges: [])
+                .overlay(alignment: .bottomTrailing) {
+                    Button { darkCanvas.toggle() } label: {
+                        Image(systemName: darkCanvas ? "sun.max" : "moon")
+                            .frame(width: 44, height: 44)
+                            .glassEffect(.regular, in: .circle)
+                            .contentShape(Rectangle())
                     }
-                    .opacity(loaded ? 1 : 0)
-                    .accessibilityHidden(!loaded)
-                if !loaded { LoadingPlaceholder(label: "Preparing image…", shape: .plain) }
-            } else { LoadingPlaceholder(label: "Preparing image…", shape: .plain) }
-        }
-        .task(id: PreviewRequest(text: ExactText(text: text), retry: retry)) {
-            error = nil; loaded = false
-            do {
-                let svg = try await SVGPreparation.shared.prepare(text)
-                let blockers = try await SVGResourceBlocker.rules()
-                try Task.checkCancellation()
-                rules = blockers; prepared = svg; revision &+= 1
-                try await Task.sleep(for: .seconds(15))
-                if !loaded { error = "This SVG could not finish rendering. Use Source to inspect it." }
-            } catch is CancellationError { }
-            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                    .buttonStyle(.plain)
+                    .environment(\.colorScheme, darkCanvas ? .dark : .light)
+                    .accessibilityLabel(darkCanvas ? "Switch to light canvas" : "Switch to dark canvas")
+                    .accessibilityIdentifier("svg-canvas-toggle")
+                    .padding(12)
+                }
         }
     }
 }
@@ -70,13 +41,10 @@ private actor SVGPreparation {
     static var cached: WKContentRuleList?
     static func rules() async throws -> WKContentRuleList {
         if let cached { return cached }
-        let result: WKContentRuleList = try await withCheckedThrowingContinuation { continuation in
-            WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "RemoteFiles.StaticSVG.NoResources.v1",
-                encodedContentRuleList: #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#) { rules, error in
-                if let rules { continuation.resume(returning: rules) }
-                else { continuation.resume(throwing: error ?? SVGPreviewPolicy.Failure.unsupported) }
-            }
-        }
+        guard let result = try await WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "RemoteFiles.StaticSVG.NoResources.v1",
+            encodedContentRuleList: #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#
+        ) else { throw SVGPreviewPolicy.Failure.unsupported }
         cached = result
         return result
     }
@@ -86,7 +54,8 @@ private actor SVGPreparation {
 /// CSP, all-resource blocking and denied navigation are independent boundaries.
 struct StaticSVGWebView: UIViewRepresentable {
     let svg: String
-    var revision = 0
+    /// New each time the text is prepared, so that a document prepared again loads again.
+    let revision: UUID
     let rules: WKContentRuleList
     let filename: String
     let onFinish: () -> Void
@@ -114,7 +83,7 @@ struct StaticSVGWebView: UIViewRepresentable {
     }
     func updateUIView(_ view: WKWebView, context: Context) {
         let coordinator = context.coordinator
-        guard coordinator.revision != revision || coordinator.svg.map({ sameBytes($0, svg) }) != true else { return }
+        guard coordinator.revision != revision else { return }
         coordinator.revision = revision
         coordinator.load(svg, in: view)
     }
@@ -130,8 +99,8 @@ struct StaticSVGWebView: UIViewRepresentable {
         view.stopLoading(); view.navigationDelegate = nil
     }
     final class Coordinator: NSObject, WKNavigationDelegate {
-        var svg: String?
-        var revision = 0
+        private var svg: String?
+        var revision: UUID?
         private var navigation: WKNavigation?
         private var recovered = false
         private var recoveryCount = 0

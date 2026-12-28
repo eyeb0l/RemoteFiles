@@ -139,17 +139,17 @@ public extension RemoteFolderSearch {
 
 /// What a walk waits for: results posted by its listings, and reads ahead finishing. Its one task waits for
 /// whichever comes first, and takes the results without waiting.
-final class SearchWalkEvents<Result: Sendable>: @unchecked Sendable {
+final class SearchWalkEvents: @unchecked Sendable {
     private let lock = NSLock()
-    private var results: [Result] = []
+    private var results: [RemoteFolderSearch.Listing] = []
     private var events = 0
     private var waiter: CheckedContinuation<Void, Never>?
     /// How many events there have been; pass it to `wait(after:)` so none that comes after it is missed.
     var count: Int { lock.lock(); defer { lock.unlock() }; return events }
-    func post(_ result: Result) { signal { results.append(result) } }
+    func post(_ result: RemoteFolderSearch.Listing) { signal { results.append(result) } }
     /// Something finished that left nothing to take.
     func nudge() { signal {} }
-    func take() -> [Result] {
+    func take() -> [RemoteFolderSearch.Listing] {
         lock.lock(); let taken = results; results = []; lock.unlock()
         return taken
     }
@@ -204,7 +204,7 @@ final class SearchReadAhead {
         func finish() { lock.lock(); done = true; lock.unlock() }
     }
     private let service: any RemoteFileService, profile: ConnectionProfile, root: String, limits: RemoteFolderSearch.ContentLimits
-    private let events: (any SearchWalkSignal)?
+    private let events: SearchWalkEvents?
     private var waiting: [RemoteEntry] = [], nextWaiting = 0, offered = 0
     private var taken = Set<Data>()
     private var reads: [Data: Read] = [:]
@@ -212,7 +212,7 @@ final class SearchReadAhead {
 
     /// `events` hears of every read that finishes, so a walk waiting for one can do other work meanwhile.
     init(service: any RemoteFileService, profile: ConnectionProfile, root: String, limits: RemoteFolderSearch.ContentLimits,
-         events: (any SearchWalkSignal)? = nil) {
+         events: SearchWalkEvents? = nil) {
         self.service = service; self.profile = profile; self.root = root; self.limits = limits; self.events = events
     }
 
@@ -280,20 +280,12 @@ final class SearchReadAhead {
     }
 }
 
-/// Lets a walk wait for anything to finish: a listing, or a read ahead.
-protocol SearchWalkSignal: AnyObject, Sendable {
-    var count: Int { get }
-    func nudge()
-    func wait(after count: Int) async
-}
-extension SearchWalkEvents: SearchWalkSignal {}
-
 extension RemoteFolderSearch {
     static func scan(_ entries: [RemoteEntry], query: String, root: String, profile: ConnectionProfile,
                      service: any RemoteFileService, limits: ContentLimits, matchLimit: Int,
                      deadline: ContinuousClock.Instant, matched: inout Int, progress: inout Update, options: SearchQueryOptions, extraction: SearchExtractionOptions,
                      collect: ((SearchIndexDocument) -> Void)?, reusable: ((RemoteEntry) -> SearchIndexDocument?)? = nil,
-                     readAhead: SearchReadAhead? = nil, events: (any SearchWalkSignal)? = nil,
+                     readAhead: SearchReadAhead? = nil, events: SearchWalkEvents? = nil,
                      between: (inout Update) -> Void = { _ in }, report: (Update) -> Void) async throws {
         for entry in entries {
             try Task.checkCancellation()
@@ -318,7 +310,6 @@ extension RemoteFolderSearch {
                             matched += 1; update.contentMatches = [match]; break
                         }
                     }
-                    update.copyContentProgress(from: progress)
                     report(update)
                     continue
                 }
@@ -387,7 +378,7 @@ extension RemoteFolderSearch {
                 guard data.count <= readLimit else { throw RemoteFileError.tooLarge(readLimit) }
                 progress.chargedBytes -= reservation - data.count
                 progress.bytesRead += data.count
-                var update = progress
+                var matches: [ContentMatch] = []
                 do {
                     var boundedExtraction = extraction
                     let remainingText = 16 * 1_024 * 1_024 - progress.extractedBytes
@@ -403,7 +394,7 @@ extension RemoteFolderSearch {
                     for segment in extracted.segments {
                         if let match = firstMatch(in: segment.text, query: query, entry: entry, options: options,
                                                   page: segment.page, truncated: extracted.isTruncated) {
-                            matched += 1; update.contentMatches = [match]; break
+                            matched += 1; matches = [match]; break
                         }
                     }
                 } catch {
@@ -411,7 +402,8 @@ extension RemoteFolderSearch {
                     if ContinuousClock.now >= deadline { progress.stop = .timeLimit; return }
                     progress.skippedFiles += 1
                 }
-                update.copyContentProgress(from: progress)
+                var update = progress
+                update.contentMatches = matches
                 report(update)
                 break
             }
@@ -481,13 +473,4 @@ extension RemoteFolderSearch {
     }
     /// The most bytes of a line a result row shows on each side of where its match starts.
     static let snippetLeadingBytes = 100, snippetTrailingBytes = 300
-}
-
-extension RemoteFolderSearch.Update {
-    mutating func copyContentProgress(from other: Self) {
-        extractedBytes = other.extractedBytes; truncatedFiles = other.truncatedFiles
-        filesSearched = other.filesSearched; skippedFiles = other.skippedFiles
-        unreadableFiles = other.unreadableFiles; bytesRead = other.bytesRead; chargedBytes = other.chargedBytes
-        reusedFiles = other.reusedFiles
-    }
 }

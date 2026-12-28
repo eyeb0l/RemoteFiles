@@ -1,9 +1,7 @@
+#if os(iOS)
 import SwiftUI
 import Textual
 import RemoteFilesCore
-#if os(iOS)
-import UIKit
-#endif
 
 /// Owned by each reader route, rather than the content subtree that refresh/mode changes replace.
 /// Rendered and source coordinates remain independent when switching reading modes.
@@ -232,12 +230,10 @@ struct DocumentScrollPreservation: ViewModifier {
             }
             .onDisappear { appeared = false; command = nil; userInteracting = false }
             .background {
-                #if os(iOS)
                 NativeReadingRestorationProbe(commandID: restorationID,
                     target: target, active: appeared && ready && navigationID == nil && !userInteracting && phase != .tracking)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
-                #endif
             }
     }
 
@@ -283,7 +279,6 @@ struct DocumentScrollPreservation: ViewModifier {
     }
 }
 
-#if os(iOS)
 /// SwiftUI can ignore a cold point command while a NavigationStack attaches its safe-area
 /// viewport. This probe has no scroll ownership: it supplies the one initial native offset,
 /// then the ordinary geometry callback resumes tracking and removes the pending command.

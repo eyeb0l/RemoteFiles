@@ -55,10 +55,6 @@ import RemoteFilesCore
         loadIfNeeded()
         return orders[key] ?? .name
     }
-    func allEntries() -> [[String]] {
-        loadIfNeeded()
-        return entries
-    }
     func set(_ order: FolderSortOrder, for key: String) {
         loadIfNeeded()
         guard loaded else { return }
