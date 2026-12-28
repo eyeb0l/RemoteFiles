@@ -25,7 +25,7 @@ public struct EditorDraft: Codable, Equatable, Sendable {
             parts += ["jump", hop.host.lowercased(), String(hop.port), hop.username]
         }
         let data = (try? JSONEncoder().encode(parts)) ?? Data()
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hash(data: data).hex
     }
 }
 
@@ -47,7 +47,7 @@ public actor EditorDraftStore {
 
     /// Named for its connection, so one connection's drafts can be found without reading any.
     private func file(_ connectionID: UUID, _ path: String) -> URL {
-        let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(path.utf8)).hex
         return directory.appendingPathComponent("\(connectionID.uuidString)-\(digest).json")
     }
 
@@ -55,17 +55,11 @@ public actor EditorDraftStore {
 
     private func write(_ draft: EditorDraft) throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var url = file(draft.connectionID, draft.path)
+        let url = file(draft.connectionID, draft.path)
         let bytes = try JSONEncoder().encode(draft)
-        #if os(iOS)
-        try bytes.write(to: url, options: [.atomic, .completeFileProtection])
-        #else
-        // iOS Data Protection is not supported by the macOS test host's filesystem.
-        try bytes.write(to: url, options: .atomic)
-        #endif
+        try bytes.write(to: url, options: [.atomic, .protected])
         // What was typed is not copied off the device with its backups.
-        var values = URLResourceValues(); values.isExcludedFromBackup = true
-        try? url.setResourceValues(values)
+        try? url.excludeFromBackup()
         return url
     }
 

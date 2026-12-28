@@ -34,7 +34,7 @@ public struct OfflinePin: Identifiable, Codable, Hashable, Sendable {
         }
         // An array encoding preserves field boundaries, including arbitrary Unicode filenames.
         let data = (try? JSONEncoder().encode(parts)) ?? Data()
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return SHA256.hash(data: data).hex
     }
 }
 
@@ -241,7 +241,7 @@ public actor OfflineFileStore {
             guard operation == transferID, !cancelled else { throw CancellationError() }
             let pin = OfflinePin(id: previous?.id ?? UUID(), connectionID: profile.id, connectionName: profile.name,
                 routeKey: OfflinePin.routeKey(profile), path: entry.path, filename: prepared.filename,
-                previewFilename: Self.validFilename(prepared.sourceFilename) ? prepared.sourceFilename : prepared.filename,
+                previewFilename: RemotePath.isSafeLocalFilename(prepared.sourceFilename) ? prepared.sourceFilename : prepared.filename,
                 byteCount: count, savedAt: Date(), blobID: blobID, digest: digest)
             var candidate = pins.filter { $0.id != pin.id }; candidate.append(pin)
             try save(candidate)
@@ -328,7 +328,7 @@ public actor OfflineFileStore {
         guard let pin = pins.first(where: { $0.id == id }) else { throw OfflineFileError.missing }
         // A copy saved under a name holding a separator, which an earlier version let through, could
         // never be opened: its name isn't one file's. It stays that one copy's failure.
-        guard Self.validFilename(pin.filename) else { throw OfflineFileError.damaged }
+        guard RemotePath.isSafeLocalFilename(pin.filename) else { throw OfflineFileError.damaged }
         let package = directory.appendingPathComponent(pin.blobID.uuidString)
         guard (try? FileManager.default.attributesOfItem(atPath: package.path)[.type]) as? FileAttributeType == .typeDirectory else {
             throw OfflineFileError.missing
@@ -362,21 +362,11 @@ public actor OfflineFileStore {
         let index = directory.appendingPathComponent("index-v1.json")
         let temporary = directory.appendingPathComponent(".index-" + UUID().uuidString + ".json")
         defer { try? FileManager.default.removeItem(at: temporary) }
-        #if os(iOS)
-        try data.write(to: temporary, options: [.atomic, .completeFileProtection])
-        #else
-        try data.write(to: temporary, options: .atomic)
-        #endif
+        try data.write(to: temporary, options: [.atomic, .protected])
         try Self.protectFile(temporary)
         guard Darwin.rename(temporary.path, index.path) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-    }
-    static func validFilename(_ value: String) -> Bool {
-        // By bytes: this names a local file, and a slash beside a combining mark still separates folders.
-        // A direction control would save the file under a name that reads as another type.
-        !value.isEmpty && !RemotePath.isDotName(value) && !RemotePath.hasSeparator(value) &&
-        !value.unicodeScalars.contains { $0.value < 32 || $0.value == 127 || RemotePath.isDirectionControl($0) }
     }
     static func protectDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -384,17 +374,12 @@ public actor OfflineFileStore {
             throw OfflineFileError.invalidLibrary
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-        #endif
-        var values = URLResourceValues(); values.isExcludedFromBackup = true
-        var directory = url; try directory.setResourceValues(values)
+        try FileManager.default.protect(url)
+        try url.excludeFromBackup()
     }
     static func protectFile(_ url: URL) throws {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-        #endif
+        try FileManager.default.protect(url)
     }
     static func fingerprint(_ url: URL, limit: Int, isCancelled: () -> Bool = { Task.isCancelled }) throws -> (Int, String) {
         if isCancelled() { throw CancellationError() }
@@ -409,7 +394,7 @@ public actor OfflineFileStore {
             guard data.count <= limit - count else { throw OfflineFileError.damaged }
             count += data.count; hash.update(data: data)
         }
-        return (count, hash.finalize().map { String(format: "%02x", $0) }.joined())
+        return (count, hash.finalize().hex)
     }
 }
 

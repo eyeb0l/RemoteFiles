@@ -13,6 +13,10 @@ final class TransferManagerTests: XCTestCase {
         return url
     }
 
+    private static func readList(_ url: URL) throws -> SavedQueue<ManagedTransfer>? {
+        try TransferManager.files(in: url.deletingLastPathComponent()).read(url)
+    }
+
     func testCopyFallbackStagesOffMainAndHonoursInterruptionsDuringTheCopy() async throws {
         let directory = temporaryURL()
         let service = UploadFixture()
@@ -56,8 +60,8 @@ final class TransferManagerTests: XCTestCase {
         let resume = DispatchSemaphore(value: 0)
         let write = manager.writeList
         manager.writeList = { bytes, url in
-            let next = try JSONDecoder().decode(TransferManager.SavedList.self, from: bytes)
-            let previous = try JSONDecoder().decode(TransferManager.SavedList.self, from: Data(contentsOf: url))
+            let next = try JSONDecoder().decode(SavedQueue<ManagedTransfer>.self, from: bytes)
+            let previous = try JSONDecoder().decode(SavedQueue<ManagedTransfer>.self, from: Data(contentsOf: url))
             XCTAssertEqual(next.revision, previous.revision + 1)
             if next.items.first?.state == .transferring, next.items.first?.sentBytes == 1_000 {
                 XCTAssertFalse(Thread.isMainThread)
@@ -73,11 +77,11 @@ final class TransferManagerTests: XCTestCase {
         resume.signal()
         let draining = manager.interruptNow(reason: "Suspending")
         let list = directory.appendingPathComponent(TransferManager.listName)
-        let saved = try XCTUnwrap(TransferManager.readList(list))
+        let saved = try XCTUnwrap(Self.readList(list))
         XCTAssertEqual(saved.items.first?.state, .interrupted)
         XCTAssertEqual(saved.items.first?.sentBytes, 1_000)
         await draining.value
-        let final = try XCTUnwrap(TransferManager.readList(list))
+        let final = try XCTUnwrap(Self.readList(list))
         XCTAssertGreaterThan(final.revision, saved.revision)
         XCTAssertEqual(final.items.first?.state, .interrupted)
     }
@@ -532,7 +536,7 @@ final class TransferManagerTests: XCTestCase {
         let id = try await manager.enqueueUpload(consuming: source, named: "large.bin", to: profile, directory: "/srv", service: service)
         try await waitUntil { await service.waiting == ["large.bin"] }
         let list = directory.appendingPathComponent(TransferManager.listName)
-        try await waitUntil { (try? TransferManager.readList(list)?.items.first?.sentBytes) == 1_000 }
+        try await waitUntil { (try? Self.readList(list)?.items.first?.sentBytes) == 1_000 }
 
         // The app is closed: nothing tells the queue, and the next launch reads what was saved.
         let reopened = try TransferManager(directory: directory)
@@ -562,7 +566,7 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertNotNil(manager.persistenceError)
         // Read as a file: on iOS a queue can't even be opened on a folder it can't write to.
         let manifest = directory.appendingPathComponent("transfers.json")
-        let saved = try XCTUnwrap(TransferManager.readList(manifest)).items
+        let saved = try XCTUnwrap(Self.readList(manifest)).items
         XCTAssertNotEqual(saved.first?.state, .completed, "The saved list doesn't yet say it finished")
 
         // Coming to the front tries again, and on a device with a passcode that can still be too early.
@@ -603,7 +607,7 @@ final class TransferManagerTests: XCTestCase {
         try await waitUntil { manager.items.first?.state == .completed && manager.activeID == nil }
         XCTAssertNotNil(manager.persistenceError)
         let list = directory.appendingPathComponent(TransferManager.listName), unsaved = directory.appendingPathComponent(TransferManager.unsavedListName)
-        let saved = try XCTUnwrap(TransferManager.readList(list)).items
+        let saved = try XCTUnwrap(Self.readList(list)).items
         XCTAssertEqual(saved.first?.state, .transferring, "The list itself still has the transfer under way")
         XCTAssertTrue(FileManager.default.fileExists(atPath: unsaved.path))
 
@@ -631,14 +635,14 @@ final class TransferManagerTests: XCTestCase {
         let service = UploadFixture(held: ["first.txt", "second.txt"])
         let manager = try TransferManager(directory: template)
         _ = try await manager.enqueueUpload(consuming: try file("first.txt"), named: "first.txt", to: profile, directory: "/srv", service: service)
-        let earlier = TransferManager.SavedList(revision: 40, items: manager.items)
+        let earlier = SavedQueue<ManagedTransfer>(revision: 40, items: manager.items)
         _ = try await manager.enqueueUpload(consuming: try file("second.txt"), named: "second.txt", to: profile, directory: "/srv", service: service)
-        let later = TransferManager.SavedList(revision: 41, items: manager.items)
+        let later = SavedQueue<ManagedTransfer>(revision: 41, items: manager.items)
         let second = try XCTUnwrap(manager.items.first { $0.filename == "second.txt" })
         await manager.interrupt(reason: "Stopped for the test.")
 
         let now = Date(), before = now.addingTimeInterval(-3_600)
-        func opened(list: TransferManager.SavedList, copy: TransferManager.SavedList, listDated: Date, copyDated: Date,
+        func opened(list: SavedQueue<ManagedTransfer>, copy: SavedQueue<ManagedTransfer>, listDated: Date, copyDated: Date,
                     copyReadable: Bool = true) throws -> (directory: URL, manager: Result<TransferManager, Error>) {
             let fresh = temporaryURL()
             addTeardownBlock {
@@ -667,7 +671,7 @@ final class TransferManagerTests: XCTestCase {
                 XCTAssertTrue(staged(in: folder), "The upload queued since keeps its staged file: " + what)
                 XCTAssertNil(reopened.persistenceError, what)
                 XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(TransferManager.unsavedListName).path), what)
-                let saved = try XCTUnwrap(TransferManager.readList(folder.appendingPathComponent(TransferManager.listName)))
+                let saved = try XCTUnwrap(Self.readList(folder.appendingPathComponent(TransferManager.listName)))
                 XCTAssertEqual(saved.items.map(\.filename), ["first.txt", "second.txt"], what)
                 XCTAssertGreaterThan(saved.revision, later.revision, "The next save counts on from the later of the two: " + what)
             }
@@ -677,7 +681,7 @@ final class TransferManagerTests: XCTestCase {
         let (folder, result) = try opened(list: earlier, copy: later, listDated: now, copyDated: before, copyReadable: false)
         XCTAssertThrowsError(try result.get())
         XCTAssertTrue(staged(in: folder))
-        XCTAssertEqual(try XCTUnwrap(TransferManager.readList(folder.appendingPathComponent(TransferManager.listName))).revision, earlier.revision)
+        XCTAssertEqual(try XCTUnwrap(Self.readList(folder.appendingPathComponent(TransferManager.listName))).revision, earlier.revision)
         // Nor is a file that can't even be looked at taken for one that isn't there.
         let closed = temporaryURL()
         try FileManager.default.createDirectory(at: closed, withIntermediateDirectories: false)
@@ -685,9 +689,9 @@ final class TransferManagerTests: XCTestCase {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: closed.path)
         }
         try JSONEncoder().encode(later).write(to: closed.appendingPathComponent(TransferManager.unsavedListName))
-        XCTAssertNil(try TransferManager.readList(closed.appendingPathComponent(TransferManager.listName)))
+        XCTAssertNil(try Self.readList(closed.appendingPathComponent(TransferManager.listName)))
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: closed.path)
-        XCTAssertThrowsError(try TransferManager.readList(closed.appendingPathComponent(TransferManager.unsavedListName)))
+        XCTAssertThrowsError(try Self.readList(closed.appendingPathComponent(TransferManager.unsavedListName)))
     }
 
     func testOnlyOrdinaryNamesAndRegularFilesAreQueuedAndFinishedTransfersCanBeCleared() async throws {

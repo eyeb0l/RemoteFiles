@@ -43,7 +43,7 @@ public enum RemoteResourcePath {
               !RemotePath.startsWithDoubledSeparator(reference), reference.utf8.first != 0x5C,
               let decoded = components.percentEncodedPath.removingPercentEncoding,
               !decoded.isEmpty, !RemotePath.startsWithDoubledSeparator(decoded), !RemotePath.hasBackslash(decoded),
-              !decoded.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
+              !RemotePath.hasControlCharacter(decoded),
               RemotePath.isAbsolute(document.path) else { throw RemoteResourceError.outsideDocument }
         return decoded
     }
@@ -301,9 +301,8 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
             let jump = HostEndpoint(host: hop.host, port: hop.port)
             fields += ["jump-host", jump.host, String(jump.port), hop.username, hop.identityID.uuidString]
         }
-        return Self.hex(SHA256.hash(data: try JSONEncoder().encode(fields)))
+        return SHA256.hash(data: try JSONEncoder().encode(fields)).hex
     }
-    private static func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
     /// Stands for the host keys of a transport that cannot name them. Only such a transport, which
     /// has no trust store, writes or reads it, so its copies never meet one that can.
     private static let unattested = "unattested"
@@ -311,7 +310,7 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
     /// connection is called, and a different key, at either end of a route, never shares it.
     private static func binding(for keys: ServerHostKeys) -> String {
         let fields = [keys.destination.publicKey, keys.jumpHost?.publicKey ?? ""]
-        return hex(SHA256.hash(data: (try? JSONEncoder().encode(fields)) ?? Data()))
+        return SHA256.hash(data: (try? JSONEncoder().encode(fields)) ?? Data()).hex
     }
     /// The copy a reader may be given is the one that came through the keys trusted for it now, or
     /// none while a key is not trusted. Asked of the trust store each time, never kept: trust can be
@@ -539,29 +538,15 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
             throw RemoteResourceError.insecureCache
         }
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        #if os(iOS)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: directory.path)
-        #endif
-        var values = URLResourceValues(); values.isExcludedFromBackup = true
-        var cacheDirectory = directory
-        try cacheDirectory.setResourceValues(values)
+        try fm.protect(directory)
+        try directory.excludeFromBackup()
 
         let protected = try fm.attributesOfItem(atPath: directory.path)
         guard ((protected[.posixPermissions] as? NSNumber)?.intValue ?? -1) & 0o777 == 0o700,
               try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
             throw RemoteResourceError.insecureCache
         }
-        #if os(iOS)
-        #if targetEnvironment(simulator)
-        guard (protected[.protectionKey] as? FileProtectionType).map({ $0 == .complete }) ?? true else {
-            throw RemoteResourceError.insecureCache
-        }
-        #else
-        guard protected[.protectionKey] as? FileProtectionType == .complete else {
-            throw RemoteResourceError.insecureCache
-        }
-        #endif
-        #endif
+        try Self.requireProtection(protected)
 
         if !cleanedAbandonedPartials {
             for child in try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -610,25 +595,24 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
             throw RemoteResourceError.insecureCache
         }
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        #if os(iOS)
-        try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-        #endif
+        try fm.protect(url)
         let attributes = try fm.attributesOfItem(atPath: url.path)
         guard let finalMode = try Self.fileMode(at: url), finalMode & S_IFMT == S_IFREG,
               attributes[.type] as? FileAttributeType == .typeRegular,
               ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? -1) & 0o777 == 0o600 else {
             throw RemoteResourceError.insecureCache
         }
+        try Self.requireProtection(attributes)
+    }
+
+    /// The Simulator may not report a class. A device that doesn't has not protected the file.
+    private static func requireProtection(_ attributes: [FileAttributeKey: Any]) throws {
         #if os(iOS)
+        let protection = attributes[.protectionKey] as? FileProtectionType
         #if targetEnvironment(simulator)
-        guard (attributes[.protectionKey] as? FileProtectionType).map({ $0 == .complete }) ?? true else {
-            throw RemoteResourceError.insecureCache
-        }
-        #else
-        guard attributes[.protectionKey] as? FileProtectionType == .complete else {
-            throw RemoteResourceError.insecureCache
-        }
+        if protection == nil { return }
         #endif
+        guard protection == .complete else { throw RemoteResourceError.insecureCache }
         #endif
     }
 

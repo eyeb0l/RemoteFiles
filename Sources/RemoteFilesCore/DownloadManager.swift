@@ -102,9 +102,7 @@ public final class DownloadManager {
     /// The app supplies the protected-data state; deterministic fixtures can inject lock races.
     public var protectedDataAvailable: () -> Bool = { true }
     var protectCompletedFile: (URL) throws -> Void = { url in
-        #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
-        #endif
+        try FileManager.default.protect(url)
     }
     private var removeActiveWhenFinished = false
     private var stopped = false
@@ -112,41 +110,37 @@ public final class DownloadManager {
     public init(service: (any RemoteFileService)? = nil, directory: URL,
                 fileLimit: Int = maximumFileBytes, totalLimit: Int = maximumStoredBytes) throws {
         self.service = service; self.directory = directory
+        files = .init(list: directory.appendingPathComponent(Self.listName), unsaved: directory.appendingPathComponent(Self.unsavedListName),
+                      limit: 2 * 1024 * 1024, tooLarge: DownloadManagerError.queueFull)
         self.fileLimit = min(max(1, fileLimit), Self.maximumFileBytes)
         self.totalLimit = min(max(1, totalLimit), Self.maximumStoredBytes)
-        try Self.makePrivateDirectory(directory)
+        try FileManager.default.createTransferDirectory(at: directory)
         // Choose before reconciling any files. If a copy is locked, opening the older one
         // could sweep a finished file or the only resumable bytes from the newer list.
-        let list = try Self.readList(directory.appendingPathComponent(Self.listName))
-        let beside: SavedList?
-        do { beside = try Self.readList(directory.appendingPathComponent(Self.unsavedListName)) }
-        catch is DecodingError { beside = nil }
-        revision = max(list?.revision ?? 0, beside?.revision ?? 0)
-        if let saved = [list, beside].compactMap({ $0 }).first(where: { $0.revision == revision }) {
-            items = saved.items
-            guard items.count <= Self.maximumItems, Set(items.map(\.id)).count == items.count,
-                  // Names are judged as the version that saved them judged them, so one it let through
-                  // can't make the whole queue unavailable. New downloads are judged by `validFilename`.
-                  items.allSatisfy({ RemotePath.wasAcceptedAsFilename($0.filename) && $0.receivedBytes <= UInt64(self.fileLimit) }) else { throw DownloadManagerError.unavailable }
-            for index in items.indices {
-                if items[index].state == .downloading || items[index].state == .queued {
-                    items[index].state = .interrupted
-                    items[index].message = "The app stopped before this download finished. Retry to continue."
+        let saved = try files.open()
+        revision = saved.revision; items = saved.items
+        guard items.count <= Self.maximumItems, Set(items.map(\.id)).count == items.count,
+              // Names are judged as the version that saved them judged them, so one it let through
+              // can't make the whole queue unavailable. New downloads are judged by `isSafeLocalFilename`.
+              items.allSatisfy({ RemotePath.wasAcceptedAsFilename($0.filename) && $0.receivedBytes <= UInt64(self.fileLimit) }) else { throw DownloadManagerError.unavailable }
+        for index in items.indices {
+            if items[index].state == .downloading || items[index].state == .queued {
+                items[index].state = .interrupted
+                items[index].message = "The app stopped before this download finished. Retry to continue."
+            }
+            if !items[index].retainsDownloadedBytes {
+                // The manifest's progress can lag the file, so the file's length is the measure.
+                items[index].receivedBytes = partialLength(items[index]) ?? 0
+                if !items[index].keepsPartialBytes {
+                    items[index].partialVersion = nil; items[index].receivedBytes = 0
+                    try removeDirectory(jobDirectory(items[index].id))
                 }
-                if !items[index].retainsDownloadedBytes {
-                    // The manifest's progress can lag the file, so the file's length is the measure.
-                    items[index].receivedBytes = partialLength(items[index]) ?? 0
-                    if !items[index].keepsPartialBytes {
-                        items[index].partialVersion = nil; items[index].receivedBytes = 0
-                        try removeDirectory(jobDirectory(items[index].id))
-                    }
-                } else {
-                    let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL(items[index]).path)
-                    let size = (attributes?[.size] as? NSNumber)?.uint64Value
-                    if attributes?[.type] as? FileAttributeType != .typeRegular || size != items[index].receivedBytes {
-                        items[index].state = .failed; items[index].message = "The saved file is missing or changed. Retry to download it again."
-                        try removeDirectory(jobDirectory(items[index].id))
-                    }
+            } else {
+                let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL(items[index]).path)
+                let size = (attributes?[.size] as? NSNumber)?.uint64Value
+                if attributes?[.type] as? FileAttributeType != .typeRegular || size != items[index].receivedBytes {
+                    items[index].state = .failed; items[index].message = "The saved file is missing or changed. Retry to download it again."
+                    try removeDirectory(jobDirectory(items[index].id))
                 }
             }
         }
@@ -172,7 +166,7 @@ public final class DownloadManager {
                         onFailure: ((Error, ConnectionProfile) -> Void)? = nil) throws -> UUID {
         guard entry.kind == .file || entry.kind == .symlink else { throw OriginalFileExportError.notRegularFile }
         let filename = entry.exportFilename ?? entry.name
-        guard Self.validFilename(filename) else { throw OriginalFileExportError.invalidFilename }
+        guard RemotePath.isSafeLocalFilename(filename) else { throw OriginalFileExportError.invalidFilename }
         guard items.count < Self.maximumItems else { throw DownloadManagerError.queueFull }
         if let bytes = entry.size, bytes > UInt64(fileLimit) { throw OriginalFileExportError.tooLarge(fileLimit) }
         guard let transport = service ?? self.service else { throw DownloadManagerError.unavailable }
@@ -411,7 +405,7 @@ public final class DownloadManager {
             guard let self else { return }
             do {
                 try Task.checkCancellation()
-                try Self.makePrivateDirectory(self.jobDirectory(item.id))
+                try FileManager.default.createTransferDirectory(at: self.jobDirectory(item.id))
                 let target = self.fileURL(item)
                 let progress: DownloadProgressHandler = { [weak self] progress in
                     await self?.updateProgress(progress, id: item.id)
@@ -601,71 +595,23 @@ public final class DownloadManager {
     }
     private func publish() { updateStatus(); persist(); didChange?() }
     static let listName = "downloads.json", unsavedListName = "downloads-unsaved.json"
-    /// What is saved: the list, and a count that rises with every save.
-    struct SavedList: Codable { var revision: UInt64; var items: [ManagedDownload] }
+    private let files: SavedQueueFiles<ManagedDownload>
     private var revision: UInt64 = 0
-    /// Nil only if there is no such file: one that is there and can't be looked at or read throws, so that
-    /// it is never taken for absent. A bare list, saved before saves were counted, is older than any counted one.
-    static func readList(_ url: URL) throws -> SavedList? {
-        let attributes: [FileAttributeKey: Any]
-        do { attributes = try FileManager.default.attributesOfItem(atPath: url.path) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return nil }
-        guard let size = attributes[.size] as? NSNumber, size.uint64Value <= 2 * 1024 * 1024 else { throw DownloadManagerError.queueFull }
-        let bytes = try Data(contentsOf: url)
-        guard bytes.count <= 2 * 1024 * 1024 else { throw DownloadManagerError.queueFull }
-        if let saved = try? JSONDecoder().decode(SavedList.self, from: bytes) { return saved }
-        return SavedList(revision: 0, items: try JSONDecoder().decode([ManagedDownload].self, from: bytes))
-    }
     /// Writes the saved list. Replaced in tests to stand for a locked device, which refuses it.
     var writeList: (Data, URL) throws -> Void = { bytes, url in
-        #if os(iOS)
-        try bytes.write(to: url, options: [.atomic, .completeFileProtection])
-        #else
-        try bytes.write(to: url, options: .atomic)
-        #endif
+        try bytes.write(to: url, options: [.atomic, .protected])
     }
     private func persist() {
-        let bytes: Data
-        do {
-            guard revision < UInt64.max else { throw DownloadManagerError.unavailable }
-            revision += 1
-            bytes = try JSONEncoder().encode(SavedList(revision: revision, items: items))
-        } catch { persistenceError = error.localizedDescription; return }
-        let unsaved = directory.appendingPathComponent(Self.unsavedListName)
-        do {
-            try writeList(bytes, directory.appendingPathComponent(Self.listName))
-            persistenceError = nil
-            try? FileManager.default.removeItem(at: unsaved)
-        } catch {
-            persistenceError = error.localizedDescription
-            // A new file with this protection can be created while locked. After closing it
-            // the contents stay protected until unlock. A stale fallback loses on revision.
-            #if os(iOS)
-            try? bytes.write(to: unsaved, options: [.atomic, .completeFileProtectionUnlessOpen])
-            #else
-            try? bytes.write(to: unsaved, options: .atomic)
-            #endif
-        }
+        guard revision < UInt64.max else { persistenceError = DownloadManagerError.unavailable.localizedDescription; return }
+        revision += 1
+        persistenceError = files.write(.init(revision: revision, items: items), using: writeList)
     }
     private func removeDirectory(_ url: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try removeItem(url)
     }
     public nonisolated static func acceptsSelection(_ entry: RemoteEntry) -> Bool {
-        entry.kind == .file && validFilename(entry.exportFilename ?? entry.name)
+        entry.kind == .file && RemotePath.isSafeLocalFilename(entry.exportFilename ?? entry.name)
             && (entry.size ?? 0) <= UInt64(maximumFileBytes)
-    }
-    private nonisolated static func validFilename(_ name: String) -> Bool {
-        !name.isEmpty && !RemotePath.isDotName(name) && !RemotePath.hasSeparator(name) &&
-        !name.unicodeScalars.contains { $0.value < 32 || $0.value == 127 || RemotePath.isDirectionControl($0) }
-    }
-    private static func makePrivateDirectory(_ directory: URL) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var values = URLResourceValues(); values.isExcludedFromBackup = true
-        var directory = directory; try directory.setResourceValues(values)
-        #if os(iOS)
-        // An open transfer may continue while locked; completed files become Complete-protected.
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: directory.path)
-        #endif
     }
 }

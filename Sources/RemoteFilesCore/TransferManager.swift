@@ -135,26 +135,15 @@ public final class TransferManager {
 
     public init(directory: URL) throws {
         self.directory = directory
-        try Self.makePrivateDirectory(directory)
-        // The list, and the copy written beside it when the list couldn't be saved. Whichever was saved
-        // later is the one to open, and each says which that is by its count: their dates can't, since a
-        // copy may outlive the save that should have removed it and a clock may be set back. A copy that
-        // is there and can't be read, as on a locked device, leaves that unknown, so nothing is opened:
-        // opening the older would sweep the newer's staged files and then be saved over it.
-        let list = try Self.readList(directory.appendingPathComponent(Self.listName))
-        let beside: SavedList?
-        do { beside = try Self.readList(directory.appendingPathComponent(Self.unsavedListName)) }
-        // Written whole or not at all, so one that doesn't parse is nothing this wrote, and says nothing.
-        catch is DecodingError { beside = nil }
-        revision = max(list?.revision ?? 0, beside?.revision ?? 0)
-        if let saved = [list, beside].compactMap({ $0 }).first(where: { $0.revision == revision }) {
-            items = saved.items
-            guard items.count <= Self.maximumItems, Set(items.map(\.id)).count == items.count,
-                  items.allSatisfy({ UploadRequest.isValidName($0.filename) }) else { throw TransferManagerError.unavailable }
-            for index in items.indices where items[index].isPending {
-                items[index].state = .interrupted
-                items[index].message = "The app stopped before this transfer finished. Retry to continue."
-            }
+        files = Self.files(in: directory)
+        try FileManager.default.createTransferDirectory(at: directory)
+        let saved = try files.open()
+        revision = saved.revision; items = saved.items
+        guard items.count <= Self.maximumItems, Set(items.map(\.id)).count == items.count,
+              items.allSatisfy({ UploadRequest.isValidName($0.filename) }) else { throw TransferManagerError.unavailable }
+        for index in items.indices where items[index].isPending {
+            items[index].state = .interrupted
+            items[index].message = "The app stopped before this transfer finished. Retry to continue."
         }
         // What was being copied in for an upload when the app last stopped was never queued, so nothing owns it.
         try? FileManager.default.removeItem(at: directory.appendingPathComponent(Self.incomingFolderName, isDirectory: true))
@@ -199,7 +188,7 @@ public final class TransferManager {
                                    expectedBytes: version.size, conflict: conflict, state: .queued, sentBytes: 0, message: nil,
                                    partialVersion: nil, nameTaken: false)
         let folder = jobDirectory(id), staged = folder.appendingPathComponent(name)
-        try Self.makePrivateDirectory(folder)
+        try FileManager.default.createTransferDirectory(at: folder)
         do {
             if !renameUpload(file, staged) {
                 staging[id] = item
@@ -631,37 +620,23 @@ public final class TransferManager {
     }
     private func publish() { updateStatus(); persist(); didChange?() }
     nonisolated static let listName = "transfers.json", unsavedListName = "transfers-unsaved.json"
-    /// What is saved: the list, and a count that rises with every save.
-    struct SavedList: Codable, Sendable { var revision: UInt64; var items: [ManagedTransfer] }
+    static func files(in directory: URL) -> SavedQueueFiles<ManagedTransfer> {
+        .init(list: directory.appendingPathComponent(listName), unsaved: directory.appendingPathComponent(unsavedListName),
+              limit: 8 * 1024 * 1024, tooLarge: TransferManagerError.queueFull)
+    }
+    private let files: SavedQueueFiles<ManagedTransfer>
     @ObservationIgnored private var revision: UInt64 = 0
     private let writer = DispatchQueue(label: "RemoteFiles.transfers.persistence", qos: .utility)
-    /// Nil only if there is no such file: one that is there and can't be looked at or read throws, so that
-    /// it is never taken for absent. A bare list, saved before saves were counted, is older than any counted one.
-    static func readList(_ url: URL) throws -> SavedList? {
-        let attributes: [FileAttributeKey: Any]
-        do { attributes = try FileManager.default.attributesOfItem(atPath: url.path) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return nil }
-        guard let size = attributes[.size] as? NSNumber, size.uint64Value <= 8 * 1024 * 1024 else { throw TransferManagerError.queueFull }
-        let bytes = try Data(contentsOf: url)
-        if let saved = try? JSONDecoder().decode(SavedList.self, from: bytes) { return saved }
-        return SavedList(revision: 0, items: try JSONDecoder().decode([ManagedTransfer].self, from: bytes))
-    }
     /// Writes the saved list. Replaced in tests to stand for a locked device, which refuses it.
     var writeList: @Sendable (Data, URL) throws -> Void = { bytes, url in
-        #if os(iOS)
-        try bytes.write(to: url, options: [.atomic, .completeFileProtection])
-        #else
-        try bytes.write(to: url, options: .atomic)
-        #endif
+        try bytes.write(to: url, options: [.atomic, .protected])
     }
     /// Submit snapshots in revision order. A synchronous transition (including interruptNow)
     /// is a barrier for earlier progress writes, including the fallback file and its removal.
     private func persist(progressOnly: Bool = false) {
         revision += 1
-        let snapshot = SavedList(revision: revision, items: items)
-        let save: @Sendable () -> String? = { [directory, writeList] in
-            Self.write(snapshot, in: directory, using: writeList)
-        }
+        let snapshot = SavedQueue(revision: revision, items: items)
+        let save: @Sendable () -> String? = { [files, writeList] in files.write(snapshot, using: writeList) }
         if progressOnly {
             writer.async { [weak self] in
                 let error = save()
@@ -673,38 +648,5 @@ public final class TransferManager {
         } else {
             persistenceError = writer.sync(execute: save)
         }
-    }
-    private nonisolated static func write(_ snapshot: SavedList, in directory: URL,
-                                          using writeList: (Data, URL) throws -> Void) -> String? {
-        let bytes: Data
-        do { bytes = try JSONEncoder().encode(snapshot) } catch { return error.localizedDescription }
-        let unsaved = directory.appendingPathComponent(Self.unsavedListName)
-        do {
-            try writeList(bytes, directory.appendingPathComponent(Self.listName))
-            try? FileManager.default.removeItem(at: unsaved)
-            return nil
-        } catch {
-            // The list is protected while the device is locked and can't be rewritten then, and a transfer
-            // can finish then. So that the app being closed before the device is unlocked doesn't lose what
-            // the transfer did, the list is written to a file of the class that may be created while locked
-            // and is as closed as the list once written. The next launch opens it if its count is the
-            // higher; the next save removes it, and if that removal fails its count is by then the lower.
-            // If this write fails too, as on a full disk, the change is in memory only until a save succeeds.
-            #if os(iOS)
-            try? bytes.write(to: unsaved, options: [.atomic, .completeFileProtectionUnlessOpen])
-            #else
-            try? bytes.write(to: unsaved, options: .atomic)
-            #endif
-            return error.localizedDescription
-        }
-    }
-    private static func makePrivateDirectory(_ directory: URL) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var values = URLResourceValues(); values.isExcludedFromBackup = true
-        var directory = directory; try directory.setResourceValues(values)
-        #if os(iOS)
-        // A staged file is read by a transfer that may continue while the device is locked.
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: directory.path)
-        #endif
     }
 }

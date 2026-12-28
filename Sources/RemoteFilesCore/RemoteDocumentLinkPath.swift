@@ -16,7 +16,7 @@ public enum RemoteDocumentLinkPath {
               !RemotePath.startsWithDoubledSeparator(reference),
               let decoded = components.percentEncodedPath.removingPercentEncoding,
               !RemotePath.isAbsolute(decoded), !RemotePath.hasBackslash(decoded),
-              !decoded.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+              !RemotePath.hasControlCharacter(decoded) else {
             throw RemoteDocumentLinkError.invalidReference
         }
         guard components.fragment == nil else { throw RemoteDocumentLinkError.anchorsUnsupported }
@@ -47,7 +47,7 @@ public enum RemoteDocumentLinkPath {
     /// resolution above never checked.
     private static func canonicalAbsolute(_ path: String) -> Bool {
         guard RemotePath.isAbsolute(path), !RemotePath.startsWithDoubledSeparator(path),
-              !path.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return false }
+              !RemotePath.hasControlCharacter(path) else { return false }
         return !RemotePath.components(of: path).contains(where: RemotePath.isDotName)
     }
 }
