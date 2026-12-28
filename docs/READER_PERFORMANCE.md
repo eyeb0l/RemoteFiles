@@ -369,17 +369,17 @@ wherever it is drawn. `LongDocumentViewTests.testTextIsSpacedAlikeByBothRenderer
 
 | Time to appear, and longest main-thread turn in a scroll | Before | After |
 | --- | ---: | ---: |
-| 60 KB, one code block | 748 / 45 ms | 135 / 12 ms |
-| 60 KB, one table | 792 / 61 ms | 151 / 17 ms |
-| 60 KB, a code block every 20 paragraphs | 792 / 64 ms | 204 / 15 ms |
-| 120 KB, a code block every 20 paragraphs | 1,494 / 388 ms | 320 / 31 ms |
-| 10 KB, a code block every 20 paragraphs | 167 / 16 ms | 69 / 15 ms |
-| 60 KB, text only | same | 106 / 6 ms |
+| 60 KB, one code block | 553 / 60 ms | 105 / 14 ms |
+| 60 KB, one table | 583 / 68 ms | 123 / 14 ms |
+| 60 KB, a code block every 20 paragraphs | 582 / 60 ms | 161 / 26 ms |
+| 120 KB, a code block every 20 paragraphs | 1,104 / 137 ms | 227 / 45 ms |
+| 10 KB, a code block every 20 paragraphs | 149 / 29 ms | 74 / 14 ms |
+| 60 KB, text only | same | 97 / 7 ms |
 
 Medians of six, from three generated documents opened twice each in one process, in a Release build with
-testability on a simulator (iOS 27) with a temporary harness that is not kept. "Before" is the same build with the
-native renderer off. As the first document a process opens, after the app's warm-up, the 60 KB file with one
-code block took 867 to 1,113 ms before and 237 to 258 ms after, in three processes each.
+testability on an iPhone 17 Pro (iOS 27.3.1) with a temporary harness that is not kept. "Before" is the same
+build with the native renderer off. As the first document a process opens, after the app's warm-up, the 60 KB
+file with one code block took 605 and 630 ms before and 128 ms after, in two processes each.
 
 ## Markdown preparation: one parse (14 November 2026)
 
