@@ -2,19 +2,24 @@ import XCTest
 @testable import RemoteFilesCore
 
 final class EnhancedMarkdownPolicyTests: XCTestCase {
+    /// As the reader asks it, from the document's own preparation.
+    private func requiresEnhancedRendering(_ source: String) throws -> Bool {
+        try DocumentTextIndex(text: source, markdown: true).requiresEnhancedRendering
+    }
+
     func testRichSyntaxSelectsOfflineRendererAndOrdinaryMarkdownStaysNative() {
         for source in ["```mermaid\ngraph TD\n A-->B\n```", "~~~mermaid\nsequenceDiagram\n A->>B: Hello\n~~~",
                        "Inline $x^2$ equation", "$$\n\\int_0^1 x dx\n$$", #"\(a+b\)"#, #"\[a+b\]"#,
                        "<details><summary>More</summary>HTML content</details>", "Hello <strong>world</strong>"] {
-            XCTAssertTrue(EnhancedMarkdownPolicy.requiresEnhancedRendering(source), source)
+            XCTAssertTrue(try requiresEnhancedRendering(source), source)
         }
         for source in ["# Heading\n\n**ordinary** [link](Guide.md)", "![alt](image.png)", "Cost: $5", "2 < 3", "`plain code`"] {
-            XCTAssertFalse(EnhancedMarkdownPolicy.requiresEnhancedRendering(source), source)
+            XCTAssertFalse(try requiresEnhancedRendering(source), source)
         }
         // A document the native reader refuses is not parsed for the rich renderer either.
         let wide = "$x$\n\n|" + String(repeating: "a|", count: 1_000)
-        XCTAssertFalse(EnhancedMarkdownPolicy.requiresEnhancedRendering(wide))
-        XCTAssertTrue(EnhancedMarkdownPolicy.requiresEnhancedRendering("$x$\n\n|a|b|"))
+        XCTAssertFalse(try requiresEnhancedRendering(wide))
+        XCTAssertTrue(try requiresEnhancedRendering("$x$\n\n|a|b|"))
     }
     func testCodeExamplesAndGenericTypesStayInNativeMarkdown() {
         let examples = [
@@ -33,11 +38,11 @@ final class EnhancedMarkdownPolicyTests: XCTestCase {
             "<script>$x$</script>",
             "<!-- <details>$x$</details> -->"
         ]
-        for source in examples { XCTAssertFalse(EnhancedMarkdownPolicy.requiresEnhancedRendering(source), source) }
+        for source in examples { XCTAssertFalse(try requiresEnhancedRendering(source), source) }
         for source in ["`$HOME` followed by $x^2$", "```html\n<p>example</p>\n```\n\n$x$",
                        "> ```mermaid\n> graph TD\n> A-->B\n> ```", "Hello <STRONG>world</STRONG>",
                        "Inline $**x**$ equation", #"An unmatched \[ followed by $x$ still contains math."#] {
-            XCTAssertTrue(EnhancedMarkdownPolicy.requiresEnhancedRendering(source), source)
+            XCTAssertTrue(try requiresEnhancedRendering(source), source)
         }
     }
 
@@ -61,20 +66,18 @@ final class EnhancedMarkdownPolicyTests: XCTestCase {
                 XCTAssertFalse(EnhancedMarkdownPolicy.requiresEnhancedRendering(parsed: parsed, source: source), source)
             }
         }
-        XCTAssertTrue(EnhancedMarkdownPolicy.requiresEnhancedRendering("```MERMAID\ngraph TD\n A-->B\n```"))
+        XCTAssertTrue(try requiresEnhancedRendering("```MERMAID\ngraph TD\n A-->B\n```"))
     }
 
     func testDiagramScriptRequiresAMermaidFenceOutsideLiteralExamples() throws {
         for source in ["$x$ mentions mermaid", "<p>Mermaid</p>", "inline ```mermaid", "    ```mermaid\n    literal",
                        "```mermaids\nx\n```", "```mermaid options\nx\n```", "````md\n```mermaid\nx\n```\n````"] {
-            XCTAssertFalse(EnhancedMarkdownPolicy.mayContainDiagram(source), source)
             XCTAssertFalse(try DocumentTextIndex(text: source, markdown: true).requiresDiagramScript, source)
         }
         for source in ["  ~~~~ MeRmAiD  \r\ngraph TD\r\n  ~~~~", "> ```mermaid\n> graph TD\n> ```",
                        "1. ```MERMAID\n   graph TD\n   ```", "- item\n\n  ~~~mermaid\n  graph TD\n  ~~~",
                        "```mermaid\u{00A0}\ngraph TD\nA-->B\n```",
                        "```mermaid\ngraph TD\nA-->B"] {
-            XCTAssertTrue(EnhancedMarkdownPolicy.mayContainDiagram(source), source)
             XCTAssertTrue(try DocumentTextIndex(text: source, markdown: true).requiresDiagramScript, source)
         }
     }

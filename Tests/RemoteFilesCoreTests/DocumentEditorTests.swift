@@ -458,7 +458,7 @@ private struct SnapshotReadFixture: FakeFileService {
         let keys = [(name: "a letter", text: "x"), (name: "a line break", text: "\n")]
         var typing = keys.map { _ in [Timings(), Timings()] }
         let compared = files.map(\.session.charactersCompared)
-        for file in files { file.view.selectedRange = NSRange(location: file.session.length / 2, length: 0) }
+        for file in files { file.view.selectedRange = NSRange(location: file.view.textStorage.length / 2, length: 0) }
         for index in 0..<200 {
             let key = index % 10 == 9 ? 1 : 0
             for (which, file) in files.enumerated() {

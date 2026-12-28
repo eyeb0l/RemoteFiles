@@ -586,7 +586,7 @@ final class SFTPIntegrationTests: XCTestCase {
         let opened = expectation(description: "Search channel opened")
         let task = Task {
             try await SFTPRemoteFileService.executeSearchCommand(client: client, command: "sleep 5",
-                timeout: 5, maxResponseSize: 64, onChannelCreated: { opened.fulfill() })
+                timeout: 5, maxResponseSize: 64, onChannel: { _ in opened.fulfill() })
         }
         await fulfillment(of: [opened], timeout: TimeInterval(allowance))
         let cancelled = ContinuousClock.now

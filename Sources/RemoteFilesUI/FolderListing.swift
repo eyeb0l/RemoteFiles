@@ -32,8 +32,6 @@ struct FolderRow: Identifiable, Sendable {
     let entry: RemoteEntry
     var id: String { entry.path }
     var pathKey: RemotePathKey { RemotePathKey(id) }
-    /// A plain folder's icon already says "Folder", so its row shows only the name.
-    var visibleSubtitle: String? { entry.kind == .directory && entry.link == nil ? nil : subtitle }
 
     init(_ entry: RemoteEntry) { self.entry = entry }
 
@@ -146,10 +144,10 @@ struct FolderListing: Sendable {
         return Self.sorted(result, by: order)
     }
 
-    /// Folders first, then by name. Equivalent to sorting with `precedes(_:_:by: .name)`, whose
-    /// `localizedStandardCompare` spends most of its time bridging each name again on every
-    /// comparison: bridging once made this 60-70% faster on iPhone 17 Pro.
-    /// `FolderBrowsingTests` checks that the two orders stay identical.
+    /// Folders, including links to folders, first, then by name as `localizedStandardCompare` orders
+    /// them. That spends most of its time bridging each name again on every comparison: bridging
+    /// once made this 60-70% faster on iPhone 17 Pro. `FolderListingTests` checks that the two
+    /// orders stay identical.
     static func sortedByName(_ entries: [RemoteEntry]) -> [RemoteEntry] {
         struct Key { let isFolder: Bool; let name: CFString; let length: CFIndex; let index: Int32 }
         let keys = entries.enumerated().map { index, entry -> Key in
@@ -165,9 +163,11 @@ struct FolderListing: Sendable {
         }.map { entries[Int($0.index)] }
     }
 
-    /// Reorders rows already in name order. Each row's key is read once and ties keep their position,
-    /// which is name order, so no name is compared again. Equivalent to sorting with
-    /// `precedes(_:_:by:)` and 20 times as fast at every size measured; see docs/PERFORMANCE.md.
+    /// Reorders rows already in name order, keeping folders first. Size and date describe what a
+    /// resolved link opens; newest and largest come first, and entries without a value sort last.
+    /// Each row's key is read once and ties keep their position, which is name order, so no name is
+    /// compared again: 20 times as fast at every size measured as comparing whole entries, which
+    /// `FolderListingTests` checks gives the same order. See docs/PERFORMANCE.md.
     static func sorted(_ rows: [FolderRow], by order: FolderSortOrder) -> [FolderRow] {
         func keyed<K: Comparable>(_ value: (Int, RemoteEntry, Bool) -> K) -> [FolderRow] {
             let keys = rows.enumerated().map { index, row -> (isFolder: Bool, value: K, index: Int32) in
@@ -194,26 +194,6 @@ struct FolderListing: Sendable {
                 .enumerated().map { ($1, Int32($0)) })
             return keyed { index, _, isFolder in isFolder ? 0 : ranks[suffixes[index]] ?? 0 }
         }
-    }
-
-    /// Folders, including links to folders, always come first. Size and date describe what a resolved
-    /// link opens; newest and largest come first, and entries without a value sort last. Ties fall
-    /// back to the name.
-    static func precedes(_ lhs: RemoteEntry, _ rhs: RemoteEntry, by order: FolderSortOrder) -> Bool {
-        let lhsFolder = lhs.effectiveKind == .directory, rhsFolder = rhs.effectiveKind == .directory
-        if lhsFolder != rhsFolder { return lhsFolder }
-        let left = lhs.linkTarget ?? lhs, right = rhs.linkTarget ?? rhs
-        switch order {
-        case .name: break
-        case .modified:
-            if left.modifiedAt != right.modifiedAt { return (left.modifiedAt ?? .distantPast) > (right.modifiedAt ?? .distantPast) }
-        case .size:
-            if !lhsFolder, left.size != right.size { return (left.size.map(Int64.init(clamping:)) ?? -1) > (right.size.map(Int64.init(clamping:)) ?? -1) }
-        case .kind:
-            let lhsKind = (lhs.name as NSString).pathExtension.lowercased(), rhsKind = (rhs.name as NSString).pathExtension.lowercased()
-            if !lhsFolder, lhsKind != rhsKind { return lhsKind.localizedStandardCompare(rhsKind) == .orderedAscending }
-        }
-        return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
     }
 }
 

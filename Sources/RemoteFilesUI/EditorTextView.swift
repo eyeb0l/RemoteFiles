@@ -137,7 +137,6 @@ enum EditorTextKind {
 
     /// The text as it stands. Bridges the whole document, so it is asked for when saving, not while typing.
     var text: String { view.map { $0.textStorage.string } ?? initialText }
-    var length: Int { view?.textStorage.length ?? (initialText as NSString).length }
 
     func textChanged() {
         generation &+= 1
@@ -739,7 +738,6 @@ struct EditorTextArea: UIViewRepresentable {
     @MainActor final class Coordinator: NSObject, UITextViewDelegate {
         let session: DocumentEditorSession
         private(set) var highlighter: EditorHighlighter?
-        private var traitRegistration: (any UITraitChangeRegistration)?
         /// Characters Return has read to find its line's indentation, which tests hold to the line's length.
         private(set) var charactersReadForIndentation = 0
         init(session: DocumentEditorSession) { self.session = session }
@@ -749,7 +747,7 @@ struct EditorTextArea: UIViewRepresentable {
             self.highlighter = highlighter
             highlighter.schedule(after: .zero)
             // The colours are fixed for light or dark, so they are worked out again when that changes.
-            traitRegistration = view.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak highlighter] (_: EditorTextView, _) in
+            view.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak highlighter] (_: EditorTextView, _) in
                 highlighter?.schedule(after: .zero)
             }
         }

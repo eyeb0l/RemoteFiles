@@ -294,8 +294,7 @@ struct FolderView: View {
                     await reload()
                     pullRefreshing = false
                 }) { row in
-                    let subtitle = row.subtitle
-                    link(for: row, subtitle: subtitle, visibleSubtitle: .some(subtitle == "Folder" ? nil : subtitle), manageable: true)
+                    link(for: row, subtitle: row.subtitle, manageable: true)
                 }
                 .equatable()
             }
@@ -703,7 +702,7 @@ struct FolderView: View {
     ///
     /// `manageable` rows are this folder's own, which can be marked, renamed, moved and deleted. A search
     /// result is somewhere below, and is managed from the folder it is in.
-    private func link(for row: FolderRow, subtitle: String, visibleSubtitle: String?? = nil, snippet: String? = nil, page: Int? = nil,
+    private func link(for row: FolderRow, subtitle: String, snippet: String? = nil, page: Int? = nil,
                       manageable: Bool = false) -> some View {
         let entry = row.entry, selected = keyboardSelection == row.pathKey
         let destination = destination(of: entry, page: page)
@@ -717,7 +716,7 @@ struct FolderView: View {
                     .frame(width: marking ? 26 : 0).opacity(marking ? 1 : 0)
                     .padding(.trailing, marking ? 2 : -8)
                     .accessibilityHidden(true)
-                entryRow(row, subtitle: subtitle, visibleSubtitle: visibleSubtitle, snippet: snippet)
+                entryRow(row, subtitle: subtitle, snippet: snippet)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if resolving == entry.path {
                     ProgressView()
@@ -970,11 +969,12 @@ struct FolderView: View {
             resolve(entry, page: page)
         }
     }
-    private func entryRow(_ row: FolderRow, subtitle: String, visibleSubtitle: String??, snippet: String?) -> some View {
+    private func entryRow(_ row: FolderRow, subtitle: String, snippet: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {
+            // A plain folder's icon already says "Folder", so its row shows only the name.
             LocationRow(name: row.entry.name, subtitle: subtitle, symbol: row.symbol,
                         color: row.entry.effectiveKind == .directory ? RemoteFilesStyle.accent : .secondary,
-                        visibleSubtitle: visibleSubtitle)
+                        visibleSubtitle: .some(subtitle == "Folder" ? nil : subtitle))
             if let snippet {
                 Text(snippet).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
                     .padding(.leading, RemoteFilesStyle.iconColumn + 12)
@@ -984,7 +984,7 @@ struct FolderView: View {
     private func route(_ entry: RemoteEntry) -> AppModel.Route {
         entry.kind == .directory ? .folder(profile.id, entry.path) : .file(profile.id, entry)
     }
-    private func resolve(_ entry: RemoteEntry, page: Int? = nil) {
+    private func resolve(_ entry: RemoteEntry, page: Int?) {
         guard !model.isDisconnecting else { return }
         let revision = model.sessionRevision
         resolving = entry.path
@@ -1233,9 +1233,9 @@ private struct FolderRowList<Row: View>: View, Equatable {
     let selection: RemotePathKey?
     let resolving: String?
     /// Changes when rows are marked or unmarked.
-    var marks = 0
+    let marks: Int
     let empty: (title: String, symbol: String, detail: String)?
-    var drop: FileDrop? = nil
+    let drop: FileDrop?
     let refresh: () async -> Void
     @ViewBuilder let row: (FolderRow) -> Row
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {

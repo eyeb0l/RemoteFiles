@@ -13,18 +13,6 @@ public enum EnhancedMarkdownPolicy {
         "div", "span", "details", "summary", "dl", "dt", "dd", "abbr", "mark", "a", "img"
     ]
 
-    /// Uses the same CommonMark parser as the native reader to distinguish real notation
-    /// from examples in fenced, indented and inline code, including nested list/quote blocks.
-    /// Call off the main actor along with Markdown preparation. The reader has this from
-    /// `DocumentTextIndex.requiresEnhancedRendering`, which shares one parse with the rest of preparation.
-    public static func requiresEnhancedRendering(_ source: String) -> Bool {
-        guard mayRequireEnhancedRendering(source),
-              (try? MarkdownLimits.checkSource(source)) != nil,
-              let document = try? AttributedString(markdown: source,
-                  options: .init(appliesSourcePositionAttributes: true)) else { return false }
-        return requiresEnhancedRendering(parsed: document, source: source)
-    }
-
     /// Whether the text holds anything the rich renderer is for. Most documents don't, and need no parse
     /// with source positions.
     static func mayRequireEnhancedRendering(_ source: String) -> Bool {
@@ -57,7 +45,9 @@ public enum EnhancedMarkdownPolicy {
         return false
     }
 
-    /// `document` must be `source` parsed with source positions.
+    /// Uses the native reader's own CommonMark parse to distinguish real notation from examples in
+    /// fenced, indented and inline code, including nested list/quote blocks. `document` must be `source`
+    /// parsed with source positions, and `mayRequireEnhancedRendering` true of it.
     static func requiresEnhancedRendering(parsed document: AttributedString, source: String) -> Bool {
         var prose = Array(source.utf16)
         for run in document.runs {
@@ -138,21 +128,10 @@ public enum EnhancedMarkdownPolicy {
 
     /// Marked compares the entire trimmed fence info string. Only parse candidates with
     /// that spelling, leaving nesting, indentation and literal examples to CommonMark.
-    public static func mayContainDiagram(_ source: String) -> Bool {
-        mayContainDiagram(source, parsed: nil)
-    }
-
-    static func mayContainDiagram(_ source: String, parsed: AttributedString?) -> Bool {
+    static func mayContainDiagram(_ source: String, parsed document: AttributedString) -> Bool {
         guard source.utf8.count <= maximumSourceBytes,
               source.range(of: "mermaid", options: [.caseInsensitive, .literal]) != nil,
               source.range(of: #"(?im)(?:`{3}|~{3})[^\S\r\n]*mermaid[^\S\r\n]*$"#, options: .regularExpression) != nil else { return false }
-        let document: AttributedString
-        if let parsed { document = parsed }
-        else {
-            guard (try? MarkdownLimits.checkSource(source)) != nil,
-                  let value = try? AttributedString(markdown: source) else { return false }
-            document = value
-        }
         return document.runs.contains { run in
             run.presentationIntent?.components.contains { component in
                 guard case .codeBlock(let language) = component.kind else { return false }

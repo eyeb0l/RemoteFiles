@@ -47,7 +47,7 @@ public struct DocumentContentView: View {
         @Bindable var position = readingPosition ?? localReadingPosition
         Group {
             if !source, let filename, DocumentPolicy.kind(filename: filename) == .html {
-                HTMLContentView(text: text, filename: filename, readingPosition: position, openDocumentLink: openDocumentLink)
+                HTMLContentView(text: text, readingPosition: position, openDocumentLink: openDocumentLink)
             } else if !source, let filename, DocumentPolicy.kind(filename: filename) == .svg {
                 SVGContentView(text: text, filename: filename)
             } else if markdown, !source, enhancedRendering {
@@ -90,7 +90,7 @@ public struct DocumentContentView: View {
                                      navigation: navigation) {
                         preparationNotice
                     } piece: { part in
-                        partView(part, viewportHeight: viewport.size.height, position: position, readingGeometry: nil)
+                        partView(part, viewportHeight: viewport.size.height, readingGeometry: nil)
                     }
                     .id(preparedRevision)
                 } else {
@@ -116,7 +116,7 @@ public struct DocumentContentView: View {
                 if let prepared {
                     preparationNotice
                     ForEach(prepared) { part in
-                        partView(part, viewportHeight: viewport.height, position: position, readingGeometry: position.overflowGeometry)
+                        partView(part, viewportHeight: viewport.height, readingGeometry: position.overflowGeometry)
                     }
                 } else if preparationFailed {
                     ContentUnavailableView("Rendered Preview Unavailable", systemImage: "doc.text",
@@ -151,8 +151,7 @@ public struct DocumentContentView: View {
         }
     }
 
-    @ViewBuilder private func partView(_ part: MarkdownPart, viewportHeight: CGFloat, position: DocumentReadingPosition,
-                                       readingGeometry: OverflowGeometryCache?) -> some View {
+    @ViewBuilder private func partView(_ part: MarkdownPart, viewportHeight: CGFloat, readingGeometry: OverflowGeometryCache?) -> some View {
         switch part.content {
         case .text(let attributed):
             let decorated = navigation?.decorated(attributed, partID: part.id) ?? attributed

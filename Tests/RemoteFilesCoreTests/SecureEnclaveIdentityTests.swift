@@ -60,9 +60,8 @@ final class SecureEnclaveIdentityTests: XCTestCase {
         XCTAssertEqual(String(openSSHPublicKey: first.nioPrivateKey.publicKey), identity.publicKey)
 
         await store.clearSession()
-        _ = try await store.unlock(identity, reason: "Reconnect.")
+        _ = try await store.unlock(identity)
         XCTAssertEqual(enclave.prompts, 2, "Backgrounding or disconnecting locks it again")
-        XCTAssertEqual(enclave.reasons.last, "Reconnect.")
     }
 
     func testKeyWithoutUserPresenceNeverAsks() async throws {

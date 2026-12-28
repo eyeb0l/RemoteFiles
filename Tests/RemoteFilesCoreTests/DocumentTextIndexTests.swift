@@ -252,7 +252,9 @@ final class DocumentTextIndexTests: XCTestCase {
             let reference = try ReferenceMarkdownIndex(text)
             XCTAssertEqual(index.isSourceOnly, reference.parts == nil, name)
             if index.isSourceOnly { refused += 1 }
-            XCTAssertEqual(index.requiresEnhancedRendering, reference.parts != nil && EnhancedMarkdownPolicy.requiresEnhancedRendering(text), name)
+            let parsed = try AttributedString(markdown: text, options: .init(appliesSourcePositionAttributes: true))
+            XCTAssertEqual(index.requiresEnhancedRendering, reference.parts != nil && EnhancedMarkdownPolicy.mayRequireEnhancedRendering(text)
+                           && EnhancedMarkdownPolicy.requiresEnhancedRendering(parsed: parsed, source: text), name)
             if index.requiresEnhancedRendering { enhanced += 1 }
             guard let expected = reference.parts else { continue }
             Self.assertSameParts(index.parts, expected, name)

@@ -84,13 +84,33 @@ final class FolderListingTests: XCTestCase {
         return result + BenchmarkData.entries(count: 2_000, parent: "/p")
     }
 
+    /// What the app's orders must give, one comparison at a time. Folders, including links to folders,
+    /// always come first. Size and date describe what a resolved link opens; newest and largest come
+    /// first, and entries without a value sort last. Ties fall back to the name.
+    private func precedes(_ lhs: RemoteEntry, _ rhs: RemoteEntry, by order: FolderSortOrder) -> Bool {
+        let lhsFolder = lhs.effectiveKind == .directory, rhsFolder = rhs.effectiveKind == .directory
+        if lhsFolder != rhsFolder { return lhsFolder }
+        let left = lhs.linkTarget ?? lhs, right = rhs.linkTarget ?? rhs
+        switch order {
+        case .name: break
+        case .modified:
+            if left.modifiedAt != right.modifiedAt { return (left.modifiedAt ?? .distantPast) > (right.modifiedAt ?? .distantPast) }
+        case .size:
+            if !lhsFolder, left.size != right.size { return (left.size.map(Int64.init(clamping:)) ?? -1) > (right.size.map(Int64.init(clamping:)) ?? -1) }
+        case .kind:
+            let lhsKind = (lhs.name as NSString).pathExtension.lowercased(), rhsKind = (rhs.name as NSString).pathExtension.lowercased()
+            if !lhsFolder, lhsKind != rhsKind { return lhsKind.localizedStandardCompare(rhsKind) == .orderedAscending }
+        }
+        return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+    }
+
     func testNameOrderMatchesTheDefinition() {
         let entries = entries()
         for seed in 0..<3 {
             var generator = SeededGenerator(state: UInt64(seed + 1))
             let shuffled = entries.shuffled(using: &generator)
             XCTAssertEqual(FolderListing.sortedByName(shuffled).map(\.path),
-                           shuffled.sorted { FolderListing.precedes($0, $1, by: .name) }.map(\.path))
+                           shuffled.sorted { precedes($0, $1, by: .name) }.map(\.path))
         }
         XCTAssertEqual(FolderListing.sortedByName([]).count, 0)
     }
@@ -99,7 +119,7 @@ final class FolderListingTests: XCTestCase {
         let rows = FolderListing(DirectorySnapshot(path: "/p", entries: entries())).rows
         for order in FolderSortOrder.allCases {
             XCTAssertEqual(FolderListing.sorted(rows, by: order).map(\.id),
-                           rows.sorted { FolderListing.precedes($0.entry, $1.entry, by: order) }.map(\.id), "\(order)")
+                           rows.sorted { precedes($0.entry, $1.entry, by: order) }.map(\.id), "\(order)")
         }
         XCTAssertTrue(FolderListing.sorted([], by: .kind).isEmpty)
     }
@@ -176,11 +196,9 @@ final class FolderListingTests: XCTestCase {
         func row(_ entry: RemoteEntry) -> FolderRow { FolderRow(entry) }
         let file = row(.init(name: "a.md", path: "/a.md", kind: .file, size: 2_048, modifiedAt: date))
         XCTAssertEqual(file.subtitle, size + " · " + day)
-        XCTAssertEqual(file.visibleSubtitle, file.subtitle)
         XCTAssertEqual(file.symbol, "doc.richtext")
         let folder = row(.init(name: "f", path: "/f", kind: .directory, modifiedAt: date))
         XCTAssertEqual(folder.subtitle, "Folder")
-        XCTAssertNil(folder.visibleSubtitle)
         XCTAssertEqual(folder.symbol, "folder.fill")
         XCTAssertEqual(row(.init(name: "x", path: "/x", kind: .file)).subtitle, "File")
         XCTAssertEqual(row(.init(name: "x", path: "/x", kind: .other, size: 2_048)).subtitle, size)
@@ -190,7 +208,6 @@ final class FolderListingTests: XCTestCase {
         XCTAssertEqual(row(.init(name: "l", path: "/l", kind: .symlink, link: .broken)).symbol, "link")
         let toFolder = row(.init(name: "l", path: "/l", kind: .symlink, link: .target(.init(name: "t", path: "/t", kind: .directory))))
         XCTAssertEqual(toFolder.subtitle, "Link to folder")
-        XCTAssertEqual(toFolder.visibleSubtitle, "Link to folder")
         XCTAssertEqual(toFolder.symbol, "folder.fill")
         let toFile = row(.init(name: "l", path: "/l", kind: .symlink, link: .target(.init(name: "t.png", path: "/t.png", kind: .file, size: 2_048, modifiedAt: date))))
         XCTAssertEqual(toFile.subtitle, "Link to file · " + size + " · " + day)

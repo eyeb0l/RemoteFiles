@@ -78,7 +78,7 @@ final class SecureEnclaveAcceptanceTests: XCTestCase {
         let identities = IdentityStore(secretStore: FixtureIdentitySecrets(), biometricStore: nil, secureEnclave: enclave)
         let identity = try await identities.generateSecureEnclaveKey(name: "Confirmed", requiringUserPresence: true)
         print("CONFIRM NOW")
-        let key = try await identities.unlock(identity, reason: "Confirm the RemoteFiles Secure Enclave acceptance test.")
+        let key = try await identities.unlock(identity)
         try assertValidSignature(key)
         try assertValidSignature(try await identities.unlock(identity))
         try await identities.delete(identity, referencedBy: [])

@@ -309,9 +309,8 @@ public actor IdentityStore {
         return metadata
     }
 
-    /// A Secure Enclave key that requires user presence asks for Face ID, Touch ID or the passcode here, with
-    /// `reason`, or a default naming the key.
-    public func unlock(_ metadata: IdentityMetadata, passphrase: String? = nil, reason: String? = nil) async throws -> IdentityPrivateKey {
+    /// A Secure Enclave key that requires user presence asks for Face ID, Touch ID or the passcode here.
+    public func unlock(_ metadata: IdentityMetadata, passphrase: String? = nil) async throws -> IdentityPrivateKey {
         if let key = unlocked[metadata.id] { return key }
         let data = try secretStore.load(reference: metadata.keychainReference)
         guard let secret = try? JSONDecoder().decode(StoredSecret.self, from: data), secret.version == 1 else {
@@ -342,7 +341,7 @@ public actor IdentityStore {
             if let shared {
                 key = shared
             } else {
-                let handle = secret.bytes, reason = reason ?? "Use the SSH key “\(metadata.name)” to connect."
+                let handle = secret.bytes, reason = "Use the SSH key “\(metadata.name)” to connect."
                 let confirmation = Task {
                     try await secureEnclave.signingKey(handle: handle, requiringUserPresence: options.requiresUserPresence, reason: reason)
                 }

@@ -337,9 +337,7 @@ final class AppModel {
     private func removeLeftovers() async {
         guard !Self.removedLeftovers else { return }
         Self.removedLeftovers = true
-        #if os(iOS)
         RemotePlaybackController.removeLeftovers()
-        #endif
         RemoteOriginalExporter.removeAbandonedExports(in: FileManager.default.temporaryDirectory.appendingPathComponent("RemoteOriginalExports-v1", isDirectory: true))
         PickedLibraryFile.removeAbandoned()
         await resources.trimCache()
@@ -537,10 +535,6 @@ final class AppModel {
     private func handleDownloadFailure(_ error: Error, profile: ConnectionProfile) {
         guard isForeground, isSecurityError(error) else { return }
         handleTransferFailure(error, profile: profile)
-    }
-    func foregroundDownloads() {
-        downloads?.setForeground(true, sceneID: downloadSceneRegistration?.id)
-        transfers?.setForeground(true, sceneID: downloadSceneRegistration?.id)
     }
 
     // MARK: Uploads and copies between servers
@@ -766,7 +760,8 @@ final class AppModel {
     func sceneBecameActive() {
         let returning = !isForeground
         isForeground = true
-        foregroundDownloads()
+        downloads?.setForeground(true, sceneID: downloadSceneRegistration?.id)
+        transfers?.setForeground(true, sceneID: downloadSceneRegistration?.id)
         if !returning {
             guard let id = routes.last?.connectionID, connectionStates[id] == Self.disconnectedState,
                   !declinedConfirmations.contains(id) else { return }
@@ -1475,9 +1470,9 @@ final class AppModel {
     private func key(_ id: UUID, _ path: String) -> CacheKey { CacheKey(id: id, path: RemotePathKey(path)) }
     func cachedListing(_ id: UUID, path: String) -> FolderListing? { directories[key(id, path)]?.listing }
     /// Whether a remembered listing is recent enough to show without asking the server again.
-    func isListingFresh(_ id: UUID, path: String, within window: Duration = AppModel.listingFreshness) -> Bool {
+    func isListingFresh(_ id: UUID, path: String) -> Bool {
         guard let stored = directories[key(id, path)]?.storedAt else { return false }
-        return ContinuousClock.now - stored < window
+        return ContinuousClock.now - stored < Self.listingFreshness
     }
     /// A listing younger than this was very likely prefetched moments ago.
     static let listingFreshness: Duration = .seconds(20)
@@ -1501,7 +1496,7 @@ final class AppModel {
     /// rows straight away. A newer folder replaces the waiting ones without cancelling the one in
     /// flight. It stops at the first failure and leaves anything already remembered to be checked
     /// when opened, so an unreadable or slow server sees almost nothing from this.
-    func prefetchFolders(in listing: FolderListing, profile: ConnectionProfile, limit: Int = 6) {
+    func prefetchFolders(in listing: FolderListing, profile: ConnectionProfile) {
         guard isForeground, !isDisconnecting, foregroundConnectionID == profile.id, !PrefetchConditions.shared.discouraged else { return }
         folderPrefetchQueue = listing.defaultRows.lazy
             .compactMap { row -> String? in
@@ -1509,7 +1504,7 @@ final class AppModel {
                 return row.entry.path
             }
             .filter { self.cachedListing(profile.id, path: $0) == nil }
-            .prefix(limit)
+            .prefix(6)
             .map { (profile, $0) }
         guard folderPrefetch == nil, !folderPrefetchQueue.isEmpty else { return }
         let revision = sessionRevision, token = UUID()

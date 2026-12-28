@@ -29,9 +29,6 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
         self.init { SFTPRemoteFileService(identityStore: identityStore, trustStore: trustStore, metadataStore: metadataStore) }
     }
 
-    /// The servers that have been used and not closed since.
-    public var connectionIDs: Set<UUID> { lock.withLock { Set(hosts.keys) } }
-
     func host(_ profile: ConnectionProfile) -> SFTPRemoteFileService {
         lock.withLock {
             if let existing = hosts[profile.id] { return existing }

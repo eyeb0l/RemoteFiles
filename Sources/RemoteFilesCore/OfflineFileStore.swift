@@ -80,7 +80,8 @@ private final class WeakOfflineLease {
 
 /// One actor owns a directory. The app uses `shared` so separate windows cannot overwrite pins.
 public actor OfflineFileStore {
-    /// How long saving or updating a copy may go without receiving bytes before it fails. Tests change it.
+    /// How long a file may go without receiving bytes before saving or updating it, alone or with its folder,
+    /// fails. Tests change it.
     nonisolated(unsafe) static var fileIdleSeconds: TimeInterval = 60
     public static let maximumFileBytes = 128 * 1_024 * 1_024
     public static let maximumStoredBytes = 512 * 1_024 * 1_024
@@ -267,10 +268,6 @@ public actor OfflineFileStore {
         }
     }
 
-    public func cancelAll() async {
-        cancelled = true
-        await exporter?.cancelAll(); await folderWorker?.cancel()
-    }
     /// Only the caller that installed a drain may join it. A rejected/busy request must never
     /// wait for an unrelated window's uncooperative transport to finish cancelling.
     public func waitForCancelledTransfer(_ operationID: UUID) async {

@@ -413,7 +413,7 @@ import RemoteFilesCore
         let rules = try await SVGResourceBlocker.rules()
         var finished = false, needsScripts = false
         let source = "<!doctype html><html><body><div id='root'></div><script type='module' src='/src/main.tsx'></script></body></html>"
-        let window = try TestWindow.show(StaticHTMLWebView(text: source, filename: "index.html", rules: rules,
+        let window = try TestWindow.show(StaticHTMLWebView(text: source, rules: rules,
             readingPosition: DocumentReadingPosition(), onFinish: { needsScripts = $0; finished = true },
             onFailure: { XCTFail($0) }, openExternalLink: { _ in XCTFail("No automatic browser navigation") }))
         defer { window.close() }
@@ -438,7 +438,7 @@ import RemoteFilesCore
         <svg width="200" height="30"><a href="https://evil.example/drawn"><text y="20">https://bank.example</text></a></svg>
         </body></html>
         """
-        let window = try TestWindow.show(StaticHTMLWebView(text: source, filename: "links.html", rules: rules,
+        let window = try TestWindow.show(StaticHTMLWebView(text: source, rules: rules,
             readingPosition: DocumentReadingPosition(), onFinish: { _ in finished = true }, onFailure: { XCTFail($0) },
             openExternalLink: { opened.append($0) }, confirmExternalLink: { confirmed.append($0) }))
         defer { window.close() }
@@ -476,7 +476,7 @@ import RemoteFilesCore
         </body></html>
         """
         func renderer(_ scale: Double) -> StaticHTMLWebView {
-            StaticHTMLWebView(text: source, filename: "Preview.html", rules: rules, readingPosition: DocumentReadingPosition(),
+            StaticHTMLWebView(text: source, rules: rules, readingPosition: DocumentReadingPosition(),
                 fontScale: scale, onFinish: { _ in finished = true }, onFailure: { failure = $0 },
                 openExternalLink: { _ in XCTFail("No automatic browser navigation") })
         }

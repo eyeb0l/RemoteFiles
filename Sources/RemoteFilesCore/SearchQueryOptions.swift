@@ -13,12 +13,6 @@ public struct SearchQueryOptions: Sendable, Hashable {
         self.fileExtension = fileExtension
     }
 
-    /// The extension to match, without surrounding space or dots; empty for any.
-    public var normalizedFileExtension: String {
-        fileExtension.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-    }
-
     public var extensions: Set<String> {
         Set(fileExtension.split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines)
