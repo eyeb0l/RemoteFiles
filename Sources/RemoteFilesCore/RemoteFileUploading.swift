@@ -181,7 +181,7 @@ public struct RemoteFileTransferSource: TransferSource {
     }
     public func send(from offset: UInt64, expecting version: TransferSourceVersion,
                      to sink: @escaping @Sendable (Data) async throws -> Void) async throws {
-        if let batch, let batched = service as? any BatchedStreaming {
+        if let batch, let batched = service as? any BatchedTransferring {
             try await batched.streamFile(profile: profile, path: path, canonicalRoot: canonicalRoot, from: offset,
                                          expecting: version, batch: batch, consume: sink)
         } else {

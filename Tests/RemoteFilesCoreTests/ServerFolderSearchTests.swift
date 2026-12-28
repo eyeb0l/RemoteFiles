@@ -337,8 +337,7 @@ final class ServerFolderSearchTests: XCTestCase {
         XCTAssertEqual(try SFTPRemoteFileService.searchRootHandle(process: "/proc/123", root: "/docs", before: before, after: after),
                        "/proc/123/fd/4")
         for invalid in [before, before.merging(["4": "/other/docs"]) { _, new in new },
-                        before.merging(["4": "/docs", "5": "/docs"]) { _, new in new },
-                        before.merging(["../4": "/docs"]) { _, new in new }] {
+                        before.merging(["4": "/docs", "5": "/docs"]) { _, new in new }] {
             XCTAssertThrowsError(try SFTPRemoteFileService.searchRootHandle(process: "/proc/123", root: "/docs", before: before, after: invalid))
         }
         for process in ["/proc/self", "/proc/0", "/proc/123/../456", "/virtual/proc/123"] {

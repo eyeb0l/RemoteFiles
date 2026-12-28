@@ -15,7 +15,7 @@ public protocol HostSessionClosing: Sendable {
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
     ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, ManagedRemoteFileDownloading, HostKeyAttesting,
-    SnapshotBatchDownloading, BatchedUploading, BatchedStreaming, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
+    SnapshotBatchDownloading, BatchedTransferring, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
     @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
     private let lock = NSLock()
@@ -197,10 +197,10 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
                            started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try await host(profile).uploadFile(profile: profile, request: request, source: source, started: started, progress: progress)
     }
-    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch,
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch?,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         let service = host(profile)
-        lock.withLock { batches[ObjectIdentifier(batch)] = service }
+        if let batch { lock.withLock { batches[ObjectIdentifier(batch)] = service } }
         return try await service.uploadFile(profile: profile, request: request, source: source, batch: batch, started: started, progress: progress)
     }
     public func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
