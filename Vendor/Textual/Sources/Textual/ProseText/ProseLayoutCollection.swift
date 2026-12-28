@@ -1,4 +1,4 @@
-#if os(iOS) && TEXTUAL_ENABLE_TEXT_SELECTION
+#if os(iOS)
   import CoreText
   import SwiftUI
 

@@ -8,7 +8,10 @@ import SwiftUI
 /// Links go through SwiftUI's `openURL` environment. `.lineLimit()` is disabled, because per-block
 /// truncation would break the document's layout. Styles are set through ``TextualNamespace``.
 public struct StructuredText: View {
-  @Environment(\.proseStyle) private var proseStyle
+  #if os(iOS)
+    @Environment(\.proseStyle) private var proseStyle
+    @Environment(\.textSelection) private var textSelection
+  #endif
 
   private let document: AttributedString
 
@@ -20,7 +23,7 @@ public struct StructuredText: View {
 
   public var body: some View {
     #if os(iOS)
-      if let proseStyle, ProseEligibility.canRender(document) {
+      if let proseStyle, textSelection.allowsSelection, ProseEligibility.canRender(document) {
         ProseText(document, style: proseStyle)
           .coordinateSpace(.textContainer)
       } else {

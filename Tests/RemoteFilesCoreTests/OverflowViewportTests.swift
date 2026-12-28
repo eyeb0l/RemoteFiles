@@ -367,7 +367,7 @@ private struct OverflowFixtureView: View {
         scroll.contentSize = CGSize(width: window.bounds.width, height: 3000)
         controller.view.addSubview(scroll)
         let cache = OverflowGeometryCache()
-        let probe = OverflowAnchorBridge.Probe(cache, deferring: true)
+        let probe = OverflowAnchorBridge.Probe(cache)
         probe.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
         scroll.addSubview(probe)
         let region = ReadingAnchorRegionBridge.Probe(cache, id: .image("stalled-layout"), ready: true)

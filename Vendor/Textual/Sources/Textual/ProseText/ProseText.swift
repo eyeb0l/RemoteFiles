@@ -18,9 +18,6 @@
     @Environment(\.navigationRevealID) private var navigationRevealID
     @Environment(\.navigationRevealCoordinator) private var navigationRevealCoordinator
     @Environment(\.overflowViewport) private var overflowViewport
-    #if TEXTUAL_ENABLE_TEXT_SELECTION
-      @Environment(\.textSelection) private var textSelection
-    #endif
 
     @State private var hasActiveSelection = false
 
@@ -57,20 +54,11 @@
     }
 
     var body: some View {
-      let selectionEnabled: Bool = {
-        #if TEXTUAL_ENABLE_TEXT_SELECTION
-          return textSelection.allowsSelection
-        #else
-          return false
-        #endif
-      }()
-
       ProseTextRepresentable(
         document: document,
         style: style,
         traits: traits,
         openURL: openURL,
-        selectionEnabled: selectionEnabled,
         selectionGroup: selectionGroup,
         revealID: navigationRevealID,
         revealCoordinator: navigationRevealCoordinator,
@@ -91,7 +79,6 @@
     let style: StructuredText.ProseStyle
     let traits: ProseTraits
     let openURL: OpenURLAction
-    let selectionEnabled: Bool
     let selectionGroup: StructuredText.SelectionGroup?
     let revealID: UUID?
     let revealCoordinator: NavigationRevealCoordinator?
@@ -100,20 +87,7 @@
 
     @MainActor
     final class Coordinator {
-      struct Inputs {
-        let document: AttributedString
-        let style: StructuredText.ProseStyle
-        let traits: ProseTraits
-        let openURL: OpenURLAction
-        let selectionEnabled: Bool
-        let selectionGroup: StructuredText.SelectionGroup?
-        let revealID: UUID?
-        let revealCoordinator: NavigationRevealCoordinator?
-        let geometryCache: OverflowGeometryCache?
-        let onSelectionChanged: (Bool) -> Void
-      }
-
-      var inputs: Inputs?
+      var inputs: ProseTextRepresentable?
       var lastWidthBits: UInt64 = 0
       var lastScalarCount: Int = -1
       var lastDocument: AttributedString?
@@ -169,7 +143,6 @@
           layout: layout,
           traits: inputs.traits,
           openURL: inputs.openURL,
-          selectionEnabled: inputs.selectionEnabled,
           selectionGroup: inputs.selectionGroup,
           revealID: inputs.revealID,
           revealCoordinator: inputs.revealCoordinator,
@@ -207,14 +180,14 @@
         traits: traits
       )
       if uiView.layout !== layout {
-        context.coordinator.inputs = currentInputs()
+        context.coordinator.inputs = self
         context.coordinator.applyIfPossible(to: uiView, width: width)
       }
       return CGSize(width: width, height: layout.size.height)
     }
 
     func updateUIView(_ uiView: ProsePieceView, context: Context) {
-      context.coordinator.inputs = currentInputs()
+      context.coordinator.inputs = self
       let width = uiView.bounds.width > 0 ? uiView.bounds.width : (uiView.layout?.width ?? 0)
       if ProseLayoutEngine.normalizedWidth(width, displayScale: traits.displayScale) != nil {
         context.coordinator.applyIfPossible(to: uiView, width: width)
@@ -227,21 +200,6 @@
     static func dismantleUIView(_ uiView: ProsePieceView, coordinator: Coordinator) {
       uiView.onBoundsWidthChanged = nil
       uiView.tearDown()
-    }
-
-    private func currentInputs() -> Coordinator.Inputs {
-      Coordinator.Inputs(
-        document: document,
-        style: style,
-        traits: traits,
-        openURL: openURL,
-        selectionEnabled: selectionEnabled,
-        selectionGroup: selectionGroup,
-        revealID: revealID,
-        revealCoordinator: revealCoordinator,
-        geometryCache: geometryCache,
-        onSelectionChanged: onSelectionChanged
-      )
     }
   }
 #endif

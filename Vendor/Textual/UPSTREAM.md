@@ -241,15 +241,14 @@ upstream package when an equivalent verified fix is available.
   `UITextInteractionView.swift`, `UITextInteractionView+UITextInput.swift`, `TextLayoutCollection.swift`:
   `StructuredText.Style` adds an optional `proseStyle: StructuredText.ProseStyle?` (cleared by
   downstream custom block, inline, and `listItemSpacing` modifiers). On iOS, eligible prose-only
-  prepared documents (no code blocks, tables, images or attachments) render via a single
+  prepared documents (no code blocks, tables, images or attachments) with text selection on render via a single
   main-actor CoreText leaf view (`ProseText` / `ProsePieceView`) with bounded LRU piece and
   per-block line caches (`StructuredText.clearProseLayoutCache()`; a piece is keyed by its text,
   width, style and traits, not by its place in the document), viewport-gated 768 pt drawing
   strips backed by a shared per-scroll-view observer, logical grapheme-cluster `ProseLayoutCollection`
   slices and per-`CTRun` visual span geometry for LTR/RTL/mixed bidi/Indic/ligatures/ZWJ emoji,
   O(log B + log L) link hit-testing (`TextLayoutCollection.url(for:)`), deferred `UITextInteraction`
-  installation (`deferInteractionSetup`) with a fallback tap handler when selection is disabled,
-  disarmed reveal probes, and VoiceOver headings, ordered-list markers, merged link actions,
+  installation (`deferInteractionSetup`), disarmed reveal probes, and VoiceOver headings, ordered-list markers, merged link actions,
   `accessibilityActivate()` and Links rotor.
 - `LiveTextLayoutCollection.swift`, `TextSelectionModel.swift`: `LiveTextLayoutCollection.isEqual(to:)`
   compares each layout's `Text.Layout` and resolved origin instead of the `Text.LayoutKey` anchors,

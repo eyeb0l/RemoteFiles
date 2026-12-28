@@ -56,8 +56,8 @@ private func proseUnits(_ part: MarkdownPart) -> Int {
 }
 
 private extension ProsePieceView {
-    func show(_ layout: ProseLayout, traits: ProseTraits, openURL: OpenURLAction = .init { _ in .handled }, selectionEnabled: Bool = true) {
-        apply(layout: layout, traits: traits, openURL: openURL, selectionEnabled: selectionEnabled, selectionGroup: nil,
+    func show(_ layout: ProseLayout, traits: ProseTraits, openURL: OpenURLAction = .init { _ in .handled }) {
+        apply(layout: layout, traits: traits, openURL: openURL, selectionGroup: nil,
               revealID: nil, revealCoordinator: nil, geometryCache: nil, onSelectionChanged: nil)
     }
 }
@@ -863,11 +863,21 @@ private extension UIAccessibilityCustomRotor {
         StructuredText.clearProseLayoutCache()
     }
 
+    func testProseWithoutTextSelectionKeepsTheSwiftUIRenderer() async throws {
+        let prose = try DocumentPolicy.prepareMarkdown("Prose with a [link](https://example.com).").document
+        let window = try TestWindow.show(VStack {
+            StructuredText(prose).textual.structuredTextStyle(.reader)
+            StructuredText(prose).textual.structuredTextStyle(.reader).textual.textSelection(.enabled)
+        })
+        defer { window.close() }
+        try await waitUntil(4, { !window.views(ProsePieceView.self).isEmpty }, "The selectable copy must use the prose view")
+        XCTAssertEqual(window.views(ProsePieceView.self).count, 1, "The prose view has no link handling without selection")
+    }
+
     /// Covers the adversarial review invariants: RTL & Indic selection/copy/Find highlight geometry,
     /// layout position parity vs SwiftUI ReaderMarkdownStyle, VoiceOver link activation & merged
-    /// styled links, selection-disabled link tapping + enable toggle, cache normalization/width
-    /// guards, and UTF-16 `"prose"` upgrade migration.
-    func testProseTextBidiLayoutParityVoiceOverSelectionToggleAndUpgradeMigration() async throws {
+    /// styled links, cache normalization/width guards, and UTF-16 `"prose"` upgrade migration.
+    func testProseTextBidiLayoutParityVoiceOverAndUpgradeMigration() async throws {
         StructuredText.clearProseLayoutCache()
         let traits = ProseTraits(dynamicTypeSize: .large, colorScheme: .light, layoutDirection: .leftToRight, displayScale: 3)
         let style = ReaderMarkdownStyle.proseMetrics
@@ -1002,17 +1012,14 @@ private extension UIAccessibilityCustomRotor {
         swiftUIWindow.close()
         nativeWindow.close()
 
-        // 5. VoiceOver merged styled link, link-only activation, live openURL, and selection toggle.
+        // 5. VoiceOver merged styled link, link-only activation, and live openURL.
         let linkOnlyDoc = try DocumentPolicy.prepareMarkdown(
             "[**Bold** Link](https://example.com/boldlink)\n\nInline [**Merged** *Link*](https://example.com/merged) text."
         ).document
         let linkLayout = ProseLayoutEngine.layout(linkOnlyDoc, width: 320, style: style, traits: traits)
         let pieceView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: linkLayout.size.height))
         var openedURLs: [URL] = []
-        pieceView.show(linkLayout, traits: traits, openURL: OpenURLAction { url in openedURLs.append(url); return .handled }, selectionEnabled: false)
-        // Selection disabled: no UITextInteractionView, but fallback tap recognizer is installed.
-        XCTAssertFalse(pieceView.subtree.contains { $0 is UITextInteractionView })
-        XCTAssertFalse(pieceView.gestureRecognizers?.isEmpty ?? true, "Links must keep a tap handler when selection is disabled")
+        pieceView.show(linkLayout, traits: traits, openURL: OpenURLAction { url in openedURLs.append(url); return .handled })
         // VoiceOver: merged bold+plain link produces ONE custom action, link-only + inline link elements are in-tree and activate live openURL.
         let linkAX = try XCTUnwrap(pieceView.accessibilityElements as? [UIAccessibilityElement])
         XCTAssertEqual(linkAX.count, 3)
@@ -1028,9 +1035,6 @@ private extension UIAccessibilityCustomRotor {
         XCTAssertTrue(linkAX[2].accessibilityActivate())
         XCTAssertTrue(openedURLs.isEmpty)
         XCTAssertEqual(secondOpened.map(\.absoluteString), ["https://example.com/boldlink", "https://example.com/merged"])
-        // Enabling selection after first layout must populate selectionModel immediately.
-        let enabledOverlay = try XCTUnwrap(pieceView.views(UITextInteractionView.self).first)
-        XCTAssertTrue(enabledOverlay.model.hasText, "Enabling selection on an existing layout must populate selectionModel")
 
         // 5b. Links rotor with two links on one line must advance cleanly across a layout/cache refresh.
         let sameLineLinksDoc = try DocumentPolicy.prepareMarkdown(
