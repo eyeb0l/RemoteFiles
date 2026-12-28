@@ -332,13 +332,14 @@ final class FolderBrowsingTests: XCTestCase {
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { preferences.removePersistentDomain(forName: suite) }
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
+        let store = FolderSortStore.shared(directory: directory, preferences: preferences)
         let id = UUID(), other = UUID()
         let canonical = "/home/reader/Projects", requested = "/project-alias"
         var sort = FolderSortSelection(model: model, connectionID: id, canonicalPath: nil)
 
         sort.choose(.size, canonicalPath: nil)
         XCTAssertEqual(sort.orderForListing(at: canonical), .size, "An early choice controls the arriving rows")
-        XCTAssertTrue(model.folderSortOrders().isEmpty, "Do not save against an unresolved alias")
+        XCTAssertTrue(store.entries.isEmpty, "Do not save against an unresolved alias")
         // A newer choice can arrive while rows are being prepared off the main actor.
         sort.choose(.kind, canonicalPath: nil)
         sort.receiveListing(at: canonical)
@@ -352,8 +353,8 @@ final class FolderBrowsingTests: XCTestCase {
         XCTAssertEqual(reopened.order, .kind, "The choice survives leaving the view and relaunching")
         sort.choose(.name, canonicalPath: canonical)
         sort.receiveListing(at: canonical)
-        await model.flushFolderSortOrders()
-        XCTAssertTrue(model.folderSortOrders().isEmpty, "Choosing Name still removes the saved choice")
+        await store.flush()
+        XCTAssertTrue(store.entries.isEmpty, "Choosing Name still removes the saved choice")
         XCTAssertNil(preferences.array(forKey: "folderSortOrders-v1"), "Remote folder paths are not kept in the preferences file")
     }
 
@@ -366,8 +367,9 @@ final class FolderBrowsingTests: XCTestCase {
         let id = UUID()
         preferences.set([[id.uuidString + "|/srv/reports", "size"], ["malformed"]], forKey: "folderSortOrders-v1")
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
+        let store = FolderSortStore.shared(directory: directory, preferences: preferences)
         XCTAssertEqual(model.folderSortOrder(id, path: "/srv/reports"), .size, "An earlier choice is kept")
-        await model.flushFolderSortOrders()
+        await store.flush()
         XCTAssertNil(preferences.array(forKey: "folderSortOrders-v1"), "And leaves the preferences file")
         let file = directory.appendingPathComponent("folder-sort-orders-v1.json")
         XCTAssertEqual(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
@@ -382,9 +384,9 @@ final class FolderBrowsingTests: XCTestCase {
         XCTAssertEqual(second.folderSortOrder(id, path: "/srv/reports"), .size)
         second.setFolderSortOrder(.modified, id: id, path: "/srv/third")
         XCTAssertEqual(model.folderSortOrder(id, path: "/srv/third"), .modified)
-        await model.flushFolderSortOrders()
+        await store.flush()
         XCTAssertEqual(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true, "Set again after each write")
-        XCTAssertEqual(try JSONDecoder().decode([[String]].self, from: Data(contentsOf: file)), model.folderSortOrders())
+        XCTAssertEqual(try JSONDecoder().decode([[String]].self, from: Data(contentsOf: file)), store.entries)
         // A changed file would be visible to a lookup that reopened it, or to a new per-window cache.
         try Data("[]".utf8).write(to: file)
         let alias = directory.appendingPathComponent(".", isDirectory: true)
@@ -411,10 +413,11 @@ final class FolderBrowsingTests: XCTestCase {
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
 
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
+        let store = FolderSortStore.shared(directory: directory, preferences: preferences)
         XCTAssertEqual(model.folderSortOrder(id, path: "/srv/saved"), .name)
         // A write while the existing file could not be read must not wipe the saved choices on disk.
         model.setFolderSortOrder(.kind, id: id, path: "/srv/new")
-        await model.flushFolderSortOrders()
+        await store.flush()
 
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         XCTAssertEqual(model.folderSortOrder(id, path: "/srv/saved"), .size, "Once readable, the store loads and recovers saved choices")
@@ -428,6 +431,7 @@ final class FolderBrowsingTests: XCTestCase {
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { preferences.removePersistentDomain(forName: suite) }
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
+        let store = FolderSortStore.shared(directory: directory, preferences: preferences)
         let id = UUID(), path = "/Projects"
         model.setFolderSortOrder(.size, id: id, path: path)
         var sort = FolderSortSelection(model: model, connectionID: id, canonicalPath: nil)
@@ -441,12 +445,12 @@ final class FolderBrowsingTests: XCTestCase {
         sort.receiveListing(at: path) // The complete listing must retain the later choice.
         XCTAssertEqual(sort.order, .modified)
         XCTAssertEqual(model.folderSortOrder(id, path: path), .modified)
-        XCTAssertEqual(model.folderSortOrders().last?.first,
+        XCTAssertEqual(store.entries.last?.first,
                        id.uuidString + "|/Other", "Repeated partial/final listings must not rewrite choices or change their eviction order")
         // A quiet refresh can update the accepted listing's canonical path. The binding
         // always supplies that current path, rather than retaining an older one.
         sort.choose(.kind, canonicalPath: "/Retargeted")
-        await model.flushFolderSortOrders()
+        await store.flush()
         XCTAssertEqual(model.folderSortOrder(id, path: "/Retargeted"), .kind)
         XCTAssertEqual(model.folderSortOrder(id, path: path), .modified)
     }
@@ -457,6 +461,7 @@ final class FolderBrowsingTests: XCTestCase {
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { preferences.removePersistentDomain(forName: suite) }
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
+        let store = FolderSortStore.shared(directory: directory, preferences: preferences)
         await model.setDemo(true)
         let id = UUID(), path = "/Projects"
         var sort = FolderSortSelection(model: model, connectionID: id, canonicalPath: nil)
@@ -464,7 +469,7 @@ final class FolderBrowsingTests: XCTestCase {
         sort.receiveListing(at: path)
         XCTAssertEqual(sort.order, .size, "Demo still applies the user's current choice")
         XCTAssertEqual(model.folderSortOrder(id, path: path), .name)
-        XCTAssertTrue(model.folderSortOrders().isEmpty, "Resolving a Demo listing must not save a choice")
+        XCTAssertTrue(store.entries.isEmpty, "Resolving a Demo listing must not save a choice")
         XCTAssertEqual(FolderSortSelection(model: model, connectionID: id, canonicalPath: path).order, .name)
     }
 
@@ -474,6 +479,7 @@ final class FolderBrowsingTests: XCTestCase {
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { preferences.removePersistentDomain(forName: suite) }
         let model = try AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0), preferences: preferences)
+        let store = FolderSortStore.shared(directory: directory, preferences: preferences)
         let profile = ConnectionProfile(name: "Studio", host: "studio", username: "reader", identityID: UUID())
         let other = UUID()
         model.metadata.connections = [profile]
@@ -488,27 +494,27 @@ final class FolderBrowsingTests: XCTestCase {
         XCTAssertEqual(relaunched.folderSortOrder(profile.id, path: "/Projects"), .size)
 
         model.setFolderSortOrder(.name, id: profile.id, path: "/Projects")
-        XCTAssertEqual(model.folderSortOrders().count, 1, "Name is stored as no entry")
+        XCTAssertEqual(store.entries.count, 1, "Name is stored as no entry")
 
-        for index in 0..<(AppModel.folderSortLimit + 5) {
+        for index in 0..<(FolderSortStore.limit + 5) {
             model.setFolderSortOrder(.modified, id: profile.id, path: "/f\(index)")
         }
-        XCTAssertEqual(model.folderSortOrders().count, AppModel.folderSortLimit)
+        XCTAssertEqual(store.entries.count, FolderSortStore.limit)
         XCTAssertEqual(model.folderSortOrder(other, path: "/Projects"), .name, "The least recently changed choice is dropped first")
-        XCTAssertEqual(model.folderSortOrder(profile.id, path: "/f\(AppModel.folderSortLimit + 4)"), .modified)
+        XCTAssertEqual(model.folderSortOrder(profile.id, path: "/f\(FolderSortStore.limit + 4)"), .modified)
 
-        await model.flushFolderSortOrders()
+        await store.flush()
         let file = directory.appendingPathComponent("folder-sort-orders-v1.json")
-        XCTAssertEqual(try JSONDecoder().decode([[String]].self, from: Data(contentsOf: file)), model.folderSortOrders())
+        XCTAssertEqual(try JSONDecoder().decode([[String]].self, from: Data(contentsOf: file)), store.entries)
         await model.removeConnection(profile)
-        await model.flushFolderSortOrders()
+        await store.flush()
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
-        XCTAssertTrue(model.folderSortOrders().isEmpty, "Deleting a connection forgets its folders")
+        XCTAssertTrue(store.entries.isEmpty, "Deleting a connection forgets its folders")
 
         await model.setDemo(true)
         model.setFolderSortOrder(.size, id: profile.id, path: "/Projects")
         XCTAssertEqual(model.folderSortOrder(profile.id, path: "/Projects"), .name)
-        XCTAssertTrue(model.folderSortOrders().isEmpty, "Demo never writes sort choices")
+        XCTAssertTrue(store.entries.isEmpty, "Demo never writes sort choices")
         XCTAssertNil(preferences.array(forKey: "folderSortOrders-v1"))
     }
 

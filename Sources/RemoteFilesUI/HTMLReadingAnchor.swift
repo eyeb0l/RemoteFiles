@@ -61,7 +61,7 @@ import RemoteFilesCore
     // WebKit can be suspended or its process can stop responding during teardown.
     // A timeout releases the waiting task (and its renderer) without waiting for
     // WebKit's callback. A late callback holds only this emptied completion box.
-    private static func evaluate(_ script: String, arguments: [String: Any] = [:], in view: WKWebView) async throws -> Any {
+    static func evaluate(_ script: String, arguments: [String: Any] = [:], in view: WKWebView) async throws -> Any {
         try await withCheckedThrowingContinuation { continuation in
             let evaluation = Evaluation(continuation)
             evaluation.timeout = Task {

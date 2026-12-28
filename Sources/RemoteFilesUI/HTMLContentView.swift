@@ -3,23 +3,27 @@ import SwiftUI
 import WebKit
 import RemoteFilesCore
 
-struct PreviewRequest: Equatable {
-    let text: ExactText
-    let retry: Int
-}
+/// What the HTML, SVG and rich Markdown previews share: a placeholder until WebKit reports the page finished,
+/// an error with Try Again, and a deadline for a page that never finishes.
+struct WebPreview<Prepared, Page: View>: View {
+    private struct Request: Equatable {
+        let text: ExactText
+        let retry: Int
+    }
 
-struct HTMLContentView: View {
     let text: String
-    let readingPosition: DocumentReadingPosition
-    var openDocumentLink: ((URL) -> Void)? = nil
-    @Environment(\.openURL) private var openURL
-    @ScaledMetric(relativeTo: .body) private var fontSize = 17.0
-    @State private var rules: WKContentRuleList?
+    /// What the messages call the document.
+    let format: String
+    let preparing: String, rendering: String
+    var shape = LoadingPlaceholder.Shape.document
+    let deadline: Duration
+    let prepare: @MainActor () async throws -> Prepared
+    @ViewBuilder let page: (Prepared, _ onFinish: @escaping () -> Void, _ onFailure: @escaping (String) -> Void) -> Page
+    @State private var prepared: Prepared?
     @State private var retry = 0
     @State private var error: String?
     @State private var loaded = false
-    @State private var needsScripts = false
-    @State private var linkToConfirm: URL?
+
     var body: some View {
         ZStack {
             if let error {
@@ -28,41 +32,64 @@ struct HTMLContentView: View {
                 } description: {
                     Text(error)
                 } actions: {
-                    Button("Try Again") { retry &+= 1 }
+                    Button("Try Again") { prepared = nil; retry &+= 1 }
                 }
-            } else if let rules {
-                StaticHTMLWebView(text: text, rules: rules, readingPosition: readingPosition, fontScale: fontSize / 17,
-                    onFinish: { needsScripts = $0; loaded = true },
-                    onFailure: { error = $0 }, openExternalLink: { openURL($0) }, confirmExternalLink: { linkToConfirm = $0 },
-                    openDocumentLink: openDocumentLink)
-                    .scrollsToBottomEdge()
-                    // Hidden until WebKit reports the page finished, as it paints before that and showed
-                    // through the placeholder's skeleton.
-                    .opacity(needsScripts || !loaded ? 0 : 1)
-                    .accessibilityHidden(needsScripts || !loaded)
-                if needsScripts {
-                    ContentUnavailableView("This page needs JavaScript", systemImage: "globe",
-                        description: Text("This file has no content to show without running its scripts. Open the running website to view the app, or choose Source to inspect the HTML."))
-                } else if !loaded { LoadingPlaceholder(label: "Rendering HTML…", shape: .document) }
-            } else { LoadingPlaceholder(label: "Rendering HTML…", shape: .document) }
+            } else if let prepared {
+                page(prepared, { loaded = true }, { error = $0 })
+                    // WebKit paints before it reports the page finished, which showed the page through
+                    // the placeholder's skeleton for a second on iPad. Show one or the other.
+                    .opacity(loaded ? 1 : 0)
+                    .accessibilityHidden(!loaded)
+                if !loaded { LoadingPlaceholder(label: rendering, shape: shape) }
+            } else { LoadingPlaceholder(label: preparing, shape: shape) }
         }
-        .confirmingExternalLink($linkToConfirm)
-        .task(id: PreviewRequest(text: ExactText(text: text), retry: retry)) {
-            error = nil; loaded = false; needsScripts = false
+        .task(id: Request(text: ExactText(text: text), retry: retry)) {
+            error = nil; loaded = false
             do {
-                // The shared blocker denies every automatic resource request.
-                let blockers = try await SVGResourceBlocker.rules()
+                let result = try await prepare()
                 try Task.checkCancellation()
-                rules = blockers
-                // A hang guard, not a performance target. Every rendered view starts a new WebKit
-                // content process, and on loaded hosted runners those launches took 13 seconds or
-                // more, so a 15-second guard failed documents that rendered moments later
-                // (docs/CI.md). Source stays one tap away while this spinner shows.
-                try await Task.sleep(for: .seconds(30))
-                if !loaded { error = "This HTML could not finish rendering. Use Source to inspect it." }
+                prepared = result
+                try await Task.sleep(for: deadline)
+                if !loaded { error = "This \(format) could not finish rendering. Use Source to inspect it." }
             } catch is CancellationError { }
             catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
+    }
+}
+
+struct HTMLContentView: View {
+    let text: String
+    let readingPosition: DocumentReadingPosition
+    var openDocumentLink: ((URL) -> Void)? = nil
+    @Environment(\.openURL) private var openURL
+    @ScaledMetric(relativeTo: .body) private var fontSize = 17.0
+    @State private var needsScripts = false
+    @State private var linkToConfirm: URL?
+    var body: some View {
+        // The deadline is a hang guard, not a performance target. Every rendered view starts a new WebKit
+        // content process, and on loaded hosted runners those launches took 13 seconds or
+        // more, so a 15-second guard failed documents that rendered moments later
+        // (docs/CI.md). Source stays one tap away while the placeholder shows.
+        WebPreview(text: text, format: "HTML", preparing: "Rendering HTML…", rendering: "Rendering HTML…", deadline: .seconds(30)) {
+            needsScripts = false
+            // The shared blocker denies every automatic resource request.
+            return try await SVGResourceBlocker.rules()
+        } page: { rules, onFinish, onFailure in
+            ZStack {
+                StaticHTMLWebView(text: text, rules: rules, readingPosition: readingPosition, fontScale: fontSize / 17,
+                    onFinish: { needsScripts = $0; onFinish() },
+                    onFailure: onFailure, openExternalLink: { openURL($0) }, confirmExternalLink: { linkToConfirm = $0 },
+                    openDocumentLink: openDocumentLink)
+                    .scrollsToBottomEdge()
+                    .opacity(needsScripts ? 0 : 1)
+                    .accessibilityHidden(needsScripts)
+                if needsScripts {
+                    ContentUnavailableView("This page needs JavaScript", systemImage: "globe",
+                        description: Text("This file has no content to show without running its scripts. Open the running website to view the app, or choose Source to inspect the HTML."))
+                }
+            }
+        }
+        .confirmingExternalLink($linkToConfirm)
     }
 }
 

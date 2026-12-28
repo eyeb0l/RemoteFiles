@@ -1,8 +1,7 @@
-import SwiftUI
-import RemoteFilesCore
 #if os(iOS)
+import SwiftUI
 import WebKit
-#endif
+import RemoteFilesCore
 
 /// Asks before opening a link that `ExternalLinkPolicy` would not open on one tap, showing the
 /// host it really goes to and its whole address.
@@ -32,22 +31,12 @@ extension View {
     func confirmingExternalLink(_ link: Binding<URL?>) -> some View { modifier(ExternalLinkConfirmation(link: link)) }
 }
 
-#if os(iOS)
 /// Reads the text of the links in a static preview that lead to an address, from the app's own
 /// isolated world; the page's scripts never run.
 @MainActor enum ExternalLinkText {
     /// Nil if the page could not be asked in time, which is treated as needing confirmation.
     static func visibleTexts(for url: URL, in view: WKWebView) async -> [String]? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<[String]?, Never>) in
-            let reply = Reply(continuation)
-            reply.timeout = Task {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                reply.finish(nil)
-            }
-            view.callAsyncJavaScript(script, arguments: ["target": url.absoluteString], in: nil, in: .defaultClient) { result in
-                if case .success(let value) = result { reply.finish(value as? [String]) } else { reply.finish(nil) }
-            }
-        }
+        try? await HTMLReadingAnchor.evaluate(script, arguments: ["target": url.absoluteString], in: view) as? [String]
     }
 
     /// The tapped link is not known here, only its address, so every link to that address is
@@ -66,18 +55,6 @@ extension View {
     }
     return texts;
     """#
-
-    private final class Reply {
-        private var continuation: CheckedContinuation<[String]?, Never>?
-        var timeout: Task<Void, Never>?
-        init(_ continuation: CheckedContinuation<[String]?, Never>) { self.continuation = continuation }
-        func finish(_ value: [String]?) {
-            guard let continuation else { return }
-            self.continuation = nil
-            timeout?.cancel(); timeout = nil
-            continuation.resume(returning: value)
-        }
-    }
 
     /// Opens the link, or asks first when the text any matching link is shown with calls for it.
     static func open(_ url: URL, from view: WKWebView?, open: @escaping (URL) -> Void, confirm: ((URL) -> Void)?) {

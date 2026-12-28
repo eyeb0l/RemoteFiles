@@ -13,60 +13,29 @@ struct EnhancedMarkdownView: View {
     let openDocumentLink: ((URL) -> Void)?
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
-    @State private var scripts: [String]?
-    @State private var loadedDiagrams: Bool?
-    @State private var rules: WKContentRuleList?
-    @State private var retry = 0
-    @State private var error: String?
-    @State private var loaded = false
     @State private var imagePresentation: ImagePresentation?
     @State private var linkToConfirm: URL?
 
     var body: some View {
-        ZStack {
-            if let error {
-                ContentUnavailableView {
-                    Label("Rendered Preview Unavailable", systemImage: "doc.text")
-                } description: {
-                    Text(error)
-                } actions: {
-                    Button("Try Again") { retry &+= 1 }
-                }
-            } else if loadedDiagrams == diagrams, let scripts, let rules {
-                EnhancedMarkdownWebView(text: text, scripts: scripts, rules: rules, diagrams: diagrams,
-                    readingPosition: readingPosition, navigation: navigation,
-                    location: location, resolver: resolver, active: scenePhase == .active,
-                    onFinish: { loaded = true }, onFailure: { error = $0 },
-                    openExternalLink: { openURL($0) }, openDocumentLink: openDocumentLink,
-                    openImage: { reference, alt in
-                        guard let location else { return }
-                        imagePresentation = .init(reference: reference,
-                            filename: URLComponents(string: reference)?.path.split(separator: "/").last.map(String.init) ?? reference,
-                            location: location, alt: alt)
-                    }, confirmExternalLink: { linkToConfirm = $0 })
-                    // Scripts are fixed when a web view is made. New text that needs others gets a new one.
-                    .id(diagrams)
-                    .scrollsToBottomEdge()
-                    // WebKit paints before it reports the page finished, which showed the text through
-                    // the placeholder's skeleton for a second on iPad. Show one or the other.
-                    .opacity(loaded ? 1 : 0)
-                    .accessibilityHidden(!loaded)
-                if !loaded { LoadingPlaceholder(label: "Rendering Markdown…", shape: .document) }
-            } else { LoadingPlaceholder(label: "Preparing Markdown…", shape: .document) }
+        WebPreview(text: text, format: "Markdown", preparing: "Preparing Markdown…", rendering: "Rendering Markdown…", deadline: .seconds(20)) {
+            (scripts: try await MarkdownRendererAssets.shared.load(diagrams: diagrams), rules: try await SVGResourceBlocker.rules())
+        } page: { prepared, onFinish, onFailure in
+            EnhancedMarkdownWebView(text: text, scripts: prepared.scripts, rules: prepared.rules, diagrams: diagrams,
+                readingPosition: readingPosition, navigation: navigation,
+                location: location, resolver: resolver, active: scenePhase == .active,
+                onFinish: onFinish, onFailure: onFailure,
+                openExternalLink: { openURL($0) }, openDocumentLink: openDocumentLink,
+                openImage: { reference, alt in
+                    guard let location else { return }
+                    imagePresentation = .init(reference: reference,
+                        filename: URLComponents(string: reference)?.path.split(separator: "/").last.map(String.init) ?? reference,
+                        location: location, alt: alt)
+                }, confirmExternalLink: { linkToConfirm = $0 })
+                .scrollsToBottomEdge()
         }
+        // Scripts are fixed when a web view is made. New text that needs others gets a new one.
+        .id(diagrams)
         .confirmingExternalLink($linkToConfirm)
-        .task(id: PreviewRequest(text: ExactText(text: text), retry: retry)) {
-            error = nil; loaded = false
-            do {
-                let assets = try await MarkdownRendererAssets.shared.load(diagrams: diagrams)
-                let blockers = try await SVGResourceBlocker.rules()
-                try Task.checkCancellation()
-                scripts = assets; loadedDiagrams = diagrams; rules = blockers
-                try await Task.sleep(for: .seconds(20))
-                if !loaded { error = "This Markdown could not finish rendering. Use Source to inspect it." }
-            } catch is CancellationError { }
-            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-        }
         .fullScreenCover(item: $imagePresentation) { item in
             if let resolver { RemoteImageViewer(item: item, resolver: resolver).coversKeyboardCommands() }
         }

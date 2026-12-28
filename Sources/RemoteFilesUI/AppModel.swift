@@ -997,7 +997,6 @@ final class AppModel {
         await resources.clearCache()
         await RemoteImageDecoder.shared.clear()
     }
-    static let folderSortLimit = FolderSortStore.limit
     func folderSortOrder(_ id: UUID, path: String) -> FolderSortOrder {
         demo ? .name : sortStore.order(for: id.uuidString + "|" + path)
     }
@@ -1005,8 +1004,6 @@ final class AppModel {
         guard !demo else { return }
         sortStore.set(order, for: id.uuidString + "|" + path)
     }
-    func folderSortOrders() -> [[String]] { demo ? [] : sortStore.allEntries() }
-    func flushFolderSortOrders() async { await sortStore.flush() }
     /// Forgets the trusted key of the saved endpoint, never unsaved edits in the connection form.
     func resetTrust(for profile: ConnectionProfile) async {
         await resetTrust(endpoint: .destination(of: profile), of: profile)

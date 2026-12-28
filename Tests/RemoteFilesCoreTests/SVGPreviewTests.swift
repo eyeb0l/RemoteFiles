@@ -1,6 +1,10 @@
 import Foundation
 import XCTest
 @testable import RemoteFilesCore
+#if os(iOS)
+import SwiftUI
+@testable import RemoteFilesUI
+#endif
 
 final class SVGPreviewTests: XCTestCase {
     func testStaticPathsGradientsTextAndStylesAreReserialized() throws {
@@ -69,3 +73,66 @@ final class SVGPreviewTests: XCTestCase {
         }
     }
 }
+
+#if os(iOS)
+/// What the HTML, SVG and rich Markdown previews share.
+@MainActor final class WebPreviewTests: XCTestCase {
+    @Observable final class Fixture {
+        var text = "one"
+        var deadline = Duration.seconds(60)
+        @ObservationIgnored var failsToPrepare = false
+        @ObservationIgnored var preparations = 0
+        @ObservationIgnored var finish: () -> Void = {}
+        @ObservationIgnored var fail: (String) -> Void = { _ in }
+    }
+    struct Page: UIViewRepresentable {
+        final class Drawn: UIView {}
+        func makeUIView(context: Context) -> Drawn { Drawn() }
+        func updateUIView(_ view: Drawn, context: Context) {}
+    }
+    struct Preview: View {
+        let fixture: Fixture
+        var body: some View {
+            WebPreview(text: fixture.text, format: "SVG", preparing: "Preparing…", rendering: "Rendering…", deadline: fixture.deadline) {
+                fixture.preparations += 1
+                if fixture.failsToPrepare { throw SVGPreviewPolicy.Failure.unsupported }
+                return fixture.preparations
+            } page: { _, onFinish, onFailure in
+                let _ = (fixture.finish, fixture.fail) = (onFinish, onFailure)
+                Page()
+            }
+        }
+    }
+
+    func testAFailedOrStalledPageIsReplacedByTheErrorAndNewTextShowsThePageAgain() async throws {
+        let fixture = Fixture()
+        let window = try TestWindow.show(Preview(fixture: fixture))
+        defer { window.close() }
+        func showsPage() -> Bool { !window.views(Page.Drawn.self).isEmpty }
+
+        try await waitUntil("the first page") { showsPage() }
+        fixture.fail("The process stopped.")
+        try await waitUntil("the page gives way to its failure") { !showsPage() }
+
+        fixture.text = "two"
+        try await waitUntil("new text tries again") { showsPage() }
+        fixture.failsToPrepare = true
+        fixture.text = "three"
+        try await waitUntil("a failed preparation is an error") { !showsPage() }
+
+        fixture.failsToPrepare = false
+        fixture.deadline = .milliseconds(200)
+        fixture.text = "four"
+        try await waitUntil("the fourth preparation") { fixture.preparations == 4 }
+        try await waitUntil("a page that never finishes is an error") { !showsPage() }
+
+        fixture.deadline = .seconds(1)
+        fixture.text = "five"
+        try await waitUntil("the fifth page") { showsPage() }
+        fixture.finish()
+        try await Task.sleep(for: .milliseconds(1_500))
+        XCTAssertTrue(showsPage(), "A page that finished outlives the deadline")
+        XCTAssertEqual(fixture.preparations, 5)
+    }
+}
+#endif

@@ -95,7 +95,7 @@ public enum RemoteFolderSearch {
     nonisolated(unsafe) static var liveLookahead = 32
     // Keep the queue index attached to its result across task-group suspension points.
     // Optimized tuple results can repeat an earlier index and leave descendants unreported.
-    private struct Listing: Sendable {
+    struct Listing: Sendable {
         let index: Int
         let result: Result<DirectorySnapshot, Error>
         let elapsed: Duration
@@ -169,7 +169,7 @@ public enum RemoteFolderSearch {
         var listedForIndex: [(files: [RemoteEntry], skipped: Int)] = [], readableForIndex = 0
         let walker = service as? any FolderWalking
         // Only where listings already overlap: the same transport can overlap its reads.
-        let mailbox = SearchWalkEvents<Listing>()
+        let mailbox = SearchWalkEvents()
         let readAhead = walker != nil ? content.map { SearchReadAhead(service: service, profile: profile, root: root, limits: $0, events: mailbox) } : nil
         defer { readAhead?.cancelAll() }
         // Folders listed, or being listed, ahead of the one being reported. Only a live content search falls behind.
@@ -287,7 +287,7 @@ public enum RemoteFolderSearch {
                     let folder = queue[reported]
                     heldBytes -= held.removeValue(forKey: reported) ?? 0
                     reported += 1
-                    var update = Update()
+                    var matches: [RemoteEntry] = []
                     switch item {
                     case .outside:
                         progress.unreadableFolders += 1
@@ -321,12 +321,12 @@ public enum RemoteFolderSearch {
                             let found = visible.filter { options.accepts($0) && options.range(in: $0.name, query: query) != nil && !delivered.contains(Data($0.path.utf8)) }
                             let kept = found.prefix(max(0, limits.maxMatches - matched))
                             matched += kept.count
-                            update.matches = Array(kept)
+                            matches = Array(kept)
                             // A row says where a link leads, and only matches are shown. After the deadline
                             // no new work starts, and a link left unresolved resolves when tapped.
                             if let walker, ContinuousClock.now < deadline,
-                               let resolved = try? await walker.resolvingLinks(in: update.matches, profile: profile) {
-                                update.matches = resolved
+                               let resolved = try? await walker.resolvingLinks(in: matches, profile: profile) {
+                                matches = resolved
                             }
                             // At the limit, stop unless this was the last folder there is to list.
                             if matched == limits.maxMatches, kept.count < found.count || reported < queue.count {
@@ -338,11 +338,8 @@ public enum RemoteFolderSearch {
                         guard folder.depth > 0, isSkippable(error) else { throw error }
                         progress.unreadableFolders += 1
                     }
-                    update.foldersSearched = progress.foldersSearched
-                    update.unreadableFolders = progress.unreadableFolders
-                    update.skippedDeepFolders = progress.skippedDeepFolders
-                    update.copyContentProgress(from: progress)
-                    update.stop = progress.stop
+                    var update = progress
+                    update.matches = matches
                     report(update)
                     if progress.stop == .matchLimit || (content != nil && stopsReading(progress.stop)) { break }
                     // One file past the limit is enough for the reads to stop at it, as they would have.
@@ -363,14 +360,8 @@ public enum RemoteFolderSearch {
             }
         }
         try Task.checkCancellation()
-        var final = Update()
-        final.foldersSearched = progress.foldersSearched
-        final.unreadableFolders = progress.unreadableFolders
-        final.skippedDeepFolders = progress.skippedDeepFolders
-        final.copyContentProgress(from: progress)
-        final.stop = progress.stop
-        final.isFinished = true
-        report(final)
+        progress.isFinished = true
+        report(progress)
     }
 
     private static func stopsReading(_ stop: Stop?) -> Bool {

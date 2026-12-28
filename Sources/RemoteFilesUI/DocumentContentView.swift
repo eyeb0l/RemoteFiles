@@ -5,20 +5,20 @@ import RemoteFilesCore
 
 /// The sole integration boundary for the Markdown renderer. Source is never editable here: editing is
 /// `DocumentEditorView`'s, which the reader presents over this.
-public struct DocumentContentView: View {
-    public let text: String
-    public let markdown: Bool
-    public let source: Bool
-    public let filename: String?
-    public let openDocumentLink: ((URL) -> Void)?
-    public let readingPosition: DocumentReadingPosition?
-    public let wrapLines: Bool
-    private let navigation: ReaderNavigationState?
+struct DocumentContentView: View {
+    let text: String
+    let markdown: Bool
+    let source: Bool
+    var filename: String?
+    var location: RemoteDocumentLocation?
+    var resolver: (any RemoteResourceResolving)?
+    var readingPosition: DocumentReadingPosition?
+    var openDocumentLink: ((URL) -> Void)?
+    var wrapLines = true
+    var navigation: ReaderNavigationState?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var localReadingPosition = DocumentReadingPosition()
     @State private var prepared: [MarkdownPart]?
-    public let location: RemoteDocumentLocation?
-    public let resolver: (any RemoteResourceResolving)?
     @State private var preparedSource: String?
     @State private var preparationFailed = false
     @State private var enhancedRendering = false
@@ -32,18 +32,7 @@ public struct DocumentContentView: View {
     @State private var linksToConfirm: Set<URL> = []
     @State private var linkToConfirm: URL?
 
-    public init(text: String, markdown: Bool, source: Bool, filename: String? = nil, location: RemoteDocumentLocation? = nil, resolver: (any RemoteResourceResolving)? = nil, readingPosition: DocumentReadingPosition? = nil, openDocumentLink: ((URL) -> Void)? = nil, wrapLines: Bool = true, navigation: ReaderNavigationState? = nil) {
-        self.text = text
-        self.markdown = markdown
-        self.source = source
-        self.filename = filename
-        self.location = location; self.resolver = resolver
-        self.readingPosition = readingPosition; self.openDocumentLink = openDocumentLink
-        self.wrapLines = wrapLines
-        self.navigation = navigation
-    }
-
-    public var body: some View {
+    var body: some View {
         @Bindable var position = readingPosition ?? localReadingPosition
         Group {
             if !source, let filename, DocumentPolicy.kind(filename: filename) == .html {

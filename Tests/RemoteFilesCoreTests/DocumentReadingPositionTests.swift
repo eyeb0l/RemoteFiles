@@ -41,7 +41,8 @@ private struct ReadingPositionFixture: View {
                 .frame(width: state.width)
                 .id(state.version)
                 .textual.paragraphStyle(ReadingFixtureParagraphStyle(gap: state.paragraphGap))
-                .navigationTitle("Reading fixture")
+                // As in the app's readers. A large title shrinks once scrolled, which moves a position restored under it.
+                .navigationTitle("Reading fixture").navigationBarTitleDisplayMode(.inline)
                 .navigationDestination(for: Int.self) { _ in Text("Linked note marker").navigationTitle("Linked note") }
         }
     }
