@@ -51,11 +51,9 @@ struct SavedQueueFiles<Item: Codable & Sendable>: Sendable {
             try? FileManager.default.removeItem(at: unsaved)
             return nil
         } catch {
-            // The list is protected while the device is locked and can't be rewritten then, and a transfer
-            // can finish then. So that the app being closed before the device is unlocked doesn't lose what
-            // the transfer did, the list is written to a file of the class that may be created while locked
-            // and is as closed as the list once written. The next launch opens it if its count is the
-            // higher; the next save removes it, and if that removal fails its count is by then the lower.
+            // The list can't be rewritten while the device is locked, and a transfer can finish then. This file may be
+            // created while locked and is as closed once written. The next launch opens it if its count is the higher;
+            // the next save removes it, and if that removal fails its count is by then the lower.
             // If this write fails too, as on a full disk, the change is in memory only until a save succeeds.
             try? bytes.write(to: unsaved, options: [.atomic, .protectedUnlessOpen])
             return error.localizedDescription

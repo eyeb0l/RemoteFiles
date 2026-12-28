@@ -81,8 +81,7 @@ public enum RemoteResourceError: LocalizedError, Sendable {
     }
 }
 
-/// Resource resolution has no Markdown or image-decoder dependency. Future local links can
-/// use the same normalized remote address without granting web/file URLs network access.
+/// Resource resolution has no Markdown or image-decoder dependency.
 public protocol RemoteResourceResolving: Sendable {
     func localFile(for reference: String, in document: RemoteDocumentLocation) async throws -> URL
     func localFileForOpening(for reference: String, in document: RemoteDocumentLocation) async throws -> URL
@@ -561,8 +560,6 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         }
     }
 
-    /// Returns secure attributes for a reusable regular file. Non-regular cache
-    /// entries are discarded without following them and treated as a miss.
     /// A Markdown image can point at any file, such as an `id_rsa` beside the document, and this
     /// cache is on disk. Anything not named as media must really be an image in a format the
     /// app displays, like an `.ico`.
@@ -574,6 +571,8 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
             return RemoteImageFormat.isAllowed(source)
         }
     }
+    /// Returns secure attributes for a reusable regular file. Non-regular cache
+    /// entries are discarded without following them and treated as a miss.
     private func validateCachedFile(at url: URL) throws -> [FileAttributeKey: Any]? {
         let fm = FileManager.default
         guard let mode = try Self.fileMode(at: url) else { return nil }

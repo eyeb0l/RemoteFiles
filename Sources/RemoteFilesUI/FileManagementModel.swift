@@ -14,8 +14,7 @@ import RemoteFilesCore
         /// The name of the one item chosen, or nil for several.
         let name: String?
         let count: Int
-        /// What was chosen, which its folder leaves out of its rows until the deletion ends. Told apart by
-        /// their bytes, as a server tells them: two names may differ only in how an accent is written.
+        /// What was chosen, which its folder leaves out of its rows until the deletion ends.
         let paths: Set<RemotePathKey>
         var cancelling = false
     }

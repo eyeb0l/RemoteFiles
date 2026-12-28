@@ -128,8 +128,6 @@ struct DocumentEditorView: View {
                                 Button("Keep Editing", role: .cancel) {}
                             } message: { Text("Your changes haven’t been saved to the server.") }
                     }
-                    // Find is here as well as on the keyboard's own bar and ⌘F, so that it can be reached
-                    // with the keyboard put away.
                     ToolbarItem(placement: .topBarTrailing) {
                         EnterFullScreenButton(isOn: $fullScreen)
                             .accessibilityIdentifier("editor-full-screen")

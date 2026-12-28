@@ -40,7 +40,6 @@ extension SFTPRemoteFileService: RemoteFileManaging {
 
     public func deleteItems(profile: ConnectionProfile, items: [RemoteDeleteItem],
                             progress: @escaping RemoteDeleteProgressHandler) async throws -> RemoteDeleteOutcome {
-        // Paths are told apart by their bytes: two names a server holds side by side may be one Swift string.
         var seen = Set<RemotePathKey>(), targets: [TreeRemoval.Target] = []
         for item in items where seen.insert(RemotePathKey(item.path)).inserted {
             guard let target = ManagedPath(item.path) else { throw RemoteFileError.invalidPath }
@@ -268,8 +267,6 @@ final class TreeRemoval: @unchecked Sendable {
                         settle(node, removed: false)
                     }
                 case .busy:
-                    // Out of handles, most likely: fewer folders at once, and this one again when one of
-                    // those open has finished.
                     if backOff.retry(startedAtWidth: node.startedAtWidth, running: running, refusals: &node.refusals,
                                      limit: SFTPRemoteFileService.deletePasses) {
                         refused.append(node)
@@ -603,8 +600,6 @@ extension SFTPRemoteFileService {
             let source: EventLoopFuture<SFTPFileAttributes>
             let taken: PendingOccupant
         }
-        // Folders are told apart by their bytes: two a server keeps apart may be one Swift string, and each
-        // must be checked for itself.
         var folders: [RemotePathKey: EventLoopFuture<String>] = [:], destinations: [RemotePathKey: EventLoopFuture<SFTPFileAttributes>] = [:]
         var looks: [Int: Look] = [:]
         for (index, move) in moves.enumerated() {
@@ -780,9 +775,7 @@ extension SFTPRemoteFileService {
             // moved over anything nor moved over.
             if occupant == .directory { return .failed(.destinationIsFolder(move.name)) }
             if occupant != nil, kind == .directory || occupant == .other { return .failed(.cannotReplace(move.name)) }
-            // The same replacement an upload makes, with the item itself in place of an uploaded copy: one
-            // step with `posix-rename@openssh.com`, and otherwise the old file is moved aside first and
-            // put back if the item can't take its name.
+            // The same replacement an upload makes, with the item itself in place of an uploaded copy: see `publish`.
             let request = UploadRequest(directory: move.directory, name: move.name, conflict: .replace,
                                         partialName: UploadRequest.partialName(for: UUID()), limit: 0)
             // The same look answers the replacement, which is sent on its heels.
@@ -976,8 +969,7 @@ extension SFTPRemoteFileService: RemoteFileEditing {
                 return true
             } catch let status as SFTPMessage.Status where status.errorCode == .unsupportedOperation {}
         }
-        // Without `posix-rename@openssh.com` the old file is moved aside, the new one named, and the old
-        // one removed only then, as for an upload that replaces.
+        // Without `posix-rename@openssh.com` the old file is moved aside first: see `publish`.
         let request = UploadRequest(directory: target.directory, name: target.name, conflict: .replace, partialName: partialName, limit: 0)
         _ = try await publish(partialPath, in: target.directory, request: request, atomicReplace: false, hardLinks: false, asked: nil, sftp: sftp)
         return false

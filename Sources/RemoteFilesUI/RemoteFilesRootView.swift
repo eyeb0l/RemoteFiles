@@ -3,17 +3,14 @@ import SwiftUI
 import RemoteFilesCore
 import UIKit
 
-/// Carries a window's scene phases to its model: going to the background closes what the window holds
-/// open, and becoming active again, once that has finished, opens it again.
+/// Carries a window's scene phases to its model: the background closes what the window holds open, and
+/// becoming active again, once that has finished, opens it again.
 ///
-/// Becoming active is acted on only if nothing has happened to the window since, by the time its turn
-/// comes. A device being locked reports the scene active for a few hundredths of a second on its way to
-/// the background, and a view's own `scenePhase`, read in a task, is the phase the view had when the task
-/// was made. Going by that, the window was told it was in front after it had been told it was in the
-/// background: with the device locked it connected again, and its queues took themselves to be in front.
-/// So each change is numbered, and a becoming-active that a later change has overtaken does nothing: the
-/// later one, if it too is a becoming-active, waits for the leaving that is then under way. Leavings are
-/// carried out one after another, so the one a return waits for is the last to finish.
+/// A device being locked reports the scene active for a few hundredths of a second on its way to the background,
+/// and a view's own `scenePhase`, read in a task, is the phase from when the task was made. Going by that, a
+/// window connected again with the device locked. So each change is numbered, and a becoming-active that a later
+/// change has overtaken does nothing. Leavings are carried out one after another, so the one a return waits for
+/// is the last to finish.
 @MainActor final class ScenePhaseRelay {
     private var changes = 0
     private var leaving: Task<Void, Never>?
@@ -253,7 +250,6 @@ struct AppNavigation: View {
                 }
             }
         }
-        // Above both layouts, so that a window resized across the workspace boundary keeps it open.
         .fullScreenCover(item: $model.editor) { editor in
             DocumentEditorView(model: model, profile: editor.profile, entry: editor.entry, document: editor.document,
                                fullScreen: model.fullScreen(editor.file)) { bytes, version in

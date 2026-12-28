@@ -219,8 +219,6 @@ public actor OfflineFileStore {
         let transferRoot = directory.appendingPathComponent(".transfers")
         try Self.protectDirectory(transferRoot)
         let temporary = transferRoot.appendingPathComponent(transferID.uuidString)
-        // A save or update fails after `fileIdleSeconds` without bytes, as a managed download and a saved
-        // folder's file do, rather than only after three minutes in all; a slow file that keeps arriving finishes.
         let worker = RemoteOriginalExporter(service: service, directory: temporary, fileLimit: min(fileLimit, available),
                                             timeoutSeconds: Self.fileIdleSeconds, idleTimeout: true)
         operation = transferID; exporter = worker; cancelled = false; refreshingID = previous?.id

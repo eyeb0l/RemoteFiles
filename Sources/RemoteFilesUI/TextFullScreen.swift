@@ -73,7 +73,6 @@ struct FullScreenCommand: Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.isOn == rhs.isOn }
 }
 
-/// Enter Full Screen, for a toolbar.
 struct EnterFullScreenButton: View {
     @Binding var isOn: Bool
     var body: some View {

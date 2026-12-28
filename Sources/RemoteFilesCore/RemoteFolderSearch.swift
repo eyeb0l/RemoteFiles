@@ -93,8 +93,6 @@ public enum RemoteFolderSearch {
     /// How many folders a live content search lists ahead of the one whose files it is reading, including those
     /// being listed. Benchmarks change it; see docs/PERFORMANCE.md.
     nonisolated(unsafe) static var liveLookahead = 32
-    // Keep the queue index attached to its result across task-group suspension points.
-    // Optimized tuple results can repeat an earlier index and leave descendants unreported.
     struct Listing: Sendable {
         let index: Int
         let result: Result<DirectorySnapshot, Error>

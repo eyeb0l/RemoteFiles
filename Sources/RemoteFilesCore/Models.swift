@@ -9,8 +9,7 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
     public var identityID: UUID
     public var jumpHost: JumpHost?
     public var startingDirectory: String
-    /// Only shows Tailscale setup tips in the connection editor; connections never route differently.
-    /// The stored name is kept so saved profiles keep decoding.
+    /// No longer shown, and never changed how a connection is routed. Kept so that saved profiles keep decoding.
     public var usesTailscale: Bool
     /// Connect only with a post-quantum hybrid key exchange, to the server and to its jump host, and refuse a
     /// server that has none. Absent from connections saved before the option existed.
@@ -55,7 +54,7 @@ public struct JumpHost: Codable, Hashable, Sendable {
 
 public extension ConnectionProfile {
     var identityIDs: Set<UUID> { Set([identityID] + (jumpHost.map { [$0.identityID] } ?? [])) }
-    /// Used by the editor and transport, including profiles loaded from disk.
+    /// Checked for profiles loaded from disk as well as those typed in the editor.
     var hasValidSSHEndpoints: Bool {
         Self.validEndpoint(host: host, port: port, username: username) &&
         (jumpHost.map { Self.validEndpoint(host: $0.host, port: $0.port, username: $0.username) } ?? true)

@@ -114,8 +114,6 @@ struct FolderListing: Sendable {
         defaultRows = rows.contains { RemotePath.isHidden($0.entry.name) } ? rows.filter { !RemotePath.isHidden($0.entry.name) } : rows
     }
     /// This listing without the rows at `paths`, in the same order. With nothing to remove it is the same listing.
-    /// Paths are told apart by their bytes, so a name is never taken out with another that differs from it
-    /// only in how an accent is written.
     func removing(_ paths: Set<RemotePathKey>) -> FolderListing {
         guard !paths.isEmpty, rows.contains(where: { paths.contains(RemotePathKey($0.id)) }) else { return self }
         return FolderListing(path: path, rows: rows.filter { !paths.contains(RemotePathKey($0.id)) })

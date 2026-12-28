@@ -787,8 +787,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         try Task.checkCancellation()
         let session = try await session(for: profile)
         return try await perform(session: session) { sftp in
-            // Two round trips, not four: the root and the document are asked for together, then the target
-            // and what it is. Each answer is still judged in the order it was before, the boundary first.
+            // Two round trips: the root and the document are asked for together, then the target and what it is.
+            // Each answer is judged in the order that makes it safe, the boundary first.
             let rootPath = sftp.sendRealPath(atPath: try Self.validated(profile.startingDirectory))
             let documentCanonical = sftp.sendRealPath(atPath: try Self.validated(documentPath))
             let root = try await rootPath.get()
@@ -986,9 +986,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         return mapped(error)
     }
 
-    /// The SSH stack reports every key-exchange, host-key, cipher and MAC mismatch as the same error, without
-    /// saying which list failed, so the message names everything the app needs rather than guessing. A missing
-    /// AES-GCM cipher (stock Dropbear offers none) is the common case. No weaker algorithm is enabled as a fallback.
     /// A connection that requires a post-quantum key exchange, refused by a server, or jump host, without one.
     nonisolated static func noPostQuantumKeyExchange(jumpHost: Bool) -> String {
         "This connection requires a post-quantum key exchange, and this server\(jumpHost ? " or its jump host" : "") offers none. "
@@ -996,6 +993,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             + "Update the server, or turn off Require Post-Quantum Key Exchange in the connection's Advanced settings."
     }
 
+    /// The SSH stack reports every key-exchange, host-key, cipher and MAC mismatch as the same error, without
+    /// saying which list failed, so the message names everything the app needs rather than guessing. A missing
+    /// AES-GCM cipher (stock Dropbear offers none) is the common case. No weaker algorithm is enabled as a fallback.
     nonisolated static func noCommonAlgorithms(jumpHost: Bool) -> String {
         "RemoteFiles and this server\(jumpHost ? " or its jump host" : "") have no secure connection method in common, so it can't connect. "
             + "RemoteFiles needs AES-GCM encryption (aes128-gcm@openssh.com or aes256-gcm@openssh.com), "
@@ -1188,15 +1188,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
-    /// As `performOnDedicatedChannel`, on the batch's channel instead of a new one: the operation keeps its own
-    /// idle deadline (as a managed download's: it fails only after `managedTransferIdle` without file bytes, so a
-    /// slow file still finishes and a stalled one fails in about a minute), its caller waits for it to drain, and a channel that hasn't drained within the grace period
-    /// closes the socket. A deadline or cancellation closes the channel for every file on it; the next file
-    /// opens another, as it does after the connection was replaced. Once the batch has ended nothing starts,
-    /// so a cancelled file arriving late can't open a channel only to close the connection.
-    ///
-    /// Unlike a file's own channel, one still opening isn't a reason to close the socket at once: the open is
-    /// shared, so a live connection finishes it and the grace period covers a dead one.
+    /// As `performOnDedicatedChannel`, on the batch's shared channel. The operation keeps its own idle deadline
+    /// (`managedTransferIdle`), its caller waits for it to drain, and a channel that hasn't drained within the
+    /// grace period closes the socket. A deadline or cancellation closes the channel for every file on it, and the
+    /// next file opens another. Nothing starts once the batch has ended, so a cancelled file arriving late can't
+    /// open a channel only to close the connection. A channel still opening isn't a reason to close the socket at
+    /// once: the open is shared, and the grace period covers a dead connection.
     private func performOnBatchChannel<T: Sendable>(session: LiveSession, batch: SnapshotTransferBatch,
                                                     operation: @escaping @Sendable (SFTPClient, TransferActivity) async throws -> T) async throws -> T {
         try Task.checkCancellation()
@@ -1943,18 +1940,13 @@ extension SFTPRemoteFileService: BatchedTransferring {
         }
     }
 
-    /// Gives a file a name only if nothing has it.
+    /// Gives a file a name only if nothing has it. `hardlink@openssh.com` does that in one step: the link is
+    /// refused if the name exists, whatever the server's RENAME does, and the old name is then removed.
     ///
-    /// `hardlink@openssh.com` does that in one step on every server that has it: the link is refused if the
-    /// name exists, whatever that server's RENAME would have done, and the old name is then removed.
-    ///
-    /// Without it, or on a file system without hard links, the name is looked at and the file renamed, and
-    /// that is not one step on any server. OpenSSH's RENAME makes a link itself where it can, and where it
-    /// can't it checks the name and renames over whatever is there by then (sftp-server.c, `process_rename`);
-    /// a server whose RENAME replaces outright leaves the whole round trip after the look here. Either way a
-    /// file created under the name in that instant is replaced. SFTP v3 offers nothing else that refuses a
-    /// taken name in one step, so this is a stated limit (docs/SECURITY.md, docs/TRANSFERS.md) and not one
-    /// this can close: refusing instead would refuse every upload to such a folder.
+    /// Without it, or on a file system without hard links, the name is looked at and the file renamed, which is not
+    /// one step on any server: OpenSSH's RENAME can check and then rename over (sftp-server.c, `process_rename`),
+    /// and others replace outright. A file created under the name in that instant is replaced. SFTP v3 offers
+    /// nothing better, so this is a stated limit (docs/SECURITY.md, docs/TRANSFERS.md).
     struct NoReplaceMove {
         let sftp: SFTPClient
         var usesHardLinks: Bool
@@ -2363,12 +2355,12 @@ final class PipelinedWriter: @unchecked Sendable {
     }
 }
 
-/// Keeps an operation's deadline from expiring while it is still receiving what it asked for.
 /// The search root itself failed: the error belongs to the caller, and says nothing about server search.
 private struct SearchRootFailure: Error { let underlying: Error }
 /// The folder to search is there, but this account can't open it, or it was deleted a moment ago.
 private struct SearchRootUnreadable: Error {}
 
+/// Keeps an operation's deadline from expiring while it is still receiving what it asked for.
 final class DeadlineExtension: @unchecked Sendable {
     private let lock = NSLock()
     private var last: ContinuousClock.Instant?

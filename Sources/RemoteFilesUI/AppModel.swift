@@ -297,8 +297,7 @@ final class AppModel {
         draftStore = EditorDraftStore.shared(directory: drafts)
         demoDraftStore = EditorDraftStore.shared(directory: drafts.appendingPathComponent("Demo", isDirectory: true))
         resourceDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("RemoteImages-v1")
-        // Shared with every other window on this library: each has its own model, and with a store
-        // apiece each would write back its own copy of these files over what another had saved.
+        // Shared with every other window on this library: see `SharedFileStores`.
         metadataStore = try MetadataStore.shared(fileURL: directory.appendingPathComponent("library-v1.json"))
         readingPositions = ReadingPositionStore.shared(fileURL: directory.appendingPathComponent("reading-positions-v1.json"))
         trust = try HostTrustStore.shared(fileURL: directory.appendingPathComponent("known-hosts-v1.json"))
@@ -409,9 +408,8 @@ final class AppModel {
             await lockUnreferencedKeys()
         }
     }
-    /// Changes this window's copy of the library at once and then the saved one. The change is made
-    /// to the library as it is saved now, never by writing this copy over it, so a window that hasn't
-    /// yet heard of a connection or key added in another can't remove it by saving something else.
+    /// Changes this window's copy of the library at once and then the saved one, which another window may
+    /// have changed since: see `MetadataStore.update`.
     @discardableResult private func updateLibrary(_ change: @escaping @Sendable (inout AppMetadata) -> Void) async -> Bool {
         change(&metadata)
         guard !demo else { return true }
@@ -607,7 +605,7 @@ final class AppModel {
         } catch { errorMessage = error.localizedDescription }
     }
     func removeTransfer(_ item: ManagedTransfer) { transfers?.remove(item.id, service: isForeground ? uploadTransport : nil) }
-    /// Failed and interrupted transfers already looked at in the Transfers list, which the progress bar no
+    /// Failed and interrupted transfers already looked at in the Transfers list, which the toolbar button no
     /// longer points to.
     private var seenTransferProblems: Set<UUID> = []
     var unseenTransferProblems: Int {
@@ -638,7 +636,7 @@ final class AppModel {
             self.noteFinished(item)
         }
     }
-    /// What the progress bar says for a few seconds once the queue has nothing left: a transfer into a folder
+    /// What the toolbar button says for a few seconds once the queue has nothing left: a transfer into a folder
     /// that isn't on screen would otherwise end without a sign.
     private(set) var transferNotice: String?
     @ObservationIgnored private var transferNoticeTask: Task<Void, Never>?
@@ -729,11 +727,8 @@ final class AppModel {
             library.recents = library.recents.compactMap(rewrite)
         }
     }
-    /// The scene is active again. Only the background ends a session, so only a return from it starts
-    /// a new one, which has every folder, reader and search on screen read again. Control Centre,
-    /// Notification Centre, a system prompt and Face ID leave the scene inactive with its connection
-    /// open: starting again then would list the folder again, restart a search from nothing, close
-    /// the Saved Search Index sheet on its build and reload a video from its first frame.
+    /// The scene is active again. Only a return from the background starts a new session. Control Centre, a system
+    /// prompt and Face ID leave the scene inactive with its connection open, and need nothing read again.
     /// Retry a failure on the visible connection because the scene may have been waiting for the Local
     /// Network prompt or for Wi-Fi. A declined key confirmation waits for an explicit retry.
     func sceneBecameActive() {
@@ -920,7 +915,7 @@ final class AppModel {
         await downloads?.interrupt(reason: Self.changedConnectionDownloadMessage) { $0.profile.id == value.id }
         await transfers?.interrupt(reason: Self.changedConnectionTransferMessage) { $0.profiles.contains { $0.id == value.id } }
         // A connection being added has no session and nothing read through it, so the servers already
-        // connected stay connected and their folders aren't listed again. An edit ends every session, as before.
+        // connected stay connected and their folders aren't listed again. An edit ends every session.
         let previous = profile(value.id)
         if previous != nil {
             await disconnect(preservingDownloads: true, keepingKeys: true)
@@ -941,8 +936,7 @@ final class AppModel {
             afterEarlierDraftWork { await drafts.removeAll(connectionID: value.id) }
             await draftWork?.value
         }
-        // An edit may have moved the connection to another key. The old one stays unlocked only while
-        // something else uses it.
+        // An edit may have moved the connection to another key.
         await lockUnreferencedKeys()
         return true
     }
@@ -1217,7 +1211,7 @@ final class AppModel {
     }
 
     /// Disconnects one server and leaves the others connected, each where it was. With no other server
-    /// connected this is Disconnect as it has always been: everything closes, transfers stop and keys lock.
+    /// connected this is Disconnect: everything closes, transfers stop and keys lock.
     func disconnect(_ profile: ConnectionProfile) async {
         guard connectionStates.contains(where: { $0.key != profile.id && $0.value != Self.disconnectedState }) else {
             await disconnectAndGoHome(); return
@@ -1353,9 +1347,6 @@ final class AppModel {
         await disconnect(preservingDownloads: downloads?.isForeground == true || backgroundDownloads.canContinue,
                          preservingTransfers: transfers?.isForeground == true || backgroundTransfers.canContinue, keepingListings: true)
     }
-    /// Breadcrumb navigation: pop back to a folder already in the stack instead of pushing a
-    /// duplicate. A route may hold a non-canonical request such as ".", so its cached listing's
-    /// canonical path also counts as a match.
     var revealRequest: (id: UUID, connection: UUID, path: RemotePathKey)?
     /// Consume the navigation request once, independently of whether the file still exists.
     /// Subsequent filter changes belong to the person browsing the folder.
@@ -1379,6 +1370,9 @@ final class AppModel {
         revealRequest = (UUID(), profile.id, RemotePathKey(entry.path))
         showFolder(profile.id, path: RemotePath.parent(of: entry.path))
     }
+    /// Breadcrumb navigation: pop back to a folder already in the stack instead of pushing a
+    /// duplicate. A route may hold a non-canonical request such as ".", so its cached listing's
+    /// canonical path also counts as a match.
     func showFolder(_ id: UUID, path: String) {
         let existing = routes.lastIndex { route in
             guard case .folder(let routeID, let requested) = route, routeID == id else { return false }
@@ -1434,7 +1428,6 @@ final class AppModel {
         directories.removeAll(); directoryOrder.removeAll()
         cancelPrefetch()
     }
-    /// By the path's bytes: two names that differ only in Unicode normalisation are two files.
     func quickOpenSources() -> QuickOpenSources {
         QuickOpenSources(locations: metadata.recents.map { ($0.connectionID, RemoteEntry(name: $0.name, path: $0.path, kind: .file)) }
             + metadata.favourites.map { ($0.connectionID, RemoteEntry(name: $0.name, path: $0.path, kind: .directory)) },
@@ -1514,10 +1507,10 @@ final class AppModel {
         }
         return try await service.listDirectory(profile: profile, path: path)
     }
-    /// Which connection the screen is using. Work prepared ahead for another one stops here.
     /// Whether the transport keeps a session for each server. One that keeps a single session, as Demo's and
     /// an injected one may, closes the first server's when a second opens.
     private var keepsSessionPerServer: Bool { searchService is any HostSessionClosing }
+    /// Which connection the screen is using. Work prepared ahead for another one stops here.
     func noteForegroundConnection(_ id: UUID) {
         hostOrder.removeAll { $0 == id }; hostOrder.append(id)
         guard foregroundConnectionID != id else { return }
