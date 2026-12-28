@@ -2,7 +2,7 @@
 import XCTest
 import SwiftUI
 import UIKit
-import RemoteFilesCore
+@testable import RemoteFilesCore
 @testable import RemoteFilesUI
 @testable import Textual
 
@@ -759,7 +759,7 @@ private extension UIAccessibilityCustomRotor {
         let proseHTML = proseFormatter.html()
 
         // 2. Compare against SwiftUI fallback StructuredText (no proseStyle) for exact copy parity.
-        let prepared = try DocumentPolicy.prepareMarkdown(richMarkdown, preserveImages: true, preserveDocumentLinks: true)
+        let prepared = try DocumentPolicy.prepareMarkdown(richMarkdown).document
         let fallbackWindow = try TestWindow.show(ScrollView {
             StructuredText(prepared)
                 .padding(20)
@@ -881,7 +881,7 @@ private extension UIAccessibilityCustomRotor {
 
         // 2. Pure RTL (`אבג`), mixed bidi (`abc אבג def`), Indic (`किं`), decomposed (`e\u{0301}`),
         //    and ZWJ emoji (`👨‍👩‍👧‍👦`) keep logical order, exact copy, and full-width RTL highlights.
-        let rtlDoc = try DocumentPolicy.prepareMarkdown("אבג", preserveImages: false, preserveDocumentLinks: false)
+        let rtlDoc = try DocumentPolicy.prepareMarkdown("אבג").document
         let rtlLayout = ProseLayoutEngine.layout(rtlDoc, width: 320, style: style, traits: traits)
         let rtlCollection = ProseLayoutCollection(proseLayout: rtlLayout)
         let rtlModel = TextSelectionModel(layoutCollection: rtlCollection)
@@ -894,7 +894,7 @@ private extension UIAccessibilityCustomRotor {
             XCTFail("Expected valid RTL interior positions")
         }
 
-        var mixedDoc = try DocumentPolicy.prepareMarkdown("abc אבג def", preserveImages: false, preserveDocumentLinks: false)
+        var mixedDoc = try DocumentPolicy.prepareMarkdown("abc אבג def").document
         if let rtlRange = mixedDoc.range(of: "אבג") {
             mixedDoc[rtlRange].backgroundColor = .yellow
             mixedDoc[rtlRange][TextualNavigationTarget.self] = UUID()
@@ -903,7 +903,7 @@ private extension UIAccessibilityCustomRotor {
         let rtlHighlight = try XCTUnwrap(mixedLayout.blocks.first?.highlightRects.first)
         XCTAssertGreaterThan(rtlHighlight.rect.width, 12, "Find highlight for RTL word inside LTR text must span the full RTL run, not 1pt")
 
-        let indicDoc = try DocumentPolicy.prepareMarkdown("किं fi 👨‍👩‍👧‍👦", preserveImages: false, preserveDocumentLinks: false)
+        let indicDoc = try DocumentPolicy.prepareMarkdown("किं fi 👨‍👩‍👧‍👦").document
         let indicLayout = ProseLayoutEngine.layout(indicDoc, width: 320, style: style, traits: traits)
         let indicCollection = ProseLayoutCollection(proseLayout: indicLayout)
         let indicSlices = indicCollection.layouts[0].lines.flatMap(\.runs).flatMap(\.slices)
@@ -916,15 +916,15 @@ private extension UIAccessibilityCustomRotor {
         XCTAssertEqual(expectedLower, indicCollection.layouts[0].attributedString.length)
 
         // Cross-run grapheme cluster: bold `e` + plain combining acute stays ONE atomic slice (0..<2).
-        let splitAccent = try DocumentPolicy.prepareMarkdown("**e**\u{0301}", preserveImages: false, preserveDocumentLinks: false)
+        let splitAccent = try DocumentPolicy.prepareMarkdown("**e**\u{0301}").document
         let splitAccentLayout = ProseLayoutEngine.layout(splitAccent, width: 320, style: style, traits: traits)
         let splitAccentSlices = ProseLayoutCollection(proseLayout: splitAccentLayout).layouts[0].lines.flatMap(\.runs).flatMap(\.slices)
         XCTAssertEqual(splitAccentSlices.count, 1, "A composed grapheme spanning two styled CTRuns must not split into two slices")
         XCTAssertEqual(splitAccentSlices.first?.characterRange, 0..<2)
 
         // 3. Cache key distinguishes canonically equal composed `é` vs decomposed `e\u{0301}`.
-        let composed = try DocumentPolicy.prepareMarkdown("\u{00E9}", preserveImages: false, preserveDocumentLinks: false)
-        let decomposed = try DocumentPolicy.prepareMarkdown("e\u{0301}", preserveImages: false, preserveDocumentLinks: false)
+        let composed = try DocumentPolicy.prepareMarkdown("\u{00E9}").document
+        let decomposed = try DocumentPolicy.prepareMarkdown("e\u{0301}").document
         let composedLayout = ProseLayoutCache.shared.layout(for: composed, width: 320, style: style, traits: traits)
         let decomposedLayout = ProseLayoutCache.shared.layout(for: decomposed, width: 320, style: style, traits: traits)
         XCTAssertFalse(composedLayout === decomposedLayout)
@@ -949,7 +949,7 @@ private extension UIAccessibilityCustomRotor {
 
         Closing paragraph after the quotation.
         """
-        let preparedParity = try DocumentPolicy.prepareMarkdown(parityMarkdown, preserveImages: true, preserveDocumentLinks: true)
+        let preparedParity = try DocumentPolicy.prepareMarkdown(parityMarkdown).document
         let nativeWindow = try TestWindow.show(ScrollView {
             StructuredText(preparedParity)
                 .textual.structuredTextStyle(.reader)
@@ -1004,10 +1004,8 @@ private extension UIAccessibilityCustomRotor {
 
         // 5. VoiceOver merged styled link, link-only activation, live openURL, and selection toggle.
         let linkOnlyDoc = try DocumentPolicy.prepareMarkdown(
-            "[**Bold** Link](https://example.com/boldlink)\n\nInline [**Merged** *Link*](https://example.com/merged) text.",
-            preserveImages: false,
-            preserveDocumentLinks: true
-        )
+            "[**Bold** Link](https://example.com/boldlink)\n\nInline [**Merged** *Link*](https://example.com/merged) text."
+        ).document
         let linkLayout = ProseLayoutEngine.layout(linkOnlyDoc, width: 320, style: style, traits: traits)
         let pieceView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: linkLayout.size.height))
         var openedURLs: [URL] = []
@@ -1036,10 +1034,8 @@ private extension UIAccessibilityCustomRotor {
 
         // 5b. Links rotor with two links on one line must advance cleanly across a layout/cache refresh.
         let sameLineLinksDoc = try DocumentPolicy.prepareMarkdown(
-            "Visit [First](https://example.com/1) and [Second](https://example.com/2) today.",
-            preserveImages: false,
-            preserveDocumentLinks: true
-        )
+            "Visit [First](https://example.com/1) and [Second](https://example.com/2) today."
+        ).document
         let sameLineLayout1 = ProseLayoutEngine.layout(sameLineLinksDoc, width: 320, style: style, traits: traits)
         let sameLineView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: sameLineLayout1.size.height))
         sameLineView.show(sameLineLayout1, traits: traits)
@@ -1068,10 +1064,8 @@ private extension UIAccessibilityCustomRotor {
 
         // 5c. Two ordered lists restarting at "1." in one piece must keep distinct marker keys across a refresh.
         let twoListsDoc = try DocumentPolicy.prepareMarkdown(
-            "1. First list item with [Early](https://example.com/early)\n\nInterlude paragraph.\n\n1. Second list item with [Late](https://example.com/late)",
-            preserveImages: false,
-            preserveDocumentLinks: true
-        )
+            "1. First list item with [Early](https://example.com/early)\n\nInterlude paragraph.\n\n1. Second list item with [Late](https://example.com/late)"
+        ).document
         let twoListsLayout1 = ProseLayoutEngine.layout(twoListsDoc, width: 320, style: style, traits: traits)
         let twoListsView = ProsePieceView(frame: CGRect(x: 0, y: 0, width: 320, height: twoListsLayout1.size.height))
         twoListsView.show(twoListsLayout1, traits: traits)
@@ -1184,12 +1178,10 @@ private extension UIAccessibilityCustomRotor {
 
         // 7. Strikethrough rendering: CTLineDraw ignores NSStrikethroughStyle, so ProsePieceView.draw
         // must paint visible strikethrough ink across single-line, wrapped, and link-colored runs.
-        let plainGapDoc = try DocumentPolicy.prepareMarkdown("a\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}b", preserveImages: false, preserveDocumentLinks: true)
+        let plainGapDoc = try DocumentPolicy.prepareMarkdown("a\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}b").document
         let strikeGapDoc = try DocumentPolicy.prepareMarkdown(
-            "~~a\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}b~~ and ~~wrapped deleted words that span onto a second line with a [deleted link](https://example.com/del)~~",
-            preserveImages: false,
-            preserveDocumentLinks: true
-        )
+            "~~a\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}b~~ and ~~wrapped deleted words that span onto a second line with a [deleted link](https://example.com/del)~~"
+        ).document
         let plainGapLayout = ProseLayoutEngine.layout(plainGapDoc, width: 220, style: style, traits: traits)
         let strikeGapLayout = ProseLayoutEngine.layout(strikeGapDoc, width: 220, style: style, traits: traits)
         XCTAssertTrue(plainGapLayout.blocks[0].strikeSegments.isEmpty)

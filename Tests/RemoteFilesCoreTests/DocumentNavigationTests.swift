@@ -58,16 +58,13 @@ final class DocumentNavigationTests: XCTestCase {
 
     func testRemotePreparationRetainsRelativeActionsWithoutEnablingUnsafeSchemesOrImages() throws {
         let input = "[Sibling](notes.md) [Parent](../README.md) [Heading](notes.md#details) [Query](notes.md?download=1) [External](https://example.com) [File](file:///etc/passwd) [Root](/etc/passwd) ![Diagram](../image.png)"
-        let prepared = try DocumentPolicy.prepareMarkdown(input, preserveDocumentLinks: true)
-        XCTAssertFalse(prepared.runs.contains { $0.imageURL != nil })
-        let links = prepared.runs.compactMap(\.link).map(\.absoluteString)
-        XCTAssertEqual(links, ["notes.md", "../README.md", "notes.md#details", "notes.md?download=1", "https://example.com"])
-        let remoteParts = try DocumentTextIndex(text: input, markdown: true).parts
-        let retained = remoteParts.flatMap { part -> [String] in
-            if case .text(let text) = part.content { return text.runs.compactMap(\.link).map(\.absoluteString) }
-            return []
+        let texts = try DocumentTextIndex(text: input, markdown: true).parts.compactMap { part -> AttributedString? in
+            if case .text(let text) = part.content { return text }
+            return nil
         }
-        XCTAssertEqual(retained, links)
+        XCTAssertFalse(texts.contains { $0.runs.contains { $0.imageURL != nil } })
+        XCTAssertEqual(texts.flatMap { $0.runs.compactMap(\.link) }.map(\.absoluteString),
+                       ["notes.md", "../README.md", "notes.md#details", "notes.md?download=1", "https://example.com"])
         XCTAssertTrue(DocumentPolicy.isRelativeDocumentLink(URL(string: "#details")!))
         XCTAssertFalse(DocumentPolicy.isRelativeDocumentLink(URL(string: "notes.md", relativeTo: URL(string: "https://example.com")!)!))
     }
