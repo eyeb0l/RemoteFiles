@@ -22,6 +22,20 @@ patch SHA-256, and Git status, then builds that snapshot. A snapshot taken while
 another agent changes files fails rather than mixing source versions. Dirty
 results describe a working-tree snapshot and must not be attributed to HEAD.
 
+When investigating a running local build, use a fresh log for each invocation.
+If you need to act at a particular milestone, you can wait for literal text
+without repeatedly searching the entire file:
+
+```sh
+python3 -B scripts/wait_for_log.py /private/tmp/remotefiles-acceptance-NEW_RUN/simulator-core-build.log '** TEST BUILD' --timeout 300
+```
+
+This reads existing and appended bytes, checking every 100 ms. Exit 0 means
+the marker appeared (including a failed build in this example), 1 means the
+deadline expired, and 2 means an input or I/O error. Check the runner’s exit
+status and report for the actual outcome. Use normal process completion when
+you only need the final result.
+
 Retain the output directory: `SUMMARY.md` is the readable report; `summary.json`
 contains commands, exit codes, timing, suite counts, test identifiers, source
 identity. Compiler/test logs, source/lockfile copies, simulator
