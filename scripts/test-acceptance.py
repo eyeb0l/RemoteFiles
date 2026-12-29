@@ -147,10 +147,55 @@ def host_responds(interval=15, read=read_ps, sleep=time.sleep):
 
 def require_host():
     if not host_responds():
-        # .github/workflows/rerun-lost-macs.yml runs a job again when it finds this title.
-        print("::error title=Runner stopped answering::No test was started, so this says nothing about the code.", flush=True)
+        report_stopped_host()
         raise RuntimeError("The runner stopped answering after the simulator booted. No test was started, "
                            "so this says nothing about the code. Run the job again.")
+
+
+def report_stopped_host():
+    # .github/workflows/rerun-lost-macs.yml runs a job again when it finds this title.
+    print("::error title=Runner stopped answering::No test was started, so this says nothing about the code.", flush=True)
+
+
+def pending_test_manager(log, interrupted=False):
+    """Identify Xcode's first, still pending testmanagerd socket lookup, before launching the test host.
+
+    This is an optimisation for a known Xcode 27 diagnostic layout. Missing, ambiguous or changed
+    evidence must leave the normal deadline and failure handling in charge.
+    """
+    bundle = log.with_suffix(".xcresult")
+    try:
+        if (bundle / "Info.plist").exists():
+            return None
+        session, = bundle.glob("Staging/*/Diagnostics/*/*/Session-*.log")
+        if session.with_name("StandardOutputAndStandardError.txt").stat().st_size:
+            return None
+        # Read only small startup logs, and never mistake a truncated prefix for the end.
+        with session.open("rb") as handle, log.open("rb") as console:
+            data, output = handle.read(65536), console.read(65536)
+        if len(data) == 65536 or len(output) == 65536:
+            return None
+        if (data.count(b"Setting up test runner session\n") != 1 or data.count(b"TESTMANAGERD_SIM_SOCK") != 1
+                or not data.endswith(b"Calling -[SimDevice getenv:error:] for TESTMANAGERD_SIM_SOCK\n")
+                or any(marker in data for marker in (b"Launch session started", b"Test Suite '", b"Test Case '", b": error:"))):
+            return None
+        # Nothing from a test, even a partial line, may appear after the invocation and bundle path.
+        header = re.match(rb"Command line invocation:\n    [^\n]+\n\nWriting result bundle at path:\n\t[^\n]+\.xcresult\n\n", output)
+        if not header:
+            return None
+        tail = output[header.end():]
+        # Only known teardown from xcodebuild, time and the interrupted OpenSSH fixture is benign.
+        if tail and not interrupted:
+            return None
+        for line in tail.splitlines(keepends=True):
+            if line in (b"** BUILD INTERRUPTED **\n", b"Terminated: 15\n", b"time: command terminated abnormally\n"):
+                continue
+            if not re.fullmatch(rb"(?:tail|scripts/test-openssh.sh: line \d+): /private/tmp/remotefiles-openssh\.\w+/"
+                                rb"sshd\.(?:log|stop): No such file or directory\n", line):
+                return None
+        return session, data, header[0]
+    except (OSError, ValueError):
+        return None
 
 
 def parse_shard(text):
@@ -403,6 +448,9 @@ class LoadSampler:
         self.samples, self.loads = [], []
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
+        self.startup_log = None
+        self.stalled = self.last_wait = None
+        self.misses = 0
 
     def sample(self, handle):
         load = list(os.getloadavg())
@@ -415,6 +463,29 @@ class LoadSampler:
         busiest = ", ".join("%s %.0f%%" % (name, percent) for percent, name in rows[:8])
         handle.write(datetime.now(timezone.utc).strftime("%H:%M:%S") + " load %.1f %.1f %.1f | " % tuple(load) + busiest + "\n")
         handle.flush()
+        if self.startup_log:
+            waiting = None if rows else pending_test_manager(self.startup_log)
+            if not waiting or waiting != self.last_wait:
+                self.misses = 0
+            if waiting:
+                self.misses += 1
+            self.last_wait = waiting
+            self.stalled = waiting if self.misses >= 3 else None
+
+    def wait_for_exit(self, process, timeout):
+        """Return an unchanged setup snapshot only if this live process should be interrupted early."""
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                process.wait(timeout=max(0, min(self.interval, end - time.monotonic())))
+                return None
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= end:
+                    raise
+                stalled = self.stalled
+                if (stalled and pending_test_manager(self.startup_log) == stalled
+                        and self.stalled == stalled and time.monotonic() < end and process.poll() is None):
+                    return stalled
 
     def _run(self):
         with self.path.open("w") as handle:
@@ -447,6 +518,7 @@ class Run:
         self.lanes = []
         self.complete = False
         self.measure_resources = False
+        self.stalled_setup = None
         self.env = dict(os.environ)
         # A caller's opt-in real-server environment must never expand this runner's scope.
         for key in list(self.env):
@@ -478,18 +550,30 @@ class Run:
         # Lanes wrapped by scripts/test-openssh.sh retain the fixture's complete server log.
         env = dict(self.env, REMOTEFILES_SSHD_LOG=str(self.output / (name + "-sshd.log")))
         sampler = LoadSampler(self.output / (name + "-load.log")) if self.measure_resources and sys.platform == "darwin" else None
+        if sampler and self.finish_by is not None and name in SIMULATOR_LANES and "-xctestrun" in invocation:
+            sampler.startup_log = path
+        stalled = None
+        interrupted = set()
         with path.open("w") as handle, (sampler or contextlib.nullcontext()):
             process = subprocess.Popen(invocation, cwd=cwd or self.root,
                                        env=env, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                exit_code = process.wait(timeout=deadline)
+                if sampler and sampler.startup_log:
+                    stalled = sampler.wait_for_exit(process, deadline)
+                    if stalled:
+                        errors.append("Three process listings failed while Xcode was waiting for the test manager")
+                else:
+                    process.wait(timeout=deadline)
             except subprocess.TimeoutExpired:
                 errors.append(exceeded + "; its process group was interrupted")
+            if errors:
                 # Only this stage's process group is affected. Give the fixture's
                 # EXIT/INT trap time to retire sshd and its generated keys/files.
                 for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
                     try:
                         os.killpg(process.pid, sig)
+                        if stalled:
+                            interrupted.update((-sig, 128 + sig))
                     except (ProcessLookupError, PermissionError):  # macOS refuses a group that has just exited.
                         break
                     try:
@@ -497,7 +581,10 @@ class Run:
                         break
                     except subprocess.TimeoutExpired:
                         continue
-                exit_code = process.wait()
+                process.wait()
+            exit_code = process.returncode
+        if stalled and exit_code in interrupted:
+            self.stalled_setup = (path, stalled)
         lane = {"name": name, "command": list(map(str, command)), "exit_code": exit_code,
                 "seconds": round(time.monotonic() - started, 3), "deadline_seconds": deadline, "log": str(path),
                 "status": "passed" if exit_code == 0 and not errors else "failed", "errors": errors}
@@ -513,6 +600,19 @@ class Run:
                   "; busiest: " + ", ".join("%s %s%%" % (n, p) for n, p in load["busiest_processes"][:8]), flush=True)
         self.save()
         return lane
+
+    def report_setup_stall(self):
+        # A launch or failure could have raced our interrupt. Only invite a retry after checking
+        # results and source integrity, with the original, still unlaunched session intact.
+        if not self.stalled_setup or len(self.lanes) != 1 or self.lanes[0].get("tests") != {}:
+            return
+        log, stalled = self.stalled_setup
+        summary = self.output / (self.lanes[0]["name"] + "-xcresult-summary.json")
+        try:
+            if summary.stat().st_size == 0 and pending_test_manager(log, interrupted=True) == stalled:
+                report_stopped_host()
+        except OSError:
+            pass  # Unknown evidence leaves this failure for a person.
 
     def tests(self, lane, expected, allowed_skips=None, xcresult=None):
         if allowed_skips is None:
@@ -761,6 +861,7 @@ def main():
         run.complete = True
         run.save()
         print("Evidence: " + str(output / "SUMMARY.md"), flush=True)
+        run.report_setup_stall()
         return 0 if all(lane["status"] == "passed" for lane in run.lanes) else 1
     except Exception as error:
         (output / "BLOCKER.txt").write_text(str(error) + "\n")

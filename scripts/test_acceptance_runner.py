@@ -253,6 +253,148 @@ class SimulatorSettleTests(unittest.TestCase):
                 self.assertEqual(sleeps, [15] * waits)
 
 
+class XCTestSetupTests(unittest.TestCase):
+    HEADER = ("Command line invocation:\n    xcodebuild -xctestrun test.xctestrun test-without-building\n\n"
+              "Writing result bundle at path:\n\t/private/tmp/simulator-ui.xcresult\n\n")
+    LOOKUP = ("19:20:06.600 xcodebuild[2529:12420] Setting up test runner session\n"
+              "19:20:06.869 xcodebuild[2529:15717] Calling -[SimDevice getenv:error:] for TESTMANAGERD_SIM_SOCK\n")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.log = self.root / "simulator-ui.log"
+        self.log.write_text(self.HEADER)
+        self.bundle = self.log.with_suffix(".xcresult")
+        self.session = self.bundle / "Staging/1_Test/Diagnostics/UITests/Runner/Session-Runner.log"
+        self.session.parent.mkdir(parents=True)
+        self.session.write_text(self.LOOKUP)
+        self.output = self.session.with_name("StandardOutputAndStandardError.txt")
+        self.output.touch()
+        self.sampler = acceptance.LoadSampler(self.root / "load.log", read_ps=lambda: "")
+        self.sampler.startup_log = self.log
+
+    def sample(self, count=1):
+        for _ in range(count):
+            self.sampler.sample(io.StringIO())
+        return self.sampler.stalled
+
+    def test_only_three_consecutive_misses_at_the_same_lookup_stop_setup(self):
+        self.assertIsNone(self.sample(2))
+        with patch.object(self.sampler, "read_ps", return_value="5.0 launchd\n"):
+            self.assertIsNone(self.sample())
+        self.assertIsNone(self.sample(2))
+        self.session.write_text(self.LOOKUP.replace("2529", "2530"))
+        self.assertIsNone(self.sample(2))
+        with patch.object(self.sampler, "read_ps", side_effect=subprocess.TimeoutExpired("ps", 10)):
+            self.assertIsNotNone(self.sample())
+        with patch.object(self.sampler, "read_ps", return_value="5.0 launchd\n"):
+            self.assertIsNone(self.sample())
+
+    def test_no_interrupt_without_positive_prelaunch_evidence(self):
+        for extra in ("Test Case '-[Example testSlow]' started.", "file: error: assertion", "Running tests...", "partial"):
+            with self.subTest(extra=extra):
+                self.log.write_text(self.HEADER + extra)
+                self.assertIsNone(self.sample(4))
+        self.log.write_text(self.HEADER)
+        for session in ("", self.LOOKUP + "Connected socket", self.LOOKUP * 2, "Launch session started.\n" + self.LOOKUP,
+                        "x" * 65536 + self.LOOKUP, self.LOOKUP.rstrip()):
+            self.session.write_text(session)
+            self.assertIsNone(self.sample(4))
+        self.session.write_text(self.LOOKUP)
+        self.output.write_text("test host output")
+        self.assertIsNone(self.sample(4))
+        self.output.write_text("")
+        extra = self.session.with_name("Session-Other.log")
+        extra.touch()
+        self.assertIsNone(self.sample(4))
+        extra.unlink()
+        (self.bundle / "Info.plist").touch()
+        self.assertIsNone(self.sample(4))
+        (self.bundle / "Info.plist").unlink()
+        self.output.unlink()
+        self.assertIsNone(self.sample(4))
+
+    def test_process_exit_and_new_output_win_over_a_stale_sample(self):
+        self.assertIsNotNone(self.sample(3))
+        for change in ("exit", "replacement session", "test started", "host recovered"):
+            with self.subTest(change=change), patch.object(subprocess, "Popen") as popen:
+                process = popen.return_value
+                process.wait.side_effect = [subprocess.TimeoutExpired("xcodebuild", 15), 0]
+                process.poll.return_value = 0 if change == "exit" else None
+                self.log.write_text(self.HEADER)
+                self.session.write_text(self.LOOKUP)
+                if change == "replacement session":
+                    self.session.write_text(self.LOOKUP.replace("2529", "2531"))
+                if change == "test started":
+                    self.log.write_text(self.HEADER + "Test Suite 'All tests' started")
+                if change == "host recovered":
+                    with patch.object(self.sampler, "read_ps", return_value="5.0 launchd\n"):
+                        self.sample()
+                self.assertIsNone(self.sampler.wait_for_exit(process, 60))
+
+    def test_short_waits_do_not_extend_the_command_deadline(self):
+        with patch.object(subprocess, "Popen") as popen, \
+             patch.object(acceptance.time, "monotonic", side_effect=[0, 0, 15, 15, 22]):
+            process = popen.return_value
+            process.wait.side_effect = subprocess.TimeoutExpired("xcodebuild", 15)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.sampler.wait_for_exit(process, 22)
+            self.assertEqual([call.kwargs["timeout"] for call in process.wait.call_args_list], [15, 7])
+
+    def test_interrupt_fails_the_lane_and_only_unchanged_setup_can_request_a_retry(self):
+        run = acceptance.Run(self.root, self.root, {"commit": "fixture", "mode": "test", "source_tree_sha256": "fixture"})
+        run.measure_resources = True
+        run.finish_by = time.time() + 3600
+        self.sampler.startup_log = None  # Run.command must enable monitoring itself.
+
+        def start(*args, **kwargs):
+            self.log.write_text(self.HEADER)
+            self.assertIsNotNone(self.sample(3))
+            return process
+
+        with patch.object(acceptance.sys, "platform", "darwin"), patch.object(acceptance, "LoadSampler", return_value=self.sampler), \
+             patch.object(self.sampler.thread, "start"), patch.object(self.sampler.thread, "join"), \
+             patch.object(acceptance.subprocess, "Popen") as popen, patch.object(acceptance.os, "killpg") as kill, \
+             contextlib.redirect_stdout(io.StringIO()) as console:
+            process = popen.return_value
+            process.wait.side_effect = [subprocess.TimeoutExpired("xcodebuild", 15), -signal.SIGINT, -signal.SIGINT]
+            process.poll.return_value = None
+            process.returncode = -signal.SIGINT
+            popen.side_effect = start
+            lane = run.command("simulator-ui", ["xcodebuild", "-xctestrun", "test.xctestrun", "test-without-building"])
+            kill.assert_called_once_with(process.pid, signal.SIGINT)
+            self.assertEqual(lane["status"], "failed")
+            self.assertIn("test manager", lane["errors"][0])
+            self.log.write_text(self.HEADER + "** BUILD INTERRUPTED **\nTerminated: 15\n"
+                                "tail: /private/tmp/remotefiles-openssh.1sDUTh/sshd.log: No such file or directory\n"
+                                "time: command terminated abnormally\n")
+            with patch.object(acceptance.subprocess, "run", side_effect=subprocess.TimeoutExpired("xcresulttool", 180)):
+                run.tests(lane, {"Example/testOne"}, xcresult=self.bundle)
+            self.assertEqual(lane["tests"], {})
+            self.assertIn("Missing results", lane["errors"][1])
+            self.assertNotIn("::error title=", console.getvalue())
+            run.report_setup_stall()
+            self.assertIn("::error title=Runner stopped answering::", console.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as console:
+            lane["tests"] = {"Example/testOne": "failed"}
+            run.report_setup_stall()
+            lane["tests"] = {}
+            self.session.write_text(self.LOOKUP.replace("2529", "2531"))
+            run.report_setup_stall()
+            self.session.write_text(self.LOOKUP)
+            summary = self.root / "simulator-ui-xcresult-summary.json"
+            summary.write_text("partial")
+            run.report_setup_stall()
+            summary.write_text("")
+            self.output.write_text("a test started during shutdown")
+            run.report_setup_stall()
+            self.output.write_text("")
+            self.log.write_text(self.HEADER + "** BUILD INTERRUPTED **\nfile: error: assertion\n")
+            run.report_setup_stall()
+            self.assertEqual(console.getvalue(), "")
+
+
 class LogResultTests(unittest.TestCase):
     def test_xcresult_timeout_is_reported_when_the_log_has_no_completed_result(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -147,6 +147,13 @@ about the code. When a CI run fails, `.github/workflows/rerun-lost-macs.yml` rea
 the failed ones again if all of them ended that way. It recognises GitHub's own "lost communication with the
 server" annotation, if nothing else in the job is recorded as failed, and the "Runner stopped answering" one that `scripts/test-acceptance.py` leaves.
 
+The Mac can also [stop answering during XCTest setup](CI_HISTORY.md#29-december-2026-xctest-stuck-before-launch).
+In a simulator test job, three consecutive empty process samples must all show the same Xcode session
+still waiting for its first test-manager socket, with no test output. The runner checks again before
+interrupting that command. It keeps the failed lane and its evidence. Only a signal exit with the same
+setup evidence, no results and a verified source tree can request a retry. An unfamiliar Xcode log
+format leaves the normal command deadline in force.
+
 It leaves a run alone if any job failed for another reason, after its third attempt, if it came from a fork, or if a
 newer run exists that the re-run would cancel. So a test that ran and failed is never given a second chance, and a person still sees it.
 

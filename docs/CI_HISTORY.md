@@ -14,6 +14,7 @@ say: those causes were never shown directly.
 
 | What the log or recording shows | Look at |
 |---|---|
+| Three process listings failed while Xcode was waiting for the test manager | [29 December](#29-december-2026-xctest-stuck-before-launch) |
 | "The runner stopped answering after the simulator booted", or a job with no log | [26 December](#26-december-2026-some-runners-stop-answering-once-the-simulator-boots) |
 | No **Gate unchanged** check on a pull request | [Gate guard](#18-december-2026-gate-guard-had-not-run-since-2-december) |
 | `simctl bootstatus` times out, or tests fail soon after boot at a load of 400 or more | [Runner load](#runner-load-and-post-boot-settling) |
@@ -39,6 +40,22 @@ say: those causes were never shown directly.
 To reproduce a starved runner, pause a process of a dedicated simulator with `SIGSTOP` for part of every 200 ms: the
 app for lost taps, `vot` for lost speech, `com.apple.WebKit.WebContent` for slow pages. Loading the Mac itself
 reproduced almost none of these.
+
+## 29 December 2026: XCTest stuck before launch
+
+[UI shard 1 of run 52584672082](https://github.com/eyeb0l/RemoteFiles/actions/runs/52584672082/job/162713051652)
+passed the post-boot check at a load of 95.7 against a limit of 120. Five process listings succeeded,
+then 24 returned no rows. The session log stopped at the first `TESTMANAGERD_SIM_SOCK` lookup at
+19:20:06 UTC. Test output was empty. The 40-minute command reported failure at 19:55:24 and the job
+finished at 20:18:36. GitHub stayed connected, so the [automatic retry](https://github.com/eyeb0l/RemoteFiles/actions/runs/52605492886/job/162782018813)
+left the run alone.
+
+In the [saved evidence](https://github.com/eyeb0l/RemoteFiles/actions/runs/52584672082/artifacts/18181135428),
+the third consecutive miss came at 19:27:13, about 28 minutes before the command reported failure.
+That is a replay estimate. Scheduling, interruption and evidence upload still take time. Of 740 samples
+from 11 successful simulator jobs, two were empty, both on the same job. The [runner](CI.md#lost-macs)
+therefore needs three misses at the same pre-launch step. A successful listing or a change of session
+resets the count. The cause of the Mac's loss of responsiveness remains unknown.
 
 ## 29 December 2026: idle waits, one animation started twice
 
