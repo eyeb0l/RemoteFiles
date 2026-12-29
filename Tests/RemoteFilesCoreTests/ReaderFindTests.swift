@@ -109,6 +109,60 @@ private struct FindFixture: View {
         }
     }
 
+    func testFindSearchesTheSourceOfHTMLAndSVGOnly() {
+        for kind in [DocumentKind.html, .svg, .markdown, .plainText] {
+            let navigation = ReaderNavigationState()
+            var source = false
+            navigation.startFind(kind: kind, source: &source)
+            XCTAssertTrue(navigation.isFinding)
+            XCTAssertEqual(source, kind == .html || kind == .svg)
+        }
+    }
+
+    func testCommandsFollowFindAndHeadingsAndReadTheModeWhenTheyRun() async {
+        let navigation = ReaderNavigationState()
+        var source = false, headingsShown = 0
+        func commands() -> ReaderCommandActions {
+            var actions = ReaderCommandActions(context: "test")
+            navigation.configure(&actions, inSource: source) { headingsShown += 1 }
+            return actions
+        }
+        XCTAssertEqual(commands(), .init(context: "test"), "An empty document has nothing to offer")
+        await navigation.prepare(text: "# Needle\n\nneedle", markdown: true, mappingSource: true)
+        commands().headings?()
+        XCTAssertEqual(headingsShown, 1)
+        navigation.startFind()
+        navigation.query = "needle"
+        XCTAssertNotNil(commands().closeFind)
+        XCTAssertNil(commands().findNext, "There is nothing to move to before a match")
+        await navigation.search(inSource: false)
+        XCTAssertEqual(navigation.matches.count, 2)
+        let older = commands()
+        source = true
+        older.findNext?()
+        XCTAssertEqual(navigation.selected, 1)
+        XCTAssertEqual(navigation.reveal?.inSource, true)
+        older.findPrevious?()
+        XCTAssertEqual(navigation.selected, 0)
+        older.closeFind?()
+        XCTAssertFalse(navigation.isFinding)
+        XCTAssertNil(commands().closeFind)
+    }
+
+    func testAHeadingLinkShowsItsHeadingOrSaysWhyNot() async throws {
+        let navigation = ReaderNavigationState()
+        await navigation.prepare(text: "# First\n\n# Second", markdown: true)
+        XCTAssertNil(navigation.show(fragment: "second"))
+        XCTAssertEqual(navigation.reveal?.target, navigation.headings.last?.target)
+        let missing = try XCTUnwrap(navigation.show(fragment: "third"))
+        XCTAssertTrue(missing.contains("“third” could not be found"), missing)
+        await navigation.prepare(text: "No headings", markdown: true)
+        XCTAssertNil(navigation.show(fragment: ""), "A bare # goes to the top, with or without headings")
+        XCTAssertEqual(navigation.reveal?.target.range.location, 0)
+        let empty = try XCTUnwrap(ReaderNavigationState().show(fragment: ""))
+        XCTAssertTrue(empty.contains("has no headings"), empty)
+    }
+
     func testSwitchingModesDoesNotSelectAnUnrelatedRenderedOccurrence() async throws {
         let navigation = ReaderNavigationState()
         let target = try Passage.first("needle", in: "[label](needle.md)")

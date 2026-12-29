@@ -84,14 +84,37 @@ struct ReaderTextReveal: Equatable {
         selected = (selected + delta + matches.count) % matches.count
         reveal = .init(target: matches[selected], inSource: inSource)
     }
+    struct FindWork: Equatable {
+        let query: String
+        let revision: UUID
+        let inSource: Bool
+        let active: Bool
+    }
+    /// The identity of the task that runs `search`: it starts again when any of these changes.
+    func findWork(inSource: Bool) -> FindWork { .init(query: query, revision: revision, inSource: inSource, active: isFinding) }
+
+    var headings: [DocumentHeading] { index?.headings ?? [] }
+    /// Shows the heading a link names, or returns why it can't.
+    func show(fragment: String) -> String? {
+        guard let heading = index?.heading(fragment: fragment) else {
+            return fragment.isEmpty ? "This document has no headings. Use Find in Document to locate text."
+                : "The heading “\(fragment)” could not be found. Use Headings or Find in Document."
+        }
+        show(heading)
+        return nil
+    }
     func show(_ heading: DocumentHeading) {
         isFinding = false; query = ""; matches = []
         reveal = .init(target: heading.target, inSource: false)
     }
     func readingModeChanged(source: Bool, kind: DocumentKind) {
-        if !source, isFinding, kind == .html || kind == .svg { closeFind() }
+        if !source, isFinding, kind.findsInSource { closeFind() }
     }
     func startFind() { isFinding = true; findFocusRequest += 1 }
+    func startFind(kind: DocumentKind, source: inout Bool) {
+        if kind.findsInSource { source = true }
+        startFind()
+    }
     func restoreFindKeyboard() { if isFinding { findKeyboardRestoreRequest += 1 } }
     func closeFind() { isFinding = false; query = ""; reveal = nil; matches = [] }
     func didReveal(_ id: UUID) { if reveal?.id == id { completedReveal = id } }
@@ -114,6 +137,37 @@ struct ReaderTextReveal: Equatable {
 }
 
 #if os(iOS)
+extension DocumentKind {
+    var findTitle: String { findsInSource ? "Find in Source" : "Find in Document" }
+}
+
+extension ReaderNavigationState {
+    /// Find's movement and closing, and Headings, for the menu bar and a hardware keyboard. `inSource` is
+    /// read when an action runs, because an equal older copy of the actions can be the one that runs.
+    func configure(_ actions: inout ReaderCommandActions, inSource: @escaping @autoclosure () -> Bool, showHeadings: @escaping () -> Void) {
+        if isFinding {
+            actions.closeFind = closeFind
+            if !matches.isEmpty {
+                actions.findNext = { self.move(1, inSource: inSource()) }
+                actions.findPrevious = { self.move(-1, inSource: inSource()) }
+            }
+        }
+        if !headings.isEmpty { actions.headings = showHeadings }
+    }
+}
+
+extension View {
+    /// The reader's Headings sheet. Choosing one shows it in the rendered document.
+    func readerHeadings(isPresented: Binding<Bool>, navigation: ReaderNavigationState, source: Binding<Bool>) -> some View {
+        sheet(isPresented: isPresented, onDismiss: navigation.restoreFindKeyboard) {
+            ReaderHeadingsView(headings: navigation.headings) { heading in
+                source.wrappedValue = false; navigation.show(heading)
+            }
+            .coversKeyboardCommands()
+        }
+    }
+}
+
 struct ReaderFindBar: View {
     @Bindable var navigation: ReaderNavigationState
     let inSource: Bool
