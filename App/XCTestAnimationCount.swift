@@ -15,17 +15,17 @@ enum XCTestAnimationCount {
               let started = class_getInstanceMethod(block, NSSelectorFromString("animationDidStart:")),
               let stopped = class_getInstanceMethod(block, NSSelectorFromString("animationDidStop:finished:")) else { return }
 
-        typealias Started = @convention(c) (NSObject, Selector, CAAnimation?) -> Void
+        typealias Started = @convention(c) (NSObject, Selector, NSObject?) -> Void
         let start = unsafeBitCast(method_getImplementation(started), to: Started.self)
-        let onStart: @convention(block) (NSObject, CAAnimation?) -> Void = { block, animation in
+        let onStart: @convention(block) (NSObject, NSObject?) -> Void = { block, animation in
             start(block, method_getName(started), animation)
             Balance.add(1, to: animation)
         }
         method_setImplementation(started, imp_implementationWithBlock(onStart))
 
-        typealias Stopped = @convention(c) (NSObject, Selector, CAAnimation?, Bool) -> Void
+        typealias Stopped = @convention(c) (NSObject, Selector, NSObject?, Bool) -> Void
         let stop = unsafeBitCast(method_getImplementation(stopped), to: Stopped.self)
-        let onStop: @convention(block) (NSObject, CAAnimation?, Bool) -> Void = { block, animation, finished in
+        let onStop: @convention(block) (NSObject, NSObject?, Bool) -> Void = { block, animation, finished in
             stop(block, method_getName(stopped), animation, finished)
             Balance.add(-1, to: animation)
         }
@@ -40,9 +40,10 @@ enum XCTestAnimationCount {
         private static var key: UInt8 = 0
         private var running = 0
 
-        static func add(_ change: Int, to animation: CAAnimation?) {
-            // XCTest leaves paused animations out of its count.
-            guard let animation, animation.speed != 0 else { return }
+        /// UIKit passes no animation for the springs it runs itself, and `NSNull` as a full-screen video
+        /// closes. XCTest leaves paused animations out of its count.
+        static func add(_ change: Int, to object: NSObject?) {
+            guard let animation = object as? CAAnimation, animation.speed != 0 else { return }
             let balance = objc_getAssociatedObject(animation, &key) as? Balance ?? Balance()
             objc_setAssociatedObject(animation, &key, balance, .OBJC_ASSOCIATION_RETAIN)
             balance.running += change
