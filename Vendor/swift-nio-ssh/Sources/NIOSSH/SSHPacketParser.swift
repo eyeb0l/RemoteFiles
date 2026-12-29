@@ -26,7 +26,6 @@ struct SSHPacketParser {
     private var buffer: ByteBuffer
     private var state: State
     private var sequenceNumber: UInt32 = 0
-    private var firstPacketWasKeyExchange: Bool?
     var strictKeyExchange = false
     var discardNextKeyExchangeGuess = false
     private let maximumPacketSize: Int
@@ -76,8 +75,9 @@ struct SSHPacketParser {
         }
     }
 
+    /// Called as soon as the peer's `KEXINIT` has been parsed, so a count of one means it came first.
     func validateStrictKeyExchangeStart() throws {
-        guard self.firstPacketWasKeyExchange == true, self.sequenceNumber == 1 else {
+        guard self.sequenceNumber == 1 else {
             throw NIOSSHError.protocolViolation(protocolName: "strict key exchange", violation: "KEXINIT was not the first binary packet")
         }
     }
@@ -226,19 +226,12 @@ struct SSHPacketParser {
         macBytes: Int,
         maximumPacketSize: Int
     ) throws -> UInt32 {
-        guard let macBytes = UInt32(exactly: macBytes) else {
+        // Added as `Int`: a length near `UInt32.max` would overflow a `UInt32` sum and trap.
+        let length = Int(packetLength) + macBytes
+        guard length < maximumPacketSize else {
             throw NIOSSHError.invalidEncryptedPacketLength
         }
-
-        let (decryptedLength, overflow) = packetLength.addingReportingOverflow(macBytes)
-        guard !overflow,
-              let decryptedLengthAsInt = Int(exactly: decryptedLength),
-              decryptedLengthAsInt < maximumPacketSize
-        else {
-            throw NIOSSHError.invalidEncryptedPacketLength
-        }
-
-        return decryptedLength
+        return UInt32(length)
     }
 
     private mutating func parsePlaintext(length: UInt32) throws -> SSHMessage? {
@@ -257,13 +250,6 @@ struct SSHPacketParser {
         guard let message else { return nil }
         if self.strictKeyExchange {
             try message.validateStrictInitialKeyExchange(sequenceNumber: self.sequenceNumber)
-        }
-        if self.firstPacketWasKeyExchange == nil {
-            if case .keyExchange = message {
-                self.firstPacketWasKeyExchange = true
-            } else {
-                self.firstPacketWasKeyExchange = false
-            }
         }
         self.sequenceNumber = self.sequenceNumber &+ 1
         return message

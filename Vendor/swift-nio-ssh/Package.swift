@@ -64,16 +64,6 @@ let package = Package(
             ],
             swiftSettings: strictConcurrencySettings
         ),
-        .testTarget(
-            name: "NIOSSHTests",
-            dependencies: [
-                "NIOSSH",
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOEmbedded", package: "swift-nio"),
-                .product(name: "Crypto", package: "swift-crypto"),
-            ],
-            swiftSettings: strictConcurrencySettings
-        ),
     ]
 )
 

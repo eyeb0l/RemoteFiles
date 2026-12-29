@@ -29,7 +29,9 @@ let package = Package(
             .product(name: "SwiftASN1", package: "swift-asn1")
         ], resources: [.process("Resources")]),
         .target(name: "RemoteFilesUI", dependencies: ["RemoteFilesCore", .product(name: "Textual", package: "textual")]),
-        .testTarget(name: "RemoteFilesCoreTests", dependencies: ["RemoteFilesCore", "RemoteFilesUI"])
+        .testTarget(name: "RemoteFilesCoreTests", dependencies: [
+            "RemoteFilesCore", "RemoteFilesUI", .product(name: "NIOEmbedded", package: "swift-nio")
+        ])
     ],
     swiftLanguageModes: [.v5]
 )

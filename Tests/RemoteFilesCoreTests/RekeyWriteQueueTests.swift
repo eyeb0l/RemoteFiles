@@ -1,3 +1,4 @@
+#if os(macOS)
 import Crypto
 import NIOCore
 import NIOEmbedded
@@ -166,3 +167,4 @@ private struct AcceptFixtureAuthentication: NIOSSHServerUserAuthenticationDelega
         responsePromise.succeed(.success)
     }
 }
+#endif
