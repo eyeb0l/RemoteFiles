@@ -5,6 +5,13 @@ import NIOSSH
 
 extension XCUIElement {
     /// Waits briefly for the element to become selected.
+    /// Types, then waits for the text to arrive. On a busy runner it can land seconds after
+    /// `typeText` returns, while a button that needs it is still disabled.
+    func typeAndWait(_ text: String, file: StaticString = #filePath, line: UInt = #line) {
+        typeText(text)
+        let arrived = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", text), object: self)
+        XCTAssertEqual(XCTWaiter.wait(for: [arrived], timeout: 20), .completed, "“\(text)” was typed but never arrived", file: file, line: line)
+    }
     func waitForSelection(timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline { if exists && isSelected { return true }; usleep(200_000) }
@@ -1227,7 +1234,7 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
         let field = alert.textFields.firstMatch
         field.tap()
-        field.typeText("2")
+        field.typeAndWait("2")
         alert.buttons["Go"].tap()
         wait(for: [expectation(for: NSPredicate(format: "label == %@", "Page 2 of 2"), evaluatedWith: indicator)], timeout: 10)
         app.buttons["Find in PDF"].tap()
@@ -1574,7 +1581,7 @@ final class RemoteFilesUITests: XCTestCase {
         generate.tap()
         let name = app.textFields["Identity name"]
         XCTAssertTrue(name.waitForExistence(timeout: 5))
-        name.tap(); name.typeText("UI test key")
+        name.tap(); name.typeAndWait("UI test key")
         try XCTUnwrap(app.buttons.matching(identifier: "Generate Key").allElementsBoundByIndex.first(where: { $0.isHittable })).tap()
 
         let fingerprintPrefix = "SHA-256 fingerprint, SHA256:"
@@ -1957,7 +1964,7 @@ final class FileManagementUITests: XCTestCase {
         copy.tap()
         let prompt = app.alerts["Save a Copy"]
         XCTAssertTrue(prompt.textFields.firstMatch.waitForExistence(timeout: 5))
-        prompt.textFields.firstMatch.typeText("Example copy.swift")
+        prompt.textFields.firstMatch.typeAndWait("Example copy.swift")
         prompt.buttons["Save Copy"].tap()
         XCTAssertTrue(prompt.buttons["OK"].waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(prompt.staticTexts.matching(NSPredicate(format: "label CONTAINS 'still editing the original'")).firstMatch.exists,
@@ -1977,7 +1984,7 @@ final class FileManagementUITests: XCTestCase {
         let save = app.buttons["editor-save"]
         XCTAssertFalse(save.isEnabled, "nothing to save before anything is typed")
         text.tap()
-        text.typeText("// edited in the app ")
+        text.typeAndWait("// edited in the app ")
         XCTAssertTrue(save.isEnabled)
         XCTAssertTrue(app.staticTexts["Edited"].waitForExistence(timeout: 5), app.debugDescription)
 
@@ -2073,7 +2080,7 @@ final class FileManagementUITests: XCTestCase {
         let rename = app.alerts.buttons["Rename"].firstMatch
         XCTAssertFalse(rename.isEnabled, "the name it already has is not a rename")
         // The name without its extension is selected, so typing replaces it and keeps ".swift".
-        field.typeText("Example renamed")
+        field.typeAndWait("Example renamed")
         XCTAssertEqual(field.value as? String, "Example renamed.swift")
         rename.tap()
         XCTAssertTrue(row("Example renamed.swift", in: app).waitForExistence(timeout: 10), app.debugDescription)
@@ -2141,7 +2148,7 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(save.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertFalse(save.isEnabled, "nothing to save before anything is typed")
         text.tap()
-        text.typeText("// full screen ")
+        text.typeAndWait("// full screen ")
         XCTAssertTrue(save.isEnabled)
         attachScreenshot("Full-screen editor")
         save.tap()
@@ -2197,7 +2204,7 @@ final class FileManagementUITests: XCTestCase {
         let save = app.buttons["full-screen-save"]
         XCTAssertTrue(save.waitForExistence(timeout: 5), "the editor opens full screen: " + app.debugDescription)
         text.tap()
-        text.typeText("// keys ")
+        text.typeAndWait("// keys ")
         XCTAssertTrue(save.isEnabled)
         app.typeKey("s", modifierFlags: .command)
         let saved = expectation(for: NSPredicate(format: "exists == true AND enabled == false"), evaluatedWith: save)
@@ -2212,7 +2219,7 @@ final class FileManagementUITests: XCTestCase {
 
         // ⌘S saves in full screen with the keyboard put away, too.
         text.tap()
-        text.typeText("// away ")
+        text.typeAndWait("// away ")
         XCTAssertTrue(save.isEnabled)
         let hide = app.buttons["Hide Keyboard"]
         XCTAssertTrue(hide.waitForExistence(timeout: 5), app.debugDescription); hide.tap()
@@ -2259,7 +2266,7 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(app.otherElements["workspace-reader"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
         let text = edit(in: app)
         text.tap()
-        text.typeText("// typed before a resize ")
+        text.typeAndWait("// typed before a resize ")
         let save = app.buttons["editor-save"]
         XCTAssertTrue(save.isEnabled, app.debugDescription)
         // Narrowing the window past the workspace builds the reader again in a stack, and widening
@@ -2499,10 +2506,10 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["That name is already in use."].waitForExistence(timeout: 5))
         let create = app.buttons["Create"]
         XCTAssertFalse(create.isEnabled)
-        field.typeText(".txt")
+        field.typeAndWait(".txt")
         create.tap()
         let text = waitForEditor(in: app)
-        text.typeText("first edit")
+        text.typeAndWait("first edit")
         app.buttons["editor-save"].tap()
         XCTAssertTrue(app.staticTexts["Saved"].waitForExistence(timeout: 10), app.debugDescription)
         app.buttons["editor-close"].tap()
@@ -2525,7 +2532,7 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(hits.element(boundBy: 1).waitForSelection(timeout: 5), app.debugDescription)
         app.typeKey(.upArrow, modifierFlags: [])
         XCTAssertTrue(hits.element(boundBy: 0).waitForSelection(timeout: 5), app.debugDescription)
-        field.typeText("Example")
+        field.typeAndWait("Example")
         XCTAssertEqual(field.value as? String, "Example")
         field.typeText(".swift\n")
         XCTAssertTrue(field.waitForNonExistence(timeout: 5), app.debugDescription)
@@ -2556,7 +2563,7 @@ final class FileManagementUITests: XCTestCase {
         app.buttons["New Folder"].tap()
         let alert = app.alerts["New Folder"]
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
-        alert.textFields.firstMatch.typeText("Demo Archive")
+        alert.textFields.firstMatch.typeAndWait("Demo Archive")
         alert.buttons["Create"].tap()
         XCTAssertTrue(row("Demo Archive", in: app).waitForExistence(timeout: 10))
         app.typeKey("p", modifierFlags: .command)
@@ -2636,7 +2643,7 @@ final class FileManagementUITests: XCTestCase {
         choose("Rename…", for: "Thousand files", in: app)
         let field = app.textFields["rename-field"]
         XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
-        field.typeText("Reports")
+        field.typeAndWait("Reports")
         XCTAssertEqual(field.value as? String, "Reports", "a folder's whole name is selected, so typing replaces it")
         app.alerts.buttons["Rename"].firstMatch.tap()
         XCTAssertTrue(row("Reports", in: app).waitForExistence(timeout: 10), app.debugDescription)
