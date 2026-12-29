@@ -109,7 +109,7 @@ swift test -j 2 --force-resolved-versions --filter 'SearchQueryOptionsTests|Fold
 For simulator checks use one `xcodebuild test` with `-jobs 2`, a worktree-local
 `-derivedDataPath`, `-onlyUsePackageVersionsFromResolvedFile` and one
 `-only-testing:` argument per affected suite. Keep the fixture and signing setup
-below when required. Check the result lists every requested suite and investigate
+above when required. Check the result lists every requested suite and investigate
 unexpected skips. Rebuild after edits. Reserve `test-without-building` for the
 exact inputs and configuration already built.
 
