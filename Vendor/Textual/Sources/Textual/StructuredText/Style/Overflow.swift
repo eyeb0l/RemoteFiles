@@ -1,7 +1,4 @@
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 
 /// Controls how content behaves when it overflows horizontally.
 public enum OverflowMode: Hashable {
@@ -54,16 +51,7 @@ public struct Overflow<Content: View>: View {
   @State private var contentIsMounted = true
   @State private var hasRetiredContent = false
   @State private var contentIsReady = false
-  @State private var assistiveContentRequired = Self.assistiveContentRequired
-
-  private static var assistiveContentRequired: Bool {
-    #if os(iOS)
-    UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning ||
-      UIAccessibility.isSpeakScreenEnabled || UIAccessibility.isAssistiveTouchRunning
-    #else
-    false
-    #endif
-  }
+  @State private var assistiveContentRequired = AssistiveTechnology.isActive
 
   private var disablesOffscreenRetirement: Bool {
     isCodeBlock && viewport?.retiresOffscreenCodeBlocks == false
@@ -227,12 +215,7 @@ public struct Overflow<Content: View>: View {
           }
         } else { contentIsMounted = true }
       }
-      #if os(iOS)
-      .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in assistiveContentRequired = Self.assistiveContentRequired }
-      .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.switchControlStatusDidChangeNotification)) { _ in assistiveContentRequired = Self.assistiveContentRequired }
-      .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.speakScreenStatusDidChangeNotification)) { _ in assistiveContentRequired = Self.assistiveContentRequired }
-      .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.assistiveTouchStatusDidChangeNotification)) { _ in assistiveContentRequired = Self.assistiveContentRequired }
-      #endif
+      .trackingAssistiveTechnology($assistiveContentRequired)
       // Propagate gesture exclusion area
       .background(
         GeometryReader { geometry in

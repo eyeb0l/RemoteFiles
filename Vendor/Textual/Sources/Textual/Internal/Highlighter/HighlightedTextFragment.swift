@@ -574,7 +574,7 @@ private struct ChunkedCodeFragment: View {
   @State private var measuredLineHeight: CGFloat?
   @State private var chunkHeights: [Int: CGFloat] = [:]
   @State private var sliceCache = SliceCache()
-  @State private var assistiveRequired = Self.isAssistiveActive
+  @State private var assistiveRequired = AssistiveTechnology.isActive
 
   let attributed: AttributedString
   let plan: CodeChunkSlicer.Plan
@@ -583,15 +583,6 @@ private struct ChunkedCodeFragment: View {
   let viewport: OverflowViewport
   let isReady: Bool
   let overflowReadinessTracking: Bool
-
-  private static var isAssistiveActive: Bool {
-    #if os(iOS)
-      UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning
-        || UIAccessibility.isSpeakScreenEnabled || UIAccessibility.isAssistiveTouchRunning
-    #else
-      false
-    #endif
-  }
 
   private var retainAllChunks: Bool {
     #if TEXTUAL_ENABLE_TEXT_SELECTION
@@ -712,12 +703,7 @@ private struct ChunkedCodeFragment: View {
     .onChange(of: plan) { _, _ in
       chunkHeights.removeAll()
     }
-    #if os(iOS)
-      .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in assistiveRequired = Self.isAssistiveActive }
-      .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.switchControlStatusDidChangeNotification)) { _ in assistiveRequired = Self.isAssistiveActive }
-      .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.speakScreenStatusDidChangeNotification)) { _ in assistiveRequired = Self.isAssistiveActive }
-      .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.assistiveTouchStatusDidChangeNotification)) { _ in assistiveRequired = Self.isAssistiveActive }
-    #endif
+    .trackingAssistiveTechnology($assistiveRequired)
   }
 
   @MainActor final class SliceCache {
