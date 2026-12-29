@@ -128,10 +128,12 @@ update the same output directory after each edit. For example, for a search chan
 that affects query options and folder matching, run
 
 ```sh
-swift test -j 2 --force-resolved-versions --filter 'SearchQueryOptionsTests|FolderSearchTests'
+python3 -B scripts/local_build.py swift --filter 'SearchQueryOptionsTests|FolderSearchTests'
 ```
 
-For simulator checks use one `xcodebuild test` with `-jobs 2`, a worktree-local
+Use the [shared runner](#focused-checks-across-worktrees) for a single simulator
+selection. For multiple selections, a busy cache or a clean build, use one
+`xcodebuild test` with `-jobs 2`, a worktree-local
 `-derivedDataPath`, `-onlyUsePackageVersionsFromResolvedFile` and one
 `-only-testing:` argument per affected suite. Keep the fixture and signing setup
 above when required. Check the result lists every requested suite and investigate
