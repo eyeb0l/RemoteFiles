@@ -32,7 +32,7 @@ struct TransfersView: View {
             if let queue = model.transfers {
                 let failed = queue.items.filter { $0.state == .failed && !$0.nameTaken && $0.id != queue.activeID }
                 if failed.count > 1 {
-                    Button("Retry Failed Transfers") { for item in failed { model.retryTransfer(item) } }.disabled(!model.canTransfer)
+                    Button("Retry Failed Transfers") { model.retryTransfers(failed) }.disabled(!model.canTransfer)
                 }
                 if let error = queue.persistenceError { Text(error).foregroundStyle(.red) }
                 if queue.items.isEmpty {

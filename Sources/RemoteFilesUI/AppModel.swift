@@ -579,19 +579,21 @@ final class AppModel {
                        taken: Set<RemotePathKey> = [], answer: UploadConflictPolicy? = nil) {
         guard canTransfer, let transfers, let transport = uploadTransport else { return }
         var used = Set<RemotePathKey>()
-        for entry in entries {
-            let name = entry.exportFilename ?? entry.name
-            let key = RemotePathKey(name)
-            let conflict: UploadConflictPolicy
-            if taken.contains(key) {
-                guard let answer else { continue }
-                conflict = answer
-            } else { conflict = used.contains(key) ? .keepBoth : .fail }
-            used.insert(key)
-            do {
-                try transfers.enqueueCopy(of: entry.selectedForTransfer, from: source, to: profile, directory: directory, conflict: conflict,
-                                          service: transport, onFailure: queueFailureHandler(), onCompletion: transferCompletionHandler())
-            } catch { errorMessage = "“\(RemotePath.displayName(name))” wasn’t queued. \(error.localizedDescription)" }
+        transfers.savingOnce {
+            for entry in entries {
+                let name = entry.exportFilename ?? entry.name
+                let key = RemotePathKey(name)
+                let conflict: UploadConflictPolicy
+                if taken.contains(key) {
+                    guard let answer else { continue }
+                    conflict = answer
+                } else { conflict = used.contains(key) ? .keepBoth : .fail }
+                used.insert(key)
+                do {
+                    try transfers.enqueueCopy(of: entry.selectedForTransfer, from: source, to: profile, directory: directory, conflict: conflict,
+                                              service: transport, onFailure: queueFailureHandler(), onCompletion: transferCompletionHandler())
+                } catch { errorMessage = "“\(RemotePath.displayName(name))” wasn’t queued. \(error.localizedDescription)" }
+            }
         }
     }
     func pauseTransfer(_ id: UUID) { transfers?.pause(id) }
@@ -603,6 +605,9 @@ final class AppModel {
             try transfers?.retry(item.id, profiles: item.profiles.compactMap { profile($0.id) }, conflict: conflict, service: transport,
                                  onFailure: queueFailureHandler(), onCompletion: transferCompletionHandler())
         } catch { errorMessage = error.localizedDescription }
+    }
+    func retryTransfers(_ items: [ManagedTransfer]) {
+        transfers?.savingOnce { for item in items { retryTransfer(item) } }
     }
     func removeTransfer(_ item: ManagedTransfer) { transfers?.remove(item.id, service: isForeground ? uploadTransport : nil) }
     /// Failed and interrupted transfers already looked at in the Transfers list, which the toolbar button no
@@ -953,7 +958,7 @@ final class AppModel {
             }
         }
         // An upload or copy can't be retried once its connection is gone, so it goes with it, staged file and all.
-        for item in transfers(using: profile) { transfers?.remove(item.id) }
+        transfers?.savingOnce { for item in transfers(using: profile) { transfers?.remove(item.id) } }
         parkedRoutes[profile.id] = nil
         await disconnect(preservingDownloads: true, keepingKeys: true)
         // Images, PDFs and media previewed from it are on disk until they age out.

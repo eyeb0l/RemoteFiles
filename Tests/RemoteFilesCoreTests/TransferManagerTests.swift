@@ -626,6 +626,150 @@ final class TransferManagerTests: XCTestCase {
         }
     }
 
+    private func entries(_ count: Int) -> [RemoteEntry] {
+        (0..<count).map { RemoteEntry(name: "photo \($0).jpg", path: "/data/photo \($0).jpg", kind: .file, size: 8).selectedForTransfer }
+    }
+    /// Queues copies together, as Copy Here does.
+    private func queue(_ files: [RemoteEntry], on manager: TransferManager, service: any RemoteFileUploading) {
+        manager.savingOnce {
+            for file in files {
+                do { try manager.enqueueCopy(of: file, from: other, to: profile, directory: "/srv", service: service) } catch { XCTFail("\(error)") }
+            }
+            XCTAssertNil(manager.activeID, "Nothing starts until all are queued")
+        }
+    }
+    /// Every list saved from now on, as written. Progress isn't saved while a test counts.
+    private func recordSaves(of manager: TransferManager) -> LockedList<Data> {
+        let saves = LockedList<Data>(), write = manager.writeList
+        manager.progressSaveInterval = .seconds(3_600)
+        manager.writeList = { bytes, url in try write(bytes, url); saves.add(bytes) }
+        return saves
+    }
+
+    /// Every save writes the whole list, so a save for each of many files queued together cost the square of
+    /// their number, all of it before the screen could be drawn again.
+    func testFilesQueuedRetriedOrRemovedTogetherAreSavedOnceHoweverManyThereAre() async throws {
+        for count in [3, 120] {
+            let directory = temporaryURL(), list = directory.appendingPathComponent(TransferManager.listName)
+            let files = entries(count)
+            let service = UploadFixture(failures: Dictionary(uniqueKeysWithValues: files.map { ($0.name, [RemoteFileError.connectionEnded]) }),
+                                        remoteFiles: Dictionary(uniqueKeysWithValues: files.map { ($0.path, Data(repeating: 1, count: 8)) }))
+            let manager = try TransferManager(directory: directory)
+            let saves = recordSaves(of: manager)
+            queue(files, on: manager, service: service)
+            XCTAssertEqual(saves.values.count, 1)
+            XCTAssertEqual(try Self.readList(list)?.items, manager.items, "On disk before the call returns")
+            XCTAssertEqual(manager.items.map(\.filename), files.map(\.name))
+            XCTAssertEqual(manager.items.map(\.state), [.transferring] + Array(repeating: .queued, count: count - 1))
+            XCTAssertEqual(manager.activeID, manager.items.first?.id)
+
+            // Then two saves for each file: what its partial copy holds, before any of it is sent, and its end
+            // together with the start of the next.
+            try await waitUntil { manager.activeID == nil }
+            XCTAssertEqual(manager.items.map(\.state), Array(repeating: .failed, count: count))
+            XCTAssertEqual(saves.values.count, 1 + 2 * count)
+
+            manager.savingOnce {
+                for item in manager.items {
+                    do { try manager.retry(item.id, profiles: [profile, other], service: service) } catch { XCTFail("\(error)") }
+                }
+            }
+            XCTAssertEqual(saves.values.count, 2 + 2 * count)
+            XCTAssertEqual(try Self.readList(list)?.items, manager.items)
+            try await waitUntil { manager.activeID == nil }
+            XCTAssertEqual(manager.items.map(\.state), Array(repeating: .completed, count: count))
+            XCTAssertEqual(saves.values.count, 2 + 4 * count)
+
+            manager.savingOnce { for item in manager.items { manager.remove(item.id) } }
+            XCTAssertEqual(saves.values.count, 3 + 4 * count)
+            XCTAssertEqual(try Self.readList(list)?.items, [])
+            manager.savingOnce {}
+            XCTAssertEqual(saves.values.count, 3 + 4 * count, "Nothing changed, so nothing is saved")
+            let revisions = try saves.values.map { try JSONDecoder().decode(SavedQueue<ManagedTransfer>.self, from: $0).revision }
+            XCTAssertEqual(revisions, Array(revisions[0]..<revisions[0] + UInt64(revisions.count)), "Every save counts one more")
+        }
+    }
+
+    /// The app can be killed between any two saves. Whichever was the last, the next launch lists every file, those
+    /// before the one under way as copied and the rest as interrupted, and knows of every partial copy on the server.
+    func testAppKilledAfterAnySaveWhileManyFilesAreCopiedReopensToACorrectList() async throws {
+        let files = entries(12), directory = temporaryURL(), list = directory.appendingPathComponent(TransferManager.listName)
+        let manager = try TransferManager(directory: directory)
+        let saves = recordSaves(of: manager)
+        let service = StartedFixture { name in
+            let saved = try? Self.readList(list)?.items.first { $0.filename == name }
+            XCTAssertEqual(saved?.partialVersion, StartedFixture.version, "Saved before any of \(name) is sent")
+        }
+        queue(files, on: manager, service: service)
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(saves.values.count, 1 + 2 * files.count)
+        for (index, bytes) in saves.values.enumerated() {
+            let killed = temporaryURL()
+            try FileManager.default.createDirectory(at: killed, withIntermediateDirectories: false)
+            try bytes.write(to: killed.appendingPathComponent(TransferManager.listName))
+            let reopened = try TransferManager(directory: killed)
+            let copied = index / 2, message = "Killed after save \(index)"
+            XCTAssertEqual(reopened.items.map(\.id), manager.items.map(\.id), message)
+            XCTAssertEqual(reopened.items.map(\.state), Array(repeating: .completed, count: copied) + Array(repeating: .interrupted, count: files.count - copied), message)
+            XCTAssertEqual(reopened.items.filter { $0.partialVersion != nil }.map(\.filename), index % 2 == 1 ? [files[copied].name] : [], message)
+            XCTAssertNil(reopened.persistenceError, message)
+        }
+    }
+
+    /// A device can lock just as many files are queued, and unlock while they are being copied.
+    func testFilesQueuedTogetherWhileTheListCannotBeSavedAreKeptBesideItAndSavedLater() async throws {
+        let files = entries(6), directory = temporaryURL()
+        let service = UploadFixture(held: [files[3].name], remoteFiles: Dictionary(uniqueKeysWithValues: files.map { ($0.path, Data(repeating: 1, count: 8)) }))
+        let manager = try TransferManager(directory: directory), write = manager.writeList
+        struct Locked: Error {}
+        manager.writeList = { _, _ in throw Locked() }
+        queue(files, on: manager, service: service)
+        XCTAssertNotNil(manager.persistenceError)
+        let list = directory.appendingPathComponent(TransferManager.listName), unsaved = directory.appendingPathComponent(TransferManager.unsavedListName)
+        XCTAssertEqual(try Self.readList(list)?.items, [])
+        XCTAssertEqual(try Self.readList(unsaved)?.items, manager.items)
+        try await waitUntil { await service.waiting == [files[3].name] }
+        XCTAssertEqual(try Self.readList(unsaved)?.items, manager.items)
+
+        manager.writeList = write
+        manager.saveIfUnsaved()
+        XCTAssertNil(manager.persistenceError)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unsaved.path))
+        XCTAssertEqual(try Self.readList(list)?.items, manager.items, "Items last changed while nothing could be saved are saved as they are now")
+        XCTAssertEqual(try TransferManager(directory: directory).items.map(\.state), [.completed, .completed, .completed, .interrupted, .interrupted, .interrupted])
+        await manager.interrupt(reason: "Stopped for the test.")
+    }
+
+    /// Bytes kept from the last save are used only for an item that hasn't changed since.
+    func testAListEncodedFromKeptBytesIsTheListAsItIsNow() throws {
+        let encoder = SavedQueueEncoder<ManagedTransfer>()
+        func check(_ items: [ManagedTransfer], _ revision: UInt64, line: UInt = #line) throws {
+            let bytes = try encoder.encode(.init(revision: revision, items: items))
+            let read = try JSONDecoder().decode(SavedQueue<ManagedTransfer>.self, from: bytes)
+            XCTAssertEqual(read.revision, revision, line: line)
+            XCTAssertEqual(read.items, items, line: line)
+            let whole = try JSONSerialization.jsonObject(with: JSONEncoder().encode(SavedQueue(revision: revision, items: items))) as? NSDictionary
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: bytes) as? NSDictionary, whole, line: line)
+        }
+        func item(_ name: String, _ source: ManagedTransfer.Source) -> ManagedTransfer {
+            .init(id: UUID(), destination: profile, directory: "/srv/\"quoted\"\\", filename: name, source: source, expectedBytes: 5, conflict: .fail,
+                  state: .queued, sentBytes: 0, message: nil, partialVersion: nil, nameTaken: false)
+        }
+        try check([], 1)
+        var items = [item("café 東京 \"a\"],[{.txt", .local), item("b", .remote(profile: other, path: "/data/b", canonicalRoot: "/data")), item("c", .local)]
+        try check(items, 2)
+        items[0].filename = "renamed.txt"; try check(items, 3)
+        items[0].expectedBytes = nil; try check(items, 4)
+        items[0].conflict = .keepBoth; try check(items, 5)
+        items[0].state = .failed; try check(items, 6)
+        items[0].sentBytes = .max; try check(items, 7)
+        items[0].message = "Line one\nline two \u{2028}"; try check(items, 8)
+        items[0].partialVersion = .init(size: 9, modifiedAt: Date(timeIntervalSince1970: 1_790_000_000.123456)); try check(items, 9)
+        items[0].nameTaken = true; try check(items, 10)
+        items.remove(at: 1); try check(items, 11)
+        items.append(item("d", .local)); try check(items, UInt64.max)
+    }
+
     /// The list and the copy beside it can both be there, the copy having outlived a save: its removal failed,
     /// or the app ended between the two. Which was saved later is read from the count each carries and not
     /// from the files' dates, so an older one is never opened, to sweep the staged file of an upload queued
@@ -900,6 +1044,23 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
         sessionCloses += 1
     }
     func disconnect() async { disconnects += 1 }
+}
+
+/// Calls back once the queue has been told a file has started, where a real transport would begin to send it.
+private struct StartedFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileService {
+    static let version = TransferSourceVersion(size: 8, modifiedAt: Date(timeIntervalSince1970: 1_790_000_000))
+    let sending: @MainActor @Sendable (String) -> Void
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        await started(Self.version, 0)
+        await sending(request.name)
+        return RemoteEntry(name: request.name, path: request.directory + "/" + request.name, kind: .file, size: Self.version.size)
+    }
+    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {}
+    func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion { Self.version }
+    func readFileRange(profile: ConnectionProfile, path: String, canonicalRoot: String, offset: UInt64, count: Int) async throws -> Data { Data(count: count) }
+    func streamFile(profile: ConnectionProfile, path: String, canonicalRoot: String, from offset: UInt64,
+                    expecting version: TransferSourceVersion, consume: @escaping @Sendable (Data) async throws -> Void) async throws {}
 }
 
 /// A transport that can write and can't read a file from another server.
