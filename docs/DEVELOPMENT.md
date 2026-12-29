@@ -69,7 +69,33 @@ reviews disabled. The launcher uses no cloud build or CI trigger. A bare
 the launcher's allowance checks. For the local regression
 tests, run `python3 -B scripts/test_revyl.py`.
 
-## Focused checks on a shared Mac
+## Reproducible verification
+
+The package tests are a useful starting point. Use the OpenSSH launcher when a
+change touches transport or its fixture, and the signed Simulator host for iOS
+and Keychain behavior. The commands below do not establish physical-device
+acceptance.
+
+```sh
+swift test                         # unit tests; real-server cases explicitly skip without a fixture
+scripts/test-openssh.sh swift test  # isolated real OpenSSH fixture, generated temporary keys
+scripts/test-openssh.sh xcodebuild -project RemoteFiles.xcodeproj \
+  -scheme RemoteFiles -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
+  -derivedDataPath DerivedData -collect-test-diagnostics never \
+  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
+python3 -B Fixtures/generate-fixtures.py /private/tmp/remotefiles-fixtures
+# Optional actual iOS VoiceOver speech/focus checks (Xcode 27, local fixtures):
+python3 -B scripts/test-acceptance.py --lane voiceover --simulator SIMULATOR_UDID \
+  --output /private/tmp/remotefiles-voiceover-run
+```
+
+The optional VoiceOver lane builds the generated `RemoteFilesAccessibility` scheme, whose app puts a local fixture entry point around the production packages. It tests the current production reader/image views, records actual `XCUIVoiceOverService` utterances and screenshots, and restores the original Simulator VoiceOver enabled state after each test. It does not install on a physical phone or open external links. Simulator speech/focus checks do not establish touch gestures, rotor behaviour, Braille, or physical-device acceptance.
+
+Use the signed simulator test command for the actual Keychain tests: an unsigned simulator test host returns Keychain error `-34018`. The fixture launcher forwards its environment into iOS XCTest through `TEST_RUNNER_REMOTEFILES_*`; do not run the integration test command without the launcher and count skipped server tests as passed. `-collect-test-diagnostics never` avoids diagnostic collection unrelated to this bounded test run.
+
+The OpenSSH fixture binds loopback port 22222 (override `REMOTEFILES_TEST_PORT`) and starts a separate bastion on the next port (override `REMOTEFILES_TEST_JUMP_PORT`). Reserve both ports. Each server authorises only its own generated test keys in a temporary file, uses its own host keys/config, disables passwords/PAM, and cleans up on exit. The bastion forwards only to loopback test listeners, and its log is kept as `<lane>-sshd-jump.log`. It does not edit the Mac’s SSH configuration or existing keys. It runs under the current account, so tests intentionally touch only its generated fixture directory. Starting this fixture requires permission to run local loopback networking in restricted environments.
+
+### Focused checks on a shared Mac
 
 A Swift test filter limits execution. A fresh build can still compile the entire test
 target and its dependencies. Group the affected suites and let the build system
@@ -98,32 +124,6 @@ destination can still leave large working files on the internal disk. Collect
 Allocations separately when a CPU sample or hitch recording leaves a memory
 question open. Keep the evidence needed to reproduce failures and clean up only
 your own disposable products.
-
-## Reproducible verification
-
-The package tests are a useful starting point. Use the OpenSSH launcher when a
-change touches transport or its fixture, and the signed Simulator host for iOS
-and Keychain behavior. The commands below do not establish physical-device
-acceptance.
-
-```sh
-swift test                         # unit tests; real-server cases explicitly skip without a fixture
-scripts/test-openssh.sh swift test  # isolated real OpenSSH fixture, generated temporary keys
-scripts/test-openssh.sh xcodebuild -project RemoteFiles.xcodeproj \
-  -scheme RemoteFiles -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
-  -derivedDataPath DerivedData -collect-test-diagnostics never \
-  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test
-python3 -B Fixtures/generate-fixtures.py /private/tmp/remotefiles-fixtures
-# Optional actual iOS VoiceOver speech/focus checks (Xcode 27, local fixtures):
-python3 -B scripts/test-acceptance.py --lane voiceover --simulator SIMULATOR_UDID \
-  --output /private/tmp/remotefiles-voiceover-run
-```
-
-The optional VoiceOver lane builds the generated `RemoteFilesAccessibility` scheme, whose app puts a local fixture entry point around the production packages. It tests the current production reader/image views, records actual `XCUIVoiceOverService` utterances and screenshots, and restores the original Simulator VoiceOver enabled state after each test. It does not install on a physical phone or open external links. Simulator speech/focus checks do not establish touch gestures, rotor behaviour, Braille, or physical-device acceptance.
-
-Use the signed simulator test command for the actual Keychain tests: an unsigned simulator test host returns Keychain error `-34018`. The fixture launcher forwards its environment into iOS XCTest through `TEST_RUNNER_REMOTEFILES_*`; do not run the integration test command without the launcher and count skipped server tests as passed. `-collect-test-diagnostics never` avoids diagnostic collection unrelated to this bounded test run.
-
-The OpenSSH fixture binds loopback port 22222 (override `REMOTEFILES_TEST_PORT`) and starts a separate bastion on the next port (override `REMOTEFILES_TEST_JUMP_PORT`). Reserve both ports. Each server authorises only its own generated test keys in a temporary file, uses its own host keys/config, disables passwords/PAM, and cleans up on exit. The bastion forwards only to loopback test listeners, and its log is kept as `<lane>-sshd-jump.log`. It does not edit the Mac’s SSH configuration or existing keys. It runs under the current account, so tests intentionally touch only its generated fixture directory. Starting this fixture requires permission to run local loopback networking in restricted environments.
 
 ### Latency benchmark
 
