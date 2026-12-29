@@ -12,9 +12,31 @@ struct QuickOpenSources: Sendable {
         let server: UUID, entry: RemoteEntry, pin: OfflinePin?
         var id: ID { ID(server: server, path: RemotePathKey(entry.path), pin: pin?.id) }
     }
+    /// A listed folder whose own path has a character outside ASCII, so that no path below it can be ruled out
+    /// by its bytes. Foundation is asked about the folder once instead. A word without a slash that the folder
+    /// lacks can only be in a row's name: a match can't reach across the slash between them.
+    private struct ParentFolder {
+        let prefix: String
+        /// The words the folder lacks, as bytes for `FolderFilter.cannotContain`.
+        let absent: [[UInt8]]
+        init?(_ path: String, terms: [(word: String, needle: [UInt8]?)]) {
+            guard path.utf8.contains(where: { $0 >= 0x80 }) else { return nil }
+            let prefix = RemotePath.childPrefix(of: path)
+            self.prefix = prefix
+            absent = terms.compactMap { word, needle in
+                word.utf8.contains(0x2F) || prefix.localizedStandardContains(word) ? nil : needle
+            }
+            if absent.isEmpty { return nil }
+        }
+        func isParent(of entry: RemoteEntry) -> Bool {
+            let path = entry.path.utf8, name = entry.name.utf8
+            return path.count == prefix.utf8.count + name.count && path.starts(with: prefix.utf8)
+                && path.dropFirst(prefix.utf8.count).elementsEqual(name)
+        }
+    }
     func matches(_ query: String, hidden: Bool) throws -> [Hit] {
         let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
-        let terms = words.map { word -> (String, [UInt8]?) in
+        let terms = words.map { word -> (word: String, needle: [UInt8]?) in
             let ascii = word.utf8.allSatisfy { (32...126).contains($0) }
             return (word, ascii ? Array(word.lowercased().utf8) : nil)
         }
@@ -29,12 +51,14 @@ struct QuickOpenSources: Sendable {
             }
             return false
         }
-        func add(_ server: UUID, _ entry: RemoteEntry, pin: OfflinePin? = nil) {
+        func lacks(_ text: String, _ needle: [UInt8]) -> Bool { FolderFilter.cannotContain(needle, in: text, caseSensitive: false) }
+        // Every word gets its cheap test before any word is put to Foundation, so a common word typed first
+        // costs nothing on the rows a later word rules out.
+        func add(_ server: UUID, _ entry: RemoteEntry, pin: OfflinePin? = nil, folder: ParentFolder? = nil) {
             guard entry.kind == .file || entry.kind == .directory else { return }
-            let exact = terms.allSatisfy { word, needle in
-                if let needle, FolderFilter.cannotContain(needle, in: entry.path, caseSensitive: false) { return false }
-                return entry.path.localizedStandardContains(word)
-            }
+            let exact = !terms.contains { _, needle in needle.map { lacks(entry.path, $0) } ?? false }
+                && !(folder.map { $0.isParent(of: entry) && $0.absent.contains { lacks(entry.name, $0) } } ?? false)
+                && terms.allSatisfy { word, _ in entry.path.localizedStandardContains(word) }
             guard exact || fuzzy(entry.name),
                   hidden || !RemotePath.components(of: entry.path).contains(where: RemotePath.isHidden) else { return }
             let hit = Hit(server: server, entry: entry, pin: pin)
@@ -52,9 +76,10 @@ struct QuickOpenSources: Sendable {
             if hits.count == 100 { return hits }
         }
         for (id, folder) in folders {
+            let parent = ParentFolder(folder.path, terms: terms)
             for row in folder.rows {
                 try Task.checkCancellation()
-                add(id, row.entry)
+                add(id, row.entry, folder: parent)
                 if hits.count >= 100 { break }
             }
             if hits.count >= 100 { break }
