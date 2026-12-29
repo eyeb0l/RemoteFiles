@@ -463,6 +463,29 @@ final class SearchIndexStoreTests: XCTestCase {
         XCTAssertEqual(previous?.documents.map(\.entry.path), ["/r/valid.txt"])
     }
 
+    func testReplacingAnIndexAtTheLimitKeepsEveryIndexAndItsAutomaticUpdates() async throws {
+        // A listing can include /private even when the store was opened without it.
+        directory = LocalStoreKeyFixture.privateDirectory("SearchIndexTests-")
+        let store = SearchIndexStore(directory: LocalStoreKeyFixture.withoutPrivate(directory))
+        let roots = (0..<SearchIndexStore.maximumIndexes).map { "/r\($0)" }
+        for root in roots {
+            try await store.save(snapshot([document(root + "/file.txt")]), profile: profile, root: root)
+            try await store.setUpdatesAutomatically(true, profile: profile, root: root)
+        }
+
+        let replaced = try XCTUnwrap(roots.last)
+        try await store.save(snapshot([document(replaced + "/updated.txt")]), profile: profile, root: replaced)
+
+        let reopened = SearchIndexStore(directory: directory)
+        for root in roots {
+            let loaded = try await reopened.load(profile: profile, root: root)
+            let expected = root == replaced ? "/updated.txt" : "/file.txt"
+            XCTAssertEqual(loaded?.documents.map(\.entry.path), [root + expected])
+            let automatic = try await reopened.updatesAutomatically(profile: profile, root: root)
+            XCTAssertTrue(automatic, root)
+        }
+    }
+
     func testOldestIndexIsEvictedAtTheGlobalCountLimit() async throws {
         let store = SearchIndexStore(directory: directory)
         for number in 0..<SearchIndexStore.maximumIndexes {

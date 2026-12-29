@@ -188,8 +188,9 @@ public actor SearchIndexStore {
         try OfflineFileStore.protectFile(temporary)
         try Task.checkCancellation()
         // Evict oldest writes, using the hash as a stable tie-breaker. Never evict the copy being
-        // replaced before its atomic rename succeeds.
-        var files = try storedFiles().filter { $0.url != destination }
+        // replaced before its atomic rename succeeds. A directory listing can spell the
+        // same parent with a leading /private, so identify the replacement by its key.
+        var files = try storedFiles().filter { $0.key != key }
         var total = files.reduce(bytes.count) { $0 + $1.size }
         while files.count >= Self.maximumIndexes || total > Self.maximumDiskBytes {
             let oldest = files.removeFirst()
