@@ -1,3 +1,4 @@
+import Crypto
 import Foundation
 import XCTest
 @testable import RemoteFilesCore
@@ -431,5 +432,95 @@ final class OfflineFileTests: XCTestCase {
         var root = profile; root.startingDirectory = "/other"; changes.append(root)
         var hop = profile; hop.jumpHost = .init(host: "jump.invalid", username: "bastion", identityID: UUID()); changes.append(hop)
         for change in changes { XCTAssertNotEqual(OfflinePin.routeKey(change), key) }
+    }
+}
+
+/// A local file is read in pieces so that a large one never sits in memory whole. Each block Foundation reads
+/// goes to the thread's autorelease pool, so a loop that doesn't empty it holds the file all the same.
+///
+/// The tests that measure print a `FILE-MEMORY` line. The lifetime peak in it only means something when the test has a
+/// process to itself, so select one test at a time to compare builds or devices.
+/// `REMOTEFILES_FILE_MEMORY_MIB` changes the size of the file.
+final class LocalFileMemoryTests: XCTestCase {
+    private static let mebibyte = 1_048_576
+    private let size = max(96, Int(ProcessInfo.processInfo.environment["REMOTEFILES_FILE_MEMORY_MIB"] ?? "") ?? 96) * mebibyte
+
+    func testHashingAPDFDoesNotHoldTheFile() throws {
+        let url = try largeFile()
+        try assertBounded("pdf") { _ in
+            XCTAssertEqual(try SavedReadingPosition.revision(forFileAt: url).count, 64)
+        }
+    }
+
+    func testCheckingAnOfflineFileDoesNotHoldTheFile() throws {
+        let url = try largeFile()
+        try assertBounded("offline") { sample in
+            // Asked before each block is counted.
+            let (count, _) = try OfflineFileStore.fingerprint(url, limit: size) { sample(); return false }
+            XCTAssertEqual(count, size)
+        }
+    }
+
+    func testAFileThatChangesWhileItIsCheckedKeepsItsOutcome() throws {
+        let url = temporaryURL(), block = 64 * 1_024
+        let bytes = Data((0..<(8 * block)).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 11) })
+        /// Checks the file with room for twice its size, running `change` once three blocks have been read.
+        func check(_ change: () throws -> Bool) throws -> (Int, String) {
+            try bytes.write(to: url)
+            var asked = 0, failure: Error?
+            let result = Result {
+                try OfflineFileStore.fingerprint(url, limit: 2 * bytes.count) {
+                    asked += 1 // Once before opening the file, then after each block.
+                    guard asked == 4 else { return false }
+                    do { return try change() } catch { failure = error; return true }
+                }
+            }
+            if let failure { throw failure }
+            return try result.get()
+        }
+        func edit(_ body: (FileHandle) throws -> Void) throws -> Bool {
+            let handle = try FileHandle(forWritingTo: url)
+            try body(handle); try handle.close()
+            return false
+        }
+        func digest(_ data: Data) -> String { SHA256.hash(data: data).hex }
+
+        XCTAssertTrue(try check { false } == (bytes.count, digest(bytes)))
+        XCTAssertThrowsError(try check { true }) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        let grown = try check { try edit { try $0.seekToEnd(); try $0.write(contentsOf: Data("more".utf8)) } }
+        XCTAssertTrue(grown == (bytes.count + 4, digest(bytes + Data("more".utf8))))
+        XCTAssertThrowsError(try check { try edit { try $0.seekToEnd(); try $0.write(contentsOf: bytes + Data("more".utf8)) } }) {
+            guard case OfflineFileError.damaged = $0 else { return XCTFail("\($0)") }
+        }
+        let shrunk = try check { try edit { try $0.truncate(atOffset: UInt64(3 * block + 10)) } }
+        XCTAssertTrue(shrunk == (3 * block + 10, digest(bytes.prefix(3 * block + 10))))
+        // The file that was opened is the one that is read.
+        let replaced = try check { try Data("other".utf8).write(to: url, options: .atomic); return false }
+        XCTAssertTrue(replaced == (bytes.count, digest(bytes)))
+    }
+
+    /// Runs `body` in a pool of its own, as a task or a dispatch queue does, and measures while that pool is
+    /// still full. Heap in use, because the footprint hardly moves once earlier tests have grown the allocator.
+    private func assertBounded(_ name: String, file: StaticString = #filePath, line: UInt = #line,
+                               _ body: (_ sample: () -> Void) throws -> Void) throws {
+        let start = BenchmarkMemory.heapInUse(), lifetime = BenchmarkMemory.lifetimePeakFootprint()
+        var most = start
+        let sample = { most = max(most, BenchmarkMemory.heapInUse()) }
+        let clock = ContinuousClock.now
+        try autoreleasepool { try body(sample); sample() }
+        let elapsed = clock.elapsedMilliseconds
+        func mebibytes(_ bytes: Int) -> String { String(format: "%.1f", Double(bytes) / Double(Self.mebibyte)) }
+        print("FILE-MEMORY \(name) file=\(size / Self.mebibyte)MiB heapGrowth=\(mebibytes(most - start))MiB "
+              + "lifetimePeak=\(mebibytes(lifetime))->\(mebibytes(BenchmarkMemory.lifetimePeakFootprint()))MiB ms=\(String(format: "%.1f", elapsed))")
+        XCTAssertLessThan(most - start, 32 * Self.mebibyte, "Bytes held while reading a file of \(size)", file: file, line: line)
+    }
+
+    /// Zeroes that take no room on disk, and as much memory as anything else once read.
+    private func largeFile() throws -> URL {
+        let url = temporaryURL()
+        XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(size)); try handle.close()
+        return url
     }
 }

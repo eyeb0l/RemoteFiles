@@ -49,7 +49,7 @@ public struct SavedReadingPosition: Codable, Equatable, Sendable {
         var hasher = SHA256()
         while true {
             try Task.checkCancellation()
-            let chunk = try handle.read(upToCount: 1_048_576)
+            let chunk = try handle.readChunk(upToCount: 1_048_576)
             guard let chunk, !chunk.isEmpty else { break }
             hasher.update(data: chunk)
         }
