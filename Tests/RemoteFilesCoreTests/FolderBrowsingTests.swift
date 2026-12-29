@@ -248,6 +248,15 @@ final class FolderBrowsingTests: XCTestCase {
             }
         }
         XCTAssertGreaterThan(found, 20_000, "The corpus must keep giving the words something to find")
+        // In a path that isn't all ASCII, Foundation passes over a control character inside a word that starts with
+        // a digit, so such a name matches without holding the word's bytes. Ruling names out by their bytes is safe
+        // only because `cannotContain` leaves any name that isn't printable ASCII to Foundation.
+        let rows = ["2\u{1}026.pdf", "20\u{7F}26.pdf", "other.pdf"].map { RemoteEntry(name: $0, path: "/srv/Zoë/" + $0, kind: .file) }
+        let sources = QuickOpenSources(locations: [], folders: [(UUID(), FolderListing(DirectorySnapshot(path: "/srv/Zoë", entries: rows)))], pins: [])
+        for query in ["2026", "srv 2026", "2026 pdf"] {
+            XCTAssertEqual(try sources.matches(query, hidden: false).count, 2, query)
+            _ = try assertSameQuickOpenHits(sources, query)
+        }
     }
 
     func testQuickOpenLimitsHoldInAFolderOutsideASCII() async throws {
