@@ -20,28 +20,35 @@ WORDS = ["report", "summary", "IMG", "notes", "backup", "index", "Final", "draft
 SUFFIXES = ["md", "txt", "JPG", "png", "swift", "py", "json", "log", "pdf", "mp4", "tar.gz", "html", "svg", "pem", "csv"]
 
 
-def mixed_folder(path, count, rng):
+def mixed_folder(path, count, rng, *, write=True):
     """Mixed names and sizes, without allocating the bytes. Keeps OpenSSH's '.' and '..' within count."""
-    path.mkdir(parents=True, exist_ok=True)
+    if write:
+        path.mkdir(parents=True, exist_ok=True)
     for index in range(count):
         word, hidden = rng.choice(WORDS), "." if rng.random() < 0.03 else ""
         if rng.random() < 0.1:
-            (path / f"{hidden}{word} folder {index}").mkdir()
+            if write:
+                (path / f"{hidden}{word} folder {index}").mkdir()
             continue
         name = f"{hidden}{word}-{index}.{rng.choice(SUFFIXES)}"
-        with open(path / name, "wb") as handle:
-            handle.truncate(rng.randrange(1, 1 << 24) if rng.random() < 0.5 else 0)
+        size = rng.randrange(1, 1 << 24) if rng.random() < 0.5 else 0
+        if write:
+            with open(path / name, "wb") as handle:
+                handle.truncate(size)
 
 
-def tree(path, depth, rng, branches=3):
+def tree(path, depth, rng, branches=3, *, write=True):
     """A deep tree of 3^0 + ... + 3^depth folders. A few names contain the search term."""
-    path.mkdir(parents=True, exist_ok=True)
+    if write:
+        path.mkdir(parents=True, exist_ok=True)
     for index in range(6):
         marker = "needle-" if depth in (1, 3) and index == 0 else ""
-        (path / f"{marker}{rng.choice(WORDS)}-{index}.{rng.choice(SUFFIXES)}").touch()
+        name = f"{marker}{rng.choice(WORDS)}-{index}.{rng.choice(SUFFIXES)}"
+        if write:
+            (path / name).touch()
     if depth:
         for index in range(branches):
-            tree(path / f"{rng.choice(WORDS)} {index}", depth - 1, rng, branches)
+            tree(path / f"{rng.choice(WORDS)} {index}", depth - 1, rng, branches, write=write)
 
 
 def text_tree(path, depth, rng, level=0):
@@ -85,28 +92,53 @@ def offline_trees(path, rng):
                 (mixed / f"folder {folder}" / f"media-{size >> 10}k.bin").write_bytes(rng.randbytes(size))
 
 
-def generate_fixture(bench, include_huge):
+def generate_fixture(bench, include_huge, only=None):
+    # Only specialise known scenarios. A shorter prefix or a different checkout's new scenario
+    # gets the full tree. PerformanceBenchmarkTests always warms the connection by listing d10.
+    requested = set(only.split(",")) if only else set()
+    downloads = {"download", "contended", "windowpairs", "windowtaps", "linkbaseline"}
+    known = downloads | {"connect", "read", "upload", "copy", "offline", "search", "prefetch", "list", "open",
+                         "list.links", "list.10", "list.100", "list.1000", "list.9900", "list.100000",
+                         "open.10", "open.100", "open.1000", "open.9900"}
+    full = not requested or not requested <= known
+    binary = full or bool(requested & downloads)
     rng = random.Random(0x5EED)
-    offline_trees(bench / "offline", random.Random(0x0FF1))
+    if full or "offline" in requested:
+        offline_trees(bench / "offline", random.Random(0x0FF1))
+    # Consume the same seeded draws even for omitted folders so later names, sizes and file
+    # contents match the unfiltered benchmark byte for byte. Swift matches scenario prefixes.
     for count in (10, 100, 1_000, 9_900):
-        mixed_folder(bench / f"d{count}", count, rng)
+        write = full or count == 10 or any(f"list.{count}".startswith(key) or f"open.{count}".startswith(key)
+                                           for key in requested)
+        mixed_folder(bench / f"d{count}", count, rng, write=write)
     if include_huge:
         mixed_folder(bench / "d100000", 100_000, rng)
-    links = bench / "links"
-    links.mkdir()
-    for index in range(44):
-        (links / f"file-{index}.txt").touch()
-    for index in range(256):
-        os.symlink(f"file-{index % 44}.txt", links / f"link-{index}.txt")
-    tree(bench / "tree", 5, rng)
-    text_tree(bench / "texts", 5, random.Random(0x7E87))
-    for index in range(40):
-        mixed_folder(bench / "wide" / f"folder {index}", 1_000, rng)
-    (bench / "uploads").mkdir()  # Where the upload and copy scenarios write.
-    (bench / "report.md").write_text("# Fixture report\n\nRead over independent OpenSSH.\n")
-    (bench / "large-report.md").write_text("# Report\n" + "".join(
-        f"- Measurement {i}: the remote preview reads Markdown, keeps useful content, and refreshes.\n" for i in range(1800)))
-    (bench / "big-2m.bin").write_bytes(rng.randbytes(2_000_000))
+    if full or requested & {"list", "list.links"}:
+        links = bench / "links"
+        links.mkdir()
+        for index in range(44):
+            (links / f"file-{index}.txt").touch()
+        for index in range(256):
+            os.symlink(f"file-{index % 44}.txt", links / f"link-{index}.txt")
+    tree(bench / "tree", 5, rng, write=full or bool(requested & {"search", "prefetch", "offline"}))
+    if full:
+        text_tree(bench / "texts", 5, random.Random(0x7E87))
+    if full or requested & {"upload", "copy", "linkbaseline"}:
+        (bench / "uploads").mkdir()
+    wide = full or "search" in requested
+    if wide or binary or "read" in requested:
+        for index in range(40):
+            mixed_folder(bench / "wide" / f"folder {index}", 1_000, rng, write=wide)
+    if full or "read" in requested:
+        (bench / "report.md").write_text("# Fixture report\n\nRead over independent OpenSSH.\n")
+        (bench / "large-report.md").write_text("# Report\n" + "".join(
+            f"- Measurement {i}: the remote preview reads Markdown, keeps useful content, and refreshes.\n" for i in range(1800)))
+    if binary or "read" in requested:
+        data = rng.randbytes(2_000_000)
+        if full or "read" in requested:
+            (bench / "big-2m.bin").write_bytes(data)
+    if not binary:
+        return
     with open(bench / "big-64m.bin", "wb") as handle:
         for _ in range(64):
             handle.write(rng.randbytes(1 << 20))
@@ -135,7 +167,7 @@ def inside_fixture(args):
     fixture = pathlib.Path(os.environ["REMOTEFILES_SFTP_FIXTURE"])
     started = time.time()
     bench = fixture / "files" / "bench"
-    generate_fixture(bench, args.huge)
+    generate_fixture(bench, args.huge, args.only)
     print(f"fixture ready in {time.time() - started:.1f}s", file=sys.stderr, flush=True)
     output = pathlib.Path(args.output).resolve()
     for rtt in [int(value) for value in args.rtt.split(",")]:
@@ -156,7 +188,7 @@ def inside_device_fixture(args):
     """Runs under scripts/test-openssh.sh. The phone can't reach the fixture's files, so it gets the keys by environment."""
     fixture = pathlib.Path(os.environ["REMOTEFILES_SFTP_FIXTURE"])
     bench = fixture / "files" / "bench"
-    generate_fixture(bench, False)
+    generate_fixture(bench, False, args.only)
     key = fixture / "device-key"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
     # The relay puts this daemon on the network and the key travels in the environment, so the key
