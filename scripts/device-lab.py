@@ -67,6 +67,7 @@ SUITES = {
         "testPreparePublicIdentity",
         "testTransferStopsWhenItsNetworkIsCutAndRetryContinuesIt",
         "testTransferLeftInTheBackgroundGoesOnOrStopsAndCanBeFinished",
+        "testTransferServerDocumentChangedInTheBackgroundIsReadAgainOnReturn",
         "testTwoServersStayConnectedWhileAFileCopiesBetweenThem",
         "testTransferStoppedByDisconnectKeepsItsBytesAndRetryContinuesIt",
         "testTransferCutShortByAForceQuitIsKeptAndRetryContinuesIt",
@@ -968,9 +969,18 @@ def authorize(public_key):
     return keys
 
 
+def write_lifecycle_document(title):
+    """Replace the document testTransferServerDocumentChangedInTheBackgroundIsReadAgainOnReturn reads twice."""
+    # Moved in like big.bin, never written through a name a client could redirect.
+    staged = HOME / "server" / "lifecycle.md.staged"
+    staged.write_text(f"# {title}\n")
+    with fixture_folder("transfer") as folder:
+        os.replace(staged, "lifecycle.md", dst_dir_fd=folder)
+
+
 def transfer_fixture(state, device, out):
-    """A folder with a 96 MiB big.bin and an empty inbox, and a 5 MiB file in the lab app's Documents for the Files
-    picker. Returns the settings the transfer journeys read."""
+    """A folder with a 96 MiB big.bin, a small document and an empty inbox, and a 5 MiB file in the lab app's
+    Documents for the Files picker. Returns the settings the transfer journeys read."""
     with fixture_folder("transfer", create=True) as folder:
         if not regular_file("big.bin", folder):
             with contextlib.suppress(FileNotFoundError):
@@ -984,6 +994,7 @@ def transfer_fixture(state, device, out):
         with contextlib.suppress(FileNotFoundError):
             remove_entry(folder, "inbox")  # every copy found afterwards is this run's
         os.mkdir("inbox", 0o755, dir_fd=folder)
+    write_lifecycle_document("Before the background")
     upload = HOME / "server" / UPLOAD_NAME
     if not upload.exists():
         upload.write_bytes(os.urandom(5 << 20))
@@ -1496,19 +1507,22 @@ CRASH_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}-\d{6})")
 
 
 def crash_reports(device, since, destination):
-    """Copy the device's crash reports for RemoteFiles processes written at or after `since`."""
-    with tempfile.TemporaryDirectory() as directory:
-        devicectl("device", "copy", "from", "--device", device["udid"], "--domain-type", "systemCrashLogs",
-                  "--source", ".", "--destination", directory, timeout=300)
-        kept = []
-        for path in Path(directory).rglob("*"):
-            match = CRASH_TIME.search(path.name)
-            if not path.is_file() or "RemoteFiles" not in path.name or not match:
-                continue
-            if datetime.datetime.strptime(match[1], "%Y-%m-%d-%H%M%S") >= since.replace(microsecond=0) - datetime.timedelta(seconds=5):
-                destination.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, destination / path.name)
-                kept.append(path.name)
+    """Copy the device's crash reports for RemoteFiles processes written at or after `since`.
+
+    They are picked from a listing: the whole folder can hold gigabytes of other diagnostics."""
+    logs = ("--device", device["udid"], "--domain-type", "systemCrashLogs")
+    since = since.replace(microsecond=0) - datetime.timedelta(seconds=5)
+    kept = []
+    for entry in devicectl("device", "info", "files", *logs, timeout=120).get("files", []):
+        path = Path(entry["relativePath"])
+        match = CRASH_TIME.search(path.name)
+        if entry["resources"]["isDirectory"] or "RemoteFiles" not in path.name or not match:
+            continue
+        if datetime.datetime.strptime(match[1], "%Y-%m-%d-%H%M%S") >= since:
+            destination.mkdir(parents=True, exist_ok=True)
+            devicectl("device", "copy", "from", *logs, "--source", str(path),
+                      "--destination", str(destination / path.name), timeout=300)
+            kept.append(path.name)
     return kept
 
 
@@ -1584,8 +1598,8 @@ def missing_targets(requested, results):
 
 class Hooks:
     """React to what the device tests print while they run: authorise the key the app generated
-    (`REMOTEFILES_PUBLIC_KEY=`) and cut the network during the transfer journey that expects it. Only a run that
-    holds the fixture acts on it. Add reactions here rather than in one-off watchers."""
+    (`REMOTEFILES_PUBLIC_KEY=`), cut the network during the transfer journey that expects it, and change the
+    document another has open once its app is in the background. Only a run that holds the fixture acts on it. Add reactions here rather than in one-off watchers."""
 
     CUT_TEST = "RealServerUITests testTransferStopsWhenItsNetworkIsCutAndRetryContinuesIt]' "
     JOURNEY_START = re.compile(r"Test Case '-\[RemoteFilesUITests\.RealServerUITests \w+\]' started")
@@ -1618,6 +1632,12 @@ class Hooks:
                 self.cut = TransferCut(self.transfer_port, self.record)
                 self.cut.start()
                 self.record("cut", f"armed for {TRANSFER_CUT_AT} bytes")
+        elif self.transfer_port and "REMOTEFILES_LIFECYCLE_BACKGROUND_READY" in line:
+            try:
+                write_lifecycle_document("Changed in the background")
+                self.record("change", "lifecycle.md changed")
+            except (LabError, OSError) as error:
+                self.record("change", f"error: {error}")
         elif not self.warned and ("because the device is locked" in line or ("Unlock" in line and "to continue" in line)):
             self.warned = True
             print("HUMAN: the device locked during the run; unlock it to let the run continue.", flush=True)

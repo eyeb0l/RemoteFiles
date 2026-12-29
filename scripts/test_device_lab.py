@@ -520,6 +520,24 @@ class FixtureFileTests(unittest.TestCase):
         self.assertEqual(self.canary.read_bytes(), b"outside")
         self.assertEqual((self.transfer / "big.bin").read_bytes(), b"source", "a regular source is kept")
 
+    def test_the_document_changes_only_when_its_journey_is_in_the_background(self):
+        document = self.transfer / "lifecycle.md"
+        self.transfer.mkdir(parents=True)
+        document.symlink_to(self.canary)
+        self.prepare()
+        self.assertEqual(document.read_text(), "# Before the background\n")
+        with contextlib.redirect_stdout(open(os.devnull, "w")):
+            lab.Hooks(fixture=True)("REMOTEFILES_LIFECYCLE_BACKGROUND_READY")
+            self.assertEqual(document.read_text(), "# Before the background\n", "a run without the transfer fixture leaves it")
+            hooks = lab.Hooks(fixture=True, transfer_port=22360)
+            hooks("REMOTEFILES_LIFECYCLE_BACKGROUND_READY\n")
+        self.assertEqual(document.read_text(), "# Changed in the background\n")
+        self.assertEqual(hooks.handled[-1]["reply"], "lifecycle.md changed")
+        self.assertEqual(self.canary.read_bytes(), b"outside")
+        journey = (Path(__file__).resolve().parents[1] / "Tests/RemoteFilesUITests/RemoteFilesUITests.swift").read_text()
+        for text in ("REMOTEFILES_LIFECYCLE_BACKGROUND_READY", "Before the background", "Changed in the background"):
+            self.assertIn(f'"{text}"', journey)
+
     def test_a_linked_transfer_folder_is_refused(self):
         (self.server / "files").mkdir(parents=True)
         self.transfer.symlink_to(self.outside)
@@ -878,6 +896,27 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
             hooks("Test Case '-[RemoteFilesUITests.RealServerUITests testUploadFilesSendsAFileChosenInTheSystemPicker]' passed (9.0 seconds).")
             lab.Hooks(fixture=True)("Test Case '-[RemoteFilesUITests.RealServerUITests testPreparePublicIdentity]' started.")
         self.assertEqual(sent, [f"22360 shape 0ms 0ms 0% {lab.TRANSFER_RATE}"])
+
+    def test_only_the_apps_own_recent_crash_reports_are_copied(self):
+        def entry(path, directory=False):
+            return {"relativePath": path, "resources": {"isDirectory": directory}}
+
+        listing = {"files": [entry("RemoteFiles-2026-12-28-120000.ips"), entry("Retired/RemoteFiles-2026-12-28-120001.ips"),
+                             entry("RemoteFiles-2026-12-28-115900.ips"), entry("Gmail-2026-12-28-120000.ips"),
+                             entry("RemoteFiles-2026-12-28-120002", directory=True), entry("RemoteFiles.ips")]}
+        copied = []
+
+        def devicectl(*args, **_):
+            if args[:3] == ("device", "info", "files"):
+                return listing
+            copied.append((args[args.index("--source") + 1], args[args.index("--destination") + 1]))
+            return {}
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "devicectl", devicectl):
+            kept = lab.crash_reports({"udid": "U"}, lab.datetime.datetime(2026, 12, 28, 12, 0, 3), Path(directory) / "crashes")
+        self.assertEqual(kept, ["RemoteFiles-2026-12-28-120000.ips", "RemoteFiles-2026-12-28-120001.ips"])
+        self.assertEqual(copied, [(name, str(Path(directory) / "crashes" / Path(name).name)) for name in
+                                  ("RemoteFiles-2026-12-28-120000.ips", "Retired/RemoteFiles-2026-12-28-120001.ips")])
 
     def test_evidence_folders_started_in_the_same_second_are_separate(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(lab, "LOGS", Path(directory)):
