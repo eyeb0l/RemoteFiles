@@ -1,3 +1,5 @@
+Wait for process completion when you need the final result. For a literal milestone in a fresh local log, use `python3 -B scripts/wait_for_log.py LOG MARKER --timeout SECONDS` instead of a grep/sleep loop. Check the producer’s exit status separately.
+
 Leave pull requests that change their own merge gate for a person to review and merge. The Mac is shared. Run only the affected suites locally. For a physical iPhone or iPad, start with `scripts/device-lab.py doctor` ([device lab](docs/DEVICE_LAB.md)) and extend it rather than writing one-off tooling.
 
 Group affected suites in one invocation. In trusted worktrees default to `python3 -B scripts/local_build.py swift --filter PATTERN` or `python3 -B scripts/local_build.py xcode --only BUNDLE/CLASS/METHOD --simulator UDID` (omit the simulator to compile only). Keep required fixtures. For a busy cache, clean build or unsupported check, use direct commands with two jobs and an exclusive build directory. Reuse it across edits. Share one run and its results for identical checks on the same revision. See [focused checks and profiling](docs/DEVELOPMENT.md#focused-checks-on-a-shared-mac).
