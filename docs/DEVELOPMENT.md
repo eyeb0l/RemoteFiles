@@ -69,6 +69,31 @@ reviews disabled. The launcher uses no cloud build or CI trigger. A bare
 the launcher's allowance checks. For the local regression
 tests, run `python3 -B scripts/test_revyl.py`.
 
+## Focused checks across worktrees
+
+A new Git worktree has no compiled dependencies. For repeated local checks in
+trusted worktrees of the same clone, use the shared incremental build:
+
+```sh
+python3 -B scripts/local_build.py swift --filter RemotePathBoundaryTests
+python3 -B scripts/local_build.py xcode --only RemoteFilesTests
+python3 -B scripts/local_build.py xcode --only RemoteFilesUITests/RemoteFilesUITests/testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad --simulator IPAD_UDID
+```
+
+The Xcode command builds for testing unless you supply a dedicated simulator
+UDID. Choose a bundle, class or method in RemoteFilesTests, RemoteFilesUITests
+or RemoteFilesAccessibilityUITests. For tests that need OpenSSH, prefix the
+command with `scripts/test-openssh.sh` and reserve the ports as below.
+
+The first run builds from scratch. Subsequent runs copy changed build inputs
+(including local edits and new test files), remove deleted ones and let SwiftPM
+or Xcode decide what to rebuild. Diagnostics refer to the printed copy. Edit
+the original worktree. Avoid editing during the copy. One check can use a
+clone’s cache at a time. If busy, use the direct commands below. To reclaim
+space, remove that copy’s parent directory under
+`~/Library/Caches/RemoteFiles/LocalBuilds` while idle. Use the acceptance
+runner for recorded source identity and complete test inventories.
+
 ## Reproducible verification
 
 The package tests are a useful starting point. Use the OpenSSH launcher when a
@@ -103,10 +128,12 @@ update the same output directory after each edit. For example, for a search chan
 that affects query options and folder matching, run
 
 ```sh
-swift test -j 2 --force-resolved-versions --filter 'SearchQueryOptionsTests|FolderSearchTests'
+python3 -B scripts/local_build.py swift --filter 'SearchQueryOptionsTests|FolderSearchTests'
 ```
 
-For simulator checks use one `xcodebuild test` with `-jobs 2`, a worktree-local
+Use the [shared runner](#focused-checks-across-worktrees) for a single simulator
+selection. For multiple selections, a busy cache or a clean build, use one
+`xcodebuild test` with `-jobs 2`, a worktree-local
 `-derivedDataPath`, `-onlyUsePackageVersionsFromResolvedFile` and one
 `-only-testing:` argument per affected suite. Keep the fixture and signing setup
 above when required. Check the result lists every requested suite and investigate
