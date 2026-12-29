@@ -1,1 +1,3 @@
 Leave pull requests that change their own merge gate for a person to review and merge. The Mac is shared. Run only the affected suites locally. For a physical iPhone or iPad, start with `scripts/device-lab.py doctor` ([device lab](docs/DEVICE_LAB.md)) and extend it rather than writing one-off tooling.
+
+For local validation, group affected suites into one invocation and reuse this worktree's build directory across edits. On the shared Mac, start with two build jobs. When several agents need the same checks on the same revision, share one run and its results. See [focused checks and profiling](docs/DEVELOPMENT.md#focused-checks-on-a-shared-mac).

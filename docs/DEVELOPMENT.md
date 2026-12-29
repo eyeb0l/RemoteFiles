@@ -69,6 +69,36 @@ reviews disabled. The launcher uses no cloud build or CI trigger. A bare
 the launcher's allowance checks. For the local regression
 tests, run `python3 -B scripts/test_revyl.py`.
 
+## Focused checks on a shared Mac
+
+A Swift test filter limits execution. A fresh build can still compile the entire test
+target and its dependencies. Group the affected suites and let the build system
+update the same output directory after each edit. For example, for a search change
+that affects query options and folder matching, run
+
+```sh
+swift test -j 2 --force-resolved-versions --filter 'SearchQueryOptionsTests|FolderSearchTests'
+```
+
+For simulator checks use one `xcodebuild test` with `-jobs 2`, a worktree-local
+`-derivedDataPath`, `-onlyUsePackageVersionsFromResolvedFile` and one
+`-only-testing:` argument per affected suite. Keep the fixture and signing setup
+below when required. Check the result lists every requested suite and investigate
+unexpected skips. Rebuild after edits. Reserve `test-without-building` for the
+exact inputs and configuration already built.
+
+When coordinating work, give one agent the build for a given checkout. Share the
+commit, any uncommitted diff, command, destination and result with reviewers.
+Independent builds need separate output directories. Avoid starting competing builds
+during timing measurements.
+
+For profiling, start with a short recording of one interaction. Check free space
+on both the temporary and output volumes before extending it. An external trace
+destination can still leave large working files on the internal disk. Collect
+Allocations separately when a CPU sample or hitch recording leaves a memory
+question open. Keep the evidence needed to reproduce failures and clean up only
+your own disposable products.
+
 ## Reproducible verification
 
 The package tests are a useful starting point. Use the OpenSSH launcher when a
