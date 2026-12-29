@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+from itertools import islice
 import os
 from pathlib import Path
 import platform
@@ -337,8 +338,7 @@ def expected_tests(root, platform, directories):
     return tests
 
 
-def log_tests(path):
-    tests = {}
+def xctest_lines(handle):
     # The test host's runtime log records share the output with XCTest and can
     # land at any point inside a result line: in the "Test Case '-[" prefix, in
     # the identifier, before or after the outcome. A record that begins in the
@@ -348,21 +348,39 @@ def log_tests(path):
     # the inventory fails.
     diagnostic = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+[+-]\d{4} "
                             r"[\w.-]+\[\d+:\d+\] \[[^\]\n]+\] [^\n]*\n")
-    spliced = re.compile(r"(?<=[^\n])(?:" + diagnostic.pattern + ")+")
+    parts = []
+    for line in handle:
+        # Only a second consecutive diagnostic can start in column zero.
+        match = diagnostic.search(line, 0 if parts else 1) if "] [" in line else None
+        if match:
+            if match.start():
+                parts.append(line[:match.start()])
+            continue
+        if parts:
+            line = "".join(parts) + line
+            parts.clear()
+        yield line
+    if parts:
+        yield "".join(parts)
+
+
+def log_tests(path):
+    tests = {}
     pattern = re.compile(r"Test Case '-\[(?:[\w]+\.)?(\w+) (test\w+)\]' (passed|failed|skipped)(?=\s|$|\d{4}-\d{2}-\d{2} )")
     prefix = "Test Case '-["
-    text = spliced.sub("", path.read_text(errors="replace"))
-    for fragment in text.split(prefix)[1:]:
-        name, closing, remainder = fragment.partition("]'")
-        if not closing:
-            continue
-        match = pattern.match(prefix + name + closing + remainder)
-        if not match:
-            continue
-        identifier = match[1] + "/" + match[2]
-        if identifier in tests:
-            raise RuntimeError("Repeated result (retries are not acceptance): " + identifier)
-        tests[identifier] = match[3]
+    with path.open(errors="replace") as handle:
+        for line in xctest_lines(handle):
+            # A second result can follow the first without even a space between them.
+            if prefix not in line:
+                continue
+            for fragment in line.split(prefix)[1:]:
+                match = pattern.match(prefix + fragment)
+                if not match:
+                    continue
+                identifier = match[1] + "/" + match[2]
+                if identifier in tests:
+                    raise RuntimeError("Repeated result (retries are not acceptance): " + identifier)
+                tests[identifier] = match[3]
     return tests
 
 
@@ -380,23 +398,12 @@ def parse_ps_cpu(text):
     return rows
 
 
-def summarize_load(samples, limit=12):
-    """Average each process name's CPU share across samples; samples are lists of (percent, name)."""
-    totals = defaultdict(float)
-    for rows in samples:
-        for percent, name in rows:
-            totals[name] += percent
-    count = max(1, len(samples))
-    return [[name, round(total / count, 1)] for name, total in
-            sorted(totals.items(), key=lambda item: -item[1])[:limit]]
-
-
 class LoadSampler:
     """Records the host load average and busiest processes while a lane runs, so a slow
     runner's CPU consumers can be read from evidence instead of guessed."""
     def __init__(self, path, interval=15, read_ps=read_ps):
         self.path, self.interval, self.read_ps = path, interval, read_ps
-        self.samples, self.loads = [], []
+        self.cpu_totals, self.loads = defaultdict(float), []
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -406,7 +413,9 @@ class LoadSampler:
             rows = parse_ps_cpu(self.read_ps())
         except (OSError, subprocess.SubprocessError):
             rows = []
-        self.samples.append(rows)
+        # Keep totals by process name, not every process on every poll.
+        for percent, name in rows:
+            self.cpu_totals[name] += percent
         self.loads.append(load[0])
         busiest = ", ".join("%s %.0f%%" % (name, percent) for percent, name in rows[:8])
         handle.write(datetime.now(timezone.utc).strftime("%H:%M:%S") + " load %.1f %.1f %.1f | " % tuple(load) + busiest + "\n")
@@ -428,10 +437,12 @@ class LoadSampler:
         self.thread.join(timeout=30)
 
     def summary(self):
-        return {"log": str(self.path), "samples": len(self.samples),
+        count = len(self.loads)
+        busiest = sorted(self.cpu_totals.items(), key=lambda item: -item[1])[:12]
+        return {"log": str(self.path), "samples": count,
                 "load_1m_max": round(max(self.loads), 1) if self.loads else None,
                 "load_1m_mean": round(sum(self.loads) / len(self.loads), 1) if self.loads else None,
-                "busiest_processes": summarize_load(self.samples)}
+                "busiest_processes": [[name, round(total / count, 1)] for name, total in busiest]}
 
 
 class Run:
@@ -566,10 +577,10 @@ class Run:
         if lane["status"] == "failed":
             # Make the first actionable assertions visible while later lanes run.
             log = Path(lane["log"])
-            assertions = [line for line in (log.read_text(errors="replace").splitlines() if log.exists() else [])
-                          if ": error:" in line]
-            for line in assertions[:20]:
-                print(line, flush=True)
+            if log.exists():
+                with log.open(errors="replace") as handle:
+                    for line in islice((line for line in handle if ": error:" in line), 20):
+                        print(line.rstrip("\n"), flush=True)
         self.save()
 
     def save(self):

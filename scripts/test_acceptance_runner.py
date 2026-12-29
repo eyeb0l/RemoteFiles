@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 import platform
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -123,25 +124,33 @@ class HostLoadSamplerTests(unittest.TestCase):
     def test_ps_rows_are_parsed_and_summarized_by_average_process_share(self):
         rows = acceptance.parse_ps_cpu(" 95.0 /usr/libexec/backboardd\n 40.5 RemoteFiles\nbad line\n 12.0 /a/b/testmanagerd\n")
         self.assertEqual(rows, [(95.0, "backboardd"), (40.5, "RemoteFiles"), (12.0, "testmanagerd")])
-        summary = acceptance.summarize_load([rows, [(5.0, "backboardd"), (30.0, "SimRenderServer")]])
+        samples = iter(["95 /backboardd\n40.5 RemoteFiles\n12.0 /testmanagerd\n",
+                        "2 /backboardd\n3 /backboardd\n30 /SimRenderServer\n"])
+        sampler = acceptance.LoadSampler(Path("unused"), read_ps=lambda: next(samples))
+        self.assertEqual(sampler.summary()["busiest_processes"], [])
+        sampler.sample(io.StringIO())
+        sampler.sample(io.StringIO())
+        summary = sampler.summary()["busiest_processes"]
         self.assertEqual(summary[0], ["backboardd", 50.0])
         self.assertEqual([name for name, _ in summary], ["backboardd", "RemoteFiles", "SimRenderServer", "testmanagerd"])
 
     def test_sampler_records_load_while_running_and_survives_ps_failures(self):
-        calls = []
+        calls, sampled = [], threading.Event()
         def read_ps():
             calls.append(1)
+            if len(calls) == 3:
+                sampled.set()
             if len(calls) == 2:
                 raise OSError("ps unavailable")
             return " 80.0 /System/SimRenderServer\n"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lane-load.log"
             with acceptance.LoadSampler(path, interval=0.01, read_ps=read_ps) as sampler:
-                while len(calls) < 3:
-                    pass
+                self.assertTrue(sampled.wait(timeout=5), "sampler stopped after a failed ps")
             summary = sampler.summary()
             self.assertGreaterEqual(summary["samples"], 3)
-            self.assertEqual(summary["busiest_processes"][0][0], "SimRenderServer")
+            count = summary["samples"]
+            self.assertEqual(summary["busiest_processes"], [["SimRenderServer", round(80 * (count - 1) / count, 1)]])
             self.assertIsNotNone(summary["load_1m_max"])
             self.assertIn("load ", path.read_text())
             self.assertIn("SimRenderServer 80%", path.read_text())
@@ -227,6 +236,30 @@ class SimulatorSettleTests(unittest.TestCase):
 
 
 class LogResultTests(unittest.TestCase):
+    def test_streamed_log_handles_adjacent_results_and_a_splice_at_eof(self):
+        diagnostic = "2026-10-21 01:23:18.442121+0000 TestHost[1:2] [player] diagnostic\n"
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "test.log"
+            log.write_text("Test Case '-[Suite testFirst]' passed"
+                           "Test Case '-[Suite testSecond]' skipped (0 s).\n"
+                           f"Test Ca{diagnostic}se '-[Suite testLast]' failed{diagnostic}")
+            with patch.object(Path, "read_text", side_effect=AssertionError("read the entire log")):
+                self.assertEqual(acceptance.log_tests(log), {"Suite/testFirst": "passed", "Suite/testSecond": "skipped",
+                                                           "Suite/testLast": "failed"})
+
+    def test_failed_lane_prints_only_the_first_twenty_assertions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "test.log"
+            log.write_text("".join(f"file: error: message {n}\n" for n in range(25)))
+            run = acceptance.Run(root, root, {"commit": "fixture", "mode": "test", "source_tree_sha256": "fixture"})
+            lane = {"name": "fixture", "status": "failed", "errors": [], "log": str(log)}
+            with patch.object(Path, "read_text", side_effect=AssertionError("read the entire log")), \
+                    contextlib.redirect_stdout(io.StringIO()) as console:
+                run.tests(lane, {"Suite/testMissing"})
+            self.assertEqual([line for line in console.getvalue().splitlines() if ": error:" in line],
+                             [f"file: error: message {n}" for n in range(20)])
+
     def test_xcresult_timeout_is_reported_when_the_log_has_no_completed_result(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
