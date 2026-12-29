@@ -5,27 +5,31 @@ import Foundation
 public struct SearchQueryOptions: Sendable, Hashable {
     public var caseSensitive: Bool
     public var wholeWord: Bool
-    public var fileExtension: String
+    public var fileExtension: String {
+        didSet { extensions = Self.parseExtensions(fileExtension) }
+    }
+    // A live walk or saved index can check thousands of entries with the same filter.
+    public private(set) var extensions: Set<String>
 
     public init(caseSensitive: Bool = false, wholeWord: Bool = false, fileExtension: String = "") {
         self.caseSensitive = caseSensitive
         self.wholeWord = wholeWord
         self.fileExtension = fileExtension
+        extensions = Self.parseExtensions(fileExtension)
     }
 
-    public var extensions: Set<String> {
-        Set(fileExtension.split(separator: ",").map {
+    private static func parseExtensions(_ fileExtension: String) -> Set<String> {
+        guard !fileExtension.isEmpty else { return [] }
+        return Set(fileExtension.split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
         }.filter { !$0.isEmpty })
     }
 
     public func accepts(_ entry: RemoteEntry) -> Bool {
-        if fileExtension.isEmpty { return true }
-        let suffix = extensions
-        guard !suffix.isEmpty else { return true }
+        guard !extensions.isEmpty else { return true }
         guard entry.kind == .file else { return false }
-        return suffix.contains((entry.name as NSString).pathExtension.lowercased())
+        return extensions.contains((entry.name as NSString).pathExtension.lowercased())
     }
 
     public func range(in text: String, query: String, from lower: String.Index? = nil) -> Range<String.Index>? {

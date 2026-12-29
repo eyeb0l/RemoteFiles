@@ -36,6 +36,26 @@ final class SearchQueryOptionsTests: XCTestCase {
         XCTAssertNil(options.range(in: "needle\u{301}", query: "needle"))
     }
 
+    func testEditingExtensionsUpdatesOnlyThatCopyOfTheQuery() {
+        let report = RemoteEntry(name: "Report.MD", path: "/Report.MD", kind: .file)
+        let original = SearchQueryOptions(fileExtension: " .Md, md, .TXT. , ")
+        var edited = original
+        edited.fileExtension = "pdf"
+        XCTAssertFalse(edited.accepts(report))
+        XCTAssertEqual(edited, SearchQueryOptions(fileExtension: "pdf"))
+        XCTAssertEqual(original.extensions, ["md", "txt"])
+        XCTAssertTrue(original.accepts(report))
+
+        edited.fileExtension.append(", .md")
+        XCTAssertTrue(edited.accepts(report))
+        for empty in ["  , ... ", ""] {
+            edited.fileExtension = empty
+            XCTAssertTrue(edited.extensions.isEmpty)
+            XCTAssertTrue(edited.accepts(.init(name: "folder", path: "/folder", kind: .directory)))
+            XCTAssertEqual(edited.fileExtension, empty)
+        }
+    }
+
     func testExtensionFilterAcceptsFilesOnlyAndNormalizesUserInput() {
         let options = SearchQueryOptions(fileExtension: " .Md ")
         XCTAssertTrue(options.accepts(.init(name: "Report.MD", path: "/Report.MD", kind: .file)))
