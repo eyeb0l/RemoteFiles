@@ -205,6 +205,20 @@ extension StructuredText {
       return size
     }
 
+    // RemoteFiles: a list marker lines up with the first line of the item's first block. The guide's
+    // default value would count a later block with no text baseline, such as a code block, in that line.
+    func explicitAlignment(
+      of guide: VerticalAlignment,
+      in bounds: CGRect,
+      proposal: ProposedViewSize,
+      subviews: Subviews, cache: inout Cache
+    ) -> CGFloat? {
+      guard let first = subviews.first else { return nil }
+      let dimensions = first.dimensions(in: .init(width: proposal.width, height: nil))
+      if guide == .firstTextCenter { return bounds.minY + dimensions[guide] }
+      return dimensions[explicit: guide].map { bounds.minY + $0 }
+    }
+
     func placeSubviews(
       in bounds: CGRect,
       proposal: ProposedViewSize,
