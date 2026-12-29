@@ -77,8 +77,8 @@ Documents with Mermaid, math or embedded HTML use the rich renderer, which lays 
 ## Read source
 
 The bottom bar switches Markdown, HTML and SVG between **Rendered** and **Source**.
-If WebKit stops, the reader reloads the preview automatically (stopping immediately on a back-to-back failure during reload, and capping automatic recoveries at three per opened document). **Try Again** is available
-on the error screen, including when reading an offline copy.
+If WebKit stops, the reader reloads the preview once. If it stops again, the reader shows an error with **Try Again**,
+including when reading an offline copy.
 
 <img src="screenshots/reader-source-anchors-iphone.png" width="240" alt="Native selectable Swift source with syntax colors and wrapped lines on an iPhone simulator">
 

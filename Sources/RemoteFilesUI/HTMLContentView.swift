@@ -254,7 +254,6 @@ struct StaticHTMLWebView: UIViewRepresentable {
                     self.afterNativeGeometry(of: view) { [weak self] in
                         guard let self else { return }
                         self.finishedLoading = true
-                        self.markLoadSucceeded()
                         self.resumeTrackingIfNeeded()
                         self.restorePosition()
                         self.onFinish(false)
@@ -288,9 +287,8 @@ struct StaticHTMLWebView: UIViewRepresentable {
 /// changes. A replacement document owns a new session, even in a reused web view.
 @MainActor class WebReadingCoordinator: NSObject, UIScrollViewDelegate {
     var text: String?
+    /// This document has been loaded again after its WebKit process ended. A second end shows the error.
     private(set) var recovered = false
-    private var recoveryCount = 0
-    private static let maximumRecoveries = 3
     var navigation: WKNavigation?
     var initialNavigation = true
     var finishedLoading = false
@@ -304,8 +302,6 @@ struct StaticHTMLWebView: UIViewRepresentable {
     private var geometryObservation: NSKeyValueObservation?
     private var restorationTask: Task<Void, Never>?
     private var resizeCapture: Task<SavedReadingPosition.Anchor?, Never>?
-    private var rearmTask: Task<Void, Never>?
-    var recoveryRearmDelay: Duration = .seconds(2)
     private(set) var restoring = false
     private var applyingRestoration = false
     private var expectedOffset = CGPoint.zero
@@ -338,9 +334,7 @@ struct StaticHTMLWebView: UIViewRepresentable {
         resizeCapture?.cancel(); resizeCapture = nil
     }
     func beginLoading(_ text: String, recovering: Bool = false) {
-        rearmTask?.cancel(); rearmTask = nil
         recovered = recovering
-        recoveryCount = recovering ? recoveryCount + 1 : 0
         renewSession()
         revision = SavedReadingPosition.revision(for: text)
         self.text = text; initialNavigation = true; finishedLoading = false; restoring = false
@@ -349,19 +343,6 @@ struct StaticHTMLWebView: UIViewRepresentable {
         // own reset cannot look like a new non-touch scroll and cancel restoration.
         if recovering { view?.scrollView.setContentOffset(.zero, animated: false) }
         cancelGeometryWait()
-    }
-    /// A recovered WebContent process that stays up cleanly can recover again from a later
-    /// background memory kill (up to `maximumRecoveries`), while a crash during load breaks the loop.
-    func markLoadSucceeded() {
-        guard recovered, recoveryCount < Self.maximumRecoveries else { return }
-        rearmTask?.cancel()
-        let finishedNavigation = navigation, delay = recoveryRearmDelay
-        rearmTask = Task { [weak self] in
-            do { try await Task.sleep(for: delay) } catch { return }
-            guard let self, self.active, self.finishedLoading, self.navigation === finishedNavigation else { return }
-            self.recovered = false
-            self.rearmTask = nil
-        }
     }
     /// Preparation may discard replacement bytes and return to this loaded document.
     /// Reclaim only an unowned session for our revision, keeping the live viewport.
@@ -382,7 +363,6 @@ struct StaticHTMLWebView: UIViewRepresentable {
     @discardableResult
     func detach() -> Task<Void, Never> {
         active = false
-        rearmTask?.cancel(); rearmTask = nil
         restorationTask?.cancel(); captureTask?.cancel(); cancelGeometryWait()
         cancelResizeCapture()
         view?.layoutChanged = nil; view?.userScrolled = nil; view?.willResize = nil
