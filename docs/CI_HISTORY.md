@@ -22,6 +22,7 @@ say: those causes were never shown directly.
 | `NIOSSHError.channelSetupRejected` on a one-channel server | [A refused download](#17-november-2026-a-download-after-a-failed-preview-was-refused-once-and-not-asked-again) |
 | `InvalidTransition { phase: idle … }` | [Beside hosted failures](#invalidtransition-beside-hosted-failures) |
 | `App animations complete notification not received`, or a 60-second idle wait | [After Find closes](#idle-waits-after-find-closes), [with a menu open](#19-november-2026-an-open-menu-holds-xctests-idle-wait-twice) |
+| Typed text is missing, or a button pressed after typing does nothing | [29 December](#29-december-2026-tests-acted-before-typed-text-arrived) |
 | ⌘F does nothing | [A ⌘F taken by SpringBoard](#a-f-taken-by-springboard) |
 | A row is hittable but a tap on it does nothing | [Taps under the home indicator](#16-november-2026-ios-270-does-not-deliver-taps-under-the-home-indicator-to-folder-rows) |
 | A switch or the Rendered/Source control ignores a tap | [Switches](#switch-presses), [Source-mode tap](#source-mode-tap) |
@@ -38,6 +39,22 @@ say: those causes were never shown directly.
 To reproduce a starved runner, pause a process of a dedicated simulator with `SIGSTOP` for part of every 200 ms: the
 app for lost taps, `vot` for lost speech, `com.apple.WebKit.WebContent` for slow pages. Loading the Mac itself
 reproduced almost none of these.
+
+## 29 December 2026: tests acted before typed text arrived
+
+Two editing journeys failed in run 52403464664, each among the first tests on a new simulator, at a load of 70 to 130.
+One read a name 0.3 seconds after typing it and got the old one. The other pressed **Save Copy** and nothing happened.
+
+**Cause.** `typeText` can return before the text reaches the field. The second recording shows **Save Copy** still
+disabled when it was pressed, and the name appearing about two seconds after it was typed. iOS had just replaced the
+keyboard with its first-use tip, "Speed up your typing by sliding your finger across the letters", which each new
+simulator can show once. The first recording was cut short, so its cause is inferred.
+
+**Not reproduced.** An erased simulator with CI's services shows the tip at the same moment, but on a development Mac the
+text still arrived in time, also with the app or the keyboard's processes (`InputUI`, `kbd`) paused for most of each second.
+
+**Fix.** `typeAndWait` waits up to 20 seconds for the field to hold the text. Use it before reading a field or pressing a
+button that needs the text. Tests that wait for a result of typing, such as a Find count, do not need it.
 
 ## 26 December 2026: some runners stop answering once the simulator boots
 
