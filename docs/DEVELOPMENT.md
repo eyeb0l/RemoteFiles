@@ -95,6 +95,36 @@ Use the signed simulator test command for the actual Keychain tests: an unsigned
 
 The OpenSSH fixture binds loopback port 22222 (override `REMOTEFILES_TEST_PORT`) and starts a separate bastion on the next port (override `REMOTEFILES_TEST_JUMP_PORT`). Reserve both ports. Each server authorises only its own generated test keys in a temporary file, uses its own host keys/config, disables passwords/PAM, and cleans up on exit. The bastion forwards only to loopback test listeners, and its log is kept as `<lane>-sshd-jump.log`. It does not edit the Mac’s SSH configuration or existing keys. It runs under the current account, so tests intentionally touch only its generated fixture directory. Starting this fixture requires permission to run local loopback networking in restricted environments.
 
+### Focused checks on a shared Mac
+
+A Swift test filter limits execution. A fresh build can still compile the entire test
+target and its dependencies. Group the affected suites and let the build system
+update the same output directory after each edit. For example, for a search change
+that affects query options and folder matching, run
+
+```sh
+swift test -j 2 --force-resolved-versions --filter 'SearchQueryOptionsTests|FolderSearchTests'
+```
+
+For simulator checks use one `xcodebuild test` with `-jobs 2`, a worktree-local
+`-derivedDataPath`, `-onlyUsePackageVersionsFromResolvedFile` and one
+`-only-testing:` argument per affected suite. Keep the fixture and signing setup
+above when required. Check the result lists every requested suite and investigate
+unexpected skips. Rebuild after edits. Reserve `test-without-building` for the
+exact inputs and configuration already built.
+
+When coordinating work, give one agent the build for a given checkout. Share the
+commit, any uncommitted diff, command, destination and result with reviewers.
+Independent builds need separate output directories. Avoid starting competing builds
+during timing measurements.
+
+For profiling, start with a short recording of one interaction. Check free space
+on both the temporary and output volumes before extending it. An external trace
+destination can still leave large working files on the internal disk. Collect
+Allocations separately when a CPU sample or hitch recording leaves a memory
+question open. Keep the evidence needed to reproduce failures and clean up only
+your own disposable products.
+
 ### Latency benchmark
 
 Loopback has almost no latency, so it hides round-trip costs. `scripts/benchmark-latency.sh` starts the same isolated fixture and puts `scripts/latency_proxy.py`, a loopback TCP proxy that delays each direction by half the RTT, in front of it. It then times cold connect, listings, a symlink lookup, small and large reads, an unchanged reopen, a 3 MiB download, and [saving an edit, renaming, moving and deleting](FILE_MANAGEMENT.md#how-fast). Arguments are RTT in milliseconds (default 40), per-direction Mbit/s (default 0, unlimited) and runs (default 5); each `BENCH` line reports the median and fastest run.
