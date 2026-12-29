@@ -35,16 +35,70 @@ public enum PrivateKeyRedaction {
     /// For text that may hold part of a key, which `redact` needs more of to recognise. A line that only
     /// mentions a private key has no dashes, and a table or rule elsewhere in the document doesn't count.
     public static func hasKeyMarker(_ text: String) -> Bool {
-        for label in ["PRIVATE KEY", "SECRET KEY"] {
-            var rest = text.startIndex..<text.endIndex
-            while let found = text.range(of: label, options: .caseInsensitive, range: rest) {
-                let line = text.lineRange(for: found)
-                if text.range(of: "----", range: line) != nil { return true }
-                rest = max(line.upperBound, found.upperBound)..<text.endIndex
+        anyLine(of: text, hinting: [.keyName, .dashes]) { text in
+            for label in ["PRIVATE KEY", "SECRET KEY"] {
+                var rest = text.startIndex..<text.endIndex
+                while let found = text.range(of: label, options: .caseInsensitive, range: rest) {
+                    let line = text.lineRange(for: found)
+                    if text.range(of: "----", range: line) != nil { return true }
+                    rest = max(line.upperBound, found.upperBound)..<text.endIndex
+                }
             }
+            return false
         }
-        return false
     }
+
+    /// Whether a line names the private part of a PuTTY key, which `redact` hides only below the file's header.
+    public static func hasPuTTYPrivateField(_ text: String) -> Bool {
+        anyLine(of: text, hinting: .puttyField) { line in
+            ["Private-Lines:", "Private-MAC:"].contains { line.range(of: $0, options: .caseInsensitive) != nil }
+        }
+    }
+
+    // MARK: - Ruling lines out
+
+    /// What a line's bytes can't rule out.
+    private struct Hints: OptionSet {
+        let rawValue: UInt8
+        static let keyName = Hints(rawValue: 1), dashes = Hints(rawValue: 2), puttyField = Hints(rawValue: 4)
+    }
+
+    /// Whether `check` accepts a line. It runs only on lines that hint at all of `hints`, because Foundation's
+    /// case-insensitive search takes over a second on a large log. Hints only ever rule a line out.
+    ///
+    /// Besides ASCII letters, Foundation matches `K` (U+212A) for K and `ſ` (U+017F) for S. To rely on less than
+    /// that, this passes over everything that isn't ASCII, and doesn't miss a K or S that may have been part of it.
+    /// Lines end only at a line feed here: `check` sees the other line endings.
+    private static func anyLine(of text: String, hinting hints: Hints, where check: (String) -> Bool) -> Bool {
+        var text = text
+        return text.withUTF8 { bytes in
+            var start = 0, found: Hints = [], last8: UInt64 = 0
+            for index in 0...bytes.count {
+                if index == bytes.count || bytes[index] == 0x0A {
+                    if found.isSuperset(of: hints), check(String(decoding: bytes[start..<index], as: UTF8.self)) { return true }
+                    start = index + 1; found = []; last8 = 0
+                    continue
+                }
+                let byte = bytes[index]
+                guard byte < 0x80 else { continue }
+                // Lowercases letters, and leaves a space, `-` and `:` as they are.
+                last8 = last8 << 8 | UInt64(byte | 0x20)
+                switch byte {
+                case 0x2D:
+                    if last8 & 0xFFFF_FFFF == 0x2D2D_2D2D { found.insert(.dashes) }
+                case 0x59, 0x79:
+                    if keyNameEndings.contains(last8) { found.insert(.keyName) }
+                case 0x3A:
+                    if puttyFieldEndings.contains(last8) { found.insert(.puttyField) }
+                default: break
+                }
+            }
+            return false
+        }
+    }
+    private static let keyNameEndings = ["vate key", "ivate ey", "cret key", "ecret ey"].map(lastEight)
+    private static let puttyFieldEndings = ["e-lines:", "te-line:", "ate-mac:"].map(lastEight)
+    private static func lastEight(_ text: String) -> UInt64 { text.utf8.reduce(0) { $0 << 8 | UInt64($1) } }
 
     // MARK: - Recognizing a key
 

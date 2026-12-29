@@ -531,3 +531,170 @@ final class PrivateKeyRouteTests: XCTestCase {
         XCTAssertEqual(DocumentPolicy.decode(key, filename: "id_demo"), .privateKey)
     }
 }
+
+/// `hasKeyMarker` and `hasPuTTYPrivateField` rule lines out by their bytes before they search. These compare
+/// them with the searches alone, which they replaced and must never let more through than.
+final class PrivateKeyMarkerTests: XCTestCase {
+    /// The checks as they were before the byte pass. Keep them as they are: they are the reference.
+    private enum Reference {
+        static func hasKeyMarker(_ text: String) -> Bool {
+            for label in ["PRIVATE KEY", "SECRET KEY"] {
+                var rest = text.startIndex..<text.endIndex
+                while let found = text.range(of: label, options: .caseInsensitive, range: rest) {
+                    let line = text.lineRange(for: found)
+                    if text.range(of: "----", range: line) != nil { return true }
+                    rest = max(line.upperBound, found.upperBound)..<text.endIndex
+                }
+            }
+            return false
+        }
+        static func hasPuTTYPrivateField(_ text: String) -> Bool {
+            ["Private-Lines:", "Private-MAC:"].contains(where: { text.range(of: $0, options: .caseInsensitive) != nil })
+        }
+    }
+
+    /// Compares both checks with the reference, and returns whether each one matched.
+    @discardableResult
+    private func compare(_ text: String, file: StaticString = #filePath, line: UInt = #line) -> (marker: Bool, field: Bool) {
+        let marker = Reference.hasKeyMarker(text), field = Reference.hasPuTTYPrivateField(text)
+        if PrivateKeyRedaction.hasKeyMarker(text) != marker || PrivateKeyRedaction.hasPuTTYPrivateField(text) != field {
+            let scalars = text.unicodeScalars.prefix(400).map { $0.isASCII && $0.value >= 0x20 ? String($0) : "\\u{\(String($0.value, radix: 16))}" }
+            XCTFail("Expected marker \(marker), field \(field) for \(scalars.joined())", file: file, line: line)
+        }
+        return (marker, field)
+    }
+
+    private static let labels = ["private key", "secret key", "private-lines:", "private-mac:"]
+    private static let lineEndings = ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "\u{B}", "\u{C}"]
+
+    func testMarkersAreFoundWhateverTheirCaseLettersAndPosition() {
+        let found = [SyntheticKey.begin("RSA"), "---- begin ssh2 encrypted private key ----", "PGP Secret Key Block----",
+                     "----\u{212A}: private \u{212A}ey", "---- private \u{212A}EY", "---- \u{17F}ecret key", "---- \u{17F}ECRET \u{212A}EY"]
+        for marker in found {
+            for text in [marker, "a\n" + marker, marker + "\nb", "é日\n\(marker)\n😀", String(repeating: "x", count: 5_000) + marker] {
+                XCTAssertTrue(PrivateKeyRedaction.hasKeyMarker(text), "\(marker.unicodeScalars.map(\.value))")
+                compare(text)
+            }
+        }
+        for field in ["Private-Lines: 8", "PRIVATE-LINES:", "private-mac: 0", "x Private-MAC:", "Private-Line\u{17F}:"] {
+            XCTAssertTrue(PrivateKeyRedaction.hasPuTTYPrivateField("log\n" + field + "\n"))
+            compare("log\n" + field + "\n")
+        }
+        for text in ["", "\n", "private key", "----\nprivate key\n----", "private  key ----", "rivate key ----", "private key ---",
+                     "private\nkey ----", "Private-Lines", "Private-Lines :", "privé key ----", "pri\u{AD}vate key ----", "---- private\u{200B} key"] {
+            XCTAssertFalse(PrivateKeyRedaction.hasKeyMarker(text) || PrivateKeyRedaction.hasPuTTYPrivateField(text), text)
+            compare(text)
+        }
+        for ending in Self.lineEndings {
+            compare("private key" + ending + "----")
+            compare("---- " + ending + " secret key")
+            compare("Private-" + ending + "Lines:")
+        }
+    }
+
+    /// Everything Foundation might match for a letter, skip, or treat as part of the letter before it.
+    func testEveryUnusualScalarInEveryPlaceMatchesTheReference() {
+        let ranges: [ClosedRange<UInt32>] = [
+            0x00...0x24F, 0x2B0...0x36F, 0x483...0x489, 0x600...0x605, 0x61C...0x61C, 0x64B...0x65F, 0x180B...0x180F,
+            0x1D2C...0x1D6A, 0x1DC0...0x1EFF, 0x2000...0x214F, 0x24B6...0x24E9, 0x2C60...0x2C7F, 0x3000...0x3000, 0xA720...0xA7FF,
+            0xFB00...0xFB06, 0xFE00...0xFE0F, 0xFE20...0xFE2F, 0xFEFF...0xFEFF, 0xFF00...0xFF5E, 0xFFF0...0xFFFD,
+            0x1D400...0x1D433, 0x1F130...0x1F149, 0xE0000...0xE007F, 0xE0100...0xE0110,
+        ]
+        let scalars = ranges.flatMap { $0 }.compactMap(Unicode.Scalar.init)
+        for (index, scalar) in scalars.enumerated() {
+            // One label for each scalar, in turn, with the scalar in every place.
+            let label = Array((Self.labels[index % Self.labels.count] + "----").unicodeScalars)
+            for place in 0...label.count {
+                for replaced in 0...1 where place + replaced <= label.count {
+                    var text = String.UnicodeScalarView(label[..<place])
+                    text.append(scalar)
+                    text.append(contentsOf: label[(place + replaced)...])
+                    compare(String(text))
+                }
+            }
+        }
+    }
+
+    func testGeneratedTextMatchesTheReference() {
+        var random = SeededGenerator(state: 0x10_3A11)
+        let odd = ["\u{212A}", "\u{17F}", "\u{AD}", "\u{200B}", "\u{200D}", "\u{2060}", "\u{FEFF}", "\u{301}", "\u{345}", "\u{20DD}", "\u{FE0F}",
+                   "\u{130}", "\u{131}", "é", "e\u{301}", "ẞ", "ﬆ", "Ｋ", "ｐ", "日本", "😀", "👩‍💻", "🇬🇧", "가", "\u{1100}", "\u{A0}", "\u{FFFD}", "\0", "\u{1F}", "\u{7F}"]
+        let fillers = ["", " ", "x", "-", "--", "---", "----", "-----BEGIN ", "RSA ", "key", "KEY", "private", "secret", "priv", "ate key", "ret key",
+                       "Private-", "Lines:", "MAC:", ":", "2026-12-29 INFO worker ", "k", "s", "é", "日誌"]
+        var markers = 0, fields = 0, neither = 0
+        for _ in 0..<30_000 {
+            var text = ""
+            for _ in 0..<Int.random(in: 1...8, using: &random) {
+                switch Int.random(in: 0..<10, using: &random) {
+                case 0...3:
+                    // A label, with its case changed and perhaps some of it replaced, dropped or interrupted.
+                    for character in Self.labels.randomElement(using: &random)! {
+                        let cased = Bool.random(using: &random) ? character.uppercased() : String(character)
+                        switch Int.random(in: 0..<48, using: &random) {
+                        case 0: text += odd.randomElement(using: &random)!
+                        case 1, 2: text += cased + odd.randomElement(using: &random)!
+                        case 3: break
+                        case 4 where character == "k": text += "\u{212A}"
+                        case 5 where character == "s": text += "\u{17F}"
+                        default: text += cased
+                        }
+                    }
+                case 4, 5: text += "----"
+                case 6: text += Self.lineEndings.randomElement(using: &random)!
+                case 7: text += odd.randomElement(using: &random)!
+                default: text += fillers.randomElement(using: &random)!
+                }
+            }
+            let result = compare(text)
+            if result.marker { markers += 1 }
+            if result.field { fields += 1 }
+            if !result.marker, !result.field { neither += 1 }
+        }
+        // Enough of each kind that agreeing means something.
+        XCTAssertGreaterThan(markers, 3_000); XCTAssertGreaterThan(fields, 3_000); XCTAssertGreaterThan(neither, 3_000)
+    }
+
+    /// Bytes as a truncated or damaged file has them, repaired the way `String(decoding:)` does.
+    func testDamagedUTF8MatchesTheReference() {
+        var random = SeededGenerator(state: 0xBAD_5EED)
+        for _ in 0..<5_000 {
+            var bytes = Array(("é ---- " + Self.labels.randomElement(using: &random)! + " 日\n----").utf8)
+            for _ in 0..<Int.random(in: 1...3, using: &random) {
+                let place = Int.random(in: 0..<bytes.count, using: &random)
+                switch Int.random(in: 0..<3, using: &random) {
+                case 0: bytes[place] = UInt8.random(in: 0x80...0xFF, using: &random)
+                case 1: bytes.insert(UInt8.random(in: 0x80...0xFF, using: &random), at: place)
+                default: bytes.removeSubrange(place...); if bytes.isEmpty { bytes = [0xE2, 0x80] }
+                }
+            }
+            compare(String(decoding: bytes, as: UTF8.self))
+        }
+        // Text that Foundation made is stored as UTF-16, and can hold half of a surrogate pair.
+        for text in ["---- private key", "日 ---- private \u{212A}ey", "Private-Lines:"] {
+            compare(NSString(string: text) as String)
+        }
+    }
+
+    /// A line that hints at a key without holding one is searched, so many of them must stay linear.
+    func testManyLinesThatOnlyHintAtAKeyStayLinear() {
+        for line in ["2026-12-29 loaded private key from the agent\n", "---- privat\u{65}\u{301} key\n", "---- private\u{2028}private key\n"] {
+            let text = String(repeating: line, count: 2 * 1_024 * 1_024 / line.utf8.count)
+            let started = ContinuousClock.now
+            XCTAssertFalse(PrivateKeyRedaction.hasKeyMarker(text) || PrivateKeyRedaction.hasPuTTYPrivateField(text))
+            // Generous, as for `redact`: searching the rest of the text for each line would take hours.
+            XCTAssertLessThan(ContinuousClock.now - started, .seconds(60))
+        }
+    }
+}
+
+/// SplitMix64, so a failure can be repeated.
+private struct SeededGenerator: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var value = state
+        value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+        return value ^ (value >> 31)
+    }
+}
