@@ -295,7 +295,8 @@ def expected_tests(root, platform, directories):
         for path in sorted((root / directory).glob("*.swift")):
             active, stack, classname = True, [], None
             for line in path.read_text().splitlines():
-                directive = re.match(r"\s*#(if|elseif|else|endif)\b(.*)", line)
+                # Most lines are test bodies. Only run a pattern if its literal text is present.
+                directive = re.match(r"\s*#(if|elseif|else|endif)\b(.*)", line) if "#" in line else None
                 if directive:
                     kind, expression = directive.groups()
                     if kind in ("if", "elseif"):
@@ -319,9 +320,12 @@ def expected_tests(root, platform, directories):
                     continue
                 if not active:
                     continue
-                cls = re.search(r"\bclass\s+(\w+)\s*:\s*XCTestCase\b|\bextension\s+(\w+)\s*\{", line)
-                if cls:
-                    classname = cls[1] or cls[2]
+                if "class" in line or "extension" in line:
+                    cls = re.search(r"\bclass\s+(\w+)\s*:\s*XCTestCase\b|\bextension\s+(\w+)\s*\{", line)
+                    if cls:
+                        classname = cls[1] or cls[2]
+                if "func" not in line or "test" not in line:
+                    continue
                 method = re.search(r"\bfunc\s+(test\w+)\s*\(", line)
                 if method:
                     if not classname:

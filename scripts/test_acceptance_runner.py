@@ -99,6 +99,33 @@ class AcceptanceRunnerTests(unittest.TestCase):
             with acceptance.reserve_simulator("one", locks):
                 pass
 
+    def test_inventory_handles_modifiers_extensions_and_inactive_declarations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Example.swift").write_text("""final class First: XCTestCase {
+    @MainActor func  testBoth() {}
+}
+#if os(iOS)
+extension First {
+    func testPhone() {}
+}
+#else
+class Second: XCTestCase { func testMac() {} }
+#endif
+""")
+            self.assertEqual(acceptance.expected_tests(root, "iOS", ["."]), {"First/testBoth", "First/testPhone"})
+            self.assertEqual(acceptance.expected_tests(root, "macOS", ["."]), {"First/testBoth", "Second/testMac"})
+
+    def test_inventory_still_rejects_unknown_conditionals_and_duplicates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = "class Example: XCTestCase { func testOne() {} }\n"
+            for extra, message in [("  #if DEBUG\n#endif", "Unrecognized test conditional"),
+                                   ("extension Example { func testOne() {} }", "Duplicate test identifier")]:
+                with self.subTest(extra=extra), self.assertRaisesRegex(RuntimeError, message):
+                    (root / "Example.swift").write_text(first + extra)
+                    acceptance.expected_tests(root, "iOS", ["."])
+
     def test_every_simulator_skip_has_a_reason_and_an_inventoried_method(self):
         root = Path(__file__).resolve().parents[1]
         expected = acceptance.expected_tests(root, "iOS", ["Tests/RemoteFilesCoreTests", "Tests/RemoteFilesUITests"])
