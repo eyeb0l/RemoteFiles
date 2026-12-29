@@ -205,7 +205,7 @@ class SimulatorSettleTests(unittest.TestCase):
                      patch.object(acceptance, "settle_after_boot", return_value={"settled": settled}), \
                      patch.object(acceptance, "host_responds", return_value=responds):
                     stopped = self.assertRaisesRegex(RuntimeError, "stopped answering") if responds is False else contextlib.nullcontext()
-                    with stopped:
+                    with stopped, contextlib.redirect_stdout(io.StringIO()):  # GitHub would read the annotation it prints.
                         acceptance.boot_selected_simulator(run, "UDID")
                 last = run.metadata["phases"][-1]
                 self.assertEqual((last["name"], last["status"]), (phase, "failed" if responds is False else "passed"))

@@ -1,0 +1,31 @@
+name: Rerun lost Macs
+
+# GitHub sometimes loses contact with a hosted Mac, or the Mac stops answering before a test starts. This
+# runs those jobs again. It never checks out or runs a pull request's code: on this event the workflow and
+# the checkout come from the default branch, and the token may only read and re-run workflow runs.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write  # Runs the jobs again.
+  checks: read    # Reads why each job failed.
+  contents: read
+
+jobs:
+  rerun:
+    name: Rerun lost Macs
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Run the jobs again if every failed one lost its Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 -B scripts/rerun_lost_macs.py

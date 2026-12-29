@@ -41,7 +41,7 @@ class CIScopeTests(unittest.TestCase):
     def test_scripts_no_mac_lane_executes_start_no_mac_runner(self):
         for path in ("scripts/test_ci_scope.py", "scripts/testflight_release.py",
                      "scripts/benchmark_performance.py", "scripts/latency_proxy.py", "scripts/new_tool.py",
-                     "scripts/gate_guard.py"):
+                     "scripts/gate_guard.py", "scripts/rerun_lost_macs.py"):
             with self.subTest(path=path):
                 result = classify([path])
                 self.assertEqual(lanes(result), NOTHING)

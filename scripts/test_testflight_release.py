@@ -17,6 +17,11 @@ ROOT = Path(__file__).resolve().parent.parent
 GUARD = ROOT / "ci_scripts" / "ci_post_clone.sh"
 
 
+def pages(runs):
+    """What `gh api --paginate --slurp` prints, with the last check on a second page."""
+    return [{"check_runs": runs[:-1]}, {"check_runs": runs[-1:]}]
+
+
 def check(name, conclusion="success", started="2026-11-04T01:00:00Z", app=release.GITHUB_ACTIONS_APP_ID,
           status="completed", suite=None):
     run = {"name": name, "status": status, "conclusion": conclusion, "started_at": started, "app": {"id": app}}
@@ -264,7 +269,7 @@ class ReleaseFlowTests(unittest.TestCase):
         folder = self.root / "checks"
         folder.mkdir(exist_ok=True)
         runs = [name if isinstance(name, dict) else check(name) for name in names]
-        (folder / (commit + ".json")).write_text(json.dumps({"check_runs": runs}))
+        (folder / (commit + ".json")).write_text(json.dumps(pages(runs)))
 
     def release_command(self, *arguments, checks=release.REQUIRED_CHECKS + release.CODE_CHECKS):
         """Run the real command against the local origin, with `gh` replaced by recorded check runs.
@@ -273,10 +278,10 @@ class ReleaseFlowTests(unittest.TestCase):
         """
         tools = self.root / "tools"
         tools.mkdir(exist_ok=True)
-        (self.root / "checks.json").write_text(json.dumps({"check_runs": [check(name) for name in checks]}))
+        (self.root / "checks.json").write_text(json.dumps(pages([check(name) for name in checks])))
         gh = tools / "gh"
-        # The commit is the path component after "commits/".
-        gh.write_text('#!/bin/sh\ncommit=$(printf %s "$2" | sed -n "s|.*/commits/\\([0-9a-f]*\\)/.*|\\1|p")\n'
+        # The path is the last argument, and the commit its component after "commits/".
+        gh.write_text('#!/bin/sh\nfor path; do :; done\ncommit=$(printf %s "$path" | sed -n "s|.*/commits/\\([0-9a-f]*\\)/.*|\\1|p")\n'
                       'if [ -f "' + str(self.root / "checks") + '/$commit.json" ]; then cat "' + str(self.root / "checks") + '/$commit.json"\n'
                       'else cat "' + str(self.root / "checks.json") + '"; fi\n')
         gh.chmod(0o755)

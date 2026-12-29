@@ -93,6 +93,9 @@ the seven and none in which a test finished.
 **Not known.** Why the kernel takes all the CPU time on some runners and not others, and whether slimming
 prevents it or only makes it rarer. A runner that loses contact still leaves nothing behind.
 
+**Since then.** From midday on 27 December to the evening of the 28th, with the services off, 5 of 163 finished simulator jobs lost
+their Mac, each 46 to 48 minutes after it started. Those jobs now [run again by themselves](CI.md#lost-macs).
+
 ## 18 December 2026: Gate guard had not run since 2 December
 
 GitHub now blocks `pull_request_target` in public repositories unless an Actions policy allows it, so 72 **Gate guard** runs ended as
