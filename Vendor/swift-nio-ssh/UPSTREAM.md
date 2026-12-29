@@ -118,6 +118,11 @@ key, and cipher or MAC mismatches, throw the same error type as before without i
 that sets neither property. `SFTPIntegrationTests` and `OfferedAlgorithmsTests` cover these through the app;
 see [seeing and requiring it](../../docs/KEY_SUPPORT.md#seeing-and-requiring-it).
 
+Local addition: `NIOSSHHandler.sendKeepAlive()` sends the global request `keepalive@openssh.com`, asking for a
+reply, as OpenSSH's `ServerAliveInterval` does. Nothing sends it periodically; the app asks once when a read has
+gone unanswered ([when](../../docs/SSH_TRANSPORT.md#silent-connections)). A server that doesn't know the request must refuse it, which is as
+good an answer. `SilentConnectionSFTPIntegrationTests` covers it.
+
 Local addition: strict key exchange follows the initial proposal and directional `NEWKEYS` rules in
 [draft-ietf-sshm-strict-kex-03](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-strict-kex-03#section-3).
 The key-exchange state machine adds both role-specific marker families to the initial transcript.

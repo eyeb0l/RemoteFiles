@@ -134,6 +134,34 @@ final class DeviceChannelAcceptanceTests: XCTestCase {
         print("DEVICE_OUTAGE idle=\(resumed.ended) resumedFrom=\(resumed.resumedFrom) cancelDuringOutage=\(cancelEnded) connections=\(metrics.connections)")
     }
 
+    /// The phone's network changes without a word: open connections go silent and new ones work. One tap must succeed,
+    /// by itself, on a new connection; the next is ordinary; and a slow link must keep its connection.
+    func testASilentConnectionIsReplacedOnThePhone() async throws {
+        guard !environment.serverHelper else { throw XCTSkip("Only the lab's proxy can forget connections (scripts/device-lab.py)") }
+        var taps: [Duration] = []
+        for round in 1...5 {
+            let connection = try await fixture(environment.port).connect(for: self), service = connection.service, profile = connection.profile
+            _ = try await service.listDirectory(profile: profile, path: environment.root)
+            try await fault(environment.port, "forget")
+            let tapped = ContinuousClock.now
+            let listing = try await service.listDirectory(profile: profile, path: environment.root + "/tree")
+            taps.append(tapped.duration(to: .now))
+            XCTAssertEqual(listing.entries.count, 4)
+            _ = try await service.listDirectory(profile: profile, path: environment.root)
+            let connections = await service.metrics().connections
+            XCTAssertEqual(connections, 2, "Round \(round)")
+            await service.disconnect()
+        }
+        XCTAssertLessThan(try XCTUnwrap(taps.max()), .seconds(12), "Well inside the 15-second deadline")
+        let slow = try await fixture(environment.port).connect(for: self)
+        _ = try await slow.service.listDirectory(profile: slow.profile, path: environment.root)
+        try await fault(environment.port, "shape 3000ms 0ms 0% none")
+        _ = try await slow.service.listDirectory(profile: slow.profile, path: environment.root + "/tree")
+        let kept = await slow.service.metrics().connections
+        XCTAssertEqual(kept, 1, "Three seconds a round trip is slow, not dead")
+        print("DEVICE_SILENT taps=\(taps)")
+    }
+
     /// A server allowing one session channel: search before browsing, browsing during a folder save, a download, and
     /// cancelling a save that borrowed browsing's channel, all on one connection from the phone.
     func testOneChannelServerOnThePhone() async throws {

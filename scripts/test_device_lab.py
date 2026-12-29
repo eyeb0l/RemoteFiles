@@ -138,6 +138,22 @@ class ProxyBehaviourTests(unittest.TestCase):
         self.assertEqual(len(data), 1000)
         self.assertTrue(next(iter(status.values()))["blackhole"])
 
+    def test_forget_silences_open_connections_and_not_new_ones(self):
+        async def scenario(reader, writer, fault, control):
+            await self.fetch(reader, writer, 10)
+            await fault("forget")
+            writer.write(b"10\n")
+            await writer.drain()
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.read(10), 0.5)
+            later = await asyncio.open_connection("127.0.0.1", self.listen_port(control))
+            await asyncio.wait_for(self.fetch(*later, 1000), 5)
+            await fault("clear")
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.read(10), 0.5)
+            later[1].close()
+        self.run_scenario(scenario)
+
     def test_reset_ends_open_connections(self):
         async def scenario(reader, writer, fault, control):
             await self.fetch(reader, writer, 10)

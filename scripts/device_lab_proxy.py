@@ -8,10 +8,11 @@ proxied port at a time, without root, firewall rules or traffic control:
   blackhole                           stop moving bytes both ways; new connections are held silent
   restore                             move held bytes again
   clear                               no shaping and no blackhole
+  forget                              lose everything on the connections open now, for good; new ones work
   reset                               end every open connection with a TCP reset
 
-The grammar is the one Tests/DeviceAcceptance/fault-gate.sh accepts, so the device suites run
-unchanged. LOSS must be 0%: packet loss needs a kernel (tc netem on a Linux host, see
+But for forget, the grammar is the one Tests/DeviceAcceptance/fault-gate.sh accepts, so the device
+suites run unchanged. LOSS must be 0%: packet loss needs a kernel (tc netem on a Linux host, see
 Tests/NetworkFaultAcceptance). A blackhole here stops the proxy reading and writing; the phone's own
 TCP stack still sees the proxy alive, exactly as it does when a route drops packets silently.
 
@@ -44,7 +45,7 @@ def parse_command(line, ports):
     """Validate 'PORT ACTION ARGS' against the gate grammar. Returns (port, action, shape-or-None)."""
     parts = line.strip().split(" ", 2)
     if len(parts) < 2 or not parts[0].isdigit():
-        raise FaultError("expected: PORT shape|blackhole|restore|clear|reset")
+        raise FaultError("expected: PORT shape|blackhole|restore|clear|forget|reset")
     port, action = int(parts[0]), parts[1]
     rest = parts[2] if len(parts) == 3 else ""
     if port not in ports:
@@ -58,7 +59,7 @@ def parse_command(line, ports):
             raise FaultError("packet loss needs a Linux host with tc (Tests/NetworkFaultAcceptance)")
         return port, action, {"delay_ms": delay, "jitter_ms": jitter,
                               "rate_bps": None if rate == "none" else int(rate[:-4]) * 1_000_000}
-    if action in ("blackhole", "restore", "clear", "reset"):
+    if action in ("blackhole", "restore", "clear", "forget", "reset"):
         if rest:
             raise FaultError("denied")
         return port, action, None
@@ -77,6 +78,7 @@ class Faults:
         self.connections = set()
         self.handlers = set()  # one task per proxied connection
         self.clients = 0
+        self.opened = self.forgotten = 0  # connections so far, and how many of the first are forgotten
 
     def apply(self, action, shape):
         if action == "shape":
@@ -89,6 +91,8 @@ class Faults:
         elif action == "clear":
             self.delay, self.jitter, self.rate = 0.0, 0.0, None
             self.flowing.set()
+        elif action == "forget":
+            self.forgotten = self.opened
         elif action == "reset":
             for writer in list(self.connections):
                 reset(writer)
@@ -113,7 +117,7 @@ def reset(writer):
     writer.transport.abort()
 
 
-async def pump(reader, writer, faults, replies):
+async def pump(reader, writer, faults, replies, number):
     """Copy one direction. Reading runs ahead of delayed writes through a bounded queue."""
     queue = asyncio.Queue()
     budget = asyncio.Semaphore(QUEUE_BYTES // CHUNK)
@@ -123,6 +127,11 @@ async def pump(reader, writer, faults, replies):
             while True:
                 await faults.flowing.wait()
                 data = await reader.read(CHUNK)
+                if number <= faults.forgotten:
+                    if data:
+                        continue
+                    if replies:
+                        return  # The phone isn't told that the server gave up on it.
                 await budget.acquire()
                 due = time.monotonic()
                 if replies and faults.delay:
@@ -153,6 +162,8 @@ async def pump(reader, writer, faults, replies):
                     if writer.can_write_eof():
                         writer.write_eof()
                     return
+                if number <= faults.forgotten:
+                    continue
                 writer.write(data)
                 await writer.drain()
         except (ConnectionError, OSError):
@@ -170,14 +181,16 @@ async def handle(client_reader, client_writer, target, faults):
     faults.handlers.add(task)
     faults.connections.add(client_writer)
     faults.clients += 1
+    faults.opened += 1
+    number = faults.opened
     server_writer = None
     try:
         # A blackholed port takes the connection but says nothing, like a route that drops replies.
         await faults.flowing.wait()
         server_reader, server_writer = await asyncio.open_connection(*target)
         faults.connections.add(server_writer)
-        await asyncio.gather(pump(client_reader, server_writer, faults, False),
-                             pump(server_reader, client_writer, faults, True))
+        await asyncio.gather(pump(client_reader, server_writer, faults, False, number),
+                             pump(server_reader, client_writer, faults, True, number))
     except (ConnectionError, OSError, asyncio.CancelledError):
         pass
     finally:

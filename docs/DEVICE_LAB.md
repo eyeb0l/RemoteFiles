@@ -29,7 +29,7 @@ under `/usr/bin/python3`; project generation picks a Python 3.12 or later from `
 | `doctor [--json]` | Checks host load and disk, Xcode, signing, SSH session (signing fails over SSH), Python, `DevToolsSecurity`, Tailscale and the device's tailnet route (direct or relayed), Little Snitch, pairing, tunnel, lock state, Developer Mode, the installed lab build and the fixture. Ends with what only a person can do. |
 | `wait` | Waits until the device is reachable and unlocked. `test` does this itself (`--wait`). |
 | `server start/stop/status [--env]` | Three loopback `sshd`s (main, `MaxSessions 1`, fault control) behind a user-space proxy on the Mac's tailnet address. Files, keys and logs live in `~/Library/Developer/RemoteFilesDeviceLab/server`. The data daemons allow SFTP only (no shell, exec, TTY or forwarding), from an SFTP server that a sandbox profile confines to the fixture's files; keys carry `restrict`, and `stop` removes the keys the app generated. |
-| `fault PORT ACTION` | `shape DELAYms JITTERms 0% RATEmbit\|none`, `blackhole`, `restore`, `clear`, `reset`. |
+| `fault PORT ACTION` | `shape DELAYms JITTERms 0% RATEmbit\|none`, `blackhole`, `restore`, `clear`, `reset`, and `forget`: the connections open now go silent for good while new ones work, as when a phone leaves Wi-Fi. |
 | `build` | Copies the worktree (respecting `.gitignore`) into a durable snapshot, adds `Tests/DeviceAcceptance`, regenerates the project, rewrites the bundle ID to `dev.iris.RemoteFilesLab` and the name to "RF Lab", stamps the build number, and builds for testing: Debug by default, or `--configuration Release`, built with testability so the hosted tests compile, for timing. |
 | `install` | Installs that build and checks the device reports the stamped build number. |
 | `test` | Runs suites from the last build, refusing one whose app or test sources differ from the worktree (`--allow-stale` to override). Applies looks, reacts to test output (below), collects crash reports, restores settings and writes `summary.json`. A selection passes only if every named test, and at least one test of every named class, passed: skips alone fail. |
@@ -47,7 +47,8 @@ markers the tests printed, what the lab did). Nothing goes to `/private/tmp`, wh
 ## Suites
 
 - **channel** — `DeviceChannelAcceptanceTests`: cancelling a download, a folder save and a content search;
-  an idle deadline, resume and a short outage on the phone's own socket; a one-channel server. Faults come from
+  an idle deadline, resume and a short outage on the phone's own socket; a connection that goes silent while new
+  ones work; a one-channel server. Faults come from
   the test through the control port. The fixture is macOS, so the app searches over SFTP; the Linux server
   helper's cancellation still needs the [Linux fixture](../Tests/DeviceAcceptance/README.md).
 - **transfers** — the real-server journeys of 21 November ([record](REAL_SERVER_ACCEPTANCE.md#21-november-2026-transfers-on-ipad)).
