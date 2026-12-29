@@ -4,6 +4,7 @@ rewrites. No device, Xcode, sshd or Tailscale needed."""
 import asyncio
 import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -54,10 +55,11 @@ class ProxyBehaviourTests(unittest.TestCase):
 
     def run_scenario(self, scenario):
         async def main():
-            self.dials = 0
+            self.dials, self.peers = 0, []
 
             async def server(reader, writer):
                 self.dials += 1
+                self.peers.append(writer)
                 with contextlib.suppress(ConnectionError):
                     while True:
                         line = await reader.readline()
@@ -153,6 +155,33 @@ class ProxyBehaviourTests(unittest.TestCase):
                 await asyncio.wait_for(reader.read(10), 0.5)
             later[1].close()
         self.run_scenario(scenario)
+
+    def test_a_server_ending_a_forgotten_connection_is_hidden_and_logged(self):
+        endings = {"EOF": lambda writer: writer.close(), "reset": proxy.reset}
+        for how, end in endings.items():
+            # Afterwards, and while the ending is already on its way to the phone.
+            for ends_first in (False, True):
+                async def scenario(reader, writer, fault, control):
+                    await self.fetch(reader, writer, 10)
+                    if ends_first:
+                        await fault("shape 500ms 0ms 0% none")
+                        writer.write(b"10\n")
+                        await writer.drain()
+                        await asyncio.sleep(0.1)
+                        end(self.peers[0])
+                        await asyncio.sleep(0.1)
+                    await fault("forget")
+                    if not ends_first:
+                        end(self.peers[0])
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(reader.read(10), 1)
+                with self.subTest(how=how, ends_first=ends_first), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.run_scenario(scenario)
+                events = [line.split(" ", 2)[2] for line in output.getvalue().splitlines() if line[:1].isdigit()]
+                ending = f"#1 server {how}" + ("" if ends_first else " hidden")
+                expected = [ending, "fault forget"] if ends_first else ["fault forget", ending]
+                self.assertEqual([event for event in events if event in expected], expected, events)
+                self.assertEqual(events[0], "#1 opened")
 
     def test_reset_ends_open_connections(self):
         async def scenario(reader, writer, fault, control):

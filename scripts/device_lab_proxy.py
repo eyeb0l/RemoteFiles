@@ -4,7 +4,8 @@
 The phone connects to a proxy port; the proxy forwards to a loopback-only sshd. Faults apply to one
 proxied port at a time, without root, firewall rules or traffic control:
 
-  shape DELAY JITTER LOSS RATE|none   delay (and jitter) replies by DELAY and pace them at RATE
+  shape DELAY JITTER LOSS RATE|none   delay (and jitter) replies by DELAY and pace them at RATE; a
+                                      server's reset isn't delayed
   blackhole                           stop moving bytes both ways; new connections are held silent
   restore                             move held bytes again
   clear                               no shaping and no blackhole
@@ -15,6 +16,9 @@ But for forget, the grammar is the one Tests/DeviceAcceptance/fault-gate.sh acce
 suites run unchanged. LOSS must be 0%: packet loss needs a kernel (tc netem on a Linux host, see
 Tests/NetworkFaultAcceptance). A blackhole here stops the proxy reading and writing; the phone's own
 TCP stack still sees the proxy alive, exactly as it does when a route drops packets silently.
+
+It prints, with the time, each connection's opening, each fault, and how each side ended, 'hidden' if
+'forget' kept that from the phone. Ports and connection numbers only.
 
   device_lab_proxy.py serve --control SOCKET --listen HOST:PORT=TARGET_HOST:TARGET_PORT ...
   device_lab_proxy.py send --control SOCKET 'PORT ACTION ...'
@@ -69,7 +73,8 @@ def parse_command(line, ports):
 class Faults:
     """Per-listener fault state shared by its connections."""
 
-    def __init__(self):
+    def __init__(self, port=0):
+        self.port = port
         self.delay = 0.0
         self.jitter = 0.0
         self.rate = None  # bytes per second, replies only, as netem shapes the fixture's egress
@@ -79,6 +84,10 @@ class Faults:
         self.handlers = set()  # one task per proxied connection
         self.clients = 0
         self.opened = self.forgotten = 0  # connections so far, and how many of the first are forgotten
+
+    def log(self, event):
+        now = time.time()
+        print(f"{time.strftime('%H:%M:%S', time.localtime(now))}.{int(now * 1000) % 1000:03d} {self.port} {event}", flush=True)
 
     def apply(self, action, shape):
         if action == "shape":
@@ -93,6 +102,7 @@ class Faults:
             self.flowing.set()
         elif action == "forget":
             self.forgotten = self.opened
+            self.log(f"forgets #1 to #{self.opened}")
         elif action == "reset":
             for writer in list(self.connections):
                 reset(writer)
@@ -122,24 +132,27 @@ async def pump(reader, writer, faults, replies, number):
     queue = asyncio.Queue()
     budget = asyncio.Semaphore(QUEUE_BYTES // CHUNK)
 
+    def ended(how):
+        hidden = " hidden" if replies and number <= faults.forgotten else ""
+        faults.log(f"#{number} {'server' if replies else 'phone'} {how}{hidden}")
+
     async def read():
         try:
             while True:
                 await faults.flowing.wait()
                 data = await reader.read(CHUNK)
-                if number <= faults.forgotten:
-                    if data:
-                        continue
-                    if replies:
-                        return  # The phone isn't told that the server gave up on it.
+                if data and number <= faults.forgotten:
+                    continue
                 await budget.acquire()
                 due = time.monotonic()
                 if replies and faults.delay:
                     due += faults.delay + (random.uniform(-faults.jitter, faults.jitter) if faults.jitter else 0)
                 await queue.put((due, data))
                 if not data:
+                    ended("EOF")
                     return
-        except (ConnectionError, OSError):
+        except (ConnectionError, OSError) as error:
+            ended("reset" if isinstance(error, ConnectionResetError) else type(error).__name__)
             await queue.put((time.monotonic(), b""))
 
     async def write():
@@ -158,12 +171,12 @@ async def pump(reader, writer, faults, replies, number):
                 if wait > 0:
                     await asyncio.sleep(wait)
                 await faults.flowing.wait()
+                if number <= faults.forgotten and (data or replies):
+                    continue  # Nor is the phone told that the server ended or reset the connection.
                 if not data:
                     if writer.can_write_eof():
                         writer.write_eof()
                     return
-                if number <= faults.forgotten:
-                    continue
                 writer.write(data)
                 await writer.drain()
         except (ConnectionError, OSError):
@@ -183,6 +196,7 @@ async def handle(client_reader, client_writer, target, faults):
     faults.clients += 1
     faults.opened += 1
     number = faults.opened
+    faults.log(f"#{number} opened")
     server_writer = None
     try:
         # A blackholed port takes the connection but says nothing, like a route that drops replies.
@@ -205,7 +219,7 @@ async def handle(client_reader, client_writer, target, faults):
 async def serve(control, listens):
     faults, servers = {}, []
     for listen_host, listen_port, target_host, target_port in listens:
-        state = faults[listen_port] = Faults()
+        state = faults[listen_port] = Faults(listen_port)
 
         def accept(reader, writer, state=state, target=(target_host, target_port)):
             return handle(reader, writer, target, state)
@@ -218,6 +232,7 @@ async def serve(control, listens):
                 reply = json.dumps({str(port): state.describe() for port, state in faults.items()})
             else:
                 port, action, shape = parse_command(line, set(faults))
+                faults[port].log("fault " + line.split(" ", 1)[1])
                 faults[port].apply(action, shape)
                 reply = "ok " + json.dumps(faults[port].describe())
         except FaultError as error:

@@ -52,6 +52,21 @@ never cause any of this. If the second connection can't be opened, say because a
 at its usual deadline, and the next request connects again and shows why. A connection is replaced this way at most
 once a minute.
 
+Limits:
+
+- Everything above shares the read's one 15-second deadline, connecting included; only a listing whose entries keep
+  arriving gets longer. A second connection that goes silent too, or an old one that ends late, therefore can't keep
+  a tap waiting beyond it. On links with round trips much over a second there isn't time for both: the read fails at
+  its deadline, and the next one uses the new connection, even if it is still being opened, provided the server has
+  answered on it within the last few seconds.
+- Silence is counted from the start of the read. If the connection dies after anything has arrived since then, even
+  on another channel, the read fails at its deadline and its connection isn't replaced. The next request hears
+  nothing from the start, so it is answered by a new connection as above.
+- A server that ignores the keepalive, against [RFC 4254](https://datatracker.ietf.org/doc/html/rfc4254#section-4), and
+  takes longer to answer than steps 1 and 2 and signing in, is taken for dead. That costs one more login: the read is
+  asked again, and a transfer on the old connection finishes there. As for any abandoned read, one that the old
+  connection still hasn't answered after its deadline and the five-second grace closes that connection.
+
 Nothing runs while the app is idle. Going to the background closes connections, so returning always opens new
 ones. A change of network path isn't acted on by itself: a VPN such as Tailscale keeps its connections through one, after
 a few seconds' silence.
