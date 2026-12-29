@@ -121,8 +121,13 @@ final class AppModel {
     /// Counts what uploads and copies have added to each folder and what was renamed, moved, deleted or
     /// saved in it, so one on screen lists itself again. The queue keeps the count, since every window
     /// shares it: the change may have been made in another. A window without a queue counts its own.
-    func folderChangeCount(_ id: UUID, path: String) -> Int {
-        (transfers?.arrivals(on: id, in: path) ?? 0) &+ files.changeCount(id, path: path)
+    func folderChangeCount(_ id: UUID, path: String) -> Int { folderArrivalCount(id, path: path) &+ folderEditCount(id, path: path) }
+    /// The uploads and copies among them.
+    func folderArrivalCount(_ id: UUID, path: String) -> Int { transfers?.arrivals(on: id, in: path) ?? 0 }
+    /// What was renamed, moved, deleted or saved among them. A listing begun before one of these may still
+    /// hold what has gone, so it is never shown after it.
+    func folderEditCount(_ id: UUID, path: String) -> Int {
+        (transfers?.changes(on: id, in: path) ?? 0) &+ files.changeCount(id, path: path)
     }
     /// Deletions, moves, renames and saved edits asked for on servers. See FileManagementModel.swift.
     let files = FileActivity()

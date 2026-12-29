@@ -1008,6 +1008,108 @@ final class PerformanceBenchmarkTests: XCTestCase {
         }
         recorder.flush()
     }
+
+    /// A batch of uploads landing in a folder on screen, still and while it is scrolled: when the first and the
+    /// last of them show, how often the rows are replaced, and what that costs the main thread. By default a
+    /// stand-in server takes as long to list a folder and take a file as one 40 ms away did. With
+    /// `REMOTEFILES_BENCHMARK_ARRIVALS_PORT`, a route to the OpenSSH fixture, the app's own connections are used.
+    @MainActor func testFolderScreenWhileFilesArrive() async throws {
+        let recorder = BenchmarkRecorder(label: environment["REMOTEFILES_BENCHMARK_LABEL"] ?? "unlabelled")
+        let sizes = (environment["REMOTEFILES_BENCHMARK_SCREEN_SIZES"] ?? (measuring ? "100,2000,10000" : "100")).split(separator: ",").compactMap { Int($0) }
+        let uploads = Int(environment["REMOTEFILES_BENCHMARK_ARRIVALS"] ?? "") ?? (measuring ? 20 : 3)
+        let port = environment["REMOTEFILES_BENCHMARK_ARRIVALS_PORT"].flatMap { Int($0) }
+        let drops = environment["REMOTEFILES_BENCHMARK_ARRIVALS_DROP"] == "1"
+        let modes = (environment["REMOTEFILES_BENCHMARK_ARRIVALS_MODES"] ?? "still,scrolling").split(separator: ",").map(String.init)
+        for size in sizes {
+            for (mode, _) in modes.flatMap({ mode in (0..<runs).map { (mode, $0) } }) {
+                let name = "\(mode).\(size)", folder: String, model: AppModel, profile: ConnectionProfile
+                if let port {
+                    let fixture = try OpenSSHFixture(port: port), stores = try OpenSSHStores(fixture: fixture)
+                    let key = try await stores.identity.generate(name: "Arrivals")
+                    try fixture.authorize(key.publicKey)
+                    let created = fixture.files + "/arrivals-" + UUID().uuidString
+                    try FileManager.default.createDirectory(atPath: created, withIntermediateDirectories: false)
+                    for index in 0..<size { FileManager.default.createFile(atPath: created + "/IMG_\(10_000 + index) holiday.jpg", contents: nil) }
+                    folder = try XCTUnwrap(realpath(created, nil).map { path in defer { free(path) }; return String(cString: path) })
+                    profile = ConnectionProfile(name: "Bench", host: "127.0.0.1", port: port, username: fixture.username,
+                                                identityID: key.id, startingDirectory: folder)
+                    model = try AppModel(directory: temporaryURL(), identities: stores.identity)
+                    await model.load()
+                    model.metadata.identities = [key]
+                    let publicKey = try String(contentsOfFile: fixture.directory + "/host.pub", encoding: .utf8)
+                    try await model.trust.trustUnknown(endpoint: HostEndpoint(host: "127.0.0.1", port: port),
+                                                       key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: publicKey)))
+                } else {
+                    folder = "/bench"
+                    profile = ConnectionProfile(name: "Bench", host: "fixture.invalid", username: "bench", identityID: UUID(), startingDirectory: folder)
+                    model = try AppModel(directory: temporaryURL(), fileService: BenchmarkReceivingFolderService(size: size, paced: measuring))
+                    await model.load()
+                }
+                model.metadata.connections = [profile]
+                try await model.saveAndLoad()
+                model.routes = [.folder(profile.id, folder)]
+                let window = try TestWindow.show(NavigationStack { FolderView(model: model, profile: profile, requestedPath: folder) })
+                defer { window.close() }
+                func list() -> UICollectionView? { window.views(UICollectionView.self).first }
+                func rows() -> Int { list().map { list in (0..<list.numberOfSections).reduce(0) { $0 + list.numberOfItems(inSection: $1) } } ?? 0 }
+                try await waitUntil("\(size) rows, has \(rows())") { rows() == size }
+                try await Task.sleep(for: .milliseconds(measuring ? 1_500 : 50))
+                let staged = temporaryURL()
+                try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+                let files = (0..<uploads).map { staged.appendingPathComponent("UP_\($0).txt") }
+                for file in files { try Data(repeating: 65, count: 20_000).write(to: file) }
+                let queue = try XCTUnwrap(model.transfers)
+                func landed() -> Int { queue.items.filter { $0.state == .completed }.count }
+                let bytes = Self.received(), frames = FrameSampler(), turns = MainThreadMeter()
+                frames.start(); turns.start()
+                defer { frames.stop(); turns.stop() }
+                let started = ContinuousClock.now
+                await model.enqueueUploads(files, to: profile, directory: folder)
+                var first: Double?, last = started, count = 0, shown = size, replacements = 0, dropped = false
+                let limit = ContinuousClock.now + .seconds(240)
+                // Everything has landed, or failed with the connection, and the list has caught up.
+                while queue.items.contains(where: \.isPending) || shown != size + landed() {
+                    guard ContinuousClock.now < limit else { XCTFail("\(name): \(landed()) landed and \(shown - size) show"); break }
+                    if mode == "scrolling", let list = list() {
+                        let end = max(0, list.contentSize.height - list.bounds.height), next = list.contentOffset.y + 32
+                        list.setContentOffset(CGPoint(x: 0, y: next > end ? 0 : next), animated: false)
+                    }
+                    try await Task.sleep(for: .milliseconds(8))
+                    if landed() != count { count = landed(); last = .now }
+                    let now = rows()
+                    if now != shown { replacements += 1; shown = now; if first == nil { first = started.elapsedMilliseconds } }
+                    if drops, !dropped, count == uploads / 4 {
+                        dropped = true // The relay closes every connection once when it sees this file.
+                        FileManager.default.createFile(atPath: try OpenSSHFixture().directory + "/drop", contents: nil)
+                    }
+                }
+                let late = last.elapsedMilliseconds, whole = started.elapsedMilliseconds
+                // The last replacement is laid out and drawn after the list first counts its rows.
+                try await Task.sleep(for: .milliseconds(measuring ? 400 : 20))
+                turns.stop(); frames.stop()
+                if !drops { XCTAssertEqual(landed(), uploads, name) }
+                recorder.add("arrivals.firstVisible.\(name)", value: first ?? whole)
+                recorder.add("arrivals.lastVisible.\(name)", value: late)
+                recorder.add("arrivals.batch.\(name)", value: whole - late)
+                recorder.add("arrivals.replacements.\(name)", value: Double(replacements), unit: "times")
+                recorder.add("arrivals.landed.\(name)", value: Double(landed()), unit: "files")
+                recorder.add("arrivals.mainCPU.\(name)", value: turns.cpuMilliseconds)
+                recorder.add("arrivals.mainBusy.\(name)", value: turns.busyMilliseconds)
+                recorder.add("arrivals.longestTurn.\(name)", value: turns.longestMilliseconds)
+                recorder.add("arrivals.longestFrame.\(name)", value: frames.longestGapMilliseconds)
+                recorder.add("arrivals.missedShare.\(name)", value: frames.missedShare * 100, unit: "%")
+                XCTAssertEqual(rows(), size + landed(), "\(name): the folder ends with what landed")
+                if let bytes, let after = Self.received() { recorder.add("arrivals.receivedKiB.\(name)", value: Double(after - bytes) / 1_024, unit: "KiB") }
+                if port != nil { await model.disconnect(); try? FileManager.default.removeItem(atPath: folder) }
+            }
+        }
+        recorder.flush()
+    }
+    /// Bytes the relay in front of the fixture has passed towards the app, when it counts them.
+    private static func received() -> Int? {
+        ProcessInfo.processInfo.environment["REMOTEFILES_BENCHMARK_ARRIVALS_TOTALS"].flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+            .flatMap { try? JSONDecoder().decode([String: Int].self, from: $0) }?.filter { $0.key.hasSuffix("-down") }.values.reduce(0, +)
+    }
     #endif
 }
 
@@ -1250,6 +1352,73 @@ private actor BenchmarkArrivingFolderService: FakeFileService, ProgressiveFolder
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data { Data() }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unavailable("Not used")
+    }
+}
+
+/// A folder that takes uploads. Listing it and sending a file take about as long as they did over OpenSSH
+/// 40 ms away: 0.1 s to list 100 names, 0.3 s for 2,000, 1 s for 10,000, and 0.28 s a file.
+private actor BenchmarkReceivingFolderService: FakeFileService, BackgroundFolderListing, RemoteFileUploading {
+    private var entries: [RemoteEntry]
+    private let paced: Bool
+    init(size: Int, paced: Bool) {
+        entries = (0..<size).map { .init(name: "IMG_\(10_000 + $0) holiday.jpg", path: "/bench/IMG_\(10_000 + $0) holiday.jpg", kind: .file, size: 0) }
+        self.paced = paced
+    }
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot { .init(path: path, entries: entries) }
+    func listDirectoryInBackground(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot? {
+        let found = DirectorySnapshot(path: path, entries: entries)
+        if paced { try await Task.sleep(for: .milliseconds(90 + entries.count * 9 / 100)) }
+        return found
+    }
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        let version = try await source.describe()
+        await started(version, 0)
+        if paced { try await Task.sleep(for: .milliseconds(280)) }
+        try await source.send(from: 0, expecting: version) { _ in }
+        let entry = RemoteEntry(name: request.name, path: request.directory + "/" + request.name, kind: .file, size: version.size)
+        entries.append(entry)
+        return entry
+    }
+    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {}
+}
+
+/// The main thread's processor time, and how long its run loop's turns took: the longest is the longest the
+/// screen could not answer a touch.
+@MainActor private final class MainThreadMeter {
+    private var observer: CFRunLoopObserver?
+    private var woke: ContinuousClock.Instant?
+    private var startedCPU = 0.0
+    private(set) var cpuMilliseconds = 0.0, busyMilliseconds = 0.0, longestMilliseconds = 0.0
+    func start() {
+        startedCPU = Self.cpu()
+        let activities = CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue
+        observer = CFRunLoopObserverCreateWithHandler(nil, activities, true, .max) { [weak self] _, activity in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if activity == .afterWaiting { self.woke = .now }
+                else if let woke = self.woke {
+                    let turn = woke.elapsedMilliseconds
+                    self.busyMilliseconds += turn; self.longestMilliseconds = max(self.longestMilliseconds, turn); self.woke = nil
+                }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+    func stop() {
+        guard let observer else { return }
+        CFRunLoopObserverInvalidate(observer); self.observer = nil
+        cpuMilliseconds = Self.cpu() - startedCPU
+    }
+    private static func cpu() -> Double {
+        var info = thread_basic_info(), count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                thread_info(pthread_mach_thread_np(pthread_self()), thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return 0 }
+        return Double(info.user_time.seconds + info.system_time.seconds) * 1_000 + Double(info.user_time.microseconds + info.system_time.microseconds) / 1_000
     }
 }
 

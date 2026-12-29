@@ -204,7 +204,7 @@ struct FolderView: View {
     @State private var preparingPhotos = false
     @State private var uploadConflict: TransferConflictPrompt?
     @State private var dropTargeted = false
-    /// What uploads and copies had added to this folder when it was last listed.
+    /// `folderChangeCount` as this folder was last listed.
     @State private var lastChangeCount = 0
     /// Marking several rows, to move or delete them together.
     @State private var selecting = false
@@ -405,10 +405,10 @@ struct FolderView: View {
             SelectionReviewView(value: value, downloadSlots: model.downloadSlots, copySlots: model.copySlots,
                                 perform: { reviewedAction = (value, $0); review = nil }).coversKeyboardCommands()
         }
-        .onChange(of: model.folderChangeCount(profile.id, path: path)) { showMoved() }
+        .onChange(of: model.folderEditCount(profile.id, path: path)) { showMoved() }
         .onChange(of: searchingSubfolders) { _, searching in if searching, selecting { stopSelecting() } }
         .task(id: ReloadWork(foreground: model.isForeground, session: model.sessionRevision, refresh: refreshID,
-                             changes: model.folderChangeCount(profile.id, path: path))) { await reloadIfNeeded() }
+                             edits: model.folderEditCount(profile.id, path: path))) { await keepListed() }
         .sheet(isPresented: $newFile, onDismiss: finishCreation) {
             NewFilePrompt(model: model, profile: profile, listing: listing) { afterCreation = $0; newFile = false }
                 .coversKeyboardCommands()
@@ -488,7 +488,8 @@ struct FolderView: View {
             if !presented, filter.isEmpty { searchScope = .folder }
         }
     }
-    private struct ReloadWork: Equatable { let foreground: Bool, session: Int, refresh: Int, changes: Int }
+    /// What cancels the listing under way and starts again. An arrival doesn't: see `keepListed`.
+    private struct ReloadWork: Equatable { let foreground: Bool, session: Int, refresh: Int, edits: Int }
     /// Files dragged in from another app are uploaded to the folder whose list they are dropped on.
     private var fileDrop: FileDrop {
         FileDrop(accepts: { listing != nil && model.canTransfer }, targeted: { dropTargeted = $0 }) { providers in
@@ -966,47 +967,88 @@ struct FolderView: View {
             }
         }
     }
-    private func reloadIfNeeded() async {
+    /// Lists the folder if it needs it, then again as uploads and copies arrive in it. What arrives during
+    /// a listing waits for it to finish and is covered by one more, so files landing faster than the folder
+    /// lists still show as they come, no two listings run at once, and the last always began after the last
+    /// arrival. A listing that stalls holds up the next only until the transport's deadline ends it.
+    private func keepListed() async {
+        await reloadIfNeeded()
+        let arrivals = Observations { model.folderArrivalCount(profile.id, path: path) }
+        for await _ in arrivals where model.folderChangeCount(profile.id, path: path) != lastChangeCount {
+            await reloadIfNeeded(forArrivals: true)
+        }
+    }
+    private func reloadIfNeeded(forArrivals: Bool = false) async {
+        if forArrivals {
+            do { try await arrivalsGathered() } catch { return }
+        }
         let changes = model.folderChangeCount(profile.id, path: path)
-        defer { lastChangeCount = changes }
         if listing == nil || lastSessionRevision != model.sessionRevision || lastRefreshID != refreshID {
             await reload()
         } else if model.isForeground, changes != lastChangeCount || !model.isListingFresh(profile.id, path: requestedPath) {
             // An upload or copy that has just arrived shows without a spinner, as any quiet check does.
-            await revalidateQuietly()
+            await revalidateQuietly(forArrivals: forArrivals)
         }
+        // One cut short covered nothing. One that failed isn't tried again until something else changes.
+        if !Task.isCancelled { lastChangeCount = changes }
     }
+    /// Waits for a moment without another arrival, but no more than half a second for that. Replacing the rows
+    /// takes the main thread, which the transfers need too: small files over a fast link would otherwise wait
+    /// for rows that the next one replaces. Rows replaced under a question about them would drop it, and a
+    /// pull to refresh is listing already, so what has arrived also waits for both.
+    private func arrivalsGathered() async throws {
+        let limit = ContinuousClock.now + .milliseconds(500)
+        var seen: Int
+        repeat {
+            seen = model.folderArrivalCount(profile.id, path: path)
+            try await Task.sleep(for: .milliseconds(100))
+        } while rowsAreHeld || pullRefreshing || (seen != model.folderArrivalCount(profile.id, path: path) && ContinuousClock.now < limit)
+    }
+    /// Whether something chosen among the rows on screen is being asked about or acted on.
+    private var rowsAreHeld: Bool { preparingSelection || review != nil || reviewedAction != nil || deleteRequest != nil }
     /// Checks a folder that's already on screen. Nothing shows unless its rows actually changed, and
     /// failing changes nothing; Refresh or the next connection reports what's wrong.
-    private func revalidateQuietly() async {
+    private func revalidateQuietly(forArrivals: Bool) async {
         let token = requestID, revision = model.sessionRevision
         guard !model.isDisconnecting else { return }
         model.noteForegroundConnection(profile.id)
-        let generation = model.listingGeneration(profile.id)
+        let generation = model.listingGeneration(profile.id), edits = model.folderEditCount(profile.id, path: path)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && token == requestID && !model.isDisconnecting && model.sessionRevision == revision
+        }
+        /// The edits are compared as well as cancelling: SwiftUI cancels this task a moment after one is counted.
+        func isRight() -> Bool {
+            isCurrent() && model.listingGeneration(profile.id) == generation && model.folderEditCount(profile.id, path: path) == edits
+        }
         let found: DirectorySnapshot?
         do { found = try await model.quietListing(profile, path: requestedPath) }
         catch { return }
-        guard !Task.isCancelled, token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
+        guard isCurrent() else { return }
         // No session to check it over yet, so this is the moment to connect.
         guard let found else { await reload(); return }
-        let current = listing, pending = pendingDeletion
-        let prepared = await Task.detached(priority: .utility) { () -> FolderListing? in
-            let value = FolderListing(found).removing(pending)
-            return value.path == current?.path && value.rows.map(\.entry) == current?.rows.map(\.entry) ? nil : value
-        }.value
-        guard !Task.isCancelled, token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
-        guard model.listingGeneration(profile.id) == generation else { return }
-        guard let prepared else {
-            if let current { model.cache(current, id: profile.id, requestedPath: requestedPath) }
+        while isRight() {
+            if forArrivals, rowsAreHeld {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                continue
+            }
+            let current = listing, pending = pendingDeletion, work = wanted
+            let prepared = await Task.detached(priority: .utility) { () -> FolderListing? in
+                let value = FolderListing(found).removing(pending)
+                return value.path == current?.path && value.rows.map(\.entry) == current?.rows.map(\.entry) ? nil : value
+            }.value
+            let rows = if let prepared { await Task.detached(priority: .userInitiated) { work.rows(of: prepared) }.value } else { [FolderRow]() }
+            guard isRight() else { return }
+            // Rows filtered, sorted, deleted or asked about meanwhile: prepare the same answer again to suit.
+            guard work == wanted, pending == pendingDeletion, !(forArrivals && rowsAreHeld) else { continue }
+            guard let prepared else {
+                if let current { model.cache(current, id: profile.id, requestedPath: requestedPath) }
+                return
+            }
+            sortID = UUID()
+            listing = prepared; setVisible(rows, for: work)
+            model.cache(prepared, id: profile.id, requestedPath: requestedPath)
             return
         }
-        let work = wanted
-        let rows = await Task.detached(priority: .userInitiated) { work.rows(of: prepared) }.value
-        guard !Task.isCancelled, token == requestID, !model.isDisconnecting, model.sessionRevision == revision,
-              model.listingGeneration(profile.id) == generation, work == wanted else { return }
-        sortID = UUID()
-        listing = prepared; setVisible(rows, for: work)
-        model.cache(prepared, id: profile.id, requestedPath: requestedPath)
     }
     private func reload() async {
         guard !model.isDisconnecting else { loading = false; return }

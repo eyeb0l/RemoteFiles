@@ -88,11 +88,14 @@ public final class TransferManager {
     public private(set) var activeID: UUID?
     /// How many transfers have arrived in each folder since launch, and how many other changes a window
     /// has made to it. Every window shares this queue, so one showing a folder can list it again whichever
-    /// window the transfer was started in or the change was made from.
+    /// window the transfer was started in or the change was made from. They are counted apart because a
+    /// change makes a listing already under way wrong, and an arrival only leaves it one file short.
     private var arrivals: [String: Int] = [:]
     public func arrivals(on connection: UUID, in directory: String) -> Int { arrivals[connection.uuidString + "|" + directory, default: 0] }
+    private var changes: [String: Int] = [:]
+    public func changes(on connection: UUID, in directory: String) -> Int { changes[connection.uuidString + "|" + directory, default: 0] }
     /// A window renamed, moved or deleted something in `directory`, or saved an edit there.
-    public func noteChange(on connection: UUID, in directory: String) { arrivals[connection.uuidString + "|" + directory, default: 0] += 1 }
+    public func noteChange(on connection: UUID, in directory: String) { changes[connection.uuidString + "|" + directory, default: 0] += 1 }
     public var didChange: (() -> Void)?
     /// App windows coordinate locking across the library when a shared queue stops.
     @ObservationIgnored package var hasForegroundWindow: () -> Bool = { false }
