@@ -246,8 +246,8 @@ public final class TransferManager {
     private func makeRoom() throws {
         while items.count >= Self.maximumItems {
             guard let finished = evictableIndex else { throw TransferManagerError.queueFull }
-            removeLocalFiles(items[finished].id)
-            items.remove(at: finished)
+            let id = items.remove(at: finished).id
+            if isBatching { evicted.append(id) } else { removeLocalFiles(id) }
         }
     }
 
@@ -344,8 +344,9 @@ public final class TransferManager {
         contexts.removeValue(forKey: id)
         items.removeAll { $0.id == id }
     }
-    private func removeLocalFiles(_ id: UUID) {
-        try? FileManager.default.removeItem(at: jobDirectory(id))
+    /// Returns whether there were any.
+    @discardableResult private func removeLocalFiles(_ id: UUID) -> Bool {
+        (try? FileManager.default.removeItem(at: jobDirectory(id))) != nil
     }
 
     /// Best effort: a server that can't be reached keeps its hidden partial file. The removal takes the
@@ -480,8 +481,17 @@ public final class TransferManager {
         guard batchChanged else { return }
         batchChanged = false
         publishAndStartNext()
+        // Only now that the saved list is without them. Killed before that save, the app reopens to every cancelled
+        // upload that gave way, still with its file; killed after it, it sweeps the files left at the next launch.
+        var freed = false
+        for id in evicted where removeLocalFiles(id) { freed = true }
+        evicted.removeAll()
+        // The save may have been refused for want of the space those files took. Nothing has been sent yet.
+        if freed, persistenceError != nil { publish() }
     }
     @ObservationIgnored private var isBatching = false
+    /// Finished transfers that gave way to the ones being queued, whose files go once that is saved.
+    @ObservationIgnored private var evicted: [UUID] = []
     @ObservationIgnored private var batchChanged = false
 
     /// Saves the change just made, together with the transfer it lets start if there is one.
