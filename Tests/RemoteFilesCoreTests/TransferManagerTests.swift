@@ -716,6 +716,188 @@ final class TransferManagerTests: XCTestCase {
         }
     }
 
+    /// Every string saved, as its bytes: two spellings of an accented letter are equal as strings.
+    private static func spellings(_ value: Any) -> [[UInt8]] {
+        if let text = value as? String { return [Array(text.utf8)] }
+        return Mirror(reflecting: value).children.flatMap { spellings($0.value) }
+    }
+
+    /// An accented letter has two spellings, one character or a letter and its accent, which differ as names on a
+    /// server and are equal here. An item is compared with the one last saved to see whether its bytes can be used
+    /// again, so what is saved must have the spelling in the list even where that alone could tell two apart.
+    func testNamesAndMessagesAreSavedInTheSpellingTheyHaveInTheList() async throws {
+        struct Refused: LocalizedError { let name: String; var errorDescription: String? { "“\(name)” was refused." } }
+        let composed = "caf\u{E9}.txt", decomposed = "cafe\u{301}.txt"
+        XCTAssertEqual(composed, decomposed)
+        XCTAssertNotEqual(Array(composed.utf8), Array(decomposed.utf8))
+        let renamed = "re\u{301}sume\u{301} 2.txt", asked = "na\u{EF}ve.txt", answered = "nai\u{308}ve.txt", failing = "\u{E9}chec.txt"
+        let files: [(name: String, conflict: UploadConflictPolicy)] = [
+            (composed, .fail), (decomposed, .fail), ("r\u{E9}sum\u{E9}.txt", .keepBoth), (asked, .keepBoth), (failing, .fail)]
+        let service = UploadFixture(failures: [failing: [Refused(name: composed), Refused(name: decomposed)]],
+                                    published: ["résumé.txt": renamed, asked: answered],
+                                    remoteFiles: Dictionary(files.map { ("/data/" + $0.name, Data(repeating: 1, count: 8)) }) { first, _ in first })
+        let directory = temporaryURL(), list = directory.appendingPathComponent(TransferManager.listName)
+        let manager = try TransferManager(directory: directory)
+        let saves = recordSaves(of: manager)
+        var compared = 0
+        manager.didChange = { // Straight after each save.
+            compared += 1
+            XCTAssertEqual(try? Self.readList(list)?.items.map(Self.spellings), manager.items.map(Self.spellings), "After save \(saves.values.count)")
+        }
+        manager.savingOnce {
+            for file in files {
+                let entry = RemoteEntry(name: file.name, path: "/data/" + file.name, kind: .file, size: 8).selectedForTransfer
+                do { try manager.enqueueCopy(of: entry, from: other, to: profile, directory: "/srv", conflict: file.conflict, service: service) }
+                catch { XCTFail("\(error)") }
+            }
+        }
+        try await waitUntil { manager.activeID == nil }
+        let id = try XCTUnwrap(manager.items.last?.id)
+        // The two messages differ only in the spelling they quote.
+        for quoted in [composed, decomposed] {
+            XCTAssertEqual(manager.items.map(\.state), [.completed, .completed, .completed, .completed, .failed])
+            XCTAssertEqual(try Self.readList(list)?.items.last?.message.map { Array($0.utf8) }, Array("“\(quoted)” was refused.".utf8))
+            manager.savingOnce { do { try manager.retry(id, profiles: [profile, other], service: service) } catch { XCTFail("\(error)") } }
+            try await waitUntil { manager.activeID == nil }
+        }
+        XCTAssertEqual(manager.items.map(\.state), Array(repeating: .completed, count: files.count))
+        XCTAssertGreaterThanOrEqual(compared, saves.values.count)
+        // A name the server gave replaces the one asked for, unless they differ only in spelling.
+        let names = [composed, decomposed, renamed, asked, failing].map { Array($0.utf8) }
+        XCTAssertEqual(try TransferManager(directory: directory).items.map { Array($0.filename.utf8) }, names)
+    }
+
+    private func row(_ name: String, _ state: ManagedTransferState, to destination: ConnectionProfile? = nil, copied: Bool = false,
+                     partial: Bool = false, message: String? = nil) -> ManagedTransfer {
+        .init(id: UUID(), destination: destination ?? profile, directory: "/srv", filename: name,
+              source: copied ? .remote(profile: other, path: "/data/" + name, canonicalRoot: "/data") : .local,
+              expectedBytes: 8, conflict: .fail, state: state, sentBytes: partial ? 4 : 0, message: message,
+              partialVersion: partial ? StartedFixture.version : nil, nameTaken: false)
+    }
+    /// A queue with these transfers already in it, and the file of each upload that can still be sent.
+    private func openQueue(of rows: [ManagedTransfer]) throws -> (manager: TransferManager, directory: URL) {
+        let directory = try temporaryFolder()
+        for row in rows where row.source == .local && row.state != .completed {
+            try FileManager.default.createDirectory(at: directory.appendingPathComponent(row.id.uuidString), withIntermediateDirectories: false)
+            try Data("contents".utf8).write(to: Self.stagedFile(row, in: directory))
+        }
+        try JSONEncoder().encode(SavedQueue(revision: 1, items: rows)).write(to: directory.appendingPathComponent(TransferManager.listName))
+        let manager = try TransferManager(directory: directory)
+        XCTAssertEqual(manager.items, rows)
+        return (manager, directory)
+    }
+    private static func stagedFile(_ row: ManagedTransfer, in directory: URL) -> URL {
+        directory.appendingPathComponent(row.id.uuidString).appendingPathComponent(row.filename)
+    }
+    /// What the next launch would find had the app been killed just before each save from now on: the queue's
+    /// folder as it was then. `saving` is called at the same moment.
+    private func recordKills(of manager: TransferManager, in directory: URL, saving: @escaping @Sendable () -> Void = {}) throws -> LockedList<URL> {
+        let folders = LockedList<URL>(), root = try temporaryFolder(), write = manager.writeList
+        manager.progressSaveInterval = .seconds(3_600)
+        manager.writeList = { bytes, url in
+            let copy = root.appendingPathComponent("\(folders.values.count)")
+            try FileManager.default.copyItem(at: directory, to: copy)
+            folders.add(copy); saving()
+            try write(bytes, url)
+        }
+        return folders
+    }
+
+    /// The transfer that has finished is saved together with the start of the next, so nothing may be asked of a server
+    /// until that is on disk. Killed before a save, the app reopens to the list as it was after the one before.
+    func testAppKilledBeforeAnySaveHasAskedForNothingTheSavedListDoesNotShow() async throws {
+        let earlier = [row("sent.txt", .completed, copied: true), row("stopped.txt", .interrupted, copied: true, partial: true, message: "Stopped.")]
+        let files = entries(6), (manager, directory) = try openQueue(of: earlier), list = directory.appendingPathComponent(TransferManager.listName)
+        let events = LockedList<String>()
+        let kills = try recordKills(of: manager, in: directory) { events.add("save") }
+        let service = StartedFixture(sending: { events.add("send " + $0) }, called: { name in
+            events.add("ask " + name)
+            let place = files.firstIndex { $0.name == name } ?? 0
+            XCTAssertEqual(try? Self.readList(list)?.items.dropFirst(earlier.count).map(\.state),
+                           Array(repeating: .completed, count: place) + [.transferring] + Array(repeating: .queued, count: files.count - place - 1), name)
+        })
+        queue(files, on: manager, service: service)
+        XCTAssertEqual(events.values, ["save"], "Saved before anything is asked of a server")
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(events.values, ["save"] + files.flatMap { ["ask " + $0.name, "save", "send " + $0.name, "save"] })
+
+        for (index, folder) in kills.values.enumerated() {
+            let reopened = try TransferManager(directory: folder), message = "Killed before save \(index)"
+            XCTAssertEqual(Array(reopened.items.prefix(earlier.count)), earlier, message)
+            let added = reopened.items.dropFirst(earlier.count)
+            guard index > 0 else { XCTAssertTrue(added.isEmpty, "None of the files chosen are listed yet"); continue }
+            let copied = (index - 1) / 2
+            XCTAssertEqual(added.map(\.state), Array(repeating: .completed, count: copied) + Array(repeating: .interrupted, count: files.count - copied), message)
+            XCTAssertEqual(added.filter { $0.partialVersion != nil }.map(\.filename), index % 2 == 0 ? [files[copied].name] : [], message)
+        }
+    }
+
+    func testAppKilledBeforeARetryOfSeveralIsSavedStillListsThemAsTheyWere() async throws {
+        let rows = [row("failed.txt", .failed, copied: true, partial: true, message: "The connection ended."),
+                    row("upload.txt", .interrupted, partial: true, message: "Stopped."), row("cancelled.txt", .cancelled)]
+        let (manager, directory) = try openQueue(of: rows)
+        let kills = try recordKills(of: manager, in: directory)
+        let service = StartedFixture(sending: { _ in })
+        manager.savingOnce {
+            for row in rows { do { try manager.retry(row.id, profiles: [profile, other], service: service) } catch { XCTFail("\(error)") } }
+        }
+        XCTAssertEqual(kills.values.count, 1)
+        let killed = try XCTUnwrap(kills.values.first), reopened = try TransferManager(directory: killed)
+        XCTAssertEqual(reopened.items, rows, "With what each knows of its partial copy")
+        for row in rows.dropFirst() { XCTAssertEqual(try Data(contentsOf: Self.stagedFile(row, in: killed)), Data("contents".utf8)) }
+        // And each can be retried again.
+        for row in rows { try reopened.retry(row.id, profiles: [profile, other], service: service) }
+        try await waitUntil { manager.activeID == nil && reopened.activeID == nil }
+        for queue in [manager, reopened] { XCTAssertEqual(queue.items.map(\.state), [.completed, .completed, .completed]) }
+    }
+
+    /// An upload's file is deleted before the list without it is saved. Killed between the two, the app lists it as one
+    /// that can't be sent: one upload if they are removed one by one, and all of them if they are removed together.
+    func testAppKilledBeforeARemovalIsSavedListsOnlyWhatWasBeingRemovedAsUnavailable() throws {
+        let rows = [row("first.txt", .failed, partial: true, message: "The connection ended."), row("second.txt", .interrupted, partial: true, message: "Stopped."),
+                    row("sent.txt", .completed), row("copy.txt", .interrupted, copied: true, partial: true, message: "Stopped."),
+                    row("elsewhere.txt", .interrupted, to: other, partial: true, message: "Stopped.")]
+        let removed = rows.dropLast(), kept = rows[4]
+        func unavailable(_ row: ManagedTransfer) -> ManagedTransfer {
+            var row = row
+            row.state = .failed; row.message = RemoteUploadError.sourceUnavailable.localizedDescription; row.partialVersion = nil
+            return row
+        }
+        let expected = [true: [[unavailable(rows[0]), unavailable(rows[1])] + rows[2...]],
+                        false: [[unavailable(rows[0])] + rows[1...], [unavailable(rows[1])] + rows[2...], Array(rows[2...]), Array(rows[3...])]]
+        for together in [true, false] {
+            let (manager, directory) = try openQueue(of: rows)
+            let kills = try recordKills(of: manager, in: directory)
+            if together { manager.savingOnce { for row in removed { manager.remove(row.id) } } } else { for row in removed { manager.remove(row.id) } }
+            XCTAssertEqual(manager.items, [kept])
+            for folder in kills.values + [directory] { XCTAssertTrue(FileManager.default.fileExists(atPath: Self.stagedFile(kept, in: folder).path)) }
+            let reopened = try kills.values.map { try TransferManager(directory: $0) }
+            XCTAssertEqual(reopened.map(\.items), expected[together])
+            // What is listed again can be removed again.
+            for queue in reopened {
+                for item in queue.items where item.id != kept.id { queue.remove(item.id) }
+                XCTAssertEqual(queue.items, [kept])
+            }
+        }
+    }
+
+    /// A full list drops its oldest finished transfers for new ones, and a cancelled upload's file goes with it.
+    func testAppKilledBeforeFilesQueuedIntoAFullListAreSavedLosesOnlyTheFilesOfCancelledUploadsGivingWay() throws {
+        let rows = [row("first.txt", .cancelled), row("second.txt", .cancelled), row("third.txt", .cancelled)]
+            + (3..<TransferManager.maximumItems).map { row("sent \($0).txt", .completed, copied: true) }
+        let (manager, directory) = try openQueue(of: rows)
+        manager.setForeground(false)
+        let kills = try recordKills(of: manager, in: directory)
+        queue(entries(2), on: manager, service: StartedFixture(sending: { _ in }))
+        XCTAssertEqual(manager.items.map(\.id).dropLast(2), rows.map(\.id).dropFirst(2))
+        XCTAssertEqual(kills.values.count, 1)
+        let killed = try XCTUnwrap(kills.values.first), reopened = try TransferManager(directory: killed)
+        XCTAssertEqual(reopened.items.prefix(2).map(\.message), Array(repeating: RemoteUploadError.sourceUnavailable.localizedDescription, count: 2))
+        XCTAssertEqual(reopened.items.map(\.id), rows.map(\.id))
+        XCTAssertEqual(Array(reopened.items.dropFirst(2)), Array(rows.dropFirst(2)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: Self.stagedFile(rows[2], in: killed).path))
+    }
+
     /// A device can lock just as many files are queued, and unlock while they are being copied.
     func testFilesQueuedTogetherWhileTheListCannotBeSavedAreKeptBesideItAndSavedLater() async throws {
         let files = entries(6), directory = temporaryURL()
@@ -1050,8 +1232,11 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
 private struct StartedFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileService {
     static let version = TransferSourceVersion(size: 8, modifiedAt: Date(timeIntervalSince1970: 1_790_000_000))
     let sending: @MainActor @Sendable (String) -> Void
+    /// As the queue first asks for the file, before anything of it is known.
+    var called: @MainActor @Sendable (String) -> Void = { _ in }
     func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        await called(request.name)
         await started(Self.version, 0)
         await sending(request.name)
         return RemoteEntry(name: request.name, path: request.directory + "/" + request.name, kind: .file, size: Self.version.size)
