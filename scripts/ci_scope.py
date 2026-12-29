@@ -23,13 +23,16 @@ INFRASTRUCTURE = (".github/*", "scripts/ci_scope.py", "scripts/ci_gate.py", "scr
 # Repository checks run these scripts' regressions, and no Mac lane executes them: a lane runs
 # only INFRASTRUCTURE scripts, which scripts/test_ci_scope.py checks.
 LINUX_SCRIPTS = ("scripts/*",)
-# Only the VoiceOver lane executes these.
+# The three test suites have separate source inventories. Changing one alone needs only its own
+# lane(s), even on main. The generated project, packages and shared sources still follow the rules below.
+CORE_TESTS = ("Tests/RemoteFilesCoreTests/*",)
+UI_TESTS = ("Tests/RemoteFilesUITests/*",)
 VOICEOVER = ("Tests/VoiceOverFixtures/*",)
 # Only the UI lane builds the app target, runs these journeys or exercises these inputs.
-UI = ("Tests/RemoteFilesUITests/*", "App/*", "Package.swift", "Package.resolved", "*/Package.resolved",
+UI = ("App/*", "Package.swift", "Package.resolved", "*/Package.resolved",
       "Vendor/*", "Fixtures/*", "Sources/RemoteFilesCore/Resources/*")
 # Covered by the hosted core and macOS lanes.
-QUICK_ONLY = ("Sources/*", "Tests/RemoteFilesCoreTests/*", "RemoteFiles.xcodeproj/*")
+QUICK_ONLY = ("Sources/*", "RemoteFiles.xcodeproj/*")
 LANES = ("ui", "voiceover", "release")
 CI_WORKFLOW = ".github/workflows/ci.yml"
 # The jobs that prove each lane. A push to main skips a lane when a pull request run already
@@ -63,15 +66,22 @@ def classify(paths, force_acceptance=False, force_quick=False, main_push=False):
             continue
         if matches(path, LINUX_SCRIPTS):
             continue
-        quick = True
+        if matches(path, CORE_TESTS):
+            quick = True
+            continue
+        if matches(path, UI_TESTS):
+            escalate(path, "ui")
+            continue
         if matches(path, VOICEOVER):
             escalate(path, "voiceover")
-        elif matches(path, UI):
+            continue
+        quick = True
+        if main_push:
+            lanes["ui"] = True  # Merged code also runs the UI journeys.
+        if matches(path, UI):
             escalate(path, "ui")
         elif not matches(path, QUICK_ONLY):
             escalate(path, *LANES)  # Unknown input: fail closed.
-    if main_push and quick:
-        lanes["ui"] = True  # Merged code runs the UI journeys once; VoiceOver and Release follow the nightly run.
     return {"quick": quick, **lanes, "reasons": reasons}
 
 

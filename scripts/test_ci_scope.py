@@ -78,8 +78,8 @@ class CIScopeTests(unittest.TestCase):
         self.assertEqual(re.findall(r"testTarget\(name: \"(\w+)\"", package), ["RemoteFilesCoreTests"],
                          "A suite that a lane compiles must select that lane")
 
-    def test_ui_journeys_app_target_packages_vendored_code_and_demo_resources_add_the_ui_tier(self):
-        for path in ("Tests/RemoteFilesUITests/RemoteFilesUITests.swift", "App/Info.plist", "Package.swift", "Package.resolved",
+    def test_app_target_packages_vendored_code_and_demo_resources_add_the_ui_tier(self):
+        for path in ("App/Info.plist", "Package.swift", "Package.resolved",
                      "RemoteFiles.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
                      "Vendor/Textual/Sources/Textual/StructuredText/Style/Overflow.swift",
                      "Sources/RemoteFilesCore/Resources/Demo/Projects/Weekly review.md", "Fixtures/generate-fixtures.py"):
@@ -88,12 +88,23 @@ class CIScopeTests(unittest.TestCase):
                 self.assertEqual(lanes(result), QUICK_AND_UI)
                 self.assertEqual(result["reasons"], {path: "ui"})
 
-    def test_voiceover_fixtures_add_only_the_voiceover_lane(self):
-        for path in ("Tests/VoiceOverFixtures/VoiceOverUITests.swift", "Tests/VoiceOverFixtures/RemoteFilesAccessibilityApp.swift"):
-            with self.subTest(path=path):
-                result = classify([path])
-                self.assertEqual(lanes(result), {"quick": True, "ui": False, "voiceover": True, "release": False})
-                self.assertEqual(result["reasons"], {path: "voiceover"})
+    def test_test_only_changes_select_their_own_lanes_on_pull_requests_and_main(self):
+        core = "Tests/RemoteFilesCoreTests/IdentityTests.swift"
+        ui = "Tests/RemoteFilesUITests/RemoteFilesUITests.swift"
+        voice = "Tests/VoiceOverFixtures/VoiceOverUITests.swift"
+        app = "Tests/VoiceOverFixtures/RemoteFilesAccessibilityApp.swift"
+        for main in (False, True):
+            for paths, expected in [([core], QUICK_ONLY), ([ui], dict(NOTHING, ui=True)),
+                                    ([voice], dict(NOTHING, voiceover=True)), ([app], dict(NOTHING, voiceover=True)),
+                                    ([ui, voice], dict(NOTHING, ui=True, voiceover=True)),
+                                    ([voice, core], dict(QUICK_ONLY, voiceover=True)),
+                                    ([core, ui], QUICK_AND_UI)]:
+                with self.subTest(main=main, paths=paths):
+                    self.assertEqual(lanes(classify([*paths, "docs/CI.md"], main_push=main)), expected)
+            self.assertEqual(classify([ui, voice], main_push=main)["reasons"], {ui: "ui", voice: "voiceover"})
+            self.assertEqual(lanes(classify([ui], force_quick=True, main_push=main)), QUICK_AND_UI)
+            self.assertEqual(lanes(classify([voice], force_acceptance=True, main_push=main)), EVERYTHING)
+            self.assertEqual(lanes(classify([ui, "unknown"], main_push=main)), EVERYTHING)
 
     def test_ci_infrastructure_and_unknown_paths_run_every_lane(self):
         for path in (".github/workflows/ci.yml", ".github/actions/validate/action.yml", "scripts/ci_scope.py", "scripts/ci_gate.py",
@@ -111,7 +122,8 @@ class CIScopeTests(unittest.TestCase):
 
     def test_main_push_adds_ui_journeys_to_merged_code_only(self):
         self.assertEqual(lanes(classify(["Sources/RemoteFilesUI/FolderView.swift"], main_push=True)), QUICK_AND_UI)
-        self.assertEqual(lanes(classify(["Tests/VoiceOverFixtures/VoiceOverUITests.swift"], main_push=True)),
+        self.assertEqual(lanes(classify(["Tests/VoiceOverFixtures/VoiceOverUITests.swift",
+                                         "Sources/RemoteFilesUI/FolderView.swift"], main_push=True)),
                          {"quick": True, "ui": True, "voiceover": True, "release": False})
         self.assertEqual(lanes(classify(["docs/CI.md"], main_push=True)), NOTHING)
 
@@ -434,6 +446,16 @@ class MainPushSelectionTests(unittest.TestCase):
     def test_main_push_without_evidence_runs_every_selected_lane(self):
         self.assertEqual(self.select(["Sources/RemoteFilesUI/FolderView.swift"], "--main-push", api=FakeAPI(runs=[])),
                          {"quick": "true", "ui": "true", "voiceover": "false", "release": "false"})
+
+    def test_a_test_only_push_still_requires_every_job_in_its_own_lane(self):
+        paths = ["Tests/RemoteFilesUITests/RemoteFilesUITests.swift"]
+        for result in ("success", "skipped", "cancelled", "failure"):
+            listing = jobs(quick="skipped")
+            next(job for job in listing if job["name"] == UI_JOBS[1])["conclusion"] = result
+            with self.subTest(result=result):
+                self.assertEqual(self.select(paths, "--main-push", api=FakeAPI(run_jobs=listing)),
+                                 {"quick": "false", "ui": "false" if result == "success" else "true",
+                                  "voiceover": "false", "release": "false"})
 
     def test_main_push_with_an_api_failure_runs_every_selected_lane(self):
         api = mock.Mock(side_effect=subprocess.CalledProcessError(1, "gh"))

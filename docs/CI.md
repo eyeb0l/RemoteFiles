@@ -24,6 +24,12 @@ and Release lanes start at once. A lane that fails first therefore no longer sav
 
 ## Selection rules
 
+Changes confined to test suites run only the suites they touch, on pull requests and on
+`main`. Core tests select both quick jobs, UI tests select all three UI shards, and
+VoiceOver fixtures select VoiceOver. Each simulator lane still requires its build.
+A change to shared code also selects its normal lanes, including UI on `main`.
+Nightly runs and explicit full acceptance still exercise every lane.
+
 A push to `main` considers changes since the last validated base, because a new push can cancel the previous run. For an evidence-based skip, the [selector tests](../scripts/test_ci_scope.py) cover tree identity, ancestry, fork exclusion and completeness of the job listing.
 
 Any API error, timeout, rate limit or malformed response runs every selected lane, and the
