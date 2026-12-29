@@ -179,8 +179,32 @@ private enum VoiceOverFocusLog {
     }
 }
 
+/// Records the touches that reach the app although VoiceOver is on. The simulator gives the app only
+/// the start of such a touch, so UIKit cancels it. VoiceOver's own presses end instead.
+private enum LeakedTouchLog {
+    @MainActor static func start() {
+        guard ProcessInfo.processInfo.environment["VOICEOVER_TOUCH_LOG"] != nil,
+              let original = class_getInstanceMethod(UIApplication.self, #selector(UIApplication.sendEvent(_:))),
+              let recording = class_getInstanceMethod(UIApplication.self, #selector(UIApplication.recordLeakedTouches(_:))) else { return }
+        method_exchangeImplementations(original, recording)
+    }
+}
+private extension UIApplication {
+    /// Exchanged with `sendEvent`, so the call below is to UIKit's own.
+    @objc dynamic func recordLeakedTouches(_ event: UIEvent) {
+        if UIAccessibility.isVoiceOverRunning, let touches = event.allTouches, touches.contains(where: { $0.phase == .cancelled }),
+           let path = ProcessInfo.processInfo.environment["VOICEOVER_TOUCH_LOG"] {
+            if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
+            if let file = FileHandle(forWritingAtPath: path) {
+                file.seekToEndOfFile(); file.write(Data("\(Date().timeIntervalSince1970)\n".utf8)); try? file.close()
+            }
+        }
+        recordLeakedTouches(event)
+    }
+}
+
 @main struct RemoteFilesApp: App {
-    init() { VoiceOverFocusLog.start() }
+    init() { VoiceOverFocusLog.start(); LeakedTouchLog.start() }
     var body: some Scene {
         WindowGroup {
             if ProcessInfo.processInfo.arguments.contains("--small-features-fixture") { SmallFeatureFixture() }
