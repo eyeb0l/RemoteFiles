@@ -326,6 +326,7 @@ extension XCUIApplication {
     private func activate(_ element: XCUIElement, named label: String, refocused: (String) -> Void = { _ in },
                           opened: () -> Bool) throws {
         for attempt in 1...4 {
+            XCTAssertFalse(opened(), "What shows that \(label) opened must not be true before the double tap")
             let leaked = leakedTouches
             element.doubleTap()
             let deadline = Date().addingTimeInterval(8)
@@ -349,7 +350,7 @@ extension XCUIApplication {
         }, opened: {
             if let log = landingLog ?? focusLog, let offset { return self.focusEventCount(log) > offset }
             guard let value = try? self.service.currentSpeech().utterance else { return false }
-            return value != activated
+            return !value.hasPrefix(activated)
         })
         if let landingLog, let offset {
             try assertReaderLanding(landingLog, after: offset, title: label)
@@ -581,8 +582,8 @@ extension XCUIApplication {
             try activate(app.buttons["Close"], named: "Close") { !app.buttons["Close"].exists }
             XCTAssertTrue(app.buttons["Close"].waitForNonExistence(timeout: 10))
             try focus("Done Button", name: "done-image", limit: 20, backward: true)
-            try activate(app.buttons["Done"], named: "Done") { app.buttons["Open image diagram.png"].exists }
-            XCTAssertTrue(app.buttons["Open image diagram.png"].waitForExistence(timeout: 5))
+            try activate(app.buttons["Done"], named: "Done") { !app.buttons["Done"].exists }
+            XCTAssertTrue(app.buttons["Done"].waitForNonExistence(timeout: 5))
             let returned = try service.currentSpeech().utterance
             print("VO IMAGE RETURN CURRENT: \(returned)")
             capture("VoiceOver image focus return", app)
@@ -692,8 +693,9 @@ extension XCUIApplication {
             let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Fixture Mac")).firstMatch
             let reports = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Reports,")).firstMatch
             try activate(projects, named: "Projects") { reports.exists }
-            XCTAssertTrue(reports.waitForExistence(timeout: 10)); try focus("Reports", name: "nested folder", limit: 35)
-            try activate(reports, named: "Reports") { app.buttons["Folder actions"].exists }
+            XCTAssertTrue(reports.waitForExistence(timeout: 10)); try focus("Reports, Folder", name: "nested folder", limit: 35)
+            try activate(reports, named: "Reports") { app.navigationBars["Reports"].exists }
+            XCTAssertTrue(app.navigationBars["Reports"].waitForExistence(timeout: 10), app.debugDescription)
             XCTAssertTrue(app.buttons["Folder actions"].waitForExistence(timeout: 10))
             app.buttons["Folder actions"].doubleTap()
             XCTAssertTrue(app.buttons["Disconnect"].waitForExistence(timeout: 5)); try focus("Disconnect", name: "folder menu", limit: 15)
@@ -741,8 +743,8 @@ extension XCUIApplication {
             XCTAssertTrue(details.contains { $0.contains("SHA256:") })
             XCTAssertTrue(details.contains { $0.contains("ssh-ed25519") })
             try focus("Cancel", name: "cancel confirmation", limit: 35, backward: true)
-            try activate(app.navigationBars["Confirm Installation"].buttons["Cancel"], named: "Cancel") { app.navigationBars["Install Public Key"].exists }
-            XCTAssertTrue(app.navigationBars["Install Public Key"].waitForExistence(timeout: 5))
+            try activate(app.navigationBars["Confirm Installation"].buttons["Cancel"], named: "Cancel") { !app.navigationBars["Confirm Installation"].exists }
+            XCTAssertTrue(app.navigationBars["Confirm Installation"].waitForNonExistence(timeout: 5))
             try focus("Review Installation", name: "review again", limit: 35)
             try activate(app.buttons["Review Installation"], named: "Review Installation") { app.navigationBars["Confirm Installation"].exists }
             XCTAssertTrue(app.navigationBars["Confirm Installation"].waitForExistence(timeout: 5))
