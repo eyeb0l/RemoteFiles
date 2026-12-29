@@ -245,8 +245,9 @@ Budget every wait for that:
   follows one of the first chords after launch. Send another chord first, and open Find with
   `openFindWithShortcut`, which repeats a ⌘F that did nothing.
 - A `Wait for … to idle` that takes 60 seconds and logs `App animations complete notification
-  not received` means a UIKit animation started and never reported stopping. Every later wait
-  in that launch does the same, so find the animation rather than raising a wait.
+  not received` means XCTest counted more animations starting than stopping. Every later wait
+  in that launch does the same. `XCTestAnimationCount` corrects the count when an animation is freed
+  with a stop missing, so a stall now means an animation that is still alive: find it rather than raising a wait.
 
 ## Caches and evidence
 

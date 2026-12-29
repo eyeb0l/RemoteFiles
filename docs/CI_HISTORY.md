@@ -21,7 +21,7 @@ say: those causes were never shown directly.
 | The macOS suite stops with no failing test named | [Fixture teardown](#14-november-2026-an-integration-suite-hang-was-a-fixture-teardown-not-the-transport-change) |
 | `NIOSSHError.channelSetupRejected` on a one-channel server | [A refused download](#17-november-2026-a-download-after-a-failed-preview-was-refused-once-and-not-asked-again) |
 | `InvalidTransition { phase: idle … }` | [Beside hosted failures](#invalidtransition-beside-hosted-failures) |
-| `App animations complete notification not received`, or a 60-second idle wait | [After Find closes](#idle-waits-after-find-closes), [with a menu open](#19-november-2026-an-open-menu-holds-xctests-idle-wait-twice) |
+| `App animations complete notification not received`, or a 60-second idle wait | [One animation started twice](#29-december-2026-idle-waits-one-animation-started-twice), [After Find closes](#idle-waits-after-find-closes), [with a menu open](#19-november-2026-an-open-menu-holds-xctests-idle-wait-twice) |
 | Typed text is missing, or a button pressed after typing does nothing | [29 December](#29-december-2026-tests-acted-before-typed-text-arrived) |
 | ⌘F does nothing | [A ⌘F taken by SpringBoard](#a-f-taken-by-springboard) |
 | A row is hittable but a tap on it does nothing | [Taps under the home indicator](#16-november-2026-ios-270-does-not-deliver-taps-under-the-home-indicator-to-folder-rows) |
@@ -39,6 +39,30 @@ say: those causes were never shown directly.
 To reproduce a starved runner, pause a process of a dedicated simulator with `SIGSTOP` for part of every 200 ms: the
 app for lost taps, `vot` for lost speech, `com.apple.WebKit.WebContent` for slow pages. Loading the Mac itself
 reproduced almost none of these.
+
+## 29 December 2026: idle waits, one animation started twice
+
+On some runs one step waited 60 seconds for the app to idle (`App animations complete notification not received`), and so did
+every step after it, until the test ran out of time. It was seen as Find opened or closed, and in the editor as ⌃⌘F left full
+screen with the keyboard up (run 52419985255). Nothing was wrong on screen.
+
+**Cause.** XCTest adds one to a count when `UIViewAnimationState` hears `animationDidStart:` and takes one off at
+`animationDidStop:finished:`. A tracer loaded into the app caught it twice in the editor. The second time it named the
+animation: the glass behind the bottom bar began to move with the keyboard, and SwiftUI removed the view and freed its layer
+23 ms later. Core Animation then reported that one animation started twice and stopped once, so the count never returned to zero.
+
+**Reproduce.** Calling `animationDidStart:` a second time for one animation stalls every later step. For the natural fault, toggle
+the editor's full screen in a loop with the keyboard up, while `SIGSTOP` pauses the app for 10 to 200 ms at random moments:
+two stalls in about 600 cycles, none in 240 without the pauses.
+
+**Fix.** `XCTestAnimationCount`, in Debug builds only, compares each animation's starts and stops. When an animation is freed with a
+stop missing, it reports that stop to XCTest's counter and logs `XCTEST ANIMATION COUNT` in the simulator's log. A second start
+is not wrong by itself: one animation object can serve several layers. Nor is every faulty block freed, so the check is per animation.
+In 2,000 cycles with the fix, five faults brought five corrections and no stall.
+
+**Not known.** Whether the stalls around Find had this cause: the fault was only traced in the editor, so for Find it is inferred.
+Also, which step makes Core Animation report the second start. Freeing an animated view before, between and after commits,
+in 27 orders, never did.
 
 ## 29 December 2026: tests acted before typed text arrived
 

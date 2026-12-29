@@ -204,7 +204,7 @@ private extension UIApplication {
 }
 
 @main struct RemoteFilesApp: App {
-    init() { VoiceOverFocusLog.start(); LeakedTouchLog.start() }
+    init() { VoiceOverFocusLog.start(); LeakedTouchLog.start(); XCTestAnimationCount.repair() }
     var body: some Scene {
         WindowGroup {
             if ProcessInfo.processInfo.arguments.contains("--small-features-fixture") { SmallFeatureFixture() }
