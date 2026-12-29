@@ -593,6 +593,12 @@ python3 -B scripts/benchmark_performance.py compare before.jsonl after.jsonl
 CAND=. BASE=../baseline scripts/benchmark-paired.sh offline.jsonl 0,5,40 2 22502
 ```
 
+For the generated Mac and device fixtures, `--only` also avoids creating unrelated trees
+and payloads for recognised scenarios. The warm-up listing stays, as do the seeded names,
+sizes and contents of the selected files. Unknown prefixes get the complete fixture,
+and `--huge` still creates the extra directory. Use the same driver and filter for both
+sides of a comparison.
+
 To compare fairly, `git worktree add` the baseline, build both, and alternate `run --skip-build --checkout PATH` between them. `--only download,search` narrows the scenarios, `--mbit 100` caps the rate. `--only upload,copy` sends a 64 MiB file to the fixture's `uploads` folder and copies it between two connections, as a queue would, reads both back over SFTP to compare, and records time, throughput and peak memory; it runs on a device as well.
 
 On a phone, build with a separate bundle ID so the installed app is left alone: copy the checkout, replace `dev.iris.RemoteFiles` with `dev.iris.RemoteFilesBench` in its `project.pbxproj`, then:
