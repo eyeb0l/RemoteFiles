@@ -5,6 +5,12 @@ public enum DocumentKind: Equatable, Sendable {
 
     /// Never text: these have no Source, Find or copy route, and no search reads them.
     public var isCertificateFile: Bool { self == .certificate || self == .protectedCertificate }
+
+    /// The reader can show these rendered or as source.
+    public var hasRenderedMode: Bool { self == .markdown || findsInSource }
+
+    /// Static HTML and SVG keep their native preview; Find searches their literal source.
+    public var findsInSource: Bool { self == .html || self == .svg }
 }
 
 public enum DocumentPreview: Equatable, Sendable {

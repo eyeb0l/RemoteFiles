@@ -52,8 +52,26 @@ public enum RemoteDocumentLinkPath {
     }
 }
 
+/// What a relative link in a document points to.
+public enum DocumentLinkTarget: Equatable, Sendable {
+    /// A heading in the same document.
+    case heading(String)
+    case file(reference: String, fragment: String?)
+
+    /// Nil for a link that isn't relative, which other rules handle.
+    public init?(_ url: URL) throws {
+        guard var components = URLComponents(string: url.absoluteString), components.scheme == nil, components.host == nil else { return nil }
+        guard components.query == nil else { throw RemoteDocumentLinkError.queryUnsupported }
+        let fragment = components.fragment
+        if components.percentEncodedPath.isEmpty, let fragment { self = .heading(fragment); return }
+        components.fragment = nil
+        guard let reference = components.string else { return nil }
+        self = .file(reference: reference, fragment: fragment)
+    }
+}
+
 public enum RemoteDocumentLinkError: LocalizedError, Equatable, Sendable {
-    case outsideConnection, invalidReference, queryUnsupported, unsupportedFile
+    case outsideConnection, invalidReference, queryUnsupported, unsupportedFile, headingNeedsMarkdown
     public var errorDescription: String? {
         switch self {
         case .outsideConnection:
@@ -64,6 +82,8 @@ public enum RemoteDocumentLinkError: LocalizedError, Equatable, Sendable {
             return "File links with a query aren’t supported. Use a relative file path without the ? query."
         case .unsupportedFile:
             return "This link isn’t a supported document, image, or PDF. Open its folder to inspect the file."
+        case .headingNeedsMarkdown:
+            return "Heading links require a Markdown document. Open the file using a link without the # heading fragment."
         }
     }
 }

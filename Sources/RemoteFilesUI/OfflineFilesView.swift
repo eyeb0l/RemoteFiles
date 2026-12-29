@@ -459,13 +459,7 @@ struct OfflineReaderView: View {
     private var savedCopy: OfflinePin { lease?.pin ?? pin }
     private var kind: DocumentKind { DocumentPolicy.kind(filename: savedCopy.documentFilename) }
     private var canRead: Bool { visible && scenePhase == .active }
-    private var showsSource: Bool { source || ![.markdown, .html, .svg].contains(kind) }
-    private struct FindWork: Equatable {
-        let query: String
-        let revision: UUID
-        let inSource: Bool
-        let active: Bool
-    }
+    private var showsSource: Bool { source || !kind.hasRenderedMode }
 
     var body: some View {
         // One view, not a Group: a Group's lifecycle modifiers would run per branch, and leaving the
@@ -555,16 +549,16 @@ struct OfflineReaderView: View {
                 if voiceOverEnabled {
                     ToolbarItem(placement: .primaryAction) {
                         Menu {
-                            Button(findTitle, systemImage: "magnifyingglass") { startFind() }
-                            if navigation.index?.headings.isEmpty == false {
+                            Button(kind.findTitle, systemImage: "magnifyingglass") { startFind() }
+                            if !navigation.headings.isEmpty {
                                 Button("Headings", systemImage: "list.bullet.indent") { headingsPresented = true }
                             }
                         } label: { Label("Document actions", systemImage: "ellipsis") }
                     }
                 }
-                ReaderBottomBar(findTitle: findTitle, find: startFind,
-                                headings: navigation.index?.headings.isEmpty == false ? { headingsPresented = true } : nil,
-                                source: [.markdown, .html, .svg].contains(kind) ? $source : nil)
+                ReaderBottomBar(findTitle: kind.findTitle, find: startFind,
+                                headings: navigation.headings.isEmpty ? nil : { headingsPresented = true },
+                                source: kind.hasRenderedMode ? $source : nil)
             }
         }
         .background(alignment: .topTrailing) {
@@ -578,7 +572,7 @@ struct OfflineReaderView: View {
         .task(id: canRead) {
             if canRead, !loaded { await load() }
         }
-        .task(id: FindWork(query: navigation.query, revision: navigation.revision, inSource: showsSource, active: navigation.isFinding)) {
+        .task(id: navigation.findWork(inSource: showsSource)) {
             await navigation.search(inSource: showsSource)
         }
         .onAppear { visible = true }
@@ -596,14 +590,7 @@ struct OfflineReaderView: View {
                 saveAndRelease()
             }
         }
-        .sheet(isPresented: $headingsPresented, onDismiss: {
-            navigation.restoreFindKeyboard()
-        }) {
-            ReaderHeadingsView(headings: navigation.index?.headings ?? []) { heading in
-                source = false; navigation.show(heading)
-            }
-            .coversKeyboardCommands()
-        }
+        .readerHeadings(isPresented: $headingsPresented, navigation: navigation, source: $source)
         .fullScreenCover(item: $viewer, onDismiss: { imageFocused = true }) { item in
             OfflineImageViewer(item: item).coversKeyboardCommands()
                 .navigationTransition(.zoom(sourceID: PhotoStage.transitionID, in: photoTransition))
@@ -624,25 +611,15 @@ struct OfflineReaderView: View {
             if let keyboardScope { PlainKeyCommands.shared.setOfflineReader(readerID, nil, in: keyboardScope) }
         }
     }
-    private var findTitle: String { [.html, .svg].contains(kind) ? "Find in Source" : "Find in Document" }
-    private func startFind() {
-        // Static HTML/SVG keep their native preview; search their literal source.
-        if [.html, .svg].contains(kind) { source = true }
-        navigation.startFind()
-    }
+    private func startFind() { navigation.startFind(kind: kind, source: &source) }
     /// A saved copy has no Refresh: updating it needs a connection and is chosen in Offline Files.
     private var commands: ReaderCommandActions {
         var actions = ReaderCommandActions(context: "offline|\(pin.id)", showsSource: source)
         if kind == .pdf { pdf.configure(&actions); return actions }
         guard case .text = preview else { return actions }
         actions.find = startFind
-        if navigation.isFinding, !navigation.matches.isEmpty {
-            actions.findNext = { navigation.move(1, inSource: showsSource) }
-            actions.findPrevious = { navigation.move(-1, inSource: showsSource) }
-        }
-        if navigation.isFinding { actions.closeFind = { navigation.closeFind() } }
-        if navigation.index?.headings.isEmpty == false { actions.headings = { headingsPresented = true } }
-        if [.markdown, .html, .svg].contains(kind) { actions.toggleSource = { source.toggle() } }
+        navigation.configure(&actions, inSource: showsSource) { headingsPresented = true }
+        if kind.hasRenderedMode { actions.toggleSource = { source.toggle() } }
         return actions
     }
     private func unavailable(_ message: String) -> some View {
@@ -667,14 +644,15 @@ struct OfflineReaderView: View {
     }
     private func openLink(_ url: URL) {
         cancelLink()
-        guard canRead, let sourcePin = lease?.pin,
-              var components = URLComponents(string: url.absoluteString),
-              components.scheme == nil, components.host == nil else { return }
-        guard components.query == nil else { linkError = RemoteDocumentLinkError.queryUnsupported.localizedDescription; return }
-        let fragment = components.fragment
-        if components.percentEncodedPath.isEmpty, let fragment { revealHeading(fragment); return }
-        components.fragment = nil
-        guard let reference = components.string else { return }
+        guard canRead, let sourcePin = lease?.pin else { return }
+        let reference: String, fragment: String?
+        do {
+            switch try DocumentLinkTarget(url) {
+            case nil: return
+            case .heading(let heading): revealHeading(heading); return
+            case .file(let file, let heading): (reference, fragment) = (file, heading)
+            }
+        } catch { linkError = error.localizedDescription; return }
         let token = UUID(); linkRequestID = token; linkError = nil
         linkTask = Task {
             defer { if linkRequestID == token { linkTask = nil } }
@@ -683,7 +661,7 @@ struct OfflineReaderView: View {
                 try Task.checkCancellation()
                 guard linkRequestID == token, canRead else { return }
                 if fragment != nil, DocumentPolicy.kind(filename: target.documentFilename) != .markdown {
-                    linkError = "Heading links require a Markdown document. Open the file using a link without the # heading fragment."
+                    linkError = RemoteDocumentLinkError.headingNeedsMarkdown.localizedDescription
                 } else if target.id == sourcePin.id, let fragment { revealHeading(fragment) }
                 else { openDocument(.init(pin: target, fragment: fragment)) }
             } catch {
@@ -693,11 +671,7 @@ struct OfflineReaderView: View {
         }
     }
     private func revealHeading(_ fragment: String) {
-        guard let heading = navigation.index?.heading(fragment: fragment) else {
-            linkError = "The heading “\(fragment)” could not be found in this saved document."
-            return
-        }
-        source = false; navigation.show(heading)
+        if let problem = navigation.show(fragment: fragment) { linkError = problem } else { source = false }
     }
     private func load() async {
         let token = UUID(); requestID = token; loading = true; failure = nil

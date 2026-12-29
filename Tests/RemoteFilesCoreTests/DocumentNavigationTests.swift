@@ -56,6 +56,27 @@ final class DocumentNavigationTests: XCTestCase {
         }
     }
 
+    func testLinksNameAHeadingHereOrAnotherFile() throws {
+        for (link, target) in [
+            ("#details", .heading("details")),
+            ("#", .heading("")),
+            ("#caf%C3%A9", .heading("café")),
+            ("notes.md", .file(reference: "notes.md", fragment: nil)),
+            ("../R%C3%A9sum%C3%A9.md#top%20line", .file(reference: "../R%C3%A9sum%C3%A9.md", fragment: "top line")),
+            ("notes.md#", .file(reference: "notes.md", fragment: ""))
+        ] as [(String, DocumentLinkTarget)] {
+            XCTAssertEqual(try DocumentLinkTarget(XCTUnwrap(URL(string: link))), target, link)
+        }
+        for link in ["https://example.com/notes.md", "//server/notes.md", "mailto:someone@example.com", "https://example.com/?a=1"] {
+            XCTAssertNil(try DocumentLinkTarget(XCTUnwrap(URL(string: link))), link)
+        }
+        for link in ["notes.md?download=1", "?download=1#details"] {
+            XCTAssertThrowsError(try DocumentLinkTarget(XCTUnwrap(URL(string: link))), link) {
+                XCTAssertEqual($0 as? RemoteDocumentLinkError, .queryUnsupported)
+            }
+        }
+    }
+
     func testRemotePreparationRetainsRelativeActionsWithoutEnablingUnsafeSchemesOrImages() throws {
         let input = "[Sibling](notes.md) [Parent](../README.md) [Heading](notes.md#details) [Query](notes.md?download=1) [External](https://example.com) [File](file:///etc/passwd) [Root](/etc/passwd) ![Diagram](../image.png)"
         let texts = try DocumentTextIndex(text: input, markdown: true).parts.compactMap { part -> AttributedString? in

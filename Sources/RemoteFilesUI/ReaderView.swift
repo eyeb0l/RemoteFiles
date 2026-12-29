@@ -92,17 +92,11 @@ struct ReaderView: View {
         let documentArrivedAt: ContinuousClock.Instant?
         let highlights: Int
     }
-    private struct FindWork: Equatable {
-        let query: String
-        let revision: UUID
-        let inSource: Bool
-        let active: Bool
-    }
     private var bottomBar: ReaderBottomBar {
         if kind == .pdf { return pdfNavigation.bottomBar }
-        return ReaderBottomBar(findTitle: findTitle, find: startFind,
-                               headings: navigation.index?.headings.isEmpty == false ? { headingsPresented = true } : nil,
-                               source: hasRenderedMode ? $source : nil)
+        return ReaderBottomBar(findTitle: kind.findTitle, find: startFind,
+                               headings: navigation.headings.isEmpty ? nil : { headingsPresented = true },
+                               source: kind.hasRenderedMode ? $source : nil)
     }
     var body: some View {
         // One view, not a Group: a Group's lifecycle modifiers would run per branch, and leaving the
@@ -235,8 +229,8 @@ struct ReaderView: View {
                         // VoiceOver reaches the bottom bar after the whole document; these are a shortcut.
                         if voiceOverEnabled {
                             Section {
-                                Button(findTitle, systemImage: "magnifyingglass") { startFind() }
-                                if navigation.index?.headings.isEmpty == false {
+                                Button(kind.findTitle, systemImage: "magnifyingglass") { startFind() }
+                                if !navigation.headings.isEmpty {
                                     Button("Headings", systemImage: "list.bullet.indent") { headingsPresented = true }
                                 }
                             }
@@ -298,15 +292,8 @@ struct ReaderView: View {
         } message: { found in
             Text("Changes from \(QuietDate.saved(found.draft.keptAt)) were kept on this device and never saved to the server.")
         }
-        .sheet(isPresented: $headingsPresented, onDismiss: {
-            navigation.restoreFindKeyboard()
-        }) {
-            ReaderHeadingsView(headings: navigation.index?.headings ?? []) { heading in
-                source = false; navigation.show(heading)
-            }
-            .coversKeyboardCommands()
-        }
-        .task(id: FindWork(query: navigation.query, revision: navigation.revision, inSource: showsSource, active: navigation.isFinding)) {
+        .readerHeadings(isPresented: $headingsPresented, navigation: navigation, source: $source)
+        .task(id: navigation.findWork(inSource: showsSource)) {
             await navigation.search(inSource: showsSource)
         }
         .onAppear { openedAt = .now }
@@ -351,26 +338,15 @@ struct ReaderView: View {
         if case .text = preview { return true }
         return pdfNavigation.ready
     }
-    private var hasRenderedMode: Bool { [.markdown, .html, .svg].contains(kind) }
-    private var findTitle: String { [.html, .svg].contains(kind) ? "Find in Source" : "Find in Document" }
-    private func startFind() {
-        // Static HTML/SVG keep their native preview; search their literal source.
-        if [.html, .svg].contains(kind) { source = true }
-        navigation.startFind()
-    }
+    private func startFind() { navigation.startFind(kind: kind, source: &source) }
     private var commands: ReaderCommandActions {
         var actions = ReaderCommandActions(context: "\(profile.id)|\(entry.path)", refresh: { refreshID += 1 }, showsSource: source)
         if case .text = preview {
             actions.find = startFind
-            if navigation.isFinding, !navigation.matches.isEmpty {
-                actions.findNext = { navigation.move(1, inSource: showsSource) }
-                actions.findPrevious = { navigation.move(-1, inSource: showsSource) }
-            }
-            if navigation.isFinding { actions.closeFind = { navigation.closeFind() } }
-            if navigation.index?.headings.isEmpty == false { actions.headings = { headingsPresented = true } }
+            navigation.configure(&actions, inSource: showsSource) { headingsPresented = true }
         }
         if kind == .pdf { pdfNavigation.configure(&actions) }
-        if hasRenderedMode { actions.toggleSource = { source.toggle() } }
+        if kind.hasRenderedMode { actions.toggleSource = { source.toggle() } }
         if showsText || fullScreen { actions.toggleFullScreen = { withAnimation { fullScreen.toggle() } } }
         actions.isFullScreen = fullScreen
         if canEdit, model.canEditFiles, !preparingEdit { actions.edit = { beginEditing() } }
@@ -491,7 +467,7 @@ struct ReaderView: View {
     /// Media and certificates read their own bytes. A certificate file's never reach `preview`, the
     /// document cache, Find or Copy Source, because it can hold a private key.
     private var loadsOwnContent: Bool { isMedia || kind.isCertificateFile }
-    private var showsSource: Bool { source || !hasRenderedMode }
+    private var showsSource: Bool { source || !kind.hasRenderedMode }
     static func largeDocumentMessage(size: UInt64?) -> String {
         let limit = "The document exceeds the 2 MiB preview limit."
         if let size, size > UInt64(DownloadManager.maximumFileBytes) { return limit }
@@ -521,15 +497,14 @@ struct ReaderView: View {
     }
     private func openLink(_ url: URL) {
         cancelLink()
-        guard var components = URLComponents(string: url.absoluteString), components.scheme == nil, components.host == nil else { return }
-        guard components.query == nil else { linkError = RemoteDocumentLinkError.queryUnsupported.localizedDescription; return }
-        let fragment = components.fragment
-        if components.percentEncodedPath.isEmpty, let fragment {
-            revealHeading(fragment)
-            return
-        }
-        components.fragment = nil
-        guard let reference = components.string else { return }
+        let reference: String, fragment: String?
+        do {
+            switch try DocumentLinkTarget(url) {
+            case nil: return
+            case .heading(let heading): revealHeading(heading); return
+            case .file(let file, let heading): (reference, fragment) = (file, heading)
+            }
+        } catch { linkError = error.localizedDescription; return }
         guard model.isForeground else {
             linkError = "Connection paused while the app is in the background. Try the link again after returning."
             return
@@ -546,7 +521,7 @@ struct ReaderView: View {
                 try Task.checkCancellation()
                 guard linkRequestID == token, model.isForeground, model.sessionRevision == revision else { return }
                 if fragment != nil, DocumentPolicy.kind(filename: target.name) != .markdown {
-                    linkError = "Heading links require a Markdown document. Open the file using a link without the # heading fragment."
+                    linkError = RemoteDocumentLinkError.headingNeedsMarkdown.localizedDescription
                     return
                 }
                 if target.path.utf8.elementsEqual(entry.path.utf8), let fragment { revealHeading(fragment) }
@@ -563,11 +538,7 @@ struct ReaderView: View {
         }
     }
     private func revealHeading(_ fragment: String) {
-        guard let heading = navigation.index?.heading(fragment: fragment) else {
-            linkError = fragment.isEmpty ? "This document has no headings. Use Find in Document to locate text." : "The heading “\(fragment)” could not be found. Use Headings or Find in Document."
-            return
-        }
-        source = false; navigation.show(heading)
+        if let problem = navigation.show(fragment: fragment) { linkError = problem } else { source = false }
     }
     private func applyInitialFragment() async {
         if !appliedInitialFragment, let passage = entry.passage, let index = navigation.index {
