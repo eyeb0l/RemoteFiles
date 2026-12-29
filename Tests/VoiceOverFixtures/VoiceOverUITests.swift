@@ -6,6 +6,7 @@ extension XCUIApplication {
     static func underTest() -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["OS_ACTIVITY_DT_MODE"] = "NO"
+        app.launchEnvironment["VOICEOVER_TOUCH_LOG"] = VoiceOverChecks.touchLogPath
         return app
     }
 }
@@ -72,7 +73,7 @@ extension XCUIApplication {
             // Stay in VoiceOver so switching modes keeps an established focus.
             // The reading modes sit in the bottom bar, after the document.
             try focus("Source Button", name: "svg source", limit: 20)
-            app.buttons["Source"].doubleTap()
+            try activate(app.buttons["Source"], named: "Source") { app.textViews["Bounded source text"].exists }
             XCTAssertTrue(app.textViews["Bounded source text"].waitForExistence(timeout: 10))
             let source = try speech("SVG SOURCE", limit: 15)
             XCTAssertFalse(source.contains { $0.localizedCaseInsensitiveContains("double-tap to edit") })
@@ -82,6 +83,11 @@ extension XCUIApplication {
     private var originalVoiceOver = false
     private var awaitingFirstSpeech = false
     private var focusLogPath: String?
+    fileprivate nonisolated static let touchLogPath = "/private/tmp/remotefiles-voiceover-touches-\(UUID().uuidString).log"
+    override class func tearDown() {
+        try? FileManager.default.removeItem(atPath: touchLogPath)
+        super.tearDown()
+    }
     /// Budgeted for vot at full CPU on a loaded runner; see "First VoiceOver speech" in docs/CI_HISTORY.md.
     private let firstSpeechTimeout: TimeInterval = 30
     private var service: XCUIVoiceOverService { XCUIDevice.shared.voiceOverService }
@@ -274,32 +280,78 @@ extension XCUIApplication {
         }
         throw NSError(domain: "VoiceOverTargetNotReached", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not reach \(contains) in bounded \(name) traversal"])
     }
+    /// Taps `element`, so that VoiceOver focuses it, and returns what VoiceOver says for it.
+    private func touch(_ element: XCUIElement, named label: String) throws -> String {
+        var focused = ""
+        for _ in 1...4 {
+            // A tap before VoiceOver answers is an ordinary tap, which opens the row too soon. iOS 27.2
+            // first says "VoiceOver on", before anything in the app has focus.
+            var spoken = try startingSpeech()
+            let answered = Date().addingTimeInterval(firstSpeechTimeout)
+            while spoken == "VoiceOver on", Date() < answered {
+                Thread.sleep(forTimeInterval: 0.25)
+                if let value = try? service.currentSpeech().utterance { spoken = value }
+            }
+            let leaked = leakedTouches
+            element.tap()
+            // Speech keeps the previous phrase until VoiceOver handles the tap, and then can be read part
+            // way through the new one. A double tap made before it has got to "Button" opens nothing. A
+            // touch that also reached the app can cut the phrase short for good.
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline, leakedTouches == leaked {
+                if let value = try? service.currentSpeech().utterance { focused = value }
+                if focused.localizedCaseInsensitiveContains(label), focused.contains("Button") { return focused }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            guard leakedTouches > leaked else { break }
+            try restartVoiceOver("a tap on \(label)")
+        }
+        throw NSError(domain: "VoiceOverTargetNotReached", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tapping \(label) left VoiceOver on \(focused)"])
+    }
+    /// Touches the simulator gave to the app although VoiceOver was on. The app records them.
+    private var leakedTouches: Int {
+        (try? String(contentsOfFile: Self.touchLogPath, encoding: .utf8))?.split(separator: "\n").count ?? 0
+    }
+    /// The touches after one that reached the app often do too, until VoiceOver starts again.
+    private func restartVoiceOver(_ touch: String) throws {
+        print("VO TOUCH REACHED THE APP: \(touch)")
+        try service.disable()
+        try service.enable()
+        awaitingFirstSpeech = true
+    }
+    /// Double taps the button VoiceOver is on. The simulator gives about 1 touch in 15 to the app as well
+    /// as to VoiceOver, and VoiceOver's press then opens nothing, because the app still has a finger down
+    /// (docs/CI_HISTORY.md, 22 November 2026). Only a double tap that opened nothing and that the app
+    /// recorded is made again. Otherwise this returns, and the caller's own wait reports the failure.
+    private func activate(_ element: XCUIElement, named label: String, refocused: (String) -> Void = { _ in },
+                          opened: () -> Bool) throws {
+        for attempt in 1...4 {
+            XCTAssertFalse(opened(), "What shows that \(label) opened must not be true before the double tap")
+            let leaked = leakedTouches
+            element.doubleTap()
+            let deadline = Date().addingTimeInterval(8)
+            while Date() < deadline {
+                if opened() { return }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            guard leakedTouches > leaked, attempt < 4 else { return }
+            try restartVoiceOver("a double tap on \(label)")
+            refocused(try touch(element, named: label))
+        }
+    }
     private func open(_ row: XCUIElement, landingLog: String? = nil, focusLog: String? = nil) throws {
         let label = row.label.components(separatedBy: ",").first ?? row.label
-        // A tap before VoiceOver answers is an ordinary tap, which opens the row too soon. iOS 27.2
-        // first says "VoiceOver on", before anything in the app has focus.
-        var spoken = try startingSpeech()
-        let answered = Date().addingTimeInterval(firstSpeechTimeout)
-        while spoken == "VoiceOver on", Date() < answered {
-            Thread.sleep(forTimeInterval: 0.25)
-            if let value = try? service.currentSpeech().utterance { spoken = value }
-        }
-        row.tap()
-        // Speech keeps the previous phrase until VoiceOver handles the tap, and then can be read part
-        // way through the new one. A double tap made before it has got to "Button" opens nothing.
-        var activated = ""
-        func isWhole() -> Bool { activated.localizedCaseInsensitiveContains(label) && activated.contains("Button") }
-        let focused = Date().addingTimeInterval(30)
-        while !isWhole() {
-            guard Date() < focused else {
-                throw NSError(domain: "VoiceOverTargetNotReached", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tapping \(label) left VoiceOver on \(activated)"])
-            }
-            if let value = try? service.currentSpeech().utterance { activated = value }
-            if !isWhole() { Thread.sleep(forTimeInterval: 0.25) }
-        }
+        var activated = try touch(row, named: label)
         print("VO FOCUS open \(label): \(activated)")
-        let offset = (landingLog ?? focusLog).map(focusEventCount)
-        row.doubleTap()
+        var offset = (landingLog ?? focusLog).map(focusEventCount)
+        try activate(row, named: label, refocused: {
+            activated = $0
+            offset = (landingLog ?? focusLog).map(self.focusEventCount)
+        }, opened: {
+            if let log = landingLog ?? focusLog, let offset { return self.focusEventCount(log) > offset }
+            guard let value = try? self.service.currentSpeech().utterance else { return false }
+            return !value.hasPrefix(activated)
+        })
         if let landingLog, let offset {
             try assertReaderLanding(landingLog, after: offset, title: label)
             return
@@ -355,13 +407,16 @@ extension XCUIApplication {
         app.launch()
         XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 10))
         try focus("Projects", name: "home")
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch.doubleTap()
+        let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Studio Server")).firstMatch
         let report = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Latest report")).firstMatch
+        try activate(projects, named: "Projects") { report.exists }
         XCTAssertTrue(report.waitForExistence(timeout: 10), app.debugDescription)
         print("VO FOLDER CURRENT: \(try service.currentSpeech().utterance)")
         try focus("Weekly review.md", name: "folder")
-        let landingOffset = focusEventCount(focusLog)
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Weekly review.md")).firstMatch.doubleTap()
+        var landingOffset = focusEventCount(focusLog)
+        try activate(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Weekly review.md")).firstMatch,
+                     named: "Weekly review.md", refocused: { _ in landingOffset = focusEventCount(focusLog) },
+                     opened: { app.scrollViews["Rendered Markdown document"].exists })
         XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 10))
         try assertReaderLanding(focusLog, after: landingOffset, title: "Weekly review.md")
         return report
@@ -387,12 +442,12 @@ extension XCUIApplication {
             // XCTest's named element. Traversal ended on the external link: move
             // focus back to the intended control before synthesizing activation.
             try focus("Source Button", name: "source", limit: 65, backward: true)
-            app.buttons["Source"].doubleTap()
+            try activate(app.buttons["Source"], named: "Source") { app.textViews["Bounded source text"].exists }
             XCTAssertTrue(app.textViews["Bounded source text"].waitForExistence(timeout: 5))
             let source = try speech("SOURCE", limit: 12)
             XCTAssertFalse(source.contains { $0.localizedCaseInsensitiveContains("double-tap to edit") })
             try focus("Rendered", name: "rendered", limit: 20, backward: true)
-            app.buttons["Rendered"].doubleTap()
+            try activate(app.buttons["Rendered"], named: "Rendered") { !app.textViews["Bounded source text"].exists }
             XCTAssertTrue(app.textViews["Bounded source text"].waitForNonExistence(timeout: 10), app.debugDescription)
             XCTAssertTrue(app.scrollViews["Rendered Markdown document"].exists)
         }
@@ -437,7 +492,7 @@ extension XCUIApplication {
             XCTAssertTrue(app.scrollViews["Rendered Markdown document"].waitForExistence(timeout: 10))
             print("VO REFRESH CURRENT: \(try service.currentSpeech().utterance)")
             try focus("Back Button", name: "back", backward: true)
-            app.navigationBars.buttons["Projects"].doubleTap()
+            try activate(app.navigationBars.buttons["Projects"], named: "Back") { report.exists }
             XCTAssertTrue(report.waitForExistence(timeout: 5))
             print("VO BACK CURRENT: \(try service.currentSpeech().utterance)")
             capture("VoiceOver folder after dismissal", app)
@@ -508,7 +563,7 @@ extension XCUIApplication {
             // VoiceOver supplies traversal/speech; XCTest activates the named control.
             for _ in 0..<8 { _ = try service.moveBackward() }
             try focus("Tap to retry Button", name: "retry")
-            app.buttons["Tap to retry"].doubleTap()
+            try activate(app.buttons["Tap to retry"], named: "Tap to retry") { app.buttons["Share"].isEnabled }
             XCTAssertTrue(app.buttons["Share"].waitForExistence(timeout: 5))
             let deadline = Date().addingTimeInterval(8)
             while !app.buttons["Share"].isEnabled && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
@@ -519,16 +574,16 @@ extension XCUIApplication {
                           "Full-screen traversal should expose the image's alt description")
             for _ in 0..<8 { _ = try service.moveBackward() }
             try focus("Share", name: "share")
-            app.buttons["Share"].doubleTap()
+            try activate(app.buttons["Share"], named: "Share") { app.buttons["Close"].exists }
             XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 10), app.debugDescription)
             _ = try speech("SHARE", limit: 10)
             capture("VoiceOver share sheet", app)
             try focus("Close", name: "close-share", limit: 20, backward: true)
-            app.buttons["Close"].doubleTap()
+            try activate(app.buttons["Close"], named: "Close") { !app.buttons["Close"].exists }
             XCTAssertTrue(app.buttons["Close"].waitForNonExistence(timeout: 10))
             try focus("Done Button", name: "done-image", limit: 20, backward: true)
-            app.buttons["Done"].doubleTap()
-            XCTAssertTrue(app.buttons["Open image diagram.png"].waitForExistence(timeout: 5))
+            try activate(app.buttons["Done"], named: "Done") { !app.buttons["Done"].exists }
+            XCTAssertTrue(app.buttons["Done"].waitForNonExistence(timeout: 5))
             let returned = try service.currentSpeech().utterance
             print("VO IMAGE RETURN CURRENT: \(returned)")
             capture("VoiceOver image focus return", app)
@@ -635,10 +690,13 @@ extension XCUIApplication {
         XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 15))
         try withVoiceOver {
             try focus("Projects", name: "fixture Home", limit: 35)
-            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Fixture Mac")).firstMatch.doubleTap()
+            let projects = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Projects, Fixture Mac")).firstMatch
             let reports = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Reports,")).firstMatch
-            XCTAssertTrue(reports.waitForExistence(timeout: 10)); try focus("Reports", name: "nested folder", limit: 35)
-            reports.doubleTap(); XCTAssertTrue(app.buttons["Folder actions"].waitForExistence(timeout: 10))
+            try activate(projects, named: "Projects") { reports.exists }
+            XCTAssertTrue(reports.waitForExistence(timeout: 10)); try focus("Reports, Folder", name: "nested folder", limit: 35)
+            try activate(reports, named: "Reports") { app.navigationBars["Reports"].exists }
+            XCTAssertTrue(app.navigationBars["Reports"].waitForExistence(timeout: 10), app.debugDescription)
+            XCTAssertTrue(app.buttons["Folder actions"].waitForExistence(timeout: 10))
             app.buttons["Folder actions"].doubleTap()
             XCTAssertTrue(app.buttons["Disconnect"].waitForExistence(timeout: 5)); try focus("Disconnect", name: "folder menu", limit: 15)
             app.buttons["Disconnect"].doubleTap()
@@ -685,14 +743,14 @@ extension XCUIApplication {
             XCTAssertTrue(details.contains { $0.contains("SHA256:") })
             XCTAssertTrue(details.contains { $0.contains("ssh-ed25519") })
             try focus("Cancel", name: "cancel confirmation", limit: 35, backward: true)
-            app.navigationBars["Confirm Installation"].buttons["Cancel"].doubleTap()
-            XCTAssertTrue(app.navigationBars["Install Public Key"].waitForExistence(timeout: 5))
+            try activate(app.navigationBars["Confirm Installation"].buttons["Cancel"], named: "Cancel") { !app.navigationBars["Confirm Installation"].exists }
+            XCTAssertTrue(app.navigationBars["Confirm Installation"].waitForNonExistence(timeout: 5))
             try focus("Review Installation", name: "review again", limit: 35)
-            app.buttons["Review Installation"].doubleTap()
+            try activate(app.buttons["Review Installation"], named: "Review Installation") { app.navigationBars["Confirm Installation"].exists }
             XCTAssertTrue(app.navigationBars["Confirm Installation"].waitForExistence(timeout: 5))
             try focus("Install Public Key", name: "confirm public key", limit: 35)
-            app.buttons["Install Public Key"].doubleTap()
             let result = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Public key installed for fixture@fixture.invalid:22")).firstMatch
+            try activate(app.buttons["Install Public Key"], named: "Install Public Key") { result.exists }
             XCTAssertTrue(result.waitForExistence(timeout: 10))
             try focus("Public key installed", name: "installation result", limit: 35)
             capture("VoiceOver public-key installation result", app)

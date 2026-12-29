@@ -346,9 +346,11 @@ helper and the Document actions journey therefore wait for speech to leave the c
 print `VO FOCUS moved from <control> after N s`; see
 [20 November 2026](CI_HISTORY.md#20-november-2026-the-menu-journey-read-speech-before-voiceover-opened-the-menu).
 
-Now and then the simulator hands a double tap to the app as two plain taps. On a menu's button the
-first opens the menu and the second chooses its first item, which the menu puts where the button was.
-The Document actions journey sees this by speech landing on the Back button, prints
+Now and then the simulator gives a touch to the app as well as to VoiceOver, and a double tap on a row
+or button then opens nothing. The VoiceOver app records such touches. Only when there is a record do the
+tests start VoiceOver again and repeat the tap, printing `VO TOUCH REACHED THE APP`. On a menu's button
+the touch opens the menu, and VoiceOver's press then chooses its first item, which the menu puts where
+the button was. The Document actions journey sees this by speech landing on the Back button, prints
 `VO DOUBLE TAP CHOSE REFRESH`, and opens the menu again; see
 [22 November 2026](CI_HISTORY.md#22-november-2026-a-double-tap-voiceover-did-not-take-chose-refresh-from-the-document-actions-menu).
 

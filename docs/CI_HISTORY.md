@@ -232,15 +232,29 @@ of every 200. The line three times in one log would show the idea wrong.
 `testDocumentActionsVoiceOverJourney` heard the Back button, not the menu's first item, and then never found
 **Refresh**. It happened in 4 of 24, 1 of 24 and 1 of 36 local repeats, on `main` too, and not in CI.
 
-**Cause.** The simulator now and then hands touches to the app instead of VoiceOver. The double tap is then two plain
-taps: the first opens the menu, and the second chooses Refresh, which the menu puts where the button was. A person's
-touches do go to VoiceOver. Why the simulator lets them through was not found.
+**Cause.** The simulator now and then gives a touch to the app as well as to VoiceOver. The touch opens the menu, and
+VoiceOver's own press then lands on Refresh, which the menu puts where the button was. A person's touches go to VoiceOver
+alone.
 
-**Fix.** When speech lands on Back, the journey prints `VO DOUBLE TAP CHOSE REFRESH`, waits for the document and opens the
-menu again.
+**Why, found on 29 December 2026.** XCTest attaches a new virtual touchscreen for every tap. In the simulator's log
+the finger normally goes down within a few milliseconds of that, and only VoiceOver sees it. When it goes down a frame
+later (16 to 18 ms), the app gets the start of the touch too, but never its end: UIKit cancels it half a second later.
+That was so for 31 of 32 touches that reached the app and none of 710 that did not. Nothing a test can set decides when
+the finger goes down. On a row or a button, VoiceOver's press then opens nothing, because the app still has a finger
+down, and a tap to focus can cut VoiceOver's phrase short. This failed
+`testLongJSONAndSVGHaveReadOnlyVoiceOverPreviews` and `testImageViewerFailureRetryShareAndReturn` in local runs.
 
-**Tried, and does not work.** Tapping the title, on the idea that VoiceOver activates whatever it is on: nothing in 16
-runs. Stepping forward from Back to find the button: it goes into the document's text.
+**Fix for rows and buttons, 29 December 2026.** The VoiceOver app records touches that UIKit cancels while VoiceOver is
+on. Only when there is such a record is VoiceOver started again and the tap made again, printing
+`VO TOUCH REACHED THE APP`. A double tap that opened nothing without a record still fails. Opening one row over and over
+failed 3 times in 137 with only the first tap checked, and not once in 175 with this, which repeated 11 taps.
+
+**Fix for the menu.** When speech lands on Back, the journey prints `VO DOUBLE TAP CHOSE REFRESH`, waits for the document
+and opens the menu again.
+
+**Tried, and does not work.** Waiting longer after VoiceOver starts: touches reached the app 6 and 8 seconds in. Double
+tapping an empty part of the screen: nothing opened. Tapping the title, on the idea that VoiceOver activates whatever it
+is on: nothing in 16 runs. Stepping forward from Back to find the button: it goes into the document's text.
 
 **From the same runs.** A full lane needs a simulator no VoiceOver run has used: the key and Recents journeys leave state
 behind. Straight after `simctl erase`, the first journey can fail with no speech; booting it and waiting four minutes
