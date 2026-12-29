@@ -8,6 +8,42 @@ import SwiftUI
 import UIKit
 #endif
 
+/// The same numbered MiB blocks on disk and on read-back, without retaining two 64 MiB
+/// buffers in the process whose heap the benchmark measures.
+private struct BenchmarkPayload {
+    let megabytes: Int
+    private let template = Data((0..<1_048_576).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 11) })
+    var count: Int { megabytes * template.count }
+
+    private func number(_ bytes: inout Data, _ index: Int) {
+        bytes[0] = UInt8(truncatingIfNeeded: index)
+        bytes[1] = UInt8(truncatingIfNeeded: index >> 8)
+    }
+
+    func write(to url: URL) throws {
+        try Data().write(to: url)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        var block = template
+        for index in 0..<megabytes {
+            number(&block, index)
+            try handle.write(contentsOf: block)
+        }
+    }
+
+    func matches(_ url: URL) throws -> Bool {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var expected = template
+        for index in 0..<megabytes {
+            number(&expected, index)
+            let matches = try autoreleasepool { try handle.read(upToCount: expected.count) == expected }
+            guard matches else { return false }
+        }
+        return try handle.read(upToCount: 1) == nil
+    }
+}
+
 /// Measurements for `scripts/benchmark_performance.py`, which supplies a generated tree, a delaying
 /// proxy and an optimized build. Each scenario prints one `BENCHJSON` line of raw samples; the script
 /// keeps them and compares runs. Nothing here asserts a timing, so shared machines can't fail it.
@@ -581,14 +617,10 @@ final class PerformanceBenchmarkTests: XCTestCase {
             // the fixture's files. As the app's queue sends them: one connection of its own, one channel.
             let destination = root + "/uploads"
             let megabytes = measuring ? 64 : 1
-            var block = Data((0..<1_048_576).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 11) })
-            var bytes = Data(capacity: megabytes * block.count)
-            for index in 0..<megabytes {
-                block[0] = UInt8(truncatingIfNeeded: index); block[1] = UInt8(truncatingIfNeeded: index >> 8)
-                bytes.append(block)
-            }
+            let payload = BenchmarkPayload(megabytes: megabytes)
             let local = folder.appendingPathComponent("upload-source.bin"), tiny = folder.appendingPathComponent("upload-small.txt")
-            try bytes.write(to: local); try Data(repeating: 0x41, count: 50).write(to: tiny)
+            try payload.write(to: local)
+            try Data(repeating: 0x41, count: 50).write(to: tiny)
             let writer = service(), reader = service()
             addTeardownBlock { await writer.disconnect(); await reader.disconnect() }
             let writes = SnapshotTransferBatch(), reads = SnapshotTransferBatch()
@@ -602,11 +634,11 @@ final class PerformanceBenchmarkTests: XCTestCase {
             let first = try await send(LocalFileTransferSource(url: local))
             let returned = folder.appendingPathComponent("upload-returned.bin")
             _ = try await warm.downloadManagedFile(profile: profile, path: first.path, allowedRoot: destination, destination: returned, limit: 1 << 30) { _ in }
-            XCTAssertEqual(try Data(contentsOf: returned), bytes, "What was uploaded is what the server holds")
+            XCTAssertTrue(try payload.matches(returned), "What was uploaded is what the server holds")
             if selected("upload") {
                 try await recorder.timeAsync("upload.50B.queued", runs: runs) { _ = try await send(LocalFileTransferSource(url: tiny)) }
                 try await recorder.timeAsync("upload.\(megabytes)MiB.queued", runs: runs) { _ = try await send(LocalFileTransferSource(url: local)) }
-                recorder.deriveThroughput(from: "upload.\(megabytes)MiB.queued", bytes: Double(bytes.count))
+                recorder.deriveThroughput(from: "upload.\(megabytes)MiB.queued", bytes: Double(payload.count))
                 try await recorder.peakFootprint("upload.\(megabytes)MiB.peakMB") { _ = try await send(LocalFileTransferSource(url: local)) }
             }
             if selected("copy") {
@@ -615,16 +647,37 @@ final class PerformanceBenchmarkTests: XCTestCase {
                 remote.batch = reads
                 let source = remote
                 let copied = try await send(source)
-                XCTAssertEqual(copied.size, UInt64(bytes.count))
+                XCTAssertEqual(copied.size, UInt64(payload.count))
                 try await recorder.timeAsync("copy.\(megabytes)MiB.queued", runs: runs) { _ = try await send(source) }
-                recorder.deriveThroughput(from: "copy.\(megabytes)MiB.queued", bytes: Double(bytes.count))
+                recorder.deriveThroughput(from: "copy.\(megabytes)MiB.queued", bytes: Double(payload.count))
                 try await recorder.peakFootprint("copy.\(megabytes)MiB.peakMB") { _ = try await send(source) }
                 _ = try await warm.downloadManagedFile(profile: profile, path: copied.path, allowedRoot: destination, destination: returned, limit: 1 << 30) { _ in }
-                XCTAssertEqual(try Data(contentsOf: returned), bytes, "What was copied is what the source held")
+                XCTAssertTrue(try payload.matches(returned), "What was copied is what the source held")
             }
             await writer.endSnapshotBatch(writes); await reader.endSnapshotBatch(reads)
         }
         recorder.flush()
+    }
+
+    func testTransferPayloadChecksEachBlockAndTheExactLength() throws {
+        let file = temporaryURL()
+        let payload = BenchmarkPayload(megabytes: 2)
+        try payload.write(to: file)
+        XCTAssertTrue(try payload.matches(file))
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data([0]))
+        XCTAssertFalse(try payload.matches(file))
+        try handle.truncate(atOffset: UInt64(payload.count - 1))
+        XCTAssertFalse(try payload.matches(file))
+        try handle.seekToEnd()
+        let last = UInt8(truncatingIfNeeded: ((1_048_576 - 1) &* 2_654_435_761) >> 11)
+        try handle.write(contentsOf: Data([last]))
+        XCTAssertTrue(try payload.matches(file))
+        try handle.seek(toOffset: 1_048_576)
+        try handle.write(contentsOf: Data([0])) // Repeat the first block instead of the second.
+        XCTAssertFalse(try payload.matches(file))
     }
 
     /// When the first rows are ready to show: through the same gate the folder screen uses, or, for a
@@ -1130,7 +1183,13 @@ final class BenchmarkRecorder: @unchecked Sendable {
             }
             return peak
         }
-        try await body()
+        do {
+            try await body()
+        } catch {
+            sampler.cancel()
+            _ = await sampler.value
+            throw error
+        }
         sampler.cancel()
         add(scenario, value: Double(await sampler.value - start) / 1_048_576, unit: "MB")
     }
