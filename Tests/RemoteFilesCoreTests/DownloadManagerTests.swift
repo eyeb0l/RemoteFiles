@@ -1443,18 +1443,36 @@ final class OverlappedDownloadTests: XCTestCase {
         batch.leave(waiting); batch.leave(busy)
     }
 
-    /// Times the queue on real hardware against a real server, one file at a time and sixteen at once taking turns in
-    /// one build, each from a cold connection as the app starts. Needs `REMOTEFILES_PERFORMANCE_BENCHMARK=1`, the
-    /// server's details as `PerformanceBenchmarkTests.testTransport` takes them, and in
-    /// `REMOTEFILES_BENCHMARK_ROOT` folders of files named `<index>-<SHA-256>.bin`. Every file is checked by its name.
-    /// `REMOTEFILES_BENCHMARK_ONLY` lists cases as `folder:files`. See docs/PERFORMANCE.md.
+    /// Times the queue on real hardware against a real server, one file at a time and sixteen at once taking turns,
+    /// each from a cold connection as the app starts. Both are this code: one at a time isn't the queue as it was
+    /// before files ran side by side. Needs `REMOTEFILES_PERFORMANCE_BENCHMARK=1`, the server's details as
+    /// `PerformanceBenchmarkTests.testTransport` takes them, and in `REMOTEFILES_BENCHMARK_ROOT` folders of files
+    /// named `<index>-<SHA-256>.bin`. Every file is checked by its name. `REMOTEFILES_BENCHMARK_ONLY` lists cases as
+    /// `folder:files`. Without the first of these it runs once on a few tiny files of the OpenSSH fixture, so CI keeps
+    /// it working. See docs/PERFORMANCE.md.
     func testSideBySideDownloadsBenchmark() async throws {
-        let environment = ProcessInfo.processInfo.environment
+        var environment = ProcessInfo.processInfo.environment
+        if environment["REMOTEFILES_PERFORMANCE_BENCHMARK"] != "1" {
+            let fixture = try OpenSSHFixture(), root = URL(fileURLWithPath: fixture.files + "/side-by-side-" + UUID().uuidString)
+            addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("tiny"), withIntermediateDirectories: true)
+            for index in 0..<4 {
+                let data = Data(repeating: UInt8(index), count: 1_000 + index)
+                let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                try data.write(to: root.appendingPathComponent("tiny/\(index)-\(hash).bin"))
+            }
+            environment.merge([
+                "REMOTEFILES_PERFORMANCE_BENCHMARK": "1", "REMOTEFILES_BENCHMARK_RUNS": "1", "REMOTEFILES_BENCHMARK_ONLY": "tiny:4",
+                "REMOTEFILES_BENCHMARK_ROOT": root.path, "REMOTEFILES_SFTP_HOST": "127.0.0.1",
+                "REMOTEFILES_BENCHMARK_PRIVATE_KEY": try String(contentsOfFile: fixture.directory + "/plain", encoding: .utf8),
+                "REMOTEFILES_BENCHMARK_HOST_KEY": try String(contentsOfFile: fixture.directory + "/host.pub", encoding: .utf8),
+            ]) { $1 }
+        }
         guard environment["REMOTEFILES_PERFORMANCE_BENCHMARK"] == "1", let handedKey = environment["REMOTEFILES_BENCHMARK_PRIVATE_KEY"],
               let port = Int(environment["REMOTEFILES_SFTP_PORT"] ?? ""), let host = environment["REMOTEFILES_SFTP_HOST"],
               let user = environment["REMOTEFILES_SFTP_USER"], let hostKey = environment["REMOTEFILES_BENCHMARK_HOST_KEY"],
               let root = environment["REMOTEFILES_BENCHMARK_ROOT"], let only = environment["REMOTEFILES_BENCHMARK_ONLY"] else {
-            throw XCTSkip("Benchmark is opt-in, and needs a server")
+            throw XCTSkip("Measuring needs a server's details")
         }
         let folder = try temporaryFolder(), runs = Int(environment["REMOTEFILES_BENCHMARK_RUNS"] ?? "") ?? 5
         let identity = IdentityStore(secretStore: FixtureIdentitySecrets())

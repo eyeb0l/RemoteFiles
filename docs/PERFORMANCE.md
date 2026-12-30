@@ -576,7 +576,7 @@ Blanks weren't measured; 8 KB files never reach 192 KiB, and 200 KB ones run alo
 - **Peak memory** of the test process rose by about 2 MiB when files overlapped (100 of 8 KB: 6.6 to 8.4). For 64 MiB alone at 40 ms it was also a little higher, 9.9 MiB against 8.7 (medians of 20, ranges 7.6 to 15.2 and 7.3 to 13.9), and no different with no delay. No cause was found.
 - **A dropped connection** left at most one file needing **Retry**, in both builds, but side by side somewhat more often: 17 of 20 samples, against 14 of 20. (Half of each were taken with an earlier limit, which doesn't affect 8 KB files.) It usually took four connections to finish, in place of three. The times above press **Retry** at once, which a person doesn't.
 
-`OverlappedDownloadTests/testSideBySideDownloadsBenchmark` times both ways in one build on a device, with a server whose details it is given as `PerformanceBenchmarkTests.testTransport` is, and files named by their SHA-256.
+`OverlappedDownloadTests/testSideBySideDownloadsBenchmark` compares one and sixteen at a time on a device, within this code. It isn't a before and after: with one at a time a small file still takes the new path, and files over 192 KiB run the same way in both. For that, build 681650c as well. It is given a server's details as `PerformanceBenchmarkTests.testTransport` is, and files named by their SHA-256. In CI it runs once, on four tiny files of the OpenSSH fixture.
 
 ## Uploads and copies, 21 November
 
