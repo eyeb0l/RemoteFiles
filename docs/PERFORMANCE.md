@@ -353,44 +353,42 @@ The save waited for its listings 0.95 s instead of 7.89 s for the 400 files at 1
 
 ### Checks for updates list further ahead, 30 December
 
-Opening an offline folder's review checks it for updates: the same walk as a save, but it downloads nothing, so listings are its whole wait. It listed four folders ahead, as a save does. It now starts at four and lists one more ahead for each that comes back within two seconds, up to 32, backing off on slow or very large ones: the search's `ListingPacing`, unchanged. Folders are still taken up one at a time in the same order, with the same limits, errors and single retry. A save, and an update that downloads, still list four ahead.
+Opening an offline folder's review checks it for updates: the same walk as a save, but it downloads nothing, so listings are its whole wait. It listed four folders ahead, as a save does. It now starts at four and lists one more ahead for each that comes back within two seconds, up to 16, backing off on slow or very large ones: the search's `ListingPacing`, unchanged. Folders are still taken up one at a time in the same order, with the same limits and errors, and one retry each. A save, and an update that downloads, still list four ahead.
 
-**How far.** Fixed windows on the code as it was, MacBook Air (M3), Release, loopback OpenSSH through `latency_proxy.py`, medians of five:
+It stays at four in three cases:
+- **Browsing's own channel.** On a server that allows one channel, the check lists on the one browsing uses, and a tap waits behind every listing already sent. The service says so (`backgroundSharesBrowsing`), and the check asks after each listing.
+- **Folders that may be huge.** No more than four are ahead at once of those whose own size on the server is 8,192 bytes or more, or is missing or zero.
+- **After a dropped connection.** What was lost is listed again from four at once, widening as at the start.
 
-| Folders, added delay | 4 (before) | 8 | 16 | 32 | 64 |
-|---|---:|---:|---:|---:|---:|
-| 100, 150 ms | 8,035 ms | 4,349 ms | 2,499 ms | 1,568 ms | 969 ms |
-| 100, 40 ms | 2,312 ms | 1,264 ms | 727 ms | 459 ms | 304 ms |
-| 25, 150 ms | 2,471 ms | 1,540 ms | 932 ms | 630 ms | 627 ms |
-| 100, none | 47 ms | 42 ms | 42 ms | 40 ms | 40 ms |
+**Before and after**, against `681650c`: MacBook Air (M3), Release, loopback OpenSSH through `latency_proxy.py`, a fresh process per sample, versions taking turns, medians of three. They include opening the walk channel, about three round trips.
 
-At 150 ms, 32 keeps 92% of what 64 saves for 100 folders, and 16 keeps 78%.
+| Folders | 40 ms | 150 ms |
+|---|---:|---:|
+| 25 | 894 → 525 ms | 2,961 → 1,723 ms |
+| 100 | 2,553 → 977 ms | 8,579 → **3,286 ms** |
 
-**Before and after.** The change against `681650c`, same machine and server, a fresh process per sample, alternating, medians of five. These include opening the walk channel, about three round trips, because only browsing had been used:
+An offline folder holds at most 100 files, so 25 folders is nearer ordinary use than 100.
 
-| Folders | No delay | 40 ms | 150 ms |
+**Why 16.** Up to 32 took 2,705 ms for 100 folders at 150 ms and the same as 16 for 25. But the first tap on a slow one-channel server waited longer (below), and more listings at once are more to lose with the connection.
+
+**Browsing meanwhile.** With one channel the check is no faster: up to 32 ahead, 100 folders at 150 ms took 8,277 ms before and 8,227 ms after. If the check starts before anything has been opened, though, the server hasn't refused a second channel yet, so the first folder tap waits for listings already sent. One channel, 100 ms per folder, 40 ms away, median (range), measured before the restart after a drop was changed, which does nothing until a connection drops:
+
+| First folder tap | Before | Up to 16 | Up to 32 |
 |---|---:|---:|---:|
-| 5 | 6.9 → 6.9 ms | 403 → 401 ms | 1,396 → 1,390 ms |
-| 25 | 20.5 → 20.2 ms | 856 → 508 ms | 2,962 → 1,703 ms |
-| 100 | 61.5 → 67.1 ms | 2,516 → **776 ms** | 8,583 → **2,657 ms** |
-| 100, nested | not measured | 2,555 → 766 ms | 8,819 → 2,638 ms |
-| 100, one channel (`MaxSessions 1`), while tapping | not measured | 2,458 → 705 ms | 8,307 → 2,376 ms |
+| 100 folders, 1.5 to 4 s in, 15 taps each | 1,364 ms (992–1,598) | 1,721 ms (1,031–2,479) | 2,437 ms (1,056–4,418) |
+| 25 folders, 1.5 s in, 3 taps each | 1,052 ms (990–1,081) | 1,944 ms (1,944–1,986) | 1,923 ms (1,232–1,930) |
 
-At 1 Mbit/s and 40 ms, 100 folders went from 2,808 to 1,360 ms. Held to background priority, as a proxy for a slower device, they went from 2,523 to 796 ms at 40 ms.
+Later taps were unchanged.
 
-**Browsing meanwhile.** Opening a folder and a small file during a check took what they take with no check running, before and after, with several channels or one: 133 to 138 ms and 88 to 90 ms at 40 ms, 465 to 474 ms and 309 to 313 ms at 150 ms. The exception is a server that allows one channel *and* takes 100 ms per folder: the median folder tap stayed at 0.67 s, but the median file went from 0.35 to 0.48 s and the worst folder tap from 0.9 to 2.2 s (three checks per build).
+**Folder sizes.** A server that sends none, or zero as rclone does, gets no gain: 100 folders at 150 ms took 8,624 ms before and 8,630 ms after. In exchange, huge folders found after many small ones no longer raise the peak: 32 folders of 20,000 files after 30 small ones peaked at 30 MiB before and after, against 77 MiB without the limit, and the 10,000-entry error came as soon as before. APFS reaches 8,192 bytes at 254 entries (measured). By calculation from Linux 6.12, ext4 passes it at about 204 entries with names of 12 characters, 146 with 20, 102 with 32 and 85 with 40, and never shrinks a folder again. If every folder passes it the gain is gone. ZFS gives the number of entries as the size, so there it catches only folders of about 8,190 entries or more; a limit of 65,536 missed 40 folders of 10,000 and peaked at 67 to 74 MiB instead of 16.
 
-**Slow servers.** With 1 s per folder a check takes as long as before and finishes, including when the chosen folder, or the first ten in it, answer at once.
+**Dropped connections.** One drop, time from the drop, medians of two or three at each point of the drop: 100 folders 8.5–9.2 → 3.3–3.9 s at 150 ms and 2.6–2.8 → 1.0–1.1 s at 40 ms; 25 folders 3.0–3.6 → 2.0–2.3 s and 1.0–1.1 → 0.6–0.7 s. A second drop while the lost folders are being listed again ends the check, as before. At 150 ms, five attempts per round trip, the last that did came 2.25 s after the first drop in both versions for 100 folders, and 2.25 s before and 1.95 s after for 25. A server that came back listing one folder at a time, at 500, 800 or 1,000 ms each, finished in all nine checks per version, and sooner: 48–52 → 32–33 s at 1,000 ms for 60 folders.
 
-**Memory.** Peak above the start, a fresh process per sample, two each: 0.7 → 0.9 MiB for 25 folders of 4 files, 6.0 → 6.9 MiB for 100 of 99. Trees over the 10,000-entry limit end with the same error: 40 folders of 10,000 names took 15 MiB either way, 64 of 2,000 went from 9 to 11 MiB. The worst case is several small folders followed by huge ones, since the window has widened by then: eight small, then 32 of 20,000 names, went from 31 to 84 MiB at most and from 6 to 9 s to 18 s before the limit is reported.
+*Cost:* the late first tap and the servers with no gain above. *Rejected:* widening on the chosen folder's own answer, or jumping straight to the most: where later folders took 1 s each, too many queued at once, the deadline closed the channel and the check failed where four ahead finishes. Listing what a drop took again as wide as before it, which cut the time a second drop can end the check to 1.65 s, but timed out at 1,000 ms per folder where four finishes. Counting names as they arrive, which needed changes in the transport. A second retry. *Would reverse it:* a server that limits open handles below 16, or one where checks start to time out.
 
-**Stopping, and dropped connections**, partway through 100 folders, 13 round trips in. Cancelling returned within 1.3 ms and freed the slot within 2 ms, before and after; the next folder opened as fast as ever, on the same connection. When the server was gone for good, both ended with the same error within 5 ms. When the connection dropped once and the server could be reached again, both finished, but the new one later: from the drop, 2,586 → 3,314 ms at 40 ms and 8,582 → 11,415 ms at 150 ms (five per build). Every listing in flight at the drop fails and is listed again alone at its turn, and there are now up to 32 of them instead of four.
+**The same for updates, not adopted.** With 32 ahead fixed, on the old code, Update Changed Files with nothing changed went from 8,076 to 1,591 ms for 100 folders at 150 ms, and a full Update from 8,410 to 5,859 ms. It needs its own look at listings competing with files.
 
-*Cost:* a check whose connection drops once, the slow one-channel server and the huge folders above; a check with no delay to save took 6 ms longer for 100 folders. *Rejected:* widening on the chosen folder's own answer, or jumping straight to 32 after a few quick ones. Both were faster (about 4x), but where the later folders took 1 s each, too many queued at once, the listing deadline closed the channel and the check failed where listing four ahead finishes. Counting names as they arrive kept the worst case to a few MiB but needed changes in the transport. Listing the failed ones again several at a time after a drop was left out: it needs a second retry, or a check that fails if the connection drops twice. *Would reverse it:* a server that limits open handles below 32, or one where checks start to time out.
-
-**The same for updates, not adopted.** With 32 ahead fixed, on the old code, Update Changed Files with nothing changed went from 8,076 to 1,591 ms for 100 folders at 150 ms, and from 2,334 to 464 ms at 40 ms (three and five samples). A full Update with nothing changed went from 8,410 to 5,859 ms and from 2,491 to 1,800 ms. It needs its own look at listings competing with files.
-
-*Not measured:* a physical iPhone or iPad, real Wi-Fi or mobile data, and servers other than OpenSSH.
+*Not measured:* this version on a physical iPhone or iPad, real Wi-Fi or mobile data, servers other than OpenSSH, and a real ZFS or rclone server; the folder sizes those give were substituted in the test build.
 
 ## Live content searches: listing ahead while reading
 

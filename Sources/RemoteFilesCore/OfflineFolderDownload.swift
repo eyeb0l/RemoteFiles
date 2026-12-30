@@ -9,6 +9,15 @@ struct PreparedOfflineFolder: Sendable {
     var skippedNames = 0
 }
 
+/// Tells whether folders listed in the background share the channel that browsing uses, as they must on a server that
+/// allows one, where every listing sent ahead is one a tap waits behind. True only of the connection open now to this
+/// exact profile. Asking never opens one.
+protocol BackgroundChannelSharing: Sendable {
+    func backgroundSharesBrowsing(profile: ConnectionProfile) async -> Bool
+}
+extension SFTPRemoteFileService: BackgroundChannelSharing {}
+extension MultiHostFileService: BackgroundChannelSharing {}
+
 /// Owns all work and unpublished bytes until the final atomic manifest commit. Even an adapter
 /// that ignores cancellation keeps just this one slot; its late bytes cannot reach a later save.
 actor OfflineFolderDownload {
@@ -20,7 +29,12 @@ actor OfflineFolderDownload {
     nonisolated(unsafe) static var listingsAhead = 4
     /// The same for a check for updates, which only lists, so listings are its whole wait. It starts as a save does and
     /// lists one more ahead for each that came back quickly, up to this many. See `ListingPacing`.
-    nonisolated(unsafe) static var checkListingsAhead = 32
+    nonisolated(unsafe) static var checkListingsAhead = 16
+    /// A folder whose own size on the server is at least this may hold thousands of names, and so may one listed with no
+    /// size, or none but zero. No more of them are listed ahead at once than a save lists. This low, it also catches
+    /// the largest folders of a file system that gives the number of entries as the size, as ZFS does. A saved folder
+    /// holds a hundred files in all, so few of the folders in one pass it.
+    static let bigFolderBytes: UInt64 = 8 * 1024
     /// The largest listed size that may overlap other files: one starting read window. Larger files, and files
     /// of unknown size, go alone.
     static let overlappedFileBytes = SFTPRemoteFileService.transferReadWindow * 64 * 1024
@@ -177,18 +191,23 @@ actor OfflineFolderDownload {
         // folder, and only if it succeeded. One that failed is listed again, alone, once every file before it has
         // finished, so the walk's outcome and the error it reports are those of listing one folder at a time. Only
         // queued folders are listed ahead, so the depth and directory limits hold as for the walk.
-        var ahead: [Int: Task<(DirectorySnapshot, Duration), Error>] = [:], failedAhead = Set<Int>()
+        // A check that loses its connection makes the others lost with it again side by side, not each alone, but from
+        // as few at once as at the start: the server may come back slower, and each has only the one retry.
+        var ahead: [Int: Task<(DirectorySnapshot, Duration), Error>] = [:], failedAhead = Set<Int>(), big = Set<Int>(), retried = Set<Int>()
         // They hold nothing of the save, so they're cancelled rather than waited for. They never open a session: after
         // the connection drops, the files' failure is reported at once, not after an early listing connected again.
         defer { ahead.values.forEach { $0.cancel() } }
         let service = (service as? CoalescingFileService)?.base ?? service
         let profile = profile, background = service as? any BackgroundFolderListing
+        let channels = planning ? service as? any BackgroundChannelSharing : nil
         // Paced by the listings ahead alone: the chosen folder may be quick, cached on the server, where those in it are slow.
         var pacing = planning ? RemoteFolderSearch.ListingPacing(limits: .init(concurrentListings: Self.listingsAhead,
                                                                                concurrentListingLimit: Self.checkListingsAhead)) : nil
+        let firstPacing = pacing
         func listAhead() {
             guard stopped == nil, let background else { return }
             for position in index..<min(queue.count, index + max(0, pacing?.window ?? Self.listingsAhead)) where ahead[position] == nil {
+                if big.contains(position), ahead.keys.count(where: big.contains) >= Self.listingsAhead { return }
                 let path = queue[position].0
                 ahead[position] = Task {
                     let started = ContinuousClock.now
@@ -200,6 +219,20 @@ actor OfflineFolderDownload {
             }
         }
 
+        /// The listings ahead that ended with the connection, which ends them all at once. None if any failed otherwise.
+        func lostAhead() async -> Set<Int> {
+            let tasks = ahead
+            return await withTaskCancellationHandler {
+                var lost = Set<Int>()
+                for (position, task) in tasks {
+                    guard case .failure(let error) = await task.result else { continue }
+                    guard case RemoteFileError.connectionEnded = error else { return [] }
+                    lost.insert(position)
+                }
+                return lost
+            } onCancel: { tasks.values.forEach { $0.cancel() } }
+        }
+
         /// Lists the next folder and queues its files, or records why the walk stops. Returns false, having done
         /// nothing, if the folder must wait to be listed again until the files running now have finished.
         func listNext() async throws -> Bool {
@@ -209,9 +242,20 @@ actor OfflineFolderDownload {
                 if let task = ahead.removeValue(forKey: position) {
                     do {
                         let (listing, elapsed) = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
-                        pacing?.finished(after: elapsed, nameBytes: listing.nameBytes)
+                        // Asked each time: browsing may take the only channel back part way, and a new connection may allow more.
+                        if await channels?.backgroundSharesBrowsing(profile: profile) == true { pacing = firstPacing }
+                        else { pacing?.finished(after: elapsed, nameBytes: listing.nameBytes) }
                         early = listing
-                    } catch { failedAhead.insert(position) }
+                    } catch {
+                        try Task.checkCancellation()
+                        if retried.contains(position) { throw error } // It has had its one retry.
+                        if planning, failedAhead.isEmpty, case RemoteFileError.connectionEnded = error {
+                            retried = await lostAhead()
+                            retried.forEach { ahead[$0] = nil }
+                            pacing = firstPacing
+                        }
+                        failedAhead.insert(position)
+                    }
                     try Task.checkCancellation()
                 }
                 if early == nil, failedAhead.contains(position), !running.isEmpty { return false }
@@ -248,6 +292,7 @@ actor OfflineFolderDownload {
                         guard OfflineFolderPin.validPath(entry.path) else { throw RemoteFileError.invalidPath }
                         guard depth < limits.depth else { throw OfflineFileError.folderLimit("16 level depth") }
                         guard queue.count < limits.directories else { throw OfflineFileError.folderLimit("256 directory") }
+                        if !(1..<Self.bigFolderBytes).contains(entry.size ?? 0) { big.insert(queue.count) }
                         queue.append((entry.path, depth + 1))
                     case .file:
                         // A saved file takes its own name on this device. One that can't, such as a name holding a

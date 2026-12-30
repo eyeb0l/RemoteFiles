@@ -148,6 +148,78 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually exercise channel refusal")
     }
 
+    /// A check for updates lists no further ahead where a tap would wait behind it, so it asks which channel it uses.
+    func testBackgroundListingIsKnownToShareBrowsingsChannelOnceRefusedItsOwn() async throws {
+        let server = try await limitedServer(sessions: 1)
+        let (service, profile, path) = (server.service, server.profile, server.fixture.files)
+        var shares = await service.backgroundSharesBrowsing(profile: profile)
+        XCTAssertFalse(shares)
+        let connections = await service.metrics().connections
+        XCTAssertEqual(connections, 0, "Asking opens nothing")
+        _ = try await service.listDirectory(profile: profile, path: path)
+        shares = await service.backgroundSharesBrowsing(profile: profile)
+        XCTAssertFalse(shares, "Nothing has been refused yet")
+        _ = try await service.listDirectoryInBackground(profile: profile, path: path, resolvesLinks: false)
+        shares = await service.backgroundSharesBrowsing(profile: profile)
+        XCTAssertTrue(shares)
+        XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually exercise channel refusal")
+        var other = profile; other.username += "-other"
+        shares = await service.backgroundSharesBrowsing(profile: other)
+        XCTAssertFalse(shares, "Only for the connection that is open")
+    }
+
+    func testBackgroundListingIsKnownToShareBrowsingsChannelOnceATapTakesItsOwnBack() async throws {
+        let server = try await limitedServer(sessions: 1)
+        let (service, profile, path) = (server.service, server.profile, server.fixture.files)
+        _ = try await service.listDirectoryForWalk(profile: profile, path: path)
+        _ = try await service.listDirectoryInBackground(profile: profile, path: path, resolvesLinks: false)
+        var shares = await service.backgroundSharesBrowsing(profile: profile)
+        XCTAssertFalse(shares, "Alone on the connection, it has a channel of its own")
+        _ = try await service.listDirectory(profile: profile, path: path)
+        shares = await service.backgroundSharesBrowsing(profile: profile)
+        XCTAssertTrue(shares)
+        let connections = await service.metrics().connections
+        XCTAssertEqual(connections, 1)
+    }
+
+    func testSharingBrowsingsChannelIsNeverCarriedToAnotherServerOrConnection() async throws {
+        let (port, _) = try await startLimitedSSHD(sessions: 1)
+        let limited = try OpenSSHFixture(port: port), ordinary = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: limited)
+        let key = try await stores.identity.generate(name: "Sharing")
+        try limited.authorize(key.publicKey)
+        try await stores.trustFixtureHost(); try await stores.trustFixtureHost(port: ordinary.port)
+        let one = ConnectionProfile(name: "One channel", host: "127.0.0.1", port: port, username: limited.username, identityID: key.id, startingDirectory: limited.files)
+        let many = ConnectionProfile(name: "Many", host: "127.0.0.1", port: ordinary.port, username: limited.username, identityID: key.id, startingDirectory: limited.files)
+        var library = AppMetadata()
+        library.identities = [key]; library.connections = [one, many]
+        try await stores.metadata.save(library)
+        let made = LockedCount()
+        let pool = MultiHostFileService { made.increment(); return stores.service() }
+        addTeardownBlock { await pool.disconnect() }
+        func shares(_ profile: ConnectionProfile) async -> Bool { await pool.backgroundSharesBrowsing(profile: profile) }
+        func listBoth(_ profile: ConnectionProfile) async throws {
+            _ = try await pool.listDirectory(profile: profile, path: limited.files)
+            let listed = try await pool.listDirectoryInBackground(profile: profile, path: limited.files)
+            XCTAssertNotNil(listed)
+        }
+        var sharing = await shares(one)
+        XCTAssertFalse(sharing); XCTAssertEqual(made.value, 0, "Asking about a server never used creates nothing for it")
+        try await listBoth(one); try await listBoth(many)
+        sharing = await shares(one); XCTAssertTrue(sharing)
+        sharing = await shares(many); XCTAssertFalse(sharing, "Each server answers for itself")
+        // The same connection, now to a server that allows more.
+        var moved = one; moved.port = many.port
+        library.connections = [moved, many]
+        try await stores.metadata.save(library)
+        sharing = await shares(moved); XCTAssertFalse(sharing)
+        try await listBoth(moved)
+        sharing = await shares(moved); XCTAssertFalse(sharing, "A new connection starts afresh")
+        sharing = await shares(one); XCTAssertFalse(sharing, "The old one is gone")
+        await pool.closeSession(of: moved.id)
+        sharing = await shares(moved); XCTAssertFalse(sharing)
+        XCTAssertEqual(made.value, 2)
+    }
+
     /// Where browsing has lent its only channel, the queue's files each start at the usual window.
     func testABorrowedChannelKeepsNoReadWindow() async throws {
         let server = try await limitedServer(sessions: 1)
