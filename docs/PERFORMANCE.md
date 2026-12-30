@@ -505,6 +505,42 @@ Theoretical until measured, most promising first.
 2. **The first requests with `INIT`.** One round trip per channel, measured on seven implementations; see [why it was left out](#connection-setup-nothing-to-adopt).
 3. **A transfer's own `CLOSE`, a walk's sorting and the rich renderer's second parse.** Each is described, with why it was left, under [the audit of 11 November](#an-audit-of-what-was-left-11-november).
 
+## Files landing in a folder on screen, 29 December
+
+A folder on screen lists itself again when an upload or copy lands in it. Each arrival used to cancel the listing the one before had started, so where a folder took longer to list than a file took to send, nothing showed until the batch was over. An arrival now waits for the listing under way and shares one more; `FolderView.keepListed` has the rules. Files landing within a tenth of a second of each other share a listing, for at most half a second.
+
+Twenty uploads of 20 kB in the hosted folder screen, with the app's own connections to loopback OpenSSH through a delaying relay. MacBook Air (M3), iOS 27.3 simulator, Release, medians of six runs per build, interleaved with `681650c`:
+
+| Entries, added delay | First upload visible | Last visible after it landed | Rows replaced | Listing data |
+|---|---:|---:|---:|---:|
+| 100, none | 305 → 480 ms | 19 → 224 ms | 1 → 1 | 338 → 42 KiB |
+| 2,000, none | 480 → 618 ms | 186 → 364 ms | 1 → 1 | 846 → 299 KiB |
+| 10,000, none | 1,025 → 1,180 ms | 725 → 920 ms | 1 → 1 | 1,930 → 1,382 KiB |
+| 100, 40 ms | 965 → 1,064 ms | 154 → 254 ms | 20 → 19 | 335 → 338 KiB |
+| 2,000, 40 ms | 6,287 → **1,257 ms** | 364 → 297 ms (216 to 511 over two sets) | 1 → 11 | 4,331 → 3,302 KiB |
+| 10,000, 40 ms | 6,917 → **1,960 ms** | 1,046 → 668 ms | 1 → 5 | 6,805 → 7,238 KiB |
+| 100, 150 ms | 2,948 → 3,018 ms | 378 → 480 ms | 20 → 19 | 335 → 339 KiB |
+| 2,000, 150 ms | 3,995 → 3,622 ms | 962 → 179 ms | 10 → 16 | 4,926 → 4,772 KiB |
+| 10,000, 150 ms | 22,894 → **5,584 ms** | 2,939 → 796 ms | 1 → 6 | 7,536 → 8,268 KiB |
+
+Without the tenth of a second, the same batch into 100 entries with no delay replaced the rows 13 times and took 1.7 s where it had taken 0.5 s, on a busy machine: replacing rows takes the main thread, which the transfers need too.
+
+*Cost:* up to a fifth of a second before a file shows, and up to one more listing for the last. Large folders replace their rows several times in a batch where they did once, each time holding the main thread for about 70 ms here. Scrolling 10,000 rows meanwhile, the longest frame went from 83 to 92 ms and missed frames from 1% to 2%. With the app held to background priority, as a proxy for an older device, 2,000 rows at rest took 4.0 s of main thread over a batch where they took 2.5 s, with 18% of frames missed instead of 5%, and the batch took 10.5 s instead of 9.3 s.
+
+With VoiceOver or Switch Control on, nothing changes: each arrival still cancels the listing. A trial without that exception made VoiceOver land and speak again 7 times during a batch, where once is usual, and on another file each time if files landed above.
+
+**On an iPad.** iPad Pro (M5), iOS 27.3.1, signed Release builds, medians of five processes per build, the one that goes first alternating. `testFolderScreenWhileFilesArrive` ran over its stand-in server, which takes as long as OpenSSH 40 ms away did: 280 ms a file, 270 ms to list 2,000 names and 1 s to list 10,000.
+
+| Entries, still | First upload visible | Last visible after it landed | Longest frame | Main thread busy |
+|---|---:|---:|---:|---:|
+| 100 | 520 → 615 ms | 136 → 252 ms | 38.6 → 38.8 ms | 1,628 → 1,341 ms |
+| 2,000 | 689 → 791 ms | 320 → 543 ms | 41.5 → 36.7 ms | 1,558 → 1,254 ms |
+| 10,000 | 7,332 → **1,527 ms** | 1,059 → 1,387 ms | 49.2 → 51.2 ms | 865 → 949 ms |
+
+At 2,000 the stand-in lists just faster than files land, so the old code kept up and there was nothing to win. One pair at 3,000 went from 6,675 to 871 ms. Scrolling gave the same picture.
+
+*Not measured:* an older device, an iPhone, and a server other than OpenSSH. The tables were taken before the exception for VoiceOver was added; a repeat after it, three runs per build at 40 ms, gave 6,287 → 1,264 ms at 2,000 and 6,908 → 1,954 ms at 10,000.
+
 ## Adjacent downloads, 11 December
 
 A successful foreground download can pass its session to the next queued file on the same transport and connection profile. Each file still gets its own path, version, storage and resume checks. An empty queue, a different transport or route, a failure or cancellation ends reuse. There is no idle timer holding the session open.

@@ -153,8 +153,16 @@ struct FolderSearchState {
     }
 }
 
+extension EnvironmentValues {
+    /// Has a folder treat its rows as it does with VoiceOver on, which a test can't turn on for itself.
+    @Entry var assumesAssistiveFocus = false
+}
+
 struct FolderView: View {
     @Environment(\.workspaceNavigation) private var workspaceNavigate
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
+    @Environment(\.assumesAssistiveFocus) private var assumesAssistiveFocus
     @Bindable var model: AppModel
     let profile: ConnectionProfile
     let requestedPath: String
@@ -408,7 +416,8 @@ struct FolderView: View {
         .onChange(of: model.folderEditCount(profile.id, path: path)) { showMoved() }
         .onChange(of: searchingSubfolders) { _, searching in if searching, selecting { stopSelecting() } }
         .task(id: ReloadWork(foreground: model.isForeground, session: model.sessionRevision, refresh: refreshID,
-                             edits: model.folderEditCount(profile.id, path: path))) { await keepListed() }
+                             edits: model.folderEditCount(profile.id, path: path),
+                             arrivals: focusIsOnRows ? model.folderArrivalCount(profile.id, path: path) : 0)) { await keepListed() }
         .sheet(isPresented: $newFile, onDismiss: finishCreation) {
             NewFilePrompt(model: model, profile: profile, listing: listing) { afterCreation = $0; newFile = false }
                 .coversKeyboardCommands()
@@ -489,7 +498,10 @@ struct FolderView: View {
         }
     }
     /// What cancels the listing under way and starts again. An arrival doesn't: see `keepListed`.
-    private struct ReloadWork: Equatable { let foreground: Bool, session: Int, refresh: Int, edits: Int }
+    private struct ReloadWork: Equatable { let foreground: Bool, session: Int, refresh: Int, edits: Int, arrivals: Int }
+    /// Replacing the rows makes VoiceOver land again, and speak, on whatever is then in the same place. With it
+    /// or Switch Control on, each arrival cancels the listing too, so a large folder's rows change once a batch.
+    private var focusIsOnRows: Bool { voiceOver || switchControl || assumesAssistiveFocus }
     /// Files dragged in from another app are uploaded to the folder whose list they are dropped on.
     private var fileDrop: FileDrop {
         FileDrop(accepts: { listing != nil && model.canTransfer }, targeted: { dropTargeted = $0 }) { providers in

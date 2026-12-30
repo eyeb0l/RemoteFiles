@@ -155,7 +155,8 @@ private actor GrowingFolderService: FakeFileService {
     }
     private final class Commands { var value: FolderCommandActions? }
 
-    private func open(_ names: [String] = ["a.txt", "b.txt", "c.txt"], prepare: (AppModel) -> Void = { _ in }) async throws -> Screen {
+    private func open(_ names: [String] = ["a.txt", "b.txt", "c.txt"], assistive: Bool = false,
+                      prepare: (AppModel) -> Void = { _ in }) async throws -> Screen {
         let service = ArrivalService(names), commands = Commands(), profile = profile
         let model = try AppModel(directory: temporaryURL(), fileService: service)
         await model.load()
@@ -165,7 +166,7 @@ private actor GrowingFolderService: FakeFileService {
         prepare(model)
         let window = try TestWindow.show(NavigationStack {
             FolderView(model: model, profile: profile, requestedPath: "/in")
-        }.background { CommandsProbe { commands.value = $0 } })
+        }.environment(\.assumesAssistiveFocus, assistive).background { CommandsProbe { commands.value = $0 } })
         let screen = Screen(service: service, model: model, window: window) { commands.value }
         try await waitUntil("the folder") { self.shown(screen) == names.count && commands.value != nil }
         XCTAssertEqual(service.count.checks, 0)
@@ -279,6 +280,24 @@ private actor GrowingFolderService: FakeFileService {
         await screen.model.enqueueUploads(files, to: profile, directory: "/in")
         try await waitUntil("all of them, has \(shown(screen) ?? 0)") { self.shown(screen) == 43 }
         XCTAssertLessThan(service.count.checks, 20); XCTAssertEqual(service.count.cancelled, 0)
+    }
+
+    /// Rows replaced under VoiceOver's focus make it land and speak again, so a batch replaces them once.
+    func testUnderAssistiveTechnologyTheRowsAreReplacedOnlyAfterTheLastArrival() async throws {
+        let screen = try await open(assistive: true), service = screen.service
+        defer { screen.window.close() }
+        for (index, name) in ["d.txt", "e.txt", "f.txt"].enumerated() {
+            try await upload(name, on: screen)
+            try await waitForCheck(index + 1, on: screen)
+            XCTAssertEqual(service.count.cancelled, index)
+        }
+        service.answer(); service.answer()
+        try await settle()
+        XCTAssertEqual(names(screen), ["a.txt", "b.txt", "c.txt"]); XCTAssertEqual(shown(screen), 3)
+        service.answer()
+        try await wait(for: ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"], on: screen, "all three at once")
+        try await settle()
+        XCTAssertEqual(service.count, .init(checks: 3, cancelled: 2))
     }
 
     func testACheckThatFailsSaysNothingAndLeavesTheNextToShowEverything() async throws {
