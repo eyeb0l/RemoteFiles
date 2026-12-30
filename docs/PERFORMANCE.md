@@ -351,6 +351,47 @@ The save waited for its listings 0.95 s instead of 7.89 s for the 400 files at 1
 
 *Cost:* up to four listings ahead on the walk channel, which a running search shares; listings ahead of a save that then fails are wasted and cancelled; with no walk channel open, the save opens it and its first file comes a few round trips later. *Rejected:* listing on the batch's channel, which would change the error a timed-out listing reports; listing ahead on the browsing channel, which after a dropped connection connected again by itself and delayed the save's failure by up to 1.2 s; eight ahead, which added nothing. *Would reverse it:* searches slowed by a save's listings on their channel, or a server that limits channels refusing the walk channel and the fallback queuing listings behind browsing.
 
+### Checks for updates list further ahead, 30 December
+
+Opening an offline folder's review checks it for updates: the same walk as a save, but it downloads nothing, so listings are its whole wait. It listed four folders ahead, as a save does. It now starts at four and lists one more ahead for each that comes back within two seconds, up to 32, backing off on slow or very large ones: the search's `ListingPacing`, unchanged. Folders are still taken up one at a time in the same order, with the same limits, errors and single retry. A save, and an update that downloads, still list four ahead.
+
+**How far.** Fixed windows on the code as it was, MacBook Air (M3), Release, loopback OpenSSH through `latency_proxy.py`, medians of five:
+
+| Folders, added delay | 4 (before) | 8 | 16 | 32 | 64 |
+|---|---:|---:|---:|---:|---:|
+| 100, 150 ms | 8,035 ms | 4,349 ms | 2,499 ms | 1,568 ms | 969 ms |
+| 100, 40 ms | 2,312 ms | 1,264 ms | 727 ms | 459 ms | 304 ms |
+| 25, 150 ms | 2,471 ms | 1,540 ms | 932 ms | 630 ms | 627 ms |
+| 100, none | 47 ms | 42 ms | 42 ms | 40 ms | 40 ms |
+
+At 150 ms, 32 keeps 92% of what 64 saves for 100 folders, and 16 keeps 78%.
+
+**Before and after.** The change against `681650c`, same machine and server, a fresh process per sample, alternating, medians of five. These include opening the walk channel, about three round trips, because only browsing had been used:
+
+| Folders | No delay | 40 ms | 150 ms |
+|---|---:|---:|---:|
+| 5 | 6.9 → 6.9 ms | 403 → 401 ms | 1,396 → 1,390 ms |
+| 25 | 20.5 → 20.2 ms | 856 → 508 ms | 2,962 → 1,703 ms |
+| 100 | 61.5 → 67.1 ms | 2,516 → **776 ms** | 8,583 → **2,657 ms** |
+| 100, nested | not measured | 2,555 → 766 ms | 8,819 → 2,638 ms |
+| 100, one channel (`MaxSessions 1`), while tapping | not measured | 2,458 → 705 ms | 8,307 → 2,376 ms |
+
+At 1 Mbit/s and 40 ms, 100 folders went from 2,808 to 1,360 ms. Held to background priority, as a proxy for a slower device, they went from 2,523 to 796 ms at 40 ms.
+
+**Browsing meanwhile.** Opening a folder and a small file during a check took what they take with no check running, before and after, with several channels or one: 133 to 138 ms and 88 to 90 ms at 40 ms, 465 to 474 ms and 309 to 313 ms at 150 ms. The exception is a server that allows one channel *and* takes 100 ms per folder: the median folder tap stayed at 0.67 s, but the median file went from 0.35 to 0.48 s and the worst folder tap from 0.9 to 2.2 s (three checks per build).
+
+**Slow servers.** With 1 s per folder a check takes as long as before and finishes, including when the chosen folder, or the first ten in it, answer at once.
+
+**Memory.** Peak above the start, a fresh process per sample, two each: 0.7 → 0.9 MiB for 25 folders of 4 files, 6.0 → 6.9 MiB for 100 of 99. Trees over the 10,000-entry limit end with the same error: 40 folders of 10,000 names took 15 MiB either way, 64 of 2,000 went from 9 to 11 MiB. The worst case is several small folders followed by huge ones, since the window has widened by then: eight small, then 32 of 20,000 names, went from 31 to 84 MiB at most and from 6 to 9 s to 18 s before the limit is reported.
+
+**Stopping, and dropped connections**, partway through 100 folders, 13 round trips in. Cancelling returned within 1.3 ms and freed the slot within 2 ms, before and after; the next folder opened as fast as ever, on the same connection. When the server was gone for good, both ended with the same error within 5 ms. When the connection dropped once and the server could be reached again, both finished, but the new one later: from the drop, 2,586 → 3,314 ms at 40 ms and 8,582 → 11,415 ms at 150 ms (five per build). Every listing in flight at the drop fails and is listed again alone at its turn, and there are now up to 32 of them instead of four.
+
+*Cost:* a check whose connection drops once, the slow one-channel server and the huge folders above; a check with no delay to save took 6 ms longer for 100 folders. *Rejected:* widening on the chosen folder's own answer, or jumping straight to 32 after a few quick ones. Both were faster (about 4x), but where the later folders took 1 s each, too many queued at once, the listing deadline closed the channel and the check failed where listing four ahead finishes. Counting names as they arrive kept the worst case to a few MiB but needed changes in the transport. Listing the failed ones again several at a time after a drop was left out: it needs a second retry, or a check that fails if the connection drops twice. *Would reverse it:* a server that limits open handles below 32, or one where checks start to time out.
+
+**The same for updates, not adopted.** With 32 ahead fixed, on the old code, Update Changed Files with nothing changed went from 8,076 to 1,591 ms for 100 folders at 150 ms, and from 2,334 to 464 ms at 40 ms (three and five samples). A full Update with nothing changed went from 8,410 to 5,859 ms and from 2,491 to 1,800 ms. It needs its own look at listings competing with files.
+
+*Not measured:* a physical iPhone or iPad, real Wi-Fi or mobile data, and servers other than OpenSSH.
+
 ## Live content searches: listing ahead while reading
 
 8 November, the first item of the remaining opportunities as they stood. Before is the offline-folder change (#94) with the new measurements added, the only commit both builds share; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/paired.sh.txt), [summary](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/pair.py.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.

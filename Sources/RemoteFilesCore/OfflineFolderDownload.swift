@@ -18,6 +18,9 @@ actor OfflineFolderDownload {
     /// Folders listed ahead of the walk, beyond the one it is taking up. Benchmarks and tests change it; see
     /// docs/PERFORMANCE.md for why it is this.
     nonisolated(unsafe) static var listingsAhead = 4
+    /// The same for a check for updates, which only lists, so listings are its whole wait. It starts as a save does and
+    /// lists one more ahead for each that came back quickly, up to this many. See `ListingPacing`.
+    nonisolated(unsafe) static var checkListingsAhead = 32
     /// The largest listed size that may overlap other files: one starting read window. Larger files, and files
     /// of unknown size, go alone.
     static let overlappedFileBytes = SFTPRemoteFileService.transferReadWindow * 64 * 1024
@@ -174,21 +177,25 @@ actor OfflineFolderDownload {
         // folder, and only if it succeeded. One that failed is listed again, alone, once every file before it has
         // finished, so the walk's outcome and the error it reports are those of listing one folder at a time. Only
         // queued folders are listed ahead, so the depth and directory limits hold as for the walk.
-        var ahead: [Int: Task<DirectorySnapshot, Error>] = [:], failedAhead = Set<Int>()
+        var ahead: [Int: Task<(DirectorySnapshot, Duration), Error>] = [:], failedAhead = Set<Int>()
         // They hold nothing of the save, so they're cancelled rather than waited for. They never open a session: after
         // the connection drops, the files' failure is reported at once, not after an early listing connected again.
         defer { ahead.values.forEach { $0.cancel() } }
         let service = (service as? CoalescingFileService)?.base ?? service
         let profile = profile, background = service as? any BackgroundFolderListing
+        // Paced by the listings ahead alone: the chosen folder may be quick, cached on the server, where those in it are slow.
+        var pacing = planning ? RemoteFolderSearch.ListingPacing(limits: .init(concurrentListings: Self.listingsAhead,
+                                                                               concurrentListingLimit: Self.checkListingsAhead)) : nil
         func listAhead() {
             guard stopped == nil, let background else { return }
-            for position in index..<min(queue.count, index + max(0, Self.listingsAhead)) where ahead[position] == nil {
+            for position in index..<min(queue.count, index + max(0, pacing?.window ?? Self.listingsAhead)) where ahead[position] == nil {
                 let path = queue[position].0
                 ahead[position] = Task {
+                    let started = ContinuousClock.now
                     guard let listing = try await background.listDirectoryInBackground(profile: profile, path: path, resolvesLinks: false) else {
                         throw RemoteFileError.connectionEnded
                     }
-                    return listing
+                    return (listing, started.duration(to: .now))
                 }
             }
         }
@@ -200,8 +207,11 @@ actor OfflineFolderDownload {
             do {
                 var early: DirectorySnapshot?
                 if let task = ahead.removeValue(forKey: position) {
-                    do { early = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() }) }
-                    catch { failedAhead.insert(position) }
+                    do {
+                        let (listing, elapsed) = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
+                        pacing?.finished(after: elapsed, nameBytes: listing.nameBytes)
+                        early = listing
+                    } catch { failedAhead.insert(position) }
                     try Task.checkCancellation()
                 }
                 if early == nil, failedAhead.contains(position), !running.isEmpty { return false }

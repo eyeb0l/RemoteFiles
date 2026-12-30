@@ -34,6 +34,7 @@ private actor BatchFolderFixture: FakeFileService, SnapshotBatchDownloading, Bac
     private(set) var mostListings = 0
     private(set) var heldListingReleased: [String: Bool] = [:]
     private var listingActive = 0
+    var activeListings: Int { listingActive }
 
     /// Folders of files, each `size` bytes unless `sizes` says otherwise, listed with `hints` where given.
     func make(root: String, folders: Int, files: Int, size: Int = 64, sizes: [String: Int] = [:], hints: [String: UInt64?] = [:]) {
@@ -663,6 +664,113 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
         XCTAssertEqual(after, listed, "No listing starts after the save has returned")
         let saved = await store.librarySnapshot()
         XCTAssertTrue(saved.files.isEmpty); XCTAssertTrue(saved.folders.isEmpty)
+    }
+
+    // MARK: Checking for updates
+
+    /// What a check of `root` finds, or the error it ends with. It downloads nothing.
+    private func check(_ service: any RemoteFileService, limits: OfflineFolderLimits = .init()) async -> Result<PreparedOfflineFolder, Error> {
+        let worker = OfflineFolderDownload(directory: temporaryURL(), profile: profile, path: root, includeHidden: false, service: service,
+                                           oldFiles: [], fileLimit: 1 << 20, byteLimit: 1 << 30, countLimit: 1_000, limits: limits, progress: { _ in })
+        let task = Task { try await worker.prepare(planning: true) }
+        let result = await task.result
+        await worker.cancelAndDrain()
+        return result
+    }
+
+    func testACheckListsFurtherAheadThanASaveOnceItsFoldersAnswerQuicklyAndFindsTheSame() async throws {
+        let folders = 100
+        var found: [PreparedOfflineFolder] = []
+        for ahead in [false, true] {
+            let service = BatchFolderFixture()
+            await service.make(root: root, folders: folders, files: 2)
+            for folder in [3, 70] {
+                let path = root + "/folder \(folder)", entries = await service.tree[path] ?? []
+                await service.setEntries(path, entries + [
+                    .init(name: "inner", path: path + "/inner", kind: .directory), .init(name: ".hidden", path: path + "/.hidden", kind: .file),
+                    .init(name: "link", path: path + "/link", kind: .symlink), .init(name: "socket", path: path + "/socket", kind: .other)])
+                await service.setEntries(path + "/inner", [.init(name: "deep.txt", path: path + "/inner/deep.txt", kind: .file, size: 1)])
+            }
+            // The walk's order, by name. Each folder answers only once one well after it is being listed too: the first
+            // ones no further than a save would list, and from then on thirty-one after it.
+            let order = (0..<folders).map { "folder \($0)" }.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }.map { root + "/" + $0 }
+            if ahead { await service.configureListings(holds: [order[0]: order[3], order[40]: order[71]]) }
+            found.append(try await check(ahead ? service : PlainFolderService(base: service)).get())
+            let listings = await service.listings, most = await service.mostListings, starts = await service.starts
+            XCTAssertEqual(listings.count, folders + 3, "Each folder once")
+            XCTAssertTrue(starts.isEmpty, "A check downloads nothing")
+            if ahead {
+                let released = await service.heldListingReleased
+                XCTAssertEqual(released, [order[0]: true, order[40]: true], "Four at first, and thirty-two at once by then")
+                XCTAssertLessThanOrEqual(most, OfflineFolderDownload.checkListingsAhead)
+            } else {
+                XCTAssertEqual(most, 1)
+            }
+        }
+        XCTAssertEqual(found[1].planned, found[0].planned, "The same files in the same order")
+        XCTAssertEqual(found[1].planned.count, folders * 2 + 2)
+        XCTAssertEqual(found[1].directories, found[0].directories)
+        XCTAssertEqual(found.map(\.skippedLinks), [2, 2]); XCTAssertEqual(found.map(\.skippedOtherEntries), [2, 2])
+    }
+
+    /// Until a folder has answered, a check asks for no more than a save does, so a slow server gets no more at once.
+    func testACheckStartsNoFurtherAheadThanASaveAndCancelledListsNothingMore() async throws {
+        let (store, service) = try setup()
+        await service.make(root: root, folders: 60, files: 1)
+        let folder = try await store.pinFolder(profile: profile, path: root, service: service)
+        // The last folder is too far off to be listed, so every other waits until the test lists it.
+        let update = BatchFolderFixture(), last = root + "/folder 59"
+        await update.make(root: root, folders: 60, files: 1)
+        await update.configureListings(holds: Dictionary(uniqueKeysWithValues: (0..<59).map { (root + "/folder \($0)", last) }))
+        let checking = Task { try await store.estimateUpdate(profile: self.profile, folder: folder, service: update) }
+        let atFirst = 1 + OfflineFolderDownload.listingsAhead
+        try await waitUntil { await update.listings.count >= atFirst }
+        try await Task.sleep(for: .milliseconds(50))
+        let started = await update.listings.count
+        XCTAssertEqual(started, atFirst, "The chosen folder, and as many as a save lists ahead")
+        checking.cancel()
+        do { _ = try await checking.value; XCTFail("Cancelled") } catch is CancellationError { }
+        _ = try await update.listDirectory(profile: profile, path: last)
+        await store.cancelAndDrain()
+        try await waitUntil { await update.activeListings == 0 }
+        let after = await update.listings.count
+        XCTAssertEqual(after, started + 1, "Whatever answers later")
+    }
+
+    /// Whatever goes wrong, a check reports what listing one folder at a time would, after at most one retry.
+    func testACheckReportsTheErrorOfListingOneFolderAtATime() async throws {
+        let bad = root + "/folder 50", later = root + "/folder 60"
+        enum Trouble: CaseIterable { case fails, failsOnce, laterFailsToo, outside, moved, depth, directories, entries }
+        for trouble in Trouble.allCases {
+            var outcomes: [String] = []
+            for ahead in [false, true] {
+                let service = BatchFolderFixture()
+                await service.make(root: root, folders: 80, files: 2)
+                var limits = OfflineFolderLimits()
+                switch trouble {
+                case .fails: await service.configureListings(failures: [bad: (RemoteFileError.permissionDenied, .max)])
+                case .failsOnce: await service.configureListings(failures: [bad: (RemoteFileError.connectionEnded, ahead ? 1 : 0)])
+                case .laterFailsToo: // Sooner, too.
+                    await service.configureListings(delays: [bad: .milliseconds(20)],
+                                                    failures: [bad: (RemoteFileError.permissionDenied, .max), later: (RemoteFileError.notFound, .max)])
+                case .outside: await service.setEntries(bad, [.init(name: "../escape", path: "/root/escape", kind: .file)])
+                case .moved: await service.setEntries(bad, [.init(name: "file", path: later + "/file", kind: .file)])
+                case .depth:
+                    limits = .init(depth: 1)
+                    await service.setEntries(bad, [.init(name: "inner", path: bad + "/inner", kind: .directory)])
+                case .directories: limits = .init(directories: 80)
+                case .entries: limits = .init(entries: 200)
+                }
+                switch await check(ahead ? service : PlainFolderService(base: service), limits: limits) {
+                case .success(let plan): outcomes.append("\(plan.planned.count) files")
+                case .failure(let error): outcomes.append(String(describing: error))
+                }
+                let listings = await service.listings
+                XCTAssertLessThanOrEqual(Dictionary(grouping: listings, by: { $0 }).values.map(\.count).max() ?? 0, ahead ? 2 : 1, "\(trouble)")
+            }
+            XCTAssertEqual(outcomes[1], outcomes[0], "\(trouble)")
+            XCTAssertEqual(outcomes[0] == "160 files", trouble == .failsOnce, "\(trouble): \(outcomes[0])")
+        }
     }
 
 }
