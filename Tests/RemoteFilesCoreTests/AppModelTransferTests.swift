@@ -6,7 +6,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-import RemoteFilesCore
+@testable import RemoteFilesCore
 @testable import RemoteFilesUI
 
 extension AppModel {
@@ -624,6 +624,60 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertNotEqual(TransferDestinationPicker.Place(connectionID: second.id, path: names[0]),
                           TransferDestinationPicker.Place(connectionID: second.id, path: names[1]))
         await transfers.interrupt(reason: "Reviewed policies recorded before sending")
+    }
+
+    /// Files copied together are saved together, and one that is refused holds back none of the others.
+    func testFilesCopiedTogetherAreSavedOnceAndARefusedOneLeavesTheRestQueued() async throws {
+        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        await model.load()
+        model.metadata.connections = [first, second]
+        let transfers = try XCTUnwrap(model.transfers)
+        let saves = LockedCount(), write = transfers.writeList
+        transfers.writeList = { bytes, url in saves.increment(); try write(bytes, url) }
+        func entry(_ name: String, _ kind: RemoteEntry.Kind = .file, size: UInt64 = 1) -> RemoteEntry {
+            RemoteEntry(name: name, path: "/srv/" + name, kind: kind, size: size)
+        }
+        func queue(_ entries: [RemoteEntry]) { model.enqueueCopies(entries, from: first, to: second, directory: "/data") }
+
+        // None accepted: nothing is saved and nothing starts.
+        queue([entry("folder", .directory), entry("huge.iso", size: .max)])
+        XCTAssertEqual(saves.value, 0)
+        XCTAssertTrue(transfers.items.isEmpty)
+        XCTAssertNil(transfers.activeID)
+        XCTAssertEqual(model.errorMessage, "“huge.iso” wasn’t queued. " + RemoteUploadError.tooLarge(TransferManager.maximumCopyBytes).localizedDescription)
+
+        model.errorMessage = nil
+        queue([entry("one.txt"), entry("folder", .directory), entry("tab\tname"), entry("two.txt"), entry("two.txt")])
+        XCTAssertEqual(saves.value, 1)
+        XCTAssertEqual(transfers.items.map(\.filename), ["one.txt", "two.txt", "two.txt"])
+        XCTAssertEqual(transfers.items.map(\.conflict), [.fail, .fail, .keepBoth])
+        XCTAssertEqual(transfers.items.map(\.state), [.transferring, .queued, .queued])
+        XCTAssertEqual(model.errorMessage?.hasSuffix(RemoteUploadError.invalidName.localizedDescription), true)
+        await transfers.interrupt(reason: "Stopped for the test.")
+
+        // Of a list with room for two more, the first two are taken and the rest refused.
+        queue((0..<TransferManager.maximumItems - 5).map { entry("fill \($0).txt") })
+        await transfers.interrupt(reason: "Stopped for the test.")
+        XCTAssertEqual(transfers.items.count, TransferManager.maximumItems - 2)
+        let before = saves.value
+        model.errorMessage = nil
+        queue([entry("a.txt"), entry("b.txt"), entry("c.txt"), entry("d.txt")])
+        XCTAssertEqual(saves.value, before + 1)
+        XCTAssertEqual(transfers.items.suffix(2).map(\.filename), ["a.txt", "b.txt"])
+        XCTAssertEqual(transfers.items.count, TransferManager.maximumItems)
+        XCTAssertEqual(model.errorMessage, "“d.txt” wasn’t queued. " + TransferManagerError.queueFull.localizedDescription)
+        await transfers.interrupt(reason: "Stopped for the test.")
+
+        // Retry Failed Transfers, and removing the connection, are one save too.
+        let interrupted = saves.value
+        model.retryTransfers(transfers.items)
+        XCTAssertEqual(saves.value, interrupted + 1)
+        XCTAssertTrue(transfers.items.allSatisfy(\.isPending))
+        await transfers.interrupt(reason: "Stopped for the test.")
+        let stopped = saves.value
+        await model.removeConnection(second)
+        XCTAssertEqual(saves.value, stopped + 1)
+        XCTAssertTrue(transfers.items.isEmpty)
     }
 
     func testUploadsLeaveOutOrAnswerTakenNamesAndAFinishedOneRefreshesItsFolder() async throws {

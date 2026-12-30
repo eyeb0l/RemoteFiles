@@ -6,6 +6,30 @@ struct SavedQueue<Item: Codable & Sendable>: Codable, Sendable {
     var items: [Item]
 }
 
+/// Encodes a queue as `JSONEncoder` would, keeping each item's bytes for the next save. A queue is saved at every
+/// change and most change one item, so encoding all of a long list each time took nearly all of a save.
+/// Not safe to use from two threads at once: a queue uses its own only where it writes its list.
+final class SavedQueueEncoder<Item: Codable & Sendable & Equatable & Identifiable>: @unchecked Sendable {
+    private var encoded: [Item.ID: (item: Item, bytes: Data)] = [:]
+
+    func encode(_ queue: SavedQueue<Item>) throws -> Data {
+        let encoder = JSONEncoder()
+        var current: [Item.ID: (item: Item, bytes: Data)] = [:]
+        current.reserveCapacity(queue.items.count)
+        var list = Data("{\"revision\":\(queue.revision),\"items\":[".utf8)
+        for (index, item) in queue.items.enumerated() {
+            let bytes: Data
+            if let kept = encoded[item.id], kept.item == item { bytes = kept.bytes } else { bytes = try encoder.encode(item) }
+            current[item.id] = (item, bytes)
+            if index > 0 { list.append(UInt8(ascii: ",")) }
+            list.append(bytes)
+        }
+        list.append(contentsOf: "]}".utf8)
+        encoded = current // Only what is still in the queue.
+        return list
+    }
+}
+
 /// Where a queue is saved: its list, and the copy written beside it when the list couldn't be saved.
 /// Whichever was saved later is the one to open, and each says which that is by its count: their dates
 /// can't, since a copy may outlive the save that should have removed it and a clock may be set back.
@@ -43,9 +67,10 @@ struct SavedQueueFiles<Item: Codable & Sendable>: Sendable {
     }
 
     /// Returns what went wrong, or nil once the list is saved.
-    func write(_ queue: SavedQueue<Item>, using writeList: (Data, URL) throws -> Void) -> String? {
+    func write(_ queue: SavedQueue<Item>, encode: (SavedQueue<Item>) throws -> Data = { try JSONEncoder().encode($0) },
+               using writeList: (Data, URL) throws -> Void) -> String? {
         let bytes: Data
-        do { bytes = try JSONEncoder().encode(queue) } catch { return error.localizedDescription }
+        do { bytes = try encode(queue) } catch { return error.localizedDescription }
         do {
             try writeList(bytes, list)
             try? FileManager.default.removeItem(at: unsaved)

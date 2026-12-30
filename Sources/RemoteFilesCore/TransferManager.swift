@@ -7,7 +7,7 @@ public enum ManagedTransferState: String, Codable, Sendable {
 }
 
 /// One file on its way to a server: from this device (an upload) or from another server (a copy).
-public struct ManagedTransfer: Identifiable, Codable, Sendable {
+public struct ManagedTransfer: Identifiable, Codable, Equatable, Sendable {
     public enum Source: Codable, Hashable, Sendable {
         /// A copy of the chosen file, held in the transfer's private folder until it has been sent.
         case local
@@ -211,7 +211,7 @@ public final class TransferManager {
         }
         items.append(item)
         contexts[id] = .init(service: service, onFailure: onFailure, onCompletion: onCompletion)
-        stopped = false; publish(); startNext()
+        stopped = false; publishAndStartNext()
         return id
     }
 
@@ -234,7 +234,7 @@ public final class TransferManager {
                            expectedBytes: entry.size, conflict: conflict, state: .queued, sentBytes: 0, message: nil,
                            partialVersion: nil, nameTaken: false))
         contexts[id] = .init(service: service, onFailure: onFailure, onCompletion: onCompletion)
-        stopped = false; publish(); startNext()
+        stopped = false; publishAndStartNext()
         return id
     }
 
@@ -246,8 +246,8 @@ public final class TransferManager {
     private func makeRoom() throws {
         while items.count >= Self.maximumItems {
             guard let finished = evictableIndex else { throw TransferManagerError.queueFull }
-            removeLocalFiles(items[finished].id)
-            items.remove(at: finished)
+            let id = items.remove(at: finished).id
+            if isBatching { evicted.append(id) } else { removeLocalFiles(id) }
         }
     }
 
@@ -266,7 +266,7 @@ public final class TransferManager {
         if let conflict { items[index].conflict = conflict }
         contexts[id] = .init(service: service, onFailure: onFailure, onCompletion: onCompletion)
         items[index].state = .queued; items[index].message = nil; items[index].nameTaken = false
-        stopped = false; publish(); startNext()
+        stopped = false; publishAndStartNext()
     }
 
     // MARK: Stopping and removing
@@ -275,7 +275,7 @@ public final class TransferManager {
         guard let index = index(id), items[index].isPending else { return }
         items[index].state = .paused; items[index].message = nil
         if activeID == id { worker?.cancel() } else { contexts.removeValue(forKey: id) }
-        publish(); startNext()
+        publishAndStartNext()
     }
 
     public func cancel(_ id: UUID) {
@@ -290,7 +290,7 @@ public final class TransferManager {
             if items[index].partialVersion != nil, let service = context?.service { discardRemotePartial(items[index], service: service) }
             items[index].partialVersion = nil; items[index].sentBytes = 0
         }
-        publish(); startNext()
+        publishAndStartNext()
     }
 
     /// Removes a transfer and its staged file. Its partial copy on the server is removed too when
@@ -302,7 +302,7 @@ public final class TransferManager {
             discardRemotePartial(items[index], service: service)
         }
         removeRecord(id)
-        publish(); startNext()
+        publishAndStartNext()
     }
 
     /// Removes every transfer that has finished, successfully or by cancellation.
@@ -323,7 +323,7 @@ public final class TransferManager {
             if item.partialVersion != nil, let service = service ?? contexts[item.id]?.service { discardRemotePartial(item, service: service) }
             removeRecord(item.id)
         }
-        publish(); startNext()
+        publishAndStartNext()
     }
 
     private func removeActive(service: (any RemoteFileUploading)?) {
@@ -344,8 +344,9 @@ public final class TransferManager {
         contexts.removeValue(forKey: id)
         items.removeAll { $0.id == id }
     }
-    private func removeLocalFiles(_ id: UUID) {
-        try? FileManager.default.removeItem(at: jobDirectory(id))
+    /// Returns whether there were any.
+    @discardableResult private func removeLocalFiles(_ id: UUID) -> Bool {
+        (try? FileManager.default.removeItem(at: jobDirectory(id))) != nil
     }
 
     /// Best effort: a server that can't be reached keeps its hidden partial file. The removal takes the
@@ -400,7 +401,7 @@ public final class TransferManager {
         if removeActiveWhenFinished, let activeID { removeRecord(activeID) }
         removeActiveWhenFinished = false
         activeCleanupEpoch = nil
-        activeID = nil; worker = nil; publish(); startNext()
+        activeID = nil; worker = nil; publishAndStartNext()
     }
 
     /// Queued work starts only while foregrounded, where trust and unlock prompts can be shown.
@@ -470,17 +471,47 @@ public final class TransferManager {
     private func jobDirectory(_ id: UUID) -> URL { directory.appendingPathComponent(id.uuidString, isDirectory: true) }
     private func stagedURL(_ item: ManagedTransfer) -> URL { jobDirectory(item.id).appendingPathComponent(item.filename) }
 
-    private func startNext() {
-        guard worker == nil, isForeground else { return }
+    /// Makes several changes to the queue and saves them once, before this returns. The changes can't wait for
+    /// anything, so nothing else sees the queue between them and nothing starts until all are made.
+    public func savingOnce(_ changes: () -> Void) {
+        guard !isBatching else { changes(); return }
+        isBatching = true
+        changes()
+        isBatching = false
+        guard batchChanged else { return }
+        batchChanged = false
+        publishAndStartNext()
+        // Only now that the saved list is without them. Killed before that save, the app reopens to every cancelled
+        // upload that gave way, still with its file; killed after it, it sweeps the files left at the next launch.
+        var freed = false
+        for id in evicted where removeLocalFiles(id) { freed = true }
+        evicted.removeAll()
+        // The save may have been refused for want of the space those files took. Nothing has been sent yet.
+        if freed, persistenceError != nil { publish() }
+    }
+    @ObservationIgnored private var isBatching = false
+    /// Finished transfers that gave way to the ones being queued, whose files go once that is saved.
+    @ObservationIgnored private var evicted: [UUID] = []
+    @ObservationIgnored private var batchChanged = false
+
+    /// Saves the change just made, together with the transfer it lets start if there is one.
+    private func publishAndStartNext() {
+        guard !isBatching else { batchChanged = true; return }
+        if !startNext() { publish() }
+    }
+
+    /// Returns whether it saved the list, which it does if it changed it.
+    @discardableResult private func startNext() -> Bool {
+        guard worker == nil, isForeground else { return false }
         guard !stopped, let item = items.first(where: { $0.state == .queued }), let index = index(item.id) else {
             // Nothing to send: partial copies waiting to be removed take the slot instead.
             if let service = cleanups.first?.service { worker = Task { [weak self] in await self?.finishWorker(service) } }
-            return
+            return false
         }
         guard let context = contexts[item.id] else {
             // Queued by a window that has gone: nothing can show its prompts or run it.
             items[index].state = .interrupted; items[index].message = "Retry to continue this transfer."
-            publish(); startNext(); return
+            publishAndStartNext(); return true
         }
         let service = context.service
         let source: any TransferSource
@@ -490,7 +521,7 @@ public final class TransferManager {
             guard let streaming = service as? any RemoteFileStreaming else {
                 items[index].state = .failed; items[index].message = TransferManagerError.unavailable.localizedDescription
                 contexts.removeValue(forKey: item.id)
-                publish(); startNext(); return
+                publishAndStartNext(); return true
             }
             var remote = RemoteFileTransferSource(service: streaming, profile: profile, path: path, canonicalRoot: canonicalRoot)
             remote.sameConnection = profile == item.destination
@@ -561,6 +592,7 @@ public final class TransferManager {
             await self.finishWorker(service)
         }
         publish()
+        return true
     }
 
     private static func close(_ service: any RemoteFileUploading, lockingKeys: Bool) async {
@@ -617,6 +649,8 @@ public final class TransferManager {
     }
     private let files: SavedQueueFiles<ManagedTransfer>
     @ObservationIgnored private var revision: UInt64 = 0
+    /// Used only on `writer`.
+    private let encoder = SavedQueueEncoder<ManagedTransfer>()
     private let writer = DispatchQueue(label: "RemoteFiles.transfers.persistence", qos: .utility)
     /// Writes the saved list. Replaced in tests to stand for a locked device, which refuses it.
     var writeList: @Sendable (Data, URL) throws -> Void = { bytes, url in
@@ -627,7 +661,7 @@ public final class TransferManager {
     private func persist(progressOnly: Bool = false) {
         revision += 1
         let snapshot = SavedQueue(revision: revision, items: items)
-        let save: @Sendable () -> String? = { [files, writeList] in files.write(snapshot, using: writeList) }
+        let save: @Sendable () -> String? = { [files, encoder, writeList] in files.write(snapshot, encode: encoder.encode, using: writeList) }
         if progressOnly {
             writer.async { [weak self] in
                 let error = save()

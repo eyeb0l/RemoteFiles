@@ -580,6 +580,20 @@ An upload moved more than a single plain TCP stream did in either direction, and
 
 *Cost:* one more SSH connection per server while a queue runs; up to 4 MiB of file data in flight per transfer; a second channel on a server a copy reads from and writes to at once, which a server allowing one channel refuses.
 
+**Queueing many files, 29 December.** The queue saved its whole list for every file it was given and three times more as each one ran, encoding every item each time and holding the main actor meanwhile. Copy Here on 500 files, the most the list holds, froze the app for 1.7 s on an iPad Pro 11-inch (M5). Files queued, retried or removed together are now saved once, before the call returns; a save encodes only the items that changed; and a transfer's end and the next one's start are one save. What is on disk when each step returns is unchanged. Both devices ran a transport that finishes at once, so this is the queue's own work and not how long a copy takes. Release builds, interleaved; medians, 10 samples on the iPad through `AppModel`, 6 on the MacBook Air (M3) through the queue.
+
+| | iPad, before | iPad, after | Air, before | Air, after |
+| --- | ---: | ---: | ---: | ---: |
+| Queue 1 file | 9.5 ms | 7.6 ms | 0.54 ms | 0.29 ms |
+| Queue 10 | 26 ms | 8.5 ms | 3.1 ms | 0.43 ms |
+| Queue 100 | 192 ms | 10 ms | 82 ms | 1.8 ms |
+| Queue 500 | 1,671 ms | 16 ms | 1,553 ms | 7.5 ms |
+| Saves to queue 500 | 501 | 1 | 501 | 1 |
+
+Real copies gain the freeze and little more. 500 files of 20 kB over loopback OpenSSH with 2 ms added took 24.8 and 25.6 s, from 26.1 and 27.1, and 100 at 40 ms took 48.7 and 49.1 s, from 50.2 and 51.3. Round trips still decide how long a batch takes.
+
+*Cost:* the encoded list, about 0.5 MB when full, stays in memory. Uploads are still saved one by one as each file is taken in, so that a kill part-way loses none: 500 take 338 ms on the Air, from 1,292.
+
 ## Run it
 
 ```sh
