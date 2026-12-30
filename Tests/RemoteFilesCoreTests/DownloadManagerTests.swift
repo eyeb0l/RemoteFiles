@@ -1432,6 +1432,52 @@ final class OverlappedDownloadTests: XCTestCase {
         try checkBytes(ids, manager)
     }
 
+    /// A file refused while others finish never had a turn, so it must not end the turn of the one finishing.
+    func testARefusedFileTakesNoTurnFromThoseFinishing() async throws {
+        for count in [1, 4, 8] {
+            let arrivals = 16 - count
+            // The refusals arrive with the first file to finish, the middle one, or the last that leaves two waiting.
+            for (turn, refused) in [(1, 0..<count), (arrivals / 2, arrivals / 2..<arrivals / 2 + count), (arrivals - 2, arrivals..<16)] {
+                let label = "\(count) refused at turn \(turn)"
+                let (service, manager, directory) = try await queue(16)
+                await service.holdAll()
+                let ids = try (0..<16).map { try add($0, to: manager) }
+                try await waitUntil { await service.writing == 16 }
+                let protect = manager.protectCompletedFile, paths = Set(refused.map(path))
+                var finished = 0, others: [Int] = []
+                manager.protectCompletedFile = { url in
+                    try protect(url)
+                    finished += 1
+                    if finished == turn {
+                        let gone = DispatchSemaphore(value: 0)
+                        Task.detached {
+                            for path in paths { await service.drop(path, with: RemoteFileError.permissionDenied) }
+                            while await !service.active.isDisjoint(with: paths) { try? await Task.sleep(for: .milliseconds(1)) }
+                            gone.signal()
+                        }
+                        XCTAssertEqual(gone.wait(timeout: .now() + 10), .success, label)
+                    }
+                    if finished == 1 || finished == turn { Thread.sleep(forTimeInterval: 0.1) } // The others all arrive meanwhile.
+                    let count = finished
+                    Task { @MainActor in others.append(finished - count) }
+                }
+                for index in ids.indices where !refused.contains(index) { await service.release(path(index)) }
+                try await idle(manager)
+                try await waitUntil { others.count == arrivals }
+                XCTAssertEqual(others, Array(repeating: 0, count: arrivals), "Files finished before something else had its turn: \(label)")
+                XCTAssertNil(manager.persistenceError, label)
+                for queue in [manager, try DownloadManager(directory: directory)] {
+                    XCTAssertEqual(queue.items.map(\.id), ids, label)
+                    XCTAssertEqual(queue.items.map(\.state), ids.indices.map { refused.contains($0) ? .failed : .completed }, label)
+                    for (index, id) in ids.enumerated() {
+                        if refused.contains(index) { XCTAssertThrowsError(try queue.completedURL(id), label) }
+                        else { XCTAssertEqual(try Data(contentsOf: queue.completedURL(id)), Data(repeating: UInt8(index + 1), count: 1_000), label) }
+                    }
+                }
+            }
+        }
+    }
+
     /// A file that has arrived and waits its turn is not lost to an interruption, a removed connection or a quit.
     func testAnInterruptionKeepsFilesThatHaveArrivedAndWaitTheirTurn() async throws {
         for removed in [false, true] {

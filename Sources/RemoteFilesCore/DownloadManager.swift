@@ -110,18 +110,22 @@ public final class DownloadManager {
         var lost: [UUID: Error] = [:]
         /// Files whose bytes have all arrived wait here while another is checked, protected and saved, so that several
         /// arriving together leave the main actor free between them. An interruption counts them as received.
-        private var finishing = false
-        private var turns: [CheckedContinuation<Void, Never>] = []
+        private var finishing: UUID?
+        private var turns: [(id: UUID, begin: CheckedContinuation<Void, Never>)] = []
         /// Those waiting, until their turn has begun.
         private(set) var received: Set<UUID> = []
         func turnToFinish(_ id: UUID) async {
-            guard finishing else { finishing = true; return }
+            guard finishing != nil else { finishing = id; return }
             received.insert(id)
-            await withCheckedContinuation { turns.append($0) }
+            await withCheckedContinuation { turns.append((id, $0)) }
             received.remove(id)
         }
-        func nextTurn() {
-            if turns.isEmpty { finishing = false } else { turns.removeFirst().resume() }
+        /// Every file calls this as it ends. One that failed before its turn has none to give away.
+        func nextTurn(after id: UUID) {
+            guard finishing == id else { return }
+            let next = turns.isEmpty ? nil : turns.removeFirst()
+            finishing = next?.id
+            next?.begin.resume()
         }
         init(leader: ManagedDownload, service: any RemoteFileService, batch: SnapshotTransferBatch?, overlapped: Bool) {
             self.leader = leader; self.service = service; self.batch = batch; self.overlapped = overlapped
@@ -540,7 +544,7 @@ public final class DownloadManager {
             await self?.finish(item, in: lane)
             // Whatever else is waiting for the main actor goes first, and files that arrived meanwhile join the line.
             await Task.yield()
-            lane.nextTurn()
+            lane.nextTurn(after: item.id)
         }
     }
     /// One file from its first request to its final state, with nothing left on disk that its state doesn't keep.
