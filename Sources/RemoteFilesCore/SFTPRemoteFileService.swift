@@ -2086,6 +2086,114 @@ extension SFTPRemoteFileService: BatchedTransferring {
         return value
     }
 
+    /// See `ArrivingMediaDownloading`. Playing may take longer than a preview's 180 seconds, so this ends only
+    /// after `managedTransferIdle` without a byte. The window starts and stays smaller than a transfer's: what it
+    /// has in flight is what a jump to another part of the file waits behind.
+    func downloadArrivingMedia(profile: ConnectionProfile, path: String, allowedRoot: String, canonicalPaths: Bool, destination: URL, limit: Int,
+                               opened: @escaping MediaArrivalHandler, progress: @escaping DownloadProgressHandler) async throws -> AttestedDownload? {
+        guard limit > 0, limit < Int.max else { throw RemoteFileError.tooLarge(limit) }
+        let session = try await session(for: profile)
+        let reportInterval = progressInterval, windowLimit = transferWindowLimit
+        let result = try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle)) { sftp, activity -> (entry: RemoteEntry, bytes: Int)? in
+            let rootPath = sftp.sendRealPath(atPath: try Self.validated(allowedRoot))
+            let targetPath = sftp.sendRealPath(atPath: try Self.validated(path))
+            let root = try await rootPath.get()
+            let canonical = try await targetPath.get()
+            if canonicalPaths {
+                guard root.utf8.elementsEqual(allowedRoot.utf8), canonical.utf8.elementsEqual(path.utf8) else {
+                    throw RemoteDocumentLinkError.outsideConnection
+                }
+            }
+            guard RemoteResourcePath.contains(canonical, in: root) else { throw RemoteResourceError.outsideDocument }
+            let file = try await sftp.openFile(filePath: canonical, flags: .read)
+            do {
+                let rootCheck = sftp.sendRealPath(atPath: root)
+                let targetCheck = sftp.sendRealPath(atPath: canonical)
+                let handleAttributes = file.sendReadAttributes()
+                let currentRoot = try await rootCheck.get()
+                let currentTarget = try await targetCheck.get()
+                guard currentRoot.utf8.elementsEqual(root.utf8), currentTarget.utf8.elementsEqual(canonical.utf8) else {
+                    throw RemoteResourceError.outsideDocument
+                }
+                let attributes = try await handleAttributes.get()
+                let entry = Self.entry(name: RemotePath.name(of: canonical), path: canonical, attributes: attributes)
+                guard entry.kind == .file else { throw RemoteFileError.unsupportedFile }
+                guard let size = attributes.size, size > 0 else { try await file.close(); return nil }
+                guard size <= UInt64(limit) else { throw RemoteFileError.tooLarge(limit) }
+                let media = try ArrivingMedia(file: destination, size: Int(size))
+                do {
+                    try Task.checkCancellation()
+                    await progress(.init(totalBytes: size))
+                    await opened(media)
+                    try await Self.fill(media, from: file, version: Self.transferVersion(attributes), windowLimit: windowLimit,
+                                        reportInterval: reportInterval, activity: activity, progress: progress)
+                    media.finish(nil)
+                } catch {
+                    media.finish(error)
+                    throw error
+                }
+                await progress(.init(receivedBytes: size, totalBytes: size, isComplete: true))
+                return (entry, Int(size))
+            } catch {
+                try? await file.close()
+                throw error
+            }
+        }
+        guard let result else { return nil }
+        measurements.fileOperations += 1; measurements.bytesReceived += result.bytes
+        return AttestedDownload(entry: result.entry, hostKeys: session.hostKeys)
+    }
+
+    /// Asks for whatever `media` wants next until it has every byte, then closes `file`. The open handle must keep
+    /// the size and modification time it was opened with, looked at while playing goes on and again at the end.
+    private nonisolated static func fill(_ media: ArrivingMedia, from file: SFTPFile, version: TransferSourceVersion, windowLimit: Int,
+                                         reportInterval: Duration, activity: TransferActivity, progress: DownloadProgressHandler) async throws {
+        enum Reply { case bytes(ByteBuffer, for: Range<Int>, sentAt: ContinuousClock.Instant), version(TransferSourceVersion) }
+        let clock = ContinuousClock()
+        var chunk = 64 * 1024, lastShort: Int?, received = 0, inFlight = 0
+        var pacing = TransferPacing(window: 4, limit: windowLimit, chunkSize: chunk, floor: 2)
+        var lastReport: ContinuousClock.Instant?, checkedAt = clock.now
+        try await withThrowingTaskGroup(of: Reply.self) { group in
+            while true {
+                try Task.checkCancellation()
+                while inFlight < pacing.window, let range = media.nextRequest(upTo: chunk) {
+                    inFlight += 1
+                    let sentAt = clock.now
+                    group.addTask { .bytes(try await file.read(from: UInt64(range.lowerBound), length: UInt32(range.count)), for: range, sentAt: sentAt) }
+                }
+                if inFlight > 0, checkedAt.duration(to: clock.now) >= .seconds(2) {
+                    checkedAt = clock.now
+                    group.addTask { .version(transferVersion(try await file.sendReadAttributes().get())) }
+                }
+                guard let reply = try await group.next() else { break }
+                switch reply {
+                case .version(let current):
+                    guard current == version else { throw RemoteResourceError.changed }
+                case .bytes(let buffer, let range, let sentAt):
+                    inFlight -= 1
+                    let now = clock.now, count = buffer.readableBytes
+                    try media.store(Data(buffer.readableBytesView), for: range)
+                    activity.receivedBytes(count)
+                    received += count
+                    pacing.received(bytes: count, latency: sentAt.duration(to: now), at: now)
+                    if count < range.count {
+                        // Two alike are the most this server sends at once, so later requests ask for that.
+                        if count == lastShort { chunk = min(chunk, max(count, 4 * 1024)); pacing.updateChunkSize(chunk) }
+                        lastShort = count
+                    }
+                    if lastReport.map({ $0.duration(to: now) >= reportInterval }) ?? true {
+                        lastReport = now
+                        await progress(.init(receivedBytes: UInt64(received), totalBytes: UInt64(media.size)))
+                    }
+                }
+            }
+        }
+        let after = file.sendReadAttributes()
+        try await file.close()
+        guard transferVersion(try await after.get()) == version else { throw RemoteResourceError.changed }
+        try Task.checkCancellation()
+    }
+
     /// Opens a regular file whose root and path must both still be exactly canonical, checked again once
     /// it is open, as a saved-index download does.
     private nonisolated static func openCanonicalFile(_ path: String, root: String, sftp: SFTPClient) async throws

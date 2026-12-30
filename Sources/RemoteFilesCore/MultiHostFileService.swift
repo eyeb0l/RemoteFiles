@@ -233,3 +233,11 @@ extension MultiHostFileService: RemoteFolderCreating {
         try await host(profile).createFolder(profile: profile, directory: directory, name: name)
     }
 }
+
+extension MultiHostFileService: ArrivingMediaDownloading {
+    func downloadArrivingMedia(profile: ConnectionProfile, path: String, allowedRoot: String, canonicalPaths: Bool, destination: URL, limit: Int,
+                               opened: @escaping MediaArrivalHandler, progress: @escaping DownloadProgressHandler) async throws -> AttestedDownload? {
+        try await host(profile).downloadArrivingMedia(profile: profile, path: path, allowedRoot: allowedRoot, canonicalPaths: canonicalPaths,
+                                                      destination: destination, limit: limit, opened: opened, progress: progress)
+    }
+}

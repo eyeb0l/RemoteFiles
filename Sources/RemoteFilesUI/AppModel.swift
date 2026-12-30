@@ -229,7 +229,11 @@ final class AppModel {
 
     /// Owns media connection status before decoding/playback. Local preparation can
     /// neither verify a connection nor overwrite a later failed check.
+    ///
+    /// `arriving` gets a file that can be played while the rest of it downloads. It is offered only once this
+    /// load's own connection has made every check, so it counts as connected from then on.
     func loadMediaResource(for reference: String, in location: RemoteDocumentLocation,
+                           arriving: (@MainActor @Sendable (ArrivingMedia) -> Void)? = nil,
                            progress: @escaping DownloadProgressHandler = { _ in }) async throws -> RemoteResourcePreview {
         try Task.checkCancellation()
         guard isForeground, !isDisconnecting else { throw CancellationError() }
@@ -239,16 +243,24 @@ final class AppModel {
             isForeground && !isDisconnecting && sessionRevision == revision
                 && connectionFailureRevisions[profile.id, default: 0] == failureRevision
         }
+        func noteVerified() {
+            if mediaSecurityFailures[profile.id] != nil { mediaSecurityFailures[profile.id] = nil }
+            markConnected(profile.id)
+        }
+        let offer: MediaArrivalHandler? = arriving.map { arriving in
+            { @MainActor media in
+                guard isCurrent() else { return }
+                noteVerified()
+                arriving(media)
+            }
+        }
         do {
             let result = try await resources.localFileForPreview(for: reference, in: location,
-                allowCachedFallback: mediaSecurityFailures[profile.id] == nil, progress: progress)
+                allowCachedFallback: mediaSecurityFailures[profile.id] == nil, arriving: offer, progress: progress)
             try Task.checkCancellation()
             guard isCurrent() else { throw CancellationError() }
             if let error = result.connectionFailure { handle(error, profile: profile) }
-            else {
-                if mediaSecurityFailures[profile.id] != nil { mediaSecurityFailures[profile.id] = nil }
-                markConnected(profile.id)
-            }
+            else { noteVerified() }
             return result
         } catch is CancellationError { throw CancellationError() }
         catch {

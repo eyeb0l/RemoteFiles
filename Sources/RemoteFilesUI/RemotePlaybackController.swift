@@ -1,9 +1,11 @@
 #if os(iOS)
 import AVKit
 import Observation
+import UniformTypeIdentifiers
 import RemoteFilesCore
 
-/// A player owns a stable local file: cache eviction/refresh must not unlink bytes it still needs.
+/// A player owns a stable local file: cache eviction/refresh must not unlink bytes it still needs. One that
+/// starts before its file has arrived owns the download's open file instead.
 @MainActor @Observable
 final class RemotePlaybackController {
     private(set) var player: AVPlayer?
@@ -13,13 +15,23 @@ final class RemotePlaybackController {
     private(set) var duration: Double = 0
     /// Width over height as shown, after any rotation the file asks for; nil without a video track.
     private(set) var videoAspectRatio: CGFloat?
+    /// The player was asked to play or seek and is waiting for bytes.
+    private(set) var isBuffering = false
+    /// The rest of this player's file will never come. It plays as far as it had arrived.
+    private(set) var isCutShort = false
+    /// Playing or seeking went past what a video that was cut short has.
+    private(set) var ranOut = false
     @ObservationIgnored private var file: PlaybackFile?
+    @ObservationIgnored private var arriving: ArrivingMediaLoader?
+    /// The player's file is still on its way, so playing on depends on the connection.
+    var isArriving: Bool { !isCutShort && arriving?.media.isComplete == false }
+    @ObservationIgnored private var runningOut: Task<Void, Never>?
     @ObservationIgnored private var observation: NSKeyValueObservation?
     @ObservationIgnored private var playbackObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var seekGeneration = 0
-    @ObservationIgnored private(set) var seeking = false
+    @ObservationIgnored private(set) var seeking = false { didSet { updateBuffering() } }
     @ObservationIgnored private var pendingReadySeek: Double?
     @ObservationIgnored private var wasPlayingBeforeInterruption = false
     @ObservationIgnored private var pausedForInactivityWhilePlaying = false
@@ -47,9 +59,41 @@ final class RemotePlaybackController {
         }
         try Task.checkCancellation()
         guard token == requestID else { throw CancellationError() }
-        let asset = AVURLAsset(url: local.url, options: [
-            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
-        ])
+        try await prepare(Self.asset(at: local.url), token: token, loadPlayable: loadPlayable) { $0.file = local }
+    }
+
+    /// Prepares a file that is still downloading. The bytes come from that download and nowhere else: the
+    /// player's own address means nothing outside this app, and references to other media stay forbidden.
+    func prepare(_ media: ArrivingMedia, filename: String) async throws {
+        let token = UUID(); requestID = token
+        // A playlist or anything else under a video's name could send the player elsewhere for its media.
+        guard Self.playsWhileArriving(filename), Self.isMovie(try await media.read(at: 0, upTo: 8)) else { throw PlaybackError.unplayable }
+        guard token == requestID else { throw CancellationError() }
+        let loader = ArrivingMediaLoader(media: media, filename: filename)
+        do {
+            let asset = Self.asset(at: loader.url)
+            asset.resourceLoader.setDelegate(loader, queue: loader.queue)
+            try await prepare(asset, token: token, loadPlayable: { try await $0.load(.isPlayable) }) { $0.arriving = loader }
+        } catch { loader.stop(); throw error }
+    }
+
+    /// The containers that have been shown to play in this way. The rest download first.
+    static func playsWhileArriving(_ filename: String) -> Bool {
+        ["mp4", "m4v", "mov", "3gp", "3g2"].contains((filename as NSString).pathExtension.lowercased())
+    }
+
+    /// The first box of an MP4 or QuickTime file: its length, then one of these.
+    static func isMovie(_ start: Data) -> Bool {
+        ["ftyp", "moov", "mdat", "wide", "free", "skip"].contains(String(decoding: start.dropFirst(4).prefix(4), as: UTF8.self))
+    }
+
+    private static func asset(at url: URL) -> AVURLAsset {
+        AVURLAsset(url: url, options: [AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue])
+    }
+
+    /// `own` keeps what the asset reads from for as long as its player lasts.
+    private func prepare(_ asset: AVURLAsset, token: UUID, loadPlayable: (AVURLAsset) async throws -> Bool,
+                         own: (RemotePlaybackController) -> Void) async throws {
         do {
             let playable = try await withTaskCancellationHandler {
                 try await loadPlayable(asset)
@@ -74,7 +118,7 @@ final class RemotePlaybackController {
         stop(deactivateAudioSession: false)
         requestID = token
         playbackID = token
-        file = local
+        own(self)
         let item = AVPlayerItem(asset: asset)
         player = AVPlayer(playerItem: item) // The user starts playback with the native controls.
         duration = seconds.isFinite && seconds > 0 ? seconds : 0
@@ -83,6 +127,7 @@ final class RemotePlaybackController {
             Task { @MainActor [weak self] in
                 guard let self, self.playbackID == token else { return }
                 self.isPlaying = self.player?.timeControlStatus != .paused
+                self.updateBuffering()
             }
         }
         timeObserver = player?.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
@@ -141,6 +186,30 @@ final class RemotePlaybackController {
         return width > 0 && height > 0 ? width / height : nil
     }
 
+    /// A local file has nothing to wait for, whatever AVFoundation says while it starts one.
+    private func updateBuffering() {
+        let waiting = arriving != nil && (seeking || player?.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        if waiting != isBuffering { isBuffering = waiting }
+        guard waiting, isCutShort else { runningOut?.cancel(); runningOut = nil; return }
+        guard runningOut == nil else { return }
+        // What it has is on this device, and takes a moment to start. The rest would be waited for without end.
+        runningOut = Task { [weak self] in
+            guard (try? await Task.sleep(for: .seconds(2))) != nil, let self else { return }
+            self.pause()
+            self.player?.currentItem?.cancelPendingSeeks()
+            self.ranOut = true
+        }
+    }
+
+    /// Keeps an arriving video, paused, once its download has been given up for another copy's.
+    func cutShort() {
+        guard isArriving else { return }
+        pause()
+        if pendingReadySeek != nil { pendingReadySeek = nil; elapsed = 0 }
+        player?.currentItem?.cancelPendingSeeks()
+        isCutShort = true
+    }
+
     var resumeTime: Double? {
         guard player != nil, elapsed > 0, duration <= 0 || elapsed < duration - 0.5 else { return nil }
         return elapsed
@@ -149,6 +218,7 @@ final class RemotePlaybackController {
     func pause() {
         wasPlayingBeforeInterruption = false
         pausedForInactivityWhilePlaying = false
+        ranOut = false
         player?.pause()
         isPlaying = false
     }
@@ -188,6 +258,7 @@ final class RemotePlaybackController {
     func togglePlayback() {
         wasPlayingBeforeInterruption = false
         pausedForInactivityWhilePlaying = false
+        ranOut = false
         guard let player else { return }
         if player.timeControlStatus != .paused {
             player.pause()
@@ -218,6 +289,8 @@ final class RemotePlaybackController {
         }
         pendingReadySeek = nil
         seekGeneration += 1
+        ranOut = false
+        runningOut?.cancel(); runningOut = nil
         let generation = seekGeneration
         seeking = true
         elapsed = target
@@ -251,6 +324,9 @@ final class RemotePlaybackController {
         player?.replaceCurrentItem(with: nil)
         player = nil
         file = nil
+        arriving?.stop(); arriving = nil
+        runningOut?.cancel(); runningOut = nil
+        isBuffering = false; isCutShort = false; ranOut = false
         failure = nil
         isPlaying = false; elapsed = 0; duration = 0; videoAspectRatio = nil
         if deactivateAudioSession && hadPlayer {
@@ -260,15 +336,20 @@ final class RemotePlaybackController {
 
     private func playbackFailed(token: UUID) {
         guard playbackID == token else { return }
+        // The download failed, not the file. Whoever is loading it stops the player and says why.
+        if arriving?.media.hasFailed == true { return }
         stop()
         failure = PlaybackError.unplayable.localizedDescription
     }
 }
 
 enum PlaybackError: LocalizedError {
-    case unplayable
+    case unplayable, cutShort
     var errorDescription: String? {
-        "This file can’t be played on this device. Its codec may be unsupported, or the file may be damaged. You can save the original to Files to open it in another app."
+        switch self {
+        case .unplayable: return "This file can’t be played on this device. Its codec may be unsupported, or the file may be damaged. You can save the original to Files to open it in another app."
+        case .cutShort: return "The rest of this video wasn’t downloaded, because you refreshed first. Try again to get all of it."
+        }
     }
 }
 
@@ -285,6 +366,73 @@ extension RemotePlaybackController {
     }
     static func isLeftover(_ name: String) -> Bool {
         name.hasPrefix(PlaybackFile.prefix) && !name.hasPrefix(PlaybackFile.processPrefix)
+    }
+}
+
+/// Answers AVFoundation from a file still being downloaded, as its bytes arrive.
+private final class ArrivingMediaLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    let media: ArrivingMedia
+    let url: URL
+    let queue = DispatchQueue(label: "Arriving media")
+    private let contentType: String
+    /// Used on `queue` alone, where AVFoundation makes and withdraws its requests.
+    private var answers: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var stopped = false
+    private struct Request: @unchecked Sendable { let value: AVAssetResourceLoadingRequest }
+
+    init(media: ArrivingMedia, filename: String) {
+        self.media = media
+        let suffix = (filename as NSString).pathExtension.lowercased()
+        // The file's own name and address stay out of it: AVFoundation may write this in its logs.
+        url = URL(string: "remotefiles-arriving://\(UUID().uuidString)/media.\(suffix)")!
+        contentType = (UTType(filenameExtension: suffix) ?? .mpeg4Movie).identifier
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource loading: AVAssetResourceLoadingRequest) -> Bool {
+        guard !stopped, loading.request.url == url else { return false }
+        if let information = loading.contentInformationRequest {
+            information.contentType = contentType
+            information.contentLength = Int64(media.size)
+            information.isByteRangeAccessSupported = true
+            // Not `isEntireLengthAvailableOnDemand`: with that the player's clock runs on through bytes that aren't here.
+        }
+        guard let wanted = loading.dataRequest else { loading.finishLoading(); return true }
+        let request = Request(value: loading), media = media, queue = queue
+        let start = Int(wanted.requestedOffset)
+        // It asks again when it wants more, and otherwise would hold much more of the clip in memory than it needs.
+        let end = min(media.size, start + (wanted.requestsAllDataToEndOfResource ? 1024 * 1024 : wanted.requestedLength))
+        answers[ObjectIdentifier(loading)] = Task { [weak self] in
+            var failure: Error?, offset = start
+            do {
+                while offset < end {
+                    let bytes = try await media.read(at: offset, upTo: min(256 * 1024, end - offset))
+                    // A withdrawn request can't be answered, and its withdrawal arrives on this queue.
+                    offset = await withCheckedContinuation { next in
+                        queue.async {
+                            guard !request.value.isCancelled, !request.value.isFinished else { next.resume(returning: end); return }
+                            request.value.dataRequest?.respond(with: bytes)
+                            next.resume(returning: offset + bytes.count)
+                        }
+                    }
+                    try Task.checkCancellation()
+                }
+            } catch { failure = error }
+            queue.async { [failure] in
+                self?.answers[ObjectIdentifier(request.value)] = nil
+                guard !request.value.isCancelled, !request.value.isFinished else { return }
+                if let failure { request.value.finishLoading(with: failure) } else { request.value.finishLoading() }
+            }
+        }
+        return true
+    }
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel loading: AVAssetResourceLoadingRequest) {
+        answers.removeValue(forKey: ObjectIdentifier(loading))?.cancel()
+    }
+    func stop() {
+        queue.async { [self] in
+            stopped = true
+            for answer in answers.values { answer.cancel() }
+        }
     }
 }
 

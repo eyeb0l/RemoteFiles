@@ -69,7 +69,7 @@ public enum RemoteResourcePath {
 
 public enum RemoteResourceError: LocalizedError, Sendable {
     case outsideDocument, notImage, imageTooLarge, insecureCache
-    case missingFile(String)
+    case missingFile(String), changed
     public var errorDescription: String? {
         switch self {
         case .outsideDocument: return "This image link points outside the document’s folder. Open its folder directly to access it."
@@ -77,6 +77,7 @@ public enum RemoteResourceError: LocalizedError, Sendable {
         case .imageTooLarge: return "This image has too many pixels to preview. Save the original to open it in another app."
         case .insecureCache: return "The protected image cache is unavailable."
         case .missingFile(let path): return "File not found at:\n\(path)\n\nIt may have been moved or deleted."
+        case .changed: return "The file changed on the server while it was being downloaded. Try again to get the current version."
         }
     }
 }
@@ -100,6 +101,123 @@ public struct RemoteResourcePreview: Sendable {
     public let file: URL
     public let connectionFailure: RemoteFileError?
 }
+
+/// A media file that can be read while it is still being downloaded. There is one download, into one protected
+/// file, made in the order its player asks for: bytes a reader is waiting for come first, then those after
+/// them, then whatever was passed over. No byte is fetched twice, and the file is the one the cache then keeps.
+/// The open descriptor keeps the bytes readable once that file has been moved, replaced or evicted.
+public final class ArrivingMedia: @unchecked Sendable {
+    public let size: Int
+    private struct Reader { let offset: Int; let arrival: CheckedContinuation<Void, Error> }
+    private let file: FileHandle
+    private let lock = NSLock()
+    private var unrequested: RangeSet<Int>
+    private var arrived = RangeSet<Int>()
+    private var position = 0
+    private var requested = 0
+    private var readers: [UUID: Reader] = [:]
+    private var failure: Error?
+    private var finished = false
+
+    init(file: URL, size: Int) throws {
+        self.file = try FileHandle(forUpdating: file)
+        self.size = size
+        unrequested = RangeSet(0..<max(0, size))
+    }
+    /// Whether every byte is here and the file was still the same one at the end.
+    public var isComplete: Bool { lock.withLock { finished } }
+    /// The download ended without the whole file. What had arrived can still be read.
+    public var hasFailed: Bool { lock.withLock { failure != nil } }
+    /// Requests made of the server so far.
+    var requestCount: Int { lock.withLock { requested } }
+    var readerCount: Int { lock.withLock { readers.count } }
+
+    /// The bytes from `offset`, `count` at most, as soon as any are here. Throws what ended the download if
+    /// it ended without them.
+    public func read(at offset: Int, upTo count: Int) async throws -> Data {
+        guard offset >= 0, offset < size, count > 0 else { return Data() }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (arrival: CheckedContinuation<Void, Error>) in
+                lock.withLock {
+                    if Task.isCancelled { arrival.resume(throwing: CancellationError()) }
+                    else if arrived.contains(offset) { arrival.resume() }
+                    else if let failure { arrival.resume(throwing: failure) }
+                    else { readers[id] = Reader(offset: offset, arrival: arrival) }
+                }
+            }
+        } onCancel: { lock.withLock { readers.removeValue(forKey: id) }?.arrival.resume(throwing: CancellationError()) }
+        let end = lock.withLock { arrived.ranges.first { $0.contains(offset) }?.upperBound ?? offset }
+        var bytes = Data(count: min(count, end - offset))
+        let read = bytes.withUnsafeMutableBytes { pread(file.fileDescriptor, $0.baseAddress, $0.count, off_t(offset)) }
+        guard read > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(read < 0 ? errno : EIO)) }
+        return bytes.prefix(read)
+    }
+
+    /// What to ask the server for next, or nil once everything has been asked for. Of several readers, the one
+    /// with least already asked for ahead of it goes first, so a jump is answered before reading ahead goes on.
+    func nextRequest(upTo amount: Int) -> Range<Int>? {
+        lock.withLock {
+            func first(from offset: Int) -> Range<Int>? {
+                unrequested.ranges.first { $0.upperBound > offset }.map { max($0.lowerBound, offset)..<$0.upperBound }
+            }
+            let wanted = readers.values
+                .compactMap { reader in first(from: reader.offset).map { (range: $0, ahead: $0.lowerBound - reader.offset) } }
+                .min { $0.ahead < $1.ahead }
+            guard let range = wanted?.range ?? first(from: position) ?? unrequested.ranges.first else { return nil }
+            let next = range.lowerBound..<min(range.upperBound, range.lowerBound + max(1, amount))
+            unrequested.remove(contentsOf: next)
+            position = next.upperBound; requested += 1
+            return next
+        }
+    }
+
+    /// Keeps a reply to `request`. What a short one left out is asked for again.
+    func store(_ bytes: Data, for request: Range<Int>) throws {
+        guard !bytes.isEmpty else { throw RemoteResourceError.changed } // The file now ends before the size it opened with.
+        guard bytes.count <= request.count else { throw RemoteFileError.tooLarge(size) }
+        try bytes.withUnsafeBytes { buffer in
+            var written = 0
+            while written < buffer.count {
+                let count = pwrite(file.fileDescriptor, buffer.baseAddress! + written, buffer.count - written, off_t(request.lowerBound + written))
+                guard count > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(count < 0 ? errno : EIO)) }
+                written += count
+            }
+        }
+        let end = request.lowerBound + bytes.count
+        let ready = lock.withLock {
+            arrived.insert(contentsOf: request.lowerBound..<end)
+            if end < request.upperBound { unrequested.insert(contentsOf: end..<request.upperBound); position = end }
+            let ready = readers.filter { arrived.contains($0.value.offset) }
+            for id in ready.keys { readers[id] = nil }
+            return ready.values.map(\.arrival)
+        }
+        for arrival in ready { arrival.resume() }
+    }
+
+    /// Ends the download: whoever still waits is told `error`, or that it was cancelled.
+    func finish(_ error: Error?) {
+        let waiting = lock.withLock {
+            if let error { failure = error } else { finished = true }
+            defer { readers.removeAll() }
+            return readers.values.map(\.arrival)
+        }
+        for arrival in waiting { arrival.resume(throwing: error ?? CancellationError()) }
+    }
+}
+
+/// Given a file as soon as its server, path, kind and size have been checked, and before any of its bytes arrive.
+public typealias MediaArrivalHandler = @Sendable (ArrivingMedia) async -> Void
+
+/// A transport that can download a file in the order it is being played.
+protocol ArrivingMediaDownloading: Sendable {
+    /// Makes every check `attestedDownloadFile` does (or, with `canonicalPaths`, `attestedDownloadSnapshotFile`)
+    /// before `opened`, and fails if the file changes before its last byte. Returns nil, having read nothing,
+    /// if the server doesn't say how large the file is.
+    func downloadArrivingMedia(profile: ConnectionProfile, path: String, allowedRoot: String, canonicalPaths: Bool, destination: URL, limit: Int,
+                               opened: @escaping MediaArrivalHandler, progress: @escaping DownloadProgressHandler) async throws -> AttestedDownload?
+}
+extension SFTPRemoteFileService: ArrivingMediaDownloading {}
 
 /// Counts the clearings of each cache folder in this process. Holding the lock while a file is
 /// moved into the cache, or while the folder is emptied, puts every transfer wholly before a
@@ -137,10 +255,14 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         let task: Task<Void, Never>
         var waiters: [UUID: CheckedContinuation<URL, Error>]
         var observers: [UUID: DownloadProgressHandler]
+        /// Readers that can begin before the end, and what they are given once it has been opened.
+        var arrivals: [UUID: MediaArrivalHandler] = [:]
+        var media: ArrivingMedia?
     }
     private let service: any RemoteFileService
     /// The same transport, when it can say which host keys its bytes came through. See `storedFile`.
     private let attesting: (any HostKeyAttesting)?
+    private let arriving: (any ArrivingMediaDownloading)?
     private let directory: URL
     private let diskLimit: Int
     private let fileLimit: Int
@@ -158,6 +280,7 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         self.fileLimit = fileLimit; self.freshness = freshness
         // The app's connections reach the transport through a coalescing wrapper.
         attesting = (service as? any HostKeyAttesting) ?? ((service as? CoalescingFileService)?.base as? any HostKeyAttesting)
+        arriving = (service as? any ArrivingMediaDownloading) ?? ((service as? CoalescingFileService)?.base as? any ArrivingMediaDownloading)
     }
     /// Whether kept copies are bound to the host keys they came through. Only a transport with no
     /// trusted keys, as in Demo and tests, leaves them unbound.
@@ -169,6 +292,7 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         try await localFile(for: reference, in: document, preview: nil, progress: progress)
     }
     private func localFile(for reference: String, in document: RemoteDocumentLocation, preview: RemoteEntry?,
+                           arriving arrival: MediaArrivalHandler? = nil,
                            progress: @escaping DownloadProgressHandler) async throws -> URL {
         try Task.checkCancellation()
         let path = try RemoteResourcePath.resolve(reference, relativeTo: document)
@@ -200,16 +324,20 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
                 if flights[flightKey] != nil {
                     flights[flightKey]!.waiters[waiter] = continuation
                     flights[flightKey]!.observers[waiter] = progress
+                    flights[flightKey]!.arrivals[waiter] = arrival
+                    if let arrival, let media = flights[flightKey]!.media { Task { await arrival(media) } }
                     return
                 }
                 let id = UUID()
                 let task = Task {
                     let result: Result<URL, Error>
-                    do { result = .success(try await self.fetch(key: key, binding: binding, flightKey: flightKey, generation: generation, id: id, path: path, document: document)) }
+                    do { result = .success(try await self.fetch(key: key, binding: binding, flightKey: flightKey, generation: generation, id: id, path: path, document: document,
+                                                                              arriving: arrival != nil)) }
                     catch { result = .failure(error) }
                     self.finish(key: flightKey, id: id, result: result)
                 }
-                flights[flightKey] = Flight(id: id, task: task, waiters: [waiter: continuation], observers: [waiter: progress])
+                flights[flightKey] = Flight(id: id, task: task, waiters: [waiter: continuation], observers: [waiter: progress],
+                                            arrivals: arrival.map { [waiter: $0] } ?? [:])
             }
         } onCancel: { Task { await self.cancel(key: flightKey, waiter: waiter) } }
     }
@@ -230,8 +358,12 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
     /// connectivity failures permit a fresh-cache fallback; trust, identity, authentication,
     /// permissions and unknown failures propagate. A prior security failure disables fallback
     /// until the caller observes a successful live check.
+    ///
+    /// With `arriving`, a file that has to be downloaded is offered for playing as soon as it is open. The call
+    /// still returns only once the whole file is here, or throws whatever ended it.
     public func localFileForPreview(for reference: String, in document: RemoteDocumentLocation,
                                     allowCachedFallback: Bool = true,
+                                    arriving: MediaArrivalHandler? = nil,
                                     progress: @escaping DownloadProgressHandler = { _ in }) async throws -> RemoteResourcePreview {
         try Task.checkCancellation()
         let path = try RemoteResourcePath.resolve(reference, relativeTo: document)
@@ -259,7 +391,7 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         if !RemoteResourcePath.contains(current.path, in: document.resourceRoot) {
             _ = invalidateResources([reference], in: document)
         }
-        let file = try await localFile(for: reference, in: document, preview: current, progress: progress)
+        let file = try await localFile(for: reference, in: document, preview: current, arriving: arriving, progress: progress)
         return RemoteResourcePreview(file: file, connectionFailure: nil)
     }
 
@@ -374,6 +506,7 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
     private func cancel(key: String, waiter: UUID) {
         guard let continuation = flights[key]?.waiters.removeValue(forKey: waiter) else { return }
         flights[key]?.observers.removeValue(forKey: waiter)
+        flights[key]?.arrivals.removeValue(forKey: waiter)
         continuation.resume(throwing: CancellationError())
         if flights[key]?.waiters.isEmpty == true {
             flights.removeValue(forKey: key)?.task.cancel()
@@ -404,8 +537,13 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
             await observer(progress)
         }
     }
+    private func opened(_ media: ArrivingMedia, key: String, id: UUID) async {
+        guard flights[key]?.id == id else { return }
+        flights[key]?.media = media
+        for (waiter, arrival) in flights[key]?.arrivals ?? [:] where flights[key]?.arrivals[waiter] != nil { await arrival(media) }
+    }
     private func fetch(key: String, binding: String?, flightKey: String, generation: UUID?, id: UUID, path: String,
-                       document: RemoteDocumentLocation) async throws -> URL {
+                       document: RemoteDocumentLocation, arriving inPlayingOrder: Bool) async throws -> URL {
         let fm = FileManager.default
         let clearing = Self.clearings.count(for: directory)
         try prepareCacheDirectory()
@@ -456,7 +594,13 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
         let arrivedThrough: String?
         let progress: DownloadProgressHandler = { update in await self.report(update, key: flightKey, id: id) }
         do {
-            if let attesting {
+            if inPlayingOrder, let arriving, let attested = try await arriving.downloadArrivingMedia(
+                profile: document.profile, path: path, allowedRoot: document.canonicalRoot ?? document.resourceRoot,
+                canonicalPaths: document.canonicalRoot != nil, destination: temp, limit: fileLimit,
+                opened: { media in await self.opened(media, key: flightKey, id: id) }, progress: progress) {
+                downloaded = attested.entry
+                arrivedThrough = attested.hostKeys.map(Self.binding(for:))
+            } else if let attesting {
                 let attested: AttestedDownload
                 if let root = document.canonicalRoot {
                     attested = try await attesting.attestedDownloadSnapshotFile(profile: document.profile, path: path, canonicalRoot: root,

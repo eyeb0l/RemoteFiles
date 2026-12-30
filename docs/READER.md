@@ -18,7 +18,7 @@ With VoiceOver, opening a file moves focus to the reader's title heading, on bot
 | SVG | A restricted static rendering or source. See [SVG previews](#svg-previews). |
 | Images | JPEG, PNG, HEIC/HEIF, GIF, TIFF, WebP and BMP. Tap to open a full-screen viewer with pinch and double-tap zoom, or to share; animated images show their first frame. |
 | PDF | Native scrolling and zooming, with an interactive current-page indicator (tap to jump to a page), in-document Find, Outline navigation when present, and in-memory password unlock for encrypted PDFs. A tapped link opens only an HTTP or HTTPS address (plain `http` asks for confirmation); links to other apps or schemes do nothing. |
-| Audio and video | Playback and seeking after download. Compatibility depends on the device and codec; see [audio and video](AUDIO_VIDEO.md) for the full format list. |
+| Audio and video | Playback and seeking, for most videos while they are still downloading and for other files after that. Compatibility depends on the device and codec; see [audio and video](AUDIO_VIDEO.md) for the full format list. |
 | Certificates | A summary of `.pem`, `.crt`, `.cer`, `.der`, `.p7b`, `.p7c` and `.csr` files up to 2 MiB, with no source view. `.p12` and `.pfx` files are not opened. See [certificate previews](CERTIFICATE_PREVIEWS.md). |
 | A private key in any text file | Hidden by its content. A file that is only a key shows no text, and a key in a longer document becomes `•` with a notice. See [private keys in text files](PRIVATE_KEYS_IN_TEXT.md). |
 

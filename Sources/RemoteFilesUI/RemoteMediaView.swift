@@ -30,13 +30,18 @@ struct RemoteMediaView: View {
     @State private var fullScreenPlayback = false
     @State private var lastLoadedSession = -1
     @State private var requestID = UUID()
+    @State private var loads = OutlivingLoad()
+    /// Off once this file has changed under a player, so that a retry waits for the whole of the new one.
+    @State private var playsWhileArriving = true
     @Environment(\.scenePhase) private var scenePhase
     @AccessibilityFocusState(for: .voiceOver) private var imageFocused: Bool
     @Namespace private var photoTransition
 
     private var location: RemoteDocumentLocation { .init(profile: profile, path: entry.path, canonicalRoot: entry.canonicalRoot) }
     private var hasContent: Bool { image != nil || pdf.document != nil || playback.player != nil }
-    private var previewFailure: String? { failure ?? playback.failure }
+    private var previewFailure: String? {
+        !loading && playback.ranOut ? PlaybackError.cutShort.localizedDescription : failure ?? playback.failure
+    }
     private var symbol: String {
         switch kind {
         case .pdf: return "doc.richtext"
@@ -54,6 +59,8 @@ struct RemoteMediaView: View {
         default: return "Loading image…"
         }
     }
+    private var startsEarly: Bool { kind == .video && playsWhileArriving && RemotePlaybackController.playsWhileArriving(entry.name) }
+    private var loadID: String { "\(model.isForeground)-\(model.sessionRevision)-\(refreshID)-\(retryID)" }
     private var reference: String {
         var components = URLComponents()
         components.path = entry.name
@@ -95,7 +102,7 @@ struct RemoteMediaView: View {
                             .accessibilityHidden(true)
                         VStack(spacing: 4) {
                             Text(loadingMessage).font(.headline)
-                            if kind == .video || kind == .audio, !downloadProgress.isComplete {
+                            if kind == .audio || kind == .video && !startsEarly, !downloadProgress.isComplete {
                                 Text("You can play this file once the download finishes.")
                                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                             }
@@ -117,11 +124,14 @@ struct RemoteMediaView: View {
         }
         .confirmingExternalLink($linkToConfirm)
         .animation(RemoteFilesStyle.contentFade, value: hasContent)
-        .contentStatus(progress: hasContent && loading ? "Updating…" : nil,
+        .contentStatus(progress: hasContent && loading ? (playback.isArriving ? "Downloading the rest…" : "Updating…") : nil,
                        failure: hasContent ? previewFailure.map { "Previously loaded copy · \($0)" } : nil,
                        retry: { retryID += 1 })
-        .task(id: "\(model.isForeground)-\(model.sessionRevision)-\(refreshID)-\(retryID)") { await load() }
-        .onDisappear { if !fullScreenPlayback { requestID = UUID(); playback.stop() } }
+        .task(id: loadID) {
+            // A video being watched full screen as it downloads still needs the rest.
+            await loads.follow(loadID, keeping: { fullScreenPlayback && playback.isArriving }, load: { await load() })
+        }
+        .onDisappear { if !fullScreenPlayback { requestID = UUID(); playback.stop(); loads.cancel() } }
         // Inactive is Control Centre or a system prompt, with the connection still open: playback waits
         // where it is. Only the background ends it, when the model leaves the foreground below.
         .onChange(of: scenePhase) { _, phase in
@@ -164,39 +174,60 @@ struct RemoteMediaView: View {
     private func suspendPlayback() {
         // The load task and foreground observer can arrive in either order.
         linkToConfirm = nil
+        stopKeepingPlace()
+        // In full screen nothing else ends it.
+        loads.cancel()
+    }
+    private func stopKeepingPlace() {
         if playback.player != nil { resumePlaybackTime = playback.resumeTime }
         playback.stop()
     }
 
     private func load() async {
         guard !model.isDisconnecting else { resumePlaybackTime = nil; loading = false; return }
-        if refreshID != lastRefreshID || retryID != lastRetryID { resumePlaybackTime = nil }
+        let asked = refreshID != lastRefreshID || retryID != lastRetryID
+        // The download behind this video belonged to an earlier load, which has ended. A video being replaced stays
+        // on screen, as far as it had arrived, and any other goes on from its place with a download of its own.
+        if playback.isArriving { if asked, model.isForeground { playback.cutShort() } else { stopKeepingPlace() } }
+        // Nothing takes the place of a video on screen until the whole of it is here and checked.
+        let replacing = playback.player != nil
+        // Retrying a video that stopped part-way goes on from there; over one still shown it starts again.
+        if refreshID != lastRefreshID || asked && replacing { resumePlaybackTime = nil }
         model.noteForegroundConnection(profile.id)
+        // Full screen ends a refresh. With no failure to show, one that would complete this video has still to be made.
         if model.isForeground, playback.player != nil, lastLoadedSession == model.sessionRevision,
-           refreshID == lastRefreshID, retryID == lastRetryID { loading = false; return }
+           !asked, !playback.isCutShort || failure != nil { loading = false; return }
         let token = UUID(); requestID = token
         let revision = model.sessionRevision
         let generation = model.listingGeneration(profile.id)
         guard model.isForeground else {
-            image = nil; pdf.clear(); suspendPlayback(); loading = false
+            image = nil; pdf.clear(); linkToConfirm = nil; stopKeepingPlace(); loading = false
             failure = "Connection paused while the app is in the background."
             return
         }
-        if refreshID != lastRefreshID || retryID != lastRetryID {
+        if asked {
+            // Before anything is waited for: another request in that time is a new one.
+            lastRefreshID = refreshID
+            lastRetryID = retryID
             // PDFKit may read pages lazily from the cached file. Release it before replacing that file.
             pdf.clear(); linkToConfirm = nil
             playback.pause()
             await model.resources.invalidate(reference, in: location)
-            lastRefreshID = refreshID
-            lastRetryID = retryID
         }
         downloadProgress = DownloadProgress(totalBytes: entry.size)
         loading = true; failure = nil
-        defer { if requestID == token { loading = false } }
+        let early = EarlyPlayback()
+        defer { early.task?.cancel(); if requestID == token { loading = false } }
+        var arriving: (@MainActor @Sendable (ArrivingMedia) -> Void)?
+        if startsEarly, !replacing {
+            arriving = { media in
+                early.task = Task { early.isShown = await show(media, token: token, revision: revision, generation: generation) }
+            }
+        }
         do {
-            let resource = try await model.loadMediaResource(for: reference, in: location, progress: { update in
+            let resource = try await model.loadMediaResource(for: reference, in: location, arriving: arriving, progress: { update in
                 await MainActor.run {
-                    guard requestID == token, !model.isDisconnecting, model.isForeground,
+                    guard playback.player == nil || !playback.isArriving, requestID == token, !model.isDisconnecting, model.isForeground,
                           model.sessionRevision == revision, model.listingGeneration(profile.id) == generation else { return }
                     downloadProgress = update
                 }
@@ -211,6 +242,13 @@ struct RemoteMediaView: View {
                 guard requestID == token, !model.isDisconnecting, model.isForeground, model.sessionRevision == revision, model.listingGeneration(profile.id) == generation else { return }
                 image = decoded
             } else if kind == .video || kind == .audio {
+                if let preparing = early.task {
+                    await withTaskCancellationHandler { await preparing.value } onCancel: { preparing.cancel() }
+                    try Task.checkCancellation()
+                }
+                // Playing already, from the bytes that have now all arrived. What the player couldn't open early,
+                // or gave up on, is judged from the whole file, as any other is.
+                if early.isShown, playback.player != nil { return }
                 try await playback.prepare(file, filename: entry.name)
                 try Task.checkCancellation()
                 guard requestID == token, !model.isDisconnecting, model.isForeground, model.sessionRevision == revision, model.listingGeneration(profile.id) == generation else {
@@ -237,14 +275,70 @@ struct RemoteMediaView: View {
             }
             lastLoadedSession = revision
             await model.recordRecent(profile: profile, entry: entry)
-        } catch is CancellationError { }
-        catch {
+        } catch is CancellationError {
+            // Whatever ended the download, no more of this video is coming. A load that was itself cancelled leaves
+            // the video to what cancelled it, which may not have begun yet.
+            if !Task.isCancelled, requestID == token, playback.isArriving { stopKeepingPlace() }
+        } catch {
+            if !Task.isCancelled, requestID == token, playback.isArriving { stopKeepingPlace() }
             guard !Task.isCancelled, requestID == token, !model.isDisconnecting, model.isForeground, model.sessionRevision == revision else { return }
+            if case RemoteResourceError.changed = error { playsWhileArriving = false; resumePlaybackTime = nil }
             failure = error.localizedDescription
             if model.isSecurityError(error) {
                 image = nil; pdf.clear(); linkToConfirm = nil; resumePlaybackTime = nil; playback.stop()
             }
         }
+    }
+}
+
+/// Runs a view's load so that it can outlive the view's own task. Full screen takes the view under it out of its
+/// window, which cancels that task as leaving the view does.
+@MainActor final class OutlivingLoad {
+    private var id: String?
+    private var task: Task<Void, Never>?
+
+    /// Waits for the load named `id`, starting it unless it is already under way. If the caller is cancelled the
+    /// load goes on while `keeping` says so, and the view takes it up again when it comes back.
+    func follow(_ id: String, keeping: @escaping @MainActor () -> Bool, load: @escaping @MainActor () async -> Void) async {
+        let current: Task<Void, Never>
+        if self.id == id, let task, !task.isCancelled { current = task }
+        else {
+            task?.cancel()
+            current = Task {
+                await load()
+                if !Task.isCancelled { self.task = nil }
+            }
+            self.id = id; task = current
+        }
+        await withTaskCancellationHandler { await current.value } onCancel: {
+            Task { @MainActor in if !keeping() { current.cancel() } }
+        }
+    }
+    func cancel() { task?.cancel(); task = nil }
+}
+
+extension RemoteMediaView {
+    /// What one load has done with a video before the whole of it arrived.
+    @MainActor private final class EarlyPlayback {
+        var task: Task<Void, Never>?
+        var isShown = false
+    }
+
+    /// Shows a video whose download has just begun. False leaves it to the finished file.
+    private func show(_ media: ArrivingMedia, token: UUID, revision: Int, generation: Int) async -> Bool {
+        func isCurrent() -> Bool {
+            !Task.isCancelled && requestID == token && !model.isDisconnecting && model.isForeground
+                && model.sessionRevision == revision && model.listingGeneration(profile.id) == generation
+        }
+        guard isCurrent(), (try? await playback.prepare(media, filename: entry.name)) != nil else { return false }
+        guard isCurrent() else { playback.stop(); return false }
+        if let resume = resumePlaybackTime {
+            resumePlaybackTime = nil
+            playback.seekWhenReady(to: resume)
+        }
+        lastLoadedSession = revision
+        await model.recordRecent(profile: profile, entry: entry)
+        return true
     }
 }
 
@@ -263,11 +357,26 @@ struct VideoStage: View {
         layout {
             NativePlaybackView(player: player).id(isFullScreen)
                 .aspectRatio(playback.videoAspectRatio ?? 16 / 9, contentMode: .fit)
+                .overlay { if playback.isBuffering { BufferingIndicator() } }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             PlaybackControls(playback: playback, openFullScreen: openFullScreen)
                 .id(ObjectIdentifier(player))
                 .frame(maxWidth: beside ? 320 : .infinity)
         }
+    }
+}
+
+/// Shown over a video that is waiting for more of its file, once the wait is long enough to notice.
+private struct BufferingIndicator: View {
+    @State private var isShown = false
+    var body: some View {
+        ZStack {
+            if isShown {
+                ProgressView().controlSize(.large).padding(16).glassEffect(.regular, in: .circle)
+                    .accessibilityLabel("Buffering")
+            }
+        }
+        .task { if (try? await Task.sleep(for: .milliseconds(300))) != nil { isShown = true } }
     }
 }
 
