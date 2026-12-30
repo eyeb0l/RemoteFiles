@@ -172,7 +172,11 @@ async def pump(reader, writer, faults, replies, number):
                     await asyncio.sleep(wait)
                 await faults.flowing.wait()
                 if number <= faults.forgotten and (data or replies):
-                    continue  # Nor is the phone told that the server ended or reset the connection.
+                    if data:
+                        continue
+                    # Nor is the phone told that the server ended or reset the connection: `handle` closes both
+                    # sides once the phone has ended too.
+                    return
                 if not data:
                     if writer.can_write_eof():
                         writer.write_eof()
