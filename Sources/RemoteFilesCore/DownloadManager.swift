@@ -51,8 +51,8 @@ public enum DownloadManagerError: LocalizedError {
     }
 }
 
-/// A bounded, persistent queue of original bytes. Only one worker runs at a time;
-/// cancellation keeps that slot occupied until the transport actually drains.
+/// A bounded, persistent queue of original bytes. One lane runs at a time: a single file, or several small ones side
+/// by side on one connection. Cancellation keeps a file's place occupied until the transport actually drains.
 @MainActor @Observable
 public final class DownloadManager {
     private static var sharedManagers: [String: DownloadManager] = [:]
@@ -73,7 +73,18 @@ public final class DownloadManager {
     public private(set) var items: [ManagedDownload] = []
     public private(set) var hasPendingDownloads = false
     public private(set) var persistenceError: String?
+    /// The file the lane under way began with, until the whole lane has drained. Background time follows this, so
+    /// it lasts until the last of several files side by side has finished. For one file's row, see `isActive`.
     public private(set) var activeID: UUID?
+    /// Every file being transferred, or still draining after it was stopped.
+    public private(set) var activeIDs: Set<UUID> = []
+    public func isActive(_ id: UUID) -> Bool { activeIDs.contains(id) }
+    /// Small files downloaded side by side, on a transport that can (`OverlappedRemoteFileDownloading`): how many, and
+    /// the most their listed sizes may come to together, so also the largest that counts as small. With more between
+    /// them, folders opened on the same slow link meanwhile wait noticeably longer; see docs/PERFORMANCE.md. Tests and
+    /// measurements change them.
+    static var filesAtOnce = 16
+    static var bytesAtOnce = 192 * 1024
     public var didChange: (() -> Void)?
     /// App windows coordinate locking across the library when a shared queue stops.
     @ObservationIgnored package var hasForegroundWindow: () -> Bool = { false }
@@ -81,7 +92,42 @@ public final class DownloadManager {
     private let directory: URL
     private let fileLimit: Int
     private let totalLimit: Int
-    private var worker: Task<Void, Never>?
+    /// One connection's turn: a file alone, or small files side by side. It takes more only while every file it has
+    /// had completed, and otherwise drains and closes its session, so a failure is never carried to the next file.
+    private final class Lane {
+        let leader: ManagedDownload
+        let service: any RemoteFileService
+        let batch: SnapshotTransferBatch?
+        let overlapped: Bool
+        var members: [UUID] = []
+        /// Each file until its run has returned, and what it may still write to storage, until it has stopped writing.
+        var runs: [UUID: Task<Void, Never>] = [:]
+        var reserved: [UUID: Int] = [:]
+        var takesMore = true
+        /// Whether a file was opened, so the connection was up; and whether one of them has ended for good without
+        /// completing. `lost` has those that went back to the queue as the connection dropped, and why (`settleLoss`).
+        var opened = false, endedOne = false
+        var lost: [UUID: Error] = [:]
+        init(leader: ManagedDownload, service: any RemoteFileService, batch: SnapshotTransferBatch?, overlapped: Bool) {
+            self.leader = leader; self.service = service; self.batch = batch; self.overlapped = overlapped
+        }
+        func serves(_ item: ManagedDownload, by other: (any RemoteFileService)?) -> Bool {
+            item.profile == leader.profile && OfflinePin.routeKey(item.profile) == OfflinePin.routeKey(leader.profile)
+                && other.map { $0 as AnyObject === service as AnyObject } == true
+        }
+    }
+    private var lane: Lane? {
+        didSet { if let oldValue, oldValue !== lane { lastGroup = (oldValue.leader.id, Set(oldValue.members)) } }
+    }
+    private var lastGroup: (leader: UUID, members: Set<UUID>)?
+    /// The files that ran in the lane `id` began, in the list's order: those under way now, and those before them.
+    /// Known until the lane after it ends.
+    public func group(startedBy id: UUID) -> [ManagedDownload] {
+        let members = lane?.leader.id == id ? Set(lane?.members ?? []) : lastGroup?.leader == id ? lastGroup?.members ?? [] : [id]
+        return items.filter { members.contains($0.id) }
+    }
+    /// Files that outgrew the share they had beside others: they run alone, with all the storage there is.
+    private var outgrown: Set<UUID> = []
     private struct JobContext {
         let service: any RemoteFileService
         let onFailure: ((Error, ConnectionProfile) -> Void)?
@@ -104,7 +150,7 @@ public final class DownloadManager {
     var protectCompletedFile: (URL) throws -> Void = { url in
         try FileManager.default.protect(url)
     }
-    private var removeActiveWhenFinished = false
+    private var removeWhenFinished: Set<UUID> = []
     private var stopped = false
 
     public init(service: (any RemoteFileService)? = nil, directory: URL,
@@ -175,7 +221,8 @@ public final class DownloadManager {
                            filename: filename, expectedBytes: entry.size,
                            state: .queued, receivedBytes: 0, message: nil))
         contexts[id] = .init(service: transport, onFailure: onFailure)
-        stopped = false; publish(); startNext()
+        stopped = false
+        if !startNext() { publish() }
         return id
     }
 
@@ -183,7 +230,7 @@ public final class DownloadManager {
     /// kept bytes would otherwise be thrown away.
     public func retry(_ id: UUID, profile: ConnectionProfile, service: (any RemoteFileService)? = nil,
                       onFailure: ((Error, ConnectionProfile) -> Void)? = nil) throws {
-        guard let index = index(id), activeID != id, !items[index].retainsDownloadedBytes, !items[index].isPending else { return }
+        guard let index = index(id), !isActive(id), !items[index].retainsDownloadedBytes, !items[index].isPending else { return }
         guard items[index].profile == profile else { throw DownloadManagerError.unavailable }
         guard let transport = service ?? self.service else { throw DownloadManagerError.unavailable }
         // Kept bytes stay for the transport to verify against the server before continuing.
@@ -195,33 +242,39 @@ public final class DownloadManager {
         }
         cleanupBlockedIDs.remove(id)
         contexts[id] = .init(service: transport, onFailure: onFailure)
+        // The connection it was on may still be draining behind it. What that lost is no longer this file's.
+        lane?.lost.removeValue(forKey: id)
         items[index].state = .queued; items[index].message = nil
-        stopped = false; publish(); startNext()
+        stopped = false
+        if !startNext() { publish() }
     }
 
     public func pause(_ id: UUID) {
         guard let index = index(id), items[index].isPending else { return }
         items[index].state = .paused; items[index].message = nil
-        if activeID == id { worker?.cancel() } else { contexts.removeValue(forKey: id) }
+        if isTransferring(id) { stop([id]) } else { contexts.removeValue(forKey: id) }
         publish(); startNext()
     }
 
     public func cancel(_ id: UUID) {
-        guard let index = index(id), items[index].state == .queued || items[index].state == .downloading else { return }
+        if markCancelled(id) { publish() }
+    }
+    private func markCancelled(_ id: UUID) -> Bool {
+        guard let index = index(id), items[index].state == .queued || items[index].state == .downloading else { return false }
         items[index].state = .cancelled; items[index].message = nil
-        if activeID == id { worker?.cancel() } else {
+        if isTransferring(id) { stop([id]) } else {
             contexts.removeValue(forKey: id)
             // Cancelling a retry gives up its kept bytes, as cancelling a transfer does.
             if items[index].partialVersion != nil {
                 do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(id) }
             }
         }
-        publish()
+        return true
     }
 
     public func remove(_ id: UUID) throws {
-        if activeID == id {
-            if let index = index(id), items[index].state == .paused { removeActiveWhenFinished = true }
+        if isActive(id) {
+            if let index = index(id), items[index].state == .paused { removeWhenFinished.insert(id) }
             cancel(id); return
         }
         try removeRecord(id)
@@ -232,24 +285,24 @@ public final class DownloadManager {
         defer { publish(); startNext() }
         var firstError: Error?
         for item in items where item.state == .completed || item.state == .cancelled {
-            if item.id == activeID { removeActiveWhenFinished = true; continue }
+            if isActive(item.id) { removeWhenFinished.insert(item.id); continue }
             do { try removeRecord(item.id) } catch { firstError = firstError ?? error }
         }
         if let firstError { throw firstError }
     }
 
     public func removeAll() throws {
-        if let activeID {
-            removeActiveWhenFinished = true
-            cancel(activeID)
+        for id in activeIDs {
+            removeWhenFinished.insert(id)
+            _ = markCancelled(id)
         }
         // Retire queued jobs together so removing one cannot start the next.
         defer { publish(); startNext() }
         var firstError: Error?
-        for item in items where item.id != activeID {
+        for item in items where !isActive(item.id) {
             do { try removeRecord(item.id) }
             catch {
-                cancel(item.id)
+                _ = markCancelled(item.id)
                 if !item.retainsDownloadedBytes && !item.keepsPartialBytes { cleanupBlockedIDs.insert(item.id) }
                 firstError = firstError ?? error
             }
@@ -259,7 +312,7 @@ public final class DownloadManager {
 
     private func removeRecord(_ id: UUID) throws {
         try removeDirectory(jobDirectory(id))
-        cleanupBlockedIDs.remove(id); contexts.removeValue(forKey: id)
+        cleanupBlockedIDs.remove(id); contexts.removeValue(forKey: id); outgrown.remove(id)
         items.removeAll { $0.id == id }
     }
 
@@ -279,12 +332,22 @@ public final class DownloadManager {
         sceneStates.removeValue(forKey: id)
     }
 
+    /// Whether `id` is still being written, rather than waiting for its connection to close behind it.
+    private func isTransferring(_ id: UUID) -> Bool { lane?.reserved[id] != nil }
+    /// Tells these files' transfers to stop. The lane takes no more, and each keeps its place until it has drained.
+    private func stop(_ ids: Set<UUID>) {
+        guard let lane else { return }
+        for id in ids { lane.runs[id]?.cancel() }
+        // One of them stands for the lane's failure, should the connection turn out to have gone.
+        lane.takesMore = false; lane.endedOne = true
+    }
+
     /// Marks every pending download interrupted and waits for the worker to drain. No automatic reconnect.
     public func interrupt(reason: String) async { await interruptNow(reason: reason).value }
 
     /// The part of an interruption that can't wait, done before this returns: every queued or active
-    /// download is marked interrupted, the one under way is told to stop, and the list is saved. What is
-    /// left, closing the connection and letting the worker drain, is the task returned. iOS suspends an app
+    /// download is marked interrupted, those under way are told to stop, and the list is saved. What is
+    /// left, closing the connection and letting them drain, is the task returned. iOS suspends an app
     /// as soon as it gives back its background time, so a caller about to do that must have the list right
     /// first.
     @discardableResult public func interruptNow(reason: String) -> Task<Void, Never> {
@@ -292,26 +355,27 @@ public final class DownloadManager {
         for index in items.indices where items[index].state == .queued || items[index].state == .downloading {
             items[index].state = .interrupted; items[index].message = reason
         }
-        let activeWorker = worker
-        activeWorker?.cancel(); publish()
-        let activeService = activeID.flatMap { contexts[$0]?.service }
+        let active = lane
+        stop(activeIDs); publish()
+        let runs = active.map { Array($0.runs.values) } ?? []
         // Retire only the contexts present at interruption, before yielding. New work
         // admitted by another foreground window while the old worker drains owns new contexts.
         contexts.removeAll()
         return Task {
-            if activeWorker != nil {
-                if hasForegroundWindow(), let closer = activeService as? any RemoteFileSessionClosing {
+            if let active {
+                if hasForegroundWindow(), let closer = active.service as? any RemoteFileSessionClosing {
                     await closer.closeSessionPreservingUnlockedIdentities()
-                } else { await activeService?.disconnect() }
+                } else { await active.service.disconnect() }
             }
-            await activeWorker?.value
+            for run in runs { await run.value }
         }
     }
 
     /// Interrupts only the queued and active downloads `matching` selects, as when the connection they use
     /// was edited, removed or had its host key forgotten. Others keep their place, and the queue isn't
-    /// stopped: the active transfer is cancelled, and its connection closed, only if it is one of them, and
-    /// the next queued download starts once it drains.
+    /// stopped: active transfers are cancelled, and their connection closed, only if they are among them, and
+    /// the next queued download starts once they drain. `matching` judges connections, so it selects all of the
+    /// files side by side on one or none.
     public func interrupt(reason: String, where matching: (ManagedDownload) -> Bool) async {
         var selected = Set<UUID>()
         for index in items.indices where (items[index].state == .queued || items[index].state == .downloading) && matching(items[index]) {
@@ -319,20 +383,21 @@ public final class DownloadManager {
             selected.insert(items[index].id)
         }
         guard !selected.isEmpty else { return }
-        let activeWorker = activeID.map(selected.contains) == true ? worker : nil
-        let activeService = activeWorker == nil ? nil : activeID.flatMap { contexts[$0]?.service }
+        let stopping = activeIDs.intersection(selected), active = stopping.isEmpty ? nil : lane
+        let runs = stopping.compactMap { active?.runs[$0] }
         // As in `interrupt(reason:)`, retire only these contexts, before yielding.
         for id in selected { contexts.removeValue(forKey: id) }
-        activeWorker?.cancel(); publish()
+        if !stopping.isEmpty { stop(stopping) }
+        publish()
         // Its connection is closed so the transfer drains, but keys stay unlocked: the queued downloads left,
         // and browsing in the window that started it, still use them. Only an explicit Disconnect locks them.
-        if activeWorker != nil {
-            if let closer = activeService as? any HostSessionClosing, let connection = items.first(where: { $0.id == activeID })?.profile.id {
-                await closer.closeSession(of: connection)
-            } else if let closer = activeService as? any RemoteFileSessionClosing { await closer.closeSessionPreservingUnlockedIdentities() }
-            else { await activeService?.disconnect() }
+        if let active {
+            if let closer = active.service as? any HostSessionClosing {
+                await closer.closeSession(of: active.leader.profile.id)
+            } else if let closer = active.service as? any RemoteFileSessionClosing { await closer.closeSessionPreservingUnlockedIdentities() }
+            else { await active.service.disconnect() }
         }
-        await activeWorker?.value
+        for run in runs { await run.value }
     }
 
     private func index(_ id: UUID) -> Int? { items.firstIndex { $0.id == id } }
@@ -357,10 +422,50 @@ public final class DownloadManager {
         items[index].partialVersion = nil; items[index].receivedBytes = 0
         try removeDirectory(jobDirectory(items[index].id))
     }
-    /// A batch is handed directly to the next worker only after matching its transport, profile and route.
-    private func startNext(continuing nextID: UUID? = nil, batch previousBatch: SnapshotTransferBatch? = nil) {
-        guard worker == nil || nextID != nil, isForeground, !stopped, cleanupBlockedIDs.isEmpty,
-              let item = items.first(where: { $0.state == .queued }), nextID == nil || nextID == item.id, let index = index(item.id) else { return }
+    /// What a small file may be given beside others, or nil if it runs alone: a large file, one of unknown size, one
+    /// continuing from kept bytes, one that outgrew its share, or any on a transport that takes one at a time.
+    private func share(of item: ManagedDownload) -> Int? {
+        guard let size = item.expectedBytes, size <= UInt64(Self.bytesAtOnce), item.partialVersion == nil,
+              !outgrown.contains(item.id), contexts[item.id]?.service is any OverlappedRemoteFileDownloading else { return nil }
+        return OfflineFolderDownload.overlapLimit(size: size, fileLimit: fileLimit)
+    }
+    /// Whether `item` may start beside the active files. By their listed sizes, together they ask for no more than one
+    /// file of the largest size here does alone, so that folders opened on the same link meanwhile don't wait behind
+    /// more. (One that has grown since can ask for the rest of its share, under 128 KiB.) And the most they may all
+    /// still write must fit in the storage budget and on the device. A file that doesn't fit waits, and runs alone if
+    /// need be, where kept bytes can give way to it.
+    private func fits(_ item: ManagedDownload, share: Int, in lane: Lane?) -> Bool {
+        let active = lane.map { lane in items.filter { lane.reserved[$0.id] != nil } } ?? []
+        let asked = active.reduce(item.expectedBytes ?? 0) { $0 + ($1.expectedBytes ?? 0) }
+        guard active.count < Self.filesAtOnce, asked <= UInt64(Self.bytesAtOnce) else { return false }
+        let reserved = lane?.reserved.values.reduce(0, +) ?? 0
+        let stored = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes } + partialBytes(excluding: nil)
+        guard stored + UInt64(reserved + share) <= UInt64(totalLimit) else { return false }
+        return availableDeviceBytes(directory).map { Int(clamping: $0) - Self.reservedDeviceBytes >= reserved + share } ?? true
+    }
+    /// Starts whatever may start now, in the queue's order, and saves the list once. Returns false if nothing changed.
+    /// A lane's batch is handed directly to the next only after matching its transport, profile and route.
+    @discardableResult private func startNext(after drained: Lane? = nil) -> Bool {
+        var began = false
+        while isForeground, !stopped, cleanupBlockedIDs.isEmpty, let item = items.first(where: { $0.state == .queued }) {
+            if let lane, lane !== drained {
+                guard lane.overlapped, lane.takesMore, lane.serves(item, by: contexts[item.id]?.service),
+                      let share = share(of: item), fits(item, share: share, in: lane) else { break }
+                begin(item, limit: share, deviceCapped: false, in: lane)
+            } else if let share = share(of: item), fits(item, share: share, in: nil), let service = contexts[item.id]?.service {
+                let next = Lane(leader: item, service: service, batch: drained?.batch ?? SnapshotTransferBatch(), overlapped: true)
+                lane = next; activeID = item.id
+                begin(item, limit: share, deviceCapped: false, in: next)
+            } else {
+                return startAlone(item, after: drained) || began
+            }
+            began = true
+        }
+        if began { publish() }
+        return began
+    }
+    private func startAlone(_ item: ManagedDownload, after drained: Lane?) -> Bool {
+        guard let index = index(item.id) else { return false }
         let retained = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes }
         func available() -> Int {
             let used = retained + partialBytes(excluding: item.id)
@@ -370,154 +475,230 @@ public final class DownloadManager {
         let needed = item.expectedBytes ?? UInt64(fileLimit)
         for other in items.indices where items[other].id != item.id && holdsPartialBytes(items[other]) {
             guard UInt64(min(fileLimit, available())) < needed else { break }
-            do { try discardPartialBytes(at: other) } catch { cleanupBlockedIDs.insert(items[other].id); publish(); return }
+            do { try discardPartialBytes(at: other) } catch { cleanupBlockedIDs.insert(items[other].id); publish(); return true }
         }
         let storageLimit = min(fileLimit, available())
         // Bytes this job already keeps on disk are reused or truncated, never added to.
         let kept = Int(clamping: partialLength(item) ?? 0)
         let deviceLimit = availableDeviceBytes(directory).map { kept + max(0, Int(clamping: $0) - Self.reservedDeviceBytes) } ?? Int.max
         let limit = min(storageLimit, deviceLimit)
-        let deviceCapped = deviceLimit < storageLimit
         guard limit > 0, item.expectedBytes.map({ $0 <= UInt64(limit) }) ?? true else {
             let budgetExceeded = storageLimit <= 0 || item.expectedBytes.map({ $0 > UInt64(storageLimit) }) ?? false
             let error: DownloadManagerError = budgetExceeded ? .storageFull : .deviceStorageFull
             items[index].state = .failed; items[index].message = error.localizedDescription
             contexts.removeValue(forKey: item.id)
             publish()
-            if nextID == nil { startNext() }
-            return
+            if drained == nil { startNext() }
+            return true
         }
-        guard let context = contexts[item.id] else { return }
-        let service = context.service
+        guard let service = contexts[item.id]?.service else { return false }
         let managed = service as? any ManagedRemoteFileDownloading
         // A job without a resumable transport, or whose kept bytes vanished, starts from zero.
         if item.partialVersion != nil, managed == nil || partialLength(item) == nil {
-            do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id); publish(); return }
+            do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id); publish(); return true }
         }
-        let batch = managed.map { _ in previousBatch ?? SnapshotTransferBatch() }
-        let resumeVersion = items[index].partialVersion
-        activeID = item.id; items[index].state = .downloading
-        worker = Task { [weak self, service] in
-            guard let self else { return }
-            do {
-                try Task.checkCancellation()
-                try FileManager.default.createTransferDirectory(at: self.jobDirectory(item.id))
-                let target = self.fileURL(item)
-                let progress: DownloadProgressHandler = { [weak self] progress in
-                    await self?.updateProgress(progress, id: item.id)
-                }
-                let started: ManagedDownloadStartHandler = { [weak self] version, offset in
-                    await self?.recordStart(version: version, offset: offset, id: item.id)
-                }
-                let remote: RemoteEntry
-                if let managed {
-                    if let root = item.canonicalRoot {
-                        remote = try await managed.downloadManagedSnapshotFile(profile: item.profile, path: item.path,
-                            canonicalRoot: root, destination: target, limit: limit, batch: batch, resumeVersion: resumeVersion,
-                            started: started, progress: progress)
-                    } else {
-                        remote = try await managed.downloadManagedFile(profile: item.profile, path: item.path,
-                            allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, batch: batch,
-                            resumeVersion: resumeVersion, started: started, progress: progress)
-                    }
-                } else if let root = item.canonicalRoot {
-                    // A saved-index result stays within the index's exact canonical root,
-                    // wherever that index was built.
-                    remote = try await service.downloadSnapshotFile(profile: item.profile, path: item.path,
-                        canonicalRoot: root, destination: target, limit: limit, progress: progress)
-                } else {
-                    remote = try await service.downloadFile(profile: item.profile, path: item.path,
-                        allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, progress: progress)
-                }
-                guard remote.kind == .file else { throw OriginalFileExportError.notRegularFile }
-                let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
-                guard attributes[.type] as? FileAttributeType == .typeRegular,
-                      let size = attributes[.size] as? NSNumber, size.uint64Value <= UInt64(limit) else {
-                    throw OriginalFileExportError.tooLarge(limit)
-                }
-                if let index = self.index(item.id),
-                   self.items[index].state == .downloading || self.items[index].state == .paused {
-                    self.items[index].receivedBytes = size.uint64Value
-                    self.items[index].partialVersion = nil
-                    self.items[index].state = .pendingFinalization
-                    try self.finalizeDownload(item.id)
-                    // Closing the socket can outlive our background time.
-                    self.persist()
-                } else {
-                    try Task.checkCancellation()
-                }
-            } catch {
-                // Describe a moved or redirected selection in terms of the chosen file. The original
-                // error still reaches onFailure, which escalates connection security failures.
-                let shown: Error = switch error {
-                case RemoteDocumentLinkError.outsideConnection, RemoteResourceError.outsideDocument: OriginalFileExportError.outsideRoot
-                // An unknown-size file outgrew the device's free storage, not the per-file limit.
-                case RemoteFileError.tooLarge where deviceCapped, OriginalFileExportError.tooLarge where deviceCapped:
-                    DownloadManagerError.deviceStorageFull
-                default: error
-                }
-                if let index = self.index(item.id),
-                   self.items[index].state == .downloading || self.items[index].state == .pendingFinalization {
-                    self.items[index].state = error is CancellationError ? .cancelled : .failed
-                    self.items[index].message = error is CancellationError ? nil : shown.localizedDescription
-                    if !(error is CancellationError) { context.onFailure?(error, item.profile) }
-                }
-                // A pause keeps the partial for the transport to verify on Resume.
-                if let index = self.index(item.id), self.items[index].state != .paused,
-                   !Self.allowsResume(after: error) || self.items[index].state == .cancelled {
-                    self.items[index].partialVersion = nil
-                }
-            }
-            if let index = self.index(item.id), !self.items[index].retainsDownloadedBytes {
-                self.items[index].receivedBytes = self.partialLength(self.items[index]) ?? 0
-            }
-            if let current = self.items.first(where: { $0.id == item.id }), !current.retainsDownloadedBytes, !current.keepsPartialBytes {
-                if let index = self.index(item.id) { self.items[index].partialVersion = nil; self.items[index].receivedBytes = 0 }
-                do { try self.removeDirectory(self.jobDirectory(item.id)) }
-                catch {
-                    self.cleanupBlockedIDs.insert(item.id)
-                    if let index = self.index(item.id) {
-                        self.items[index].message = "Partial download could not be removed. Remove this item before continuing. " + error.localizedDescription
-                    }
-                }
-            }
-            // Hand the slot directly to the adjacent job. A refused storage check must
-            // still close this session before the queue advances to a different host.
-            if !Task.isCancelled, self.isForeground, !self.stopped, !self.removeActiveWhenFinished,
-               self.items.first(where: { $0.id == item.id })?.state == .completed,
-               let next = self.items.first(where: { $0.state == .queued }), next.profile == item.profile,
-               OfflinePin.routeKey(next.profile) == OfflinePin.routeKey(item.profile),
-               let nextService = self.contexts[next.id]?.service, nextService as AnyObject === service as AnyObject,
-               service is any RemoteFileSessionClosing {
-                self.startNext(continuing: next.id, batch: batch)
-                if self.activeID == next.id {
-                    self.contexts.removeValue(forKey: item.id)
-                    return
-                }
-            }
-            self.updateStatus()
-            if let batch { await managed?.endSnapshotBatch(batch) }
-            // Only the finished route is ours to close on a multi-host transport.
-            if self.isForeground, !self.stopped, let closer = service as? any HostSessionClosing {
-                await closer.closeSession(of: item.profile.id)
-            } else if (self.isForeground && !self.stopped) || self.hasForegroundWindow(), let closer = service as? any RemoteFileSessionClosing {
-                await closer.closeSessionPreservingUnlockedIdentities()
-            } else { await service.disconnect() }
-            self.contexts.removeValue(forKey: item.id)
-            if self.removeActiveWhenFinished {
-                self.removeActiveWhenFinished = false
-                do { try self.removeRecord(item.id) }
-                catch {
-                    if let index = self.index(item.id) {
-                        let retained = self.items[index]
-                        if !retained.retainsDownloadedBytes && !retained.keepsPartialBytes { self.cleanupBlockedIDs.insert(item.id) }
-                        self.items[index].message = "Could not remove this download. " + error.localizedDescription
-                    }
-                }
-            }
-            self.activeID = nil; self.worker = nil; self.publish(); self.startNext()
-        }
+        let next = Lane(leader: item, service: service, batch: managed.map { _ in drained?.batch ?? SnapshotTransferBatch() }, overlapped: false)
+        lane = next; activeID = item.id
+        begin(items[index], limit: limit, deviceCapped: deviceLimit < storageLimit, in: next)
         publish()
+        return true
+    }
+    /// Gives `item` its place in `lane`. The caller saves the list.
+    private func begin(_ item: ManagedDownload, limit: Int, deviceCapped: Bool, in lane: Lane) {
+        guard let index = index(item.id) else { return }
+        items[index].state = .downloading
+        activeIDs.insert(item.id)
+        lane.members.append(item.id); lane.reserved[item.id] = limit
+        let onFailure = contexts[item.id]?.onFailure
+        lane.runs[item.id] = Task { [weak self] in
+            await self?.transfer(item, limit: limit, deviceCapped: deviceCapped, onFailure: onFailure, in: lane)
+            await self?.finish(item, in: lane)
+        }
+    }
+    /// One file from its first request to its final state, with nothing left on disk that its state doesn't keep.
+    private func transfer(_ item: ManagedDownload, limit: Int, deviceCapped: Bool, onFailure: ((Error, ConnectionProfile) -> Void)?, in lane: Lane) async {
+        let service = lane.service
+        do {
+            try Task.checkCancellation()
+            try FileManager.default.createTransferDirectory(at: jobDirectory(item.id))
+            let target = fileURL(item)
+            let progress: DownloadProgressHandler = { [weak self] progress in
+                await self?.updateProgress(progress, id: item.id)
+            }
+            let started: ManagedDownloadStartHandler = { [weak self] version, offset in
+                await self?.recordStart(version: version, offset: offset, id: item.id)
+            }
+            let remote: RemoteEntry
+            if lane.overlapped, let batch = lane.batch, let sharing = service as? any OverlappedRemoteFileDownloading {
+                remote = try await sharing.downloadOverlappedFile(profile: item.profile, path: item.path,
+                    root: item.canonicalRoot ?? RemotePath.parent(of: item.path), canonical: item.canonicalRoot != nil,
+                    destination: target, limit: limit, batch: batch, started: started, progress: progress)
+            } else if let managed = service as? any ManagedRemoteFileDownloading {
+                if let root = item.canonicalRoot {
+                    remote = try await managed.downloadManagedSnapshotFile(profile: item.profile, path: item.path,
+                        canonicalRoot: root, destination: target, limit: limit, batch: lane.batch, resumeVersion: item.partialVersion,
+                        started: started, progress: progress)
+                } else {
+                    remote = try await managed.downloadManagedFile(profile: item.profile, path: item.path,
+                        allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, batch: lane.batch,
+                        resumeVersion: item.partialVersion, started: started, progress: progress)
+                }
+            } else if let root = item.canonicalRoot {
+                // A saved-index result stays within the index's exact canonical root,
+                // wherever that index was built.
+                remote = try await service.downloadSnapshotFile(profile: item.profile, path: item.path,
+                    canonicalRoot: root, destination: target, limit: limit, progress: progress)
+            } else {
+                remote = try await service.downloadFile(profile: item.profile, path: item.path,
+                    allowedRoot: RemotePath.parent(of: item.path), destination: target, limit: limit, progress: progress)
+            }
+            guard remote.kind == .file else { throw OriginalFileExportError.notRegularFile }
+            let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = attributes[.size] as? NSNumber, size.uint64Value <= UInt64(limit) else {
+                throw OriginalFileExportError.tooLarge(limit)
+            }
+            if let index = index(item.id),
+               items[index].state == .downloading || items[index].state == .paused {
+                items[index].receivedBytes = size.uint64Value
+                items[index].partialVersion = nil
+                items[index].state = .pendingFinalization
+                try finalizeDownload(item.id)
+                // Closing the socket can outlive our background time.
+                persist()
+            } else {
+                try Task.checkCancellation()
+            }
+        } catch {
+            // Describe a moved or redirected selection in terms of the chosen file. The original
+            // error still reaches onFailure, which escalates connection security failures.
+            let shown: Error = switch error {
+            case RemoteDocumentLinkError.outsideConnection, RemoteResourceError.outsideDocument: OriginalFileExportError.outsideRoot
+            // An unknown-size file outgrew the device's free storage, not the per-file limit.
+            case RemoteFileError.tooLarge where deviceCapped, OriginalFileExportError.tooLarge where deviceCapped:
+                DownloadManagerError.deviceStorageFull
+            default: error
+            }
+            if let index = index(item.id),
+               items[index].state == .downloading || items[index].state == .pendingFinalization {
+                if goesBack(item.id, after: error, in: lane) {
+                    items[index].state = .queued
+                } else {
+                    items[index].state = error is CancellationError ? .cancelled : .failed
+                    items[index].message = error is CancellationError ? nil : shown.localizedDescription
+                    if !(error is CancellationError) { onFailure?(error, item.profile) }
+                }
+            }
+            // A pause keeps the partial for the transport to verify on Resume.
+            if let index = index(item.id), items[index].state != .paused,
+               !Self.allowsResume(after: error) || items[index].state == .cancelled {
+                items[index].partialVersion = nil
+            }
+        }
+        if let index = index(item.id), !items[index].retainsDownloadedBytes {
+            items[index].receivedBytes = partialLength(items[index]) ?? 0
+        }
+        if let current = items.first(where: { $0.id == item.id }), !current.retainsDownloadedBytes, !holdsPartialBytes(current) {
+            if let index = index(item.id) { items[index].partialVersion = nil; items[index].receivedBytes = 0 }
+            do { try removeDirectory(jobDirectory(item.id)) }
+            catch {
+                cleanupBlockedIDs.insert(item.id)
+                if let index = index(item.id) {
+                    items[index].message = "Partial download could not be removed. Remove this item before continuing. " + error.localizedDescription
+                }
+            }
+        }
+    }
+    /// Whether a file that ran beside others returns to the queue instead of failing: one that outgrew its share, to
+    /// run alone, or one whose connection dropped or fell silent, which they all see at once.
+    private func goesBack(_ id: UUID, after error: Error, in lane: Lane) -> Bool {
+        guard lane.overlapped else { return false }
+        switch error {
+        case RemoteFileError.tooLarge, OriginalFileExportError.tooLarge:
+            outgrown.insert(id)
+            return true
+        // A request dropped with the connection a neighbour lost; nobody stopped this file.
+        case is CancellationError: guard !Task.isCancelled else { return false }
+        default: guard lane.opened, SFTPRemoteFileService.endsConnection(error) else { return false }
+        }
+        lane.lost[id] = error
+        return true
+    }
+    /// Once every file of a dropped connection has stopped, the first of them in the list fails, as the file under way
+    /// did when one ran at a time, and the rest connect again. If another had already ended without completing, none
+    /// need fail. Either way each connection ends a file for good, so a server that keeps dropping can't hold the queue.
+    private func settleLoss(of lane: Lane) {
+        let waiting = items.indices.filter { items[$0].state == .queued && lane.lost[items[$0].id] != nil }
+        guard !lane.endedOne, let index = waiting.first else { return }
+        lane.endedOne = true
+        let errors = waiting.compactMap { lane.lost[items[$0].id] }, item = items[index]
+        if let error = errors.first(where: { !($0 is CancellationError) }) {
+            items[index].state = .failed; items[index].message = error.localizedDescription
+            contexts[item.id]?.onFailure?(error, item.profile)
+        } else {
+            items[index].state = .cancelled
+            do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id) }
+        }
+        contexts.removeValue(forKey: item.id)
+    }
+    /// Frees a drained file's place, fills it, and hands over or closes the connection behind the lane's last file.
+    private func finish(_ item: ManagedDownload, in lane: Lane) async {
+        lane.reserved.removeValue(forKey: item.id)
+        let state = items.first { $0.id == item.id }?.state
+        if state != .completed {
+            lane.takesMore = false
+            if state != .queued { lane.endedOne = true }
+        }
+        let next = removeWhenFinished.contains(item.id) ? false : startNext()
+        if !lane.reserved.isEmpty {
+            lane.runs.removeValue(forKey: item.id)
+            leave(item.id)
+            // A completed file is in the saved list already.
+            if state != .completed || removeWhenFinished.contains(item.id) { removeIfAsked(item.id); publish() }
+            else if !next { updateStatus(); didChange?() }
+            return
+        }
+        settleLoss(of: lane)
+        // Hand the lane directly to the adjacent job. A refused storage check must
+        // still close this session before the queue advances to a different host.
+        if lane.takesMore, isForeground, !stopped, removeWhenFinished.isEmpty,
+           let next = items.first(where: { $0.state == .queued }), lane.serves(next, by: contexts[next.id]?.service),
+           lane.service is any RemoteFileSessionClosing {
+            startNext(after: lane)
+            if self.lane !== lane {
+                leave(item.id)
+                return
+            }
+        }
+        lane.takesMore = false
+        updateStatus()
+        let service = lane.service
+        if let batch = lane.batch { await (service as? any ManagedRemoteFileDownloading)?.endSnapshotBatch(batch) }
+        // Only the finished route is ours to close on a multi-host transport.
+        if isForeground, !stopped, let closer = service as? any HostSessionClosing {
+            await closer.closeSession(of: item.profile.id)
+        } else if (isForeground && !stopped) || hasForegroundWindow(), let closer = service as? any RemoteFileSessionClosing {
+            await closer.closeSessionPreservingUnlockedIdentities()
+        } else { await service.disconnect() }
+        leave(item.id)
+        removeIfAsked(item.id)
+        activeID = nil; self.lane = nil; publish(); startNext()
+    }
+    /// A file sent back to the queue keeps the transport it is to go on with.
+    private func leave(_ id: UUID) {
+        activeIDs.remove(id)
+        if items.first(where: { $0.id == id })?.state != .queued { contexts.removeValue(forKey: id) }
+    }
+    private func removeIfAsked(_ id: UUID) {
+        guard removeWhenFinished.remove(id) != nil else { return }
+        do { try removeRecord(id) }
+        catch {
+            if let index = index(id) {
+                let retained = items[index]
+                if !retained.retainsDownloadedBytes && !retained.keepsPartialBytes { cleanupBlockedIDs.insert(id) }
+                items[index].message = "Could not remove this download. " + error.localizedDescription
+            }
+        }
     }
     /// Called on foreground/unlock. Completed network bytes stay private and count
     /// against quota until complete protection can be applied; no network retry occurs.
@@ -567,7 +748,8 @@ public final class DownloadManager {
     /// Persist which remote version the destination now holds before any of its bytes arrive,
     /// so bytes kept after an interruption are never attributed to a different version.
     private func recordStart(version: RemoteFileVersion?, offset: UInt64, id: UUID) {
-        guard let index = index(id), activeID == id, items[index].state == .downloading || items[index].state == .paused else { return }
+        guard let index = index(id), isActive(id), items[index].state == .downloading || items[index].state == .paused else { return }
+        lane?.opened = true
         items[index].partialVersion = version; items[index].receivedBytes = offset
         publish()
     }

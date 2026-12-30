@@ -26,6 +26,18 @@ protocol ManagedRemoteFileDownloading: Sendable {
     func endSnapshotBatch(_ batch: SnapshotTransferBatch) async
 }
 
+/// A transport that can run several of the download queue's small files at once, on their batch's one channel.
+///
+/// Cancelling one leaves the others running: it stops asking, waits for its own replies and closes its own handle.
+/// Each still has its own path and version checks. The idle deadline is the channel's: bytes arriving for any of
+/// them count for all, since a server answers in turn and one file's first byte can wait behind the others'.
+protocol OverlappedRemoteFileDownloading: ManagedRemoteFileDownloading {
+    /// `canonical` is for saved index results, whose root and path must remain exact canonical names.
+    func downloadOverlappedFile(profile: ConnectionProfile, path: String, root: String, canonical: Bool, destination: URL, limit: Int,
+                                batch: SnapshotTransferBatch, started: @escaping ManagedDownloadStartHandler,
+                                progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry
+}
+
 extension ManagedRemoteFileDownloading {
     /// One file on a channel of its own.
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,

@@ -14,7 +14,7 @@ public protocol HostSessionClosing: Sendable {
 /// request never waits on another's actor. Requests are routed by the connection's identifier, so an edited
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
-    ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, ManagedRemoteFileDownloading, HostKeyAttesting,
+    ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, OverlappedRemoteFileDownloading, HostKeyAttesting,
     SnapshotBatchDownloading, BatchedTransferring, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
     @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
@@ -151,6 +151,14 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
         if let batch { lock.withLock { batches[ObjectIdentifier(batch)] = service } }
         return try await service.downloadManagedSnapshotFile(profile: profile, path: path, canonicalRoot: canonicalRoot, destination: destination,
                                                             limit: limit, batch: batch, resumeVersion: resumeVersion, started: started, progress: progress)
+    }
+    func downloadOverlappedFile(profile: ConnectionProfile, path: String, root: String, canonical: Bool, destination: URL, limit: Int,
+                                batch: SnapshotTransferBatch, started: @escaping ManagedDownloadStartHandler,
+                                progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        let service = host(profile)
+        lock.withLock { batches[ObjectIdentifier(batch)] = service }
+        return try await service.downloadOverlappedFile(profile: profile, path: path, root: root, canonical: canonical, destination: destination,
+                                                        limit: limit, batch: batch, started: started, progress: progress)
     }
     func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
                               batch: SnapshotTransferBatch, overlapped: Bool, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {

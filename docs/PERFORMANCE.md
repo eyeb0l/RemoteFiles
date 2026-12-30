@@ -13,6 +13,7 @@ What limits each operation, what was measured from 7 November 2026 on, and how t
 | Saved indexes | Round trips per file | About 4.4 each; reads overlap, up to 32 at a time |
 | Contents search over SFTP | Round trips per file, overlapped across folders, as for an index | 500 files in 144 folders at 40 ms: 3.4 s, from 22.9 s; an index of the same files takes 3.7 s (Mac). [Details](#live-content-searches-listing-ahead-while-reading) |
 | Offline folders | Round trips per file, overlapped, with folders listed four ahead | About 5 each on one shared channel, 16 files at once, where it was 11 each in turn. 50 small files at 40 ms: 1.4 s, from 22.1 s; 400 tiny files in 25 folders at 150 ms: 21.9 s, from 25.5 s with folders listed in turn (Mac). [Details](#offline-folders-one-channel-sixteen-files-at-a-time), [listings](#offline-folders-listing-ahead-while-files-run) |
+| Downloading many small files | Round trips per file | About 6 each, now overlapped up to 16 at a time on the queue's one channel, with at most 192 KiB between them so that browsing keeps its share of the link. 100 files of 8 KB at 40 ms: 2.2 s, from 25.3 s (Mac). [Details](#small-downloads-side-by-side-30-december) |
 | Opening a connection | The protocol | 9 round trips at 40 ms to the first rows, all but one fixed by SSH, the server or SFTP. [The ledger](#connection-setup) |
 | Opening a file or small folder | Round trips | 3.5 to 10 round trips each before this work |
 | Following a link, in a folder or a document | Round trips | 1 for a link row and 2 for a document's link, from 2 and 4. [Details](#an-audit-of-what-was-left-11-november) |
@@ -526,6 +527,56 @@ REMOTEFILES_BENCHMARK_DOWNLOADS=1 scripts/benchmark-latency.sh 40 0 2
 REMOTEFILES_BENCHMARK_DOWNLOADS=1 scripts/benchmark-latency.sh 150 0 2
 REMOTEFILES_BENCHMARK_DOWNLOADS=1 scripts/benchmark-latency.sh 40 0.5 2
 ```
+
+## Small downloads side by side, 30 December
+
+With the connection reused, a small file still cost the queue about six round trips of its own: resolving its folder and path, opening it, checking it, reading it and closing it. So the time to download a selection grew with the number of files and the distance to the server, not with their size. New files of known size now run up to 16 at a time on the queue's one SFTP channel, as an [offline folder's](#offline-folders-one-channel-sixteen-files-at-a-time) do, but with at most 192 KiB between them by their listed sizes. [What that means for order, storage, stopping and failures](DOWNLOADS.md#small-files-side-by-side).
+
+The shipped `DownloadManager` and SFTP transport, in Release, on a MacBook Air (M3, macOS 27.3) against loopback OpenSSH through the delaying proxy. The two builds took turns, each sample in a process of its own from a cold connection, as the app's queue starts. Time from choosing the files to the last one completed; medians and ranges, 5 to 7 samples; every file's bytes were checked in every sample.
+
+| Files | Added delay | One at a time | Side by side |
+|---|---:|---:|---:|
+| 1 of 8 KB | 40 ms | 589 ms (579-600) | 584 ms (580-635) |
+| 4 of 8 KB | 40 ms | 1,337 ms (1,331-1,338) | 602 ms (594-613) |
+| 12 of 8 KB | 40 ms | 3,344 ms (3,322-3,360) | 625 ms (616-630) |
+| 100 of 8 KB | 40 ms | 25.3 s (25.1-25.4) | 2.22 s (2.11-2.28) |
+| 100 of 16 KB | 40 ms | 25.2 s (25.1-25.2) | 2.74 s (2.60-2.75) |
+| 40 of 60 KB | 40 ms | 10.4 s (9.7-10.5) | 3.90 s (3.85-3.96) |
+| 12 of 1 MB | 40 ms | 3,875 ms (3,724-3,888) | 3,877 ms (3,851-3,922) |
+| 64 MiB alone | 40 ms | 1,507 ms (1,474-1,516) | 1,512 ms (1,467-1,526) |
+| 64 MiB, then 20 of 8 KB | 40 ms | 6,530 ms (6,479-6,710) | 2,056 ms (2,019-2,063) |
+| 1 of 8 KB | 150 ms | 1,910 ms (1,904-1,913) | 1,910 ms (1,907-1,917) |
+| 12 of 8 KB | 150 ms | 10.7 s (10.6-10.7) | 1.93 s (1.91-1.95) |
+| 100 of 8 KB | 150 ms | 82.1 s (81.7-82.2) | 7.01 s (6.90-7.09) |
+| 64 MiB, then 20 of 8 KB | 150 ms | 21.0 s (21.0-21.0) | 6.56 s (6.55-6.57) |
+| 100 of 8 KB | none | 1,096 ms (1,095-1,124) | 506 ms (500-532) |
+| 64 MiB alone | none | 133 ms (122-186) | 135 ms (127-186) |
+| 12 of 8 KB, 4 Mbit/s | 40 ms | 3,585 ms (3,571-3,810) | 822 ms (807-872) |
+| 100 of 8 KB, 4 Mbit/s | 40 ms | 26.8 s (26.5-27.0) | 3.39 s (3.22-3.46) |
+| 100 of 8 KB, dropped after 30, with **Retry** | 40 ms | 25.3 s (24.9-25.7) | 3.44 s (3.41-3.50) |
+| 100 of 8 KB, dropped after 30, with **Retry** | 150 ms | 83.8 s (83.6-84.1) | 11.2 s (8.3-11.3) |
+| 12 of 8 KB, background priority | 40 ms | 3,649 ms (3,594-3,718) | 731 ms (729-793) |
+
+The last row stands in for an older device and is only a proxy for one. The queues of 100, those of 40 and those at 150 ms ran beside others, since they mostly wait. The rows of 8 KB, 1 MB and 64 MiB were taken with the limit at 256 KiB, which makes no difference to them: sixteen files of 8 KB come to 128 KiB, and the larger ones run alone under either.
+
+**Why no more than 192 KiB.** Browsing has a connection of its own but the same link, and a folder tap waits behind whatever the downloads have asked for. One proxy gave every connection a single 20 Mbit/s queue, 40 ms away and deep enough (4 MiB) never to push back, while folders of 100 entries were opened one after another. One build with the limit as a setting, the arms rotating; slowest twentieth of the taps, median of 5 runs (10 for the 12 files):
+
+| Files | One at a time | 128 KiB | 192 KiB | 256 KiB | 512 KiB | 1 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| 12 of 8 KB | 113 ms | | | 115 ms | 114 ms | 113 ms |
+| 100 of 8 KB | 122 ms | | | 133 ms | 142 ms | 136 ms |
+| 100 of 16 KB | 120 ms | 132 ms | **158 ms** | 205 ms | | |
+| 40 of 60 KB | 123 ms | 134 ms | **133 ms** | 160 ms | 262 ms | 436 ms |
+| 40 of 200 KB | 179 ms | | | 179 ms | 221 ms | 539 ms |
+
+Blanks weren't measured; 8 KB files never reach 192 KiB, and 200 KB ones run alone at it. The median tap stayed between 106 and 120 ms in every arm. So 192 KiB is the largest limit tried that kept the slowest taps within half as long again in every case, and it gives up only what files of tens of kilobytes would have gained: 40 of 60 KB took 4.2 s on that link, against 11.2 one at a time, 3.4 with 256 KiB and 2.1 with 1 MiB. Two files over 96 KiB each never run together, so a selection of those gains nothing. For comparison, 1 MB files one at a time already make the slowest taps 501 ms there. (The 60 KB row is from two runs; one at a time gave 121 and 123 ms, and 256 KiB 163 and 160.)
+
+- **The first file comes a little later**, because it shares the channel from the start. On that link, 747 ms instead of 698 for 100 of 8 KB, 768 instead of 701 for 100 of 16 KB, 706 instead of 672 for 40 of 60 KB. At 4 Mbit/s, 887 instead of 665 for 100 of 8 KB.
+- **Saves of the list** fell from 401 to 385 for 100 files of 8 KB, and from 49 to 37 for 12: starting several files is one save. Each still records its version and its end on its own.
+- **Peak memory** of the test process rose by about 2 MiB when files overlapped (100 of 8 KB: 6.6 to 8.4). For 64 MiB alone at 40 ms it was also a little higher, 9.9 MiB against 8.7 (medians of 20, ranges 7.6 to 15.2 and 7.3 to 13.9), and no different with no delay. No cause was found.
+- **A dropped connection** left at most one file needing **Retry**, in both builds, but side by side somewhat more often: 17 of 20 samples, against 14 of 20. (Half of each were taken with an earlier limit, which doesn't affect 8 KB files.) It usually took four connections to finish, in place of three. The times above press **Retry** at once, which a person doesn't.
+
+`OverlappedDownloadTests/testSideBySideDownloadsBenchmark` times both ways in one build on a device, with a server whose details it is given as `PerformanceBenchmarkTests.testTransport` is, and files named by their SHA-256.
 
 ## Uploads and copies, 21 November
 
