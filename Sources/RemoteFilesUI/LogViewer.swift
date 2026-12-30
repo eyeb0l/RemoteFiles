@@ -32,9 +32,9 @@ struct LogWindow: Sendable {
             run += 1
             if wrapped + run >= 32 { break }
         }
-        guard wrapped + run < 32, !PrivateKeyRedaction.hasKeyMarker(text), !["Private-Lines:", "Private-MAC:"].contains(where: {
-            text.range(of: $0, options: .caseInsensitive) != nil
-        }) else { throw RemoteFileError.unavailable("The log may contain key material. Preview is unavailable.") }
+        guard wrapped + run < 32, !PrivateKeyRedaction.hasKeyMarker(text), !PrivateKeyRedaction.hasPuTTYPrivateField(text) else {
+            throw RemoteFileError.unavailable("The log may contain key material. Preview is unavailable.")
+        }
         self.text = text
     }
     func tail(_ count: Int) -> (text: String, earlier: Bool) {

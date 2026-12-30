@@ -178,6 +178,57 @@ final class PerformanceBenchmarkTests: XCTestCase {
         recorder.flush()
     }
 
+    #if os(iOS)
+    /// The last lines of a log, from its bytes to the text shown, as `LogViewer` makes them off the main thread.
+    /// Following a log does this every ten seconds.
+    func testLogOpening() throws {
+        let recorder = BenchmarkRecorder(label: environment["REMOTEFILES_BENCHMARK_LABEL"] ?? "unlabelled")
+        let mebibyte = 1_024 * 1_024
+        for size in measuring ? [65_536, mebibyte, 4 * mebibyte, 8 * mebibyte] : [65_536] {
+            for (name, isRefused, data) in Self.logs(bytes: size) where selected("log.\(name)") {
+                XCTAssertLessThanOrEqual(data.count, LogWindow.limit)
+                for _ in 0..<runs {
+                    let cpu = BenchmarkMemory.processCPU(), started = ContinuousClock.now
+                    let window = try? LogWindow(data)
+                    let checked = started.elapsedMilliseconds
+                    let tail = window?.tail(200)
+                    let total = started.elapsedMilliseconds
+                    recorder.add("log.\(name).\(size / 1_024)KiB.check", value: checked)
+                    recorder.add("log.\(name).\(size / 1_024)KiB.tail", value: total - checked)
+                    recorder.add("log.\(name).\(size / 1_024)KiB.cpu", value: BenchmarkMemory.processCPU() - cpu)
+                    XCTAssertEqual(window == nil, isRefused, name)
+                    XCTAssertEqual(tail?.text.isEmpty, isRefused ? nil : false, name)
+                }
+            }
+        }
+        recorder.flush()
+    }
+
+    /// Logs of about `bytes` bytes: ordinary ones, ones that mention keys, ones whose every line looks enough like a
+    /// key's marker to be searched, and one refused for its last line.
+    static func logs(bytes: Int) -> [(name: String, isRefused: Bool, data: Data)] {
+        func lines(_ line: (Int) -> String) -> String {
+            var text = "", index = 0
+            text.reserveCapacity(bytes)
+            while true {
+                let next = line(index)
+                guard text.utf8.count + next.utf8.count <= bytes - 64 else { return text }
+                text += next; index += 1
+            }
+        }
+        let ascii = lines { "2026-12-29T10:\($0 / 60 % 60):\($0 % 60)Z INFO worker-\($0 % 16) served /srv/files/report-\($0).md in \($0 % 900) ms\n" }
+        return [
+            ("ascii", false, ascii),
+            ("unicode", false, lines { "2026-12-29 INFO 作業者-\($0 % 16) が東京/Übersicht-\($0).md を処理しました – déjà vu ✓\n" }),
+            ("oneline", false, lines { #"{"n":\#($0),"level":"info","path":"/srv/files/report-\#($0).md","ms":\#($0 % 900)},"# }),
+            ("mentions", false, lines { "2026-12-29 sshd[\($0)]: loaded private key /etc/ssh/ssh_host_\($0)_key\n" }),
+            ("lookalikes", false, lines { "2026-12-29 ---- no privat\u{65}\u{301} key for session \($0)\n" }),
+            ("lookalikesOneline", false, lines { "2026-12-29 ---- no privat\u{65}\u{301} key for session \($0); " }),
+            ("refused", true, ascii + SyntheticKey.begin("RSA") + "\n"),
+        ].map { ($0.0, $0.1, Data($0.2.utf8)) }
+    }
+    #endif
+
     /// The Downloads queue saving `q<size>-0.bin` and on, `size` MiB each, over one new connection.
     @MainActor private func measureQueue(size: Int, files: Int, root: String, profile: ConnectionProfile,
                                          transport: SFTPRemoteFileService, directory: URL, recorder: BenchmarkRecorder) async throws {
