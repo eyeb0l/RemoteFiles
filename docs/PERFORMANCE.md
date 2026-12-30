@@ -351,6 +351,45 @@ The save waited for its listings 0.95 s instead of 7.89 s for the 400 files at 1
 
 *Cost:* up to four listings ahead on the walk channel, which a running search shares; listings ahead of a save that then fails are wasted and cancelled; with no walk channel open, the save opens it and its first file comes a few round trips later. *Rejected:* listing on the batch's channel, which would change the error a timed-out listing reports; listing ahead on the browsing channel, which after a dropped connection connected again by itself and delayed the save's failure by up to 1.2 s; eight ahead, which added nothing. *Would reverse it:* searches slowed by a save's listings on their channel, or a server that limits channels refusing the walk channel and the fallback queuing listings behind browsing.
 
+### Checks for updates list further ahead, 30 December
+
+Opening an offline folder's review checks it for updates: the same walk as a save, but it downloads nothing, so listings are its whole wait. It listed four folders ahead, as a save does. It now starts at four and lists one more ahead for each that comes back within two seconds, up to 16, backing off on slow or very large ones: the search's `ListingPacing`, unchanged. Folders are still taken up one at a time in the same order, with the same limits and errors, and one retry each. A save, and an update that downloads, still list four ahead.
+
+It stays at four in three cases:
+- **Browsing's own channel.** On a server that allows one channel, the check lists on the one browsing uses, and a tap waits behind every listing already sent. The service says so (`backgroundSharesBrowsing`), and the check asks after each listing.
+- **Folders that may be huge.** No more than four are ahead at once of those whose own size on the server is 8,192 bytes or more, or is missing or zero.
+- **After a dropped connection.** What was lost is listed again from four at once, widening as at the start.
+
+**Before and after**, against `681650c`: MacBook Air (M3), Release, loopback OpenSSH through `latency_proxy.py`, a fresh process per sample, versions taking turns, medians of three. They include opening the walk channel, about three round trips.
+
+| Folders | 40 ms | 150 ms |
+|---|---:|---:|
+| 25 | 894 → 525 ms | 2,961 → 1,723 ms |
+| 100 | 2,553 → 977 ms | 8,579 → **3,286 ms** |
+
+An offline folder holds at most 100 files, so 25 folders is nearer ordinary use than 100.
+
+**Why 16.** Up to 32 took 2,705 ms for 100 folders at 150 ms and the same as 16 for 25. But the first tap on a slow one-channel server waited longer (below), and more listings at once are more to lose with the connection.
+
+**Browsing meanwhile.** With one channel the check is no faster: up to 32 ahead, 100 folders at 150 ms took 8,277 ms before and 8,227 ms after. If the check starts before anything has been opened, though, the server hasn't refused a second channel yet, so the first folder tap waits for listings already sent. One channel, 100 ms per folder, 40 ms away, median (range), measured before the restart after a drop was changed, which does nothing until a connection drops:
+
+| First folder tap | Before | Up to 16 | Up to 32 |
+|---|---:|---:|---:|
+| 100 folders, 1.5 to 4 s in, 15 taps each | 1,364 ms (992–1,598) | 1,721 ms (1,031–2,479) | 2,437 ms (1,056–4,418) |
+| 25 folders, 1.5 s in, 3 taps each | 1,052 ms (990–1,081) | 1,944 ms (1,944–1,986) | 1,923 ms (1,232–1,930) |
+
+Later taps were unchanged.
+
+**Folder sizes.** A server that sends none, or zero as rclone does, gets no gain: 100 folders at 150 ms took 8,624 ms before and 8,630 ms after. In exchange, huge folders found after many small ones no longer raise the peak: 32 folders of 20,000 files after 30 small ones peaked at 30 MiB before and after, against 77 MiB without the limit, and the 10,000-entry error came as soon as before. APFS reaches 8,192 bytes at 254 entries (measured). By calculation from Linux 6.12, ext4 passes it at about 204 entries with names of 12 characters, 146 with 20, 102 with 32 and 85 with 40, and never shrinks a folder again. If every folder passes it the gain is gone. ZFS gives the number of entries as the size, so there it catches only folders of about 8,190 entries or more; a limit of 65,536 missed 40 folders of 10,000 and peaked at 67 to 74 MiB instead of 16.
+
+**Dropped connections.** One drop, time from the drop, medians of two or three at each point of the drop: 100 folders 8.5–9.2 → 3.3–3.9 s at 150 ms and 2.6–2.8 → 1.0–1.1 s at 40 ms; 25 folders 3.0–3.6 → 2.0–2.3 s and 1.0–1.1 → 0.6–0.7 s. A second drop while the lost folders are being listed again ends the check, as before. At 150 ms, five attempts per round trip, the last that did came 2.25 s after the first drop in both versions for 100 folders, and 2.25 s before and 1.95 s after for 25. A server that came back listing one folder at a time, at 500, 800 or 1,000 ms each, finished in all nine checks per version, and sooner: 48–52 → 32–33 s at 1,000 ms for 60 folders.
+
+*Cost:* the late first tap and the servers with no gain above. *Rejected:* widening on the chosen folder's own answer, or jumping straight to the most: where later folders took 1 s each, too many queued at once, the deadline closed the channel and the check failed where four ahead finishes. Listing what a drop took again as wide as before it, which cut the time a second drop can end the check to 1.65 s, but timed out at 1,000 ms per folder where four finishes. Counting names as they arrive, which needed changes in the transport. A second retry. *Would reverse it:* a server that limits open handles below 16, or one where checks start to time out.
+
+**The same for updates, not adopted.** With 32 ahead fixed, on the old code, Update Changed Files with nothing changed went from 8,076 to 1,591 ms for 100 folders at 150 ms, and a full Update from 8,410 to 5,859 ms. It needs its own look at listings competing with files.
+
+*Not measured:* this version on a physical iPhone or iPad, real Wi-Fi or mobile data, servers other than OpenSSH, and a real ZFS or rclone server; the folder sizes those give were substituted in the test build.
+
 ## Live content searches: listing ahead while reading
 
 8 November, the first item of the remaining opportunities as they stood. Before is the offline-folder change (#94) with the new measurements added, the only commit both builds share; after is this change. Both ran on the Mac mini against the loopback OpenSSH fixture through `latency_proxy.py`, alternating processes and reversing the order on the second pass ([driver](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/paired.sh.txt), [summary](https://github.com/eyeb0l/RemoteFiles/blob/44a44de/docs/performance/2026-11-08-search/pair.py.txt)). No phone was used: these are proxy measurements on a Mac, not iPhone results.

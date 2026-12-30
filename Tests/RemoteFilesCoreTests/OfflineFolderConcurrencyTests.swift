@@ -5,7 +5,7 @@ import XCTest
 /// A transport that shares one channel between a folder's files, as `SFTPRemoteFileService` does. Like the real
 /// one it refuses more bytes than the limit; it records how many files overlapped, what each was given, and how
 /// much a save had staged on disk whenever a file started.
-private actor BatchFolderFixture: FakeFileService, SnapshotBatchDownloading, BackgroundFolderListing {
+private actor BatchFolderFixture: FakeFileService, SnapshotBatchDownloading, BackgroundFolderListing, BackgroundChannelSharing {
     struct Start: Sendable { let path: String; let limit: Int; let overlapped: Bool; let alongside: Int; let staged: Int }
     var tree: [String: [RemoteEntry]] = [:]
     var contents: [String: Data] = [:]
@@ -34,13 +34,29 @@ private actor BatchFolderFixture: FakeFileService, SnapshotBatchDownloading, Bac
     private(set) var mostListings = 0
     private(set) var heldListingReleased: [String: Bool] = [:]
     private var listingActive = 0
+    var activeListings: Int { listingActive }
+    // Connections that drop, one after another: each once `at` is being listed, taking every listing then under way
+    // with it. `others` fail their own way instead. The first waits until all of `dropsWith` are under way.
+    private var drops: [(at: String, others: [String: Error])] = [], dropsWith = Set<String>(), connection = 0
+    private var ended: [Int: [String: Error]] = [:], againHolds: [String: String] = [:], again = 0
+    private(set) var mostAgain = 0, mostBig = 0
+    /// Listings the drop leaves waiting, each until its own deadline or until it is cancelled.
+    private var stuck: [String: Duration] = [:]
+    private(set) var stuckCancelled = 0
+    private var big = Set<String>(), bigActive = 0
+    /// Background listings share browsing's channel once `from` is being listed, until the connection drops.
+    private var sharesFrom: String?, sharedOver = 0
+    /// The most listings under way at once when any of these started.
+    private var watched = Set<String>()
+    private(set) var mostWatched = 0
 
-    /// Folders of files, each `size` bytes unless `sizes` says otherwise, listed with `hints` where given.
+    /// Folders of files, each `size` bytes unless `sizes` says otherwise, listed with `hints` where given. The folders
+    /// themselves have the size most servers give a small one.
     func make(root: String, folders: Int, files: Int, size: Int = 64, sizes: [String: Int] = [:], hints: [String: UInt64?] = [:]) {
         var top: [RemoteEntry] = []
         for folder in 0..<folders {
             let directory = root + "/folder \(folder)"
-            top.append(.init(name: "folder \(folder)", path: directory, kind: .directory))
+            top.append(.init(name: "folder \(folder)", path: directory, kind: .directory, size: 4_096))
             var entries: [RemoteEntry] = []
             for file in 0..<files {
                 let path = directory + "/file-\(file).txt"
@@ -58,6 +74,17 @@ private actor BatchFolderFixture: FakeFileService, SnapshotBatchDownloading, Bac
     }
     func configureListings(delays: [String: Duration] = [:], failures: [String: (error: Error, times: Int)] = [:], holds: [String: String] = [:]) {
         listingDelays = delays; listingFailures = failures; listingHolds = holds
+    }
+    /// `againHolds`: a folder listed a second time answers only once another is being listed a second time too.
+    func configureDrops(_ drops: [(at: String, others: [String: Error])], with paths: Set<String> = [], againHolds: [String: String] = [:], stuck: [String: Duration] = [:]) {
+        self.drops = drops; dropsWith = paths; self.againHolds = againHolds; self.stuck = stuck
+    }
+    func shareChannel(from path: String, watching paths: some Sequence<String>) { sharesFrom = path; watched = Set(paths) }
+    func backgroundSharesBrowsing(profile: ConnectionProfile) -> Bool { connection == sharedOver && sharesFrom.map(listings.contains) == true }
+    /// The size the server reports for each folder itself.
+    func setFolderSizes(root: String, _ size: (Int) -> UInt64?) {
+        tree[root] = tree[root]?.enumerated().map { .init(name: $1.name, path: $1.path, kind: $1.kind, size: size($0)) }
+        big = Set((tree[root] ?? []).filter { $0.size.map { $0 == 0 || $0 >= OfflineFolderDownload.bigFolderBytes } ?? true }.map(\.path))
     }
     func setContents(_ path: String, _ data: Data) { contents[path] = data }
     func setEntries(_ path: String, _ entries: [RemoteEntry]) { tree[path] = entries }
@@ -94,14 +121,33 @@ private actor BatchFolderFixture: FakeFileService, SnapshotBatchDownloading, Bac
     }
 
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
+        if drops.first?.at == path {
+            let end = ContinuousClock.now + .seconds(60)
+            while !dropsWith.isSubset(of: listings), ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(1)) }
+        }
         listings.append(path)
         listingActive += 1; mostListings = max(mostListings, listingActive)
-        defer { listingActive -= 1 }
+        if watched.contains(path) { mostWatched = max(mostWatched, listingActive) }
+        let isAgain = listings.count { $0 == path } > 1, isBig = big.contains(path), connection = connection
+        if isAgain { again += 1; mostAgain = max(mostAgain, again) }
+        if isBig { bigActive += 1; mostBig = max(mostBig, bigActive) }
+        defer { listingActive -= 1; if isAgain { again -= 1 }; if isBig { bigActive -= 1 } }
+        if drops.first?.at == path { ended[self.connection] = drops.removeFirst().others; self.connection += 1 }
         if let other = listingHolds[path] {
             let end = ContinuousClock.now + .seconds(60)
             while !listings.contains(other), ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(2)) }
             heldListingReleased[path] = listings.contains(other)
         }
+        if isAgain, let other = againHolds[path] {
+            let end = ContinuousClock.now + .seconds(60)
+            while listings.count(where: { $0 == other }) < 2, self.connection == connection, ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(2)) }
+            heldListingReleased[path] = listings.count { $0 == other } > 1
+        }
+        if ended[connection] != nil, let deadline = stuck.removeValue(forKey: path) {
+            do { try await Task.sleep(for: deadline) } catch { stuckCancelled += 1; throw error }
+            throw RemoteFileError.timedOut
+        }
+        if let others = ended[connection] { throw others[path] ?? RemoteFileError.connectionEnded }
         if let delay = listingDelays[path] { try? await Task.sleep(for: delay) }
         if let failure = listingFailures[path], failure.times > 0 {
             listingFailures[path] = (failure.error, failure.times - 1)
@@ -665,4 +711,277 @@ final class OfflineFolderConcurrencyTests: XCTestCase {
         XCTAssertTrue(saved.files.isEmpty); XCTAssertTrue(saved.folders.isEmpty)
     }
 
+    // MARK: Checking for updates
+
+    /// What a check of `root` finds, or the error it ends with. It downloads nothing.
+    private func check(_ service: any RemoteFileService, limits: OfflineFolderLimits = .init()) async -> Result<PreparedOfflineFolder, Error> {
+        let worker = OfflineFolderDownload(directory: temporaryURL(), profile: profile, path: root, includeHidden: false, service: service,
+                                           oldFiles: [], fileLimit: 1 << 20, byteLimit: 1 << 30, countLimit: 1_000, limits: limits, progress: { _ in })
+        let task = Task { try await worker.prepare(planning: true) }
+        let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
+        await worker.cancelAndDrain()
+        return result
+    }
+
+    func testACheckListsFurtherAheadThanASaveOnceItsFoldersAnswerQuicklyAndFindsTheSame() async throws {
+        let folders = 100
+        var found: [PreparedOfflineFolder] = []
+        for ahead in [false, true] {
+            let service = BatchFolderFixture()
+            await service.make(root: root, folders: folders, files: 2)
+            for folder in [3, 70] {
+                let path = root + "/folder \(folder)", entries = await service.tree[path] ?? []
+                await service.setEntries(path, entries + [
+                    .init(name: "inner", path: path + "/inner", kind: .directory), .init(name: ".hidden", path: path + "/.hidden", kind: .file),
+                    .init(name: "link", path: path + "/link", kind: .symlink), .init(name: "socket", path: path + "/socket", kind: .other)])
+                await service.setEntries(path + "/inner", [.init(name: "deep.txt", path: path + "/inner/deep.txt", kind: .file, size: 1)])
+            }
+            // The walk's order, by name. Each folder answers only once one well after it is being listed too: the first
+            // ones no further than a save would list, and from then on fifteen after it.
+            let order = (0..<folders).map { "folder \($0)" }.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }.map { root + "/" + $0 }
+            if ahead { await service.configureListings(holds: [order[0]: order[3], order[40]: order[55]]) }
+            found.append(try await check(ahead ? service : PlainFolderService(base: service)).get())
+            let listings = await service.listings, most = await service.mostListings, starts = await service.starts
+            XCTAssertEqual(listings.count, folders + 3, "Each folder once")
+            XCTAssertTrue(starts.isEmpty, "A check downloads nothing")
+            if ahead {
+                let released = await service.heldListingReleased
+                XCTAssertEqual(released, [order[0]: true, order[40]: true], "Four at first, and sixteen at once by then")
+                XCTAssertLessThanOrEqual(most, OfflineFolderDownload.checkListingsAhead)
+            } else {
+                XCTAssertEqual(most, 1)
+            }
+        }
+        XCTAssertEqual(found[1].planned, found[0].planned, "The same files in the same order")
+        XCTAssertEqual(found[1].planned.count, folders * 2 + 2)
+        XCTAssertEqual(found[1].directories, found[0].directories)
+        XCTAssertEqual(found.map(\.skippedLinks), [2, 2]); XCTAssertEqual(found.map(\.skippedOtherEntries), [2, 2])
+    }
+
+    /// Until a folder has answered, a check asks for no more than a save does, so a slow server gets no more at once.
+    func testACheckStartsNoFurtherAheadThanASaveAndCancelledListsNothingMore() async throws {
+        let (store, service) = try setup()
+        await service.make(root: root, folders: 60, files: 1)
+        let folder = try await store.pinFolder(profile: profile, path: root, service: service)
+        // The last folder is too far off to be listed, so every other waits until the test lists it.
+        let update = BatchFolderFixture(), last = root + "/folder 59"
+        await update.make(root: root, folders: 60, files: 1)
+        await update.configureListings(holds: Dictionary(uniqueKeysWithValues: (0..<59).map { (root + "/folder \($0)", last) }))
+        let checking = Task { try await store.estimateUpdate(profile: self.profile, folder: folder, service: update) }
+        let atFirst = 1 + OfflineFolderDownload.listingsAhead
+        try await waitUntil { await update.listings.count >= atFirst }
+        try await Task.sleep(for: .milliseconds(50))
+        let started = await update.listings.count
+        XCTAssertEqual(started, atFirst, "The chosen folder, and as many as a save lists ahead")
+        checking.cancel()
+        do { _ = try await checking.value; XCTFail("Cancelled") } catch is CancellationError { }
+        _ = try await update.listDirectory(profile: profile, path: last)
+        await store.cancelAndDrain()
+        try await waitUntil { await update.activeListings == 0 }
+        let after = await update.listings.count
+        XCTAssertEqual(after, started + 1, "Whatever answers later")
+    }
+
+    /// Whatever goes wrong, a check reports what listing one folder at a time would, after at most one retry.
+    func testACheckReportsTheErrorOfListingOneFolderAtATime() async throws {
+        let bad = root + "/folder 50", later = root + "/folder 60"
+        enum Trouble: CaseIterable { case fails, failsOnce, laterFailsToo, outside, moved, depth, directories, entries }
+        for trouble in Trouble.allCases {
+            var outcomes: [String] = []
+            for ahead in [false, true] {
+                let service = BatchFolderFixture()
+                await service.make(root: root, folders: 80, files: 2)
+                var limits = OfflineFolderLimits()
+                switch trouble {
+                case .fails: await service.configureListings(failures: [bad: (RemoteFileError.permissionDenied, .max)])
+                case .failsOnce: await service.configureListings(failures: [bad: (RemoteFileError.connectionEnded, ahead ? 1 : 0)])
+                case .laterFailsToo: // Sooner, too.
+                    await service.configureListings(delays: [bad: .milliseconds(20)],
+                                                    failures: [bad: (RemoteFileError.permissionDenied, .max), later: (RemoteFileError.notFound, .max)])
+                case .outside: await service.setEntries(bad, [.init(name: "../escape", path: "/root/escape", kind: .file)])
+                case .moved: await service.setEntries(bad, [.init(name: "file", path: later + "/file", kind: .file)])
+                case .depth:
+                    limits = .init(depth: 1)
+                    await service.setEntries(bad, [.init(name: "inner", path: bad + "/inner", kind: .directory)])
+                case .directories: limits = .init(directories: 80)
+                case .entries: limits = .init(entries: 200)
+                }
+                switch await check(ahead ? service : PlainFolderService(base: service), limits: limits) {
+                case .success(let plan): outcomes.append("\(plan.planned.count) files")
+                case .failure(let error): outcomes.append(String(describing: error))
+                }
+                let listings = await service.listings
+                XCTAssertLessThanOrEqual(Dictionary(grouping: listings, by: { $0 }).values.map(\.count).max() ?? 0, ahead ? 2 : 1, "\(trouble)")
+            }
+            XCTAssertEqual(outcomes[1], outcomes[0], "\(trouble)")
+            XCTAssertEqual(outcomes[0] == "160 files", trouble == .failsOnce, "\(trouble): \(outcomes[0])")
+        }
+    }
+
+    /// The walk's order of the folders `make` gives: by name.
+    private func walkOrder(_ folders: Int) -> [String] {
+        (0..<folders).map { "folder \($0)" }.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }.map { root + "/" + $0 }
+    }
+
+    /// A folder that is large by the server's own account, or that it gives no real size, may be huge. No more of those
+    /// are listed at once than a save lists, however far ahead the check has got, and nothing it finds changes.
+    private func checkFolders(ofSize size: UInt64?, limited: Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let order = walkOrder(100), service = BatchFolderFixture(), plain = BatchFolderFixture()
+        await service.make(root: root, folders: 100, files: 1); await plain.make(root: root, folders: 100, files: 1)
+        await service.setFolderSizes(root: root) { _ in size }
+        await service.configureListings(delays: Dictionary(uniqueKeysWithValues: order.map { ($0, Duration.milliseconds(1)) }),
+                                        holds: [order[40]: order[limited ? 43 : 55]])
+        let plan = try await check(service).get(), expected = try await check(PlainFolderService(base: plain)).get()
+        let most = await service.mostListings, listed = await service.listings, released = await service.heldListingReleased
+        XCTAssertEqual(released, [order[40]: true], file: file, line: line)
+        if limited { XCTAssertEqual(most, OfflineFolderDownload.listingsAhead, file: file, line: line) }
+        XCTAssertEqual(listed.count, 101, file: file, line: line)
+        XCTAssertEqual(plan.planned, expected.planned, file: file, line: line)
+        XCTAssertEqual(plan.directories, expected.directories, file: file, line: line)
+    }
+    func testACheckListsFewFoldersAtOnceWhereTheServerGivesNoSize() async throws { try await checkFolders(ofSize: nil, limited: true) }
+    func testACheckListsFewFoldersAtOnceWhereTheServerGivesZero() async throws { try await checkFolders(ofSize: 0, limited: true) }
+    func testACheckListsFarAheadThroughFoldersOfASmallSize() async throws {
+        for size in [1, 4_096, OfflineFolderDownload.bigFolderBytes - 1] { try await checkFolders(ofSize: size, limited: false) }
+    }
+    func testACheckListsFewFoldersAtOnceFromTheBigFolderSizeUp() async throws {
+        for size in [OfflineFolderDownload.bigFolderBytes, 1 << 30] { try await checkFolders(ofSize: size, limited: true) }
+    }
+
+    func testAWideCheckStillListsFewBigFoldersAtOnceAfterManySmallOnes() async throws {
+        let order = walkOrder(100), service = BatchFolderFixture()
+        await service.make(root: root, folders: 100, files: 1)
+        await service.setFolderSizes(root: root) { order[60...].contains(self.root + "/folder \($0)") ? 1 << 20 : 4_096 }
+        await service.configureListings(delays: Dictionary(uniqueKeysWithValues: order.map { ($0, Duration.milliseconds(1)) }), holds: [order[50]: order[63]])
+        let plan = try await check(service).get(), most = await service.mostBig, released = await service.heldListingReleased
+        XCTAssertEqual(plan.planned.count, 100); XCTAssertEqual(released, [order[50]: true])
+        XCTAssertEqual(most, OfflineFolderDownload.listingsAhead)
+    }
+
+    /// Every listing sent ahead on browsing's own channel is one that a tap waits behind.
+    func testACheckListsNoFurtherAheadThanASaveWhileItSharesBrowsingsChannel() async throws {
+        let order = walkOrder(100), service = BatchFolderFixture()
+        await service.make(root: root, folders: 100, files: 1)
+        await service.configureListings(delays: Dictionary(uniqueKeysWithValues: order.map { ($0, Duration.milliseconds(5)) }), holds: [order[40]: order[43]])
+        await service.shareChannel(from: root, watching: order)
+        let plan = try await check(service).get(), most = await service.mostWatched, released = await service.heldListingReleased
+        XCTAssertEqual(plan.planned.count, 100); XCTAssertEqual(released, [order[40]: true], "Still four at once")
+        XCTAssertEqual(most, OfflineFolderDownload.listingsAhead)
+    }
+
+    /// Browsing takes the only channel back part way, once the check already lists far ahead.
+    func testAWideCheckGoesBackToFourAheadOnceItSharesBrowsingsChannel() async throws {
+        let order = walkOrder(100), service = BatchFolderFixture()
+        await service.make(root: root, folders: 100, files: 1)
+        await service.configureListings(delays: Dictionary(uniqueKeysWithValues: order.map { ($0, Duration.milliseconds(5)) }), holds: [order[20]: order[35]])
+        await service.shareChannel(from: order[40], watching: order[75...])
+        let plan = try await check(service).get(), most = await service.mostWatched, released = await service.heldListingReleased
+        XCTAssertEqual(plan.planned.count, 100); XCTAssertEqual(released, [order[20]: true], "Sixteen at once by then")
+        XCTAssertEqual(most, OfflineFolderDownload.listingsAhead)
+    }
+
+    func testACheckAsksAgainAfterItsConnectionDrops() async throws {
+        let order = walkOrder(100), service = BatchFolderFixture()
+        await service.make(root: root, folders: 100, files: 1)
+        await service.configureListings(delays: Dictionary(uniqueKeysWithValues: order.map { ($0, Duration.milliseconds(1)) }), holds: [order[70]: order[85]])
+        await service.shareChannel(from: root, watching: order[..<30])
+        await service.configureDrops([(order[30], [:])])
+        let plan = try await check(service).get(), most = await service.mostWatched, released = await service.heldListingReleased
+        XCTAssertEqual(plan.planned.count, 100); XCTAssertEqual(most, OfflineFolderDownload.listingsAhead)
+        XCTAssertEqual(released, [order[70]: true], "Sixteen at once over a connection that allows more")
+    }
+
+    /// Sixteen listings under way when the connection drops.
+    private func dropping(_ others: [Int: Error] = [:], secondDrop: Bool = false, againHolds: [Int: Int] = [:], stuck: [Int: Duration] = [:]) async -> (BatchFolderFixture, [String]) {
+        let order = walkOrder(100), service = BatchFolderFixture()
+        await service.make(root: root, folders: 100, files: 1)
+        // Each takes a moment when made again, so that any made side by side overlap.
+        await service.configureListings(delays: Dictionary(uniqueKeysWithValues: order[30...45].map { ($0, Duration.milliseconds(5)) }),
+                                        holds: Dictionary(uniqueKeysWithValues: (30..<45).map { (order[$0], order[45]) }))
+        // The second drop comes with a listing made again, once the first has taken that folder's first listing.
+        await service.configureDrops([(order[45], Dictionary(uniqueKeysWithValues: others.map { (order[$0], $1) }))] + (secondDrop ? [(order[33], [:])] : []), with: Set(order[30..<45]),
+                                     againHolds: Dictionary(uniqueKeysWithValues: againHolds.map { (order[$0], order[$1]) }),
+                                     stuck: Dictionary(uniqueKeysWithValues: stuck.map { (order[$0], $1) }))
+        return (service, order)
+    }
+
+    /// Side by side, but from as few as at the start, since the server may come back slower than it was.
+    func testACheckListsWhatItsConnectionTookAgainFromFourAtOnceAndOnceEach() async throws {
+        let (service, order) = await dropping(againHolds: [31: 99])
+        let plain = BatchFolderFixture(); await plain.make(root: root, folders: 100, files: 1)
+        let expected = try await check(PlainFolderService(base: plain)).get()
+        let checking = Task { await self.check(service) }
+        func again() async -> Set<String> { Set(Dictionary(grouping: await service.listings, by: { $0 }).filter { $1.count > 1 }.keys) }
+        // The first is made again alone, to open the connection. The next one answers only once the test lets it.
+        try await waitUntil { await again().contains(order[34]) }
+        try await Task.sleep(for: .milliseconds(50))
+        let atFirst = await again()
+        XCTAssertEqual(atFirst, Set(order[30...34]), "Four at once, not the sixteen it had reached")
+        for _ in 0..<2 { _ = try await service.listDirectory(profile: profile, path: order[99]) }
+        let plan = try await checking.value.get()
+        XCTAssertEqual(plan.planned, expected.planned); XCTAssertEqual(plan.directories, expected.directories)
+        let counts = Dictionary(grouping: await service.listings, by: { $0 }).mapValues(\.count).filter { $0.key != order[99] }
+        XCTAssertEqual(Set(counts.filter { $0.value > 1 }.keys), Set(order[30...45]), "Only what was lost")
+        XCTAssertEqual(counts.values.max(), 2)
+    }
+
+    /// A listing that failed another way may do so again beside others, so each is made again alone, as in a save.
+    func testACheckListsAgainAloneUnlessOnlyTheConnectionFailed() async throws {
+        for (position, error) in [(30, RemoteFileError.timedOut), (38, .timedOut), (45, .securityFailure("changed")), (38, .permissionDenied)] {
+            let (service, order) = await dropping([position: error])
+            let plan = try await check(service).get(), most = await service.mostAgain
+            XCTAssertEqual(plan.planned.count, 100); XCTAssertEqual(most, 1, "\(error) at \(position)")
+            let counts = Dictionary(grouping: await service.listings, by: { $0 }).mapValues(\.count)
+            XCTAssertEqual(Set(counts.filter { $0.value > 1 }.keys), Set(order[30...45])); XCTAssertEqual(counts.values.max(), 2)
+        }
+    }
+
+    func testACheckEndsIfItsConnectionDropsAgainWhileItListsWhatWasLost() async throws {
+        let (service, order) = await dropping(secondDrop: true, againHolds: [31: 99, 32: 99])
+        guard case .failure(let error) = await check(service), case RemoteFileError.connectionEnded = error else { return XCTFail("Ended") }
+        let counts = Dictionary(grouping: await service.listings, by: { $0 }).mapValues(\.count)
+        XCTAssertEqual(counts.values.max(), 2, "One retry each"); XCTAssertEqual(counts[order[31]], 2)
+    }
+
+    func testACheckCancelledWhileItListsWhatWasLostListsNothingMore() async throws {
+        let (service, order) = await dropping(againHolds: [31: 99])
+        let worker = OfflineFolderDownload(directory: temporaryURL(), profile: profile, path: root, includeHidden: false, service: service,
+                                           oldFiles: [], fileLimit: 1 << 20, byteLimit: 1 << 30, countLimit: 1_000, limits: .init(), progress: { _ in })
+        let checking = Task { try await worker.prepare(planning: true) }
+        try await waitUntil { await service.listings.count { $0 == order[34] } == 2 }
+        checking.cancel()
+        try await Task.sleep(for: .milliseconds(20))
+        let before = await service.listings.count
+        _ = try await service.listDirectory(profile: profile, path: order[99]) // Lets the held one answer.
+        _ = try await service.listDirectory(profile: profile, path: order[99])
+        do { _ = try await checking.value; XCTFail("Cancelled") } catch is CancellationError { }
+        await worker.cancelAndDrain()
+        try await waitUntil { await service.activeListings == 0 }
+        let after = await service.listings.count
+        XCTAssertEqual(after, before + 2)
+    }
+
+    /// A listing the drop doesn't end holds the check up until its own deadline and no longer. That is a timeout, so
+    /// the rest are made again alone.
+    func testACheckWaitsForAListingTheDropDidNotEndOnlyUntilItsOwnDeadline() async throws {
+        let (service, order) = await dropping(stuck: [38: .milliseconds(100)])
+        let plan = try await check(service).get(), most = await service.mostAgain, cancelled = await service.stuckCancelled
+        XCTAssertEqual(plan.planned.count, 100); XCTAssertEqual(most, 1); XCTAssertEqual(cancelled, 0, "It timed out by itself")
+        let counts = Dictionary(grouping: await service.listings, by: { $0 }).mapValues(\.count)
+        XCTAssertEqual(Set(counts.filter { $0.value > 1 }.keys), Set(order[30...45])); XCTAssertEqual(counts.values.max(), 2)
+    }
+
+    func testCancellingACheckThatWaitsForAListingTheDropDidNotEndReturnsAtOnce() async throws {
+        let (service, order) = await dropping(stuck: [38: .seconds(3_600)])
+        let checking = Task { await self.check(service) }
+        // Everything else has ended, and nothing is made again until that one has.
+        try await waitUntil { let active = await service.activeListings, listed = await service.listings.count; return listed > 46 && active == 1 }
+        try await Task.sleep(for: .milliseconds(20))
+        let before = await service.listings
+        XCTAssertEqual(before.count { $0 == order[30] }, 1)
+        checking.cancel()
+        _ = await checking.value
+        let after = await service.listings.count, cancelled = await service.stuckCancelled
+        XCTAssertEqual(cancelled, 1, "Not after its hour"); XCTAssertEqual(after, before.count)
+    }
 }

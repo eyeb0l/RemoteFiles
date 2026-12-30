@@ -402,6 +402,11 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                                     progress: nil, closes: closes, partial: nil, resolvesLinks: resolvesLinks)
         }
     }
+    /// Answers from the session open now and does nothing else. See `BackgroundChannelSharing`.
+    func backgroundSharesBrowsing(profile: ConnectionProfile) -> Bool {
+        guard let session = active, session.profile == profile, !session.control.isCancelled, session.client.isConnected else { return false }
+        return session.walkUsesForeground
+    }
 
     /// Names are ready after two round trips: REALPATH and OPENDIR together, then the READDIRs. With
     /// `closes`, the listing returns without waiting a third for CLOSE, whose reply is checked afterwards.

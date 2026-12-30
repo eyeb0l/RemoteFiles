@@ -89,6 +89,9 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
         guard let service = existing(profile.id) else { return nil }
         return try await service.listDirectoryInBackground(profile: profile, path: path, resolvesLinks: resolvesLinks)
     }
+    func backgroundSharesBrowsing(profile: ConnectionProfile) async -> Bool {
+        await existing(profile.id)?.backgroundSharesBrowsing(profile: profile) ?? false
+    }
     func searchFolders(query: String, root: String, profile: ConnectionProfile, includeHidden: Bool,
                        limits: RemoteFolderSearch.Limits, content: RemoteFolderSearch.ContentLimits?,
                        options: SearchQueryOptions, partial: @escaping @Sendable (RemoteFolderSearch.Update) -> Void) async throws -> RemoteFolderSearch.Update? {
