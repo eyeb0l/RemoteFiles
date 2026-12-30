@@ -1480,7 +1480,7 @@ final class OverlappedDownloadTests: XCTestCase {
 
     /// A file that has arrived and waits its turn is not lost to an interruption, a removed connection or a quit.
     func testAnInterruptionKeepsFilesThatHaveArrivedAndWaitTheirTurn() async throws {
-        for (removed, given) in [(false, false), (true, false), (false, true), (true, true)] {
+        for removed in [false, true] {
             let (service, manager, directory) = try await queue(16)
             await service.holdAll()
             let ids = try (0..<16).map { try add($0, to: manager) }
@@ -1499,9 +1499,9 @@ final class OverlappedDownloadTests: XCTestCase {
                 finished += 1
                 if finished == 1 { Thread.sleep(forTimeInterval: 0.2) } // The others all arrive meanwhile.
                 guard finished == 3 else { return }
-                // Runs after the third file, before the fourth is given its turn or between that and its first step.
+                // Runs after the third file, before it gives up its turn. `FinishingTurns` keeps the next one received
+                // from then until its turn begins, as the test below checks.
                 Task { @MainActor in
-                    if given { await Task.yield() }
                     stopping = true
                     if removed { await manager.interrupt(reason: "Stopped", where: { $0.profile == profile }) }
                     else { await manager.interruptNow(reason: "Stopped").value }
@@ -1519,6 +1519,42 @@ final class OverlappedDownloadTests: XCTestCase {
                 try checkBytes(ids, queue)
             }
         }
+    }
+
+    /// An interruption keeps the files counted as received. One in line counts until its turn begins, not only until it is given.
+    func testAFileInLineCountsAsReceivedUntilItsTurnBegins() async throws {
+        let line = FinishingTurns(), files = (0..<5).map { _ in UUID() }
+        var began: [UUID] = []
+        func ask(_ id: UUID) -> Task<Void, Never> { Task { await line.turnToFinish(id); began.append(id) } }
+        await line.turnToFinish(files[0])
+        XCTAssertEqual(line.received, [], "Nobody is ahead of the first")
+        let second = ask(files[1])
+        try await waitUntil { line.received == [files[1]] }
+        let third = ask(files[2])
+        try await waitUntil { line.received == [files[1], files[2]] }
+        // One still in line and one that never joined it have no turn to give away.
+        line.nextTurn(after: files[2]); line.nextTurn(after: files[3])
+        // Nothing else runs between these two lines, so the second file has been given its turn and has not begun.
+        line.nextTurn(after: files[0])
+        XCTAssertEqual(line.received, [files[1], files[2]])
+        await second.value
+        XCTAssertEqual(line.received, [files[2]]); XCTAssertEqual(began, [files[1]])
+        // The second has the turn now, so another waits behind the third, and the first can't give it away again.
+        line.nextTurn(after: files[0])
+        let fourth = ask(files[3])
+        try await waitUntil { line.received == [files[2], files[3]] }
+        line.nextTurn(after: files[1])
+        XCTAssertEqual(line.received, [files[2], files[3]])
+        await third.value
+        XCTAssertEqual(line.received, [files[3]])
+        line.nextTurn(after: files[2])
+        await fourth.value
+        XCTAssertEqual(began, [files[1], files[2], files[3]]); XCTAssertEqual(line.received, [])
+        // Nobody is left in line, so the next to arrive goes straight through.
+        line.nextTurn(after: files[3])
+        _ = ask(files[4])
+        try await waitUntil { began.last == files[4] }
+        XCTAssertEqual(line.received, [])
     }
 
     /// Killed with no warning while files wait their turn, the app reopens with none of them taken for finished, nor the

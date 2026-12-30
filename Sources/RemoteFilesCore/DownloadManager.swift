@@ -51,6 +51,28 @@ public enum DownloadManagerError: LocalizedError {
     }
 }
 
+/// Files whose bytes have all arrived wait here while another is checked, protected and saved, so that several
+/// arriving together leave the main actor free between them. An interruption counts them as received.
+@MainActor final class FinishingTurns {
+    private var finishing: UUID?
+    private var turns: [(id: UUID, begin: CheckedContinuation<Void, Never>)] = []
+    /// Those waiting, until their turn has begun.
+    private(set) var received: Set<UUID> = []
+    func turnToFinish(_ id: UUID) async {
+        guard finishing != nil else { finishing = id; return }
+        received.insert(id)
+        await withCheckedContinuation { turns.append((id, $0)) }
+        received.remove(id)
+    }
+    /// Every file calls this as it ends. One that failed before its turn has none to give away.
+    func nextTurn(after id: UUID) {
+        guard finishing == id else { return }
+        let next = turns.isEmpty ? nil : turns.removeFirst()
+        finishing = next?.id
+        next?.begin.resume()
+    }
+}
+
 /// A bounded, persistent queue of original bytes. One lane runs at a time: a single file, or several small ones side
 /// by side on one connection. Cancellation keeps a file's place occupied until the transport actually drains.
 @MainActor @Observable
@@ -108,25 +130,7 @@ public final class DownloadManager {
         /// completing. `lost` has those that went back to the queue as the connection dropped, and why (`settleLoss`).
         var opened = false, endedOne = false
         var lost: [UUID: Error] = [:]
-        /// Files whose bytes have all arrived wait here while another is checked, protected and saved, so that several
-        /// arriving together leave the main actor free between them. An interruption counts them as received.
-        private var finishing: UUID?
-        private var turns: [(id: UUID, begin: CheckedContinuation<Void, Never>)] = []
-        /// Those waiting, until their turn has begun.
-        private(set) var received: Set<UUID> = []
-        func turnToFinish(_ id: UUID) async {
-            guard finishing != nil else { finishing = id; return }
-            received.insert(id)
-            await withCheckedContinuation { turns.append((id, $0)) }
-            received.remove(id)
-        }
-        /// Every file calls this as it ends. One that failed before its turn has none to give away.
-        func nextTurn(after id: UUID) {
-            guard finishing == id else { return }
-            let next = turns.isEmpty ? nil : turns.removeFirst()
-            finishing = next?.id
-            next?.begin.resume()
-        }
+        let finishing = FinishingTurns()
         init(leader: ManagedDownload, service: any RemoteFileService, batch: SnapshotTransferBatch?, overlapped: Bool) {
             self.leader = leader; self.service = service; self.batch = batch; self.overlapped = overlapped
         }
@@ -422,7 +426,7 @@ public final class DownloadManager {
 
     /// A file that has all its bytes and only waits its turn to be secured keeps them, and is secured as after an unlock.
     private func markInterrupted(at index: Int, reason: String) {
-        if lane?.received.contains(items[index].id) == true {
+        if lane?.finishing.received.contains(items[index].id) == true {
             items[index].partialVersion = nil; items[index].state = .pendingFinalization
         } else {
             items[index].state = .interrupted; items[index].message = reason
@@ -544,7 +548,7 @@ public final class DownloadManager {
             await self?.finish(item, in: lane)
             // Whatever else is waiting for the main actor goes first, and files that arrived meanwhile join the line.
             await Task.yield()
-            lane.nextTurn(after: item.id)
+            lane.finishing.nextTurn(after: item.id)
         }
     }
     /// One file from its first request to its final state, with nothing left on disk that its state doesn't keep.
@@ -592,7 +596,7 @@ public final class DownloadManager {
             }
             if let index = index(item.id), items[index].state == .downloading || items[index].state == .paused {
                 items[index].receivedBytes = size.uint64Value
-                await lane.turnToFinish(item.id)
+                await lane.finishing.turnToFinish(item.id)
             }
             if let index = index(item.id),
                items[index].state == .downloading || items[index].state == .paused || items[index].state == .pendingFinalization {
@@ -686,7 +690,7 @@ public final class DownloadManager {
         }
         // While others wait their turn to finish, the last of them fills every place at once: one look at the free
         // storage and one save, rather than one of each per file.
-        let next = removeWhenFinished.contains(item.id) || !lane.received.isEmpty ? false : startNext()
+        let next = removeWhenFinished.contains(item.id) || !lane.finishing.received.isEmpty ? false : startNext()
         if !lane.reserved.isEmpty {
             lane.runs.removeValue(forKey: item.id)
             leave(item.id)
