@@ -3260,3 +3260,171 @@ private actor ResumeStartRecorder {
     private(set) var values: [Start] = []
     func record(version: RemoteFileVersion?, offset: UInt64) { values.append(.init(version: version, offset: offset)) }
 }
+
+/// Videos shown while they download, over a real connection. Nothing here decodes one: any bytes will do.
+final class ArrivingMediaIntegrationTests: XCTestCase {
+    private struct Rig {
+        let fixture: OpenSSHFixture, stores: OpenSSHStores, service: SFTPRemoteFileService, profile: ConnectionProfile
+        let resolver: RemoteResourceResolver, cache: URL, clip: URL, bytes: Data
+        var location: RemoteDocumentLocation { .init(profile: profile, path: clip.path) }
+        var cached: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: cache.path)) ?? []).filter { $0.hasSuffix(".resource") } }
+    }
+    private func rig(size: Int = 6_000_000, port: Int? = nil, fileLimit: Int = 128 * 1024 * 1024) async throws -> Rig {
+        let fixture = try OpenSSHFixture(port: port), stores = try OpenSSHStores(fixture: fixture)
+        let key = try await stores.identity.generate(name: "Arriving media")
+        try fixture.authorize(key.publicKey)
+        try await stores.trustFixtureHost()
+        let profile = try await stores.profile(identity: key), service = stores.service(), cache = temporaryURL()
+        // Its own folder, whose path is what the server calls it.
+        let folder = URL(fileURLWithPath: fixture.files + "/arriving-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { await service.disconnect(); try? FileManager.default.removeItem(at: folder) }
+        var bytes = Data(count: size)
+        bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+        let clip = folder.appendingPathComponent("clip.mp4")
+        try bytes.write(to: clip)
+        return Rig(fixture: fixture, stores: stores, service: service, profile: profile,
+                   resolver: RemoteResourceResolver(service: CoalescingFileService(base: service), directory: cache, fileLimit: fileLimit),
+                   cache: cache, clip: clip, bytes: bytes)
+    }
+
+    func testTheEndArrivesFirstWhenAskedForAndTheWholeFileIsFetchedOnceAndKept() async throws {
+        let rig = try await rig()
+        let size = rig.bytes.count, asked = LockedList<Int>(), index = LockedList<Data>(), missing = LockedCount()
+        let preview = try await rig.resolver.localFileForPreview(for: "clip.mp4", in: rig.location, arriving: { media in
+            asked.add(media.requestCount)
+            // Held here, the download has begun nothing: these bytes are the first it is asked for after the start.
+            Task {
+                index.add((try? await media.read(at: size - 1_000, upTo: 1_000)) ?? Data())
+                if !media.isComplete { missing.increment() }
+            }
+            try? await waitUntil { media.readerCount == 1 }
+        })
+        XCTAssertEqual(asked.values, [0], "Offered once, before any of its bytes were asked for")
+        try await waitUntil { !index.values.isEmpty }
+        XCTAssertEqual(index.values, [rig.bytes.suffix(1_000)])
+        XCTAssertEqual(missing.value, 1, "The end was there before the rest")
+        XCTAssertEqual(try Data(contentsOf: preview.file), rig.bytes)
+        let metrics = await rig.service.metrics()
+        XCTAssertEqual(metrics.bytesReceived, size, "Out of order, but every byte once")
+        // The copy is the one any later opening uses.
+        let again = try await rig.resolver.localFileForPreview(for: "clip.mp4", in: rig.location, arriving: { _ in XCTFail("A cached file has nothing to wait for") })
+        XCTAssertEqual(again.file, preview.file)
+        let after = await rig.service.metrics()
+        XCTAssertEqual(after.fileOperations, metrics.fileOperations)
+        XCTAssertEqual(rig.cached.count, 1)
+    }
+
+    func testNothingIsOfferedBeforeTheServerThePathAndTheSizeAreChecked() async throws {
+        let rig = try await rig(size: 200_000, fileLimit: 100_000), offered = LockedCount()
+        let arrival: MediaArrivalHandler = { _ in offered.increment() }
+        do {
+            _ = try await rig.resolver.localFileForPreview(for: "clip.mp4", in: rig.location, arriving: arrival)
+            XCTFail("Over the limit")
+        } catch RemoteFileError.tooLarge(let limit) { XCTAssertEqual(limit, 100_000) }
+        // A name in the folder that leads outside it.
+        let outside = rig.clip.deletingLastPathComponent().appendingPathComponent("outside.mp4")
+        try FileManager.default.createSymbolicLink(atPath: outside.path, withDestinationPath: rig.fixture.directory + "/outside.md")
+        do {
+            _ = try await rig.resolver.localFileForPreview(for: "outside.mp4", in: rig.location, arriving: arrival)
+            XCTFail("Outside the folder")
+        } catch RemoteResourceError.outsideDocument { }
+        // A saved result whose root is no longer the server's own name for it.
+        let alias = RemoteDocumentLocation(profile: rig.profile, path: rig.clip.path, canonicalRoot: rig.fixture.directory + "/root-alias")
+        do {
+            _ = try await rig.resolver.localFileForPreview(for: "clip.mp4", in: alias, arriving: arrival)
+            XCTFail("Not the canonical root")
+        } catch RemoteDocumentLinkError.outsideConnection { }
+        await rig.service.disconnect()
+        try await rig.stores.trust.reset(endpoint: rig.fixture.endpoint)
+        do {
+            _ = try await rig.resolver.localFileForPreview(for: "clip.mp4", in: rig.location, arriving: arrival)
+            XCTFail("The host key isn't trusted")
+        } catch HostTrustError.unknown { }
+        XCTAssertEqual(offered.value, 0)
+        XCTAssertEqual(rig.cached, [])
+    }
+
+    func testAFileThatChangesUnderItsPlayerEndsTheDownloadAndIsNotKept() async throws {
+        let rig = try await rig()
+        let changed = LockedTestFlag()
+        do {
+            _ = try await rig.resolver.localFileForPreview(for: "clip.mp4", in: rig.location, arriving: { _ in
+                // The same length and the same file, so only its modification time tells.
+                guard changed.setOnce(), let handle = try? FileHandle(forWritingTo: rig.clip) else { return }
+                try? handle.write(contentsOf: Data(count: 100)); try? handle.close()
+                try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 60)], ofItemAtPath: rig.clip.path)
+            })
+            XCTFail("Part of one version and part of another")
+        } catch RemoteResourceError.changed { }
+        XCTAssertEqual(rig.cached, [])
+        // Replaced by name instead, the open file is still whole.
+        let old = try Data(contentsOf: rig.clip), replaced = LockedTestFlag()
+        let preview = try await rig.resolver.localFileForPreview(for: "clip.mp4", in: rig.location, arriving: { _ in
+            guard replaced.setOnce() else { return }
+            try? Data("another file".utf8).write(to: rig.clip, options: .atomic)
+        })
+        XCTAssertEqual(try Data(contentsOf: preview.file), old)
+    }
+
+    func testLeavingEndsTheDownloadForItsPlayerToo() async throws {
+        let rig = try await rig(size: 60_000_000)
+        let offered = LockedList<ArrivingMedia>()
+        let load = Task { try await rig.resolver.localFileForPreview(for: "clip.mp4", in: rig.location, arriving: { offered.add($0) }) }
+        try await waitUntil { !offered.values.isEmpty }
+        load.cancel()
+        do { _ = try await load.value; XCTFail("A cancelled opening must not return") } catch is CancellationError { }
+        let media = try XCTUnwrap(offered.values.first)
+        try await waitUntil { media.hasFailed || media.isComplete }
+        XCTAssertTrue(media.hasFailed)
+        XCTAssertEqual(rig.cached, [])
+        // The connection is still good for browsing.
+        let folder = try await rig.service.listDirectory(profile: rig.profile, path: rig.clip.deletingLastPathComponent().path)
+        XCTAssertEqual(folder.entries.count, 1)
+    }
+
+    func testBrowsingAnswersWhileAVideoArrives() async throws {
+        let rig = try await rig(size: 60_000_000)
+        let listed = LockedCount(), whileArriving = LockedCount()
+        let folder = rig.clip.deletingLastPathComponent().path
+        _ = try await rig.service.listDirectory(profile: rig.profile, path: folder)
+        _ = try await rig.resolver.localFileForPreview(for: "clip.mp4", in: rig.location, arriving: { media in
+            Task {
+                for _ in 0..<3 {
+                    guard (try? await rig.service.listDirectory(profile: rig.profile, path: folder)) != nil else { return }
+                    listed.increment()
+                    if !media.isComplete { whileArriving.increment() }
+                }
+            }
+        })
+        try await waitUntil { listed.value == 3 }
+        XCTAssertGreaterThan(whileArriving.value, 0)
+    }
+
+    #if os(macOS)
+    func testAServerWithOneChannelStillShowsAVideoWhileItArrivesAndBrowsesAfterwards() async throws {
+        let limited = try await startLimitedSSHD(sessions: 1)
+        let fixture = try OpenSSHFixture()
+        let key = try String(contentsOfFile: fixture.directory + "/host.pub", encoding: .utf8)
+        let stores = try OpenSSHStores(fixture: OpenSSHFixture(port: limited.port))
+        let identity = try await stores.identity.generate(name: "One channel")
+        try fixture.authorize(identity.publicKey)
+        try await stores.trust.trustUnknown(endpoint: HostEndpoint(host: "127.0.0.1", port: limited.port),
+                                            key: HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: key)))
+        let profile = try await stores.profile(identity: identity), service = stores.service()
+        let folder = URL(fileURLWithPath: fixture.files + "/arriving-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { await service.disconnect(); try? FileManager.default.removeItem(at: folder) }
+        let bytes = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 7) }), clip = folder.appendingPathComponent("clip.mp4")
+        try bytes.write(to: clip)
+        _ = try await service.listDirectory(profile: profile, path: folder.path)
+        let resolver = RemoteResourceResolver(service: service, directory: temporaryURL()), offered = LockedCount()
+        let preview = try await resolver.localFileForPreview(for: "clip.mp4", in: .init(profile: profile, path: clip.path),
+                                                             arriving: { _ in offered.increment() })
+        XCTAssertEqual(offered.value, 1)
+        XCTAssertEqual(try Data(contentsOf: preview.file), bytes)
+        let listing = try await service.listDirectory(profile: profile, path: folder.path)
+        XCTAssertEqual(listing.entries.map(\.name), ["clip.mp4"])
+    }
+    #endif
+}

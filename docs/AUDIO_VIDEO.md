@@ -15,6 +15,22 @@ the total; if it is unavailable or a growing file exceeds it, the UI reports onl
 bytes downloaded. EOF supplies the actual final size. Cache hits report completion
 immediately, and the screen switches to preparing the preview after transfer.
 
+An MP4, M4V, MOV, 3GP or 3G2 video that isn't cached is shown while it downloads. It is still one
+download, on one channel and one open file handle, into the same protected file. Only its order follows
+the player: bytes the player is waiting for come first, then those after them, then whatever was passed
+over. No byte is fetched twice, so a video watched to its end uses the data it always did, and the
+finished file is the copy the cache keeps. Leaving earlier ends the download and keeps nothing.
+The host key, identity, sign-in, canonical path, file type and size limit are checked before the player is
+given the file. The file's size and modification time must stay as they were when it was opened: they are
+looked at while it downloads and at the end, and a change stops the video with a retryable explanation,
+after which a retry waits for the whole file. A lost connection stops the video with its own
+explanation, and a retry goes on from the same place. Such a download fails after 60 seconds without a byte
+rather than 180 seconds in all, since playing may take longer than that.
+The player must first find an MP4 or QuickTime file: anything else under one of those names, such as a
+playlist, never reaches it. If it can't open the file early, the download finishes and the whole file is
+judged as described above. All other formats, the demo, refreshes of a video already shown and servers that
+don't report a size also download first.
+
 Standalone images, PDFs, audio and video check the remote file before opening,
 even within the cache's five-minute freshness window. A successful live check or
 transfer can report Connected; local decoding and playback preparation cannot.
@@ -31,7 +47,9 @@ canonical-root checks and cannot use the connectivity fallback.
 
 Refreshes also show transfer progress above the previously loaded copy.
 Playback starts only when
-the user presses Play after the download finishes. Video renders through AVKit
+the user presses Play: as soon as a video is shown, or for other files after the download finishes.
+While a video waits for more of its file, a progress indicator labelled “Buffering” covers it, Play/Pause
+keeps working, and playback continues by itself. A note says that the rest is still downloading. Video renders through AVKit
 at its own shape, as large as fits, with no black bars of its own; on a landscape
 iPhone the controls sit beside it rather than beneath. The controls stay outside
 the video and follow the system players' layout: a seek bar with elapsed and
@@ -46,12 +64,15 @@ refreshes label the previous copy. Runtime playback failures show the same
 recovery guidance.
 
 The player uses a protected temporary hard link (or copy) with the original
-extension so cache eviction and refresh cannot remove its active bytes.
+extension so cache eviction and refresh cannot remove its active bytes. A video shown while it downloads is
+read through the download's own open file instead, with the same effect.
 AVFoundation forbids every external media reference, including local reference
-movies and references to web resources. There is no web player or transcoding
+movies and references to web resources. This holds for a file still downloading, whose address means
+nothing outside the app. There is no web player or transcoding
 service. Playback and its temporary file are released when leaving the preview,
 disconnecting or backgrounding; returning from the background reloads the open
-preview paused at its previous timestamp without autoplaying. While the app is
+preview paused at its previous timestamp without autoplaying, and downloads again a video that had not
+finished downloading. Full screen does not interrupt a download. While the app is
 only inactive, under Control Centre or a system prompt, playback pauses and
 keeps its position. Unplugging headphones or losing the audio output route
 pauses playback; a system audio interruption pauses playback and resumes only

@@ -1414,3 +1414,80 @@ private actor AttestingTransportMock: FakeFileService, HostKeyAttesting {
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(bytes.count))
     }
 }
+
+/// The order a video's bytes are asked for while it plays, and what its readers see.
+final class ArrivingMediaTests: XCTestCase {
+    private func media(_ size: Int) throws -> (ArrivingMedia, Data, URL) {
+        let url = temporaryURL()
+        XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+        return (try ArrivingMedia(file: url, size: size), Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8) }), url)
+    }
+    /// Starts a read and waits until it counts as waiting, which shows in what is asked for next.
+    private func waiting(_ media: ArrivingMedia, at offset: Int) async throws -> Task<Data, Error> {
+        let before = media.readerCount
+        let read = Task { try await media.read(at: offset, upTo: 1_000) }
+        try await waitUntil { media.readerCount > before }
+        return read
+    }
+
+    func testAWaitingReaderIsServedFirstAndEveryByteIsAskedForOnce() async throws {
+        let (media, bytes, url) = try media(1_000)
+        XCTAssertEqual(media.nextRequest(upTo: 100), 0..<100)
+        // The index at the end of a file, wanted before anything between.
+        let index = try await waiting(media, at: 850)
+        XCTAssertEqual(media.nextRequest(upTo: 100), 850..<950)
+        // A second reader has nothing ahead of it yet, so it goes before more for the first.
+        let sound = try await waiting(media, at: 400)
+        XCTAssertEqual(media.nextRequest(upTo: 100), 400..<500)
+        try media.store(bytes[850..<950], for: 850..<950)
+        try media.store(bytes[400..<500], for: 400..<500)
+        let end = try await index.value, middle = try await sound.value
+        XCTAssertEqual(end, bytes[850..<950])
+        XCTAssertEqual(middle, bytes[400..<500])
+        // With nobody waiting it carries on from the last place, then goes back for what was passed over.
+        var rest: [Range<Int>] = []
+        while let range = media.nextRequest(upTo: 200) { rest.append(range) }
+        XCTAssertEqual(rest, [500..<700, 700..<850, 950..<1_000, 100..<300, 300..<400])
+        XCTAssertFalse(media.isComplete)
+        for range in rest + [0..<100] { try media.store(bytes[range], for: range) }
+        media.finish(nil)
+        XCTAssertTrue(media.isComplete)
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+        // The bytes stay readable when the cache moves the file away or evicts it.
+        try FileManager.default.removeItem(at: url)
+        let kept = try await media.read(at: 990, upTo: 1_000), past = try await media.read(at: 1_000, upTo: 10)
+        XCTAssertEqual(kept, bytes[990...])
+        XCTAssertTrue(past.isEmpty)
+    }
+
+    func testAShortReplyIsAskedForAgainAndAnOversizedOneIsRefused() async throws {
+        let (media, bytes, _) = try media(300)
+        let first = try XCTUnwrap(media.nextRequest(upTo: 200))
+        try media.store(bytes[0..<50], for: first)
+        XCTAssertEqual(media.nextRequest(upTo: 150), 50..<200, "What a short reply left out comes next")
+        XCTAssertThrowsError(try media.store(Data(count: 151), for: 50..<200)) { error in
+            guard case RemoteFileError.tooLarge = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertThrowsError(try media.store(Data(), for: 50..<200), "The file ends before the size it opened with") { error in
+            guard case RemoteResourceError.changed = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
+    func testReadersLearnThatTheDownloadEndedAndACancelledOneLeaves() async throws {
+        let (media, bytes, _) = try media(300)
+        let cancelled = try await waiting(media, at: 200)
+        cancelled.cancel()
+        do { _ = try await cancelled.value; XCTFail("A cancelled read must not return") } catch is CancellationError { }
+        XCTAssertEqual(media.readerCount, 0)
+        XCTAssertEqual(media.nextRequest(upTo: 100), 0..<100, "Nobody waits for the bytes a cancelled reader wanted")
+        try media.store(bytes[0..<100], for: 0..<100)
+        let waiting = try await waiting(media, at: 200)
+        media.finish(RemoteFileError.connectionEnded)
+        do { _ = try await waiting.value; XCTFail("The bytes never arrived") } catch RemoteFileError.connectionEnded { }
+        do { _ = try await media.read(at: 100, upTo: 1); XCTFail("The bytes will never arrive") } catch RemoteFileError.connectionEnded { }
+        let arrived = try await media.read(at: 0, upTo: 100)
+        XCTAssertEqual(arrived, bytes[0..<100])
+        XCTAssertTrue(media.hasFailed)
+        XCTAssertFalse(media.isComplete)
+    }
+}
