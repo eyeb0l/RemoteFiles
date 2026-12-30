@@ -3,7 +3,7 @@ import XCTest
 import Foundation
 import Crypto
 import NIOSSH
-import RemoteFilesCore
+@testable import RemoteFilesCore
 @testable import RemoteFilesUI
 
 final class FolderBrowsingTests: XCTestCase {
@@ -117,6 +117,199 @@ final class FolderBrowsingTests: XCTestCase {
             }
             XCTAssertEqual(try source.matches(query, hidden: false).map(\.id.path),
                            (exact + fuzzy).map { RemotePathKey($0.path) }, query)
+        }
+    }
+
+    /// The matcher as it was before it tried every word cheaply first, kept as the meaning of a match.
+    private enum WordInTurnMatcher {
+        static func matches(_ sources: QuickOpenSources, _ query: String, hidden: Bool) throws -> [QuickOpenSources.Hit] {
+            let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+            let terms = words.map { word -> (String, [UInt8]?) in
+                let ascii = word.utf8.allSatisfy { (32...126).contains($0) }
+                return (word, ascii ? Array(word.lowercased().utf8) : nil)
+            }
+            var seen = Set<QuickOpenSources.Hit.ID>(), hits: [QuickOpenSources.Hit] = [], approximate: [QuickOpenSources.Hit] = []
+            let short = words.count == 1 && (3...40).contains(query.utf8.count) ? Array(query.lowercased()) : []
+            func fuzzy(_ name: String) -> Bool {
+                guard !short.isEmpty, approximate.count < 20 else { return false }
+                var i = 0
+                for c in name.lowercased() where c == short[i] {
+                    i += 1
+                    if i == short.count { return true }
+                }
+                return false
+            }
+            func add(_ server: UUID, _ entry: RemoteEntry, pin: OfflinePin? = nil) {
+                guard entry.kind == .file || entry.kind == .directory else { return }
+                let exact = terms.allSatisfy { word, needle in
+                    if let needle, FolderFilter.cannotContain(needle, in: entry.path, caseSensitive: false) { return false }
+                    return entry.path.localizedStandardContains(word)
+                }
+                guard exact || fuzzy(entry.name),
+                      hidden || !RemotePath.components(of: entry.path).contains(where: RemotePath.isHidden) else { return }
+                let hit = QuickOpenSources.Hit(server: server, entry: entry, pin: pin)
+                guard seen.insert(hit.id).inserted else { return }
+                if exact { hits.append(hit) } else { approximate.append(hit) }
+            }
+            for (id, entry) in sources.locations {
+                try Task.checkCancellation()
+                add(id, entry)
+                if hits.count == 100 { return hits }
+            }
+            for pin in sources.pins {
+                try Task.checkCancellation()
+                add(pin.connectionID, .init(name: pin.filename, path: pin.path, kind: .file), pin: pin)
+                if hits.count == 100 { return hits }
+            }
+            for (id, folder) in sources.folders {
+                for row in folder.rows {
+                    try Task.checkCancellation()
+                    add(id, row.entry)
+                    if hits.count >= 100 { break }
+                }
+                if hits.count >= 100 { break }
+            }
+            return hits + approximate.prefix(max(0, 100 - hits.count))
+        }
+    }
+
+    private struct Seeded: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    /// Folders, names and words chosen to meet in awkward ways: accents written both ways, names that start with
+    /// a mark, letters that fold to two, words that reach across a slash, and rows whose path isn't folder and name.
+    private func quickOpenCorpus(_ random: inout Seeded) -> QuickOpenSources {
+        let parents = ["srv", "archive", "finance", "Finance", "2026", "Zoë", "Zoe\u{308}", "ÅR", "\u{301}x", "東京", "straße", "ﬁle",
+                       "x\u{600}", "İst", "a b", "signed", ".git", ".Privé", "back\\slash"]
+        let pieces = ["report", "Report", "REPORT", "signed", "budget", "Büdget", "bu\u{308}dget", "\u{301}acute", "\u{338}s", "\u{200D}join",
+                      "ﬁnance", "ＳＩＧＮＥＤ", "résumé", "ß", "ss", "final", "-2026", "i", "I", "ı", " ", ".pdf", ".md", ".hidden"]
+        let kinds: [RemoteEntry.Kind] = [.file, .file, .file, .file, .directory, .symlink, .other]
+        let servers = [UUID(), UUID()]
+        func path(_ random: inout Seeded) -> String {
+            "/" + (0..<Int.random(in: 0...4, using: &random)).map { _ in parents.randomElement(using: &random)! }.joined(separator: "/")
+        }
+        var folders: [(UUID, FolderListing)] = [], all: [(UUID, RemoteEntry)] = []
+        for _ in 0..<Int.random(in: 1...4, using: &random) {
+            let folder = path(&random), server = servers.randomElement(using: &random)!
+            let rows = (0..<Int.random(in: 0...40, using: &random)).map { _ -> RemoteEntry in
+                let name = (0..<Int.random(in: 1...4, using: &random)).map { _ in pieces.randomElement(using: &random)! }.joined()
+                let elsewhere = Int.random(in: 0..<12, using: &random) == 0
+                return RemoteEntry(name: name, path: elsewhere ? path(&random) + "/signed.pdf" : RemotePath.appending(name, to: folder),
+                                   kind: kinds.randomElement(using: &random)!)
+            }
+            folders.append((server, FolderListing(DirectorySnapshot(path: folder, entries: rows))))
+            all += rows.map { (server, $0) }
+        }
+        let locations = (0..<6).compactMap { _ in all.randomElement(using: &random) }
+        let pins = (0..<6).compactMap { _ in all.randomElement(using: &random) }.map { server, entry in
+            OfflinePin(id: UUID(), connectionID: server, connectionName: "Server", routeKey: "", path: entry.path, filename: entry.name,
+                       previewFilename: nil, byteCount: 1, savedAt: early, blobID: UUID(), digest: "")
+        }
+        return QuickOpenSources(locations: locations, folders: folders, pins: pins)
+    }
+
+    private func assertSameQuickOpenHits(_ sources: QuickOpenSources, _ query: String, file: StaticString = #filePath,
+                                         line: UInt = #line) throws -> Int {
+        var count = 0
+        for hidden in [false, true] {
+            let expected = try WordInTurnMatcher.matches(sources, query, hidden: hidden)
+            let found = try sources.matches(query, hidden: hidden)
+            XCTAssertEqual(found.map(\.id), expected.map(\.id), "\(query.debugDescription), hidden \(hidden)", file: file, line: line)
+            count += expected.count
+        }
+        return count
+    }
+
+    func testQuickOpenFindsWhatAskingFoundationAboutEachWordInTurnFinds() throws {
+        let words = ["report", "REPORT", "finance", "fi", "2026", "signed", "SIGNED", "ss", "/", "/s", "e/", "oe/", "/2026/r", "zoe", "Zoë",
+                     "zoe\u{308}", "budget", "bü", ".", "\u{301}", "\u{301}a", "/\u{301}", "a", "i", "I", "İ", "md", "26/bud", "\\", "rpt", "zqx"]
+        func orders(_ words: [String]) -> [[String]] {
+            words.count < 2 ? [words] : words.indices.flatMap { index -> [[String]] in
+                var rest = words
+                let first = rest.remove(at: index)
+                return orders(rest).map { [first] + $0 }
+            }
+        }
+        var random = Seeded(state: 20_261_229), found = 0
+        for _ in 0..<40 {
+            let sources = quickOpenCorpus(&random)
+            for word in words { found += try assertSameQuickOpenHits(sources, word) }
+            for count in [2, 2, 2, 3, 3, 4] {
+                let chosen = (0..<count).map { _ in words.randomElement(using: &random)! }
+                for order in orders(chosen) { found += try assertSameQuickOpenHits(sources, order.joined(separator: " ")) }
+            }
+        }
+        XCTAssertGreaterThan(found, 20_000, "The corpus must keep giving the words something to find")
+        // In a path that isn't all ASCII, Foundation passes over a control character inside a word that starts with
+        // a digit, so such a name matches without holding the word's bytes. Ruling names out by their bytes is safe
+        // only because `cannotContain` leaves any name that isn't printable ASCII to Foundation.
+        let rows = ["2\u{1}026.pdf", "20\u{7F}26.pdf", "other.pdf"].map { RemoteEntry(name: $0, path: "/srv/Zoë/" + $0, kind: .file) }
+        let sources = QuickOpenSources(locations: [], folders: [(UUID(), FolderListing(DirectorySnapshot(path: "/srv/Zoë", entries: rows)))], pins: [])
+        for query in ["2026", "srv 2026", "2026 pdf"] {
+            XCTAssertEqual(try sources.matches(query, hidden: false).count, 2, query)
+            _ = try assertSameQuickOpenHits(sources, query)
+        }
+    }
+
+    func testQuickOpenLimitsHoldInAFolderOutsideASCII() async throws {
+        let server = UUID()
+        for folder in ["/srv/finance/2026", "/srv/Zoë/finance/2026", "/srv/Zoe\u{308}/.finance/2026"] {
+            let rows = (0..<300).map { index in
+                let name = index % 9 == 0 ? "Büdget-\(index).pdf" : "Budget-\(index)" + (index % 2 == 0 ? "-signed.pdf" : ".pdf")
+                return RemoteEntry(name: name, path: folder + "/" + name, kind: .file)
+            }
+            let sources = QuickOpenSources(locations: [(server, rows[1])], folders: [(server, FolderListing(DirectorySnapshot(path: folder, entries: rows)))],
+                                           pins: [])
+            for query in ["", "budget", "bgt", "finance signed", "signed finance", "finance 2026 signed", "2026/budget signed", "signed zoe", "zqx budget"] {
+                _ = try assertSameQuickOpenHits(sources, query)
+            }
+            XCTAssertEqual(try sources.matches("finance budget", hidden: true).count, 100)
+            XCTAssertEqual(try sources.matches("bgt", hidden: true).count, 20, "Approximate names have their own limit")
+            let stopped = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try sources.matches("finance signed", hidden: true)
+            }
+            do { _ = try await stopped.value; XCTFail("A cancelled search must stop") } catch { XCTAssertTrue(error is CancellationError) }
+        }
+    }
+
+    /// Quick Open's matcher beside the one it replaced, on the most rows the app remembers. Opt-in, as in docs/PERFORMANCE.md.
+    func testQuickOpenTiming() throws {
+        let environment = ProcessInfo.processInfo.environment
+        let measuring = environment["REMOTEFILES_PERFORMANCE_BENCHMARK"] == "1"
+        let recorder = BenchmarkRecorder(label: environment["REMOTEFILES_BENCHMARK_LABEL"] ?? "unlabelled")
+        defer { recorder.flush() }
+        let sizes = (environment["REMOTEFILES_BENCHMARK_SIZES"] ?? (measuring ? "1000,40000,250000" : "100")).split(separator: ",").compactMap { Int($0) }
+        let runs = measuring ? Int(environment["REMOTEFILES_BENCHMARK_RUNS"] ?? "") ?? 5 : 1
+        for size in sizes {
+            for (shape, folder) in [("ascii", "/srv/archive/finance/2026"), ("unicode", "/srv/Zoë/finance/2026")] {
+                let rows = (0..<size).map { index in
+                    let name = index == size - 1 ? "zzzend-signed.pdf" : "Budget-Q4-report-\(1_000_000 + index).pdf"
+                    return RemoteEntry(name: name, path: folder + "/" + name, kind: .file)
+                }
+                let sources = QuickOpenSources(locations: [], folders: [(UUID(), FolderListing(DirectorySnapshot(path: folder, entries: rows)))], pins: [])
+                for (kind, query) in [("first", "finance signed"), ("reversed", "signed finance"), ("three", "finance 2026 signed"),
+                                      ("miss", "report forecast"), ("one", "zzzend"), ("common", "finance report")] {
+                    // The first round warms both up and isn't kept.
+                    for run in 0...runs {
+                        for old in run % 2 == 0 ? [true, false] : [false, true] {
+                            let start = ContinuousClock.now
+                            let hits = try old ? WordInTurnMatcher.matches(sources, query, hidden: false) : sources.matches(query, hidden: false)
+                            let elapsed = start.elapsedMilliseconds
+                            XCTAssertEqual(hits.count, kind == "miss" ? 0 : kind == "common" ? min(size - 1, 100) : 1)
+                            if run > 0 { recorder.add("quickopen.\(old ? "before" : "after").\(shape).\(kind).\(size)", value: elapsed) }
+                        }
+                    }
+                }
+            }
         }
     }
 
