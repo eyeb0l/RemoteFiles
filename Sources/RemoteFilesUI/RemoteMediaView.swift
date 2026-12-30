@@ -39,7 +39,9 @@ struct RemoteMediaView: View {
 
     private var location: RemoteDocumentLocation { .init(profile: profile, path: entry.path, canonicalRoot: entry.canonicalRoot) }
     private var hasContent: Bool { image != nil || pdf.document != nil || playback.player != nil }
-    private var previewFailure: String? { failure ?? playback.failure }
+    private var previewFailure: String? {
+        !loading && playback.ranOut ? PlaybackError.cutShort.localizedDescription : failure ?? playback.failure
+    }
     private var symbol: String {
         switch kind {
         case .pdf: return "doc.richtext"
@@ -183,13 +185,18 @@ struct RemoteMediaView: View {
 
     private func load() async {
         guard !model.isDisconnecting else { resumePlaybackTime = nil; loading = false; return }
-        // The download behind this video belonged to an earlier load, which has ended.
-        if playback.isArriving { stopKeepingPlace() }
+        let asked = refreshID != lastRefreshID || retryID != lastRetryID
+        // The download behind this video belonged to an earlier load, which has ended. A video being replaced stays
+        // on screen, as far as it had arrived, and any other goes on from its place with a download of its own.
+        if playback.isArriving { if asked, model.isForeground { playback.cutShort() } else { stopKeepingPlace() } }
+        // Nothing takes the place of a video on screen until the whole of it is here and checked.
+        let replacing = playback.player != nil
         // Retrying a video that stopped part-way goes on from there; over one still shown it starts again.
-        if refreshID != lastRefreshID || retryID != lastRetryID && playback.player != nil { resumePlaybackTime = nil }
+        if refreshID != lastRefreshID || asked && replacing { resumePlaybackTime = nil }
         model.noteForegroundConnection(profile.id)
+        // Full screen ends a refresh. With no failure to show, one that would complete this video has still to be made.
         if model.isForeground, playback.player != nil, lastLoadedSession == model.sessionRevision,
-           refreshID == lastRefreshID, retryID == lastRetryID { loading = false; return }
+           !asked, !playback.isCutShort || failure != nil { loading = false; return }
         let token = UUID(); requestID = token
         let revision = model.sessionRevision
         let generation = model.listingGeneration(profile.id)
@@ -198,21 +205,21 @@ struct RemoteMediaView: View {
             failure = "Connection paused while the app is in the background."
             return
         }
-        if refreshID != lastRefreshID || retryID != lastRetryID {
+        if asked {
+            // Before anything is waited for: another request in that time is a new one.
+            lastRefreshID = refreshID
+            lastRetryID = retryID
             // PDFKit may read pages lazily from the cached file. Release it before replacing that file.
             pdf.clear(); linkToConfirm = nil
             playback.pause()
             await model.resources.invalidate(reference, in: location)
-            lastRefreshID = refreshID
-            lastRetryID = retryID
         }
         downloadProgress = DownloadProgress(totalBytes: entry.size)
         loading = true; failure = nil
         let early = EarlyPlayback()
         defer { early.task?.cancel(); if requestID == token { loading = false } }
-        // A video already on screen stays until its replacement is known to be whole.
         var arriving: (@MainActor @Sendable (ArrivingMedia) -> Void)?
-        if startsEarly, playback.player == nil {
+        if startsEarly, !replacing {
             arriving = { media in
                 early.task = Task { early.isShown = await show(media, token: token, revision: revision, generation: generation) }
             }
@@ -269,10 +276,11 @@ struct RemoteMediaView: View {
             lastLoadedSession = revision
             await model.recordRecent(profile: profile, entry: entry)
         } catch is CancellationError {
-            // Whatever ended the download, no more of this video is coming.
-            if requestID == token, playback.isArriving { stopKeepingPlace() }
+            // Whatever ended the download, no more of this video is coming. A load that was itself cancelled leaves
+            // the video to what cancelled it, which may not have begun yet.
+            if !Task.isCancelled, requestID == token, playback.isArriving { stopKeepingPlace() }
         } catch {
-            if requestID == token, playback.isArriving { stopKeepingPlace() }
+            if !Task.isCancelled, requestID == token, playback.isArriving { stopKeepingPlace() }
             guard !Task.isCancelled, requestID == token, !model.isDisconnecting, model.isForeground, model.sessionRevision == revision else { return }
             if case RemoteResourceError.changed = error { playsWhileArriving = false; resumePlaybackTime = nil }
             failure = error.localizedDescription

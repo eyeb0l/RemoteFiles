@@ -482,27 +482,52 @@ private actor CachedPlaybackService: FakeFileService {
 private actor TrickleService: FakeFileService, ArrivingMediaDownloading {
     let bytes: Data
     private(set) var early = 0, whole = 0, sent = 0
+    /// Downloads going on now, and the most there have been at once.
+    private(set) var running = 0, mostRunning = 0
     private var limit: Int?
-    private var failure: Error?
+    private var failure: Error?, refusal: Error?
+    private var replacement: Data?
+    private var holdsWhole = false
+    private struct Weak { weak var media: ArrivingMedia? }
+    private var offered: [Weak] = []
+    /// Files still open for a player.
+    var open: Int { offered.count { $0.media != nil } }
     init(_ bytes: Data, holdingAfter limit: Int? = nil) { self.bytes = bytes; self.limit = limit }
     /// Sends only what its reader waits for, and no more than `limit` bytes of each download; nil lets it finish.
     func hold(after limit: Int?) { self.limit = limit }
     func fail(_ error: Error?) { failure = error }
-    private func entry(_ path: String) -> RemoteEntry { RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(bytes.count)) }
+    /// Answers new requests with this. A download already going on isn't touched.
+    func refuse(_ error: Error?) { refusal = error }
+    /// From now on the server has these bytes instead.
+    func replace(with bytes: Data) { replacement = bytes }
+    /// Keeps whole-file downloads from ending.
+    func holdWhole(_ holds: Bool) { holdsWhole = holds }
+    /// Closing takes a moment, as it does with a server.
+    func disconnect() async { try? await Task.sleep(for: .milliseconds(50)) }
+    private func begin() { running += 1; mostRunning = max(mostRunning, running) }
+    private func entry(_ path: String) -> RemoteEntry {
+        RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64((replacement ?? bytes).count))
+    }
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry {
-        if let failure { throw failure }
+        if let failure = failure ?? refusal { throw failure }
         return entry(path)
     }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
-        if let failure { throw failure }
+        if let failure = failure ?? refusal { throw failure }
         whole += 1
-        try bytes.write(to: destination)
+        begin(); defer { running -= 1 }
+        while holdsWhole, failure == nil { try await Task.sleep(for: .milliseconds(5)) }
+        if let failure { throw failure }
+        try (replacement ?? bytes).write(to: destination)
         return entry(path)
     }
     func downloadArrivingMedia(profile: ConnectionProfile, path: String, allowedRoot: String, canonicalPaths: Bool, destination: URL, limit: Int,
                                opened: @escaping MediaArrivalHandler, progress: @escaping DownloadProgressHandler) async throws -> AttestedDownload? {
         early += 1; sent = 0
+        begin(); defer { running -= 1 }
+        let bytes = replacement ?? bytes
         let media = try ArrivingMedia(file: destination, size: bytes.count)
+        offered.append(Weak(media: media))
         await opened(media)
         do {
             while true {
@@ -571,7 +596,7 @@ private final class ElsewhereServer: Sendable {
         return data
     }
 
-    private struct Shown { let model: AppModel, profile: ConnectionProfile, entry: RemoteEntry, window: TestWindow, host: UIHostingController<AnyView> }
+    private struct Shown { let model: AppModel, profile: ConnectionProfile, entry: RemoteEntry, window: TestWindow, host: UIHostingController<AnyView>, copies: [String] }
     private func view(_ model: AppModel, _ profile: ConnectionProfile, _ entry: RemoteEntry, refreshID: Int = 0) -> AnyView {
         AnyView(RemoteMediaView(model: model, profile: profile, entry: entry, kind: .video, refreshID: refreshID).environment(\.scenePhase, .active))
     }
@@ -580,7 +605,8 @@ private final class ElsewhereServer: Sendable {
         let profile = ConnectionProfile(name: "Arriving", host: "fixture.invalid", username: "fixture", identityID: UUID())
         let entry = RemoteEntry(name: "clip.mp4", path: "/Videos/clip.mp4", kind: .file, size: UInt64(service.bytes.count))
         let host = UIHostingController(rootView: view(model, profile, entry))
-        return Shown(model: model, profile: profile, entry: entry, window: try TestWindow.show(host), host: host)
+        let copies = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path).filter { $0.hasPrefix("RemotePlayback-") }
+        return Shown(model: model, profile: profile, entry: entry, window: try TestWindow.show(host), host: host, copies: copies)
     }
     private func controller(_ root: UIViewController) -> AVPlayerViewController? {
         if let found = root as? AVPlayerViewController, found.player?.currentItem != nil { return found }
@@ -700,6 +726,284 @@ private final class ElsewhereServer: Sendable {
         await shown.model.disconnect()
     }
 
+    private func refresh(_ shown: Shown, _ id: Int) { shown.host.rootView = view(shown.model, shown.profile, shown.entry, refreshID: id) }
+    /// Another video, a different length from `clip()`: its first three seconds.
+    private func otherClip() async throws -> Data {
+        let source = temporaryURL(extension: "mp4"), url = temporaryURL(extension: "mp4")
+        try await clip().write(to: source)
+        let export = try XCTUnwrap(AVAssetExportSession(asset: AVURLAsset(url: source), presetName: AVAssetExportPresetPassthrough))
+        export.timeRange = CMTimeRange(start: .zero, duration: CMTime(value: 3, timescale: 1))
+        try await export.export(to: url, as: .mp4)
+        return try Data(contentsOf: url)
+    }
+    /// A video on screen a second in, with three quarters of it here and no more coming for now.
+    private func showPartOfAVideo() async throws -> (service: TrickleService, shown: Shown, player: AVPlayer) {
+        let bytes = try await clip()
+        let service = TrickleService(bytes, holdingAfter: bytes.count * 3 / 4), shown = try await show(service)
+        let player = try await readyPlayer(shown)
+        player.play()
+        try await waitUntil { player.currentTime().seconds > 1 }
+        return (service, shown, player)
+    }
+    /// The frame a screen is showing.
+    private func hasPicture(_ window: TestWindow) -> Bool {
+        func layers(_ layer: CALayer) -> [CALayer] { [layer] + (layer.sublayers ?? []).flatMap(layers) }
+        return layers(window.layer).contains { ($0 as? AVPlayerLayer)?.displayedReadOnlyPixelBuffer() != nil }
+    }
+    /// SwiftUI describes its views only once something asks as a UI test does.
+    private func describeViews() throws {
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
+            ?? dlopen((ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? "") + "/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let get = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSAutomationEnabled")), to: (@convention(c) () -> Int32).self)
+        let set = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSSetAutomationEnabled")), to: (@convention(c) (Int32) -> Void).self)
+        let before = get()
+        set(1); addTeardownBlock { set(before) }
+    }
+    /// What the screen says, and what can be pressed on it.
+    private func described(_ shown: Shown) -> [NSObject] {
+        func walk(_ object: NSObject, _ depth: Int) -> [NSObject] {
+            guard depth < 40 else { return [] }
+            var children = (object.accessibilityElements ?? []).compactMap { $0 as? NSObject }
+            let count = object.accessibilityElementCount()
+            if children.isEmpty, count > 0, count < 500 { children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject } }
+            if let view = object as? UIView { children += view.subviews }
+            return [object] + children.flatMap { walk($0, depth + 1) }
+        }
+        return walk(shown.window, 0)
+    }
+    private func says(_ words: String, _ shown: Shown) -> Bool { described(shown).contains { $0.accessibilityLabel?.contains(words) == true } }
+    private func press(_ label: String, _ shown: Shown, file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertTrue(try XCTUnwrap(described(shown).first { $0.accessibilityLabel == label }, "no \(label)", file: file, line: line).accessibilityActivate(),
+                      label, file: file, line: line)
+    }
+    private func assertKept(_ player: AVPlayer, _ shown: Shown, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(controller(shown.host)?.player === player, "\(what): another player, or none", file: file, line: line)
+        XCTAssertEqual(player.currentItem?.status, .readyToPlay, what, file: file, line: line)
+        XCTAssertTrue(hasPicture(shown.window), "\(what): no picture", file: file, line: line)
+        XCTAssertEqual(player.rate, 0, "\(what): paused", file: file, line: line)
+        XCTAssertGreaterThan(player.currentTime().seconds, 0.9, "\(what): where it was", file: file, line: line)
+    }
+    /// Nothing goes on, and nothing is left behind.
+    private func assertNothingLeft(_ service: TrickleService, _ shown: Shown, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil("a download still runs, or its file is still open", within: .seconds(10), file: file, line: line) {
+            await service.running == 0 ? await service.open == 0 : false
+        }
+        try await waitUntil("a player's copy is left", within: .seconds(10), file: file, line: line) {
+            try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
+                .filter { $0.hasPrefix("RemotePlayback-") && !shown.copies.contains($0) }.isEmpty
+        }
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("RemoteImages-v1")
+        let partial = ((try? FileManager.default.contentsOfDirectory(atPath: cache.path)) ?? []).filter { $0.hasSuffix(".partial") }
+        XCTAssertEqual(partial, [], file: file, line: line)
+    }
+
+    func testRefreshingAnUnfinishedVideoKeepsItUntilTheNewOneIsWhole() async throws {
+        let other = try await otherClip()
+        try describeViews()
+        let (service, shown, player) = try await showPartOfAVideo()
+        defer { shown.window.close() }
+        try await waitUntil { self.says("Downloading the rest…", shown) }
+        await service.replace(with: other)
+        await service.holdWhole(true)
+        refresh(shown, 1)
+        try await waitUntil { await service.whole == 1 }
+        try await Task.sleep(for: .milliseconds(700))
+        assertKept(player, shown, "While the new copy arrives")
+        XCTAssertTrue(says("Updating…", shown))
+        let running = await service.running
+        XCTAssertEqual(running, 1, "The first download ended when the refresh began")
+        await service.holdWhole(false)
+        try await waitUntil("the new copy never showed", within: .seconds(10)) {
+            self.controller(shown.host)?.player !== player && self.controller(shown.host)?.isReadyForDisplay == true
+        }
+        let next = try XCTUnwrap(controller(shown.host)?.player)
+        XCTAssertEqual(try XCTUnwrap(next.currentItem).duration.seconds, 3, accuracy: 0.2, "The new bytes")
+        XCTAssertEqual([next.rate, Float(next.currentTime().seconds)], [0, 0])
+        let early = await service.early, whole = await service.whole, most = await service.mostRunning
+        XCTAssertEqual([early, whole, most], [1, 1, 1], "The new copy is never played early")
+        XCTAssertNil(player.currentItem)
+        shown.window.rootViewController = nil
+        try await assertNothingLeft(service, shown)
+        await shown.model.disconnect()
+    }
+
+    func testAFailedRefreshOfAnUnfinishedVideoKeepsItAndSoDoesAFailedRetry() async throws {
+        try describeViews()
+        let (service, shown, player) = try await showPartOfAVideo()
+        defer { shown.window.close() }
+        // One is refused at the check, the next part-way through its download, and the last for want of a connection.
+        await service.refuse(RemoteFileError.operationFailed("Refused"))
+        refresh(shown, 1)
+        try await waitUntil(within: .seconds(10)) { self.says("Previously loaded copy · Refused", shown) }
+        assertKept(player, shown, "Refused at the check")
+        await service.refuse(nil)
+        await service.holdWhole(true)
+        try press("Retry", shown)
+        try await waitUntil(within: .seconds(10)) { await service.whole == 1 }
+        await service.fail(RemoteFileError.permissionDenied)
+        try await waitUntil(within: .seconds(10)) { self.says("Previously loaded copy · Permission denied", shown) }
+        assertKept(player, shown, "Refused part-way")
+        await service.fail(RemoteFileError.connectionEnded)
+        try press("Retry", shown)
+        try await waitUntil(within: .seconds(10)) { self.says("Previously loaded copy · The SSH connection ended", shown) }
+        assertKept(player, shown, "With no connection")
+        // It plays as far as it got, and then says so instead of waiting for what won't come.
+        let ended = "Previously loaded copy · The rest of this video wasn’t downloaded"
+        await player.seek(to: CMTime(value: 1, timescale: 1), toleranceBefore: .zero, toleranceAfter: .zero)
+        for time in ["first", "second"] {
+            try press("Play", shown)
+            if time == "first" { try await waitUntil("it doesn't play on", within: .seconds(5)) { player.currentTime().seconds > 1.5 } }
+            try await waitUntil("it hangs where its bytes end, the \(time) time", within: .seconds(15)) { self.says(ended, shown) }
+            assertKept(player, shown, "Where its bytes end")
+            XCTAssertLessThan(player.currentTime().seconds, 5.5)
+            try await waitUntil { !self.says("Buffering", shown) }
+        }
+        await service.fail(nil)
+        await service.holdWhole(false)
+        try press("Retry", shown)
+        try await waitUntil("a later retry must still work", within: .seconds(10)) {
+            self.controller(shown.host)?.player !== player && self.controller(shown.host)?.isReadyForDisplay == true
+        }
+        try await waitUntil { !self.says("Previously loaded copy", shown) }
+        let early = await service.early
+        XCTAssertEqual(early, 1)
+        shown.window.rootViewController = nil
+        try await assertNothingLeft(service, shown)
+        await shown.model.disconnect()
+    }
+
+    /// Its player has asked for bytes that then never come.
+    func testRefreshingAVideoThatIsWaitingForBytesKeepsItsPicture() async throws {
+        for jumps in [false, true] {
+            let (service, shown, player) = try await showPartOfAVideo()
+            defer { shown.window.close() }
+            if jumps { player.pause(); player.seek(to: CMTime(value: 11, timescale: 2), toleranceBefore: .zero, toleranceAfter: .zero) { _ in } }
+            else { try await waitUntil(within: .seconds(10)) { player.timeControlStatus == .waitingToPlayAtSpecifiedRate && player.currentTime().seconds > 2 } }
+            try await Task.sleep(for: .milliseconds(300))
+            await service.refuse(RemoteFileError.operationFailed("Refused"))
+            refresh(shown, 1)
+            try await Task.sleep(for: .seconds(3))
+            assertKept(player, shown, jumps ? "Jumping" : "Stalled")
+            await player.seek(to: CMTime(value: 1, timescale: 1), toleranceBefore: .zero, toleranceAfter: .zero)
+            player.play()
+            try await waitUntil("what is here must still play", within: .seconds(5)) { player.currentTime().seconds > 1.5 }
+            shown.window.rootViewController = nil
+            try await assertNothingLeft(service, shown)
+            await shown.model.disconnect()
+        }
+    }
+
+    /// Full screen takes the view away, and the refresh with it. Coming back makes it again.
+    func testFullScreenDuringARefreshKeepsAnUnfinishedVideoAndTheRefreshIsMadeOnReturn() async throws {
+        try describeViews()
+        let (service, shown, player) = try await showPartOfAVideo()
+        defer { shown.window.close() }
+        await service.holdWhole(true)
+        refresh(shown, 1)
+        try await waitUntil { await service.whole == 1 }
+        try press("Full Screen", shown)
+        try await waitUntil(within: .seconds(10)) { (shown.window.rootViewController?.presentedViewController as? AVPlayerViewController)?.isBeingPresented == false }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNotNil(player.currentItem)
+        await service.holdWhole(false)
+        shown.window.rootViewController?.presentedViewController?.dismiss(animated: false)
+        try await waitUntil("the refresh is forgotten", within: .seconds(10)) {
+            self.controller(shown.host).map { $0.player !== player && $0.isReadyForDisplay } == true
+        }
+        let early = await service.early
+        XCTAssertEqual(early, 1)
+        shown.window.rootViewController = nil
+        try await assertNothingLeft(service, shown)
+        await shown.model.disconnect()
+    }
+
+    func testASecurityFailureWhileRefreshingAnUnfinishedVideoReleasesIt() async throws {
+        for error in [HostTrustError.invalidStore as Error, RemoteFileError.authenticationFailed, RemoteResourceError.outsideDocument] {
+            let (service, shown, player) = try await showPartOfAVideo()
+            defer { shown.window.close() }
+            await service.refuse(error)
+            refresh(shown, 1)
+            try await waitUntil("\(error) must release it", within: .seconds(10)) { player.currentItem == nil && self.controller(shown.host) == nil }
+            try await assertNothingLeft(service, shown)
+            await shown.model.disconnect()
+        }
+    }
+
+    func testRefreshingTwiceQuicklyKeepsTheVideoAndDownloadsOnce() async throws {
+        let (service, shown, player) = try await showPartOfAVideo()
+        defer { shown.window.close() }
+        await service.holdWhole(true)
+        for id in 1...4 {
+            refresh(shown, id)
+            // From before the first has begun to well into its download.
+            try await Task.sleep(for: .milliseconds([0, 1, 20, 200][id - 1]))
+            XCTAssertTrue(controller(shown.host)?.player === player, "Refresh \(id)")
+        }
+        try await waitUntil { await service.running == 1 }
+        assertKept(player, shown, "After four refreshes")
+        await service.holdWhole(false)
+        try await waitUntil(within: .seconds(10)) { self.controller(shown.host)?.player !== player && self.controller(shown.host)?.isReadyForDisplay == true }
+        // And once more just as that one has been put on screen.
+        let second = try XCTUnwrap(controller(shown.host)?.player)
+        refresh(shown, 5); refresh(shown, 6)
+        XCTAssertNotNil(second.currentItem)
+        try await waitUntil(within: .seconds(10)) { self.controller(shown.host)?.player !== second && self.controller(shown.host)?.isReadyForDisplay == true }
+        let early = await service.early, most = await service.mostRunning
+        XCTAssertEqual([early, most], [1, 1])
+        shown.window.rootViewController = nil
+        try await assertNothingLeft(service, shown)
+        await shown.model.disconnect()
+    }
+
+    func testLeavingBackgroundingOrDisconnectingWhileRefreshingReleasesAnUnfinishedVideo() async throws {
+        for way in ["leave", "background", "disconnect"] {
+            let (service, shown, player) = try await showPartOfAVideo()
+            defer { shown.window.close() }
+            await service.holdWhole(true)
+            refresh(shown, 1)
+            try await waitUntil { await service.whole == 1 }
+            assertKept(player, shown, "Before: \(way)")
+            switch way {
+            case "leave": shown.window.rootViewController = nil
+            case "background": shown.model.isForeground = false
+            default: await shown.model.disconnectAndGoHome()
+            }
+            try await waitUntil("\(way) must release it", within: .seconds(10)) { player.currentItem == nil }
+            await service.holdWhole(false)
+            try await assertNothingLeft(service, shown)
+            if way == "background" {
+                shown.model.isForeground = true
+                let next = try await readyPlayer(shown)
+                XCTAssertEqual(next.rate, 0)
+                try await waitUntil { next.currentTime().seconds > 0.9 }
+            }
+            await shown.model.disconnect()
+        }
+    }
+
+    /// The first download ends at about the time the refresh begins, on either side of it.
+    func testRefreshingAsTheFirstDownloadEndsLosesNothing() async throws {
+        for delay in [-1, -1, -1, 0, 0, 1, 2, 5, 20, 100] {
+            let (service, shown, player) = try await showPartOfAVideo()
+            defer { shown.window.close() }
+            await service.holdWhole(true)
+            if delay < 0 { refresh(shown, 1) }
+            await service.hold(after: nil)
+            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+            if delay >= 0 { refresh(shown, 1) }
+            try await waitUntil("no refresh after \(delay) ms", within: .seconds(10)) { await service.whole == 1 }
+            assertKept(player, shown, "Refreshed after \(delay) ms")
+            await service.fail(RemoteFileError.operationFailed("Refused"))
+            try await Task.sleep(for: .milliseconds(300))
+            assertKept(player, shown, "Refused, \(delay) ms")
+            let early = await service.early, most = await service.mostRunning
+            XCTAssertEqual([early, most], [1, 1])
+            shown.window.rootViewController = nil
+            try await assertNothingLeft(service, shown)
+            await shown.model.disconnect()
+        }
+    }
+
     /// A feed for the controller alone.
     private func arriving(_ bytes: Data, holdingAfter limit: Int? = nil) async throws -> (media: ArrivingMedia, service: TrickleService, load: Task<Void, Never>) {
         let service = TrickleService(bytes, holdingAfter: limit), destination = temporaryURL(), opened = LockedList<ArrivingMedia>()
@@ -741,6 +1045,35 @@ private final class ElsewhereServer: Sendable {
         try await waitUntil { !playback.isBuffering && !playback.isArriving }
         XCTAssertEqual(player.currentTime().seconds, 5, accuracy: 0.05)
         XCTAssertNil(playback.failure)
+    }
+
+    func testAVideoCutShortStopsWhereItsBytesEndAndCanGoBack() async throws {
+        let bytes = try await clip()
+        let feed = try await arriving(bytes, holdingAfter: bytes.count * 3 / 4)
+        let playback = RemotePlaybackController()
+        defer { playback.stop() }
+        try await playback.prepare(feed.media, filename: "clip.mp4")
+        let player = try XCTUnwrap(playback.player)
+        let window = try TestWindow.show(VideoStage(playback: playback, player: player))
+        defer { window.close() }
+        playback.togglePlayback()
+        try await waitUntil { playback.elapsed > 1 }
+        playback.cutShort()
+        feed.load.cancel()
+        XCTAssertEqual([playback.isCutShort, playback.isArriving, playback.isPlaying, playback.ranOut], [true, false, false, false])
+        for jumps in [true, false] {
+            if jumps { playback.seek(to: 5.4) } else { playback.togglePlayback() }
+            try await waitUntil("it waits for what won't come", within: .seconds(15)) { playback.ranOut }
+            try await waitUntil { !playback.isPlaying && !playback.isBuffering }
+            XCTAssertTrue(playback.player === player && self.hasPicture(window))
+            XCTAssertNil(playback.failure)
+            playback.seek(to: 1)
+            XCTAssertFalse(playback.ranOut)
+            try await waitUntil("what is here can't be reached", within: .seconds(5)) { !playback.seeking }
+            XCTAssertEqual(player.currentTime().seconds, 1, accuracy: 0.05)
+        }
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertFalse(playback.ranOut, "It isn't waiting for anything")
     }
 
     func testWhatIsNotAMovieIsLeftToTheWholeFileAndItsOwnMessage() async throws {

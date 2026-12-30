@@ -31,6 +31,14 @@ playlist, never reaches it. If it can't open the file early, the download finish
 judged as described above. All other formats, the demo, refreshes of a video already shown and servers that
 don't report a size also download first.
 
+Refreshing a video that is still downloading ends that download, so there is only ever one. The video stays on
+screen, paused, with what had arrived, until the new copy is whole and has passed every check; the new copy is
+never shown early. If the refresh fails, the video stays with the reason and Retry, and a failed retry keeps it
+too. It still plays as far as it had arrived. Playing or seeking past that pauses it within a few seconds and says
+that the rest wasn't downloaded. As with any other video, host-key, identity and sign-in failures release it at
+once, and so do leaving, disconnecting and backgrounding. Going full screen during a refresh ends the
+refresh, which starts again on return.
+
 Standalone images, PDFs, audio and video check the remote file before opening,
 even within the cache's five-minute freshness window. A successful live check or
 transfer can report Connected; local decoding and playback preparation cannot.

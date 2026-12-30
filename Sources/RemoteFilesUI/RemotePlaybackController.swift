@@ -17,10 +17,15 @@ final class RemotePlaybackController {
     private(set) var videoAspectRatio: CGFloat?
     /// The player was asked to play or seek and is waiting for bytes.
     private(set) var isBuffering = false
+    /// The rest of this player's file will never come. It plays as far as it had arrived.
+    private(set) var isCutShort = false
+    /// Playing or seeking went past what a video that was cut short has.
+    private(set) var ranOut = false
     @ObservationIgnored private var file: PlaybackFile?
     @ObservationIgnored private var arriving: ArrivingMediaLoader?
     /// The player's file is still on its way, so playing on depends on the connection.
-    var isArriving: Bool { arriving?.media.isComplete == false }
+    var isArriving: Bool { !isCutShort && arriving?.media.isComplete == false }
+    @ObservationIgnored private var runningOut: Task<Void, Never>?
     @ObservationIgnored private var observation: NSKeyValueObservation?
     @ObservationIgnored private var playbackObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeObserver: Any?
@@ -185,6 +190,24 @@ final class RemotePlaybackController {
     private func updateBuffering() {
         let waiting = arriving != nil && (seeking || player?.timeControlStatus == .waitingToPlayAtSpecifiedRate)
         if waiting != isBuffering { isBuffering = waiting }
+        guard waiting, isCutShort else { runningOut?.cancel(); runningOut = nil; return }
+        guard runningOut == nil else { return }
+        // What it has is on this device, and takes a moment to start. The rest would be waited for without end.
+        runningOut = Task { [weak self] in
+            guard (try? await Task.sleep(for: .seconds(2))) != nil, let self else { return }
+            self.pause()
+            self.player?.currentItem?.cancelPendingSeeks()
+            self.ranOut = true
+        }
+    }
+
+    /// Keeps an arriving video, paused, once its download has been given up for another copy's.
+    func cutShort() {
+        guard isArriving else { return }
+        pause()
+        if pendingReadySeek != nil { pendingReadySeek = nil; elapsed = 0 }
+        player?.currentItem?.cancelPendingSeeks()
+        isCutShort = true
     }
 
     var resumeTime: Double? {
@@ -195,6 +218,7 @@ final class RemotePlaybackController {
     func pause() {
         wasPlayingBeforeInterruption = false
         pausedForInactivityWhilePlaying = false
+        ranOut = false
         player?.pause()
         isPlaying = false
     }
@@ -234,6 +258,7 @@ final class RemotePlaybackController {
     func togglePlayback() {
         wasPlayingBeforeInterruption = false
         pausedForInactivityWhilePlaying = false
+        ranOut = false
         guard let player else { return }
         if player.timeControlStatus != .paused {
             player.pause()
@@ -264,6 +289,8 @@ final class RemotePlaybackController {
         }
         pendingReadySeek = nil
         seekGeneration += 1
+        ranOut = false
+        runningOut?.cancel(); runningOut = nil
         let generation = seekGeneration
         seeking = true
         elapsed = target
@@ -298,7 +325,8 @@ final class RemotePlaybackController {
         player = nil
         file = nil
         arriving?.stop(); arriving = nil
-        isBuffering = false
+        runningOut?.cancel(); runningOut = nil
+        isBuffering = false; isCutShort = false; ranOut = false
         failure = nil
         isPlaying = false; elapsed = 0; duration = 0; videoAspectRatio = nil
         if deactivateAudioSession && hadPlayer {
@@ -316,9 +344,12 @@ final class RemotePlaybackController {
 }
 
 enum PlaybackError: LocalizedError {
-    case unplayable
+    case unplayable, cutShort
     var errorDescription: String? {
-        "This file can’t be played on this device. Its codec may be unsupported, or the file may be damaged. You can save the original to Files to open it in another app."
+        switch self {
+        case .unplayable: return "This file can’t be played on this device. Its codec may be unsupported, or the file may be damaged. You can save the original to Files to open it in another app."
+        case .cutShort: return "The rest of this video wasn’t downloaded, because you refreshed first. Try again to get all of it."
+        }
     }
 }
 
