@@ -152,6 +152,28 @@ Allocations separately when a CPU sample or hitch recording leaves a memory
 question open. Keep the evidence needed to reproduce failures and clean up only
 your own disposable products.
 
+### Agent reminders
+
+[AGENTS.md](../AGENTS.md) gives the defaults before a command runs. Claude Code
+imports it from [CLAUDE.md](../CLAUDE.md). The repository also supplies
+[Codex](https://developers.openai.com/codex/hooks/) and
+[Claude Code](https://code.claude.com/docs/en/hooks) PreToolUse hooks.
+Review the project hooks in `/hooks` in each client. Codex skips new or changed
+definitions until you trust them. Only use these in a trusted checkout.
+
+For common direct filtered tests, simulator builds and grep/sleep loops,
+the hook gives the agent a reminder for its **next** command. The original
+command still runs with its existing permissions. The hook never executes
+the command text, records it or sends it elsewhere. Complex shell commands
+may go unrecognized. Run `python3 -B scripts/test_agent_hint.py` to check
+both configurations without starting an agent.
+
+To assess adoption after rollout, sample local command history for focused
+checks that either runner could express. Count helper uses and eligible
+direct calls separately, excluding clean builds, unsupported options and
+cache contention. Compare median and p95 durations for equivalent checks.
+A reminder alone does not establish that an agent used the helper.
+
 ### Latency benchmark
 
 Loopback has almost no latency, so it hides round-trip costs. `scripts/benchmark-latency.sh` starts the same isolated fixture and puts `scripts/latency_proxy.py`, a loopback TCP proxy that delays each direction by half the RTT, in front of it. It then times cold connect, listings, a symlink lookup, small and large reads, an unchanged reopen, a 3 MiB download, and [saving an edit, renaming, moving and deleting](FILE_MANAGEMENT.md#how-fast). Arguments are RTT in milliseconds (default 40), per-direction Mbit/s (default 0, unlimited) and runs (default 5); each `BENCH` line reports the median and fastest run.
