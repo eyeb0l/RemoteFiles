@@ -94,7 +94,7 @@ public final class DownloadManager {
     private let totalLimit: Int
     /// One connection's turn: a file alone, or small files side by side. It takes more only while every file it has
     /// had completed, and otherwise drains and closes its session, so a failure is never carried to the next file.
-    private final class Lane {
+    @MainActor private final class Lane {
         let leader: ManagedDownload
         let service: any RemoteFileService
         let batch: SnapshotTransferBatch?
@@ -108,6 +108,21 @@ public final class DownloadManager {
         /// completing. `lost` has those that went back to the queue as the connection dropped, and why (`settleLoss`).
         var opened = false, endedOne = false
         var lost: [UUID: Error] = [:]
+        /// Files whose bytes have all arrived wait here while another is checked, protected and saved, so that several
+        /// arriving together leave the main actor free between them. An interruption counts them as received.
+        private var finishing = false
+        private var turns: [CheckedContinuation<Void, Never>] = []
+        /// Those waiting, until their turn has begun.
+        private(set) var received: Set<UUID> = []
+        func turnToFinish(_ id: UUID) async {
+            guard finishing else { finishing = true; return }
+            received.insert(id)
+            await withCheckedContinuation { turns.append($0) }
+            received.remove(id)
+        }
+        func nextTurn() {
+            if turns.isEmpty { finishing = false } else { turns.removeFirst().resume() }
+        }
         init(leader: ManagedDownload, service: any RemoteFileService, batch: SnapshotTransferBatch?, overlapped: Bool) {
             self.leader = leader; self.service = service; self.batch = batch; self.overlapped = overlapped
         }
@@ -151,6 +166,7 @@ public final class DownloadManager {
         try FileManager.default.protect(url)
     }
     private var removeWhenFinished: Set<UUID> = []
+    private var startsSave: Task<Void, Never>?
     private var stopped = false
 
     public init(service: (any RemoteFileService)? = nil, directory: URL,
@@ -353,7 +369,7 @@ public final class DownloadManager {
     @discardableResult public func interruptNow(reason: String) -> Task<Void, Never> {
         stopped = true
         for index in items.indices where items[index].state == .queued || items[index].state == .downloading {
-            items[index].state = .interrupted; items[index].message = reason
+            markInterrupted(at: index, reason: reason)
         }
         let active = lane
         stop(activeIDs); publish()
@@ -379,7 +395,7 @@ public final class DownloadManager {
     public func interrupt(reason: String, where matching: (ManagedDownload) -> Bool) async {
         var selected = Set<UUID>()
         for index in items.indices where (items[index].state == .queued || items[index].state == .downloading) && matching(items[index]) {
-            items[index].state = .interrupted; items[index].message = reason
+            markInterrupted(at: index, reason: reason)
             selected.insert(items[index].id)
         }
         guard !selected.isEmpty else { return }
@@ -398,6 +414,15 @@ public final class DownloadManager {
             else { await active.service.disconnect() }
         }
         for run in runs { await run.value }
+    }
+
+    /// A file that has all its bytes and only waits its turn to be secured keeps them, and is secured as after an unlock.
+    private func markInterrupted(at index: Int, reason: String) {
+        if lane?.received.contains(items[index].id) == true {
+            items[index].partialVersion = nil; items[index].state = .pendingFinalization
+        } else {
+            items[index].state = .interrupted; items[index].message = reason
+        }
     }
 
     private func index(_ id: UUID) -> Int? { items.firstIndex { $0.id == id } }
@@ -513,6 +538,9 @@ public final class DownloadManager {
         lane.runs[item.id] = Task { [weak self] in
             await self?.transfer(item, limit: limit, deviceCapped: deviceCapped, onFailure: onFailure, in: lane)
             await self?.finish(item, in: lane)
+            // Whatever else is waiting for the main actor goes first, and files that arrived meanwhile join the line.
+            await Task.yield()
+            lane.nextTurn()
         }
     }
     /// One file from its first request to its final state, with nothing left on disk that its state doesn't keep.
@@ -558,9 +586,12 @@ public final class DownloadManager {
                   let size = attributes[.size] as? NSNumber, size.uint64Value <= UInt64(limit) else {
                 throw OriginalFileExportError.tooLarge(limit)
             }
-            if let index = index(item.id),
-               items[index].state == .downloading || items[index].state == .paused {
+            if let index = index(item.id), items[index].state == .downloading || items[index].state == .paused {
                 items[index].receivedBytes = size.uint64Value
+                await lane.turnToFinish(item.id)
+            }
+            if let index = index(item.id),
+               items[index].state == .downloading || items[index].state == .paused || items[index].state == .pendingFinalization {
                 items[index].partialVersion = nil
                 items[index].state = .pendingFinalization
                 try finalizeDownload(item.id)
@@ -649,7 +680,9 @@ public final class DownloadManager {
             lane.takesMore = false
             if state != .queued { lane.endedOne = true }
         }
-        let next = removeWhenFinished.contains(item.id) ? false : startNext()
+        // While others wait their turn to finish, the last of them fills every place at once: one look at the free
+        // storage and one save, rather than one of each per file.
+        let next = removeWhenFinished.contains(item.id) || !lane.received.isEmpty ? false : startNext()
         if !lane.reserved.isEmpty {
             lane.runs.removeValue(forKey: item.id)
             leave(item.id)
@@ -747,11 +780,14 @@ public final class DownloadManager {
 
     /// Persist which remote version the destination now holds before any of its bytes arrive,
     /// so bytes kept after an interruption are never attributed to a different version.
-    private func recordStart(version: RemoteFileVersion?, offset: UInt64, id: UUID) {
+    /// Files opened together share one save, which each waits for.
+    private func recordStart(version: RemoteFileVersion?, offset: UInt64, id: UUID) async {
         guard let index = index(id), isActive(id), items[index].state == .downloading || items[index].state == .paused else { return }
         lane?.opened = true
         items[index].partialVersion = version; items[index].receivedBytes = offset
-        publish()
+        let save = startsSave ?? Task { startsSave = nil; publish() }
+        startsSave = save
+        await save.value
     }
     static func allowsResume(after error: Error) -> Bool {
         switch error {

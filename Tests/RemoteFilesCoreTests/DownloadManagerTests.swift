@@ -1,6 +1,7 @@
 import XCTest
 import CryptoKit
 import NIOSSH
+import os
 @testable import RemoteFilesCore
 #if os(iOS)
 import UIKit
@@ -1407,6 +1408,221 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertEqual(disconnects, 0)
     }
 
+    /// Files that arrive together are each protected and saved on the main actor. What else waits for it goes between them.
+    func testFilesArrivingTogetherLeaveTheMainActorFreeBetweenThem() async throws {
+        let (service, manager, _) = try await queue(32)
+        await service.holdAll()
+        let ids = try (0..<32).map { try add($0, to: manager) }
+        try await waitUntil { await service.active.count == 16 }
+        let protect = manager.protectCompletedFile
+        var finished = 0, others: [Int] = [], queued: [Int] = []
+        manager.protectCompletedFile = { url in
+            try protect(url)
+            finished += 1
+            queued.append(manager.items.filter { $0.state == .queued }.count)
+            if finished == 1 { Thread.sleep(forTimeInterval: 0.2) } // The others all arrive meanwhile.
+            let count = finished
+            Task { @MainActor in others.append(count); XCTAssertEqual(finished, count, "Before the next file") }
+        }
+        await service.releaseAll()
+        try await idle(manager)
+        XCTAssertEqual(others.prefix(16), Array(1...16)[...], "Something else had its turn after each file")
+        // The first found nobody waiting. After it, only the last of those waiting starts more, all at once.
+        XCTAssertEqual(queued.prefix(16), ([16] + Array(repeating: 15, count: 15))[...])
+        try checkBytes(ids, manager)
+    }
+
+    /// A file that has arrived and waits its turn is not lost to an interruption, a removed connection or a quit.
+    func testAnInterruptionKeepsFilesThatHaveArrivedAndWaitTheirTurn() async throws {
+        for removed in [false, true] {
+            let (service, manager, directory) = try await queue(16)
+            await service.holdAll()
+            let ids = try (0..<16).map { try add($0, to: manager) }
+            try await waitUntil { await service.active.count == 16 }
+            let protect = manager.protectCompletedFile, write = manager.writeList
+            var finished = 0, stopping = false, quit: URL?
+            manager.writeList = { bytes, url in
+                try write(bytes, url)
+                // The folder as it stands after the interruption's own save, the first since it began.
+                guard stopping, quit == nil else { return }
+                let copy = self.temporaryURL(); quit = copy
+                try FileManager.default.copyItem(at: directory, to: copy)
+            }
+            manager.protectCompletedFile = { [profile] url in
+                try protect(url)
+                finished += 1
+                if finished == 1 { Thread.sleep(forTimeInterval: 0.2) } // The others all arrive meanwhile.
+                guard finished == 3 else { return }
+                // Runs after the third file, when the fourth has been given its turn or is about to be.
+                Task { @MainActor in
+                    stopping = true
+                    if removed { await manager.interrupt(reason: "Stopped", where: { $0.profile == profile }) }
+                    else { await manager.interruptNow(reason: "Stopped").value }
+                }
+            }
+            await service.releaseAll()
+            try await waitUntil { quit != nil }
+            try await idle(manager)
+            let relaunched = try DownloadManager(directory: XCTUnwrap(quit)), states = relaunched.items.map(\.state)
+            XCTAssertEqual(states.filter { $0 == .completed }.count, 3, "\(states)")
+            XCTAssertEqual(states.filter { $0 == .pendingFinalization }.count, 13, "Saved as received before the call returned: \(states)")
+            relaunched.setForeground(true)
+            for queue in [manager, relaunched] {
+                XCTAssertEqual(queue.items.map(\.state), Array(repeating: .completed, count: 16))
+                try checkBytes(ids, queue)
+            }
+        }
+    }
+
+    /// Killed with no warning while files wait their turn, the app reopens with none of them taken for finished, nor the
+    /// one being protected. Each still has its bytes, and Retry continues from them.
+    func testAKillWhileArrivedFilesWaitTheirTurnCostsNoMoreThanARetry() async throws {
+        for protecting in [true, false] {
+            let (service, manager, directory) = try await queue(16)
+            await service.holdAll()
+            let ids = try (0..<16).map { try add($0, to: manager) }
+            try await waitUntil { await service.active.count == 16 }
+            let protect = manager.protectCompletedFile, killed = temporaryURL()
+            var finished = 0
+            manager.protectCompletedFile = { url in
+                finished += 1
+                if finished == 1 { Thread.sleep(forTimeInterval: 0.2) } // The others all arrive meanwhile.
+                if finished == 2, protecting { try FileManager.default.copyItem(at: directory, to: killed) }
+                try protect(url)
+                if finished == 2, !protecting { Task { @MainActor in try FileManager.default.copyItem(at: directory, to: killed) } }
+            }
+            await service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager)
+            let relaunched = try DownloadManager(service: service, directory: killed)
+            XCTAssertEqual(relaunched.items.map(\.id), ids)
+            let recorded = relaunched.items.filter { $0.state == .completed }, waiting = relaunched.items.filter { $0.state == .interrupted }
+            XCTAssertEqual(recorded.count, protecting ? 1 : 2); XCTAssertEqual(waiting.count, protecting ? 15 : 14)
+            for item in waiting { XCTAssertTrue(item.keepsPartialBytes); XCTAssertEqual(item.receivedBytes, 1_000); XCTAssertThrowsError(try relaunched.completedURL(item.id)) }
+            await service.forgetStarts()
+            for item in waiting { try relaunched.retry(item.id, profile: profile) }
+            try await idle(relaunched)
+            try checkBytes(ids, relaunched)
+            let offsets = await service.starts.map(\.offset)
+            XCTAssertEqual(offsets, Array(repeating: 1_000, count: waiting.count), "None was downloaded again")
+        }
+    }
+
+    /// Where an interruption lands among files that finish or open together.
+    private enum Moment: CaseIterable { case opening, arriving, waiting, protecting, saving }
+
+    /// The device locks and the app is stopped at each of these moments, some files done, some arriving together, some
+    /// partway and some queued. On the return, in the app or after a kill, each is whole or needs only a Retry.
+    func testALockAtAnyMomentAmongFilesFinishingTogetherLosesNone() async throws {
+        for moment in Moment.allCases {
+            // Locked already, nothing is protected; what can still differ is how much has been saved.
+            for lockedBefore in [false, true] where !lockedBefore || moment == .arriving || moment == .saving {
+                let label = "\(moment), locked \(lockedBefore ? "before the files finish" : "as it lands")"
+                let (service, manager, directory) = try await queue(24)
+                var unlocked = true, stopped = false, killed: URL?, protections = 0, saves: Int?
+                let write = manager.writeList, protect = manager.protectCompletedFile
+                func stop() {
+                    guard !stopped else { return }
+                    stopped = true; unlocked = false
+                    manager.setForeground(false)
+                    _ = manager.interruptNow(reason: "Stopped by the test")
+                    // A kill here leaves the folder as it stands.
+                    let copy = temporaryURL()
+                    do { try FileManager.default.copyItem(at: directory, to: copy); killed = copy } catch { XCTFail("\(label): \(error)") }
+                }
+                manager.protectedDataAvailable = { unlocked }
+                manager.writeList = { bytes, url in
+                    if let count = saves {
+                        saves = count + 1
+                        if count == 0 { Thread.sleep(forTimeInterval: 0.05) } // The others arrive meanwhile.
+                        if moment == .saving, count == 3 { unlocked = false; Task { @MainActor in stop() } }
+                    }
+                    guard unlocked else { throw CocoaError(.fileWriteNoPermission) }
+                    try write(bytes, url)
+                }
+                manager.protectCompletedFile = { url in
+                    protections += 1
+                    if protections == 3, moment == .protecting { unlocked = false; Task { @MainActor in stop() } }
+                    guard unlocked else { throw CocoaError(.fileWriteNoPermission) }
+                    try protect(url)
+                    if protections == 3, moment == .waiting { Task { @MainActor in stop() } }
+                }
+                if moment == .opening {
+                    // All sixteen starts reach a busy main actor, and the interruption with them, ahead of the save they share.
+                    await service.beforeStarted { count in
+                        if count == 1 { Task { @MainActor in Thread.sleep(forTimeInterval: 0.1) } }
+                        if count == 12 { Task { @MainActor in stop() } }
+                    }
+                }
+                await service.holdAll(after: 300)
+                let ids = try (0..<24).map { try add($0, to: manager) }
+                if moment != .opening {
+                    try await waitUntil { manager.items.prefix(16).allSatisfy { $0.receivedBytes == 300 } }
+                    // Ten finish together. Six are still receiving when the device locks, and eight wait in the queue.
+                    if lockedBefore { unlocked = false }
+                    saves = 0
+                    if moment == .arriving {
+                        manager.didChange = {
+                            guard manager.items.contains(where: { $0.receivedBytes == 1_000 }) else { return }
+                            manager.didChange = nil
+                            Task { @MainActor in stop() }
+                        }
+                    }
+                    for index in 0..<10 { await service.release(path(index)) }
+                }
+                try await waitUntil { stopped }
+                try await idle(manager)
+                await service.stopHolding(); await service.beforeStarted { _ in }
+                unlocked = true
+                manager.setForeground(true)
+                let relaunched = try DownloadManager(service: service, directory: XCTUnwrap(killed, label))
+                relaunched.setForeground(true)
+                for (queue, name) in [(manager, "returned"), (relaunched, "relaunched")] {
+                    let where_ = "\(label), \(name)"
+                    try await idle(queue)
+                    XCTAssertEqual(queue.items.map(\.id), ids, "None lost or doubled: \(where_)")
+                    XCTAssertNil(queue.persistenceError, where_)
+                    XCTAssertTrue(queue.items.allSatisfy { $0.state == .completed || $0.state == .interrupted }, "\(where_): \(queue.items.map(\.state))")
+                    for (index, item) in queue.items.enumerated() where item.state == .completed {
+                        XCTAssertEqual(try Data(contentsOf: queue.completedURL(item.id)), Data(repeating: UInt8(index + 1), count: 1_000), where_)
+                    }
+                    let interrupted = queue.items.filter { $0.state == .interrupted }
+                    XCTAssertGreaterThanOrEqual(interrupted.count, moment == .opening ? 24 : 14, "Those partway and queued: \(where_)")
+                    for item in interrupted { try queue.retry(item.id, profile: profile) }
+                    try await idle(queue)
+                    XCTAssertTrue(queue.items.allSatisfy { $0.state == .completed }, "After Retry: \(where_): \(queue.items.map(\.state))")
+                    try checkBytes(ids, queue)
+                }
+                XCTAssertEqual(try DownloadManager(directory: directory).items.map(\.state), Array(repeating: .completed, count: 24), label)
+            }
+        }
+    }
+
+    /// Files opened together share a save, and none writes a byte before a saved list says which version it holds.
+    func testFilesOpenedTogetherShareASaveMadeBeforeTheirBytes() async throws {
+        let (service, manager, directory) = try await queue(16)
+        let list = directory.appendingPathComponent(DownloadManager.listName), unrecorded = OSAllocatedUnfairLock(initialState: [String]())
+        await service.onceStarted { path in
+            struct Saved: Decodable { struct Item: Decodable { let path: String; let partialVersion: RemoteFileVersion? }; let items: [Item] }
+            let saved = try? JSONDecoder().decode(Saved.self, from: Data(contentsOf: list))
+            if saved?.items.first(where: { $0.path == path })?.partialVersion == nil { unrecorded.withLock { $0.append(path) } }
+        }
+        let write = manager.writeList
+        var saves = 0, counting = false
+        manager.writeList = { bytes, url in
+            if counting { saves += 1; if saves == 1 { Thread.sleep(forTimeInterval: 0.2) } } // The others all open meanwhile.
+            try write(bytes, url)
+        }
+        await service.holdAll()
+        let ids = try (0..<16).map { try add($0, to: manager) }
+        counting = true
+        try await waitUntil { await service.writing == 16 }
+        XCTAssertEqual(unrecorded.withLock { $0 }, []); XCTAssertLessThanOrEqual(saves, 3)
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager)
+    }
+
     /// The whole list is written at each save, so files side by side must not cost more saves than one after another.
     func testSavesPerFileDoNotGrowWithFilesSideBySide() async throws {
         var saves: [Int: Int] = [:]
@@ -1611,6 +1827,15 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     private var dropsAll = false, holdsCancelled = false
     private let modified = Date(timeIntervalSince1970: 1_700_000_000)
 
+    /// Told of each file once its start has been recorded, before any of its bytes are written.
+    private var whenStarted: (@Sendable (String) -> Void)?
+    private(set) var writing = 0
+    func onceStarted(_ action: @escaping @Sendable (String) -> Void) { whenStarted = action }
+    /// Told how many files have been opened, as each is about to say so.
+    private var whenOpened: (@Sendable (Int) -> Void)?
+    private var opened = 0
+    func beforeStarted(_ action: @escaping @Sendable (Int) -> Void) { whenOpened = action }
+
     func put(_ path: String, _ data: Data) { files[path] = data }
     func holdAll(after bytes: Int = 0) { holding = bytes }
     func stopHolding() { holding = nil }
@@ -1653,7 +1878,9 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         defer { active.remove(path); released.remove(path); dropped.remove(path) }
         guard data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
         if offset == 0 { try Data().write(to: destination) }
+        opened += 1; whenOpened?(opened)
         await started(version, UInt64(offset))
+        whenStarted?(path); writing += 1
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
         try handle.seekToEnd()

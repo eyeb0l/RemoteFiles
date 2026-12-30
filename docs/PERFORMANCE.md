@@ -572,9 +572,21 @@ The last row stands in for an older device and is only a proxy for one. The queu
 Blanks weren't measured; 8 KB files never reach 192 KiB, and 200 KB ones run alone at it. The median tap stayed between 106 and 120 ms in every arm. So 192 KiB is the largest limit tried that kept the slowest taps within half as long again in every case, and it gives up only what files of tens of kilobytes would have gained: 40 of 60 KB took 4.2 s on that link, against 11.2 one at a time, 3.4 with 256 KiB and 2.1 with 1 MiB. Two files over 96 KiB each never run together, so a selection of those gains nothing. For comparison, 1 MB files one at a time already make the slowest taps 501 ms there. (The 60 KB row is from two runs; one at a time gave 121 and 123 ms, and 256 KiB 163 and 160.)
 
 - **The first file comes a little later**, because it shares the channel from the start. On that link, 747 ms instead of 698 for 100 of 8 KB, 768 instead of 701 for 100 of 16 KB, 706 instead of 672 for 40 of 60 KB. At 4 Mbit/s, 887 instead of 665 for 100 of 8 KB.
-- **Saves of the list** fell from 401 to 385 for 100 files of 8 KB, and from 49 to 37 for 12: starting several files is one save. Each still records its version and its end on its own.
+- **Saves of the list** fell from 401 to 385 for 100 files of 8 KB, and from 49 to 37 for 12: starting several files is one save. Finishing them together (below) later brought 100 to about 260 at 40 ms, and 12 to 27.
 - **Peak memory** of the test process rose by about 2 MiB when files overlapped (100 of 8 KB: 6.6 to 8.4). For 64 MiB alone at 40 ms it was also a little higher, 9.9 MiB against 8.7 (medians of 20, ranges 7.6 to 15.2 and 7.3 to 13.9), and no different with no delay. No cause was found.
 - **A dropped connection** left at most one file needing **Retry**, in both builds, but side by side somewhat more often: 17 of 20 samples, against 14 of 20. (Half of each were taken with an earlier limit, which doesn't affect 8 KB files.) It usually took four connections to finish, in place of three. The times above press **Retry** at once, which a person doesn't.
+
+- **The main actor** first had more to do at once. On an iPad Pro (M5), 8 to 15 of 100 files of 8 KB finished back to back, about 5 ms each for protection and two saves, so its longest delay rose from 24 to 64 ms at 40 ms and from 27 to 75 ms at 150 ms (traced, medians of 2 and 5). Now files that arrive together finish one at a time with a turn for other work between them, the last of those waiting starts the next ones, and files opened together share the save that records their versions. On the MacBook Air, traced, medians with ranges:
+
+  | Files | Added delay | | One at a time | Side by side, before this | Side by side |
+  |---|---|---|---:|---:|---:|
+  | 100 of 8 KB | 40 ms | Longest delay | | 83 ms (56-310) | 32 ms (25-35) |
+  | 12 of 8 KB | none | Longest delay | 8 ms (8-11) | 4 ms (1-4) | 1 ms (1-3) |
+  | 40 of 60 KB | 40 ms | Longest delay | 30 ms (25-46) | 45 ms (37-90) | 35 ms (29-40) |
+  | 40 of 60 KB | 40 ms | All delays over 16 ms | 757 ms (560-958) | 448 ms (368-485) | 578 ms (557-693) |
+  | 100 of 8 KB | none | All files | 1,269 ms (1,110-1,338) | 566 ms (546-674) | 406 ms (346-510) |
+
+  What is left is mostly one question to the system, how much storage is free, at 20 to 40 ms a time on that Mac at 40 ms. It is quick only when asked again within one pass of the main loop, so files of 60 KB, which mostly arrive singly, cost more here than before this change, though less in all than one at a time. The Air was busy with other work (load averages of 33 to 41 as the sets began, 57 to 77% of the CPU idle) and the builds took turns. For 100 files of 8 KB with no delay the longest delay isn't settled: 29 ms (10-103) against 11 (11-29) one at a time and 44 (32-140) before this, but three of the five runs met a stall in the system, two of them a single write of the list.
 
 `OverlappedDownloadTests/testSideBySideDownloadsBenchmark` compares one and sixteen at a time on a device, within this code. It isn't a before and after: with one at a time a small file still takes the new path, and files over 192 KiB run the same way in both. For that, build 681650c as well. It is given a server's details as `PerformanceBenchmarkTests.testTransport` is, and files named by their SHA-256. In CI it runs once, on four tiny files of the OpenSSH fixture.
 
