@@ -4,7 +4,7 @@ import RemoteFilesCore
 import UIKit
 
 /// What the coordinator asks of a queue that runs one SSH transfer at a time: the download queue, or the
-/// queue of uploads and copies between servers.
+/// queue of uploads and copies between servers. Small files downloaded side by side count as one, by the first.
 @MainActor protocol BackgroundTransferQueue: AnyObject {
     var isForeground: Bool { get }
     var activeID: UUID? { get }
@@ -29,17 +29,23 @@ struct BackgroundTransferProgress {
 
 extension DownloadManager: BackgroundTransferQueue {
     func runningTransfer(_ id: UUID) -> BackgroundTransferProgress? {
-        guard let item = items.first(where: { $0.id == id }), item.state == .downloading else { return nil }
-        return .init(title: "Downloading file", detail: item.progress.sizeLabel(), completed: item.receivedBytes,
-                     total: item.expectedBytes ?? UInt64(DownloadManager.maximumFileBytes),
-                     remaining: item.expectedBytes.map { $0 > item.receivedBytes ? $0 - item.receivedBytes : 0 })
+        let group = group(startedBy: id).filter { $0.state == .downloading || $0.retainsDownloadedBytes }
+        let running = group.filter { $0.state == .downloading }
+        guard !running.isEmpty else { return nil }
+        let received = group.reduce(UInt64(0)) { $0 + $1.receivedBytes }
+        // Only a file alone can be of unknown size.
+        let expected = group.contains { $0.expectedBytes == nil } ? nil : group.reduce(UInt64(0)) { $0 + ($1.expectedBytes ?? 0) }
+        return .init(title: running.count == 1 ? "Downloading file" : "Downloading \(running.count) files",
+                     detail: DownloadProgress(receivedBytes: received, totalBytes: expected).sizeLabel(), completed: received,
+                     total: expected ?? UInt64(DownloadManager.maximumFileBytes),
+                     remaining: expected.map { $0 > received ? $0 - received : 0 })
     }
     /// A download whose bytes have all arrived has done what its task was for. On a locked device the file
     /// can't yet be secured, and the row waits for the unlock to say completed, but iOS is not told that the
-    /// transfer failed.
+    /// transfer failed. Of files side by side, one that was paused or cancelled doesn't make the others a failure.
     func transferSucceeded(_ id: UUID) -> Bool {
-        let state = items.first { $0.id == id }?.state
-        return state == .completed || state == .pendingFinalization
+        let kept = group(startedBy: id).filter { $0.state != .paused && $0.state != .cancelled }
+        return !kept.isEmpty && kept.allSatisfy(\.retainsDownloadedBytes)
     }
     var wording: (one: String, doing: String, all: String) { ("download", "downloading", "Downloads") }
 }

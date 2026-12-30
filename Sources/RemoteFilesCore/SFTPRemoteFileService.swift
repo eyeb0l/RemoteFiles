@@ -12,7 +12,7 @@ import NIOSSH
 /// listings, metadata and document reads share one SFTP channel per session. Streaming downloads and
 /// uploads own a child channel, so cancelling one also releases all of its remote file handles.
 public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, HostKeyAttesting,
-    SnapshotBatchDownloading, ManagedRemoteFileDownloading {
+    SnapshotBatchDownloading, OverlappedRemoteFileDownloading {
     private let identityStore: IdentityStore
     private let trustStore: HostTrustStore
     private let metadataStore: MetadataStore
@@ -641,6 +641,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination, limit: limit,
                            progress: progress, canonicalPaths: true, managed: true, resumeVersion: resumeVersion, started: started, batch: batch).entry
     }
+    func downloadOverlappedFile(profile: ConnectionProfile, path: String, root: String, canonical: Bool, destination: URL, limit: Int,
+                                batch: SnapshotTransferBatch, started: @escaping ManagedDownloadStartHandler,
+                                progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try await download(profile: profile, path: path, allowedRoot: root, destination: destination, limit: limit,
+                           progress: progress, canonicalPaths: canonical, managed: true, started: started, batch: batch, overlapped: true).entry
+    }
     func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
                               batch: SnapshotTransferBatch, overlapped: Bool, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination,
@@ -761,7 +767,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
         let result: (RemoteEntry, Int, WindowSample)
         if let batch {
-            result = try await performOnBatchChannel(session: session, batch: batch, operation: operation)
+            result = try await performOnBatchChannel(session: session, batch: batch, sharing: managed && overlapped, operation: operation)
         } else {
             result = try await performOnDedicatedChannel(session: session, budget: managed ? .idle(managedTransferIdle) : .total(180), operation: operation)
         }
@@ -769,7 +775,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         measurements.lastTransferPeakWindow = result.2.peak; measurements.lastTransferMeanInFlight = result.2.meanInFlight
         measurements.lastTransferStartWindow = windowStart
         // A channel borrowed from browsing goes back to it between files, so the next one starts at the floor there.
-        if let queue, queue.session === session, queue.loan == nil, let settled = result.2.settled { queue.settledWindow = settled }
+        // Small files side by side never judge the connection, so they leave the window a large one settled at.
+        if let queue, !overlapped, queue.session === session, queue.loan == nil, let settled = result.2.settled { queue.settledWindow = settled }
         return (result.0, session.hostKeys)
     }
 
@@ -1374,7 +1381,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// next file opens another. Nothing starts once the batch has ended, so a cancelled file arriving late can't
     /// open a channel only to close the connection. A channel still opening isn't a reason to close the socket at
     /// once: the open is shared, and the grace period covers a dead connection.
-    private func performOnBatchChannel<T: Sendable>(session: LiveSession, batch: SnapshotTransferBatch,
+    ///
+    /// With `sharing`, for the download queue's small files, cancelling one doesn't close the channel under the
+    /// others: the operation sees its cancellation once its requests are answered and closes its own handle. The
+    /// channel closes at once if every file on it is stopping, or once a grace period passes with nothing arriving
+    /// for any of them. Their idle deadlines are shared too (`OverlappedRemoteFileDownloading`).
+    private func performOnBatchChannel<T: Sendable>(session: LiveSession, batch: SnapshotTransferBatch, sharing: Bool = false,
                                                     operation: @escaping @Sendable (SFTPClient, TransferActivity) async throws -> T) async throws -> T {
         try Task.checkCancellation()
         guard !batch.ended else { throw CancellationError() }
@@ -1409,16 +1421,34 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             if batch.users == 0, let loan = batch.loan, !loan.waiters.isEmpty { batch.retire() }
         }
         let control = batch.control, drained = LockedFlag(), grace = dedicatedCloseGrace
-        let close: @Sendable () -> Void = {
+        let closeNow: @Sendable () -> Void = {
             control.close()
             drained.closeIfStalled(after: grace) { session.control.close() }
+        }
+        let sharer = sharing ? UUID() : nil
+        if let sharer { batch.share(sharer) }
+        // Set here too, for a file cancelled before its operation began.
+        defer { if let sharer { batch.leave(sharer); drained.set() } }
+        let close: @Sendable () -> Void = {
+            guard let sharer, batch.stop(sharer) else { closeNow(); return }
+            Task {
+                var arrivals = batch.arrivals
+                while true {
+                    try? await Task.sleep(for: grace)
+                    if drained.isSet { return }
+                    let latest = batch.arrivals
+                    if latest == arrivals || !batch.stop(sharer) { closeNow(); return }
+                    arrivals = latest
+                }
+            }
         }
         do {
             return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(), close: close) { activity in
                 defer { drained.set() }
+                if let sharer { batch.share(sharer, received: activity.receivedBytes) }
                 let sftp = try await self.batchClient(opening, id: openingID, batch: batch)
                 try Task.checkCancellation()
-                return try await operation(sftp, activity)
+                return try await operation(sftp, sharer == nil ? activity : TransferActivity { batch.received($0) })
             }
         } catch {
             retireBrokenSocket(error, session: session)
@@ -2800,10 +2830,28 @@ final class SnapshotTransferBatch: @unchecked Sendable {
 
     var peakFiles: Int { lock.lock(); defer { lock.unlock() }; return mostFiles }
     var peakBytes: Int { lock.lock(); defer { lock.unlock() }; return mostBytes }
-    func fileStarted() { lock.lock(); files += 1; mostFiles = max(mostFiles, files); lock.unlock() }
-    func fileEnded() { lock.lock(); files -= 1; lock.unlock() }
+    func fileStarted() { lock.lock(); files += 1; mostFiles = max(mostFiles, files); heard += 1; lock.unlock() }
+    func fileEnded() { lock.lock(); files -= 1; heard += 1; lock.unlock() }
     func requested(_ amount: Int) { lock.lock(); bytes += amount; mostBytes = max(mostBytes, bytes); lock.unlock() }
     func answered(_ amount: Int) { lock.lock(); bytes -= amount; lock.unlock() }
+
+    /// The download queue's files side by side on the channel: whether each is stopping, and what restarts its
+    /// idle deadline. `arrivals` rises whenever the server answers one of them, so standing still means silence.
+    private var sharers: [UUID: (stopping: Bool, received: @Sendable (Int) -> Void)] = [:]
+    private var heard = 0
+    var arrivals: Int { lock.withLock { heard } }
+    func share(_ id: UUID, received: @escaping @Sendable (Int) -> Void = { _ in }) {
+        lock.withLock { sharers[id] = (sharers[id]?.stopping ?? false, received) }
+    }
+    func leave(_ id: UUID) { lock.withLock { _ = sharers.removeValue(forKey: id) } }
+    /// Marks a file as stopping. Returns whether another is staying, and so needs the channel.
+    func stop(_ id: UUID) -> Bool {
+        lock.withLock { sharers[id]?.stopping = true; return sharers.contains { $0.key != id && !$0.value.stopping } }
+    }
+    func received(_ bytes: Int) {
+        let all = lock.withLock { heard += 1; return sharers.values.map(\.received) }
+        for received in all { received(bytes) }
+    }
 
     /// Closes the channel, including one still opening, so that the next file opens another.
     fileprivate func retire() {

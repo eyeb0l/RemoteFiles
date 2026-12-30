@@ -1152,6 +1152,173 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(later.connections, 2, "A new request after the queue drains must start a fresh connection")
     }
 
+    /// `count` files of `size` bytes in a folder of their own, each unlike the others.
+    private func smallFiles(_ count: Int, size: Int, in fixture: OpenSSHFixture) throws -> (root: String, files: [Data]) {
+        let root = URL(fileURLWithPath: fixture.files + "/side-by-side-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let files = (0..<count).map { file in Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8 &+ file &* 7) }) }
+        for (index, data) in files.enumerated() { try data.write(to: root.appendingPathComponent("\(index).bin")) }
+        return (root.path, files)
+    }
+    @MainActor private func enqueue(_ files: [Data], in root: String, profile: ConnectionProfile, canonical: String? = nil, to manager: DownloadManager) throws -> [UUID] {
+        try files.enumerated().map { index, data in
+            try manager.enqueue(profile: profile, entry: .init(name: "\(index).bin", path: root + "/\(index).bin", kind: .file, size: UInt64(data.count), canonicalRoot: canonical))
+        }
+    }
+
+    @MainActor func testSmallQueuedDownloadsRunSideBySideOnOneChannel() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Side by side")
+        let (folder, files) = try smallFiles(40, size: 8_000, in: fixture)
+        let root = try await service.resolveEntry(profile: profile, path: folder).path
+        let before = await service.metrics()
+        let manager = try DownloadManager(service: service, directory: temporaryURL())
+        // As chosen in a folder, then from a saved index, whose paths must stay exactly canonical.
+        for canonical in [nil, root] as [String?] {
+            let ids = try enqueue(files, in: root, profile: profile, canonical: canonical, to: manager)
+            try await waitUntil { manager.activeID == nil }
+            for (id, data) in zip(ids, files) { XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), data) }
+            let after = await service.metrics()
+            XCTAssertEqual(after.lastBatchPeakFiles, 16)
+        }
+        // Three of 60 KB are as many as fit. Each also asks once past its end, which brings nothing.
+        let (larger, contents) = try smallFiles(12, size: 60_000, in: fixture)
+        let ids = try enqueue(contents, in: larger, profile: profile, to: manager)
+        try await waitUntil { manager.activeID == nil }
+        for (id, data) in zip(ids, contents) { XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), data) }
+        let after = await service.metrics()
+        XCTAssertEqual(after.lastBatchPeakFiles, 3)
+        XCTAssertLessThanOrEqual(after.lastBatchPeakBytes, DownloadManager.bytesAtOnce + 3 * 64 * 1024)
+        XCTAssertEqual(after.sftpChannels, before.sftpChannels + 3, "One channel for each queue")
+        // One redirected inside the index's root is refused, and only that one.
+        try FileManager.default.removeItem(atPath: root + "/3.bin")
+        try FileManager.default.createSymbolicLink(atPath: root + "/3.bin", withDestinationPath: root + "/4.bin")
+        let redirected = try enqueue(Array(files.prefix(8)), in: root, profile: profile, canonical: root, to: manager)
+        try await waitUntil { manager.activeID == nil }
+        let states = redirected.map { id in manager.items.first { $0.id == id }?.state }
+        XCTAssertEqual(states.enumerated().filter { $1 != .completed }.map(\.offset), [3])
+        XCTAssertEqual(states[3], .failed)
+    }
+
+    /// Closing the channel, as cancelling a folder save does, would end every file on it.
+    func testCancellingOneSideBySideDownloadKeepsTheChannelForTheOthers() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Cancel beside others")
+        let (root, files) = try smallFiles(4, size: 1_000_000, in: fixture)
+        let batch = SnapshotTransferBatch(), local = try temporaryFolder(), before = await service.metrics()
+        @Sendable func start(_ index: Int, progress: @escaping DownloadProgressHandler = { _ in }) -> Task<RemoteEntry, Error> {
+            Task { try await service.downloadOverlappedFile(profile: profile, path: root + "/\(index).bin", root: root, canonical: false,
+                destination: local.appendingPathComponent("\(index)"), limit: 2_000_000, batch: batch, started: { _, _ in }, progress: progress) }
+        }
+        // Each waits at its first bytes, so all are under way when one is cancelled.
+        let gate = LockedTestFlag(), arrived = LockedCount()
+        let running = (0..<4).map { index in start(index) { update in
+            guard update.receivedBytes > 0, !update.isComplete else { return }
+            arrived.increment()
+            while !gate.isSet, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+        } }
+        try await waitUntil { arrived.value >= 4 }
+        running[1].cancel()
+        do { _ = try await running[1].value; XCTFail("A cancelled download must not finish") } catch is CancellationError { }
+        _ = gate.setOnce()
+        for index in [0, 2, 3] {
+            _ = try await running[index].value
+            XCTAssertEqual(try Data(contentsOf: local.appendingPathComponent("\(index)")), files[index])
+        }
+        // The channel is still good for another.
+        _ = try await start(1).value
+        XCTAssertEqual(try Data(contentsOf: local.appendingPathComponent("1")), files[1])
+        await service.endSnapshotBatch(batch)
+        let after = await service.metrics()
+        XCTAssertEqual(after.sftpChannels, before.sftpChannels + 1); XCTAssertEqual(after.connections, 1)
+    }
+
+    /// An offline folder's save is all or nothing, so there cancelling one file still closes the channel under them all.
+    func testCancellingOneFileOfAFolderSaveStillClosesItsChannel() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Cancel a folder")
+        let (folder, _) = try smallFiles(4, size: 1_000_000, in: fixture)
+        let root = try await service.resolveEntry(profile: profile, path: folder).path
+        let batch = SnapshotTransferBatch(), local = try temporaryFolder(), before = await service.metrics()
+        let gate = LockedTestFlag(), arrived = LockedCount()
+        let running = (0..<4).map { index in
+            Task { try await service.downloadSnapshotFile(profile: profile, path: root + "/\(index).bin", canonicalRoot: root,
+                destination: local.appendingPathComponent("\(index)"), limit: 2_000_000, batch: batch, overlapped: true) { update in
+                    guard update.receivedBytes > 0, !update.isComplete else { return }
+                    arrived.increment()
+                    while !gate.isSet, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+                } }
+        }
+        try await waitUntil { arrived.value >= 4 }
+        running[1].cancel()
+        do { _ = try await running[1].value; XCTFail("A cancelled file must not finish") } catch is CancellationError { }
+        _ = gate.setOnce()
+        for index in [0, 2, 3] {
+            do { _ = try await running[index].value; XCTFail("Its channel was closed") } catch { }
+        }
+        let after = await service.metrics()
+        XCTAssertEqual(after.sftpChannels, before.sftpChannels + 1); XCTAssertEqual(after.connections, before.connections)
+        await service.endSnapshotBatch(batch)
+    }
+
+    /// On a connection that has gone silent the others can't be saved, so a cancelled file still drains promptly.
+    @MainActor func testStoppingAFileOnASilentConnectionDrainsAndTheOthersConnectAgain() async throws {
+        let (fixture, proxy, service, profile) = try await connectedThroughProxy(name: "Silent beside others")
+        await service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(1))
+        let (root, files) = try smallFiles(6, size: 20_000, in: fixture)
+        let manager = try DownloadManager(service: service, directory: temporaryURL())
+        proxy.stallReplies()
+        let ids = try enqueue(files, in: root, profile: profile, to: manager)
+        try await proxy.waitForHeldReplies()
+        let guardTask = watchdog(proxy), started = ContinuousClock.now
+        manager.cancel(ids[2])
+        try await waitUntil("The cancelled file must drain without the network", within: .seconds(15)) { !manager.isActive(ids[2]) }
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(8))
+        guardTask.cancel()
+        proxy.resumeReplies()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items[2].state, .cancelled)
+        for index in [0, 1, 3, 4, 5] where manager.items[index].state != .completed {
+            XCTAssertEqual(manager.items[index].state, .failed); try manager.retry(ids[index], profile: profile)
+        }
+        try await waitUntil { manager.activeID == nil }
+        for index in [0, 1, 3, 4, 5] { XCTAssertEqual(try Data(contentsOf: manager.completedURL(ids[index])), files[index]) }
+    }
+
+    @MainActor func testAConnectionDroppedUnderSideBySideDownloadsFailsOneAndTheRestFinish() async throws {
+        let (fixture, proxy, service, profile) = try await connectedThroughProxy(name: "Dropped beside others")
+        let (root, files) = try smallFiles(60, size: 60_000, in: fixture)
+        let manager = try DownloadManager(service: service, directory: temporaryURL())
+        let ids = try enqueue(files, in: root, profile: profile, to: manager)
+        try await waitUntil(every: .milliseconds(1)) { manager.items.contains { $0.state == .completed } }
+        proxy.stallReplies(); try await proxy.waitForHeldReplies()
+        XCTAssertGreaterThan(manager.activeIDs.count, 1, "The drop must come while files are side by side")
+        proxy.dropConnections(); proxy.resumeReplies()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.map(\.id), ids)
+        let failed = manager.items.filter { $0.state != .completed }
+        XCTAssertEqual(failed.count, 1, "\(manager.items.map(\.state)) \(failed.map(\.message))")
+        for item in failed { XCTAssertEqual(item.state, .failed); try manager.retry(item.id, profile: profile) }
+        try await waitUntil { manager.activeID == nil }
+        for (id, data) in zip(ids, files) { XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), data) }
+    }
+
+    /// On a server allowing one channel the files share the slot browsing lends, and browsing has its turn.
+    @MainActor func testSideBySideDownloadsOnAOneChannelServerLeaveRoomForBrowsing() async throws {
+        let server = try await limitedServer(sessions: 1)
+        let (service, profile) = (server.service, server.profile)
+        let (root, files) = try smallFiles(48, size: 8_000, in: server.fixture)
+        _ = try await service.listDirectory(profile: profile, path: root)
+        let manager = try DownloadManager(service: service, directory: temporaryURL())
+        let ids = try enqueue(files, in: root, profile: profile, to: manager)
+        try await Self.waitForLoan(service)
+        let listing = try await service.listDirectory(profile: profile, path: root)
+        XCTAssertEqual(listing.entries.count, 48)
+        try await waitUntil { manager.activeID == nil }
+        for (id, data) in zip(ids, files) { XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), data) }
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1); XCTAssertGreaterThanOrEqual(metrics.foregroundLoans, 1)
+        XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually refuse a second channel")
+    }
+
     /// A queued file starts at the read window the one before it settled at, on the same connection only.
     /// Other transfers neither start there nor change it.
     func testAQueuedDownloadStartsAtTheWindowTheLastOneSettledAt() async throws {

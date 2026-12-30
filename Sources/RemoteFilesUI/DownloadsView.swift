@@ -11,7 +11,7 @@ struct DownloadsView: View {
     var body: some View {
         List {
             if let manager = model.downloads {
-                let failed = manager.items.filter { $0.state == .failed && $0.id != manager.activeID }
+                let failed = manager.items.filter { $0.state == .failed && !manager.isActive($0.id) }
                 if failed.count > 1 {
                     Button("Retry Failed Downloads") { for item in failed { model.retryDownload(item) } }.disabled(!model.isForeground)
                 }
@@ -22,7 +22,7 @@ struct DownloadsView: View {
                 }
                 Section {
                     ForEach(manager.items) { item in
-                        DownloadRow(item: item, isActive: manager.activeID == item.id, canRetry: model.isForeground,
+                        DownloadRow(item: item, isActive: manager.isActive(item.id), canRetry: model.isForeground,
                                     save: {
                                         do { saving = .init(url: try manager.completedURL(item.id)) }
                                         catch { model.errorMessage = error.localizedDescription }
