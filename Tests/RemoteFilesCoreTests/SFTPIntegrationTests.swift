@@ -1719,9 +1719,11 @@ final class SFTPIntegrationTests: XCTestCase {
     func testDeadlineRetiresTheSharedChannelBeforeTheNextOperation() async throws {
         let (fixture, proxy, service, profile) = try await connectedThroughProxy(name: "Deadline retirement")
         let before = await service.metrics()
-        proxy.stallReplies()
+        // One reply arrives first: a connection that has sent nothing at all is replaced, not reused
+        // (`SilentConnectionSFTPIntegrationTests`).
+        proxy.stallReplies(afterNext: true)
         do {
-            _ = try await service.listDirectory(profile: profile, path: fixture.files + "/empty")
+            _ = try await service.listDirectory(profile: profile, path: fixture.files + "/thousand")
             XCTFail("A listing whose replies never arrive must not succeed")
         } catch RemoteFileError.timedOut {
         }
@@ -1760,7 +1762,7 @@ final class SFTPIntegrationTests: XCTestCase {
     func testDroppedConnectionReportsTheEndedSessionAndReconnects() async throws {
         let (fixture, proxy, service, profile) = try await connectedThroughProxy(name: "Dropped connection")
         let before = await service.metrics()
-        proxy.stallReplies()
+        proxy.stallReplies(afterNext: true) // Unanswered, it would be asked again on a new connection.
         let listing = Task { try await service.listDirectory(profile: profile, path: fixture.files + "/thousand") }
         try await proxy.waitForHeldReplies()
         let dropped = ContinuousClock.now
@@ -2685,7 +2687,7 @@ private actor StaggeredSearchListings: RemoteFileService {
         running += 1; peak = max(peak, running)
         defer { running -= 1 }
         do {
-            let snapshot = try await service.listDirectory(profile: profile, path: path)
+            let snapshot = try await service.listDirectoryForWalk(profile: profile, path: path)
             if path == root { proxy.stallReplies() }
             return snapshot
         } catch {
@@ -2716,7 +2718,7 @@ private actor StaggeredSearchListings: RemoteFileService {
 private final class ReplyStallingProxy: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: Channel?
-    private var stalled = false
+    private var stalled = false, stallsAfterNext = false
     private var held = 0
     private var connections: [Channel] = []
     private var replies: [Relay] = []
@@ -2734,7 +2736,7 @@ private final class ReplyStallingProxy: @unchecked Sendable {
         return proxy
     }
 
-    func stallReplies() { lock.withLock { stalled = true } }
+    func stallReplies(afterNext: Bool = false) { lock.withLock { stalled = !afterNext; stallsAfterNext = afterNext } }
     func resumeReplies() {
         let relays = lock.withLock { stalled = false; return replies }
         relays.forEach { $0.release() }
@@ -2758,6 +2760,7 @@ private final class ReplyStallingProxy: @unchecked Sendable {
 
     private func hold(_ bytes: Int) -> Bool {
         lock.withLock {
+            defer { if stallsAfterNext { stalled = true; stallsAfterNext = false } }
             if stalled { held += bytes }
             return stalled
         }
@@ -2814,6 +2817,515 @@ private final class ReplyStallingProxy: @unchecked Sendable {
             partner.close(promise: nil)
             context.fireChannelInactive()
         }
+        func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
+    }
+}
+
+/// Connections that go silent while new ones work, as when a phone leaves Wi-Fi or a firewall forgets a connection,
+/// and the slow, busy and stalled ones that must not be taken for them. Waits are shorter than the app's.
+final class SilentConnectionSFTPIntegrationTests: XCTestCase {
+    private struct Browsing {
+        let fixture: OpenSSHFixture, stores: OpenSSHStores, network: ChangingNetwork, service: SFTPRemoteFileService
+        let profile: ConnectionProfile, root: String
+        func list(_ folder: String = "/docs") async throws -> DirectorySnapshot { try await service.listDirectory(profile: profile, path: root + folder) }
+        func connections() async -> Int { await service.metrics().connections }
+    }
+
+    /// A service that has listed a folder through a `ChangingNetwork`.
+    private func browsing(port: Int? = nil, timeoutSeconds: UInt64 = 60, jumpHost: Bool = false,
+                          silence: (Duration, Duration) = (.milliseconds(200), .milliseconds(400))) async throws -> Browsing {
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
+        let network = try await ChangingNetwork.start(target: port ?? fixture.port)
+        addTeardownBlock { await network.stop() }
+        let key = try await stores.identity.generate(name: "Silent connection")
+        try fixture.authorize(key.publicKey)
+        var profile = try await stores.profile(identity: key)
+        profile.port = network.port
+        if jumpHost {
+            guard let port = Int(ProcessInfo.processInfo.environment["REMOTEFILES_SFTP_JUMP_PORT"] ?? "") else {
+                throw XCTSkip("Run the updated isolated OpenSSH fixture with its jump server.")
+            }
+            let jump = try await stores.identity.importKey(name: "Bastion", openSSH: String(contentsOfFile: fixture.directory + "/jump-key", encoding: .utf8))
+            profile.jumpHost = JumpHost(host: "127.0.0.1", port: port, username: fixture.username, identityID: jump.id)
+            var value = await stores.metadata.snapshot()
+            value.identities.append(jump); value.connections = [profile]
+            try await stores.metadata.save(value)
+            try await stores.trustFixtureHost(port: network.port, through: stores.trustJumpHost(of: profile))
+        } else {
+            try await stores.trustFixtureHost(port: network.port)
+        }
+        let service = stores.service(timeoutSeconds: timeoutSeconds)
+        addTeardownBlock { await service.disconnect() }
+        await service.setSilenceLimits(beforeProbe: silence.0, afterProbe: silence.1)
+        let root = try await service.listDirectory(profile: profile, path: fixture.files).path
+        let connected = await service.metrics().connections
+        XCTAssertEqual(connected, 1)
+        return Browsing(fixture: fixture, stores: stores, network: network, service: service, profile: profile, root: root)
+    }
+
+    private func assertFails(_ expected: String, _ work: () async throws -> Void, line: UInt = #line, matches: (Error) -> Bool) async {
+        do { try await work(); XCTFail("Expected \(expected)", line: line) }
+        catch { XCTAssertTrue(matches(error), "Expected \(expected), got \(error)", line: line) }
+    }
+    private static func isTimeout(_ error: Error) -> Bool { if case RemoteFileError.timedOut = error { true } else { false } }
+
+    func testReadsOnASilentConnectionShareOneNewConnection() async throws {
+        let it = try await browsing()
+        it.network.forgetConnections()
+        async let docs = it.list()
+        async let thousand = it.list("/thousand")
+        async let report = it.service.readFile(profile: it.profile, path: it.root + "/report.md", limit: 100_000)
+        async let entry = it.service.resolveEntry(profile: it.profile, path: it.root + "/report.md")
+        let (listed, large, bytes, resolved) = try await (docs, thousand, report, entry)
+        XCTAssertTrue(listed.entries.contains { $0.name == "source.md" })
+        XCTAssertEqual(large.entries.count, 1_000)
+        XCTAssertEqual(bytes, try Data(contentsOf: URL(fileURLWithPath: it.root + "/report.md")))
+        XCTAssertEqual(resolved.name, "report.md")
+        _ = try await it.list()
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 2)
+        XCTAssertEqual(it.network.accepted, 2, "Four reads waiting on one dead connection must share one login")
+    }
+
+    func testAReadBehindAJumpHostIsAnsweredByANewConnection() async throws {
+        let it = try await browsing(jumpHost: true)
+        it.network.forgetConnections()
+        let listed = try await it.list()
+        XCTAssertTrue(listed.entries.contains { $0.name == "source.md" })
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 2)
+    }
+
+    /// Some firewalls, and a server that has restarted, end a forgotten connection when it is next used.
+    func testAReadIsAskedAgainOnceWhenItsConnectionEndsUnanswered() async throws {
+        let it = try await browsing()
+        it.network.endForgottenConnections()
+        _ = try await it.list()
+        var connections = await it.connections()
+        XCTAssertEqual(connections, 2)
+        // Nothing answers any more: the read fails after one more try, not a run of them.
+        it.network.endForgottenConnections(andNewOnes: true)
+        await assertFails("a connection failure", { _ = try await it.list() }) { SFTPRemoteFileService.isTransportFailure($0) }
+        connections = await it.connections()
+        XCTAssertEqual(connections, 2)
+        XCTAssertLessThanOrEqual(it.network.accepted, 3)
+    }
+
+    /// With the network gone altogether a read still fails at its deadline, and a run of logins never starts.
+    func testADeadNetworkFailsAtTheDeadlineAfterOneMoreAttempt() async throws {
+        let it = try await browsing(timeoutSeconds: 4)
+        await it.service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(30))
+        it.network.forgetConnections(andNewOnes: true)
+        let started = ContinuousClock.now
+        let reads = (0..<3).map { _ in Task { try await it.list() } }
+        for read in reads { await assertFails("the deadline", { _ = try await read.value }, matches: Self.isTimeout) }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(8), "The second attempt must not extend the deadline")
+        XCTAssertEqual(it.network.accepted, 2)
+        // The network is back. The dead connection's close is still unanswered, for 30 seconds.
+        it.network.restore()
+        let retried = ContinuousClock.now
+        _ = try await it.list()
+        XCTAssertLessThan(retried.duration(to: .now), .seconds(20), "The next request must not wait for the dead connection to close")
+        XCTAssertEqual(it.network.accepted, 3)
+    }
+
+    /// The replacement signs in and goes silent too. Both attempts share the read's one deadline, and the next connects at once.
+    func testASecondSilentConnectionFailsAtTheFirstDeadline() async throws {
+        let it = try await browsing(timeoutSeconds: 8, silence: (.milliseconds(200), .seconds(2)))
+        await it.service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(30))
+        it.network.setDelay(oneWay: .milliseconds(50))
+        it.network.forgetConnections()
+        let started = ContinuousClock.now
+        let read = Task { try await it.list() }
+        // Signed in; the reply that opens its SFTP channel is still on its way.
+        while await it.connections() < 2, !read.isCancelled, started.duration(to: .now) < .seconds(8) { try await Task.sleep(for: .milliseconds(2)) }
+        it.network.forgetConnections()
+        await assertFails("the deadline", { _ = try await read.value }, matches: Self.isTimeout)
+        XCTAssertGreaterThan(started.duration(to: .now), .seconds(7.5))
+        XCTAssertLessThan(started.duration(to: .now), .seconds(10), "The repeat must not have a deadline of its own")
+        XCTAssertEqual(it.network.accepted, 2)
+        let next = ContinuousClock.now
+        _ = try await it.list()
+        XCTAssertLessThan(next.duration(to: .now), .seconds(6))
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 3)
+        XCTAssertEqual(it.network.accepted, 3)
+    }
+
+    /// The old connection ends unanswered near the deadline, and the new one can't be ready in time. The read fails on time and
+    /// says why, and the connection being opened serves the next.
+    func testALateEndLeavesTheNewConnectionToTheNextRead() async throws {
+        let it = try await browsing(timeoutSeconds: 8, silence: (.seconds(60), .seconds(60)))
+        it.network.forgetConnections()
+        it.network.setDelay(oneWay: .milliseconds(400))
+        let started = ContinuousClock.now
+        let read = Task { try await it.list() }
+        try await Task.sleep(for: .seconds(6))
+        it.network.closeForgottenConnections()
+        await assertFails("the ended connection", { _ = try await read.value }) { if case RemoteFileError.connectionEnded = $0 { true } else { false } }
+        XCTAssertGreaterThan(started.duration(to: .now), .seconds(7.5), "It has until its deadline to reconnect")
+        XCTAssertLessThan(started.duration(to: .now), .seconds(10), "Reconnecting must not extend the deadline")
+        _ = try await it.list()
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 2)
+        XCTAssertEqual(it.network.accepted, 2, "The next read uses the connection already being opened")
+    }
+
+    /// Replies that keep coming extend the deadline on the new connection as on the first.
+    func testALongListingOnTheNewConnectionMayPassTheDeadline() async throws {
+        let it = try await browsing(timeoutSeconds: 4)
+        it.network.forgetConnections()
+        it.network.setRate(bytesPerSecond: 20_000)
+        let started = ContinuousClock.now
+        let listed = try await it.list("/thousand")
+        XCTAssertEqual(listed.entries.count, 1_000)
+        XCTAssertGreaterThan(started.duration(to: .now), .seconds(4.5), "The listing must have outlasted its deadline")
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 2)
+    }
+
+    /// Bytes arrived after the tap, so the connection isn't called dead: the read fails at its deadline, as before.
+    /// The next one hears nothing from the start, and is answered by a new connection.
+    func testALossPartWayThroughAReplyFailsThatReadOnly() async throws {
+        let it = try await browsing(timeoutSeconds: 4)
+        await it.service.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(30))
+        it.network.forgetConnections(afterNextReply: true)
+        await assertFails("the deadline", { _ = try await it.list("/thousand") }, matches: Self.isTimeout)
+        XCTAssertEqual(it.network.accepted, 1, "A reply that began must not open another connection")
+        let listed = try await it.list("/thousand")
+        XCTAssertEqual(listed.entries.count, 1_000)
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 2)
+        XCTAssertEqual(it.network.accepted, 2)
+    }
+
+    /// A live server that says nothing for a while, not even to the sign of life: one that ignores requests it doesn't
+    /// know, with a slow disk. It costs a second login; the read succeeds, and a download on the old connection finishes there.
+    func testAServerTakenForDeadLosesNoWork() async throws {
+        let it = try await browsing()
+        await it.service.setTransferTimings(idle: .seconds(60), closeGrace: .milliseconds(500))
+        let path = it.root + "/silent-" + UUID().uuidString, copy = temporaryURL()
+        let bytes = Data((0..<(6 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 13) })
+        try bytes.write(to: URL(fileURLWithPath: path))
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        it.network.setRate(bytesPerSecond: 2 << 20)
+        let moving = LockedTestFlag(), ended = LockedTestFlag(), starts = ResumeStartRecorder()
+        let download = Task {
+            defer { _ = ended.setOnce() }
+            return try await it.service.downloadManagedFile(profile: it.profile, path: path, allowedRoot: it.root, destination: copy, limit: 1 << 30, batch: nil,
+                                                            resumeVersion: nil, started: { version, offset in await starts.record(version: version, offset: offset) }) {
+                if $0.receivedBytes > 1 << 20 { _ = moving.setOnce() }
+            }
+        }
+        try await waitUntil("The download never got going") { moving.isSet }
+        it.network.holdReplies()
+        try await Task.sleep(for: .milliseconds(100)) // Let what had already arrived be read.
+        let listed = try await it.list()
+        XCTAssertTrue(listed.entries.contains { $0.name == "source.md" })
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 2)
+        // Longer than the old connection's checks for remaining work are apart.
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertFalse(ended.isSet, "Giving up the connection for browsing must not end the download")
+        it.network.releaseReplies()
+        _ = try await download.value
+        XCTAssertEqual(try Data(contentsOf: copy), bytes)
+        let offsets = await starts.values.map(\.offset)
+        XCTAssertEqual(offsets, [0], "The download finished on the connection it began on")
+        XCTAssertEqual(it.network.accepted, 2)
+        try await waitUntil("The old connection was never closed") { it.network.openConnections == 1 }
+    }
+
+    /// Three seconds a round trip, against waits meant for a fast link: the old connection answers first.
+    func testASlowLinkKeepsItsConnection() async throws {
+        let it = try await browsing()
+        it.network.setDelay(oneWay: .milliseconds(1_500))
+        let listed = try await it.list()
+        XCTAssertTrue(listed.entries.contains { $0.name == "source.md" })
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 1)
+    }
+
+    /// A download, and then an upload, queue seconds of bytes on a slow link ahead of a listing.
+    func testATransferFillingASlowLinkKeepsItsConnection() async throws {
+        let it = try await browsing()
+        let folder = it.root + "/silent-" + UUID().uuidString, copy = temporaryURL()
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let bytes = Data((0..<(3 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        try bytes.write(to: URL(fileURLWithPath: folder + "/large.bin"))
+        it.network.setRate(bytesPerSecond: 1 << 20)
+        let moving = LockedTestFlag()
+        let download = Task {
+            try await it.service.downloadManagedFile(profile: it.profile, path: folder + "/large.bin", allowedRoot: it.root, destination: copy,
+                                                     limit: 1 << 30, batch: nil, resumeVersion: nil, started: { _, _ in }) { if $0.receivedBytes > 0 { _ = moving.setOnce() } }
+        }
+        try await waitUntil("The download never started") { moving.isSet }
+        _ = try await it.list()
+        _ = try await download.value
+        XCTAssertEqual(try Data(contentsOf: copy), bytes)
+        let sending = LockedTestFlag()
+        let upload = Task {
+            try await it.service.uploadFile(profile: it.profile, request: UploadRequest(directory: folder, name: "sent.bin", conflict: .fail,
+                                                partialName: UploadRequest.partialName(for: UUID()), limit: 1 << 30),
+                                            source: LocalFileTransferSource(url: copy), started: { _, _ in }) { if $0.receivedBytes > 0 { _ = sending.setOnce() } }
+        }
+        try await waitUntil("The upload never started") { sending.isSet }
+        _ = try await it.list()
+        _ = try await upload.value
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/sent.bin")), bytes)
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 1)
+    }
+
+    #if os(macOS)
+    /// The SFTP process stops, as it does while a disk spins up; sshd itself still answers.
+    func testAStalledDiskKeepsItsConnection() async throws {
+        let pids = try OpenSSHFixture().directory + "/sftp-pids-" + UUID().uuidString
+        let server = try await startLimitedSSHD(sessions: 10, options: ["ForceCommand=echo $$ >> \(pids); exec /usr/libexec/sftp-server"])
+        let it = try await browsing(port: server.port, silence: (.milliseconds(200), .seconds(2)))
+        let pid = try XCTUnwrap(String(contentsOfFile: pids, encoding: .utf8).split(separator: "\n").last.flatMap { pid_t($0) })
+        XCTAssertEqual(kill(pid, SIGSTOP), 0)
+        let wake = Task { try? await Task.sleep(for: .seconds(4)); kill(pid, SIGCONT) }
+        let started = ContinuousClock.now
+        _ = try await it.list()
+        await wake.value
+        XCTAssertGreaterThan(started.duration(to: .now), .seconds(3), "The server must have been stalled")
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 1)
+        XCTAssertEqual(it.network.accepted, 1, "The server answered for itself, so no second login")
+    }
+
+    /// Browsing waits for a transfer that has its only channel, which isn't silence. When the link does die, it reconnects.
+    func testAOneChannelServerKeepsItsConnectionWhileATransferHasTheChannel() async throws {
+        let server = try await startLimitedSSHD(sessions: 1)
+        let it = try await browsing(port: server.port)
+        let path = it.root + "/one-channel-" + UUID().uuidString, copy = temporaryURL()
+        try Data(repeating: 9, count: 2 << 20).write(to: URL(fileURLWithPath: path))
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        it.network.setRate(bytesPerSecond: 1 << 20)
+        let moving = LockedTestFlag()
+        let download = Task {
+            try await it.service.downloadManagedFile(profile: it.profile, path: path, allowedRoot: it.root, destination: copy, limit: 1 << 30,
+                                                     batch: nil, resumeVersion: nil, started: { _, _ in }) { if $0.receivedBytes > 0 { _ = moving.setOnce() } }
+        }
+        try await waitUntil("The download never started") { moving.isSet }
+        _ = try await it.list()
+        _ = try await download.value
+        var metrics = await it.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.foregroundLoans, 1)
+        it.network.setRate(bytesPerSecond: nil)
+        it.network.forgetConnections()
+        _ = try await it.list()
+        metrics = await it.service.metrics()
+        XCTAssertEqual(metrics.connections, 2)
+    }
+    #endif
+
+    /// The server carries each change out and its reply is lost. Asking again could undo or repeat work.
+    func testChangesAreNeverAskedAgain() async throws {
+        let it = try await browsing(timeoutSeconds: 3)
+        await it.service.setTransferTimings(idle: .seconds(3), closeGrace: .seconds(1))
+        let folder = it.root + "/silent-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        try Data("moved".utf8).write(to: URL(fileURLWithPath: folder + "/moved"))
+        let changes: [(String, () async throws -> Void)] = [
+            ("create", { try await it.service.createFolder(profile: it.profile, directory: folder, name: "made") }),
+            ("move", {
+                let results = try await it.service.moveItems(profile: it.profile, moves: [RemoteMove(source: folder + "/moved", directory: folder, name: "renamed")])
+                guard results.allSatisfy({ if case .moved = $0 { true } else { false } }) else { throw RemoteFileError.timedOut }
+            }),
+            ("save", {
+                _ = try await it.service.saveFile(profile: it.profile, path: folder + "/saved", contents: Data("saved".utf8), expecting: .absent, limit: 100)
+            }),
+            ("upload", {
+                _ = try await it.service.uploadFile(profile: it.profile, request: UploadRequest(directory: folder, name: "sent", conflict: .fail,
+                                                        partialName: UploadRequest.partialName(for: UUID()), limit: 1_000),
+                                                    source: LocalFileTransferSource(url: URL(fileURLWithPath: folder + "/renamed")), started: { _, _ in }, progress: { _ in })
+            })
+        ]
+        for (name, change) in changes {
+            _ = try await it.list()
+            let accepted = it.network.accepted, connections = await it.connections()
+            it.network.forgetConnections(repliesOnly: true)
+            do { try await change(); XCTFail("\(name) can't have succeeded") } catch { }
+            XCTAssertEqual(it.network.accepted, accepted, "\(name) must not open another connection")
+            let after = await it.connections()
+            XCTAssertEqual(after, connections, name)
+        }
+    }
+
+    /// The old connection is given up for browsing, but a transfer on it keeps its own deadline and partial copy.
+    func testATransferKeepsItsIdleRuleWhenBrowsingMovesToANewConnection() async throws {
+        let it = try await browsing()
+        await it.service.setTransferTimings(idle: .seconds(5), closeGrace: .seconds(1))
+        let path = it.root + "/silent-" + UUID().uuidString, copy = temporaryURL()
+        let bytes = Data((0..<(6 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+        try bytes.write(to: URL(fileURLWithPath: path))
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        it.network.setRate(bytesPerSecond: 2 << 20)
+        let ended = LockedTestFlag(), starts = ResumeStartRecorder(), moving = LockedTestFlag()
+        let download = { (resume: RemoteFileVersion?) in
+            try await it.service.downloadManagedFile(profile: it.profile, path: path, allowedRoot: it.root, destination: copy, limit: 1 << 30,
+                                                     batch: nil, resumeVersion: resume, started: { version, offset in await starts.record(version: version, offset: offset) }) {
+                if $0.receivedBytes > 1 << 20 { _ = moving.setOnce() }
+            }
+        }
+        let first = Task { defer { _ = ended.setOnce() }; return try await download(nil) }
+        try await waitUntil("The download never got going") { moving.isSet }
+        let cut = ContinuousClock.now
+        it.network.forgetConnections()
+        it.network.setRate(bytesPerSecond: nil)
+        try await Task.sleep(for: .milliseconds(100)) // Let what had already arrived be read.
+        _ = try await it.list()
+        XCTAssertFalse(ended.isSet, "Browsing reconnected; the transfer's own deadline hasn't passed")
+        await assertFails("the idle deadline", { _ = try await first.value }, matches: Self.isTimeout)
+        XCTAssertGreaterThan(cut.duration(to: .now), .seconds(4.5))
+        let begun = await starts.values
+        _ = try await download(begun.first?.version)
+        XCTAssertEqual(try Data(contentsOf: copy), bytes)
+        let offsets = await starts.values.map(\.offset)
+        XCTAssertGreaterThan(offsets.last ?? 0, 0, "The retry must continue from the partial copy")
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 2, "The retry uses the connection browsing opened")
+    }
+
+    /// Trust is checked in full on the second connection. Its failure waits for a request that can show it.
+    func testANewConnectionChecksTheHostKeyAgain() async throws {
+        let it = try await browsing(timeoutSeconds: 3)
+        let endpoint = HostEndpoint.destination(of: it.profile)
+        try await it.stores.trust.reset(endpoint: endpoint)
+        it.network.forgetConnections()
+        await assertFails("the deadline", { _ = try await it.list() }, matches: Self.isTimeout)
+        await assertFails("an unknown host", { _ = try await it.list() }) { if case HostTrustError.unknown(endpoint, _) = $0 { true } else { false } }
+        let connections = await it.connections()
+        XCTAssertEqual(connections, 1)
+    }
+
+    /// Disconnect, and going to the background, while a silent read waits, before and after its second attempt begins.
+    func testDisconnectingEndsASilentReadAndOpensNothing() async throws {
+        for attempts in [1, 2] {
+            let it = try await browsing(silence: attempts == 1 ? (.milliseconds(400), .milliseconds(400)) : (.milliseconds(50), .milliseconds(50)))
+            it.network.forgetConnections(andNewOnes: true)
+            let read = Task { try await it.list() }
+            if attempts == 1 { try await Task.sleep(for: .milliseconds(100)) }
+            try await waitUntil("No second attempt") { it.network.accepted == attempts }
+            await it.service.disconnect()
+            await assertFails("the read to end", { _ = try await read.value }) { !Self.isTimeout($0) }
+            try await Task.sleep(for: .seconds(1))
+            XCTAssertEqual(it.network.accepted, attempts, "Disconnecting must not be answered with a new connection")
+            try await waitUntil("A connection outlived Disconnect") { it.network.openConnections == 0 }
+        }
+    }
+}
+
+/// Loopback relay for a network that changes under open connections. It can forget them, silently or by ending each
+/// when it is next used, while new ones work, and can slow or delay everything.
+private final class ChangingNetwork: @unchecked Sendable {
+    private enum Fate { case carried, lost, ended }
+    private struct State {
+        var listener: Channel?, connections: [Channel] = [], accepted = 0
+        var forgottenBefore = 0, forgetsNew = false, endsForgotten = false, repliesOnly = false, forgetsAfterReply = false
+        var heldBefore = 0, relays: [Relay] = []
+        var delay = TimeAmount.zero, rate: Int?
+    }
+    private let lock = NSLock()
+    private var state = State()
+    var port: Int { lock.withLock { state.listener?.localAddress?.port ?? 0 } }
+    /// Connections clients have opened so far.
+    var accepted: Int { lock.withLock { state.accepted } }
+    var openConnections: Int { lock.withLock { state.connections.count(where: \.isActive) } }
+
+    static func start(target: Int) async throws -> ChangingNetwork {
+        let network = ChangingNetwork()
+        let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .childChannelOption(ChannelOptions.autoRead, value: false)
+            .childChannelInitializer { client in
+                let number = network.lock.withLock { network.state.accepted += 1; network.state.connections.append(client); return network.state.accepted }
+                return ClientBootstrap(group: client.eventLoop)
+                    .channelInitializer { $0.pipeline.addHandler(Relay(network, number, isReply: true, to: client)) }
+                    .connect(host: "127.0.0.1", port: target)
+                    .flatMap { server in client.pipeline.addHandler(Relay(network, number, isReply: false, to: server)) }
+                    .map { client.eventLoop.execute { client.setOption(ChannelOptions.autoRead, value: true).whenComplete { _ in } } }
+            }
+            .bind(host: "127.0.0.1", port: 0).get()
+        network.lock.withLock { network.state.listener = listener }
+        return network
+    }
+
+    func forgetConnections(andNewOnes: Bool = false, repliesOnly: Bool = false) { forget(new: andNewOnes, ending: false, repliesOnly: repliesOnly) }
+    /// Ends the connections already forgotten, as a server or router that gives up on them.
+    func closeForgottenConnections() { lock.withLock { state.connections.prefix(max(0, state.forgottenBefore - 1)) }.forEach { $0.close(promise: nil) } }
+    /// Lets one more reply through first, so that an answer begins and never ends.
+    func forgetConnections(afterNextReply: Bool) { lock.withLock { state.forgetsAfterReply = afterNextReply } }
+    /// Keeps back what servers send on the connections open now, losing nothing, until `releaseReplies`.
+    func holdReplies() { lock.withLock { state.heldBefore = state.accepted + 1 } }
+    func releaseReplies() {
+        let relays = lock.withLock { state.heldBefore = 0; return state.relays }
+        relays.forEach { $0.release() }
+    }
+    func endForgottenConnections(andNewOnes: Bool = false) { forget(new: andNewOnes, ending: true, repliesOnly: false) }
+    private func forget(new: Bool, ending: Bool, repliesOnly: Bool) {
+        lock.withLock { state.forgottenBefore = state.accepted + 1; state.forgetsNew = new; state.endsForgotten = ending; state.repliesOnly = repliesOnly }
+    }
+    /// New connections work again. Forgotten ones stay forgotten, those opened meanwhile included.
+    func restore() { lock.withLock { state.forgottenBefore = state.accepted + 1; state.forgetsNew = false } }
+    func setDelay(oneWay: TimeAmount) { lock.withLock { state.delay = oneWay } }
+    /// Bytes a second each way; what doesn't fit queues here, as in a router's buffer.
+    func setRate(bytesPerSecond: Int?) { lock.withLock { state.rate = bytesPerSecond } }
+    func stop() async {
+        let (listener, connections) = lock.withLock { (state.listener, state.connections) }
+        connections.forEach { $0.close(promise: nil) }
+        try? await listener?.close()
+    }
+
+    private func fate(_ number: Int, isReply: Bool) -> Fate {
+        lock.withLock {
+            if state.forgetsAfterReply, isReply { state.forgetsAfterReply = false; state.forgottenBefore = state.accepted + 1; return .carried }
+            guard number < state.forgottenBefore || state.forgetsNew, isReply || !state.repliesOnly else { return .carried }
+            return state.endsForgotten ? .ended : .lost
+        }
+    }
+
+    private final class Relay: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = ByteBuffer
+        private let network: ChangingNetwork, number: Int, isReply: Bool, partner: Channel
+        private var busyUntil = NIODeadline.now()
+        private var held: [ByteBuffer] = [] // On the event loop, which both sides of a connection share.
+        init(_ network: ChangingNetwork, _ number: Int, isReply: Bool, to partner: Channel) {
+            self.network = network; self.number = number; self.isReply = isReply; self.partner = partner
+            network.lock.withLock { network.state.relays.append(self) }
+        }
+        private func deliver(_ buffer: ByteBuffer) {
+            if isReply, !held.isEmpty || network.lock.withLock({ number < network.state.heldBefore }) { held.append(buffer); return }
+            partner.writeAndFlush(buffer, promise: nil)
+        }
+        func release() {
+            partner.eventLoop.execute {
+                self.held.forEach { self.partner.write($0, promise: nil) }
+                self.held = []
+                self.partner.flush()
+            }
+        }
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            let buffer = unwrapInboundIn(data)
+            switch network.fate(number, isReply: isReply) {
+            case .lost: return
+            case .ended: context.close(promise: nil); return
+            case .carried: break
+            }
+            let (delay, rate) = network.lock.withLock { (network.state.delay, network.state.rate) }
+            busyUntil = max(busyUntil, .now())
+            if let rate { busyUntil = busyUntil + .nanoseconds(Int64(buffer.readableBytes) * 1_000_000_000 / Int64(rate)) }
+            guard rate != nil || delay > .zero else { deliver(buffer); return }
+            context.eventLoop.scheduleTask(deadline: busyUntil + delay) {
+                // Bytes still on their way when the network changes are lost with it.
+                if case .carried = self.network.fate(self.number, isReply: self.isReply) { self.deliver(buffer) }
+            }
+        }
+        func channelInactive(context: ChannelHandlerContext) { partner.close(promise: nil); context.fireChannelInactive() }
         func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
     }
 }

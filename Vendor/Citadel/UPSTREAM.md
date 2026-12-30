@@ -54,6 +54,8 @@ have to wait for the login timer. This replaces the original
 handshake handler while awaiting authentication. Upstream regression tests exposed the resulting
 ten-second delay even after closing the forwarded child. The close-future observer captures only the
 promise and preserves an already completed authentication result.
+A closing channel drops the handler before that observer runs, so its `deinit` now fails the promise with
+`ChannelError.ioOnClosedChannel` too, in place of a private type no caller could recognise as a lost connection.
 
 `ClientHandshakeHandler.errorCaught` also closes the channel after failing its promise, once
 login has completed. NIOSSH reports a transport failure, such as a packet that does not decrypt,

@@ -4,6 +4,7 @@ rewrites. No device, Xcode, sshd or Tailscale needed."""
 import asyncio
 import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -54,10 +55,11 @@ class ProxyBehaviourTests(unittest.TestCase):
 
     def run_scenario(self, scenario):
         async def main():
-            self.dials = 0
+            self.dials, self.peers = 0, []
 
             async def server(reader, writer):
                 self.dials += 1
+                self.peers.append(writer)
                 with contextlib.suppress(ConnectionError):
                     while True:
                         line = await reader.readline()
@@ -137,6 +139,155 @@ class ProxyBehaviourTests(unittest.TestCase):
         data, status = self.run_scenario(scenario)
         self.assertEqual(len(data), 1000)
         self.assertTrue(next(iter(status.values()))["blackhole"])
+
+    def test_forget_silences_open_connections_and_not_new_ones(self):
+        async def scenario(reader, writer, fault, control):
+            await self.fetch(reader, writer, 10)
+            await fault("forget")
+            writer.write(b"10\n")
+            await writer.drain()
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.read(10), 0.5)
+            later = await asyncio.open_connection("127.0.0.1", self.listen_port(control))
+            await asyncio.wait_for(self.fetch(*later, 1000), 5)
+            await fault("clear")
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(reader.read(10), 0.5)
+            later[1].close()
+        self.run_scenario(scenario)
+
+    def test_a_server_ending_a_forgotten_connection_is_hidden_and_logged(self):
+        endings = {"EOF": lambda writer: writer.close(), "reset": proxy.reset}
+        for how, end in endings.items():
+            # Afterwards, and while the ending is already on its way to the phone.
+            for ends_first in (False, True):
+                async def scenario(reader, writer, fault, control):
+                    await self.fetch(reader, writer, 10)
+                    if ends_first:
+                        await fault("shape 500ms 0ms 0% none")
+                        writer.write(b"10\n")
+                        await writer.drain()
+                        await asyncio.sleep(0.1)
+                        end(self.peers[0])
+                        await asyncio.sleep(0.1)
+                    await fault("forget")
+                    if not ends_first:
+                        end(self.peers[0])
+                    with self.assertRaises(asyncio.TimeoutError):
+                        await asyncio.wait_for(reader.read(10), 1)
+                with self.subTest(how=how, ends_first=ends_first), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.run_scenario(scenario)
+                events = [line.split(" ", 2)[2] for line in output.getvalue().splitlines() if line[:1].isdigit()]
+                ending = f"#1 server {how}" + ("" if ends_first else " hidden")
+                expected = [ending, "fault forget"] if ends_first else ["fault forget", ending]
+                self.assertEqual([event for event in events if event in expected], expected, events)
+                self.assertEqual(events[0], "#1 opened")
+
+    @contextlib.asynccontextmanager
+    async def relayed(self):
+        """One connection through `handle`: its faults, and the phone's and the server's (reader, writer)."""
+        faults, accepted = proxy.Faults(), asyncio.get_running_loop().create_future()
+        faults.log = lambda event: None
+
+        async def server(reader, writer):
+            accepted.set_result((reader, writer))
+        target = await asyncio.start_server(server, "127.0.0.1", 0)
+        front = await asyncio.start_server(
+            lambda reader, writer: proxy.handle(reader, writer, target.sockets[0].getsockname()[:2], faults), "127.0.0.1", 0)
+        phone = await asyncio.open_connection(*front.sockets[0].getsockname()[:2])
+        backend = await asyncio.wait_for(accepted, 5)
+        try:
+            yield faults, phone, backend
+        finally:
+            for writer in (phone[1], backend[1]):
+                writer.close()
+            for task in list(faults.handlers):
+                task.cancel()
+            front.close()
+            target.close()
+
+    @staticmethod
+    async def left(faults):
+        """Clients, sockets and handlers still held once the handlers have had time to finish."""
+        if faults.handlers:
+            await asyncio.wait(list(faults.handlers), timeout=1)
+        return faults.clients, len(faults.connections), len(faults.handlers)
+
+    @staticmethod
+    async def seen(reader, seconds=0.3):
+        """What the phone notices: bytes, an ending, or None."""
+        try:
+            return await asyncio.wait_for(reader.read(10), seconds) or "EOF"
+        except asyncio.TimeoutError:
+            return None
+        except ConnectionError:
+            return "reset"
+
+    def test_a_forgotten_connection_is_released_once_both_sides_have_ended(self):
+        endings = {"EOF": lambda writer: writer.close(), "reset": proxy.reset}
+        orders = {"phone, forget, server": "pfs", "forget, phone, server": "fps", "forget, server, phone": "fsp",
+                  "server still queued, forget, phone": "qfp", "server still queued, phone, forget": "qpf"}
+
+        async def scenario(order, phone_ends, server_ends):
+            async with self.relayed() as (faults, phone, server):
+                noticed = None
+                for step in orders[order]:
+                    if step == "p":
+                        endings[phone_ends](phone[1])
+                    elif step == "f":
+                        faults.apply("forget", None)
+                    else:
+                        if step == "q":
+                            faults.delay = 0.3
+                            server[1].write(b"late")
+                            await asyncio.sleep(0.05)
+                        endings[server_ends](server[1])
+                    await asyncio.sleep(0.05)
+                    if step == "s" and order.endswith("phone") or step == "f" and orders[order] == "qfp":
+                        noticed = await self.seen(phone[0], 0.6)
+                        self.assertEqual(faults.clients, 1, "held until the phone ends")
+                return noticed, await self.left(faults)
+
+        async def main():
+            cases = [(order, a, b) for order in orders for a in endings for b in endings]
+            return dict(zip(cases, await asyncio.gather(*(scenario(*case) for case in cases))))
+        for case, result in asyncio.run(main()).items():
+            with self.subTest(case):
+                self.assertEqual(result, (None, (0, 0, 0)))
+
+    def test_either_side_of_an_ordinary_connection_can_go_on_after_the_other_ends(self):
+        async def scenario(phone_first):
+            async with self.relayed() as (faults, phone, server):
+                first, second = (phone, server) if phone_first else (server, phone)
+                first[1].write_eof()
+                self.assertEqual(await asyncio.wait_for(second[0].read(), 1), b"")
+                for _ in range(2):
+                    second[1].write(b"more")
+                    self.assertEqual(await asyncio.wait_for(first[0].readexactly(4), 1), b"more")
+                    await asyncio.sleep(0.05)
+                self.assertEqual(faults.clients, 1)
+                second[1].write_eof()
+                self.assertEqual(await asyncio.wait_for(first[0].read(), 1), b"")
+                return await self.left(faults)
+        for phone_first in (True, False):
+            with self.subTest(phone_first=phone_first):
+                self.assertEqual(asyncio.run(scenario(phone_first)), (0, 0, 0))
+
+    def test_faults_still_apply_to_a_forgotten_connection_its_server_has_ended(self):
+        async def scenario(action):
+            async with self.relayed() as (faults, phone, server):
+                faults.apply("forget", None)
+                if action != "reset":
+                    faults.apply("blackhole", None)
+                server[1].close()
+                self.assertIsNone(await self.seen(phone[0]))
+                faults.apply(action, None)
+                noticed = await self.seen(phone[0])
+                phone[1].close()
+                return noticed, await self.left(faults)
+        for action, noticed in (("reset", "reset"), ("restore", None), ("clear", None)):
+            with self.subTest(action):
+                self.assertEqual(asyncio.run(scenario(action)), (noticed, (0, 0, 0)))
 
     def test_reset_ends_open_connections(self):
         async def scenario(reader, writer, fault, control):

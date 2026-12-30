@@ -55,9 +55,10 @@ final class ClientHandshakeHandler: ChannelInboundHandler, Sendable {
     }
     
     deinit {
-        struct Disconnected: Error {}
         self.timeoutTask.cancel()
-        self.promise.fail(Disconnected())
+        // RemoteFiles: a closing channel drops its handlers before it completes `closeFuture`, so this is what
+        // reports a connection that ended during the handshake. Upstream fails with a private type instead.
+        self.promise.fail(ChannelError.ioOnClosedChannel)
     }
 }
 

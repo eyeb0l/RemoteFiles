@@ -370,6 +370,14 @@ extension NIOSSHHandler {
         self.sendGlobalRequestsIfPossible()
     }
 
+    /// RemoteFiles: asks the server for a sign of life, as OpenSSH's `ServerAliveInterval` does. Any reply will do:
+    /// a server that doesn't know the request has to refuse it (RFC 4254, section 4).
+    ///
+    /// This function is **not** thread-safe: it may only be called from on the channel.
+    public func sendKeepAlive() {
+        self.sendGlobalRequestMessage(.init(wantReply: true, type: .unknown("keepalive@openssh.com", ByteBuffer())))
+    }
+
     private func dropAllPendingGlobalRequests(_ error: Error) {
         while let next = self.pendingGlobalRequests.popFirst() {
             next.1?.fail(error)
