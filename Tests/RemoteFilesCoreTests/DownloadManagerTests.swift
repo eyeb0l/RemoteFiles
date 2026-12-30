@@ -1480,7 +1480,7 @@ final class OverlappedDownloadTests: XCTestCase {
 
     /// A file that has arrived and waits its turn is not lost to an interruption, a removed connection or a quit.
     func testAnInterruptionKeepsFilesThatHaveArrivedAndWaitTheirTurn() async throws {
-        for removed in [false, true] {
+        for (removed, given) in [(false, false), (true, false), (false, true), (true, true)] {
             let (service, manager, directory) = try await queue(16)
             await service.holdAll()
             let ids = try (0..<16).map { try add($0, to: manager) }
@@ -1499,8 +1499,9 @@ final class OverlappedDownloadTests: XCTestCase {
                 finished += 1
                 if finished == 1 { Thread.sleep(forTimeInterval: 0.2) } // The others all arrive meanwhile.
                 guard finished == 3 else { return }
-                // Runs after the third file, when the fourth has been given its turn or is about to be.
+                // Runs after the third file, before the fourth is given its turn or between that and its first step.
                 Task { @MainActor in
+                    if given { await Task.yield() }
                     stopping = true
                     if removed { await manager.interrupt(reason: "Stopped", where: { $0.profile == profile }) }
                     else { await manager.interruptNow(reason: "Stopped").value }
