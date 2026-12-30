@@ -381,7 +381,7 @@ public actor OfflineFileStore {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var hash = SHA256(), count = 0
-        while let data = try file.read(upToCount: 64 * 1_024), !data.isEmpty {
+        while let data = try file.readChunk(upToCount: 64 * 1_024), !data.isEmpty {
             if isCancelled() { throw CancellationError() }
             guard data.count <= limit - count else { throw OfflineFileError.damaged }
             count += data.count; hash.update(data: data)

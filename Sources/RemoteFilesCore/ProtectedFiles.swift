@@ -40,6 +40,14 @@ extension URL {
     }
 }
 
+extension FileHandle {
+    /// `read(upToCount:)` for a loop. Foundation leaves every block it reads in the thread's autorelease pool,
+    /// which isn't emptied until long after the loop, so without this one reading a file in pieces holds all of it.
+    func readChunk(upToCount count: Int) throws -> Data? {
+        try autoreleasepool { try read(upToCount: count) }
+    }
+}
+
 extension SHA256.Digest {
     var hex: String { map { String(format: "%02x", $0) }.joined() }
 }
