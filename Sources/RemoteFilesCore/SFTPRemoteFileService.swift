@@ -672,11 +672,16 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     struct DownloadPathRequests: Sendable {
         let root: EventLoopFuture<String>
         let target: EventLoopFuture<String>
+        let failure: LockedFlag?
 
         func resolved() async throws -> (String, String) {
             let resolvedRoot: String
             do { resolvedRoot = try await root.get() }
-            catch { _ = try? await target.get(); throw error }
+            catch {
+                failure?.set()
+                _ = try? await target.get()
+                throw error
+            }
             return (resolvedRoot, try await target.get())
         }
 
@@ -687,6 +692,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 guard currentRoot.utf8.elementsEqual(root.utf8),
                       currentTarget.utf8.elementsEqual(path.utf8) else { throw RemoteResourceError.outsideDocument }
             } catch {
+                failure?.set()
                 _ = try? await attributes.get()
                 throw error
             }
@@ -734,7 +740,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             // Validate both arguments before either request can escape.
             let rootPath = try Self.validated(allowedRoot), targetPath = try Self.validated(path)
             let paths = DownloadPathRequests(root: sftp.sendRealPath(atPath: rootPath),
-                                             target: sftp.sendRealPath(atPath: targetPath))
+                                             target: sftp.sendRealPath(atPath: targetPath), failure: batch?.downloadCheckFailed)
             let (root, canonical) = try await paths.resolved()
             try Task.checkCancellation()
             if canonicalPaths {
@@ -754,7 +760,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 // This post-OPEN stability check catches durable path replacement before
                 // publication. Atomic confinement still requires a server-side jail or helper.
                 let checks = DownloadPathRequests(root: sftp.sendRealPath(atPath: root),
-                                                  target: sftp.sendRealPath(atPath: canonical))
+                                                  target: sftp.sendRealPath(atPath: canonical), failure: batch?.downloadCheckFailed)
                 let attributes = try await checks.checkedAttributes(file.sendReadAttributes(), root: root, path: canonical)
                 try Task.checkCancellation()
                 let entry = Self.entry(name: RemotePath.name(of: canonical), path: canonical, attributes: attributes)
@@ -2873,6 +2879,9 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     fileprivate var users = 0
     /// The read window the download queue's last file settled at on `session`, for its next file to start at.
     var settledWindow: Int?
+    /// Veto further speculative downloads as soon as a check fails. Its owner
+    /// still holds the slot, byte reservation and deadline through reply drain.
+    let downloadCheckFailed = LockedFlag()
     private let lock = NSLock()
     private var files = 0, bytes = 0, mostFiles = 0, mostBytes = 0
     deinit { Self.close(control, opening: opening) }

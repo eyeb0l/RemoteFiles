@@ -1,5 +1,7 @@
 import XCTest
 import CryptoKit
+import NIOCore
+import NIOPosix
 import NIOSSH
 import os
 @testable import Citadel
@@ -2805,6 +2807,60 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertEqual(batches, 2, "As with one file at a time, a failure ends the connection's reuse"); XCTAssertEqual(closes, 2)
     }
 
+    func testRejectedLookupStopsRefillsWhileItsLastReplyAndSlotAreOutstanding() async throws {
+        let loop = MultiThreadedEventLoopGroup.singleton.next()
+        for afterOpen in [false, true] {
+            let (service, manager, _) = try await queue(17)
+            let held = loop.makePromise(of: Void.self), released = LockedTestFlag()
+            let release: @Sendable () -> Void = {
+                if released.setOnce() { held.fail(RemoteFileError.notFound) }
+            }
+            let rejected = path(0), batches = LockedList<SnapshotTransferBatch>()
+            await service.holdAll()
+            await service.checkMetadata { path, batch in
+                guard path == rejected else { return }
+                batches.add(batch)
+                let denied: EventLoopFuture<String> = loop.makeFailedFuture(RemoteFileError.permissionDenied)
+                let checks = SFTPRemoteFileService.DownloadPathRequests(
+                    root: afterOpen ? loop.makeSucceededFuture("/safe") : denied,
+                    target: afterOpen ? denied : held.futureResult.map { path }, failure: batch.downloadCheckFailed)
+                if afterOpen {
+                    _ = try await checks.checkedAttributes(held.futureResult.map { .none }, root: "/safe", path: path)
+                } else { _ = try await checks.resolved() }
+            }
+            addTeardownBlock { @MainActor in
+                release()
+                await service.releaseAll()
+                try await waitUntil { manager.activeID == nil }
+            }
+            let ids = try (0..<17).map { try add($0, to: manager) }
+            try await waitUntil("the first failure with fifteen live peers") {
+                let count = await service.active.count
+                return count == 16 && batches.values.first?.downloadCheckFailed.isSet == true
+            }
+            await service.releaseAll()
+            try await waitUntil("all eligible neighbours to finish") {
+                manager.activeIDs == [ids[0]] && ids[1..<16].allSatisfy { self.state($0, manager) == .completed }
+            }
+            let before = await service.starts, closed = await service.closes
+            XCTAssertEqual(before.count, 16)
+            XCTAssertEqual(closed, 0)
+            XCTAssertEqual(state(ids[0], manager), .downloading)
+            XCTAssertEqual(state(ids[16], manager), .queued)
+            XCTAssertEqual(manager.items[0].receivedBytes, 0)
+            XCTAssertNil(manager.items[0].partialVersion)
+            release()
+            try await idle(manager)
+            XCTAssertEqual(manager.items[0].state, .failed)
+            XCTAssertEqual(manager.items[0].message, RemoteFileError.permissionDenied.localizedDescription)
+            XCTAssertTrue(manager.items.dropFirst().allSatisfy { $0.state == .completed })
+            let count = await service.batches, closes = await service.closes
+            XCTAssertEqual(count, 2)
+            XCTAssertEqual(closes, 2)
+            XCTAssertEqual(batches.values.count, 1)
+        }
+    }
+
     /// Files under way finish in the background; nothing new starts until the app is back.
     func testBackgroundFinishesEveryActiveFileAndStartsNone() async throws {
         let (service, manager, _) = try await queue(20)
@@ -3450,6 +3506,8 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     private var holding: Int?
     private var reportsReadProgress = false
     func reportReadProgress() { reportsReadProgress = true }
+    private var metadata: (@Sendable (String, SnapshotTransferBatch) async throws -> Void)?
+    func checkMetadata(_ check: @escaping @Sendable (String, SnapshotTransferBatch) async throws -> Void) { metadata = check }
     enum Gate: Equatable, Sendable { case start, payload, close }
     private var gated = false
     private var gates: [String: (Gate, CheckedContinuation<Void, Never>)] = [:]
@@ -3540,6 +3598,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         }
         active.insert(path); mostActive = max(mostActive, active.count)
         defer { active.remove(path); released.remove(path); dropped.remove(path) }
+        if let batch { try await metadata?(path, batch) }
         guard data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
         if offset == 0 { try Data().write(to: destination) }
         opened += 1; whenOpened?(opened)

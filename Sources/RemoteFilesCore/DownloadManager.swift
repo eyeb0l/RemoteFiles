@@ -375,7 +375,8 @@ public final class DownloadManager {
             self.leader = leader; self.service = service; self.batch = batch; self.overlapped = overlapped
         }
         func serves(_ item: ManagedDownload, by other: (any RemoteFileService)?) -> Bool {
-            item.profile == leader.profile && OfflinePin.routeKey(item.profile) == OfflinePin.routeKey(leader.profile)
+            batch?.downloadCheckFailed.isSet != true &&
+                item.profile == leader.profile && OfflinePin.routeKey(item.profile) == OfflinePin.routeKey(leader.profile)
                 && other.map { $0 as AnyObject === service as AnyObject } == true
         }
     }
