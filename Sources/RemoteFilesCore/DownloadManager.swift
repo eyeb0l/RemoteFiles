@@ -155,8 +155,14 @@ struct SmallDownloadPacing {
     private var sampling: Window?
     private var credit: (until: ContinuousClock.Instant, latency: Duration)?
 
+    /// Inspect the limits without deciding whether a new file may start.
+    func grantedWindow(at now: ContinuousClock.Instant) -> Window? {
+        guard let credit, now <= credit.until else { return nil }
+        return sampling
+    }
+
     mutating func claimRefill(at now: ContinuousClock.Instant) -> Window? {
-        guard let credit, now <= credit.until, let sampling, checkDelivery(in: sampling) else { return nil }
+        guard let credit, let sampling = grantedWindow(at: now), checkDelivery(in: sampling) else { return nil }
         // A silent peer can already be outside the same tolerance as a late reply.
         // Empty files report only after both the EOF probe and CLOSE.
         let longest = credit.latency + credit.latency / 4
@@ -223,14 +229,18 @@ struct SmallDownloadPacing {
         // A short local READ cannot qualify. The latency checks on live and pending
         // grants still see it in reads, without maintaining a rate history on the LAN.
         guard sample.latency >= window.minimumLatency else { return }
-        let evicting = arrivals.count == window.maximumFiles
-        if evicting {
-            // Settle any group that could lose its first payload on eviction.
-            if let unchecked, unchecked.first == 0 || unchecked.sent < arrivals[0].arrival {
-                guard checkDelivery(in: window) else { return }
-            }
-            arrivals.removeFirst()
-            unchecked?.first -= 1
+        // A full window of callbacks can overtake a READ that still overlaps the
+        // preceding window. Retire only checked replies that cannot belong to the
+        // incoming, pending or still unanswered READs. Never widen on a partial history.
+        let width = window.maximumFiles
+        if arrivals.count == 2 * width {
+            var earliest = min(sample.sent, unchecked?.sent ?? sample.sent)
+            for case let .started(sent, _) in reads.values { earliest = min(earliest, sent) }
+            let checked = min(width, unchecked?.first ?? width)
+            let discard = arrivals.prefix(checked).prefix { $0.arrival <= earliest }.count
+            guard discard > 0 else { reset(); return }
+            arrivals.removeFirst(discard)
+            unchecked?.first -= discard
         }
         let index = arrivals.lastIndex { $0.arrival <= sample.arrival }.map { $0 + 1 } ?? 0
         arrivals.insert(sample, at: index)
@@ -239,7 +249,7 @@ struct SmallDownloadPacing {
         guard arrivals.count >= Self.initialFiles else { return }
         // A delayed callback can fill a gap before the next grant or admission.
         // Check the affected endpoints together once the decision is needed.
-        let firstEnd = evicting ? index : max(index, Self.initialFiles - 1)
+        let firstEnd = arrivals.count > width ? index : max(index, Self.initialFiles - 1)
         if let unchecked {
             self.unchecked = (min(unchecked.first, firstEnd), min(unchecked.sent, sample.sent),
                               max(unchecked.arrival, sample.arrival))
@@ -775,16 +785,18 @@ public final class DownloadManager {
     private func fits(_ item: ManagedDownload, share: Int, in lane: Lane?, deviceBudget: inout Int?) -> Bool {
         let active = lane.map { lane in items.filter { lane.reserved[$0.id] != nil } } ?? []
         let asked = active.reduce(item.expectedBytes ?? 0) { $0 + ($1.expectedBytes ?? 0) }
-        if active.count >= Self.filesAtOnce || asked > UInt64(Self.bytesAtOnce) {
-            guard canAdapt, let window = lane?.pacing.claimRefill(at: pacingClock()),
+        let widening = active.count >= Self.filesAtOnce || asked > UInt64(Self.bytesAtOnce)
+        if widening {
+            guard canAdapt, let window = lane?.pacing.grantedWindow(at: pacingClock()),
                   active.count < window.maximumFiles, asked <= window.maximumBytes,
                   SmallDownloadPacing.Window(item.expectedBytes) == window,
                   active.allSatisfy({ SmallDownloadPacing.Window($0.expectedBytes) == window }) else { return false }
         }
         let reserved = lane?.reserved.values.reduce(0, +) ?? 0
         let stored = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes } + partialBytes(excluding: nil)
-        guard stored + UInt64(reserved + share) <= UInt64(totalLimit) else { return false }
-        return deviceRoom(&deviceBudget) >= reserved + share
+        guard stored + UInt64(reserved + share) <= UInt64(totalLimit), deviceRoom(&deviceBudget) >= reserved + share else { return false }
+        // Only a candidate that can actually start may settle delayed payload evidence.
+        return !widening || lane?.pacing.claimRefill(at: pacingClock()) != nil
     }
     /// A fill never yields, and charges each active file's entire reservation, including any bytes it may
     /// already have written. Only reuse a known reading, and never across a fill or a partial's removal.

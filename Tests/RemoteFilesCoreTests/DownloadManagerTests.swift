@@ -1301,13 +1301,13 @@ final class OverlappedDownloadTests: XCTestCase {
         }
     }
 
-    private func widenedSelection() async throws -> PacedSelection {
+    private func widenedSelection(initialCount: Int = 100) async throws -> PacedSelection {
         let (service, manager, _) = try await queue(100, bytes: 8_192)
         let origin = ContinuousClock.now, clock = OSAllocatedUnfairLock(initialState: origin)
         manager.pacingClock = { clock.withLock { $0 } }
         await service.gateReads()
         addTeardownBlock { await service.releaseAll() }
-        let entries = (0..<100).map { RemoteEntry(name: name($0), path: path($0), kind: .file, size: 8_192) }
+        let entries = (0..<initialCount).map { RemoteEntry(name: name($0), path: path($0), kind: .file, size: 8_192) }
         let ids = try manager.enqueueSelection(profile: profile, entries: entries).map { try $0.get() }
         XCTAssertTrue(manager.items.allSatisfy { $0.canonicalRoot == "/safe" })
         XCTAssertEqual(manager.activeIDs, Set(ids.prefix(16)))
@@ -1490,6 +1490,96 @@ final class OverlappedDownloadTests: XCTestCase {
             for row in 17..<64 { start(row, at: 320_000) }
             for row in 17..<64 { receive(row, at: 470_000 + 400 * (row - 17)) }
             XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(490)), overlaps ? nil : .small)
+        }
+    }
+
+    private func selectionWithOverlappingTail(peers: Int) async throws -> PacedSelection {
+        let selection = try await widenedSelection()
+        try await selection.advance(.start, 16..<32, at: 1_000_000)
+        try await selection.stagger(.payload, 16..<32, from: 1_150_000)
+        try await selection.stagger(.start, 32..<48, from: 1_157_000)
+        try await selection.advance(.close, 16..<32, at: 1_200_000)
+        XCTAssertEqual(selection.manager.activeIDs, Set(selection.ids[32..<80]))
+        try await selection.stagger(.payload, 32..<40, from: 1_307_000)
+        // Row 40 arrives at +310.2 ms. Only a READ that starts before then
+        // shares eight gaps (64 KiB in 179.8 ms) with the end of this group.
+        try await selection.advance(.start, 48..<49, at: peers == 8 ? 1_310_000 : 1_310_200)
+        try await selection.stagger(.payload, 40..<48, from: 1_310_200)
+        try await selection.advance(.close, 32..<48, at: 1_320_000)
+        XCTAssertEqual(selection.manager.activeIDs, Set(selection.ids[48..<96]))
+        return selection
+    }
+
+    func testSelectionRetainsOverlappingRepliesWhenTheLastCallbackArrivesAfterFortyYoungerReads() async throws {
+        for (peers, delayed) in [(8, false), (8, true), (7, true)] {
+            let selection = try await selectionWithOverlappingTail(peers: peers)
+            let ids = selection.ids, manager = selection.manager
+            try await selection.advance(.start, 49..<89, at: 1_341_000)
+            if !delayed { try await selection.advance(.payload, 48..<49, at: 1_490_000) }
+            try await selection.stagger(.payload, 49..<89, from: 1_491_000, spacing: 200)
+            // The transport took this timestamp before the hop to the manager.
+            if delayed { try await selection.advance(.payload, 48..<49, at: 1_490_000) }
+            try await selection.advance(.close, 49..<50, at: 1_510_000)
+            let end = peers == 8 ? 96 : 97
+            XCTAssertEqual(manager.activeIDs, Set(ids[48..<end]).subtracting([ids[49]]))
+            XCTAssertEqual(state(ids[96], manager), peers == 8 ? .queued : .downloading)
+            await selection.service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: 8_192)
+        }
+    }
+
+    func testSelectionTrimsHistoryWithoutLosingAnIncomingOrStillPendingOverlap() async throws {
+        for (peers, replacements) in [(8, 1), (8, 2), (7, 2)] {
+            let selection = try await selectionWithOverlappingTail(peers: peers)
+            let ids = selection.ids, manager = selection.manager
+            try await selection.advance(.start, 49..<96, at: 1_341_000)
+            try await selection.stagger(.payload, 49..<96, from: 1_491_000, spacing: 100)
+            // Row 48 is still within the 187.5 ms deadline and enough slots
+            // open for one or two more READs before its callback is delivered.
+            let closing = 49 + replacements, next = 96 + replacements
+            try await selection.advance(.close, 49..<closing, at: 1_496_000)
+            XCTAssertEqual(manager.activeIDs, Set(ids[48..<next]).subtracting(ids[49..<closing]))
+            try await selection.advance(.start, 96..<next, at: 1_497_000)
+            try await selection.stagger(.payload, 96..<next, from: 1_647_000)
+            // At the 97th report, either this callback itself or its outstanding
+            // READ must protect the eighth overlapping reply through compaction.
+            try await selection.advance(.payload, 48..<49, at: 1_490_000)
+            try await selection.advance(.close, closing..<(closing + 1), at: 1_650_000)
+            XCTAssertEqual(state(ids[next], manager), peers == 8 ? .queued : .downloading)
+            await selection.service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: 8_192)
+        }
+    }
+
+    func testEnqueueIntoAFullWindowCannotDiscardAHealthyWaveBetweenCallbacks() async throws {
+        for first in [32, 33] {
+            let selection = try await widenedSelection(initialCount: 80)
+            let manager = selection.manager
+            try await selection.advance(.start, 16..<32, at: 1_000_000)
+            try await selection.stagger(.payload, 16..<32, from: 1_150_000)
+            try await selection.advance(.close, 16..<32, at: 1_200_000)
+            try await selection.advance(.start, 32..<80, at: 1_330_000)
+            try await selection.stagger(.payload, 34..<50, from: 1_481_500, spacing: 750)
+            func earlyPayload(_ row: Int) async throws {
+                try await selection.advance(.payload, row..<(row + 1), at: 1_480_000 + 750 * (row - 32))
+            }
+            try await earlyPayload(first)
+            // All 48 slots and 384 KiB are occupied. In one order the missing
+            // callback temporarily makes eight gaps look like nine.
+            selection.clock.withLock { $0 = selection.origin + .milliseconds(1_493) }
+            let entries = (80..<100).map { RemoteEntry(name: name($0), path: path($0), kind: .file, size: 8_192) }
+            let extra = try manager.enqueueSelection(profile: profile, entries: entries).map { try $0.get() }
+            let ids = selection.ids + extra
+            XCTAssertEqual(manager.activeIDs, Set(ids[32..<80]))
+            try await earlyPayload(first == 32 ? 33 : 32)
+            try await selection.stagger(.payload, 50..<80, from: 1_493_500, spacing: 750)
+            try await selection.advance(.close, 32..<48, at: 1_650_000)
+            XCTAssertEqual(manager.activeIDs, Set(ids[48..<96]))
+            await selection.service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: 8_192)
         }
     }
 
