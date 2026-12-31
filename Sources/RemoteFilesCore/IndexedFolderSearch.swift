@@ -53,7 +53,8 @@ public extension RemoteFolderSearch {
         var update = Update()
         guard !query.isEmpty else { update.isFinished = true; return update }
         let needle = ASCIIRejection(query, sensitive: options.caseSensitive)
-        var reported = 0
+        // Asking about 2,000 characters takes some 50 ms. Leave text with others to the full search; later searches ask.
+        var reported = 0, questions = 2_000
         for document in snapshot.documents {
             try Task.checkCancellation()
             let entry = document.entry
@@ -64,7 +65,7 @@ public extension RemoteFolderSearch {
                   includeHidden || !RemotePath.components(of: entry.path, under: root).contains(where: RemotePath.isHidden) else { continue }
             update.filesSearched += 1
             for segment in document.segments {
-                if needle?.excludes(segment.text) == true { continue }
+                if needle?.excludes(segment.text, questions: &questions) == true { continue }
                 if let match = firstMatch(in: segment.text, query: query, entry: entry, options: options,
                                           page: segment.page, truncated: document.isTruncated ?? snapshot.isPartial) {
                     guard update.contentMatches.count < max(0, maxMatches) else {
@@ -124,14 +125,12 @@ struct ASCIIRejection {
         self.equivalents = equivalents ?? (sensitive ? .caseSensitive : .caseInsensitive)
         bytes = sensitive ? Array(token) : token.map { $0 | 32 }
     }
-    func excludes(_ text: String) -> Bool {
+    /// `questions` is how many new characters this may still ask the system about.
+    func excludes(_ text: String, questions: inout Int) -> Bool {
         var text = text
         return text.withUTF8 { buffer in
             let mask: UInt8 = sensitive ? 0 : 32
             var start = 0, uncertain = false, checked = 0
-            // Asking about a character takes about as long as searching 256 bytes in full. Leave short text, and
-            // text with many new ones, to the full search. Later documents teach the rest.
-            var questions = buffer.count / 256
             for i in 0...buffer.count {
                 let b = i == buffer.count ? 32 : buffer[i]
                 if b == 32 || b == 10 || b == 13 || b == 9 {
