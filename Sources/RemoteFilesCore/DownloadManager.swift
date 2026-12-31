@@ -521,6 +521,12 @@ public final class DownloadManager {
     /// Starts whatever may start now, in the queue's order, and saves the list once. Returns false if nothing changed.
     /// A lane's batch is handed directly to the next only after matching its transport, profile and route.
     @discardableResult private func startNext(after drained: Lane? = nil) -> Bool {
+        guard fill(after: drained) else { return false }
+        publish()
+        return true
+    }
+    /// The caller saves the new running set synchronously, before any of its workers can run.
+    private func fill(after drained: Lane?) -> Bool {
         var changed = false, deviceBudget: Int?
         while isForeground, !stopped, cleanupBlockedIDs.isEmpty, let item = items.first(where: { $0.state == .queued }) {
             if let lane, lane !== drained {
@@ -542,7 +548,6 @@ public final class DownloadManager {
             }
             changed = true
         }
-        if changed { publish() }
         return changed
     }
     private func startAlone(_ item: ManagedDownload, after drained: Lane?, deviceBudget: inout Int?) -> Bool {
@@ -591,7 +596,6 @@ public final class DownloadManager {
         let onFailure = contexts[item.id]?.onFailure
         lane.runs[item.id] = Task { [weak self] in
             await self?.transfer(item, limit: limit, deviceCapped: deviceCapped, onFailure: onFailure, in: lane)
-            await self?.finish(item, in: lane)
             // Whatever else is waiting for the main actor goes first, and files that arrived meanwhile join the line.
             await Task.yield()
             lane.finishing.nextTurn(after: item.id)
@@ -649,8 +653,9 @@ public final class DownloadManager {
                 items[index].partialVersion = nil
                 items[index].state = .pendingFinalization
                 try finalizeDownload(item.id)
-                // Closing the socket can outlive our background time.
-                persist()
+                // A locked file keeps its own checkpoint. A protected one is saved by finish
+                // below, in this same turn, together with any files that take the freed space.
+                if items[index].state == .pendingFinalization { persist() }
             } else {
                 try Task.checkCancellation()
             }
@@ -693,6 +698,7 @@ public final class DownloadManager {
                 }
             }
         }
+        if finish(item, in: lane) { await close(item, in: lane) }
     }
     /// Whether a file that ran beside others returns to the queue instead of failing: one that outgrew its share, to
     /// run alone, or one whose connection dropped or fell silent, which they all see at once.
@@ -726,8 +732,9 @@ public final class DownloadManager {
         }
         contexts.removeValue(forKey: item.id)
     }
-    /// Frees a drained file's place, fills it, and hands over or closes the connection behind the lane's last file.
-    private func finish(_ item: ManagedDownload, in lane: Lane) async {
+    /// Save each completion before yielding, handing off or waiting for a close that could outlive
+    /// our background time. Return true when the last worker must close the lane.
+    private func finish(_ item: ManagedDownload, in lane: Lane) -> Bool {
         lane.reserved.removeValue(forKey: item.id)
         let state = items.first { $0.id == item.id }?.state
         if state != .completed {
@@ -736,14 +743,21 @@ public final class DownloadManager {
         }
         // While others wait their turn to finish, the last of them fills every place at once: one look at the free
         // storage and one save, rather than one of each per file.
-        let next = removeWhenFinished.contains(item.id) || !lane.finishing.received.isEmpty ? false : startNext()
+        let next = state == .completed && !removeWhenFinished.contains(item.id)
+            && lane.finishing.received.isEmpty && fill(after: nil)
+        if state == .completed {
+            persist()
+            // A refill used to make a second save. Keep that chance to recover a failed write.
+            if next, persistenceError != nil { persist() }
+            if next { updateStatus(); didChange?() }
+        }
         if !lane.reserved.isEmpty {
             lane.runs.removeValue(forKey: item.id)
             leave(item.id)
             // A completed file is in the saved list already.
             if state != .completed || removeWhenFinished.contains(item.id) { removeIfAsked(item.id); publish() }
             else if !next { updateStatus(); didChange?() }
-            return
+            return false
         }
         settleLoss(of: lane)
         // Hand the lane directly to the adjacent job. A refused storage check must
@@ -754,11 +768,14 @@ public final class DownloadManager {
             startNext(after: lane)
             if self.lane !== lane {
                 leave(item.id)
-                return
+                return false
             }
         }
         lane.takesMore = false
         updateStatus()
+        return true
+    }
+    private func close(_ item: ManagedDownload, in lane: Lane) async {
         let service = lane.service
         if let batch = lane.batch { await (service as? any ManagedRemoteFileDownloading)?.endSnapshotBatch(batch) }
         // Only the finished route is ours to close on a multi-host transport.

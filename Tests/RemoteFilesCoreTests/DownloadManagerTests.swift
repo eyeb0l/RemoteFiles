@@ -476,6 +476,26 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(requests, 1)
     }
 
+    func testLastFileIsSavedBeforeWaitingForTheChannelToClose() async throws {
+        for locked in [false, true] {
+            let directory = temporaryURL()
+            let service = ResumableDownloadFixture(content: Data([1, 2]))
+            await service.readOnEnd(directory.appendingPathComponent(DownloadManager.listName))
+            let manager = try DownloadManager(service: service, directory: directory)
+            manager.availableDeviceBytes = { _ in Int64(64) << 30 }
+            manager.protectedDataAvailable = { !locked }
+            let id = try manager.enqueue(profile: profile, entry: entry(size: 2))
+            try await waitUntil { manager.activeID == nil }
+            let bytes = await service.listAtEnd
+            let saved = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: XCTUnwrap(bytes))
+            let file = try XCTUnwrap(saved.items.first)
+            XCTAssertEqual(file.id, id)
+            XCTAssertEqual(file.state, locked ? .pendingFinalization : .completed)
+            XCTAssertEqual(file.receivedBytes, 2)
+            XCTAssertNil(file.partialVersion)
+        }
+    }
+
     func testLockedCompletionSurvivesRelaunchAndAnOlderFallbackCannotResurrectIt() async throws {
         let directory = temporaryURL()
         let manager = try DownloadManager(service: DownloadFixture(bytes: Data([1, 2])), directory: directory)
@@ -1132,7 +1152,13 @@ private actor ResumableDownloadFixture: FakeFileService, ManagedRemoteFileDownlo
     private(set) var events: [String] = []
     private var hold: Int?
     func holdNext(after bytes: Int) { hold = bytes }
-    func endSnapshotBatch(_ batch: SnapshotTransferBatch) { events.append("end") }
+    private var listToRead: URL?
+    private(set) var listAtEnd: Data?
+    func readOnEnd(_ list: URL) { listToRead = list }
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) {
+        if let listToRead { listAtEnd = try? Data(contentsOf: listToRead) }
+        events.append("end")
+    }
     func closeSession(of connectionID: UUID) { events.append(connectionID.uuidString) }
     private var content: Data
     private var modifiedAt = Date(timeIntervalSince1970: 1_700_000_000)
@@ -1907,6 +1933,63 @@ final class OverlappedDownloadTests: XCTestCase {
         await service.releaseAll()
         try await idle(manager)
         try checkBytes(ids, manager)
+    }
+
+    /// Three files fill the 192 KiB window. Only the first finishes, so a fourth takes its place.
+    /// Save that pair together, then save the fourth file's version separately before any of its bytes.
+    func testACompletionAndItsRefillShareOneSaveBeforeTheNextVersion() async throws {
+        for refuseFirstWrite in [false, true] {
+            let size = 64 * 1024
+            let (service, manager, directory) = try await queue(4, bytes: size)
+            await service.holdAll()
+            let entries = (0..<4).map { RemoteEntry(name: name($0), path: path($0), kind: .file, size: UInt64(size)) }
+            let ids = try manager.enqueueSelection(profile: profile, entries: entries).map { try $0.get() }
+            try await waitUntil { await service.writing == 3 }
+            XCTAssertEqual(manager.items.map(\.state), [.downloading, .downloading, .downloading, .queued])
+            func saved(_ name: String) throws -> SavedQueue<ManagedDownload> {
+                let bytes = try Data(contentsOf: directory.appendingPathComponent(name))
+                return try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: bytes)
+            }
+            let write = manager.writeList
+            var writes = 0, fallback: SavedQueue<ManagedDownload>?, published: SavedQueue<ManagedDownload>?
+            manager.writeList = { bytes, url in
+                writes += 1
+                if refuseFirstWrite, writes == 1 { throw CocoaError(.fileWriteNoPermission) }
+                if refuseFirstWrite, writes == 2 { fallback = try saved(DownloadManager.unsavedListName) }
+                try write(bytes, url)
+            }
+            manager.didChange = { [weak manager] in
+                if published == nil, manager?.items.first?.state == .completed {
+                    published = try? saved(DownloadManager.listName)
+                }
+            }
+            await service.release(path(0))
+            try await waitUntil { await service.writing == 4 }
+            manager.didChange = nil
+            manager.writeList = write
+            XCTAssertEqual(writes, refuseFirstWrite ? 3 : 2)
+            let refill = try XCTUnwrap(published)
+            XCTAssertEqual(refill.items.map(\.id), ids)
+            XCTAssertEqual(refill.items.map(\.state), [.completed, .downloading, .downloading, .downloading])
+            XCTAssertEqual(refill.items.first?.receivedBytes, UInt64(size))
+            XCTAssertNil(refill.items.first?.partialVersion)
+            XCTAssertNil(refill.items.last?.partialVersion)
+            if refuseFirstWrite {
+                let copy = try XCTUnwrap(fallback)
+                XCTAssertEqual(copy.items.map(\.id), ids)
+                XCTAssertEqual(copy.items.map(\.state), refill.items.map(\.state))
+                XCTAssertEqual(copy.items.map(\.partialVersion), refill.items.map(\.partialVersion))
+                XCTAssertEqual(copy.items.map(\.receivedBytes), refill.items.map(\.receivedBytes))
+                XCTAssertEqual(copy.revision + 1, refill.revision)
+            }
+            let opened = try saved(DownloadManager.listName)
+            XCTAssertEqual(opened.revision, refill.revision + 1)
+            XCTAssertNotNil(opened.items.last?.partialVersion)
+            XCTAssertNil(manager.persistenceError)
+            await service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: size)
+        }
     }
 
     /// The whole list is written at each save, so files side by side must not cost more saves than one after another.
