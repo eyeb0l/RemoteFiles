@@ -30,11 +30,15 @@ public enum SFTPRequestMetrics {
             maximumOutstanding = max(maximumOutstanding, outstanding)
         }
 
-        fileprivate mutating func finish(_ result: Result<SFTPResponse, Error>, elapsedUS: UInt64) {
+        fileprivate mutating func finish(_ result: Result<SFTPResponse, Error>, elapsedUS: UInt64, isClose: Bool) {
             outstanding -= 1
             switch result {
             case .failure: failed += 1
             case .success(.status(let status)) where status.errorCode == .eof: eof += 1
+            // The raw reply future precedes deferred directory CLOSE validation.
+            // Count malformed replies as failures even when the raw future succeeded.
+            case .success(let response) where isClose:
+                do { try SFTPClient.requireOK(response) } catch { failed += 1 }
             default: break
             }
             totalLatencyUS += elapsedUS
@@ -103,7 +107,8 @@ public enum SFTPRequestMetrics {
         capture.withLockedValue { state in
             guard state.active, state.generation == observation.generation else { return }
             state.sample.outstanding -= 1
-            state.sample.operations[observation.operation]?.finish(result, elapsedUS: elapsedUS)
+            state.sample.operations[observation.operation]?.finish(result, elapsedUS: elapsedUS,
+                                                                  isClose: observation.operation == "CLOSE")
         }
     }
 }

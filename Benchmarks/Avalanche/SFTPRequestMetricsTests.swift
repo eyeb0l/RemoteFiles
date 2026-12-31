@@ -4,6 +4,27 @@ import XCTest
 @testable import Citadel
 
 final class SFTPRequestMetricsTests: XCTestCase {
+    func testDeferredCloseRequiresAnOKReplyEvenAtZeroOutstanding() throws {
+        func capture(_ response: SFTPResponse) throws -> SFTPRequestMetrics.Snapshot {
+            SFTPRequestMetrics.start()
+            defer { _ = SFTPRequestMetrics.stop() }
+            let open = try XCTUnwrap(SFTPRequestMetrics.begin(.opendir(.init(requestId: 1, handle: "/"))))
+            SFTPRequestMetrics.finish(open, .success(.handle(.init(requestId: 1, handle: .init()))))
+            XCTAssertFalse(try SFTPRequestMetrics.snapshot().handlesDrained())
+            let close = try XCTUnwrap(SFTPRequestMetrics.begin(.closeFile(.init(requestId: 2, handle: .init()))))
+            SFTPRequestMetrics.finish(close, .success(response))
+            return SFTPRequestMetrics.snapshot()
+        }
+        let ok = try capture(.status(.init(requestId: 2, errorCode: .ok, message: "", languageTag: "")))
+        XCTAssertTrue(try ok.handlesDrained())
+        let eof = try capture(.status(.init(requestId: 2, errorCode: .eof, message: "", languageTag: "")))
+        XCTAssertEqual(eof.operations["CLOSE"]?.eof, 1)
+        XCTAssertThrowsError(try eof.handlesDrained())
+        let malformed = try capture(.handle(.init(requestId: 2, handle: .init())))
+        XCTAssertEqual(malformed.operations["CLOSE"]?.failed, 1)
+        XCTAssertThrowsError(try malformed.handlesDrained())
+    }
+
     func testOverlappingRequestsAndOutOfOrderResponsesIncludingEOF() throws {
         SFTPRequestMetrics.start()
         defer { _ = SFTPRequestMetrics.stop() }

@@ -105,6 +105,25 @@ final class TransferBenchmarks: XCTestCase {
         }
     }
 
+    func testCompetingListingCutoffUsesCompletionTimeAndPreservesTheTail() throws {
+        let window = BrowseWindow()
+        let time = Timeline()
+        let origin = try XCTUnwrap(window.begin())
+        let end = window.finish()
+        time.mark("wallMS", at: end)
+        XCTAssertNil(window.begin())
+        XCTAssertEqual(window.cutoff, end)
+        XCTAssertEqual(time.snapshot()["wallMS"], (end - time.origin) / .milliseconds(1))
+
+        var samples = BrowseSamples()
+        let cutoff = origin + .milliseconds(50)
+        samples.record(from: origin, to: origin + .milliseconds(10), cutoff: cutoff)
+        samples.record(from: origin + .milliseconds(30), to: origin + .milliseconds(130), cutoff: cutoff)
+        XCTAssertEqual(samples.finished, [10])
+        XCTAssertEqual(samples.elapsedAtCutoff, 20)
+        XCTAssertEqual(samples.trailing, 100)
+    }
+
     @MainActor func testOperation() async throws {
         let setup = try await Setup()
         addTeardownBlock { await setup.competitor.disconnect(); await setup.browser.disconnect(); await setup.service.disconnect() }
@@ -125,8 +144,8 @@ final class TransferBenchmarks: XCTestCase {
         let initial = ProcessSample()
         let time = Timeline()
         probe.start()
-        let stop = BrowseStop()
-        let browsing = request.browse ? concurrentBrowsing(setup, stop: stop) : nil
+        let window = BrowseWindow()
+        let browsing = request.browse ? concurrentBrowsing(setup, window: window) : nil
         defer { browsing?.cancel() }
         let check: () throws -> Void
         switch request.mode {
@@ -143,13 +162,12 @@ final class TransferBenchmarks: XCTestCase {
         default:
             throw Failure("Unknown operation")
         }
-        time.mark("wallMS")
+        time.mark("wallMS", at: window.finish())
         let probeResults = probe.stop()
         let final = ProcessSample()
         // Finish an in-flight listing. Cancelling abandons pending READDIR replies on
         // the separate browsing channel and would invalidate the request accounting.
-        stop.finish()
-        let browseSamples = try await browsing?.value
+        let browseSamples = try await browsing?.value ?? BrowseSamples()
         if request.observe { try await drainListings() }
         let requests = request.observe ? SFTPRequestMetrics.stop() : nil
         let captureMS = (ContinuousClock.now - captureStart) / .milliseconds(1)
@@ -175,8 +193,11 @@ final class TransferBenchmarks: XCTestCase {
         }
         let result = AvalancheResult(settings: settings, times: times,
             resources: final.changes(since: initial).merging(probeResults) { a, _ in a },
-            requests: requests, persistence: persistence, browseMS: browseSamples?.finished ?? [],
-            trailingBrowseMS: browseSamples?.trailing)
+            requests: requests, persistence: persistence,
+            copy: request.mode == "copy" ? CopyMetrics(from: original, to: transport) : nil,
+            browseStarts: browseSamples.starts, browseCompletions: browseSamples.finished.count,
+            browseMS: browseSamples.finished, browseElapsedAtCutoffMS: browseSamples.elapsedAtCutoff,
+            trailingBrowseMS: browseSamples.trailing)
         try JSONEncoder().encode(result).write(to: setup.work.appendingPathComponent("result.json"), options: .atomic)
     }
 
@@ -187,40 +208,24 @@ final class TransferBenchmarks: XCTestCase {
     private func drainListings() async throws {
         let deadline = ContinuousClock.now + .seconds(10)
         while true {
-            let snapshot = SFTPRequestMetrics.snapshot()
-            func successes(_ name: String) -> Int {
-                guard let op = snapshot.operations[name] else { return 0 }
-                return op.count - op.failed
-            }
-            try require((snapshot.operations["CLOSE"]?.failed ?? 0) == 0, "SFTP handle close failed")
-            if snapshot.outstanding == 0 && successes("OPEN") + successes("OPENDIR") == successes("CLOSE") { return }
+            if try SFTPRequestMetrics.snapshot().handlesDrained() { return }
             try require(.now < deadline, "Timed out waiting for deferred SFTP replies")
             try await Task.sleep(for: .milliseconds(2))
         }
     }
 
-    private final class BrowseStop: @unchecked Sendable {
-        private let lock = NSLock()
-        private var finished = false
-        var stopped: Bool { lock.withLock { finished } }
-        func finish() { lock.withLock { finished = true } }
-    }
-
-    private struct BrowseResults {
-        var finished: [Double] = []
-        var trailing: Double?
-    }
-    private func concurrentBrowsing(_ setup: Setup, stop: BrowseStop) -> Task<BrowseResults, Error> {
+    private func concurrentBrowsing(_ setup: Setup, window: BrowseWindow) -> Task<BrowseSamples, Error> {
         Task {
-            var samples = BrowseResults()
-            while !Task.isCancelled && !stop.stopped {
-                let started = ContinuousClock.now
+            var samples = BrowseSamples()
+            while !Task.isCancelled, let started = window.begin() {
+                samples.starts += 1
                 do {
                     let folder = try await setup.competitor.listDirectory(profile: setup.profile, path: setup.browsePath)
+                    let finished = ContinuousClock.now
                     try require(folder.entries.count == 100, "Incomplete competing listing")
-                    let elapsed = (ContinuousClock.now - started) / .milliseconds(1)
-                    if stop.stopped || Task.isCancelled { samples.trailing = elapsed; break }
-                    samples.finished.append(elapsed)
+                    let cutoff = window.cutoff
+                    samples.record(from: started, to: finished, cutoff: cutoff)
+                    if cutoff != nil { break }
                     try await Task.sleep(for: .milliseconds(20))
                 } catch is CancellationError where Task.isCancelled { break }
                 catch { throw Failure("Concurrent browse failed after \(samples.finished.count) completed listings: \(error)") }
@@ -274,6 +279,8 @@ final class TransferBenchmarks: XCTestCase {
     @MainActor private func send(_ setup: Setup, _ time: Timeline) async throws -> () throws -> Void {
         let manager = try TransferManager(directory: setup.queue)
         settings = TransferManager.settingsForBenchmark
+        var admitted: [TransferAdmission] = []
+        admitted.reserveCapacity(setup.request.count)
         manager.didChange = { [weak manager] in
             guard let manager else { return }
             time.published(active: manager.activeRowsForBenchmark)
@@ -293,8 +300,10 @@ final class TransferBenchmarks: XCTestCase {
             }.value
             time.mark("preparedMS")
             for file in files {
-                _ = try await manager.enqueueUpload(consuming: file, named: file.lastPathComponent, to: setup.destination,
+                let name = file.lastPathComponent
+                let id = try await manager.enqueueUpload(consuming: file, named: name, to: setup.destination,
                     directory: setup.output.path, service: setup.service, onCompletion: { _ in time.completed() })
+                admitted.append(TransferAdmission(id: id, name: name, source: .local))
             }
         } else {
             let entries = try await setup.entries()
@@ -304,8 +313,11 @@ final class TransferBenchmarks: XCTestCase {
             manager.savingOnce {
                 do {
                     for entry in entries {
-                        try manager.enqueueCopy(of: entry.selectedForTransfer, from: setup.profile, to: setup.destination,
+                        let source = entry.selectedForTransfer
+                        let id = try manager.enqueueCopy(of: source, from: setup.profile, to: setup.destination,
                             directory: setup.output.path, service: setup.service, onCompletion: { _ in time.completed() })
+                        admitted.append(TransferAdmission(id: id, name: source.exportFilename ?? source.name,
+                            source: .remote(profile: setup.profile, path: source.path, canonicalRoot: source.selectionRoot)))
                     }
                 } catch { failure = error }
             }
@@ -318,11 +330,8 @@ final class TransferBenchmarks: XCTestCase {
                         manager.items.first { $0.state != .completed }?.message ?? "Incomplete transfer queue")
             let saved = try TransferManager.files(in: setup.queue).open()
             try require(saved.items == manager.items, "Saved transfer queue diverged")
-            for item in saved.items {
-                let length = try LocalFileTransferSource.version(of: setup.source.appendingPathComponent(item.filename)).size
-                try require(item.sentBytes == length && item.expectedBytes == length && item.partialVersion == nil
-                    && item.message == nil && item.destination == setup.destination, "Wrong persisted transfer")
-            }
+            try TransferAdmission.verify(saved.items, against: admitted, source: setup.source,
+                                         destination: setup.destination, directory: setup.output.path)
             let allowed = [TransferManager.listName, TransferManager.incomingFolderName]
             let names = try FileManager.default.contentsOfDirectory(atPath: setup.queue.path)
             try require(names.allSatisfy(allowed.contains), "Unexpected staged transfer or fallback file")
@@ -354,6 +363,52 @@ final class TransferBenchmarks: XCTestCase {
             let paths = prepared.files.map { [$0.path, $0.blobID.uuidString] }
             try JSONEncoder().encode(["paths": paths, "directories": [prepared.directories]]).write(to: output)
         }
+    }
+}
+
+/// The live queue can agree with a corrupt saved queue. Use the returned IDs
+/// and original selection to verify both before any reopening cleanup.
+struct TransferAdmission {
+    let id: UUID
+    let name: String
+    let source: ManagedTransfer.Source
+
+    static func verify(_ items: [ManagedTransfer], against admissions: [Self], source root: URL,
+                       destination: ConnectionProfile, directory: String) throws {
+        var expected: [UUID: Self] = [:]
+        for admission in admissions {
+            try require(expected.updateValue(admission, forKey: admission.id) == nil, "Duplicate transfer admission")
+        }
+        try require(Set(admissions.map { RemotePathKey($0.name) }).count == admissions.count, "Duplicate selected name")
+        for item in items {
+            guard let admission = expected.removeValue(forKey: item.id) else { throw Failure("Unexpected saved transfer ID") }
+            let length = try LocalFileTransferSource.version(of: root.appendingPathComponent(admission.name)).size
+            try require(item.filename.utf8.elementsEqual(admission.name.utf8) && item.destination == destination
+                && item.directory.utf8.elementsEqual(directory.utf8) && item.state == .completed && !item.nameTaken
+                && item.conflict == .fail && item.sentBytes == length && item.expectedBytes == length
+                && item.partialVersion == nil && item.message == nil, "Wrong persisted transfer")
+            switch (admission.source, item.source) {
+            case (.local, .local): break
+            case let (.remote(profile, path, root), .remote(savedProfile, savedPath, savedRoot)):
+                try require(profile == savedProfile && path.utf8.elementsEqual(savedPath.utf8)
+                    && root.utf8.elementsEqual(savedRoot.utf8), "Wrong persisted copy source")
+            default: throw Failure("Wrong persisted transfer source")
+            }
+        }
+        try require(expected.isEmpty, "Missing saved transfer")
+    }
+}
+
+extension SFTPRequestMetrics.Snapshot {
+    func handlesDrained() throws -> Bool {
+        func successes(_ name: String) -> Int {
+            guard let op = operations[name] else { return 0 }
+            return op.count - op.failed - op.eof
+        }
+        if let close = operations["CLOSE"] {
+            try require(close.failed == 0 && close.eof == 0, "SFTP handle close failed")
+        }
+        return outstanding == 0 && successes("OPEN") + successes("OPENDIR") == successes("CLOSE")
     }
 }
 

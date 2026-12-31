@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
-import functools
 import hashlib
 import json
 import math
@@ -26,7 +25,7 @@ import avalanche_results as results
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / ".build/avalanche"
-SCHEMA = 2
+SCHEMA = 3
 BUNDLE = "AvalancheBenchmarks.xctest"
 TEST = "AvalancheBenchmarks.TransferBenchmarks/testOperation"
 FLAGS = ["--force-resolved-versions", "-c", "release", "--jobs", "2", "-Xswiftc", "-enable-testing",
@@ -127,11 +126,11 @@ def input_identity():
             "dirty": digest.hexdigest() != hashlib.sha256().hexdigest()}
 
 
-@functools.lru_cache(maxsize=1)
 def runner_digest():
     digest = hashlib.sha256()
-    for name in ("benchmark_avalanche.py", "avalanche_fixtures.py", "latency_proxy.py", "test-openssh.sh"):
-        digest.update((ROOT / "scripts" / name).read_bytes())
+    for name in ("benchmark_avalanche.py", "avalanche_fixtures.py", "avalanche_results.py",
+                 "latency_proxy.py", "test-openssh.sh"):
+        digest.update(name.encode() + b"\0" + bytes.fromhex(sha256(ROOT / "scripts" / name)))
     return digest.hexdigest()
 
 
@@ -184,6 +183,23 @@ def arms(specs, windows):
                 raise ValueError("Missing or duplicate arm label")
             result[label] = (folder / BUNDLE, info, width, credit)
     return result
+
+
+@contextlib.contextmanager
+def checked_launch(arm, runner):
+    """Recheck the initial receipts on both sides of every launch, outside the timer."""
+    bundle, info, _, _ = arm
+
+    def check():
+        if runner_digest() != runner:
+            raise ValueError("Benchmark launcher inputs changed during the campaign")
+        if (json.loads((bundle.parent / "build.json").read_text()) != info or
+                sha256(bundle / "Contents/MacOS/AvalancheBenchmarks") != info["binarySHA256"]):
+            raise ValueError("Benchmark arm changed during the campaign")
+
+    check()
+    yield
+    check()
 
 
 @contextlib.contextmanager
@@ -308,9 +324,51 @@ def actual_manifest(case, source, work, destination):
     return logical
 
 
+def successes(operations, name):
+    op = operations.get(name)
+    return op["count"] - op["failed"] - op["eof"] if op else 0
+
+
+def copy_path(case, metrics, payload, net, operations):
+    """Only streamed bytes cross the relay. Count successful files, not extension attempts."""
+    copies = metrics["serverSideCopies"]
+    sent = metrics["bytesSent"]
+    if (metrics["fileOperations"] != case.count or not 0 <= copies <= case.count
+            or metrics["bytesReceived"] != sent or (not payload and copies)):
+        raise ValueError("Inconsistent copy transport totals")
+    streamed = case.count - copies if payload else 0
+    if case.size == "mixed":
+        sizes = sorted(map(fixtures._mixed_size, range(case.count)))
+        low, high = sum(sizes[:streamed]), sum(sizes[copies:])
+    else:
+        low = high = streamed * int(case.size)
+    if not low <= sent <= high:
+        raise ValueError("Inconsistent streamed copy bytes")
+    if sent > min(net["client_to_server_bytes"], net["server_to_client_bytes"]):
+        raise ValueError("Incomplete streamed copy byte accounting")
+    if operations is not None:
+        published = sum(successes(operations, name) for name in ("HARDLINK", "RENAME", "POSIX-RENAME"))
+        # One file can require many COPY-DATA requests. A refused first request
+        # can legitimately be followed by a full streamed fallback.
+        copied = successes(operations, "COPY-DATA")
+        # Empty files need only the destination handle. Other copies also
+        # open a source handle, whether streamed or copied on the server.
+        required_opens = case.count + copies + streamed
+        if (successes(operations, "OPEN") < required_opens or published < case.count or
+                copied < copies or (not copies and copied) or
+                successes(operations, "READ") < streamed or successes(operations, "WRITE") < streamed):
+            raise ValueError("Missing SFTP copy evidence")
+    if not payload:
+        return "empty"
+    if not copies:
+        return "streamed"
+    return "mixed" if streamed else "copy-data"
+
+
 def validate_metrics(case, data, observe, payload, net):
     if data.get("schema") != SCHEMA:
         raise ValueError("Unexpected benchmark output version")
+    operations = None
     if observe:
         requests = data["requests"]
         operations = requests["operations"]
@@ -318,15 +376,26 @@ def validate_metrics(case, data, observe, payload, net):
         if (requests["outstanding"] or requests["total"] <= 0 or capture <= 0 or
                 sum(value["count"] for value in operations.values()) != requests["total"] or
                 any(value["outstanding"] or sum(value["latencyHistogram"]) != value["count"]
+                    or min(value["failed"], value["eof"]) < 0 or value["failed"] + value["eof"] > value["count"]
                     for value in operations.values())):
             raise ValueError("Unbalanced SFTP accounting")
+        closed = successes(operations, "CLOSE")
+        if (closed != operations.get("CLOSE", {}).get("count", 0) or
+                closed != successes(operations, "OPEN") + successes(operations, "OPENDIR")):
+            raise ValueError("Missing or unsuccessful SFTP CLOSE")
         if case.mode in ("selection", "download", "upload", "copy", "cross"):
             queue = data["persistence"]["downloads" if case.mode in ("selection", "download") else "transfers"]
             if (queue["saves"] != queue["writes"] or queue["writes"] <= 0 or
                     any(queue[key] for key in ("inFlight", "encodingFailures", "writeFailures",
                                                "fallbackWrites", "fallbackFailures"))):
                 raise ValueError("Missing or failed queue saves")
-    if case.mode != "copy":
+    else:
+        # Capture-off never waits on the deferred CLOSE probe. Even a clean
+        # process exit cannot establish which replies preceded SETTLED.
+        net["complete"] = False
+    if case.mode == "copy":
+        data["copyPath"] = copy_path(case, data["copy"], payload, net, operations)
+    else:
         if case.mode in ("cross", "upload", "pipeput") and net["client_to_server_bytes"] < payload:
             raise ValueError("Incomplete upload byte accounting")
         if case.mode not in ("upload", "pipeput") and net["server_to_client_bytes"] < payload:
@@ -366,8 +435,9 @@ def sample(args, root, case, arm, expected):
         wall = data["times"]["wallMS"]
         if not wall > 0 or not data["times"].get("firstMS") or data["times"]["firstMS"] > wall:
             raise ValueError("Missing first completion or invalid duration")
-        if args.browse and not data["browseMS"]:
-            raise ValueError("No concurrent listing finished")
+        results.validate_browse(data, args.browse)
+        if args.browse:
+            data["browseNoCompletions"] = not data["browseCompletions"]
         payload = sum(entry[0] for entry in expected.values() if entry is not None)
         validate_metrics(case, data, not args.no_counters, payload, net)
         data.update(build=info, network=net, payloadBytes=payload, filesPerSecond=case.count * 1000 / wall,
@@ -396,6 +466,7 @@ def sample(args, root, case, arm, expected):
 
 
 def run(args):
+    runner = runner_digest()
     built = arms(args.arm, args.window)
     specs = list(args.case or [])
     for filename in args.case_file or []:
@@ -407,12 +478,19 @@ def run(args):
         raise ValueError("Window overrides require a supported scheduler")
     if args.window and any(c.mode == "walk" for c in cases) and any(":" in value for value in args.window):
         raise ValueError("Offline walks have fixed byte limits")
+    # Carry the outer process's receipt through the fixture launcher, which
+    # re-enters this driver in a new interpreter before the first sample.
+    receipts = {label: arm[1] for label, arm in built.items()}
+    launch = hashlib.sha256(json.dumps([runner, receipts], sort_keys=True).encode()).hexdigest()
     if not args.inside:
-        env = dict(os.environ, REMOTEFILES_TEST_PORT=str(args.port), REMOTEFILES_TEST_JUMP_PORT=str(args.port + 1))
+        env = dict(os.environ, REMOTEFILES_TEST_PORT=str(args.port), REMOTEFILES_TEST_JUMP_PORT=str(args.port + 1),
+                   REMOTEFILES_AVALANCHE_INPUTS=launch)
         command = [str(ROOT / "scripts/test-openssh.sh"), sys.executable, "-B", str(Path(__file__).resolve()),
                    *sys.argv[1:], "--inside"]
         subprocess.run(command, check=True, env=env)
         return
+    if os.environ.get("REMOTEFILES_AVALANCHE_INPUTS", launch) != launch:
+        raise ValueError("Benchmark inputs changed across the fixture launcher")
     root = Path(os.environ["REMOTEFILES_SFTP_FIXTURE"])
     if root.parent != Path("/private/tmp") or not root.name.startswith("remotefiles-openssh."):
         raise ValueError("Expected disposable launcher directory")
@@ -442,17 +520,17 @@ def run(args):
                 raise OSError("Insufficient free space for this fixture and its verified copies")
             fixtures.generate(source, case.count, case.size, case.shape)
             expected = fixtures.manifest(source)
-            if sum(value is not None for value in expected.values()) != case.count:
-                raise ValueError("Fixture count mismatch")
+            fixtures.verify_plan(expected, case.count, case.size, case.shape)
             digest = hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
             for iteration in range(args.runs):
                 for position, (label, arm) in enumerate(order(built, iteration), 1):
                     record = dict(case=spec, label=label, run=iteration + 1, link=link, environment=environment,
-                                  campaign=campaign, position=position, runnerSHA256=runner_digest(),
+                                  campaign=campaign, position=position, runnerSHA256=runner,
                                   started=datetime.datetime.now(datetime.timezone.utc).isoformat(), load=os.getloadavg(),
                                   manifestSHA256=digest)
                     try:
-                        record.update(sample(args, root, case, arm, expected))
+                        with checked_launch(arm, runner):
+                            record.update(sample(args, root, case, arm, expected))
                     except Exception as error:
                         emit(dict(record, verified=False, error=str(error)))
                         raise

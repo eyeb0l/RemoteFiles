@@ -92,6 +92,21 @@ class FixtureTests(unittest.TestCase):
             for child in ("src", "types", "assets", "docs"):
                 self.assertIsNone(entries[str(Path(package).parent / child)])
 
+    def test_rejects_a_wrong_first_manifest_even_if_the_file_count_matches(self):
+        generate(self.root, 3, "mixed", "tree")
+        observed = manifest(self.root)
+        fixtures.verify_plan(observed, 3, "mixed", "tree")
+        file = next(name for name, item in observed.items() if item)
+        empty = next(name for name in observed if name.endswith("/empty"))
+        for entry, new_name in ((file, "other"), (empty, "other")):
+            renamed = dict(observed)
+            renamed[new_name] = renamed.pop(entry)
+            with self.assertRaises(ValueError):
+                fixtures.verify_plan(renamed, 3, "mixed", "tree")
+        (self.root / file).write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "wrong-sized"):
+            fixtures.verify_plan(manifest(self.root), 3, "mixed", "tree")
+
     def test_mixed_is_reproducible_with_the_same_size_mix_across_profiles(self):
         sizes = []
         for name, shape in (("one", "wide"), ("two", "wide"), ("three", "project")):
@@ -206,6 +221,24 @@ class ManifestTests(unittest.TestCase):
         os.mkfifo(self.root / "pipe")
         with self.assertRaises(ValueError):
             manifest(self.root)
+
+    def test_copy_must_be_independent_even_when_all_bytes_match(self):
+        source = self.base / "source"
+        generate(source, 1, "1024", "wide")
+        expected = manifest(source)
+        original = next(source.iterdir())
+        output = self.root / original.name
+        os.link(original, output)
+        for tree in (self.root, source):
+            with self.subTest(tree=tree), self.assertRaisesRegex(ValueError, "Hard-linked"):
+                manifest(tree)
+        output.unlink()
+        partial = self.root / ".partial"
+        partial.write_bytes(original.read_bytes())
+        os.link(partial, output)
+        partial.unlink()
+        verify(expected, manifest(self.root))
+        verify(expected, manifest(source))
 
     def test_swapping_an_entry_for_a_symlink_between_stat_and_open_never_reads_it(self):
         real_open = os.open

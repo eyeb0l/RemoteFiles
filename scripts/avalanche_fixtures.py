@@ -137,6 +137,10 @@ def manifest(root: Path) -> Manifest:
         directory = stat.S_ISDIR(before.st_mode)
         if not directory and (not relative or not stat.S_ISREG(before.st_mode)):
             raise ValueError(f"Unexpected entry type: {relative or root!r}")
+        # A hard link to a source file has a perfect digest but is not an
+        # independent copy. Publication must have retired its partial by now.
+        if not directory and before.st_nlink != 1:
+            raise ValueError(f"Hard-linked fixture file: {relative!r}")
         flags = _DIRECTORY if directory else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         fd = os.open(name, flags, dir_fd=parent)
         try:
@@ -163,7 +167,7 @@ def manifest(root: Path) -> Manifest:
             # Recheck the name, not just the open descriptor: unlinking an open
             # file does not stop a successful read of its old contents.
             after = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if (not os.path.samestat(before, after) or before.st_size != after.st_size
+            if (not os.path.samestat(before, after) or before.st_size != after.st_size or before.st_nlink != after.st_nlink
                     or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
                 raise ValueError(f"Entry changed during verification: {relative or root!r}")
         finally:
@@ -171,6 +175,23 @@ def manifest(root: Path) -> Manifest:
 
     visit(None, root, "")
     return result
+
+
+def verify_plan(observed: Manifest, count: int, size: str, shape: str) -> None:
+    """Check the first source inventory against the plan before using it as the reference."""
+    fixed = None if size == "mixed" else int(size)
+    directories = set()
+    for folder, files in _layout(count, shape):
+        parent = Path(folder)
+        directories.update(p.as_posix() for p in (parent, *parent.parents) if p.parts)
+        for index, name in files:
+            path = f"{folder}/{name}" if folder else name
+            item = observed.get(path)
+            length = _mixed_size(index) if fixed is None else fixed
+            if item is None or item[0] != length:
+                raise ValueError(f"Missing or wrong-sized fixture file: {path!r}")
+    if len(observed) != count + len(directories) or any(p not in observed or observed[p] is not None for p in directories):
+        raise ValueError("Unexpected fixture inventory")
 
 
 def verify(expected: Manifest, actual: Manifest) -> None:

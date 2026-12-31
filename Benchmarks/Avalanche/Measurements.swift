@@ -90,7 +90,9 @@ final class Timeline: @unchecked Sendable {
     private var peak = 0, updates = 0
 
     var elapsed: Double { (ContinuousClock.now - origin) / .milliseconds(1) }
-    func mark(_ label: String) { lock.withLock { events[label] = elapsed } }
+    func mark(_ label: String, at instant: ContinuousClock.Instant = .now) {
+        lock.withLock { events[label] = (instant - origin) / .milliseconds(1) }
+    }
     func published(active: Int) { lock.withLock { peak = max(peak, active); updates += 1 } }
     func completed() {
         lock.withLock {
@@ -111,14 +113,67 @@ final class Timeline: @unchecked Sendable {
     }
 }
 
+/// Use one cutoff for wall time and competing listings. An admission racing with
+/// the cutoff either gets a timestamp inside the window or is refused.
+final class BrowseWindow: @unchecked Sendable {
+    private let lock = NSLock()
+    private var end: ContinuousClock.Instant?
+    var cutoff: ContinuousClock.Instant? { lock.withLock { end } }
+
+    func begin() -> ContinuousClock.Instant? { lock.withLock { end == nil ? .now : nil } }
+    func finish() -> ContinuousClock.Instant {
+        lock.withLock {
+            let now = ContinuousClock.now
+            end = now
+            return now
+        }
+    }
+}
+
+struct BrowseSamples: Sendable {
+    var starts = 0
+    var finished: [Double] = []
+    var trailing: Double?
+    var elapsedAtCutoff: Double?
+
+    mutating func record(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant,
+                         cutoff: ContinuousClock.Instant?) {
+        let elapsed = (end - start) / .milliseconds(1)
+        if let cutoff, end > cutoff {
+            elapsedAtCutoff = (cutoff - start) / .milliseconds(1)
+            trailing = elapsed
+        } else {
+            finished.append(elapsed)
+        }
+    }
+}
+
+struct CopyMetrics: Encodable {
+    let fileOperations: Int
+    let serverSideCopies: Int
+    let bytesSent: Int
+    let bytesReceived: Int
+
+    init(from start: TransportMetrics, to end: TransportMetrics) {
+        fileOperations = end.fileOperations - start.fileOperations
+        serverSideCopies = end.serverSideCopies - start.serverSideCopies
+        bytesSent = end.bytesSent - start.bytesSent
+        bytesReceived = end.bytesReceived - start.bytesReceived
+    }
+}
+
 struct AvalancheResult: Encodable {
-    let schema = 2
+    let schema = 3
     let settings: [String: Int]
     let times: [String: Double]
     let resources: [String: Double]
     let requests: SFTPRequestMetrics.Snapshot?
     let persistence: QueuePersistenceMetrics.Snapshot?
+    let copy: CopyMetrics?
+    let browseStarts: Int
+    let browseCompletions: Int
     let browseMS: [Double]
+    let browseElapsedAtCutoffMS: Double?
     let trailingBrowseMS: Double?
 }
 #endif

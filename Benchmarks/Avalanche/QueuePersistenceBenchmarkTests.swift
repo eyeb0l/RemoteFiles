@@ -6,6 +6,40 @@ import XCTest
 /// No server or UI. Real managers, queue files, local upload staging and download destinations.
 /// Run this suite serially. REMOTEFILES_AVALANCHE_QUEUE=1 selects the full series instead of a smoke run.
 final class QueuePersistenceBenchmarkTests: XCTestCase {
+    func testSavedTransferIdentityComesFromAdmissionEvenForEqualLengths() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = ConnectionProfile(name: "From", host: "from.invalid", username: "fixture", identityID: UUID())
+        let target = ConnectionProfile(name: "To", host: "to.invalid", username: "fixture", identityID: UUID())
+        let a = TransferAdmission(id: UUID(), name: "a", source: .local)
+        let b = TransferAdmission(id: UUID(), name: "b",
+                                  source: .remote(profile: source, path: "/café/b", canonicalRoot: "/café"))
+        for file in [a, b] { try Data([1, 2, 3]).write(to: root.appendingPathComponent(file.name)) }
+        func row(_ file: TransferAdmission, from origin: ManagedTransfer.Source? = nil,
+                 destination: ConnectionProfile? = nil, directory: String = "/out") -> ManagedTransfer {
+            ManagedTransfer(id: file.id, destination: destination ?? target, directory: directory,
+                            filename: file.name, source: origin ?? file.source, expectedBytes: 3,
+                            conflict: .fail, state: .completed, sentBytes: 3, message: nil, partialVersion: nil, nameTaken: false)
+        }
+        func verify(_ rows: [ManagedTransfer], _ admissions: [TransferAdmission]? = nil) throws {
+            try TransferAdmission.verify(rows, against: admissions ?? [a, b], source: root, destination: target, directory: "/out")
+        }
+        try verify([row(a), row(b)])
+        XCTAssertThrowsError(try verify([row(a)]))
+        XCTAssertThrowsError(try verify([row(a), row(a)]))
+        XCTAssertThrowsError(try verify([row(a), row(a)], [a, a]))
+        var renamed = row(a)
+        renamed.filename = b.name
+        XCTAssertThrowsError(try verify([renamed, row(b)]))
+        for wrong in [row(b, from: .local), row(b, destination: source), row(b, directory: "/other"),
+                      row(b, from: .remote(profile: target, path: "/café/b", canonicalRoot: "/café")),
+                      row(b, from: .remote(profile: source, path: "/cafe\u{301}/b", canonicalRoot: "/café")),
+                      row(b, from: .remote(profile: source, path: "/café/b", canonicalRoot: "/cafe\u{301}"))] {
+            XCTAssertThrowsError(try verify([row(a), wrong]))
+        }
+    }
+
     @MainActor func testCaptureAccounting() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
