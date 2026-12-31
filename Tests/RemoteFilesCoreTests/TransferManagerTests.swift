@@ -154,6 +154,45 @@ final class TransferManagerTests: XCTestCase {
         }
     }
 
+    func testScopedDisconnectClosesTheSessionReopenedByAnotherRoutesRemoval() async throws {
+        for interruptRemoval in [false, true] {
+            let paused = row("paused.bin", .paused, to: other, partial: true)
+            let (manager, _) = try openQueue(of: [paused])
+            let service = UploadFixture(held: ["active.bin"], holdsClose: true)
+            if interruptRemoval { await service.holdCleanups() }
+            try await manager.enqueueUpload(consuming: file("active.bin"), named: "active.bin", to: profile,
+                                            directory: "/srv", service: service)
+            try await waitUntil { await service.waiting == ["active.bin"] }
+            manager.remove(paused.id, service: service)
+            let interrupt = Task {
+                await manager.interrupt(reason: "Forgot the active host") { $0.destination.id == self.profile.id }
+            }
+            try await waitUntil { await service.closing }
+            let before = await service.removedPartials
+            XCTAssertTrue(before.isEmpty, "The removal must wait for the interrupted pool to close")
+            await service.finishClose()
+            if interruptRemoval {
+                try await waitUntil { await service.removedPartials.count == 1 }
+                await manager.interrupt(reason: "Forgot the cleanup host") { $0.destination.id == self.other.id }
+            }
+            await interrupt.value
+            XCTAssertNil(manager.activeID)
+            let removed = await service.removedPartials, cancelled = await service.cancelledCleanup
+            let live = await service.liveHosts, closes = await service.sessionCloses
+            XCTAssertEqual(removed, [UploadRequest.partialName(for: paused.id)])
+            XCTAssertEqual(cancelled, interruptRemoval)
+            XCTAssertEqual(closes, 2)
+            XCTAssertTrue(live.isEmpty, "The previous close cannot cover a newly authenticated session")
+
+            try await manager.enqueueUpload(consuming: file("later.bin"), named: "later.bin", to: other,
+                                            directory: "/srv", service: service)
+            try await waitUntil { manager.activeID == nil }
+            let logins = await service.authentications
+            XCTAssertEqual(logins, [profile.id, other.id, other.id])
+            XCTAssertEqual(manager.items.map(\.state), [.interrupted, .completed])
+        }
+    }
+
     func testAnUploadTakesItsFileSendsItAndKeepsNothingOnceItIsThere() async throws {
         let directory = temporaryURL()
         let service = UploadFixture()
@@ -1284,6 +1323,11 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
     private(set) var waiting: [String] = []
     private(set) var streamed: [Stream] = []
     private(set) var sessionCloses = 0, disconnects = 0
+    private(set) var liveHosts = Set<UUID>()
+    private(set) var authentications = [UUID]()
+    private func use(_ profile: ConnectionProfile) {
+        if liveHosts.insert(profile.id).inserted { authentications.append(profile.id) }
+    }
     private var held: Set<String>
     /// Errors to throw, in turn, once the transfer has started.
     private var failures: [String: [Error]]
@@ -1315,6 +1359,7 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
 
     func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        use(profile)
         requests.append(.init(profile: profile, request: request))
         let version = try await source.describe()
         await started(version, 0)
@@ -1341,6 +1386,7 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
     private(set) var cancelledCleanup = false
     func holdCleanups() { holdsCleanup = true }
     func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
+        use(profile)
         removedPartials.append(partialName)
         if holdsCleanup {
             do { try await Task.sleep(for: .seconds(10)) }
@@ -1366,12 +1412,13 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
     }
 
     func closeSessionPreservingUnlockedIdentities() async {
+        liveHosts.removeAll()
         closing = true
         while holdsClose { try? await Task.sleep(for: .milliseconds(5)) }
         closing = false
         sessionCloses += 1
     }
-    func disconnect() async { disconnects += 1 }
+    func disconnect() async { liveHosts.removeAll(); disconnects += 1 }
 }
 
 /// Calls back once the queue has been told a file has started, where a real transport would begin to send it.

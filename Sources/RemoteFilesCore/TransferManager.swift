@@ -461,12 +461,22 @@ public final class TransferManager {
 
     private func cleanUpAndClose(_ group: Group?) async {
         var used = await runCleanups()
-        if let group, !used.contains(where: { ($0 as AnyObject) === (group.service as AnyObject) }) {
-            used.append(group.service)
-        }
+        let cleanedOnGroupService = group.map { group in
+            used.contains { ($0 as AnyObject) === (group.service as AnyObject) }
+        } == true
+        if let group, !cleanedOnGroupService { used.append(group.service) }
         for service in used {
             let same = group.map { ($0.service as AnyObject) === (service as AnyObject) } == true
-            if same, let closing = group?.closing { await closing.value; continue }
+            if same, let closing = group?.closing {
+                await closing.value
+                // A scoped interruption closed the pool for the stopped transfers. A
+                // surviving removal on another route can have authenticated again since
+                // that close began. Drain this use too before handing the pool back.
+                if cleanedOnGroupService {
+                    await Self.close(service, lockingKeys: (!isForeground || stopped) && !hasForegroundWindow())
+                }
+                continue
+            }
             let more = isForeground && !stopped && items.first(where: { $0.state == .queued }).map { next in
                 guard let context = contexts[next.id], (context.service as AnyObject) === (service as AnyObject) else { return false }
                 // Don't let an old authenticated session cross a route change, even when the
