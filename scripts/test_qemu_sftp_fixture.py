@@ -23,6 +23,24 @@ def manifest(data):
 
 
 class PreparationTests(unittest.TestCase):
+    def test_guest_space_uses_sftp_available_blocks_and_inodes_and_fails_closed(self):
+        vm = fixture.Fixture(ROOT, 23456, None)
+        sftp = SimpleNamespace(statvfs=AsyncMock())
+        vm.transfer = lambda operation: asyncio.run(operation(sftp))
+        fields = dict(frsize=4096, blocks=2000, bavail=1000, files=5000, favail=3000)
+        sftp.statvfs.return_value = SimpleNamespace(**fields)
+        vm.require_space(4096000, 3000)
+        sftp.statvfs.assert_awaited_once_with(ROOT)
+        for change in (dict(bavail=999), dict(favail=2999), dict(frsize=0), dict(bavail=2001),
+                       dict(favail=5001), dict(blocks=1 << 40), dict(favail=None),
+                       dict(files=(1 << 64) - 1, favail=(1 << 64) - 1)):
+            sftp.statvfs.return_value = SimpleNamespace(**dict(fields, **change))
+            with self.subTest(change=change), self.assertRaises(OSError):
+                vm.require_space(4096000, 3000)
+        sftp.statvfs.side_effect = NotImplementedError("statvfs unavailable")
+        with self.assertRaisesRegex(NotImplementedError, "statvfs unavailable"):
+            vm.require_space(1, 1)
+
     def test_only_the_authenticated_image_reaches_preparation(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "base"
@@ -130,6 +148,11 @@ class LocalSFTP:
 
     def path(self, remote):
         return self.jail / remote.relative_to(self.local_root)
+
+    async def statvfs(self, path):
+        if path != self.local_root:
+            raise ValueError("Expected the jailed fixture root")
+        return SimpleNamespace(frsize=4096, blocks=2_000_000, bavail=1_000_000, files=500_000, favail=400_000)
 
     async def mkdir(self, path):
         self.path(path).mkdir()

@@ -32,6 +32,7 @@ import avalanche_results as results
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER_PARENT = Path("/private/tmp")
+BROWSE_FILES = 100
 PACKAGE = ROOT / ".build/avalanche"
 SCHEMA = 3
 BUNDLE = "AvalancheBenchmarks.xctest"
@@ -436,6 +437,21 @@ def guest_upload(case):
     return case.mode == "upload"
 
 
+def guest_storage(cases, samples):
+    """Remaining space including retained wide trees and all arms, without generating files."""
+    remaining_bytes, inodes = 512 << 20, 1024  # leave room for the guest OS and temporary files
+    budgets = {}
+    for case in reversed(cases):
+        copies = samples if guest_upload(case) else 1
+        # Allow for files/avalanche, source, empty, browse, its files and
+        # one new output directory per sample (even for downloads).
+        entries = 5 + BROWSE_FILES + samples + case.count * copies
+        remaining_bytes += case.payload() * copies + (64 << 10) * entries
+        inodes += entries
+        budgets[case] = remaining_bytes, inodes
+    return budgets
+
+
 def sample(args, root, case, arm, expected, vm=None):
     remote_output = vm is not None and guest_upload(case)
     bundle, info, width, credit = arm
@@ -573,7 +589,7 @@ def prepare_tree(root):
     tree = root / "files/avalanche"
     tree.mkdir()
     (tree / "empty").mkdir()
-    fixtures.generate(tree / "browse", 100, "0", "wide")
+    fixtures.generate(tree / "browse", BROWSE_FILES, "0", "wide")
     return tree
 
 
@@ -626,6 +642,15 @@ def run(args):
         import qemu_sftp_fixture as guest
         if guest.SCRIPTS != ROOT / "scripts":
             raise ValueError("Use the guest helpers from the benchmark checkout")
+        budgets = guest_storage(cases, args.runs * len(built))
+        retained = budgets[cases[0]][0]
+        if retained > guest.DISK_BYTES:
+            raise OSError(f"Guest campaign needs {retained} bytes including headroom, exceeding the virtual disk")
+        # Only one local case is live at a time. Every guest case remains on
+        # the host's sparse overlay, alongside the private base copy and boot files.
+        host_bytes = max(case.required_space() for case in cases) + retained + guest.IMAGE_BYTES + (512 << 20)
+        if host_bytes > shutil.disk_usage(LAUNCHER_PARENT).free:
+            raise OSError(f"Insufficient host space for local cases and cumulative guest disk growth ({host_bytes} bytes)")
         lockfile = ROOT / "Package.resolved"
         raw = lockfile.read_bytes()
         pins = hashlib.sha256(raw).hexdigest()
@@ -645,6 +670,7 @@ def run(args):
     with campaign_output(args.output, campaign, use_guest) as stream, server as vm:
         if use_guest:
             root = vm.root
+            vm.require_space(*budgets[cases[0]])
             tree = prepare_tree(root)
 
         def emit(record):
@@ -658,7 +684,14 @@ def run(args):
                 print(f"{spec} unsupported: {reason}", flush=True)
                 continue
             source = tree / "source"
-            if case.required_space() > shutil.disk_usage(tree).free:
+            required = case.required_space()
+            if use_guest:
+                if case != cases[0]:
+                    vm.require_space(*budgets[case])
+                # Retired cases are already reflected in current host and guest
+                # free space. Only charge future overlay growth again.
+                required += budgets[case][0]
+            if required > shutil.disk_usage(tree).free:
                 raise OSError("Insufficient free space for this fixture and its verified copies")
             fixtures.generate(source, case.count, case.size, case.shape)
             expected = fixtures.manifest(source)

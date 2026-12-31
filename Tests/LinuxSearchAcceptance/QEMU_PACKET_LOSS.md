@@ -14,7 +14,7 @@ Set `IMAGE` to the absolute path to the verified regular file. From the reposito
 
 ```sh
 python3 -B scripts/qemu_sftp_fixture.py prepare --image "$IMAGE"
-(cd scripts && python3 -B -m unittest test_qemu_packet_loss test_qemu_sftp_fixture test_avalanche_fixtures test_benchmark_avalanche test_benchmark_avalanche_guest)
+(cd scripts && python3 -B -m unittest test_latency_proxy test_qemu_packet_loss test_qemu_sftp_fixture test_avalanche_fixtures test_benchmark_avalanche test_benchmark_avalanche_guest)
 ```
 
 Preparation builds a NoCloud ISO with fresh Ed25519 keys, checks the client configuration and creates an overlay, then removes the temporary workspace. Unit tests use synthetic Ethernet frames over private Unix sockets and file-backed SFTP doubles. Neither proves that a guest boots or retransmits.
@@ -52,7 +52,9 @@ The driver validates the local reference against the workload plan. It stages do
 
 The launcher checks the driver, helpers, arm receipt, executable and pins around each sample. Guest output requires a new path on a filesystem supporting hard links. Success rows are held until the guest and frame filter exit cleanly, then published together from a sibling temporary file without overwriting an existing file. The first row carries a `guestPlan`. The summary requires all planned cases, arm labels and repetitions in the same file. It rejects incomplete or older guest files without that plan. Local OpenSSH runs retain their usual append behaviour.
 
-Discard failed or interrupted runs. Retired trees and outputs remain on the disposable 8 GiB overlay until shutdown, so use small campaigns and allow time for serial readback. Each invocation boots its own guest.
+Discard failed or interrupted runs. Retired trees and outputs remain on the disposable 8 GiB overlay until shutdown. The driver budgets each staged download once and every uploaded output across all labels and repetitions, including browse trees and per-sample directories. It allows 64 KiB per entry, 512 MiB guest headroom and 1,024 spare inodes. Before boot, host space must cover the largest local working set, cumulative guest growth, the private image copy and an additional 512 MiB for boot files and overlay overhead.
+
+The smoke and benchmark require the guest's SFTP `statvfs@openssh.com` extension. The benchmark checks unprivileged available bytes and inodes for the remaining menu before each case and rechecks host space. Missing or inconsistent capacity information aborts the campaign. Other processes can still consume space after these checks. Use small campaigns and allow time for serial readback. Each invocation boots its own guest.
 
 ## Interpreting observations
 

@@ -27,6 +27,8 @@ import uuid
 # Canonical's signed Ubuntu Minimal 24.04 release-20261211, ubuntu-24.04-minimal-cloudimg-arm64.img
 IMAGE_SHA256 = "7796da5675bf13d2a9b7308b51b655433c4d405b5740994c75bab60ecb72b200"
 IMAGE_BYTES = 209_584_128
+DISK_GIB = 8
+DISK_BYTES = DISK_GIB << 30
 SCRIPTS = Path(__file__).resolve().parent
 EFI = Path("/opt/homebrew/share/qemu")
 USER = "rfbench"
@@ -123,7 +125,7 @@ def prepared(image):
         (root / "seed.iso").chmod(0o400)
         shutil.copyfile(EFI / "edk2-aarch64-vars.fd", root / "vars.fd")
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", "base.qcow2",
-                        "disk.qcow2", "8G"], cwd=root, check=True)
+                        "disk.qcow2", f"{DISK_GIB}G"], cwd=root, check=True)
         yield root
 
 
@@ -282,6 +284,19 @@ class Fixture:
 
         return asyncio.run(asyncio.wait_for(run(), timeout=600))
 
+    def require_space(self, required_bytes, required_inodes):
+        """Check the actual unprivileged SFTP volume before staging. No shell fallback."""
+        fs = self.transfer(lambda sftp: sftp.statvfs(self.root))
+        fields = ("frsize", "blocks", "bavail", "files", "favail")
+        if (any(type(getattr(fs, name, None)) is not int for name in fields)
+                or not 0 < fs.frsize <= 64 << 10 or not 0 <= fs.bavail <= fs.blocks
+                or not 0 <= fs.favail <= fs.files <= fs.blocks * fs.frsize <= DISK_BYTES):
+            raise OSError("Invalid SFTP statvfs capacity for the disposable guest")
+        available = fs.bavail * fs.frsize
+        if available < required_bytes or fs.favail < required_inodes:
+            raise OSError(f"Insufficient guest space: need {required_bytes} bytes and {required_inodes} inodes, "
+                          f"have {available} bytes and {fs.favail} inodes")
+
     def stage(self, expected, browse, *, upload_only=False):
         if self.state not in ("new", "staged"):
             raise RuntimeError("Unverified previous sample")
@@ -389,6 +404,9 @@ def smoke(image):
     """Verify a no-loss control, then real guest-leg loss with a repeated data range."""
     records = []
     with guest(image) as vm:
+        # Exercise the same SFTP capacity check before staging the 1 MiB
+        # source and retaining two upload outputs, with ample OS headroom.
+        vm.require_space((512 + 8) << 20, 1024 + 32)
         for name in ("source", "source/empty folder", "browse", "empty"):
             (vm.tree / name).mkdir(parents=True)
         expected = {"empty folder": None}

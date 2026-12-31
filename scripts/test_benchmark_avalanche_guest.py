@@ -99,7 +99,9 @@ class GuestDriverTests(unittest.TestCase):
         self.addCleanup(checkout.stop)
         self.vm = Mock(root=self.root, port=45678, environment={"REMOTEFILES_SFTP_PORT": "45678"},
                        server_version="guest OpenSSH", measure=self.measure)
-        self.module = SimpleNamespace(guest=Mock(return_value=nullcontext(self.vm)), IMAGE_SHA256="image", SCRIPTS=scripts)
+        self.module = SimpleNamespace(guest=Mock(return_value=nullcontext(self.vm)), IMAGE_SHA256="image",
+                                      DISK_BYTES=8 << 30, IMAGE_BYTES=209_584_128, SCRIPTS=scripts)
+        self.host_free = 4 << 30
         self.profiles = []
         self.active = False
         self.drops = 1
@@ -172,7 +174,7 @@ class GuestDriverTests(unittest.TestCase):
         with patch.dict(sys.modules, qemu_sftp_fixture=self.module), patch.object(bench, "LAUNCHER_PARENT", self.parent), \
                 patch.dict(os.environ, {"REMOTEFILES_SFTP_FIXTURE": str(self.root)}, clear=True), \
                 patch.object(bench, "output", return_value="host"), \
-                patch.object(bench.shutil, "disk_usage", return_value=SimpleNamespace(free=4 << 30)), \
+                patch.object(bench.shutil, "disk_usage", return_value=SimpleNamespace(free=self.host_free)), \
                 patch.object(bench, "relay", return_value=nullcontext(("34567", None))) as relay, \
                 patch.object(bench, "run_test", side_effect=self.client), redirect_stdout(io.StringIO()):
             bench.run(self.args)
@@ -186,6 +188,9 @@ class GuestDriverTests(unittest.TestCase):
         self.args.runs = 2
         rows = self.campaign()
         self.module.guest.assert_called_once_with(Path("ubuntu.img"))
+        budgets = bench.guest_storage(list(map(bench.Case.parse, self.args.case)), 2)
+        self.assertEqual([call.args for call in self.vm.require_space.call_args_list],
+                         [budgets[bench.Case.parse(case)] for case in self.args.case])
         self.assertEqual([call.kwargs["upload_only"] for call in self.vm.stage.call_args_list], [False, True])
         self.assertTrue(all(len(call.args[1]) == 100 for call in self.vm.stage.call_args_list))
         self.assertEqual(self.writes, [False, False, True, True])
@@ -244,6 +249,47 @@ class GuestDriverTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported guest workload"):
             self.campaign()
         self.module.guest.assert_not_called()
+
+    def test_remaining_storage_counts_staged_downloads_once_and_each_upload_output(self):
+        download = bench.Case.parse("download:100:8192:wide:40:cold")
+        upload = bench.Case.parse("upload:100:8192:wide:40:cold")
+        estimates = bench.guest_storage([download, upload], 6)
+        total_bytes, total_inodes = estimates[download]
+        last_bytes, last_inodes = estimates[upload]
+        self.assertEqual(last_inodes, 1024 + 5 + 100 + 6 + 6 * upload.count)
+        self.assertEqual(last_bytes, (512 << 20) + 6 * upload.payload() + (last_inodes - 1024) * (64 << 10))
+        self.assertEqual(total_inodes - last_inodes, 5 + 100 + 6 + download.count)
+        self.assertEqual(total_bytes - last_bytes, download.payload() + (total_inodes - last_inodes) * (64 << 10))
+
+    def test_reject_impossible_campaigns_without_generating_files_or_booting(self):
+        self.host_free = 7 << 30
+        self.args.arm.append("candidate=" + str(self.parent))
+        self.args.runs = 3
+        for size, error in ((16777216, "virtual disk"), (8388608, "host space")):
+            self.args.case = [f"upload:100:{size}:wide:40:cold"]
+            self.assertLess(bench.Case.parse(self.args.case[0]).required_space(), self.host_free)
+            with self.subTest(size=size), patch.object(bench.fixtures, "generate") as generate, \
+                    self.assertRaisesRegex(OSError, error):
+                self.campaign()
+            generate.assert_not_called()
+        self.module.guest.assert_not_called()
+
+    def test_actual_guest_capacity_must_pass_before_creating_any_tree(self):
+        self.vm.require_space.side_effect = OSError("Insufficient guest space")
+        with patch.object(bench.fixtures, "generate") as generate, self.assertRaisesRegex(OSError, "guest space"):
+            self.campaign()
+        generate.assert_not_called()
+        self.vm.stage.assert_not_called()
+        self.assertFalse(json.loads(self.args.output.read_text())["verified"])
+
+    def test_low_space_before_second_case_invalidates_the_whole_campaign(self):
+        self.args.case.append("upload:1:3:wide:40:cold")
+        self.vm.require_space.side_effect = [None, OSError("Insufficient guest space")]
+        with self.assertRaisesRegex(OSError, "guest space"):
+            self.campaign()
+        self.assertEqual(self.vm.stage.call_count, 1)
+        self.assertEqual(self.writes, [False])
+        self.assertFalse(json.loads(self.args.output.read_text())["verified"])
 
     def test_guest_helper_changes_are_checked_before_and_after_each_launch(self):
         arm = bench.arms(self.args.arm, None)["raw"]
