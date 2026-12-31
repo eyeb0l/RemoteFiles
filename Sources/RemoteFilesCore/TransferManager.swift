@@ -825,12 +825,10 @@ public final class TransferManager {
                 requeued = true
             } else if let refusal = error as? CopyOpenRefused, group.overlapping, group.attempts.count > 1,
                       item.sourceProfile == item.destination, !Task.isCancelled, let index = index(item.id),
-                      items[index].state == .transferring, items[index].sentBytes == 0,
-                      attempt.opened == refusal.openedDestination,
-                      items[index].partialVersion == (attempt.opened ? refusal.version : nil) {
-                // Two destinations can occupy both handles before either source opens.
-                // The service confirmed refusal and closed any empty destination. Keep
-                // ownership until the solo attempt, including if cancelled in the queue.
+                      !attempt.opened, items[index].state == .transferring,
+                      items[index].sentBytes == 0, items[index].partialVersion == nil {
+                // A refused read/write pair owns no destination. Its reader has
+                // already closed, so peers can release their slots independently.
                 contexts[item.id]?.fresh = false
                 contexts[item.id]?.retryingCopy = refusal.version
                 items[index].state = .queued

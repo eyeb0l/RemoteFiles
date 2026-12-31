@@ -1935,7 +1935,7 @@ extension TransferManagerTests {
         let version = TransferSourceVersion(size: 8, modifiedAt: Date(timeIntervalSince1970: 1_790_000_000))
         let service = OverlappingUploadFixture(sizes: ["/data/empty": 0], failures: [
             // Even a misreported OPEN refusal cannot override the byte already confirmed.
-            "written": CopyOpenRefused(version: version, openedDestination: true, failure: RemoteFileError.connectionEnded),
+            "written": CopyOpenRefused(version: version, failure: RemoteFileError.connectionEnded),
             "empty": RemoteFileError.timedOut
         ])
         for name in ["written", "empty"] {

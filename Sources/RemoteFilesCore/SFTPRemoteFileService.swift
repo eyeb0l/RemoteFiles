@@ -2243,14 +2243,15 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
         let reportInterval = progressInterval, atomicReplace = replacesWithPosixRename, hardLinks = publishesWithHardLinks
         let windowFloor = transferWindowFloor, windowLimit = transferWindowLimit
         let copyDataRejected = LockedFlag()
-        let publishedResult = LockedBox<(entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool)>()
-        let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool) = { sftp, activity in
+        typealias UploadResult = (entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool)
+        let publishedResult = LockedBox<UploadResult>()
+        let transfer: @Sendable (SFTPClient, TransferActivity, CheckedFile?) async throws -> UploadResult = { sftp, activity, reader in
             let readSource: @Sendable (UInt64, Int) async throws -> Data = { offset, count in
                 guard let within else { return try await source.read(at: offset, count: count) }
                 do { return try await Self.readRange(of: within.path, root: within.canonicalRoot, offset: offset, count: count, sftp: sftp) }
                 catch { throw Self.sourceFailure(error) }
             }
-            let sendSource: @Sendable (UInt64, @escaping @Sendable (Data) async throws -> Void) async throws -> Void = { offset, sink in
+            let sendSource: @Sendable (UInt64, CheckedFile?, @escaping @Sendable (Data) async throws -> Void) async throws -> Void = { offset, reader, sink in
                 guard let within else {
                     guard let remote = source as? RemoteFileTransferSource, remote.batch?.overlappingTransfers == true else {
                         return try await source.send(from: offset, expecting: version, to: sink)
@@ -2264,9 +2265,16 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
                 // What `sink` throws is the write's own failure, and passes through as it is.
                 let failure = ConsumerFailure()
                 do {
+                    // A refused first COPY-DATA leaves the reader at our disposal.
+                    // Recheck the same handle before streaming instead of racing
+                    // other members for a newly freed handle.
+                    var checked = reader
+                    if let reader, copyDataRejected.isSet {
+                        checked = try await Self.checkOpenFile(reader.file, path: within.path, root: within.canonicalRoot, sftp: sftp)
+                    }
                     _ = try await Self.streamOpen(within.path, root: within.canonicalRoot, offset: offset, version: version,
                                                   windowFloor: windowFloor, windowLimit: windowLimit, sftp: sftp, activity: activity,
-                                                  reportOpenRefusal: sharingHandles && !copyDataRejected.isSet) { chunk in
+                                                  reader: checked) { chunk in
                         do { try await sink(chunk) } catch { failure.record(error); throw error }
                     }
                 } catch { throw failure.error ?? Self.sourceFailure(error) }
@@ -2289,14 +2297,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             if request.conflict == .fail, occupied { throw RemoteUploadError.destinationExists(request.name) }
             try Task.checkCancellation()
 
-            // An automatic retry may replace only its own empty file. In particular,
-            // a refused exclusive OPEN never gave us ownership of that name.
-            if request.retryingCopy != nil, partial != nil || partialIsLink {
-                guard request.resumeVersion != nil, !partialIsLink, let partial, partial.size == 0,
-                      Self.entry(name: "", path: partialPath, attributes: partial).kind == .file else {
-                    throw RemoteFileError.operationFailed("The partial copy changed before the file could be copied. Retry to start again.")
-                }
-            }
+            // Neither an initial copy nor a refused pair owns an existing name.
+            if sharingHandles || request.retryingCopy != nil, partial != nil || partialIsLink { throw RemoteUploadError.refused }
             var start: UInt64 = 0
             var opened: SFTPFile?
             if let resume = request.resumeVersion, resume == version, version.allowsResume, let partial,
@@ -2325,29 +2327,25 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
                 try Task.checkCancellation()
                 do { file = try await sftp.openFile(filePath: partialPath, flags: [.write, .create, .forceCreate]) }
                 catch let status as SFTPMessage.Status where status.errorCode == .failure {
-                    guard sharingHandles, partial == nil, !partialIsLink else { throw RemoteUploadError.refused }
-                    throw CopyOpenRefused(version: version, openedDestination: false, failure: RemoteUploadError.refused)
+                    guard sharingHandles else { throw RemoteUploadError.refused }
+                    await CopyHandleAdmission.observer?(request.name, .destinationRefused)
+                    throw CopyOpenRefused(version: version, failure: RemoteUploadError.refused)
                 }
             }
             do {
                 await started(version, start)
                 try Task.checkCancellation()
-                if sharingHandles, let observe = CopyHandleAdmission.observer {
-                    await observe(request.name, .destinationOpened)
-                    try Task.checkCancellation()
-                }
                 await progress(.init(receivedBytes: start, totalBytes: version.size))
                 var serverCopy = false
                 if let within, usesServerCopyData, start < version.size, sftp.supportsExtension("copy-data", version: "1") {
                     serverCopy = try await Self.copyOnServer(within, to: file, from: start, version: version, sftp: sftp,
-                                                             activity: activity, interval: reportInterval, reportOpenRefusal: sharingHandles,
-                                                             progress: progress)
+                                                             activity: activity, interval: reportInterval, reader: reader, progress: progress)
                     if !serverCopy { copyDataRejected.set() }
                 }
                 if !serverCopy, start < version.size {
                     let writer = PipelinedWriter(file: file, offset: start, total: version.size, activity: activity,
                                                  reportInterval: reportInterval, progress: progress)
-                    do { try await sendSource(start) { try await writer.write($0) } }
+                    do { try await sendSource(start, reader) { try await writer.write($0) } }
                     catch RemoteFileError.tooLarge { throw RemoteUploadError.sourceChanged } // The source grew.
                     try await writer.finish()
                     guard writer.offset == version.size else { throw RemoteUploadError.sourceChanged }
@@ -2373,20 +2371,40 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
                 publishedResult.set(outcome)
                 await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
                 return outcome
-            } catch let refusal as RefusedCopyRead {
-                // Only a definite refusal of the first source OPEN qualifies. There
-                // has been no WRITE or COPY-DATA, and CLOSE must also be confirmed.
-                await CopyHandleAdmission.observer?(request.name, .sourceRefused)
-                try await file.close()
-                try Task.checkCancellation()
-                throw CopyOpenRefused(version: version, openedDestination: true, failure: refusal.failure)
             } catch {
                 try? await file.close()
                 if let status = error as? SFTPMessage.Status, status.errorCode == .failure { throw RemoteUploadError.refused }
                 throw error
             }
         }
-        let result: (entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool)
+        let operation: @Sendable (SFTPClient, TransferActivity) async throws -> UploadResult = { sftp, activity in
+            guard let within, version.size > 0, sharingHandles || request.retryingCopy != nil else {
+                return try await transfer(sftp, activity, nil)
+            }
+            // Two readers can fill the handle table before either writer is admitted.
+            // Open them before destination preflight. Both can then leave without
+            // creating a partial, even on a server that refuses REMOVE.
+            let reader: CheckedFile
+            do {
+                reader = try await Self.openCanonicalFile(within.path, root: within.canonicalRoot, sftp: sftp,
+                                                          retryOnRefusal: sharingHandles ? version : nil)
+            } catch { throw Self.sourceFailure(error) }
+            do {
+                guard Self.transferVersion(reader.attributes) == version else { throw RemoteUploadError.sourceChanged }
+                if sharingHandles { await CopyHandleAdmission.observer?(request.name, .sourceOpened) }
+                try Task.checkCancellation()
+                return try await transfer(sftp, activity, reader)
+            } catch let refusal as CopyOpenRefused {
+                // Give the peer its slot back before asking for a single solo turn.
+                try await reader.file.close()
+                try Task.checkCancellation()
+                throw refusal
+            } catch {
+                try? await reader.file.close()
+                throw error
+            }
+        }
+        let result: UploadResult
         do {
             if let batch {
                 result = try await performOnBatchChannel(session: session, batch: batch, copySource: within != nil,
@@ -2426,13 +2444,13 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
     /// (for example OpenSSH `sftp-server -P copy-data`, which still advertises `copy-data` in VERSION).
     private nonisolated static func copyOnServer(_ source: RemoteFileTransferSource, to destination: SFTPFile,
                                                  from start: UInt64, version: TransferSourceVersion, sftp: SFTPClient,
-                                                 activity: TransferActivity, interval: Duration, reportOpenRefusal: Bool,
+                                                 activity: TransferActivity, interval: Duration, reader: CheckedFile?,
                                                  progress: @escaping DownloadProgressHandler) async throws -> Bool {
         let file: SFTPFile, attributes: SFTPFileAttributes
-        do {
-            (file, attributes) = try await openCanonicalFile(source.path, root: source.canonicalRoot, sftp: sftp,
-                                                             reportOpenRefusal: reportOpenRefusal)
-        } catch { throw sourceFailure(error) }
+        if let reader { (file, attributes) = reader } else {
+            do { (file, attributes) = try await openCanonicalFile(source.path, root: source.canonicalRoot, sftp: sftp) }
+            catch { throw sourceFailure(error) }
+        }
         do {
             guard transferVersion(attributes) == version else { throw RemoteUploadError.sourceChanged }
             var offset = start
@@ -2445,7 +2463,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
                 } catch let status as SFTPMessage.Status where offset == start && (
                     status.errorCode == .unsupportedOperation || status.errorCode == .permissionDenied || status.errorCode == .badMessage
                 ) {
-                    try? await file.close()
+                    if reader == nil { try? await file.close() }
                     return false
                 } catch let status as SFTPMessage.Status where status.errorCode == .eof {
                     // OpenSSH answers OK on a short read / EOF rather than SSH_FX_EOF, so the final
@@ -2819,13 +2837,12 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
         try Task.checkCancellation()
     }
 
-    private struct RefusedCopyRead: Error { let failure: Error }
+    private typealias CheckedFile = (file: SFTPFile, attributes: SFTPFileAttributes)
 
     /// Opens a regular file whose root and path must both still be exactly canonical, checked again once
     /// it is open, as a saved-index download does.
     private nonisolated static func openCanonicalFile(_ path: String, root: String, sftp: SFTPClient,
-                                                      reportOpenRefusal: Bool = false) async throws
-        -> (file: SFTPFile, attributes: SFTPFileAttributes) {
+                                                      retryOnRefusal: TransferSourceVersion? = nil) async throws -> CheckedFile {
         let rootPath = sftp.sendRealPath(atPath: try validated(root))
         let targetPath = sftp.sendRealPath(atPath: try validated(path))
         let currentRoot = try await rootPath.get()
@@ -2834,9 +2851,14 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
               RemoteResourcePath.contains(canonical, in: currentRoot) else { throw RemoteDocumentLinkError.outsideConnection }
         let file: SFTPFile
         do { file = try await sftp.openFile(filePath: canonical, flags: .read) }
-        catch let status as SFTPMessage.Status where reportOpenRefusal && status.errorCode == .failure {
-            throw RefusedCopyRead(failure: sourceFailure(status))
+        catch let status as SFTPMessage.Status where status.errorCode == .failure {
+            guard let retryOnRefusal else { throw status }
+            throw CopyOpenRefused(version: retryOnRefusal, failure: sourceFailure(status))
         }
+        return try await checkOpenFile(file, path: canonical, root: root, sftp: sftp)
+    }
+
+    private nonisolated static func checkOpenFile(_ file: SFTPFile, path canonical: String, root: String, sftp: SFTPClient) async throws -> CheckedFile {
         do {
             let rootCheck = sftp.sendRealPath(atPath: root)
             let targetCheck = sftp.sendRealPath(atPath: canonical)
@@ -2976,9 +2998,11 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
     /// Opens the file on `sftp` and hands `consume` its bytes from `offset`. Returns how many it handed on.
     private nonisolated static func streamOpen(_ path: String, root: String, offset: UInt64, version: TransferSourceVersion,
                                                windowFloor: Int, windowLimit: Int, sftp: SFTPClient, activity: TransferActivity,
-                                               reportOpenRefusal: Bool = false,
+                                               reader: CheckedFile? = nil,
                                                consume: @escaping @Sendable (Data) async throws -> Void) async throws -> Int {
-        let (file, attributes) = try await openCanonicalFile(path, root: root, sftp: sftp, reportOpenRefusal: reportOpenRefusal)
+        let file: SFTPFile, attributes: SFTPFileAttributes
+        if let reader { (file, attributes) = reader }
+        else { (file, attributes) = try await openCanonicalFile(path, root: root, sftp: sftp) }
         do {
             guard transferVersion(attributes) == version else { throw RemoteUploadError.sourceChanged }
             let end: Int
@@ -3324,11 +3348,9 @@ struct TransferNeedsOwnSlot: Error {
     let size: UInt64
 }
 
-/// Only a fresh same-server copy before any payload request. The destination
-/// was refused or its exclusive OPEN and empty CLOSE were both confirmed.
+/// Only a fresh same-server copy before any destination has been opened.
 struct CopyOpenRefused: Error {
     let version: TransferSourceVersion
-    let openedDestination: Bool
     let failure: Error
 }
 
@@ -3619,7 +3641,7 @@ enum TransferChannelAdmission {
 
 /// Test barriers after the server replies and before releasing either handle.
 enum CopyHandleAdmission {
-    case destinationOpened, sourceRefused
+    case sourceOpened, destinationRefused
     @TaskLocal static var observer: (@Sendable (_ name: String, _ event: CopyHandleAdmission) async -> Void)?
 }
 
