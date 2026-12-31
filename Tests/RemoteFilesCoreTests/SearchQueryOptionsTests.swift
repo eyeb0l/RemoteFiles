@@ -14,8 +14,8 @@ final class SearchQueryOptionsTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(ASCIIRejection("a kelvin", sensitive: false)).excludes("a Kelvin"))
     }
 
-    /// Saved searches skip a document unless the system's search could match something in it. If a later
-    /// system accepts more characters for ASCII text, this fails rather than results going missing.
+    /// Saved searches skip a document unless the system's search could match something in it.
+    /// Compares the answers it gets about single characters with searches of text holding all of them.
     func testRejectionKnowsEveryCharacterTheSystemAcceptsForASCII() throws {
         // Han, Hangul and private-use characters have no ASCII equivalents and would take most of the time.
         let skipped: [ClosedRange<UInt32>] = [0x4E00...0x9FFF, 0xAC00...0xD7A3, 0xE000...0xF8FF, 0x20000...0x3FFFF, 0xE1000...0x10FFFF]
@@ -55,8 +55,25 @@ final class SearchQueryOptionsTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(accepted.map(\.value).sorted(),
-                       [0xDF, 0x17F, 0x37E, 0x1E9E, 0x1FEF, 0x212A, 0xFB00, 0xFB01, 0xFB02, 0xFB03, 0xFB04, 0xFB05, 0xFB06])
+        // These have always matched. A later system may accept others.
+        XCTAssertTrue(accepted.isSuperset(of: "ßſ\u{37E}ẞ\u{1FEF}\u{212A}ﬀﬁﬂﬃﬄﬅﬆ".unicodeScalars))
+        // Asking about more than it accepts would only cost time, so a few are enough.
+        for scalar in "éčžșя保한’—\u{301}\u{AD}\u{200D}\u{0}\u{7F}👩".unicodeScalars where !accepted.contains(scalar) {
+            XCTAssertFalse(ASCIIEquivalents.caseInsensitive.contains(scalar.value), "U+\(String(scalar.value, radix: 16))")
+        }
+    }
+
+    /// A system whose search also ignores accents and width stands in for a later one with other rules.
+    func testRejectionFollowsASystemThatAcceptsOtherCharacters() throws {
+        for base in [String.CompareOptions.caseInsensitive, []] {
+            let later = ASCIIEquivalents(base.union([.diacriticInsensitive, .widthInsensitive]))
+            for (text, query) in [("un café noir", "cafe"), ("cafe\u{301}s", "cafes"), ("ｚｅｂｒａ", "zebra"), ("a zébra", "zebra")] {
+                XCTAssertNotNil(text.range(of: query, options: later.options), text)
+                XCTAssertFalse(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty, equivalents: later)).excludes(text), text)
+                XCTAssertTrue(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty)).excludes(text), text)
+            }
+            XCTAssertTrue(try XCTUnwrap(ASCIIRejection("zebra", sensitive: base.isEmpty, equivalents: later)).excludes("un café noir"))
+        }
     }
 
     func testRejectionPassesOverAccentedTextHoweverMuchThereIs() throws {

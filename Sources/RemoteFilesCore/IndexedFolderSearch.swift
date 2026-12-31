@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public extension RemoteFolderSearch {
     static let indexLimits = Limits(timeLimit: .seconds(180))
@@ -113,20 +114,20 @@ public extension RemoteFolderSearch {
 /// ask the original matcher about each word holding one, including the delimiters.
 /// Positive candidates always go through the full search with its real options.
 struct ASCIIRejection {
-    let query: String, bytes: [UInt8], sensitive: Bool
-    init?(_ query: String, sensitive: Bool) {
+    let query: String, bytes: [UInt8], sensitive: Bool, equivalents: ASCIIEquivalents
+    init?(_ query: String, sensitive: Bool, equivalents: ASCIIEquivalents? = nil) {
         let tokens = query.utf8.split { $0 == 32 || (9...13).contains($0) }
         guard let token = tokens.lazy.filter({ $0.count <= 64 && $0.allSatisfy { (33...126).contains($0) } })
             .max(by: { $0.count < $1.count }) else { return nil }
         self.query = String(decoding: token, as: UTF8.self)
         self.sensitive = sensitive
+        self.equivalents = equivalents ?? (sensitive ? .caseSensitive : .caseInsensitive)
         bytes = sensitive ? Array(token) : token.map { $0 | 32 }
     }
     func excludes(_ text: String) -> Bool {
         var text = text
         return text.withUTF8 { buffer in
             let mask: UInt8 = sensitive ? 0 : 32
-            let options: String.CompareOptions = sensitive ? [] : .caseInsensitive
             var start = 0, uncertain = false, checked = 0
             for i in 0...buffer.count {
                 let b = i == buffer.count ? 32 : buffer[i]
@@ -136,12 +137,13 @@ struct ASCIIRejection {
                         checked += 1
                         guard checked <= 128, i - start <= 1024 else { return false }
                         let word = String(decoding: buffer[max(0, start - 1)..<min(buffer.count, i + 1)], as: UTF8.self)
-                        if word.range(of: query, options: options) != nil { return false }
+                        if word.range(of: query, options: equivalents.options) != nil { return false }
                         uncertain = false
                     }
                     start = i + 1
-                } else if b >= 128 {
-                    if !uncertain { uncertain = Self.standsForASCII(buffer, i) }
+                } else if !(33...126).contains(b) {
+                    // The other bytes of a character follow its first.
+                    if !uncertain, b & 0xC0 != 0x80 { uncertain = equivalents.contains(Self.scalar(in: buffer, at: i)) }
                 } else if b | mask == bytes[0], buffer.count - i >= bytes.count {
                     var j = 1
                     while j < bytes.count, buffer[i + j] | mask == bytes[j] { j += 1 }
@@ -151,19 +153,56 @@ struct ASCIIRejection {
             return true
         }
     }
-    /// Whether the character starting at this byte is one that Foundation's search accepts for ASCII text.
-    /// Found by trying every scalar on macOS and iOS 27; no others match, and none is passed over inside a word.
-    /// `SearchQueryOptionsTests` compares this list with the system's search.
-    private static func standsForASCII(_ text: UnsafeBufferPointer<UInt8>, _ i: Int) -> Bool {
-        func byte(_ offset: Int) -> UInt8 { i + offset < text.count ? text[i + offset] : 0 }
-        switch text[i] {
-        case 0xC3: return byte(1) == 0x9F // ß for ss
-        case 0xC5: return byte(1) == 0xBF // ſ for s
-        case 0xCD: return byte(1) == 0xBE // Greek question mark for ;
-        case 0xE1: return (byte(1), byte(2)) == (0xBA, 0x9E) || (byte(1), byte(2)) == (0xBF, 0xAF) // ẞ for ss, Greek varia for `
-        case 0xE2: return (byte(1), byte(2)) == (0x84, 0xAA) // Kelvin sign for k
-        case 0xEF: return byte(1) == 0xAC && (0x80...0x86).contains(byte(2)) // ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ
-        default: return false
-        }
+    /// A string's UTF-8 is always valid, so its first byte gives a character's length.
+    private static func scalar(in text: UnsafeBufferPointer<UInt8>, at i: Int) -> UInt32 {
+        func next(_ offset: Int) -> UInt32 { UInt32(text[i + offset] & 0x3F) }
+        let b = UInt32(text[i])
+        if b < 0x80 { return b }
+        if b < 0xE0 { return (b & 0x1F) << 6 | next(1) }
+        if b < 0xF0 { return (b & 0x0F) << 12 | next(1) << 6 | next(2) }
+        return (b & 0x07) << 18 | next(1) << 12 | next(2) << 6 | next(3)
+    }
+}
+
+/// The characters that the system's search accepts for ASCII text, such as "ß" for "ss", or passes over inside a word.
+/// They belong to the system and can change with it, so ask its search about each character the first time one is seen,
+/// and keep the answer until the app quits.
+final class ASCIIEquivalents: Sendable {
+    static let caseSensitive = ASCIIEquivalents([]), caseInsensitive = ASCIIEquivalents(.caseInsensitive)
+
+    let options: String.CompareOptions
+    private let ascii: [String]
+    /// Two bits for each scalar: whether it has been asked about, then the answer. Searches running at the same time
+    /// share these. At worst both ask, and get the same answer.
+    private nonisolated(unsafe) let answers: UnsafeMutablePointer<Atomic<UInt64>>
+    private static let words = 0x110000 / 32
+
+    init(_ options: String.CompareOptions) {
+        self.options = options
+        // Capitals add nothing when case is ignored.
+        ascii = (UInt8(33)...126).filter { !options.contains(.caseInsensitive) || !(65...90).contains($0) }
+            .map { String(Unicode.Scalar($0)) }
+        answers = .allocate(capacity: Self.words)
+        for i in 0..<Self.words { (answers + i).initialize(to: Atomic(0)) }
+    }
+    deinit { answers.deinitialize(count: Self.words); answers.deallocate() }
+
+    func contains(_ value: UInt32) -> Bool {
+        let word = Int(value / 32), shift = UInt64(value % 32) * 2
+        let known = answers[word].load(ordering: .relaxed) >> shift & 3
+        if known != 0 { return known == 3 }
+        guard let scalar = Unicode.Scalar(value) else { return true }
+        let answer = ask(about: scalar)
+        answers[word].bitwiseOr((answer ? 3 : 1) << shift, ordering: .relaxed)
+        return answer
+    }
+    private func ask(about scalar: Unicode.Scalar) -> Bool {
+        let text = String(Character(scalar)), properties = scalar.properties
+        func accepts(_ text: String, _ query: String) -> Bool { text.range(of: query, options: options) != nil }
+        // Passed over, one ASCII character, then ASCII text that its own mappings spell, such as "ffi".
+        if accepts("a\(text)b", "ab") || ascii.contains(where: { accepts(text, $0) }) { return true }
+        return [properties.lowercaseMapping, properties.uppercaseMapping, properties.titlecaseMapping,
+                text.decomposedStringWithCompatibilityMapping, text.folding(options: .caseInsensitive, locale: nil)]
+            .contains { $0.utf8.count > 1 && $0.utf8.allSatisfy { (33...126).contains($0) } && accepts(text, $0) }
     }
 }
