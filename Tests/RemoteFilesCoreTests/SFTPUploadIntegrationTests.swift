@@ -274,6 +274,62 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(after.bytesSent, before.bytesSent)
     }
 
+    @MainActor func testRecoveredReplaceRestoresItsOriginalIndependentlyOfAnUnverifiedPartial() async throws {
+        enum Action { case missingSource, removeLink, occupied }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Interrupted Replace")
+        let root = try uploadFolder(in: fixture), original = Data("original".utf8), replacement = Data("new owner".utf8)
+        for action in [Action.missingSource, .removeLink, .occupied] {
+            await service.setPublishesWithHardLinks(action == .missingSource)
+            let directory = temporaryURL(), folder = try uploadFolder(in: fixture), name = "report.bin"
+            let first = try TransferManager(directory: directory)
+            let seed = OverlappingUploadFixture(failures: [name: RemoteFileError.connectionEnded])
+            await seed.releaseAll()
+            let entry = RemoteEntry(name: name, path: root + "/" + name, kind: .file, size: 8)
+            let id = try first.enqueueCopy(of: entry, from: profile, to: profile, directory: folder,
+                                           conflict: .replace, service: seed)
+            try await waitUntil { first.activeID == nil }
+            XCTAssertNotNil(first.items[0].partialVersion)
+            let partial = UploadRequest.partialName(for: id)
+            let backup = URL(fileURLWithPath: SFTPRemoteFileService.backupPaths(for: partial, in: folder)[0])
+            let part = URL(fileURLWithPath: folder + "/" + partial), final = URL(fileURLWithPath: folder + "/" + name)
+            let target = URL(fileURLWithPath: folder + "/target")
+            try original.write(to: backup)
+            if action == .removeLink {
+                try replacement.write(to: target)
+                try FileManager.default.createSymbolicLink(at: part, withDestinationURL: target)
+            } else { try replacement.write(to: part) }
+            if action == .occupied { try replacement.write(to: final) }
+            let restored = try TransferManager(directory: directory)
+            if action != .removeLink {
+                // The copy source no longer exists. A preflight failure confers
+                // no right to remove the partial, even when the backup is ours.
+                try restored.retry(id, profiles: [profile], service: service)
+                try await waitUntil { restored.activeID == nil }
+                XCTAssertEqual(restored.items[0].state, .failed)
+                XCTAssertNil(restored.items[0].partialVersion)
+                XCTAssertEqual(try Data(contentsOf: final), action == .occupied ? replacement : original)
+                XCTAssertEqual(try Data(contentsOf: part), replacement)
+            }
+            restored.remove(id, service: service)
+            XCTAssertTrue(restored.items.isEmpty)
+            try await restored.enqueueUpload(consuming: stage(original, modified: .now), named: "after",
+                                             to: profile, directory: folder, service: service)
+            try await waitUntil { restored.items.first?.state == .completed && restored.activeID == nil }
+            XCTAssertEqual(try Data(contentsOf: part), replacement)
+            if action == .removeLink {
+                XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: part.path), target.path)
+                XCTAssertEqual(try Data(contentsOf: target), replacement)
+            }
+            if action == .occupied {
+                XCTAssertEqual(try Data(contentsOf: final), replacement)
+                XCTAssertEqual(try Data(contentsOf: backup), original)
+            } else {
+                XCTAssertEqual(try Data(contentsOf: final), original)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+            }
+        }
+    }
+
     @MainActor func testManagedRetryChecksTheSavedPrefixAndLeavesReplacementsAloneEvenOnAnotherRetry() async throws {
         enum Partial { case matching, different, shorter, link }
         let server = try await connected(name: "Saved partial"), bytes = Self.pattern(4_123)

@@ -114,6 +114,17 @@ public protocol RemoteFileUploading: Sendable {
     func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws
 }
 
+/// Restoring an interrupted Replace requires no authority over the partial file.
+enum UploadCleanup: Sendable {
+    case removePartial
+    case restoreOnly
+}
+
+protocol ManagedUploadCleaning: RemoteFileUploading {
+    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String,
+                       restoring name: String?, action: UploadCleanup) async throws
+}
+
 /// Reads a file for sending somewhere else. The root and the file must still resolve to exactly these
 /// canonical paths, as for a saved-index download.
 public protocol RemoteFileStreaming: Sendable {

@@ -2217,7 +2217,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
 // MARK: - Uploads and copies between servers
 
-extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
+extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCleaning {
     nonisolated var supportsMultipleTransferHosts: Bool { false }
     /// File bytes in one WRITE. Every server takes a request this size: the protocol asks for 34,000-byte packets.
     static let uploadChunkBytes = 32 * 1024
@@ -2721,25 +2721,66 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
         }
     }
 
-    /// Removes the partial copy, and puts back under `name` a file an unfinished Replace had moved aside,
-    /// if that name is still free.
+    /// Restoring the original does not require opening or removing the partial. Only a
+    /// positive missing-name reply lets us put it back. A newer unidentified backup
+    /// stops the search, so we cannot restore an older one in its place.
+    private nonisolated static func restoreBackup(for partialName: String, as name: String, in directory: String,
+                                                  hardLinks: Bool, sftp: SFTPClient) async throws {
+        func describe(_ path: String) async throws -> SFTPFileAttributes? {
+            do { return try await sftp.sendLinkAttributes(at: path).get() }
+            catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return nil }
+        }
+        let destination = RemotePath.appending(name, to: directory)
+        for backup in backupPaths(for: partialName, in: directory).reversed() {
+            guard let original = try await describe(backup) else { continue }
+            let kind = entry(name: "", path: backup, attributes: original).kind
+            guard kind == .file || kind == .symlink else { throw RemoteUploadError.refused }
+            guard try await describe(destination) == nil else { return }
+            try Task.checkCancellation()
+            if kind == .file, hardLinks, sftp.supportsExtension("hardlink@openssh.com", version: "1") {
+                do {
+                    try await sftp.hardLink(at: backup, to: destination)
+                    try? await sftp.remove(at: backup)
+                    return
+                } catch is SFTPMessage.Status {
+                    // Some servers advertise hard links but forbid them. Recheck
+                    // both names without following links before the rename fallback.
+                    guard let current = try await describe(backup),
+                          entry(name: "", path: backup, attributes: current).kind == kind,
+                          current.size == original.size,
+                          current.accessModificationTime?.modificationTime == original.accessModificationTime?.modificationTime
+                    else { throw RemoteUploadError.refused }
+                    guard try await describe(destination) == nil else { return }
+                    try Task.checkCancellation()
+                }
+            }
+            // As for NoReplaceMove, v3 cannot exclude another process creating
+            // the name in the interval between the final LSTAT and RENAME.
+            try await sftp.rename(at: backup, to: destination)
+            return
+        }
+    }
+
     public func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
+        try await cleanUpUpload(profile: profile, directory: directory, partialName: partialName, restoring: name, action: .removePartial)
+    }
+
+    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String,
+                       restoring name: String?, action: UploadCleanup) async throws {
         guard UploadRequest.isPartialName(partialName), name.map(UploadRequest.isValidName) ?? true else { throw RemoteUploadError.invalidName }
-        let session = try await session(for: profile)
+        let session = try await session(for: profile), hardLinks = publishesWithHardLinks
         try await perform(session: session) { sftp in
             let requested = try Self.validated(directory)
             guard try await sftp.getRealPath(atPath: requested).utf8.elementsEqual(requested.utf8) else { throw RemoteUploadError.destinationMoved }
+            if let name {
+                try await Self.restoreBackup(for: partialName, as: name, in: requested, hardLinks: hardLinks, sftp: sftp)
+            }
+            guard case .removePartial = action else { return }
+            try Task.checkCancellation()
             let path = RemotePath.appending(partialName, to: requested)
             let current = try await PendingOccupant(of: path, sftp: sftp).partialFile()
             guard !current.isLink else { throw RemoteUploadError.refused }
             if current.file != nil { try await Self.removeIgnoringMissing(path, sftp: sftp) }
-            guard let name else { return }
-            // The latest one moved aside is what had the name last.
-            for backup in Self.backupPaths(for: partialName, in: requested).reversed()
-            where try await Self.occupant(of: backup, sftp: sftp) != nil {
-                _ = try await NoReplaceMove(sftp: sftp, usesHardLinks: false).rename(backup, to: RemotePath.appending(name, to: requested))
-                break
-            }
         }
     }
 

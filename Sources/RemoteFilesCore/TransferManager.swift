@@ -30,6 +30,9 @@ public struct ManagedTransfer: Identifiable, Codable, Equatable, Sendable {
     /// The source's size and modification time when the server's partial copy was written. Nil means
     /// no partial copy is kept there and Retry starts at byte zero.
     public var partialVersion: TransferSourceVersion?
+    /// A failed preflight can invalidate the saved bytes without resolving an interrupted Replace.
+    var pendingRestoration: Bool?
+    var mayHaveBackup: Bool { pendingRestoration == true || (partialVersion != nil && conflict == .replace) }
     /// Failed because the name is taken: the bytes are already on the server, waiting for a decision.
     public var nameTaken: Bool
 
@@ -184,8 +187,8 @@ public final class TransferManager {
     var progressSaveInterval = Duration.seconds(2)
     private var lastProgressSave = ContinuousClock.now
     private var cleanupEpoch: UInt64 = 0
-    /// Partial copies to remove from servers once the worker's slot is free. See `discardRemotePartial`.
-    private var cleanups: [(item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64)] = []
+    /// Partial copies to remove from servers once the worker's slot is free. See `discardSavedPartial`.
+    private var cleanups: [(item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64, action: UploadCleanup)] = []
     private struct ActiveCleanup {
         let item: ManagedTransfer
         let service: any RemoteFileUploading
@@ -222,6 +225,7 @@ public final class TransferManager {
         for index in items.indices where items[index].source == .local && items[index].state != .completed
             && !FileManager.default.fileExists(atPath: stagedURL(items[index]).path) {
             items[index].state = .failed; items[index].message = RemoteUploadError.sourceUnavailable.localizedDescription
+            if items[index].mayHaveBackup { items[index].pendingRestoration = true }
             items[index].partialVersion = nil
         }
         updateStatus()
@@ -358,7 +362,7 @@ public final class TransferManager {
         } else {
             // A retry waiting in the queue gives up the bytes it kept on the server, as a cancelled transfer does.
             let context = contexts.removeValue(forKey: id)
-            if items[index].partialVersion != nil, let service = context?.service { discardRemotePartial(items[index], service: service) }
+            if let service = context?.service { discardSavedPartial(items[index], service: service) }
             items[index].partialVersion = nil; items[index].sentBytes = 0
         }
         publishAndStartNext()
@@ -369,9 +373,7 @@ public final class TransferManager {
     public func remove(_ id: UUID, service: (any RemoteFileUploading)? = nil) {
         guard !isActive(id) else { removeActive(id, service: service); return }
         guard let index = index(id) else { return }
-        if items[index].partialVersion != nil, let service = service ?? contexts[id]?.service {
-            discardRemotePartial(items[index], service: service)
-        }
+        if let service = service ?? contexts[id]?.service { discardSavedPartial(items[index], service: service) }
         removeRecord(id)
         publishAndStartNext()
     }
@@ -403,8 +405,8 @@ public final class TransferManager {
         // A running worker may still receive OPEN. Once it has returned, a paused or
         // failed row can still own a partial while its peers or the connection drain.
         // Cancel below already removes a queued retry's partial.
-        if attempt.returned, !items[index].isPending, items[index].partialVersion != nil, let epoch = attempt.cleanupEpoch {
-            discardRemotePartial(items[index], service: service ?? group.service, epoch: epoch)
+        if attempt.returned, !items[index].isPending, let epoch = attempt.cleanupEpoch {
+            discardSavedPartial(items[index], service: service ?? group.service, epoch: epoch)
         }
         cancel(id)
     }
@@ -424,8 +426,9 @@ public final class TransferManager {
     /// beside a transfer on the same connection.
     /// Only noted here. The caller starts the worker once it has finished changing the list, so that a
     /// removal of several transfers can't start one of them part-way through.
-    private func discardRemotePartial(_ item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64? = nil) {
-        cleanups.append((item, service, epoch ?? cleanupEpoch))
+    private func discardSavedPartial(_ item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64? = nil) {
+        guard item.partialVersion != nil || item.mayHaveBackup else { return }
+        cleanups.append((item, service, epoch ?? cleanupEpoch, item.partialVersion == nil ? .restoreOnly : .removePartial))
     }
     /// Returns the transports the removals went through.
     private func runCleanups() async -> [any RemoteFileUploading] {
@@ -438,9 +441,15 @@ public final class TransferManager {
             let epoch = next.epoch
             let cleanup = Task<Void, Never> {
                 guard !Task.isCancelled, self.isForeground, self.cleanupEpoch == epoch else { return }
-                try? await next.service.removePartialUpload(profile: next.item.destination, directory: next.item.directory,
-                                                            partialName: UploadRequest.partialName(for: next.item.id),
-                                                            restoring: next.item.conflict == .replace ? next.item.filename : nil)
+                let item = next.item, partial = UploadRequest.partialName(for: item.id)
+                let restore = item.conflict == .replace || item.mayHaveBackup ? item.filename : nil
+                if let managed = next.service as? any ManagedUploadCleaning {
+                    try? await managed.cleanUpUpload(profile: item.destination, directory: item.directory,
+                                                     partialName: partial, restoring: restore, action: next.action)
+                } else if case .removePartial = next.action {
+                    try? await next.service.removePartialUpload(profile: item.destination, directory: item.directory,
+                                                               partialName: partial, restoring: restore)
+                }
             }
             activeCleanup = ActiveCleanup(item: next.item, service: next.service, task: cleanup)
             await cleanup.value
@@ -806,6 +815,7 @@ public final class TransferManager {
                 items[index].state = .completed; items[index].message = nil
                 items[index].sentBytes = entry.size ?? items[index].sentBytes
                 items[index].partialVersion = nil; items[index].nameTaken = false
+                items[index].pendingRestoration = nil
                 // Keep the requested spelling if the server returns a canonically equivalent name.
                 if entry.name != item.filename, UploadRequest.isValidName(entry.name) {
                     items[index].filename = entry.name
@@ -873,13 +883,14 @@ public final class TransferManager {
         }
         // A cancelled OPEN may be acknowledged after the row was stopped. It still owns that
         // partial even though its start callback must not revive the row or publish new progress.
-        if let index = index(item.id), attempt.opened || items[index].partialVersion != nil,
+        if let index = index(item.id), attempt.opened || items[index].partialVersion != nil || items[index].mayHaveBackup,
            attempt.removeWhenFinished || items[index].state == .cancelled ||
            (items[index].state != .paused && !Self.allowsResume(after: error)) {
             // A saved version lets the transport check an earlier partial. Only a
             // confirmed start says this attempt actually owns the file it found.
-            if attempt.opened, let epoch = attempt.cleanupEpoch {
-                discardRemotePartial(items[index], service: context.service, epoch: epoch)
+            if !attempt.opened, items[index].mayHaveBackup { items[index].pendingRestoration = true }
+            if let epoch = attempt.cleanupEpoch, attempt.opened || items[index].mayHaveBackup {
+                cleanups.append((items[index], context.service, epoch, attempt.opened ? .removePartial : .restoreOnly))
             }
             items[index].partialVersion = nil; items[index].sentBytes = 0
         }

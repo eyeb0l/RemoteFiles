@@ -15,7 +15,7 @@ public protocol HostSessionClosing: Sendable {
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
     ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, OverlappedRemoteFileDownloading, HostKeyAttesting,
-    SnapshotBatchDownloading, OverlappedRemoteFileUploading, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
+    SnapshotBatchDownloading, OverlappedRemoteFileUploading, ManagedUploadCleaning, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
     @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
     private let lock = NSLock()
@@ -222,6 +222,11 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
     public func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
         try await host(profile).removePartialUpload(profile: profile, directory: directory, partialName: partialName, restoring: name)
+    }
+    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String,
+                       restoring name: String?, action: UploadCleanup) async throws {
+        try await host(profile).cleanUpUpload(profile: profile, directory: directory, partialName: partialName,
+                                              restoring: name, action: action)
     }
     public func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
         try await host(profile).transferVersion(profile: profile, path: path, canonicalRoot: canonicalRoot)
