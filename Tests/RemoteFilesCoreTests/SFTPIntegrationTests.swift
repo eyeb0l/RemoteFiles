@@ -1162,6 +1162,16 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(alias.path, parent.path, "Configured root symlinks are canonicalized before confinement")
     }
 
+    /// `count` files of `size` bytes in a folder of their own, each unlike the others.
+    private func smallFiles(_ count: Int, size: Int, in fixture: OpenSSHFixture) throws -> (root: String, files: [Data]) {
+        let root = URL(fileURLWithPath: fixture.files + "/side-by-side-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let files = (0..<count).map { file in Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8 &+ file &* 7) }) }
+        for (index, data) in files.enumerated() { try data.write(to: root.appendingPathComponent("\(index).bin")) }
+        return (root.path, files)
+    }
+
     #if os(macOS)
     @MainActor
     func testTwentyAdjacentManagedDownloadsShareOneConnectionAndCloseItWhenIdle() async throws {
@@ -1188,16 +1198,6 @@ final class SFTPIntegrationTests: XCTestCase {
         _ = try await service.listDirectory(profile: profile, path: tree)
         let later = await service.metrics()
         XCTAssertEqual(later.connections, 2, "A new request after the queue drains must start a fresh connection")
-    }
-
-    /// `count` files of `size` bytes in a folder of their own, each unlike the others.
-    private func smallFiles(_ count: Int, size: Int, in fixture: OpenSSHFixture) throws -> (root: String, files: [Data]) {
-        let root = URL(fileURLWithPath: fixture.files + "/side-by-side-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let files = (0..<count).map { file in Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8 &+ file &* 7) }) }
-        for (index, data) in files.enumerated() { try data.write(to: root.appendingPathComponent("\(index).bin")) }
-        return (root.path, files)
     }
     @MainActor private func enqueue(_ files: [Data], in root: String, profile: ConnectionProfile, canonical: String? = nil, to manager: DownloadManager) throws -> [UUID] {
         try files.enumerated().map { index, data in
