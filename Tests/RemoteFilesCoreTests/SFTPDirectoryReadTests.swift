@@ -7,6 +7,7 @@ import NIOPosix
 @preconcurrency import NIOSSH
 import Citadel
 import Logging
+import SQLite3
 @testable import RemoteFilesCore
 
 /// Pipelined READDIR against an in-process SSH server whose SFTP subsystem is a scripted fake.
@@ -167,6 +168,42 @@ final class SFTPDirectoryReadTests: XCTestCase {
                 XCTAssertEqual(result.readlinks, 0)
                 XCTAssertEqual(result.refusedHardLinks.first, links && sent ? destination : nil)
             }
+        }
+    }
+
+    func testFolderPUTRecordsCleanupCloseRefusalOnceEvenAfterADeniedWrite() async throws {
+        for denyWrite in [false, true] {
+            let state = OSAllocatedUnfairLock(initialState: LinkUpload(link: nil, denyWrite: denyWrite, closeStatus: 3))
+            let (service, profile, _) = try await transferWalk(FakeDirectory(entries: [], upload: state))
+            let host = service.host(profile), batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let local = temporaryURL(), date = Date(timeIntervalSince1970: 1_700_000_000)
+            try Data([1]).write(to: local)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: local.path)
+            let partial = UploadRequest.partialName(for: UUID())
+            let source = try FolderUploadSource(url: local, version: .init(size: 1, modifiedAt: date))
+            let intents = LockedList<FolderMember.State>(), refusals = LockedList<FolderMember.State>()
+            let attempt = FolderUploadAttempt(requiresExclusivePublication: false,
+                rejected: { refusals.add($0) }, checkpoint: { intents.add($0) })
+            do {
+                _ = try await host.uploadFile(profile: profile,
+                    request: .init(directory: "/fake", name: "file", conflict: .fail, partialName: partial, limit: 1),
+                    source: source, batch: batch, folderUpload: FolderUploadPublication(attempt: attempt, source: source),
+                    started: { _, _ in }, progress: { sample in
+                        XCTAssertFalse(sample.isComplete)
+                        // Cancel the sender after the last ACK, before the normal CLOSE bundle.
+                        if sample.receivedBytes == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+                    })
+                XCTFail("A failed cleanup must not publish")
+            } catch is CancellationError { XCTAssertFalse(denyWrite) }
+            catch RemoteFileError.permissionDenied { XCTAssertTrue(denyWrite) }
+            await host.endSnapshotBatch(batch)
+            XCTAssertEqual(intents.values, [.writing])
+            XCTAssertEqual(refusals.values, [.writing])
+            XCTAssertEqual(attempt.failureBeforeStop as? RemoteUploadError, .refused)
+            XCTAssertEqual(attempt.outcome, .temporary)
+            let result = state.withLock { $0 }
+            XCTAssertEqual(result.closes, 1)
+            XCTAssertEqual(result.files, ["/fake/" + partial: denyWrite ? Data() : Data([1])])
         }
     }
 
@@ -645,6 +682,861 @@ final class SFTPDirectoryReadTests: XCTestCase {
         return (service, profile, server.recorder)
     }
 
+    func testInvalidDownloadTargetCannotLeaveAnUnclaimedRootLookup() async throws {
+        let path = "/fake/file"
+        let (service, profile, recorder) = try await transferWalk(FakeDirectory(entries: [], emptyFile: path))
+        let host = service.host(profile), batch = SnapshotTransferBatch()
+        let destination = temporaryURL()
+        do {
+            _ = try await host.downloadOverlappedFile(profile: profile, path: "/unused/\0", root: "/unused",
+                canonical: true, destination: destination, limit: 1, batch: batch, started: { _, _ in }, progress: { _ in })
+            XCTFail("The invalid target must fail locally")
+        } catch RemoteFileError.invalidPath {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        _ = try await host.downloadOverlappedFile(profile: profile, path: path, root: "/fake",
+            canonical: true, destination: destination, limit: 1, batch: batch, started: { _, _ in }, progress: { _ in })
+        await host.endSnapshotBatch(batch)
+        XCTAssertEqual(try Data(contentsOf: destination), Data())
+        XCTAssertEqual(recorder.requests, ["realpath /fake", "realpath " + path, "open",
+                                           "realpath /fake", "realpath " + path, "fstat", "read", "close"])
+    }
+
+    func testFolderGETExpiryVetoesWideRefillsBeforeSuccessfulLookupDrains() async throws {
+        for cancel in [false, true] {
+            let peerGate = ListingGate(), lookupGate = ListingGate()
+            let held = LockedTestFlag(), returned = LockedTestFlag()
+            let script = FakeDirectory(entries: [], emptyFile: "/fake/peer", heldRealPath: ("/fake/slow", lookupGate))
+            let (service, profile, recorder) = try await transferWalk(script)
+            let host = service.host(profile)
+            let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let live = temporaryURL(), blocked = temporaryURL()
+            // An unrelated user keeps the channel alive past the slow file's
+            // deadline. Its progress must neither renew that deadline nor
+            // close the channel underneath the slow file.
+            let peer = Task {
+                try await host.downloadFolderMember(profile: profile, path: "/fake/peer", canonicalRoot: "/fake",
+                    destination: live, limit: 0, expectedSize: 0, expectedDate: nil, resumeVersion: nil,
+                    batch: batch, progress: { progress in
+                        if !progress.isComplete {
+                            _ = held.setOnce()
+                            await peerGate.wait()
+                        }
+                    })
+            }
+            addTeardownBlock { peer.cancel(); await peerGate.open(); await lookupGate.open() }
+            try await waitUntil("a peer to hold the live channel") { held.isSet }
+            await host.setTransferTimings(idle: cancel ? .seconds(30) : .milliseconds(500), closeGrace: .seconds(8))
+            let slow = Task {
+                defer { _ = returned.setOnce() }
+                return try await host.downloadFolderMember(profile: profile, path: "/fake/slow", canonicalRoot: "/fake",
+                    destination: blocked, limit: 0, expectedSize: 0, expectedDate: nil, resumeVersion: nil,
+                    batch: batch, progress: { _ in XCTFail("The delayed file should never reach OPEN") })
+            }
+            addTeardownBlock { slow.cancel(); await lookupGate.open() }
+            try await waitUntil("the outstanding lookup") { recorder.requests.contains("held realpath") }
+            if cancel {
+                slow.cancel()
+            } else {
+                try await waitUntil("a timeout veto before the successful reply", within: .seconds(4)) {
+                    batch.downloadCheckFailed.isSet || returned.isSet
+                }
+            }
+            XCTAssertEqual(batch.peakFiles, 2)
+            XCTAssertFalse(returned.isSet)
+            XCTAssertEqual(batch.downloadCheckFailed.isSet, !cancel)
+            await lookupGate.open()
+            do { _ = try await slow.value; XCTFail("The delayed GET should stop") }
+            catch RemoteFileError.timedOut where !cancel {}
+            catch is CancellationError where cancel {}
+            XCTAssertTrue(recorder.requests.contains("answered realpath"))
+            XCTAssertEqual(batch.downloadCheckFailed.isSet, !cancel)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: blocked.path))
+            await peerGate.open()
+            _ = try await peer.value
+            await host.endSnapshotBatch(batch)
+            XCTAssertEqual(try Data(contentsOf: live), Data())
+            XCTAssertEqual(recorder.requests.filter { $0 == "open" }.count, 1)
+        }
+    }
+
+    func testFolderGETRetainsItsSlotWhileARejectedLookupStillHasAnUnansweredSibling() async throws {
+        for phase in FakeDirectory.RejectedLookup.allCases {
+            for cancel in [false, true] {
+                let reply = ListingGate(), path = "/fake/file"
+                let directory = FakeDirectory(entries: [], emptyFile: path, rejectedLookup: (phase, reply))
+                let (service, profile, recorder) = try await transferWalk(directory)
+                let host = service.host(profile)
+                await host.setTransferTimings(idle: .seconds(30), closeGrace: .milliseconds(500))
+                let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+                let blocked = temporaryURL(), peer = temporaryURL(), returned = LockedTestFlag()
+                let progress = LockedList<DownloadProgress>()
+                let listed: UInt64 = phase == .changedSize ? 1 : 0
+                let first = Task {
+                    defer { _ = returned.setOnce() }
+                    return try await host.downloadFolderMember(profile: profile, path: path, canonicalRoot: "/fake",
+                        destination: blocked, limit: Int(listed), expectedSize: listed, expectedDate: nil, resumeVersion: nil,
+                        batch: batch, progress: { progress.add($0) })
+                }
+                addTeardownBlock { first.cancel(); await reply.open() }
+                try await waitUntil("the unanswered sibling") {
+                    (recorder.requests.contains("held") && batch.downloadCheckFailed.isSet) || returned.isSet
+                }
+                XCTAssertTrue(recorder.requests.contains("held"))
+                XCTAssertTrue(batch.downloadCheckFailed.isSet)
+
+                // A complete GET on the very same channel is a barrier after the denial.
+                // The rejected operation keeps its slot even if CLOSE is already on the wire.
+                _ = try await host.downloadFolderMember(profile: profile, path: path, canonicalRoot: "/fake",
+                    destination: peer, limit: 0, expectedSize: 0, expectedDate: nil, resumeVersion: nil,
+                    batch: batch, progress: { _ in })
+                XCTAssertEqual(try Data(contentsOf: peer), Data())
+                XCTAssertEqual(batch.peakFiles, 2)
+                XCTAssertFalse(returned.isSet)
+                XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, phase.closeSent ? 2 : 1)
+                if cancel { first.cancel() } else { await reply.open() }
+                try await waitUntil("late reply or channel retirement", within: .seconds(4)) { returned.isSet }
+                do { _ = try await first.value; XCTFail("The rejected lookup must fail") }
+                catch is CancellationError where cancel {}
+                catch RemoteResourceError.changed where !cancel && phase == .changedSize {}
+                catch RemoteFileError.permissionDenied where !cancel && phase != .changedSize {}
+                await reply.open()
+                await host.endSnapshotBatch(batch)
+                if !cancel {
+                    XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, phase == .beforeOpen ? 1 : 2)
+                }
+                // Only a rejection after EOF can have reached the initial progress callback
+                // and the private staging file. Neither a byte nor completion was reported.
+                XCTAssertEqual(progress.values, phase == .finalClose ? [.init(totalBytes: 0)] : [])
+                XCTAssertEqual(FileManager.default.fileExists(atPath: blocked.path), phase == .finalClose)
+                let metrics = await host.metrics()
+                XCTAssertEqual(metrics.fileOperations, 1)
+                XCTAssertEqual(metrics.sftpChannels, 1)
+            }
+        }
+    }
+
+    @MainActor
+    func testFolderGETStopsWideRefillsBeforeRejectedMetadataDrains() async throws {
+        for phase in FakeDirectory.RejectedLookup.allCases {
+            let reply = ListingGate()
+            let script = FakeDirectory(entries: [], emptyFile: "/fake/blocked", rejectedLookup: (phase, reply))
+            let (service, profile, recorder) = try await transferWalk(script)
+            let keys = await service.trustedHostKeys(for: profile)
+            let job = FolderTransfer(profile: profile, name: "fake", remotePath: "/fake", direction: .download,
+                                     trusted: try XCTUnwrap(keys))
+            let peers = ReadPeers(blockedSize: phase == .finalClose ? 0 : 1)
+            let transport = CheckedFolderService(live: FolderSFTPService(job, service), peers: peers)
+            let root = temporaryURL()
+            let queue = try FolderTransferManager(directory: root)
+            queue.availableBytes = { _ in Int64.max }
+            queue.setForeground(true, sceneID: UUID())
+            try queue.start(job, source: nil, service: transport)
+            addTeardownBlock { @MainActor in
+                queue.cancel(job.id)
+                await peers.begin.open()
+                await peers.first.open()
+                await peers.middle.open()
+                await peers.last.open()
+                await reply.open()
+                try await waitUntil { queue.activeID == nil }
+            }
+            try await waitUntil("one hundred files admitted") { peers.started.value == 99 || queue.activeID == nil }
+            await peers.begin.open()
+            try await waitUntil("the denial before any peer completes") {
+                (recorder.requests.contains("held") && transport.live.downloadCheckFailed) || queue.activeID == nil
+            }
+            await peers.first.open()
+            try await waitUntil("the scheduler to see the denial") {
+                peers.backedOff.isSet || peers.started.value > 99 || queue.activeID == nil
+            }
+            XCTAssertTrue(peers.backedOff.isSet)
+            // Keep 30 peers and the failed file charged. Exactly one more fits.
+            // The last 28 files must each wait for the previous file to finish.
+            await peers.middle.open()
+            try await waitUntil("all 28 refills") { peers.completed.value == 97 || queue.activeID == nil }
+            XCTAssertEqual(peers.completedAtRefill.values, Array(69..<97))
+            await peers.last.open()
+            try await waitUntil("all successful peers") { peers.completed.value == 127 || queue.activeID == nil }
+            XCTAssertEqual(queue.activeID, job.id)
+            XCTAssertFalse(peers.returned.isSet)
+            XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, phase.closeSent ? 1 : 0)
+            await reply.open()
+            try await waitUntil("the held metadata and channel to drain") { queue.activeID == nil }
+            let result = try XCTUnwrap(queue.items.first)
+            XCTAssertEqual(result.failed, 1)
+            XCTAssertEqual(result.completedFiles, 127)
+            XCTAssertEqual(result.bytes, 127)
+            XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, phase == .beforeOpen ? 0 : 1)
+            let ledger = try FolderLedger(directory: FolderLocal(root: root, job: job).ledger, create: false)
+            defer { try? ledger.close() }
+            let blocked = try XCTUnwrap(ledger.member(path: "blocked"))
+            XCTAssertEqual(blocked.state, .failed)
+            XCTAssertEqual(blocked.problem, phase == .changedSize ? RemoteResourceError.changed.localizedDescription
+                                                                  : RemoteFileError.permissionDenied.localizedDescription)
+        }
+    }
+
+    @MainActor
+    func testFolderGETPauseDuringGrowthCloseInvalidatesOnlyTheChangedPartial() async throws {
+        try await checkFolderGETRestart(.pause)
+    }
+
+    @MainActor
+    func testFolderGETExpiryDuringGrowthCloseInvalidatesTheChangedPartial() async throws {
+        try await checkFolderGETRestart(.expire)
+    }
+
+    @MainActor
+    func testFolderGETGrowthWithoutInterruptionStillReportsTheChange() async throws {
+        try await checkFolderGETRestart(.reject)
+    }
+
+    @MainActor
+    func testFolderGETFailedCloseCannotHideAChangedFinalDate() async throws {
+        try await checkFolderGETRestart(.finalDate)
+    }
+
+    @MainActor
+    func testFolderGETRejectedPartialCannotResumeAfterJournalRollback() async throws {
+        try await checkFolderGETRestart(.busy)
+    }
+
+    @MainActor
+    func testFolderGETRetryCannotRearmRejectedBytesAfterFailedUnlinkAndOpen() async throws {
+        try await checkFolderGETRestart(.blockedUnlink)
+    }
+
+    @MainActor
+    func testFolderGETRejectedPartialSurvivesNeitherRollbackNorBlockedCleanup() async throws {
+        try await checkFolderGETRestart(.bothBlocked)
+    }
+
+    @MainActor
+    func testFolderGETRejectedPartialCannotRetryWithoutAnyDurableCorrection() async throws {
+        try await checkFolderGETRestart(.storageUnavailable)
+    }
+
+    @MainActor
+    func testFolderGETDeniedPathStillRejectsAChangedHandle() async throws {
+        try await checkInterruptedResume(.changedDate)
+        try await checkInterruptedResume(.changedSizeBeforePathReply)
+    }
+
+    @MainActor
+    func testFolderGETDeniedPathKeepsAnAgreeingHandleResumable() async throws {
+        try await checkInterruptedResume(.matchingAttributes)
+    }
+
+    @MainActor
+    func testFolderGETShortMismatchSurvivesTheNextReadFailure() async throws {
+        try await checkInterruptedResume(.changedOverlap)
+    }
+
+    @MainActor
+    func testFolderGETShortAgreementSurvivesTheNextReadFailure() async throws {
+        try await checkInterruptedResume(.matchingOverlap)
+    }
+
+    @MainActor
+    func testFolderGETEmptyAndOverlongOverlapRepliesCannotAdmitThePrefix() async throws {
+        try await checkInterruptedResume(.emptyOverlap)
+        try await checkInterruptedResume(.overlongOverlap)
+    }
+
+    @MainActor
+    func testFolderGETFailedTruncateRevokesAMismatchingPrefix() async throws {
+        try await checkInterruptedResume(.blockedTruncate)
+    }
+
+    @MainActor
+    func testFolderGETOverlongPayloadBeyondTheListedEndRevokesThePartial() async throws {
+        try await checkInterruptedResume(.overlongPayload)
+    }
+
+    func testManagedGETChecksEachReadableOverlapSliceWithoutChangingTheFile() async throws {
+        let partial = temporaryURL(), bytes = Data("abcdef".utf8)
+        try bytes.write(to: partial)
+        for changed in [false, true] {
+            let reads = LockedList<UInt64>()
+            let start = try await SFTPRemoteFileService.resumableOffset(destination: partial, size: 6, limit: 6) { offset, amount in
+                reads.add(offset)
+                XCTAssertEqual(offset + UInt64(amount), 6)
+                // The readable region starts past the packet header. The second
+                // short reply can disprove the prefix before the third READ.
+                var buffer: ByteBuffer
+                switch offset {
+                case 0: buffer = ByteBuffer(string: "#a")
+                case 1: buffer = ByteBuffer(string: changed ? "#bX" : "#bc")
+                case 3: buffer = ByteBuffer(string: "#def")
+                default: throw RemoteFileError.invalidPath
+                }
+                buffer.moveReaderIndex(forwardBy: 1)
+                return buffer
+            }
+            XCTAssertEqual(start, changed ? 0 : 6)
+            XCTAssertEqual(reads.values, changed ? [0, 1] : [0, 1, 3])
+            XCTAssertEqual(try Data(contentsOf: partial), bytes)
+        }
+    }
+
+    @MainActor
+    private func folderGETManager(_ root: URL, job: FolderTransfer, script: FolderGETScript) throws -> FolderTransferManager {
+        let queue = try FolderTransferManager(directory: root)
+        queue.availableBytes = { _ in Int64.max }
+        queue.setForeground(true, sceneID: UUID())
+        addTeardownBlock { @MainActor in
+            queue.cancel(job.id)
+            await script.probe.open()
+            await script.close.open()
+            try await waitUntil { queue.activeID == nil }
+        }
+        return queue
+    }
+
+    @MainActor
+    private func checkInterruptedResume(_ fault: FolderGETScript.ResumeFault) async throws {
+        let script = FolderGETScript(changeDate: false, resumeFault: fault)
+        let (service, profile, recorder) = try await transferWalk(FakeDirectory(entries: ["file"], download: script))
+        let keys = await service.trustedHostKeys(for: profile)
+        let job = FolderTransfer(profile: profile, name: "fake", remotePath: "/fake", direction: .download,
+                                 trusted: try XCTUnwrap(keys))
+        let root = temporaryURL(), files = FileManager.default
+        let locations = FolderLocal(root: root, job: job)
+        func member(_ item: FolderTransfer) throws -> FolderMember {
+            let ledger = try FolderLedger(directory: locations.ledger, restoring: item)
+            let file = try XCTUnwrap(ledger.member(path: "file"))
+            try ledger.close()
+            return file
+        }
+
+        // Pause a valid A+B after EOF and the final FSTAT but before CLOSE returns.
+        let first = try folderGETManager(root, job: job, script: script)
+        try first.start(job, source: nil, service: FolderSFTPService(job, service))
+        try await waitUntil { recorder.requests.contains("close file") || first.activeID == nil }
+        XCTAssertEqual(first.activeID, job.id)
+        first.pause(job.id)
+        await script.close.open()
+        try await waitUntil { first.activeID == nil }
+        let paused = try XCTUnwrap(first.items.first)
+        XCTAssertEqual(paused.state, .paused)
+        let initial = try member(paused), size = UInt64(script.original.count)
+        XCTAssertEqual(initial.versionSize, size)
+        XCTAssertEqual(initial.versionDate, script.date)
+        let partial = locations.partial(initial)
+        XCTAssertEqual(try Data(contentsOf: partial), script.original)
+        if fault == .overlongPayload {
+            // Leave one payload byte to request, in addition to the EOF probe.
+            let handle = try FileHandle(forWritingTo: partial)
+            try handle.truncate(atOffset: size - 1)
+            try handle.close()
+        }
+
+        _ = script.resuming.setOnce()
+        let middle = try folderGETManager(root, job: job, script: script)
+        try middle.retry(job.id, profile: profile, trusted: try XCTUnwrap(keys), service: service)
+        if fault == .changedSizeBeforePathReply {
+            try await waitUntil { recorder.requests.contains("sent changed size") || middle.activeID == nil }
+            XCTAssertTrue(recorder.requests.contains("held"))
+            await script.probe.open()
+        }
+        if fault == .blockedTruncate {
+            // The immutable flag stops the unlink, but not a truncate through a descriptor
+            // that is already open. Replace that with a read-only one, once it has been read.
+            try await waitUntil { recorder.requests.contains("held overlap") || middle.activeID == nil }
+            XCTAssertTrue(recorder.requests.contains("held overlap"))
+            try files.setAttributes([.immutable: true], ofItemAtPath: partial.path)
+            defer { try? files.setAttributes([.immutable: false], ofItemAtPath: partial.path) }
+            try makeOpenDescriptorReadOnly(partial)
+            await script.probe.open()
+            try await waitUntil { middle.activeID == nil }
+        } else {
+            try await waitUntil { middle.activeID == nil }
+        }
+        let failed = try XCTUnwrap(middle.items.first)
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertEqual(failed.completedFiles, 0)
+        XCTAssertThrowsError(try middle.completedURL(job.id))
+        let interrupted = try member(failed)
+        let block = UInt64(FolderGETScript.block)
+        switch fault {
+        case .changedDate, .matchingAttributes, .changedSizeBeforePathReply:
+            XCTAssertTrue(recorder.requests.contains("post-open rejection"))
+            XCTAssertTrue(recorder.requests.contains("resume fstat"))
+            XCTAssertEqual(script.resumeOffsets.values, [])
+            let originalError: RemoteFileError = fault == .changedSizeBeforePathReply ? .notFound : .permissionDenied
+            XCTAssertEqual(interrupted.problem, originalError.localizedDescription)
+        case .matchingOverlap:
+            XCTAssertEqual(script.resumeOffsets.values, [block, block + block / 2])
+            XCTAssertEqual(interrupted.problem, RemoteFileError.permissionDenied.localizedDescription)
+        case .changedOverlap, .emptyOverlap, .overlongOverlap:
+            XCTAssertEqual(script.resumeOffsets.values.first, block)
+            XCTAssertEqual(interrupted.problem, RemoteFileError.permissionDenied.localizedDescription)
+            XCTAssertEqual(try Data(contentsOf: partial), Data(), "Truncate before attempting another READ")
+        case .blockedTruncate:
+            XCTAssertEqual(script.resumeOffsets.values, [block])
+            XCTAssertEqual(try Data(contentsOf: partial), script.original)
+        case .overlongPayload:
+            XCTAssertTrue(script.resumeOffsets.values.contains(size - 1))
+            XCTAssertEqual(interrupted.problem, RemoteFileError.tooLarge(Int(size)).localizedDescription)
+        }
+        if fault.agrees {
+            XCTAssertEqual(interrupted.versionSize, size)
+            XCTAssertEqual(interrupted.versionDate, script.date)
+            XCTAssertEqual(try Data(contentsOf: partial), script.original)
+        } else if fault.rejectsPath || fault == .blockedTruncate || fault == .overlongPayload {
+            XCTAssertNil(interrupted.versionSize)
+            XCTAssertNil(interrupted.versionDate)
+            if fault != .blockedTruncate { XCTAssertFalse(files.fileExists(atPath: partial.path)) }
+        }
+
+        // A' + B has the original size, date and last 64 KiB. Reopen the saved
+        // job so neither a transient flag nor a new overlap can mask stale A.
+        _ = script.retry.setOnce()
+        let last = try folderGETManager(root, job: job, script: script)
+        try last.retry(job.id, profile: profile, trusted: try XCTUnwrap(keys), service: service)
+        try await waitUntil { last.activeID == nil }
+        XCTAssertEqual(last.items.first?.state, .completed, last.items.first?.message ?? "")
+        let output = try last.completedURL(job.id).appendingPathComponent("file")
+        XCTAssertEqual(script.fileOffsets.values.min(), fault.agrees ? block : 0)
+        XCTAssertEqual(try Data(contentsOf: output), fault.agrees ? script.original : script.rewritten)
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: locations.partials.path), [])
+    }
+
+    private func makeOpenDescriptorReadOnly(_ url: URL) throws {
+        let reader = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard reader >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        defer { close(reader) }
+        var expected = stat()
+        XCTAssertEqual(fstat(reader, &expected), 0)
+        let writers = (0..<getdtablesize()).filter { fd in
+            var info = stat()
+            return fd != reader && fstat(fd, &info) == 0 && info.st_dev == expected.st_dev && info.st_ino == expected.st_ino
+        }
+        XCTAssertEqual(writers.count, 1)
+        for fd in writers { XCTAssertEqual(dup2(reader, fd), fd) }
+    }
+
+    private enum GETStop { case pause, expire, reject, finalDate, busy, blockedUnlink, bothBlocked, storageUnavailable }
+
+    @MainActor
+    private func checkFolderGETRestart(_ stop: GETStop) async throws {
+        let script = FolderGETScript(changeDate: stop == .finalDate)
+        let names = stop == .pause ? ["file", "peer"] : ["file"]
+        let blockedUnlink = stop == .blockedUnlink || stop == .bothBlocked
+        let busy = stop == .busy || stop == .bothBlocked || stop == .storageUnavailable
+        let (service, profile, recorder) = try await transferWalk(FakeDirectory(entries: names, download: script))
+        let keys = await service.trustedHostKeys(for: profile)
+        let job = FolderTransfer(profile: profile, name: "fake", remotePath: "/fake", direction: .download,
+                                 trusted: try XCTUnwrap(keys))
+        let root = temporaryURL(), files = FileManager.default
+        let locations = FolderLocal(root: root, job: job)
+        @MainActor func manager() throws -> FolderTransferManager {
+            try folderGETManager(root, job: job, script: script)
+        }
+        let queue = try manager()
+        let live = FolderSFTPService(job, service)
+        if stop == .expire { await live.host.setTransferTimings(idle: .seconds(3), closeGrace: .seconds(1)) }
+        try queue.start(job, source: nil, service: live)
+        // READs can be answered out of order. Do not report the extra byte until both
+        // blocks of every file are on disk and the unchanged peer is awaiting CLOSE.
+        try await waitUntil("the complete private files before the EOF probe") {
+            if queue.activeID == nil { return true }
+            guard recorder.requests.contains("probe file"),
+                  stop != .pause || recorder.requests.contains("close peer"),
+                  let urls = try? files.contentsOfDirectory(at: locations.partials, includingPropertiesForKeys: nil),
+                  urls.count == names.count else { return false }
+            return try urls.allSatisfy { try Data(contentsOf: $0) == script.original }
+        }
+        XCTAssertEqual(queue.activeID, job.id)
+        let partials = try files.contentsOfDirectory(at: locations.partials, includingPropertiesForKeys: nil)
+        let partial = try XCTUnwrap(partials.first)
+        let displaced = root.appendingPathComponent("held")
+        if blockedUnlink {
+            // A directory cannot be unlinked as a file. Restore the stale single-link
+            // bytes before Retry, then interrupt that attempt before it opens them.
+            try files.moveItem(at: partial, to: displaced)
+            try files.createDirectory(at: partial, withIntermediateDirectories: false)
+        }
+        var reader: OpaquePointer?
+        defer { if let reader { sqlite3_close(reader) } }
+        if busy {
+            let database = locations.ledger.appendingPathComponent("members.sqlite")
+            XCTAssertEqual(sqlite3_open_v2(database.path, &reader, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_exec(reader, "PRAGMA query_only=ON; BEGIN; SELECT * FROM members", nil, nil, nil), SQLITE_OK)
+        }
+        // The job root no longer passes the private-directory check. Neither
+        // deletion nor a fallback marker can now be trusted, even on a retry.
+        if stop == .storageUnavailable {
+            try files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locations.directory.path)
+        }
+        defer {
+            if stop == .storageUnavailable {
+                try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locations.directory.path)
+            }
+        }
+        await script.probe.open()
+        try await waitUntil("cleanup after the checked GET") {
+            recorder.requests.contains("close file") || queue.activeID == nil
+        }
+        if !busy && !blockedUnlink { XCTAssertTrue(recorder.requests.contains("close file")) }
+        if stop == .pause {
+            XCTAssertEqual(queue.activeID, job.id)
+            queue.pause(job.id)
+        }
+        if stop != .expire { await script.close.open() }
+        try await waitUntil("the folder GET to drain") { queue.activeID == nil }
+        if let held = reader {
+            XCTAssertEqual(sqlite3_close(held), SQLITE_OK)
+            reader = nil
+        }
+        let stopped = try XCTUnwrap(queue.items.first)
+        XCTAssertEqual(stopped.state, stop == .pause ? .paused : .failed, stopped.message ?? "")
+        XCTAssertEqual(stopped.completedFiles, 0)
+        XCTAssertThrowsError(try queue.completedURL(job.id))
+        if stop == .storageUnavailable {
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locations.directory.path)
+            XCTAssertFalse(stopped.canRetry)
+            XCTAssertGreaterThanOrEqual(stopped.reservation, UInt64(script.original.count))
+            let restored = try manager()
+            XCTAssertEqual(restored.items, [stopped])
+            XCTAssertThrowsError(try restored.retry(job.id, profile: profile, trusted: try XCTUnwrap(keys), service: service))
+            XCTAssertEqual(try Data(contentsOf: partial), script.original)
+            try restored.remove(job.id)
+            try await waitUntil { restored.items.isEmpty }
+            XCTAssertFalse(files.fileExists(atPath: locations.directory.path))
+            return
+        }
+        XCTAssertTrue(stopped.canRetry)
+        let store = try FolderLedger(directory: locations.ledger, restoring: stopped)
+        let file = try XCTUnwrap(store.member(path: "file"))
+        XCTAssertFalse(files.fileExists(atPath: locations.file(file).path))
+        if busy {
+            XCTAssertEqual(stopped.message, FolderLedger.Failure.database(SQLITE_BUSY).errorDescription)
+            XCTAssertEqual(file.versionSize, UInt64(script.original.count), "The correction rolled back")
+        } else {
+            XCTAssertNil(file.versionSize)
+            XCTAssertNil(file.versionDate)
+        }
+        switch stop {
+        case .pause:
+            let peer = try XCTUnwrap(store.member(path: "peer"))
+            XCTAssertEqual(peer.versionSize, UInt64(script.original.count))
+            XCTAssertEqual(peer.versionDate, script.date)
+            XCTAssertEqual(try Data(contentsOf: locations.partial(peer)), script.original)
+        case .expire: XCTAssertEqual(file.problem, RemoteFileError.timedOut.localizedDescription)
+        case .reject: XCTAssertEqual(file.problem, RemoteResourceError.changed.localizedDescription)
+        case .finalDate: XCTAssertEqual(file.problem, RemoteFileError.permissionDenied.localizedDescription)
+        default: break
+        }
+        try store.close()
+        if blockedUnlink {
+            XCTAssertEqual(partial.lastPathComponent, file.id.uuidString)
+            try files.removeItem(at: partial)
+            try files.moveItem(at: displaced, to: partial)
+            _ = script.denyNextOpen.setOnce()
+            let interrupted = try manager()
+            try interrupted.retry(job.id, profile: profile, trusted: try XCTUnwrap(keys), service: service)
+            try await waitUntil { interrupted.activeID == nil }
+            XCTAssertEqual(interrupted.items.first?.state, .failed)
+            XCTAssertTrue(recorder.requests.contains("denied file"))
+        }
+        XCTAssertFalse(files.fileExists(atPath: locations.partial(file).path))
+        _ = script.retry.setOnce()
+        let restored = try manager()
+        try restored.retry(job.id, profile: profile, trusted: try XCTUnwrap(keys), service: service)
+        try await waitUntil("reopening the folder and publishing the checked bytes") { restored.activeID == nil }
+        XCTAssertEqual(restored.items.first?.state, .completed, restored.items.first?.message ?? "")
+        let output = try restored.completedURL(job.id)
+        // The wire order within one READ window is unspecified. Only a full restart
+        // requests byte zero. A resumed complete partial reads just its last 64 KiB.
+        XCTAssertEqual(script.fileOffsets.values.min(), 0)
+        XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("file")), script.rewritten)
+        if stop == .pause {
+            XCTAssertEqual(script.peerOffsets.values.min(), UInt64(FolderGETScript.block))
+            XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("peer")), script.original)
+        }
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: locations.partials.path), [])
+    }
+
+    func testFailedPUTKeepsItsSlotAndReceiptsUntilItsLastReply() async throws {
+        for phase in FakeDirectory.RejectedPUT.allCases {
+            let reply = ListingGate(), partial = UploadRequest.partialName(for: UUID())
+            let directory = FakeDirectory(entries: [], closeStatus: phase == .close ? 3 : 0,
+                                          emptyFile: "/fake/" + partial, rejectedPUT: (phase, reply))
+            let (service, profile, recorder) = try await transferWalk(directory)
+            let host = service.host(profile)
+            let batch = SnapshotTransferBatch(overlappingTransfers: phase != .ordinary, waitForChannelClose: true)
+            let date = Date(timeIntervalSince1970: 1_700_000_000), local = temporaryURL()
+            let data = Data(repeating: 65, count: phase == .lateWrite ? SFTPRemoteFileService.uploadChunkBytes + 1 : 0)
+            try data.write(to: local)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: local.path)
+            let version = TransferSourceVersion(size: UInt64(data.count), modifiedAt: date)
+            let source = try FolderUploadSource(url: local, version: version)
+            let intents = LockedList<FolderMember.State>(), refusals = LockedList<FolderMember.State>()
+            let attempt = FolderUploadAttempt(requiresExclusivePublication: false,
+                rejected: { refusals.add($0) }, checkpoint: { intents.add($0) })
+            let returned = LockedTestFlag(), completed = LockedTestFlag()
+            let put = Task {
+                defer { _ = returned.setOnce() }
+                return try await host.uploadFile(profile: profile,
+                    request: .init(directory: "/fake", name: "file", conflict: .fail, partialName: partial, limit: version.size),
+                    source: source, batch: batch,
+                    folderUpload: phase == .ordinary ? nil : FolderUploadPublication(attempt: attempt, source: source),
+                    started: { _, _ in }, progress: { if $0.isComplete { _ = completed.setOnce() } })
+            }
+            addTeardownBlock { put.cancel(); await reply.open() }
+            try await waitUntil("the held PUT reply for \(phase)", within: .seconds(5)) {
+                let requests = recorder.requests
+                return returned.isSet || (requests.contains("held") && (phase != .lateWrite || requests.contains("close")))
+            }
+            XCTAssertTrue(recorder.requests.contains("held"), "\(phase)")
+            if phase == .close {
+                // FSETSTAT is still silent. The CLOSE refusal must already reach the journal.
+                try await waitUntil("the CLOSE receipt before FSETSTAT", within: .seconds(4)) { !refusals.values.isEmpty }
+            }
+            // A complete peer operation on the same channel is a barrier after the earlier
+            // failure (and, for the late WRITE, after a successful cleanup CLOSE).
+            do {
+                _ = try await host.downloadFolderMember(profile: profile, path: "/peer/file", canonicalRoot: "/peer",
+                    destination: temporaryURL(), limit: 1, expectedSize: nil, expectedDate: nil, resumeVersion: nil,
+                    batch: batch, progress: { _ in })
+                XCTFail("The peer should receive its own denial")
+            } catch RemoteFileError.permissionDenied {}
+            XCTAssertFalse(returned.isSet, "\(phase) released the file while a request was outstanding")
+            XCTAssertEqual(refusals.values, phase == .close ? [.writing] : [])
+            await reply.open()
+            try await waitUntil("the PUT to drain", within: .seconds(4)) { returned.isSet }
+            do { _ = try await put.value; XCTFail("A failed check must not complete the upload") }
+            catch RemoteUploadError.destinationExists(let name) where phase == .occupied { XCTAssertEqual(name, "file") }
+            catch RemoteFileError.connectionEnded where phase == .lateWrite {}
+            catch RemoteFileError.permissionDenied where phase != .occupied && phase != .lateWrite {}
+            await host.endSnapshotBatch(batch)
+            let failedBeforeOpen = phase == .ordinary || phase == .directory || phase == .occupied
+            XCTAssertEqual(intents.values, failedBeforeOpen ? [] : phase == .afterLink ? [.writing, .publishing] : [.writing])
+            XCTAssertEqual(refusals.values, phase == .close || phase == .lateWrite ? [.writing] : [])
+            XCTAssertEqual(attempt.outcome, failedBeforeOpen ? .untouched : phase == .afterLink ? .publication : .temporary)
+            XCTAssertFalse(completed.isSet)
+            XCTAssertEqual(recorder.requests.filter { $0 == "open" }.count, failedBeforeOpen ? 0 : 1)
+            XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, failedBeforeOpen ? 0 : 1)
+            XCTAssertEqual(recorder.requests.filter { $0 == "write" }.count, phase == .lateWrite ? 2 : 0)
+            XCTAssertEqual(recorder.requests.filter { $0 == "link" }.count, phase == .afterLink ? 1 : 0)
+            XCTAssertFalse(recorder.requests.contains("unexpected mutation"))
+            let metrics = await host.metrics()
+            XCTAssertEqual(metrics.fileOperations, 0)
+            XCTAssertEqual(metrics.sftpChannels, 1)
+        }
+    }
+
+    @MainActor
+    private func startHeldPUT(_ script: FakeDirectory, files: [String: Data], expire: Bool = false) async throws
+        -> (FolderTransferManager, FolderTransfer, URL, CheckedFolderService, FakeRecorder) {
+        let (service, profile, recorder) = try await transferWalk(script)
+        let keys = await service.trustedHostKeys(for: profile)
+        let job = FolderTransfer(profile: profile, name: "fake", remotePath: "/fake", direction: .upload,
+                                 trusted: try XCTUnwrap(keys))
+        let transport = CheckedFolderService(live: FolderSFTPService(job, service), expirePUT: expire)
+        let root = temporaryURL(), source = try temporaryFolder()
+        for (name, data) in files {
+            let url = source.appendingPathComponent(name)
+            try data.write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)],
+                                                  ofItemAtPath: url.path)
+        }
+        let queue = try FolderTransferManager(directory: root)
+        queue.availableBytes = { _ in Int64.max }
+        queue.setForeground(true, sceneID: UUID())
+        try queue.start(job, source: source, service: transport)
+        addTeardownBlock { @MainActor in
+            queue.cancel(job.id)
+            await script.occupiedReply?.open()
+            await script.rejectedPUT?.reply.open()
+            try await waitUntil("the stopped PUT to release its ledger") { queue.activeID == nil }
+        }
+        return (queue, job, root, transport, recorder)
+    }
+
+    @MainActor
+    func testPauseDuringPUTDrainCountsOnlyAConflictDecidedBeforeCancellation() async throws {
+        for decided in [true, false] {
+            let part = ListingGate(), final = ListingGate()
+            let script = FakeDirectory(entries: [], rejectedPUT: (.occupied, part), occupiedReply: final)
+            let (queue, job, root, transport, recorder) = try await startHeldPUT(script, files: ["file": Data([1])])
+            try await waitUntil("both LSTAT requests") {
+                queue.activeID == nil || (recorder.requests.contains("held") && recorder.requests.contains("held final"))
+            }
+            let attempt = try XCTUnwrap(transport.attempts.values.first)
+            if decided {
+                await final.open()
+                // Synchronise with the client's choice of error, not the server's write.
+                try await waitUntil("the final name conflict before Pause") {
+                    attempt.failureBeforeStop != nil || queue.activeID == nil
+                }
+                XCTAssertEqual(attempt.failureBeforeStop as? RemoteUploadError, .destinationExists("file"))
+            }
+            XCTAssertEqual(queue.activeID, job.id)
+            queue.pause(job.id)
+            try await waitUntil("Pause to reach the PUT") { transport.cancelled.isSet }
+            if !decided { await final.open() }
+            try await waitUntil("the final reply on the live channel") { recorder.requests.contains("answered final") }
+            XCTAssertEqual(queue.activeID, job.id)
+            await part.open()
+            try await waitUntil("the private lookup and journal to drain") { queue.activeID == nil }
+
+            let restored = try FolderTransferManager(directory: root)
+            for row in [try XCTUnwrap(queue.items.first), try XCTUnwrap(restored.items.first)] {
+                XCTAssertEqual(row.state, .paused)
+                XCTAssertEqual(row.failed, decided ? 1 : 0)
+                XCTAssertEqual(row.awaitingConfirmation, 0)
+                XCTAssertEqual(row.completedFiles, 0)
+                XCTAssertEqual(row.bytes, 0)
+            }
+            let ledger = try FolderLedger(directory: FolderLocal(root: root, job: job).ledger, create: false)
+            defer { try? ledger.close() }
+            let member = try XCTUnwrap(ledger.member(path: "file"))
+            XCTAssertEqual(member.state, decided ? .failed : .started)
+            XCTAssertEqual(member.problem != nil, decided)
+            XCTAssertEqual(attempt.failureBeforeStop != nil, decided)
+            XCTAssertEqual(attempt.outcome, .untouched)
+            XCTAssertFalse(attempt.receivedRefusal)
+            XCTAssertEqual(recorder.requests.filter { $0.hasPrefix("lstat ") }.count, 2)
+            XCTAssertFalse(recorder.requests.contains("open"))
+        }
+    }
+
+    @MainActor
+    func testPausedFolderPUTCountsOnlyDefiniteCleanupCloseOrWriteRefusalsAfterReopen() async throws {
+        enum Reply: CaseIterable { case refused, accepted, unanswered, bothRefused }
+        for reply in Reply.allCases {
+            let write = ListingGate()
+            let refused = reply == .refused || reply == .bothRefused
+            let script = FakeDirectory(entries: [], closeStatus: refused ? 3 : 0, stallClose: reply == .unanswered,
+                                       rejectedPUT: (.lateWrite, write), pausedWriteStatus: reply == .bothRefused ? 3 : 0)
+            let (queue, job, root, transport, recorder) = try await startHeldPUT(script, files: ["file": Data([1])])
+            try await waitUntil("the outstanding WRITE") { recorder.requests.contains("held") || queue.activeID == nil }
+            XCTAssertTrue(recorder.requests.contains("held"))
+            let attempt = try XCTUnwrap(transport.attempts.values.first)
+            XCTAssertEqual(attempt.outcome, .temporary)
+            XCTAssertFalse(attempt.receivedRefusal)
+            XCTAssertFalse(recorder.requests.contains("close"))
+            queue.pause(job.id)
+            try await waitUntil("Pause to reach the sender") { transport.cancelled.isSet || queue.activeID == nil }
+            XCTAssertTrue(transport.cancelled.isSet)
+            await write.open()
+            if reply == .unanswered {
+                try await waitUntil("the unanswered cleanup CLOSE") { recorder.requests.contains("close") || queue.activeID == nil }
+                XCTAssertEqual(queue.activeID, job.id)
+                await transport.live.host.closeSessionPreservingUnlockedIdentities()
+            }
+            try await waitUntil("cleanup CLOSE and the PUT journal to drain") { queue.activeID == nil }
+            XCTAssertEqual(recorder.requests.filter { $0 == "write" || $0 == "close" }, ["write", "close"])
+            XCTAssertFalse(recorder.requests.contains("fstat"), "Normal CLOSE must not have started")
+            XCTAssertFalse(recorder.requests.contains("link"))
+            XCTAssertFalse(recorder.requests.contains("unexpected mutation"))
+            XCTAssertEqual(attempt.receivedRefusal, refused)
+            XCTAssertEqual(attempt.outcome, .temporary)
+            let restored = try FolderTransferManager(directory: root)
+            let row = try XCTUnwrap(queue.items.first)
+            XCTAssertEqual(restored.items.first, row)
+            XCTAssertEqual(row.state, .paused)
+            XCTAssertTrue(row.canRetry)
+            XCTAssertEqual(row.failed, refused ? 1 : 0)
+            XCTAssertEqual(row.awaitingConfirmation, 1)
+            XCTAssertEqual(row.completedFiles, 0)
+            XCTAssertEqual(row.bytes, 0)
+            let ledger = try FolderLedger(directory: FolderLocal(root: root, job: job).ledger, create: false)
+            let member = try XCTUnwrap(ledger.member(path: "file"))
+            XCTAssertEqual(member.state, .writing)
+            XCTAssertEqual(member.problem, refused ? RemoteUploadError.refused.localizedDescription : nil)
+            XCTAssertEqual(try ledger.totals().failed, row.failed)
+            try ledger.close()
+            restored.setForeground(true, sceneID: UUID())
+            let review = try await restored.reviewUpload(job.id)
+            XCTAssertEqual(review.entries.map(\.path), ["file"])
+            XCTAssertEqual(review.entries.map(\.canAcceptFinal), [false])
+            XCTAssertEqual(review.maximumReadBytes, 2)
+        }
+    }
+
+    @MainActor
+    func testFolderPUTTimeoutKeepsCloseRefusalWhileTimestampIsUnanswered() async throws {
+        for decided in [true, false] { try await checkPUTTimeout(.close, decided: decided) }
+    }
+
+    @MainActor
+    func testFolderPUTTimeoutKeepsNameConflictAndStopsAdmissionDuringPrivateLookup() async throws {
+        for decided in [true, false] { try await checkPUTTimeout(.occupied, decided: decided) }
+    }
+
+    @MainActor
+    private func checkPUTTimeout(_ phase: FakeDirectory.RejectedPUT, decided: Bool) async throws {
+        let held = ListingGate(), closing = phase == .close
+        let script = FakeDirectory(entries: [], closeStatus: closing && decided ? 3 : 0, stallClose: closing && !decided,
+                                   rejectedPUT: (phase, held), occupiedReply: !closing && !decided ? held : nil)
+        // Two files that cannot share the byte window. The first timeout must
+        // stop the second PUT even when the first file has a nonfatal conflict.
+        let large = Data(repeating: 1, count: 1 << 20)
+        let files = closing ? ["file": Data()] : ["file": large, "other": large]
+        let (queue, job, root, transport, recorder) = try await startHeldPUT(script, files: files, expire: true)
+        try await waitUntil("the unanswered timestamp or private lookup") {
+            recorder.requests.contains("held") || queue.activeID == nil
+        }
+        XCTAssertTrue(recorder.requests.contains("held"))
+        let attempt = try XCTUnwrap(transport.attempts.values.first)
+        if decided {
+            try await waitUntil("a definite PUT failure ahead of expiry") {
+                attempt.failureBeforeStop != nil || queue.activeID == nil
+            }
+            XCTAssertNotNil(attempt.failureBeforeStop)
+        }
+        try await waitUntil("the real transfer deadline and journal drain", within: .seconds(15)) { queue.activeID == nil }
+        await held.open()
+        XCTAssertTrue(transport.putTimedOut.isSet)
+        XCTAssertEqual(transport.attempts.values.count, 1)
+        XCTAssertEqual(attempt.failureBeforeStop != nil, decided)
+        XCTAssertEqual(attempt.receivedRefusal, closing && decided)
+        XCTAssertEqual(attempt.outcome, closing ? .temporary : .untouched)
+        XCTAssertEqual(recorder.requests.filter { $0 == "open" }.count, closing ? 1 : 0)
+        XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, closing ? 1 : 0)
+        XCTAssertFalse(recorder.requests.contains("link"))
+        XCTAssertFalse(recorder.requests.contains("unexpected mutation"))
+
+        let restored = try FolderTransferManager(directory: root)
+        let row = try XCTUnwrap(queue.items.first)
+        XCTAssertEqual(restored.items.first, row)
+        XCTAssertEqual(row.state, .failed)
+        XCTAssertTrue(row.canRetry)
+        XCTAssertEqual(row.failed, 1)
+        XCTAssertEqual(row.awaitingConfirmation, closing ? 1 : 0)
+        XCTAssertEqual(row.completedFiles, 0)
+        XCTAssertEqual(row.bytes, 0)
+        let ledger = try FolderLedger(directory: FolderLocal(root: root, job: job).ledger, create: false)
+        let members = try ledger.page(kind: .file, after: 0, limit: 2).map(\.member)
+        XCTAssertEqual(members.count, files.count)
+        let member = try XCTUnwrap(members.first)
+        XCTAssertEqual(member.state, closing ? .writing : .failed)
+        if decided {
+            XCTAssertEqual(attempt.failureBeforeStop as? RemoteUploadError,
+                           closing ? .refused : .destinationExists(member.path))
+        }
+        if !closing {
+            XCTAssertEqual(members.last?.state, .started)
+            XCTAssertNil(members.last?.problem)
+        }
+        let conflict = "This name is already in use. The existing item was left untouched. Resolve the conflict on the server, then retry."
+        let reason = decided ? (closing ? RemoteUploadError.refused.localizedDescription : conflict)
+                             : RemoteFileError.timedOut.localizedDescription
+        XCTAssertEqual(member.problem, reason)
+        XCTAssertEqual(row.message, member.path + " — " + reason)
+        XCTAssertEqual(try ledger.totals().failed, 1)
+        try ledger.close()
+        if closing {
+            restored.setForeground(true, sceneID: UUID())
+            let review = try await restored.reviewUpload(job.id)
+            XCTAssertEqual(review.entries.map(\.canAcceptFinal), [false])
+            XCTAssertEqual(review.maximumReadBytes, 1)
+        }
+    }
+
     func testTransferWalkStreamsBoundedPagesWithExactNamesAndUnresolvedLinks() async throws {
         let names = [".hidden", "folder", "alias", "\u{e9}", "e\u{301}"] + Array(thousand.prefix(260))
         let (service, profile, recorder) = try await transferWalk(FakeDirectory(
@@ -814,6 +1706,148 @@ final class SFTPDirectoryReadTests: XCTestCase {
         let limit = SFTPRemoteFileService.walkMetadataLimit / (path.utf8.count + 1 + 2 * names[0].utf8.count)
         XCTAssertEqual(delivered.value, limit / 100 * 100)
         XCTAssertEqual(recorder.requests.last, "close")
+    }
+
+    func testUploadRecoveryVerifiesTheLastPublicationInAWideDirectory() async throws {
+        // Each unrelated ten-byte name would cost 360 bytes with this prefix. Even before
+        // the last page the sum exceeds 16 MiB, while the decoded wire metadata fits.
+        let parent = "/fake/" + String(repeating: "a", count: 163)
+        let name = String(repeating: "b", count: 169)
+        let root = parent + "/" + name
+        let rootID = UUID(), marker = UploadRequest.partialName(for: rootID) + ".folder"
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let member = FolderMember(path: "9999999999", kind: .file, size: 0, modifiedAt: date,
+                                  state: .publishing, versionSize: 0, versionDate: date)
+        let siblings = (0..<49_999).map { String(1_000_000_000 + $0) }
+        XCTAssertGreaterThan(siblings.count * (root.utf8.count + 1 + 20), SFTPRemoteFileService.walkMetadataLimit)
+        let directory = FakeDirectory(entries: [marker] + siblings + [member.path], batch: 250,
+            modes: [name: 0o040755, marker: 0o040700], defaultMode: 0o100600,
+            lstatModes: [root + "/" + marker: 0o040700],
+            children: [parent: [name], root + "/" + marker: []],
+            emptyFile: root + "/" + member.path, missingLstat: root + "/" + UploadRequest.partialName(for: member.id))
+        let (service, profile, recorder) = try await transferWalk(directory)
+        let keys = await service.trustedHostKeys(for: profile)
+        var job = FolderTransfer(profile: profile, name: name, remotePath: root, direction: .upload,
+                                 state: .interrupted, files: 50_000, completedFiles: 49_999,
+                                 discoveryComplete: true, prepared: true, trusted: try XCTUnwrap(keys))
+        job.unacknowledged = 1
+        let locations = FolderLocal(root: try temporaryFolder(), job: job)
+        try locations.create()
+        try FileManager.default.createDirectory(at: locations.payload, withIntermediateDirectories: false)
+        let local = locations.file(member)
+        try Data().write(to: local, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: local.path)
+        let folder = FolderSFTPService(job, service)
+        addTeardownBlock { await folder.finish() }
+        try await folder.prepare(job)
+        let result = try await folder.reconcile([member], in: locations, directories: [Data(): rootID])
+        XCTAssertEqual(result, [member.id: .identical])
+        XCTAssertEqual(recorder.requests.filter { $0 == "opendir" }.count, 2, "Observe before and after readback")
+        XCTAssertEqual(recorder.requests.filter { $0 == "close " + root + "/" + marker }.count, 2)
+        XCTAssertEqual(recorder.requests.filter { $0 == "fstat" }.count, 2)
+        XCTAssertTrue(recorder.requests.contains("read"), "Even an empty file needs an EOF probe")
+    }
+
+    func testUploadRecoverySelectsByteExactNamesEvenAfterAnEarlierEOF() async throws {
+        let composed = "\u{e9}", decomposed = "e\u{301}"
+        let directory = FakeDirectory(entries: [composed, "ignored", decomposed], batch: 1,
+                                      failingReaddir: 1, failureCode: 1, defaultMode: 0o100600)
+        let (service, profile, recorder) = try await transferWalk(directory)
+        let wanted = Set([composed, decomposed].map { Data($0.utf8) })
+        let found = try await service.host(profile).selectForUploadRecovery(
+            profile: profile, path: "/fake", canonicalRoot: "/fake", names: wanted)
+        XCTAssertEqual(Set(found.keys), wanted)
+        for (key, entry) in found { XCTAssertEqual(Data(entry.name.utf8), key) }
+        XCTAssertEqual(recorder.requests.last, "close")
+    }
+
+    func testUploadRecoveryDoesNotAcceptAnEarlyMatchBeforeValidatingTheRestAndClose() async throws {
+        enum Failure: CaseIterable { case duplicate, invalid, oversized, unknownType, malformedAfterEOF, read, close }
+        for failure in Failure.allCases {
+            var directory = FakeDirectory(entries: ["wanted", "other"], batch: 1, defaultMode: 0o100600)
+            switch failure {
+            case .duplicate: directory.entries[1] = "wanted"
+            case .invalid: directory.entries[1] = "bad/name"
+            case .oversized: directory.entries[1] = String(repeating: "x", count: SFTPRemoteFileService.directoryNameLimit + 1)
+            case .unknownType:
+                directory.modes["other"] = 0o644
+                directory.deniedLstat = "/fake/other"
+            case .malformedAfterEOF:
+                directory.failingReaddir = 1
+                directory.failureCode = 1
+                directory.rawFilenames[1] = [0xff]
+            case .read:
+                directory.failingReaddir = 1
+                directory.failureCode = 3
+            case .close: directory.closeStatus = 3
+            }
+            let (service, profile, recorder) = try await transferWalk(directory)
+            let host = service.host(profile)
+            do {
+                _ = try await host.selectForUploadRecovery(profile: profile, path: "/fake", canonicalRoot: "/fake",
+                                                            names: [Data("wanted".utf8)])
+                XCTFail("The first match cannot authorise recovery after \(failure)")
+            } catch FolderTransferFailure.conflict { XCTAssertEqual(failure, .duplicate) }
+            catch RemoteFileError.invalidPath { XCTAssertEqual(failure, .invalid) }
+            catch RemoteFileError.listingTooLarge { XCTAssertEqual(failure, .oversized) }
+            catch RemoteFileError.operationFailed { XCTAssertEqual(failure, .malformedAfterEOF) }
+            catch RemoteFileError.permissionDenied { XCTAssertTrue([.unknownType, .read, .close].contains(failure)) }
+            if failure == .unknownType { XCTAssertTrue(recorder.requests.contains("lstat /fake/other")) }
+            XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, 1)
+            let metrics = await host.metrics()
+            XCTAssertEqual(metrics.directoryOperations, 0)
+        }
+    }
+
+    func testUploadRecoveryChargesEarlierMatchesAndTheWholeCurrentPageTogether() async throws {
+        // Exaggerate the prefix to exercise the limit without a large wire listing. Each
+        // page fits by itself. The first page must stay charged while validating the second.
+        let path = String(repeating: "/" + String(repeating: "p", count: 255), count: 255)
+        let first = Array(thousand.prefix(128))
+        let other = String(repeating: "z", count: 1_024)
+        let next = (0..<128).map { other + String($0) }
+        let directory = FakeDirectory(entries: first + next, batch: 128, defaultMode: 0o100600)
+        let (service, profile, recorder) = try await transferWalk(directory)
+        let host = service.host(profile)
+        let last = Data(next[127].utf8)
+        let found = try await host.selectForUploadRecovery(profile: profile, path: path, canonicalRoot: "/", names: [last])
+        XCTAssertEqual(found[last]?.path, path + "/" + next[127], "Unselected paths were released after the first page")
+        do {
+            _ = try await host.selectForUploadRecovery(profile: profile, path: path, canonicalRoot: "/",
+                                                        names: Set(first.map { Data($0.utf8) }))
+            XCTFail("The second page and retained matches exceed the path budget")
+        } catch RemoteFileError.listingTooLarge {}
+        XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, 2)
+    }
+
+    func testUploadRecoveryRejectsSelectionsOutsideTheCohortBeforeOpening() async throws {
+        let (service, profile, recorder) = try await transferWalk(FakeDirectory(entries: []))
+        let tooMany = Set(thousand.prefix(322).map { Data($0.utf8) })
+        let tooLong = Data(repeating: 0x61, count: SFTPRemoteFileService.directoryNameLimit + 1)
+        for names in [tooMany, Set([tooLong])] {
+            do {
+                _ = try await service.host(profile).selectForUploadRecovery(
+                    profile: profile, path: "/fake", canonicalRoot: "/fake", names: names)
+                XCTFail("Selection outside the bounded review plan")
+            } catch FolderTransferFailure.invalid {}
+        }
+        XCTAssertTrue(recorder.requests.isEmpty)
+    }
+
+    func testUploadRecoveryCancellationWhileCloseIsOutstandingDoesNotReturnMatches() async throws {
+        let directory = FakeDirectory(entries: ["wanted"], defaultMode: 0o100600, stallClose: true)
+        let (service, profile, recorder) = try await transferWalk(directory, timeout: 5)
+        let host = service.host(profile)
+        let scan = Task {
+            try await host.selectForUploadRecovery(profile: profile, path: "/fake", canonicalRoot: "/fake",
+                                                   names: [Data("wanted".utf8)])
+        }
+        addTeardownBlock { scan.cancel() }
+        try await waitUntil("the scan to await CLOSE") { recorder.requests.last == "close" }
+        scan.cancel()
+        do { _ = try await scan.value; XCTFail("Cancelled selection succeeded") } catch is CancellationError {}
+        let metrics = await host.metrics()
+        XCTAssertEqual(metrics.directoryOperations, 0)
     }
 
     func testTransferWalkDoesNotSealOrReplayAfterWorkerReadOrCloseFailure() async throws {
@@ -1000,6 +2034,9 @@ private struct LinkUpload: Sendable {
     var readlinks = 0, partialLooks = 0
     var removals = [String]()
     var refusedHardLinks: [String] = []
+    var denyWrite = false
+    var closeStatus: UInt32 = 0
+    var closes = 0
 
     mutating func reply(to type: UInt8, id: UInt32, payload: ByteBuffer) -> ByteBuffer {
         var packet = payload
@@ -1049,10 +2086,14 @@ private struct LinkUpload: Sendable {
                 let bytes = data.dropFirst(Int(offset)).prefix(Int(count))
                 return response(103) { $0.writeInteger(UInt32(bytes.count)); $0.writeBytes(bytes) }
             }
+            if denyWrite { return status(3) }
             guard offset == data.count, let bytes = packet.readBytes(length: Int(count)) else { return status(5) }
             files[path]?.append(contentsOf: bytes)
             return status(0)
-        case 4, 10: return status(0) // CLOSE, FSETSTAT
+        case 4: // CLOSE
+            closes += 1
+            return status(closeStatus)
+        case 10: return status(0) // FSETSTAT
         case 13: // REMOVE
             removals.append(path)
             if path == link { link = nil } else { files[path] = nil }
@@ -1069,6 +2110,127 @@ private struct LinkUpload: Sendable {
         default: return status(8)
         }
     }
+}
+
+private struct FolderGETScript: Sendable {
+    enum ResumeFault: Sendable {
+        case changedDate, changedSizeBeforePathReply, matchingAttributes
+        case changedOverlap, matchingOverlap, emptyOverlap, overlongOverlap, blockedTruncate, overlongPayload
+        var agrees: Bool { self == .matchingAttributes || self == .matchingOverlap }
+        var rejectsPath: Bool { self == .changedDate || self == .changedSizeBeforePathReply || self == .matchingAttributes }
+    }
+
+    static let block = 64 * 1024
+    let original = Data(repeating: 65, count: FolderGETScript.block) + Data(repeating: 66, count: FolderGETScript.block)
+    let rewritten = Data(repeating: 67, count: FolderGETScript.block) + Data(repeating: 66, count: FolderGETScript.block)
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    let changeDate: Bool
+    var resumeFault: ResumeFault?
+    let resuming = LockedTestFlag(), resumeOffsets = LockedList<UInt64>()
+    var fault: ResumeFault? { resuming.isSet && !retry.isSet ? resumeFault : nil }
+    let probe = ListingGate(), close = ListingGate()
+    let retry = LockedTestFlag(), denyNextOpen = LockedTestFlag()
+    let fileOffsets = LockedList<UInt64>(), peerOffsets = LockedList<UInt64>()
+
+    func attributes(_ buffer: inout ByteBuffer, changed: Bool = false, larger: Bool = false) {
+        buffer.writeInteger(UInt32(13)) // size, permissions and dates
+        buffer.writeInteger(UInt64(original.count) + (larger ? 1 : 0))
+        buffer.writeInteger(UInt32(0o100600))
+        buffer.writeInteger(UInt32(date.timeIntervalSince1970))
+        buffer.writeInteger(UInt32(date.timeIntervalSince1970) + (changed ? 1 : 0))
+    }
+}
+
+private struct ReadPeers: Sendable {
+    let blockedSize: UInt64
+    let begin = ListingGate(), first = ListingGate(), middle = ListingGate(), last = ListingGate()
+    let started = LockedCount(), completed = LockedCount(), completedAtRefill = LockedList<Int>()
+    let backedOff = LockedTestFlag(), returned = LockedTestFlag()
+}
+
+/// Real PUT or rejected GET against the scripted server. Control unrelated peers
+/// locally so their completion order does not depend on network or disk timing.
+private struct CheckedFolderService: FolderTransferService, FolderTransferTimingReporting {
+    let live: FolderSFTPService
+    var peers: ReadPeers?
+    var folderTiming: FolderTransferTiming { live.folderTiming }
+    var downloadCheckFailed: Bool {
+        guard live.downloadCheckFailed else { return false }
+        _ = peers?.backedOff.setOnce()
+        return true
+    }
+    let attempts = LockedList<FolderUploadAttempt>()
+    let cancelled = LockedTestFlag()
+    var expirePUT = false
+    let putTimedOut = LockedTestFlag()
+
+    func prepare(_ job: FolderTransfer) async throws {
+        try await live.prepare(job)
+        await live.host.setTransferTimings(idle: .seconds(60), closeGrace: .seconds(15))
+    }
+    func finish() async { await live.finish() }
+    func create(_ path: String) async throws {}
+    func establish(_ path: String, id: UUID) async throws {}
+    func put(_ path: String, from url: URL, id: UUID, version: TransferSourceVersion, resume: Bool,
+             attempt: FolderUploadAttempt, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        attempts.add(attempt)
+        if expirePUT {
+            await live.host.setTransferTimings(idle: .seconds(2), closeGrace: .seconds(2))
+        }
+        // Keep the channel open during Pause for real late replies. For expiry
+        // the file is the sole user, so retirement fails any unanswered requests.
+        let peer = UUID(), batches = LockedList<SnapshotTransferBatch>()
+        defer { for batch in batches.values { batch.leave(peer) } }
+        return try await TransferChannelAdmission.$observer.withValue({ batch in
+            guard !expirePUT else { return }
+            batch.share(peer)
+            batches.add(batch)
+        }) {
+            try await withTaskCancellationHandler {
+                do {
+                    return try await live.put(path, from: url, id: id, version: version, resume: resume,
+                                              attempt: attempt, progress: progress)
+                } catch RemoteFileError.timedOut {
+                    _ = putTimedOut.setOnce()
+                    throw RemoteFileError.timedOut
+                }
+            } onCancel: { _ = cancelled.setOnce() }
+        }
+    }
+    func list(_ path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        guard let peers else { throw FolderTransferFailure.invalid }
+        folderTiming.record(lookup: .milliseconds(150), followUp: .milliseconds(150))
+        let names = ["blocked"] + (1...127).map { "peer-\($0)" }
+        try await receive(names.map {
+            RemoteEntry(name: $0, path: path + "/" + $0, kind: .file, size: $0 == "blocked" ? peers.blockedSize : 1)
+        })
+    }
+    func confirm(_ path: String, id: UUID) async throws -> Bool { throw FolderTransferFailure.invalid }
+    func release(_ path: String, id: UUID) async throws { throw FolderTransferFailure.invalid }
+    func details(_ path: String) async throws -> TransferSourceVersion { throw FolderTransferFailure.invalid }
+    func get(_ path: String, into url: URL, size: UInt64?, date: Date?, limit: Int, resume: RemoteFileVersion?,
+             attempt: FolderDownloadAttempt?,
+             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        guard let peers else { throw FolderTransferFailure.invalid }
+        if path == "/fake/blocked" {
+            await peers.begin.wait()
+            defer { _ = peers.returned.setOnce() }
+            return try await live.get(path, into: url, size: size, date: date, limit: limit, resume: resume,
+                                      attempt: attempt, progress: progress)
+        }
+        switch peers.started.add(1) {
+        case 1: await peers.first.wait()
+        case 2...69: await peers.middle.wait()
+        case 70...99: await peers.last.wait()
+        default: peers.completedAtRefill.add(peers.completed.value)
+        }
+        try Task.checkCancellation()
+        try Data([1]).write(to: url, options: .protectedUnlessOpen)
+        peers.completed.increment()
+        return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file, size: 1, modifiedAt: date)
+    }
+    func reconcile(_ members: [FolderMember], in locations: FolderLocal,
+                   directories: [Data: UUID]) async throws -> [UUID: FolderPublicationResult] { throw FolderTransferFailure.invalid }
 }
 
 private enum CleanupChange: CaseIterable, Sendable {
@@ -1106,6 +2268,22 @@ private struct FakeDirectory: Sendable {
     var children: [String: [String]] = [:]
     var stallClose = false
     var upload: OSAllocatedUnfairLock<LinkUpload>?
+    var download: FolderGETScript?
+    /// For checked publication readback, return matching LSTAT/FSTAT and an immediate EOF.
+    var emptyFile: String?
+    var missingLstat: String?
+    /// Reject one ordered check on the first GET. Hold its remaining request
+    /// until the test lets that request fail with a different status.
+    enum RejectedLookup: CaseIterable, Sendable {
+        case beforeOpen, afterOpen, attributes, changedSize, finalClose
+        var closeSent: Bool { self == .attributes || self == .changedSize || self == .finalClose }
+    }
+    var rejectedLookup: (phase: RejectedLookup, reply: ListingGate)?
+    enum RejectedPUT: CaseIterable, Sendable { case ordinary, directory, occupied, lateWrite, close, beforeLink, afterLink }
+    var rejectedPUT: (phase: RejectedPUT, reply: ListingGate)?
+    var pausedWriteStatus: UInt32?
+    var occupiedReply: ListingGate?
+    var heldRealPath: (path: String, gate: ListingGate)?
 }
 
 private final class FakeRecorder: @unchecked Sendable {
@@ -1275,6 +2453,8 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
     private var held: [Held] = []
     private var children: [String: ArraySlice<String>] = [:]
     private var heldTypes: [UInt32] = []
+    private var lookups = 0
+    private var rejectOpenedPath = false
 
     init(directory: FakeDirectory, recorder: FakeRecorder) {
         self.directory = directory
@@ -1313,6 +2493,12 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
             return send(context) { $0.writeInteger(UInt8(2)); $0.writeInteger(UInt32(3)) }
         }
         guard let id: UInt32 = packet.readInteger() else { return }
+        if let script = directory.download, type == 3 || type == 4 || type == 5 || type == 8 {
+            var body = packet
+            if let path = body.readFakeString(), path == "/fake/file" || path == "/fake/peer" {
+                return folderGET(script, name: RemotePath.name(of: path), type: type, id: id, body: &body, context: context)
+            }
+        }
         if type != 16, let upload = directory.upload { // REALPATH uses the ordinary fixture.
             let payload = packet
             var response = upload.withLock { $0.reply(to: type, id: id, payload: payload) }
@@ -1320,11 +2506,47 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
         }
         switch type {
         case 3: // OPEN
+            if let path = directory.emptyFile, packet.readFakeString() != path {
+                return status(id, code: 2, context: context)
+            }
             recorder.record("open")
             send(context) { $0.writeInteger(UInt8(102)); $0.writeInteger(id); $0.writeFakeString("file") }
+        case 5 where directory.emptyFile != nil: // READ
+            recorder.record("read")
+            status(id, code: 1, context: context)
+        case 6 where directory.rejectedPUT != nil: // WRITE
+            recorder.record("write")
+            if let fault = directory.rejectedPUT, let code = directory.pausedWriteStatus {
+                return holdReply(id, until: fault.reply, code: code, context: context)
+            }
+            if let fault = directory.rejectedPUT, recorder.requests.filter({ $0 == "write" }).count == 2 {
+                return holdMetadata(id, until: fault.reply, context: context)
+            }
+            // The primary error isn't a definite refusal. Only the second WRITE is denied.
+            status(id, code: 7, context: context)
         case 7: // LSTAT
             guard let path = packet.readFakeString() else { return status(id, code: 5, context: context) }
             recorder.record("lstat " + path)
+            if let fault = directory.rejectedPUT {
+                let final = path == "/fake/file" || path == "/fake/other"
+                if !closed {
+                    if fault.phase == .occupied {
+                        if final, let gate = directory.occupiedReply {
+                            return holdMetadata(id, until: gate, occupied: true, context: context)
+                        }
+                        if final { return emptyFileAttributes(id, context: context) }
+                        return holdMetadata(id, until: fault.reply, context: context)
+                    }
+                    return status(id, code: 2, context: context)
+                }
+                if !final { return emptyFileAttributes(id, context: context) }
+                if (fault.phase == .beforeLink && lookups == 3) || (fault.phase == .afterLink && lookups == 4) {
+                    return holdMetadata(id, until: fault.reply, context: context)
+                }
+                return status(id, code: 2, context: context)
+            }
+            if path == directory.missingLstat { return status(id, code: 2, context: context) }
+            if path == directory.emptyFile { return emptyFileAttributes(id, context: context) }
             if directory.holdTypesUntilChildOpens { heldTypes.append(id); return }
             if directory.deniedLstat == path { return status(id, code: 3, context: context) }
             send(context) {
@@ -1335,21 +2557,78 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
             }
         case 8: // FSTAT
             recorder.record("fstat")
+            if let fault = directory.rejectedLookup, lookups == 4 {
+                if fault.phase == .attributes { return status(id, code: 3, context: context) }
+                if fault.phase == .afterOpen || (fault.phase == .finalClose && recorder.requests.contains("read")) {
+                    return holdMetadata(id, until: fault.reply, context: context)
+                }
+            }
+            if directory.emptyFile != nil { return emptyFileAttributes(id, context: context) }
             send(context) {
                 $0.writeInteger(UInt8(105)); $0.writeInteger(id)
                 $0.writeInteger(UInt32(1)); $0.writeInteger(directory.fileSize)
             }
+        case 10 where directory.rejectedPUT != nil: // FSETSTAT
+            if let fault = directory.rejectedPUT, fault.phase == .close {
+                return holdMetadata(id, until: fault.reply, context: context)
+            }
+            status(id, code: 0, context: context)
         case 17: // STAT
             recorder.record("stat")
+            if let fault = directory.rejectedPUT {
+                guard packet.readFakeString() == "/fake" else { return status(id, code: 2, context: context) }
+                if fault.phase == .ordinary || fault.phase == .directory {
+                    return holdMetadata(id, until: fault.reply, context: context)
+                }
+                return send(context) {
+                    $0.writeInteger(UInt8(105)); $0.writeInteger(id)
+                    $0.writeInteger(UInt32(4)); $0.writeInteger(UInt32(0o040755))
+                }
+            }
             status(id, code: 4, context: context)
         case 16: // REALPATH
             guard let requested = packet.readFakeString() else { return status(id, code: 5, context: context) }
             recorder.record("realpath " + requested)
-            let path = directory.redirects[requested] ?? requested
-            send(context) {
-                $0.writeInteger(UInt8(104)); $0.writeInteger(id); $0.writeInteger(UInt32(1))
-                $0.writeFakeString(path); $0.writeFakeString(path); $0.writeInteger(UInt32(0))
+            if rejectOpenedPath, requested == "/fake/file", let script = directory.download {
+                rejectOpenedPath = false
+                recorder.record("post-open rejection")
+                if script.fault == .changedSizeBeforePathReply {
+                    return holdMetadata(id, until: script.probe, context: context)
+                }
+                return status(id, code: 3, context: context)
             }
+            if let fault = directory.rejectedPUT {
+                if requested.hasPrefix("/peer") { return status(id, code: 3, context: context) }
+                lookups += 1
+                switch (fault.phase, lookups) {
+                case (.ordinary, 1), (.directory, 1), (.beforeLink, 3), (.afterLink, 4):
+                    return status(id, code: 3, context: context)
+                default: break
+                }
+            }
+            if let fault = directory.rejectedLookup {
+                lookups += 1
+                switch (fault.phase, lookups) {
+                case (.beforeOpen, 1), (.afterOpen, 4): return status(id, code: 3, context: context)
+                case (.beforeOpen, 2): return holdMetadata(id, until: fault.reply, context: context)
+                default: break
+                }
+            }
+            let path = directory.redirects[requested] ?? requested
+            if let held = directory.heldRealPath, requested == held.path {
+                let loop = context.eventLoop
+                let bound = NIOLoopBoundBox((self, context), eventLoop: loop)
+                recorder.record("held realpath")
+                Task {
+                    await held.gate.wait()
+                    loop.execute {
+                        let (handler, context) = bound.value
+                        guard context.channel.isActive else { return }
+                        handler.answerRealPath(id, path: path, context: context)
+                        handler.recorder.record("answered realpath")
+                    }
+                }
+            } else { answerRealPath(id, path: path, context: context) }
         case 11: // OPENDIR
             if let path = packet.readFakeString(), let entries = directory.children[path] {
                 recorder.record("opendir " + path)
@@ -1364,6 +2643,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                 return send(context) { $0.writeInteger(UInt8(102)); $0.writeInteger(id); $0.writeFakeString(path) }
             }
             recorder.record("opendir")
+            if closed { cursor = 0; exhausted = false; closed = false; readdirCount = 0 }
             send(context) { $0.writeInteger(UInt8(102)); $0.writeInteger(id); $0.writeFakeString("dir") }
         case 12: // READDIR
             if let path = packet.readFakeString(), let remaining = children[path] {
@@ -1373,7 +2653,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                 return send(context) {
                     $0.writeInteger(UInt8(104)); $0.writeInteger(id); $0.writeInteger(UInt32(1))
                     $0.writeFakeString(name); $0.writeFakeString(name)
-                    $0.writeInteger(UInt32(4)); $0.writeInteger(UInt32(0o100600))
+                    $0.writeInteger(UInt32(4)); $0.writeInteger(directory.modes[name] ?? 0o100600)
                 }
             }
             recorder.record("readdir")
@@ -1385,10 +2665,50 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                 return status(id, code: 0, context: context)
             }
             recorder.record("close")
+            if let fault = directory.rejectedLookup, lookups == 4 {
+                switch fault.phase {
+                case .attributes, .changedSize: return holdMetadata(id, until: fault.reply, context: context)
+                case .finalClose: return status(id, code: 3, context: context)
+                default: break
+                }
+            }
             if directory.stallClose { return }
             hold(.close(id), context: context)
+        case 200 where directory.rejectedPUT != nil && packet.readFakeString() == "hardlink@openssh.com":
+            recorder.record("link")
+            status(id, code: 0, context: context)
         default:
+            if directory.rejectedPUT != nil, type == 13 || type == 18 { recorder.record("unexpected mutation") }
             status(id, code: 8, context: context)
+        }
+    }
+
+    private func answerRealPath(_ id: UInt32, path: String, context: ChannelHandlerContext) {
+        send(context) {
+            $0.writeInteger(UInt8(104)); $0.writeInteger(id); $0.writeInteger(UInt32(1))
+            $0.writeFakeString(path); $0.writeFakeString(path); $0.writeInteger(UInt32(0))
+        }
+    }
+
+    private func holdMetadata(_ id: UInt32, until gate: ListingGate, occupied: Bool = false, context: ChannelHandlerContext) {
+        holdReply(id, until: gate, code: 2, occupied: occupied, context: context)
+    }
+
+    private func holdReply(_ id: UInt32, until gate: ListingGate, code: UInt32, occupied: Bool = false,
+                           context: ChannelHandlerContext) {
+        let loop = context.eventLoop
+        let bound = NIOLoopBoundBox((self, context), eventLoop: loop)
+        recorder.record(occupied ? "held final" : "held")
+        Task {
+            await gate.wait()
+            loop.execute {
+                let (handler, context) = bound.value
+                guard context.channel.isActive else { return }
+                if occupied {
+                    handler.emptyFileAttributes(id, context: context)
+                    handler.recorder.record("answered final")
+                } else { handler.status(id, code: code, context: context) }
+            }
         }
     }
 
@@ -1443,11 +2763,122 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                 buffer.writeInteger(UInt8(104)); buffer.writeInteger(id); buffer.writeInteger(UInt32(names.count))
                 for name in names {
                     buffer.writeFakeString(name); buffer.writeFakeString(name)
-                    if let mode = directory.modes[name] ?? directory.defaultMode {
+                    if let script = directory.download {
+                        script.attributes(&buffer)
+                    } else if let mode = directory.modes[name] ?? directory.defaultMode {
                         buffer.writeInteger(UInt32(5)); buffer.writeInteger(directory.fileSize); buffer.writeInteger(mode)
                     } else { buffer.writeInteger(UInt32(0)) }
                 }
             }
+        }
+    }
+
+    private func folderGET(_ script: FolderGETScript, name: String, type: UInt8, id: UInt32,
+                           body: inout ByteBuffer, context: ChannelHandlerContext) {
+        let retry = script.retry.isSet
+        func data(_ bytes: Data) {
+            send(context) {
+                $0.writeInteger(UInt8(103)); $0.writeInteger(id)
+                $0.writeInteger(UInt32(bytes.count)); $0.writeBytes(bytes)
+            }
+        }
+        switch type {
+        case 3: // OPEN, with a path-specific handle so two files can overlap.
+            rejectOpenedPath = script.fault?.rejectsPath == true
+            if !retry, script.denyNextOpen.isSet {
+                recorder.record("denied " + name)
+                return status(id, code: 3, context: context)
+            }
+            send(context) { $0.writeInteger(UInt8(102)); $0.writeInteger(id); $0.writeFakeString("/fake/" + name) }
+        case 8:
+            if let fault = script.fault, fault.rejectsPath {
+                recorder.record("resume fstat")
+                send(context) {
+                    $0.writeInteger(UInt8(105)); $0.writeInteger(id)
+                    script.attributes(&$0, changed: fault == .changedDate, larger: fault == .changedSizeBeforePathReply)
+                }
+                if fault == .changedSizeBeforePathReply { recorder.record("sent changed size") }
+                return
+            }
+            let changed = !retry && script.changeDate && recorder.requests.contains("probe " + name)
+            send(context) { $0.writeInteger(UInt8(105)); $0.writeInteger(id); script.attributes(&$0, changed: changed) }
+        case 5:
+            guard let offset: UInt64 = body.readInteger(), let length: UInt32 = body.readInteger(),
+                  offset <= script.original.count else { return status(id, code: 5, context: context) }
+            if let fault = script.fault {
+                script.resumeOffsets.add(offset)
+                if fault == .overlongPayload {
+                    if offset == script.original.count - 1 { return data(Data([66, 33])) }
+                } else {
+                    let half = FolderGETScript.block / 2
+                    switch script.resumeOffsets.values.count {
+                    case 1:
+                        var bytes = Data(repeating: 66, count: half)
+                        if fault == .changedOverlap || fault == .blockedTruncate { bytes[half - 1] = 68 }
+                        if fault == .blockedTruncate {
+                            let loop = context.eventLoop
+                            let bound = NIOLoopBoundBox((self, context, bytes), eventLoop: loop)
+                            recorder.record("held overlap")
+                            Task {
+                                await script.probe.wait()
+                                loop.execute {
+                                    let (handler, context, bytes) = bound.value
+                                    guard context.channel.isActive else { return }
+                                    handler.send(context) {
+                                        $0.writeInteger(UInt8(103)); $0.writeInteger(id)
+                                        $0.writeInteger(UInt32(bytes.count)); $0.writeBytes(bytes)
+                                    }
+                                }
+                            }
+                            return
+                        }
+                        return data(bytes)
+                    case 2 where fault == .emptyOverlap: return status(id, code: 1, context: context)
+                    case 2 where fault == .overlongOverlap: return data(Data(repeating: 66, count: half + 1))
+                    default: return status(id, code: 3, context: context)
+                    }
+                }
+            }
+            if retry { (name == "file" ? script.fileOffsets : script.peerOffsets).add(offset) }
+            if offset < script.original.count {
+                let bytes = retry && name == "file" && script.resumeFault?.agrees != true ? script.rewritten : script.original
+                return data(bytes.dropFirst(Int(offset)).prefix(min(Int(length), 32 * 1024)))
+            }
+            recorder.record("probe " + name)
+            if retry || name == "peer" || script.resumeFault != nil { return status(id, code: 1, context: context) }
+            let loop = context.eventLoop
+            let bound = NIOLoopBoundBox((self, context), eventLoop: loop)
+            Task {
+                await script.probe.wait()
+                loop.execute {
+                    let (handler, context) = bound.value
+                    guard context.channel.isActive else { return }
+                    if script.changeDate { return handler.status(id, code: 1, context: context) }
+                    handler.send(context) { $0.writeInteger(UInt8(103)); $0.writeInteger(id); $0.writeFakeString("!") }
+                }
+            }
+        case 4:
+            recorder.record("close " + name)
+            if retry { return status(id, code: 0, context: context) }
+            let loop = context.eventLoop
+            let bound = NIOLoopBoundBox((self, context), eventLoop: loop)
+            Task {
+                await script.close.wait()
+                loop.execute {
+                    let (handler, context) = bound.value
+                    if context.channel.isActive { handler.status(id, code: script.changeDate ? 3 : 0, context: context) }
+                }
+            }
+        default: status(id, code: 8, context: context)
+        }
+    }
+
+    private func emptyFileAttributes(_ id: UInt32, context: ChannelHandlerContext) {
+        send(context) {
+            $0.writeInteger(UInt8(105)); $0.writeInteger(id)
+            $0.writeInteger(UInt32(13)) // size, permissions, access and modification times
+            $0.writeInteger(UInt64(0)); $0.writeInteger(UInt32(0o100600))
+            $0.writeInteger(UInt32(1_700_000_000)); $0.writeInteger(UInt32(1_700_000_000))
         }
     }
 
