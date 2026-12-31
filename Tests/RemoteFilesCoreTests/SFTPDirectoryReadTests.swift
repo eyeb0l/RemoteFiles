@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import os
 import Crypto
 import NIOCore
 import NIOPosix
@@ -118,6 +119,86 @@ final class SFTPDirectoryReadTests: XCTestCase {
                 catch let status as SFTPMessage.Status { XCTAssertEqual(status.errorCode, .failure) }
                 XCTAssertEqual(recorder.requests.last, "stat")
             }
+        }
+    }
+
+    func testAnOpaqueLinkTargetFailsTextDecodingButStillTakesItsName() async throws {
+        let path = "/fake/report.bin"
+        let state = OSAllocatedUnfairLock(initialState: LinkUpload(link: path))
+        let (sftp, _) = try await openWalk(FakeDirectory(entries: [], upload: state))
+        do {
+            _ = try await sftp.sendReadSymbolicLink(atPath: path).get()
+            XCTFail("A READLINK target that cannot be represented must not be repaired")
+        } catch SFTPError.invalidPayload(type: .name) {}
+        let kind = try await SFTPRemoteFileService.occupant(of: path, sftp: sftp)
+        XCTAssertEqual(kind, .symlink)
+    }
+
+    func testUploadPreservesADanglingLinkWithAnOpaqueTargetEvenWhenRenameWouldReplaceIt() async throws {
+        let local = temporaryURL(), bytes = Data("new report".utf8)
+        try bytes.write(to: local)
+        let partialName = UploadRequest.partialName(for: UUID()), partial = "/fake/" + partialName
+        let destination = "/fake/report.bin", saved = Data("saved partial".utf8)
+        for links in [false, true] {
+            for (conflict, late) in [(UploadConflictPolicy.fail, false), (.fail, true), (.keepBoth, false)] {
+                let initial = LinkUpload(link: late ? nil : destination, files: [partial: saved])
+                let state = OSAllocatedUnfairLock(initialState: initial)
+                let (service, profile, _) = try await transferWalk(FakeDirectory(entries: [], upload: state))
+                await service.host(profile).setPublishesWithHardLinks(links)
+                let offsets = LockedList<UInt64>()
+                do {
+                    let entry = try await service.uploadFile(profile: profile,
+                        request: .init(directory: "/fake", name: "report.bin", conflict: conflict, partialName: partialName, limit: 1024),
+                        source: LocalFileTransferSource(url: local), started: { _, offset in
+                            offsets.add(offset)
+                            if late { state.withLock { $0.link = destination } }
+                        }, progress: { _ in })
+                    XCTAssertEqual(conflict, .keepBoth)
+                    XCTAssertEqual(entry.name, "report 2.bin")
+                } catch RemoteUploadError.destinationExists("report.bin") {
+                    XCTAssertEqual(conflict, .fail)
+                }
+                let result = state.withLock { $0 }
+                XCTAssertEqual(result.link, destination)
+                let sent = late || conflict == .keepBoth
+                let expected = conflict == .fail ? [partial: late ? bytes : saved] : ["/fake/report 2.bin": bytes]
+                XCTAssertEqual(result.files, expected)
+                XCTAssertEqual(offsets.values, sent ? [0] : [])
+                XCTAssertEqual(result.readlinks, 0)
+                XCTAssertEqual(result.refusedHardLinks.first, links && sent ? destination : nil)
+            }
+        }
+    }
+
+    func testUploadNeverContinuesThroughAnOpaqueLinkBeforeOrDuringResume() async throws {
+        let local = temporaryURL(), bytes = Data("prefix and the rest".utf8), prefix = Data(bytes.prefix(6))
+        try bytes.write(to: local)
+        let source = LocalFileTransferSource(url: local), version = try await source.describe()
+        XCTAssertTrue(version.allowsResume)
+        let name = UploadRequest.partialName(for: UUID()), partial = "/fake/" + name
+        for (swap, omitType) in [(false, false), (true, false), (false, true), (true, true)] {
+            var initial = LinkUpload(link: swap ? nil : partial, files: [LinkUpload.target: prefix], omitLinkType: omitType)
+            if swap { initial.files[partial] = prefix; initial.replaceOnOpen = partial }
+            let state = OSAllocatedUnfairLock(initialState: initial)
+            let (service, profile, _) = try await transferWalk(FakeDirectory(entries: [], upload: state))
+            await service.host(profile).setPublishesWithHardLinks(false)
+            let offsets = LockedList<UInt64>()
+            do {
+                let entry = try await service.uploadFile(profile: profile,
+                    request: .init(directory: "/fake", name: "report.bin", conflict: .fail, partialName: name,
+                                   resumeVersion: version, limit: 1024),
+                    source: source, started: { offsets.add($1) }, progress: { _ in })
+                XCTAssertFalse(omitType)
+                XCTAssertEqual(entry.path, "/fake/report.bin")
+            } catch RemoteUploadError.refused { XCTAssertTrue(omitType) }
+            let result = state.withLock { $0 }
+            XCTAssertEqual(offsets.values, omitType ? [] : [0])
+            XCTAssertEqual(result.openedTarget, swap)
+            XCTAssertEqual(result.link, omitType ? partial : nil)
+            var expected = [LinkUpload.target: prefix]
+            if !omitType { expected["/fake/report.bin"] = bytes }
+            XCTAssertEqual(result.files, expected)
+            XCTAssertEqual(result.readlinks, 0)
         }
     }
 
@@ -785,6 +866,87 @@ final class SFTPDirectoryReadTests: XCTestCase {
     }
 }
 
+/// One synthetic link with the raw target byte 0xff, which cannot be a local APFS filename.
+/// STAT and OPEN follow the link. RENAME replaces an occupied name. The target handle stays
+/// distinct from the path so a write to an already open target cannot go unnoticed.
+private struct LinkUpload: Sendable {
+    static let target = "target-handle"
+    var link: String?
+    var files: [String: Data] = [:]
+    var omitLinkType = false
+    var replaceOnOpen: String?
+    var openedTarget = false
+    var readlinks = 0
+    var refusedHardLinks: [String] = []
+
+    mutating func reply(to type: UInt8, id: UInt32, payload: ByteBuffer) -> ByteBuffer {
+        var packet = payload
+        func response(_ code: UInt8, _ write: (inout ByteBuffer) -> Void) -> ByteBuffer {
+            var bytes = ByteBuffer()
+            bytes.writeInteger(code); bytes.writeInteger(id); write(&bytes)
+            return bytes
+        }
+        func status(_ code: UInt32) -> ByteBuffer {
+            response(101) { $0.writeInteger(code); $0.writeFakeString(""); $0.writeFakeString("") }
+        }
+        guard let path = packet.readFakeString() else { return status(5) }
+        switch type {
+        case 7, 17: // LSTAT, STAT
+            let isLink = type == 7 && path == link
+            let data = files[path == link ? Self.target : path]
+            guard path == "/fake" || isLink || data != nil else { return status(2) }
+            return response(105) {
+                $0.writeInteger(UInt32(isLink && omitLinkType ? 1 : 5))
+                $0.writeInteger(UInt64(isLink ? 1 : data?.count ?? 0))
+                if isLink && omitLinkType { return }
+                $0.writeInteger(UInt32(path == "/fake" ? 0o040700 : isLink ? 0o120777 : 0o100600))
+            }
+        case 19: // READLINK
+            readlinks += 1
+            guard path == link else { return status(4) }
+            return response(104) {
+                $0.writeInteger(UInt32(1)); $0.writeInteger(UInt32(1)); $0.writeInteger(UInt8(0xff))
+                $0.writeFakeString(""); $0.writeInteger(UInt32(0))
+            }
+        case 3: // OPEN
+            guard let flags: UInt32 = packet.readInteger() else { return status(5) }
+            if path == replaceOnOpen { replaceOnOpen = nil; files[path] = nil; link = path }
+            if flags & 0x20 != 0 {
+                guard path != link, files[path] == nil else { return status(4) }
+                files[path] = Data()
+            }
+            let handle = path == link ? Self.target : path
+            guard files[handle] != nil else { return status(2) }
+            if handle == Self.target { openedTarget = true }
+            return response(102) { $0.writeFakeString(handle) }
+        case 5, 6: // READ, WRITE
+            guard let offset: UInt64 = packet.readInteger(), let count: UInt32 = packet.readInteger(),
+                  let data = files[path], offset <= data.count else { return status(5) }
+            if type == 5 {
+                let bytes = data.dropFirst(Int(offset)).prefix(Int(count))
+                return response(103) { $0.writeInteger(UInt32(bytes.count)); $0.writeBytes(bytes) }
+            }
+            guard offset == data.count, let bytes = packet.readBytes(length: Int(count)) else { return status(5) }
+            files[path]?.append(contentsOf: bytes)
+            return status(0)
+        case 4, 10: return status(0) // CLOSE, FSETSTAT
+        case 13: // REMOVE
+            if path == link { link = nil } else { files[path] = nil }
+            return status(0)
+        case 18: // RENAME
+            guard let destination = packet.readFakeString(), let data = files.removeValue(forKey: path) else { return status(2) }
+            if destination == link { link = nil }
+            files[destination] = data
+            return status(0)
+        case 200 where path == "hardlink@openssh.com":
+            guard packet.readFakeString() != nil, let destination = packet.readFakeString() else { return status(5) }
+            refusedHardLinks.append(destination)
+            return status(8)
+        default: return status(8)
+        }
+    }
+}
+
 private struct FakeDirectory: Sendable {
     var entries: [String]
     var batch = 100
@@ -814,6 +976,7 @@ private struct FakeDirectory: Sendable {
     /// Independent handles answering one regular file per READDIR, alongside the scripted root.
     var children: [String: [String]] = [:]
     var stallClose = false
+    var upload: OSAllocatedUnfairLock<LinkUpload>?
 }
 
 private final class FakeRecorder: @unchecked Sendable {
@@ -1017,6 +1180,11 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
             return send(context) { $0.writeInteger(UInt8(2)); $0.writeInteger(UInt32(3)) }
         }
         guard let id: UInt32 = packet.readInteger() else { return }
+        if type != 16, let upload = directory.upload { // REALPATH uses the ordinary fixture.
+            let payload = packet
+            var response = upload.withLock { $0.reply(to: type, id: id, payload: payload) }
+            return send(context) { $0.writeBuffer(&response) }
+        }
         switch type {
         case 3: // OPEN
             recorder.record("open")

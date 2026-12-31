@@ -1997,24 +1997,20 @@ extension SFTPRemoteFileService: BatchedTransferring {
             // name is taken. Each answer is judged in the order that makes it safe, the folder first.
             let resolved = sftp.sendRealPath(atPath: directory)
             let described = sftp.sendAttributes(at: directory)
-            let partialAttributes = sftp.sendAttributes(at: partialPath)
-            let partialLink = sftp.sendReadSymbolicLink(atPath: partialPath)
-            let taken = sftp.sendAttributes(at: finalPath)
+            let partialName = PendingOccupant(of: partialPath, sftp: sftp)
+            let finalName = PendingOccupant(of: finalPath, sftp: sftp)
             guard try await resolved.get().utf8.elementsEqual(directory.utf8) else { throw RemoteUploadError.destinationMoved }
             guard Self.entry(name: "", path: directory, attributes: try await described.get()).kind == .directory else {
                 throw RemoteUploadError.destinationMoved
             }
-            let partial = try? await partialAttributes.get()
-            // A link under the partial name was not made by this app; it is removed, never written through.
-            var partialIsLink = (try? await partialLink.get()) != nil
-            let occupied = (try? await taken.get()) != nil
+            let (partial, partialIsLink) = try await partialName.partialFile()
+            let occupied = try await finalName.kind() != nil
             // Known before a byte is sent, so a large file isn't sent only to be refused its name.
             if request.conflict == .fail, occupied { throw RemoteUploadError.destinationExists(request.name) }
 
             var start: UInt64 = 0
             var opened: SFTPFile?
-            if let resume = request.resumeVersion, resume == version, version.allowsResume, !partialIsLink, let partial,
-               Self.entry(name: "", path: partialPath, attributes: partial).kind == .file,
+            if let resume = request.resumeVersion, resume == version, version.allowsResume, let partial,
                let length = partial.size, length > 0, length <= version.size {
                 let candidate = try await sftp.openFile(filePath: partialPath, flags: [.read, .write])
                 do {
@@ -2022,10 +2018,9 @@ extension SFTPRemoteFileService: BatchedTransferring {
                     // now, before anything is written: a link put there since is not continued through, and is
                     // removed below. One swapped in and out for an instant is not caught; SFTP can't refuse to
                     // follow a link as it opens a name.
-                    let linkedSince = sftp.sendReadSymbolicLink(atPath: partialPath)
+                    let current = PendingOccupant(of: partialPath, sftp: sftp)
                     let matches = try await Self.partialMatches(candidate, length: length, readSource: readSource, activity: activity)
-                    if (try? await linkedSince.get()) != nil { partialIsLink = true }
-                    if matches, !partialIsLink {
+                    if try await current.partialFile().file != nil, matches {
                         opened = candidate; start = length
                     } else { try await candidate.close() }
                 } catch {
@@ -2185,21 +2180,30 @@ extension SFTPRemoteFileService: BatchedTransferring {
     }
 
     /// The question of what is under a name, already sent, so that its answer can come with others.
+    /// LSTAT describes the name itself. Even a dangling link or a link whose target isn't UTF-8
+    /// takes a name, and neither can be continued as a partial file.
     struct PendingOccupant {
-        let path: String
-        let described: EventLoopFuture<SFTPFileAttributes>
-        let link: EventLoopFuture<String>
+        private let described: EventLoopFuture<SFTPFileAttributes>
         init(of path: String, sftp: SFTPClient) {
-            self.path = path
-            described = sftp.sendAttributes(at: path)
-            link = sftp.sendReadSymbolicLink(atPath: path)
+            described = sftp.sendLinkAttributes(at: path)
+        }
+        private func attributes() async throws -> SFTPFileAttributes? {
+            do { return try await described.get() }
+            catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return nil }
         }
         func kind() async throws -> RemoteEntry.Kind? {
-            // STAT follows a link, so it describes what the link leads to. A link is a link whatever that is:
-            // one to a folder is replaced as a link, and the folder is left alone.
-            guard (try? await link.get()) == nil else { return .symlink }
-            do { return SFTPRemoteFileService.entry(name: "", path: path, attributes: try await described.get()).kind }
-            catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return nil }
+            guard let value = try await attributes() else { return nil }
+            return SFTPRemoteFileService.entryKind(value) ?? .other
+        }
+        /// A planted link can be removed by name but never supplies resume attributes.
+        /// Leave an unidentified partial untouched, including on the check after OPEN.
+        func partialFile() async throws -> (file: SFTPFileAttributes?, isLink: Bool) {
+            guard let value = try await attributes() else { return (nil, false) }
+            switch SFTPRemoteFileService.entryKind(value) {
+            case .file: return (value, false)
+            case .symlink: return (nil, true)
+            default: throw RemoteUploadError.refused
+            }
         }
     }
 
