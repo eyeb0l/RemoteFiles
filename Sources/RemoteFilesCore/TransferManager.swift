@@ -561,7 +561,7 @@ public final class TransferManager {
             if !used.contains(where: { ($0 as AnyObject) === (next.service as AnyObject) }) { used.append(next.service) }
             // The worker's own task may be cancelled, and the removal must still be asked for.
             let epoch = next.epoch, generation = UUID()
-            let cleanup = Task<Void, Never> {
+            let cleanup = Task<Void, Never> { [self] in
                 guard !Task.isCancelled, self.isForeground, self.cleanupEpoch == epoch else { return }
                 let item = next.item
                 let restore = item.mayHaveBackup ? item.filename : nil
