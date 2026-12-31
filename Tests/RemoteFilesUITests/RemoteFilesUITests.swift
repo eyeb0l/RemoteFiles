@@ -216,6 +216,64 @@ final class RemoteFilesUITests: XCTestCase {
         }
     }
 
+    func testLongTitleStaysClearOfTheReadersControlsAfterACancelledBackSwipe() {
+        let app = launchDemoProjects()
+        renameExample(to: "Example-2119869351289630953-0123456789", in: app).tap()
+        let title = "Example-2119869351289630953-0123456789.swift"
+        expectTitle(title, clearOf: "Save Original to Files", in: app)
+        cancelBackSwipe(in: app)
+        expectTitle(title, clearOf: "Save Original to Files", in: app)
+    }
+
+    func testLongTitleStaysClearOfTheOfflineReadersControlsAfterACancelledBackSwipe() {
+        let app = launchDemoProjects()
+        let title = "Example-2119869351289630953-0123456789.swift"
+        let row = renameExample(to: "Example-2119869351289630953-0123456789", in: app)
+        keepOffline(in: app) { row.press(forDuration: 1) }
+        app.homeButton.tap()
+        let library = app.buttons["offline-library"]
+        XCTAssertTrue(library.waitForExistence(timeout: 10)); library.tap()
+        let file = app.buttons["offline-file-" + title]
+        XCTAssertTrue(file.waitForExistence(timeout: 10)); file.tap()
+        expectTitle(title, clearOf: "Share Original", in: app)
+        cancelBackSwipe(in: app)
+        expectTitle(title, clearOf: "Share Original", in: app)
+        app.navigationBars.buttons["Offline Files"].tap()
+        XCTAssertTrue(file.waitForExistence(timeout: 5)); file.press(forDuration: 1)
+        app.buttons["Remove Offline Copy"].tap()
+    }
+
+    /// Demo has no file with a long name. A new name starting with "Example" keeps the row in the first screenful.
+    private func renameExample(to stem: String, in app: XCUIApplication) -> XCUIElement {
+        func row(_ name: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name + ",")).firstMatch
+        }
+        app.choose("Rename…", fromMenuOf: row("Example.swift"))
+        let field = app.textFields["rename-field"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
+        field.typeAndWait(stem)
+        app.alerts.buttons["Rename"].firstMatch.tap()
+        let renamed = row(stem + ".swift")
+        XCTAssertTrue(renamed.waitForExistence(timeout: 10), app.debugDescription)
+        return renamed
+    }
+
+    /// Starts the swipe back from the left edge, then lets go before it is far enough to leave.
+    private func cancelBackSwipe(in app: XCUIApplication) {
+        let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+        edge.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5)),
+                   withVelocity: .slow, thenHoldForDuration: 0.5)
+    }
+
+    private func expectTitle(_ title: String, clearOf button: String, in app: XCUIApplication) {
+        let title = app.navigationBars.staticTexts[title].firstMatch, button = app.navigationBars.buttons[button]
+        XCTAssertTrue(button.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(title.waitForExistence(timeout: 5), app.debugDescription)
+        let clear = NSPredicate { _, _ in title.frame.width > 0 && title.frame.maxX <= button.frame.minX }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: clear, object: nil)], timeout: 5), .completed,
+                       "the title at \(title.frame) runs under the controls at \(button.frame)")
+    }
+
     func testOfflineCopyHeadingAndMissingDocumentLinks() throws {
         let app = openDemoOfflineNavigationGuide()
         let reader = app.scrollViews["Rendered Markdown document"].firstMatch
