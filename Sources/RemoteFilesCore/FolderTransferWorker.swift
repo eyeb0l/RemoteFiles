@@ -28,8 +28,10 @@ struct FolderFileWindow {
     var put: FolderPutOccupancy?
 
     mutating func configurePut(files count: Int, skipped: Int) {
-        put?.configure(files: count, skipped: skipped, width: files, latency: latency,
-                       alone: activity.alone, capacity: capacity)
+        guard put != nil else { return }
+        let width = files, sample = latency, alone = activity.alone, available = capacity
+        put?.configure(files: count, skipped: skipped, width: width, latency: sample,
+                       alone: alone, capacity: available)
     }
     #endif
 
@@ -93,7 +95,11 @@ struct FolderFileWindow {
         }
         #if REMOTEFILES_SFTP_BENCHMARK
         // Keep the controller's actual width and ACK deadline unchanged.
-        let limit = put?.limit(width: files, size: size, resume: resume, alone: activity.alone, capacity: capacity) ?? files
+        var limit = files
+        if put != nil {
+            let width = files, alone = activity.alone, available = capacity
+            limit = put?.limit(width: width, size: size, resume: resume, alone: alone, capacity: available) ?? width
+        }
         guard active < limit, active == 0 || (size <= bytes && reserved <= bytes - size) else { return false }
         #else
         guard active < files, active == 0 || (size <= bytes && reserved <= bytes - size) else { return false }
