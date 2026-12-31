@@ -74,6 +74,8 @@ struct FolderFileWindow {
         if adaptive, files > Self.distantFiles, !activity.alone { files = Self.distantFiles }
         // Empty files have no READ to time, so they never reach a decision.
         if adaptive, files > Self.distantFiles, unchecked >= 128 { limitToCapacity() }
+        // Only a file that can end a measurement of the route is held back by it.
+        let limit = size > 0 && size <= smallLimit && !resume ? limit : files
         guard active < (refillsHeld && adaptive ? min(limit, Self.ordinary) : limit),
               active == 0 || (size <= bytes && reserved <= bytes - size) else { return false }
         // The checked-size reader may issue a one-byte EOF probe alongside
@@ -229,14 +231,15 @@ extension FolderFileWindow {
         private var unseen = 0
         private var unclear = 0
         private var patience = 2
-        private var last = Duration.zero
+        private var last = (median: Duration.zero, width: 0)
         /// How far above the fastest reply the route's own variation puts an ordinary one.
         private var spread = Duration.zero
         /// Fewer files than the width, for one decision that measures the route.
         private(set) var narrow: Int?
 
         /// Other people browsing the same server wait behind our queue too.
-        /// Add at most half a round trip to each of theirs, and at most 40 ms.
+        /// Add at most half a round trip to each of theirs, and at most 40 ms,
+        /// beyond what the route itself varies.
         private var allowance: Duration { min(.milliseconds(40), base / 2) }
         var late: Duration { base + spread + allowance }
         /// The most variation to believe. A longer wait is an overload.
@@ -264,13 +267,15 @@ extension FolderFileWindow {
             since = now + base * 3
             guard narrow == nil else {
                 narrow = nil
-                doubling = true
-                // Our own queue halves with the width, and an uneven route does not.
-                spread = min(mostSpread, max(.zero, middle * 2 - last - base))
+                // Above its starting width the window may already fit the route.
+                doubling = files <= FolderFileWindow.distantFiles
+                // Our own queue halves with the files in flight, and an uneven
+                // route does not. Something else may have kept them the same.
+                if width * 4 <= last.width * 3 { spread = min(mostSpread, max(.zero, middle * 2 - last.median - base)) }
                 return files
             }
             let median = max(base, middle)
-            last = median
+            last = (median, width)
             spread = min(spread, median - base)
             let clear = median <= base + spread + allowance / 2
             unseen = fastest > base + allowance / 2 ? unseen + 1 : 0
@@ -279,9 +284,9 @@ extension FolderFileWindow {
                 // The route is longer or uneven, or our own queue never empties.
                 // Half the width empties an allowed queue, so what is left is
                 // the route. That holds below the ordinary width too. The next
-                // decision restores the width. Eight decisions are some fifty
-                // round trips, so it costs little. The first comes sooner, as
-                // most folders on an uneven route would be done by then.
+                // decision restores the width. Eight decisions take many round
+                // trips, so it costs little. The first comes sooner, as most
+                // folders on an uneven route would be done by then.
                 unseen = 0
                 unclear = 0
                 patience = 8
