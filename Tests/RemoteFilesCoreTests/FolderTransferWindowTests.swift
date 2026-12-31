@@ -691,6 +691,70 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
+    func testAnUploadThatFitsAtItsFirstWidthNeverFailsForGrowing() {
+        for (trip, first) in [(20, 32), (40, 64), (150, 100)] {
+            for handles in [64, 100, 110] where handles >= first {
+                var window = candidate(total: 5000, direction: .upload, trip: trip)
+                var server = RollingServer(upload: true, trip: { _ in Double(trip) / 1000 })
+                server.handles = handles
+                let run = server.run(&window, files: 5000)
+                XCTAssertGreaterThan(run.refused, 0, "\(trip) ms, \(handles) handles")
+                XCTAssertEqual(run.failed, 0, "\(trip) ms, \(handles) handles")
+                XCTAssertEqual(run.finished, 5000, "\(trip) ms, \(handles) handles")
+                XCTAssertEqual(window.files, first, "\(trip) ms, \(handles) handles")
+                XCTAssertLessThan(run.seconds, 5000.0 / Double(first) * 8 * Double(trip) / 1000 * 1.05, "\(trip) ms, \(handles) handles")
+            }
+        }
+        // Even the first width may be too much for a server.
+        for handles in [16, 64] {
+            var window = candidate(total: 5000, direction: .upload)
+            var server = RollingServer(upload: true)
+            server.handles = handles
+            let run = server.run(&window, files: 5000)
+            XCTAssertEqual(run.refused, 100 - handles)
+            XCTAssertEqual(run.failed, 0)
+            XCTAssertEqual(window.files, min(32, handles))
+        }
+    }
+
+    func testAnUploadRefusedForAnotherReasonIsTriedTwiceAndLeavesTheOrdinaryWindow() {
+        for denied: Set in [[10], [2000], [2000, 2050, 3000]] {
+            var window = candidate(total: 5000, direction: .upload)
+            var server = RollingServer(upload: true)
+            server.denied = denied
+            let run = server.run(&window, files: 5000)
+            XCTAssertLessThanOrEqual(run.refused, 2 * denied.count)
+            XCTAssertGreaterThanOrEqual(run.retried, 1)
+            XCTAssertEqual(run.failed, denied.count)
+            XCTAssertEqual(run.finished, 5000 - denied.count)
+            XCTAssertEqual(window.files, 32)
+        }
+        // Thirty-two files are never too many, so the refusal is final.
+        var narrow = candidate(total: 500, direction: .upload, trip: 5)
+        var server = RollingServer(upload: true, trip: { _ in 0.005 })
+        server.denied = [10]
+        let run = server.run(&narrow, files: 500)
+        XCTAssertEqual(run.refused, 1)
+        XCTAssertEqual(run.failed, 1)
+        XCTAssertEqual(narrow.files, 32)
+    }
+
+    func testTheDelayOfATooWideUploadDoesNotNarrowTheNextWindow() {
+        let now = ContinuousClock.now, late = DownloadProgress(receivedBytes: 1024, totalBytes: 1024)
+        var window = candidate(direction: .upload)
+        for i in 0..<2 { burst(&window, at: now + .seconds(i)) }
+        XCTAssertEqual(window.files, 128)
+        for expected in [100, 32] {
+            let id = UUID()
+            window.observe(.init(totalBytes: 1024), id: id, size: 1024, at: now + .seconds(3))
+            if expected == 100 { XCTAssertTrue(window.deferRead(UUID(), retried: false)) }
+            window.observe(late, id: id, size: 1024, at: now + .seconds(4))
+            window.finish(id, size: 1024, resume: false)
+            if expected == 100 { window.drained() }
+            XCTAssertEqual(window.files, expected, "From here on, one late reply counts as it did before")
+        }
+    }
+
     func testAFailedFileLeavesTheWindowAlone() {
         var window = candidate()
         burst(&window, at: .now)
@@ -1310,7 +1374,7 @@ final class FolderTransferWindowTests: XCTestCase {
 
     func testALargeUploadStopsAtTheJournalsRecoveryLimit() async throws {
         let timeline = WindowTimeline(), count = 640, directory = temporaryURL()
-        let server = WindowServer(count: count, bytes: 1024, timeline: timeline)
+        let server = WindowServer(count: count, bytes: 1024, handles: FolderFileWindow.maximum, timeline: timeline)
         let (manager, job) = try start(server, direction: .upload, source: uploadSource(count), directory: directory)
         try await readyToWiden(server, timeline)
         for _ in 0..<2 {
@@ -1340,6 +1404,124 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(manager.items.first?.completedFiles, count)
         XCTAssertEqual(attempts.count, count)
         XCTAssertTrue(attempts.values.allSatisfy { $0 == 1 })
+    }
+
+    func testUploadsRefusedByAFullServerWaitForTheOthersAndAreTriedOnceMore() async throws {
+        for (count, handles) in [(128, 64), (640, 110)] {
+            let timeline = WindowTimeline()
+            let server = WindowServer(count: count, bytes: 1024, handles: handles, timeline: timeline)
+            let (manager, _) = try start(server, direction: .upload, source: uploadSource(count))
+            if handles > 100 {
+                try await readyToWiden(server, timeline)
+                await server.releaseHeld()
+            }
+            try await waitUntil("every refused file set aside, and one upload still held") {
+                let held = await server.held, open = await server.open, refused = await server.refusals
+                guard refused > 0, timeline.deferred == refused else { return false }
+                if held > 1 { await server.releaseHeld(held - 1) }
+                return held == 1 && open == 1
+            }
+            // The saved refusals are not failures while the files can still finish.
+            XCTAssertEqual(manager.items.first?.failed, 0)
+            let during = await server.attempts
+            XCTAssertTrue(during.values.allSatisfy { $0 == 1 }, "No retry before the last upload is done")
+            await server.releaseAll()
+            try await waitUntil { manager.activeID == nil }
+            let result = try XCTUnwrap(manager.items.first)
+            XCTAssertEqual(result.state, .completed, result.message ?? "")
+            XCTAssertEqual(result.failed, 0)
+            XCTAssertEqual(result.completedFiles, count)
+            let attempts = await server.attempts, refused = await server.refusals
+            let early = await server.overlappedRetry, published = await server.published
+            XCTAssertFalse(early)
+            XCTAssertEqual(attempts.count, count)
+            XCTAssertTrue(attempts.values.allSatisfy { (1...2).contains($0) })
+            XCTAssertEqual(attempts.values.filter { $0 == 2 }.count, refused)
+            XCTAssertEqual(published.count, count)
+        }
+    }
+
+    func testOnlyAGenericOpenRefusalOfAnUploadIsTriedAgainAndOnlyOnce() async throws {
+        // A generic refusal can also be a full disk or a policy.
+        let server = WindowServer(count: 100, bytes: 1024, refusing: [5: .failure, 6: .permissionDenied, 7: .noSuchFile])
+        await server.releaseAll()
+        let (manager, _) = try start(server, direction: .upload, source: uploadSource(100))
+        try await waitUntil { manager.activeID == nil }
+        let result = try XCTUnwrap(manager.items.first)
+        XCTAssertEqual(result.state, .failed)
+        XCTAssertEqual(result.failed, 3)
+        XCTAssertEqual(result.awaitingConfirmation, 0)
+        XCTAssertEqual(result.completedFiles, 97)
+        let attempts = await server.attempts, marker = await server.marker
+        XCTAssertEqual(attempts.filter { $0.value != 1 }, [5: 2])
+        XCTAssertNotNil(marker)
+
+        // Thirty-two uploads are never too many, so nothing is tried again.
+        let ordinary = WindowServer(count: 100, bytes: 1024, refusing: [5: .failure])
+        ordinary.folderTiming.record(lookup: .milliseconds(2), followUp: .milliseconds(2))
+        await ordinary.releaseAll()
+        let (second, _) = try start(ordinary, direction: .upload, source: uploadSource(100))
+        try await waitUntil { second.activeID == nil }
+        XCTAssertEqual(second.items.first?.failed, 1)
+        let once = await ordinary.attempts
+        XCTAssertTrue(once.values.allSatisfy { $0 == 1 })
+    }
+
+    func testARefusedUploadThatLeftItsNameBehindIsNotWrittenAgain() async throws {
+        let server = WindowServer(count: 100, bytes: 1024, handles: 64, leavesNames: true)
+        let (manager, _) = try start(server, direction: .upload, source: uploadSource(100))
+        try await waitUntil { await server.refusals == 36 }
+        await server.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let result = try XCTUnwrap(manager.items.first)
+        XCTAssertEqual(result.state, .failed)
+        XCTAssertEqual(result.failed, 36)
+        XCTAssertEqual(result.awaitingConfirmation, 0)
+        XCTAssertEqual(result.completedFiles, 64)
+        let attempts = await server.attempts, opens = await server.refusals, published = await server.published
+        XCTAssertEqual(attempts.values.filter { $0 == 2 }.count, 36)
+        XCTAssertEqual(opens, 36, "A name that is taken gets no second OPEN")
+        XCTAssertEqual(published.count, 64)
+    }
+
+    func testStoppingWhileRefusedUploadsWaitSavesThemAsFailed() async throws {
+        let timeline = WindowTimeline(), directory = temporaryURL()
+        let server = WindowServer(count: 100, bytes: 1024, handles: 64, timeline: timeline)
+        let (manager, job) = try start(server, direction: .upload, source: uploadSource(100), directory: directory)
+        try await waitUntil { timeline.deferred == 36 }
+        await server.releaseHeld(63)
+        try await waitUntil { await server.published.count == 63 }
+        manager.pause(job.id)
+        await server.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let attempts = await server.attempts
+        XCTAssertTrue(attempts.values.allSatisfy { $0 == 1 })
+        let reopened = try FolderTransferManager(directory: directory)
+        for saved in [manager.items.first, reopened.items.first] {
+            XCTAssertEqual(saved?.state, .paused)
+            XCTAssertEqual(saved?.completedFiles, 63)
+            XCTAssertEqual(saved?.failed, 36)
+            XCTAssertEqual(saved?.awaitingConfirmation, 1)
+        }
+
+        // Stop once the first sixteen retries are under way.
+        let narrow = WindowServer(count: 100, bytes: 1024, handles: 16)
+        let (second, other) = try start(narrow, direction: .upload, source: uploadSource(100))
+        try await waitUntil("sixteen held and the rest refused") {
+            let held = await narrow.held, refused = await narrow.refusals
+            return held == 16 && refused == 84
+        }
+        await narrow.releaseHeld()
+        try await waitUntil("sixteen retries") {
+            let held = await narrow.held, published = await narrow.published.count
+            return held == 16 && published == 16
+        }
+        second.pause(other.id)
+        await narrow.releaseAll()
+        try await waitUntil { second.activeID == nil }
+        XCTAssertEqual(second.items.first?.completedFiles, 16)
+        XCTAssertEqual(second.items.first?.failed, 68)
+        XCTAssertEqual(second.items.first?.awaitingConfirmation, 16)
     }
 
     func testWidenedUploadsKeepMarkerAndPublicationBarriersAndNeverReplayAmbiguousFailures() async throws {
@@ -1389,10 +1571,15 @@ private struct RollingServer {
     var publication = 0.0
     /// Seconds a HARDLINK takes on a server that answers others meanwhile.
     var publicationDelay = 0.0
+    /// Files an upload may have open at once. The server refuses the next OPEN.
+    var handles = Int.max
+    /// Files whose OPEN it refuses for some other reason, every time.
+    var denied = Set<Int>()
 
     struct Run {
         var seconds = 0.0
         var finished = 0
+        var refused = 0, retried = 0, failed = 0
         /// Each new width, with the most files active under the last one.
         var widths: [(at: Double, files: Int, busiest: Int)] = []
         /// What a request from someone else would have waited.
@@ -1409,6 +1596,7 @@ private struct RollingServer {
         var result = Run(), replies: [(at: Double, file: Int, trip: Int)] = []
         var next = 0, active = 0, reserved: UInt64 = 0, busiest = 0, idle = 0.0, now = 0.0, width = window.files
         var reached = 0.0, returned = 0.0
+        var open = 0, rejected = Set<Int>(), aside: [Int] = [], again = Set<Int>(), retries = ArraySlice<Int>()
         /// Bytes sent within the same two milliseconds share a delay.
         func vary(_ seed: UInt64) -> Double {
             var bits = (UInt64(now * 500) &+ seed &+ self.seed << 40) &* 0x9e37_79b9_7f4a_7c15
@@ -1419,6 +1607,9 @@ private struct RollingServer {
         func send(_ file: Int, _ leg: Int) {
             let arrival = max(reached, now + trip(now) / 2 + vary(1))
             reached = arrival
+            if upload, leg == 1 {
+                if open < handles, !denied.contains(file) { open += 1 } else { rejected.insert(file) }
+            } else if upload, leg == 3 { open -= 1 }
             result.waits.append((now, max(0, idle - arrival)))
             let publishing = upload && leg == 5
             // A READ or WRITE carries the file, so a larger one holds the link.
@@ -1430,11 +1621,17 @@ private struct RollingServer {
             replies.insert(reply, at: (replies.lastIndex { $0.at <= reply.at } ?? -1) + 1)
         }
         func refill() {
-            while next < files, window.admit(size: size(next), resume: false, active: active, reserved: reserved) {
+            if active == 0, !aside.isEmpty {
+                retries = aside[...]
+                aside.removeAll()
+                window.drained()
+            }
+            while aside.isEmpty, let file = retries.first ?? (next < files ? next : nil),
+                  window.admit(size: size(file), resume: false, active: active, reserved: reserved) {
+                if retries.popFirst() == nil { next += 1 }
                 active += 1
-                reserved += size(next)
-                send(next, 0)
-                next += 1
+                reserved += size(file)
+                send(file, 0)
             }
             busiest = max(busiest, active)
         }
@@ -1442,6 +1639,22 @@ private struct RollingServer {
         while !replies.isEmpty {
             let reply = replies.removeFirst(), id = ids[reply.file], bytes = size(reply.file)
             now = reply.at
+            if reply.trip == 1, rejected.remove(reply.file) != nil {
+                result.refused += 1
+                if active > 1 || !aside.isEmpty, window.deferRead(id, retried: again.contains(reply.file)) {
+                    result.retried += 1
+                    again.insert(reply.file)
+                    aside.append(reply.file)
+                } else {
+                    result.failed += 1
+                    window.fileFailed(lasting: false)
+                }
+                window.finish(id, size: bytes, resume: false)
+                active -= 1
+                reserved -= bytes
+                refill()
+                continue
+            }
             switch reply.trip {
             case payload - 1: window.observe(.init(totalBytes: bytes), id: id, size: bytes, at: instant())
             case payload:
@@ -1623,9 +1836,14 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     nonisolated var downloadCheckFailed: Bool { checkFailed.withLock { $0 } }
     private var checkDrain: CheckedContinuation<Void, Never>?
     private let denyChild: Bool
+    private let refusing: [Int: SFTPStatusCode]
+    /// Some servers create the file before they find that they cannot keep it open.
+    private let leavesNames: Bool
+    private var leftNames = Set<UUID>()
 
     init(count: Int, bytes: Int, handles: Int = 100, errors: Bool = false, timeline: WindowTimeline? = nil,
-         child: Bool = false, denyChild: Bool = false, failListing: Bool = false, sizeQueue: SizeProbeQueue? = nil) {
+         child: Bool = false, denyChild: Bool = false, failListing: Bool = false, sizeQueue: SizeProbeQueue? = nil,
+         refusing: [Int: SFTPStatusCode] = [:], leavesNames: Bool = false) {
         self.count = count
         self.bytes = bytes
         self.handles = handles
@@ -1635,6 +1853,8 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         self.denyChild = denyChild
         self.failListing = failListing
         self.sizeQueue = sizeQueue
+        self.refusing = refusing
+        self.leavesNames = leavesNames
     }
 
     private func hold() async throws {
@@ -1837,11 +2057,25 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
             if index == 1 { await progress(.init(receivedBytes: version.size / 2, totalBytes: version.size)) }
             throw RemoteUploadError.refused
         }
+        if attempts[index] != 1 && !draining.isEmpty { overlappedRetry = true }
+        guard !leftNames.contains(id) else { throw RemoteUploadError.destinationExists(UploadRequest.partialName(for: id)) }
         try await attempt.beforeCreation()
         attempt.requestingCreation()
+        if open >= handles || refusing[index] != nil {
+            if refusals == 0 { draining = active }
+            refusals += 1
+            if leavesNames { leftNames.insert(id) }
+            let code = refusing[index] ?? .failure
+            try await attempt.creationFailed(SFTPMessage.Status(requestId: 1, errorCode: code, message: "refused", languageTag: ""))
+            if code == .failure { throw RemoteUploadError.refused }
+            throw code == .noSuchFile ? RemoteFileError.notFound : RemoteFileError.permissionDenied
+        }
         XCTAssertTrue(active.insert(index).inserted)
         peak = max(peak, open)
-        defer { active.remove(index) }
+        defer {
+            active.remove(index)
+            draining.remove(index)
+        }
         await progress(.init(totalBytes: version.size))
         // The WRITE is held.
         try await hold()
