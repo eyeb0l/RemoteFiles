@@ -906,9 +906,15 @@ final class FolderTransferWindowTests: XCTestCase {
             await server.releaseHeld()
             try await waitUntil { await server.held == 192 }
             await server.releaseFault(fault)
-            try await waitUntil("one failed GET returned") { await server.open == 191 }
             if fault == .descriptors {
+                try await waitUntil("one failed GET returned") { await server.open == 191 }
                 try await waitUntil("EMFILE cancelled the other GETs") { timeline.cancelled }
+            } else {
+                // One bad file leaves the width alone, so another takes its place.
+                try await waitUntil("the next file in place of the failed one") {
+                    let held = await server.held, attempts = await server.attempts
+                    return held == 192 && attempts.count == 293
+                }
             }
             await server.releaseAll()
             try await waitUntil { manager.activeID == nil }
