@@ -131,6 +131,13 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     private var nextUploadError: RemoteUploadError?
     func failNextUpload(_ error: RemoteUploadError) { nextUploadError = error }
     func reportBytes() async { await heldProgress?(.init(receivedBytes: 3, totalBytes: 10)) }
+    func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,
+                              limit: Int, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        XCTAssertEqual(canonicalRoot, profile.startingDirectory)
+        guard RemoteResourcePath.contains(path, in: canonicalRoot) else { throw RemoteDocumentLinkError.outsideConnection }
+        return try await downloadFile(profile: profile, path: path, allowedRoot: canonicalRoot,
+                                      destination: destination, limit: limit, progress: progress)
+    }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
                       progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         if failsNextDownload { failsNextDownload = false; throw RemoteFileError.connectionEnded }
