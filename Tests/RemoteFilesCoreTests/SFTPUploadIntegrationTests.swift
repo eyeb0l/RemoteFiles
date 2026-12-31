@@ -968,6 +968,110 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
     }
 
+    func testCancellingTheOnlyQueuedReaderPreservesALiveDescriptionOnTheSameLogin() async throws {
+        enum Withdrawal { case beforeRefusal, waiting, retired }
+        let (port, _) = try await startLimitedSSHD(sessions: 1)
+        for point in [Withdrawal.beforeRefusal, .waiting, .retired] {
+            let proxy = try await ReplyStallingProxy.start(target: port)
+            addTeardownBlock { await proxy.stop() }
+            let source = try await connected(name: "Occupied source", port: proxy.port)
+            let target = try await connected(name: "Waiting writer")
+            let reader = source.service, writer = target.service
+            let reads = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let writes = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let grace = Duration.seconds(1)
+            await reader.setTransferTimings(idle: .seconds(30), closeGrace: grace)
+            let names = ["stopped", "describing", "next"], next = try uploadFolder(in: OpenSSHFixture())
+            let bytes = names.indices.map { Self.pattern(1_024 + $0) }
+            let parts = names.map { _ in UploadRequest.partialName(for: UUID()) }
+            let inputs = try names.indices.map { index -> RemoteFileTransferSource in
+                let path = source.folder + "/" + names[index]
+                try bytes[index].write(to: URL(fileURLWithPath: path))
+                var input = RemoteFileTransferSource(service: reader, profile: source.profile, path: path, canonicalRoot: source.folder)
+                input.batch = reads
+                return input
+            }
+            let started = LockedList<String>(), acquired = LockedTestFlag(), refused = LockedTestFlag()
+            let stream = ListingGate(), describe = ListingGate(), handleRefusal = ListingGate()
+            func copy(_ index: Int) -> Task<RemoteEntry, Error> {
+                Task {
+                    try await writer.uploadFile(profile: target.profile,
+                        request: .init(directory: index == 2 ? next : target.folder, name: names[index],
+                                       conflict: .fail, partialName: parts[index], limit: 4_096),
+                        source: inputs[index], batch: writes, started: { _, _ in
+                            started.add(names[index])
+                            if index == 0 { await stream.wait() }
+                        }, progress: { _ in })
+                }
+            }
+            let stopped = TransferChannelRefusal.$observer.withValue({ _ in
+                if point == .beforeRefusal, refused.setOnce() { await handleRefusal.wait() }
+            }) { copy(0) }
+            var jobs = [stopped]
+            do {
+                try await waitUntil { started.values == ["stopped"] }
+                let peer = ForegroundAdmission.$observer.withValue({ hasChannel in
+                    if hasChannel, acquired.setOnce() { await describe.wait() }
+                }) { copy(1) }
+                jobs.append(peer)
+                try await waitUntil { acquired.isSet }
+                if point == .retired {
+                    do {
+                        _ = try await reader.transferVersion(profile: source.profile, path: source.folder + "/missing",
+                                                             canonicalRoot: source.folder)
+                        XCTFail("The missing source was described")
+                    } catch RemoteFileError.notFound {}
+                }
+                await stream.open()
+                if point == .beforeRefusal {
+                    try await waitUntil(within: .seconds(5)) { refused.isSet }
+                } else {
+                    try await waitUntil(within: .seconds(5)) { await reader.waitingForForegroundUsers }
+                }
+                // The only withheld replies now belong to the peer's real
+                // description. Its metadata budget is longer than close grace.
+                proxy.stallReplies()
+                await describe.open()
+                try await waitUntil(within: .seconds(5)) { proxy.heldReplyBytes > 0 }
+                stopped.cancel()
+                try await waitUntil(within: .seconds(2)) { await reader.channelOpenWaiterCount(in: reads) == 0 }
+                await handleRefusal.open()
+                do { _ = try await stopped.value; XCTFail("The stopped reader completed") } catch is CancellationError {}
+                try await waitUntil(within: .seconds(2)) { await !reader.hasPendingChannelOpen(in: reads) }
+                try await Task.sleep(for: grace + .milliseconds(150))
+                let waiting = await reader.waitingForForegroundUsers
+                XCTAssertFalse(waiting)
+                XCTAssertTrue(proxy.hasConnectedClient)
+                proxy.resumeReplies()
+                _ = try await peer.value
+                _ = try await copy(2).value
+            } catch {
+                proxy.resumeReplies()
+                for job in jobs { job.cancel() }
+                await handleRefusal.open(); await stream.open(); await describe.open()
+                for job in jobs { _ = await job.result }
+                await reader.endSnapshotBatch(reads)
+                await writer.endSnapshotBatch(writes)
+                throw error
+            }
+            await reader.endSnapshotBatch(reads)
+            await writer.endSnapshotBatch(writes)
+            let read = await reader.metrics(), written = await writer.metrics()
+            XCTAssertEqual(read.connections, 1)
+            XCTAssertEqual(written.connections, 1)
+            XCTAssertEqual(written.fileOperations, 2)
+            XCTAssertEqual(written.bytesSent, bytes[1].count + bytes[2].count)
+            XCTAssertEqual(started.values, names)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: target.folder + "/" + parts[0])), Data())
+            try await writer.removePartialUpload(profile: target.profile, directory: target.folder, partialName: parts[0], restoring: nil)
+            for index in 1...2 {
+                let folder = index == 1 ? target.folder : next
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [names[index]])
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + names[index])), bytes[index])
+            }
+        }
+    }
+
     /// The next group's descriptions must be able to borrow the only slot back. Exercise
     /// server-side copying, same-channel streaming and separate source/destination sessions.
     @MainActor func testManagedCopyGroupsReturnTheOnlyChannelForTheNextDescriptions() async throws {
