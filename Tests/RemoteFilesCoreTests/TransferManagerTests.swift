@@ -1598,7 +1598,7 @@ private func XCTUnwrapAsync<T>(_ value: @autoclosure () async -> T?, file: Stati
 protocol SimulatedUploadCleaning: ManagedUploadCleaning {}
 extension SimulatedUploadCleaning {
     func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
-                       restoring name: String?, action: UploadCleanup) async throws {
+                       restoring name: String?, action: UploadCleanup, onRestored: UploadRestored?) async throws {
         if case .restoreOnly = action { return }
         try await removePartialUpload(profile: profile, directory: directory, partialName: partialName, restoring: name)
     }

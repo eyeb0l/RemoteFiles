@@ -123,9 +123,12 @@ enum UploadCleanup: Sendable {
     case verify(SavedUploadCheck)
 }
 
+/// Restoration can commit even if a subsequent partial check or unlink fails.
+typealias UploadRestored = @MainActor @Sendable () -> Void
+
 protocol ManagedUploadCleaning: RemoteFileUploading {
     func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
-                       restoring name: String?, action: UploadCleanup) async throws
+                       restoring name: String?, action: UploadCleanup, onRestored: UploadRestored?) async throws
 }
 
 /// Reads a file for sending somewhere else. The root and the file must still resolve to exactly these

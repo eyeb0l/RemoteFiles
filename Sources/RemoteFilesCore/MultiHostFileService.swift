@@ -224,7 +224,7 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
         try await host(profile).removePartialUpload(profile: profile, directory: directory, partialName: partialName, restoring: name)
     }
     func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
-                       restoring name: String?, action: UploadCleanup) async throws {
+                       restoring name: String?, action: UploadCleanup, onRestored: UploadRestored?) async throws {
         let destination = host(profile)
         var reader: SFTPRemoteFileService?
         if case .verify(let check) = action, case .remote(let source, _, _) = check.source, source.id != profile.id {
@@ -232,7 +232,7 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
             if available !== destination { reader = available }
         }
         try await destination.cleanUpUpload(profile: profile, directory: directory, partialName: partialName, backupID: backupID,
-                                            restoring: name, action: action, reader: reader)
+                                            restoring: name, action: action, reader: reader, onRestored: onRestored)
     }
     public func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
         try await host(profile).transferVersion(profile: profile, path: path, canonicalRoot: canonicalRoot)

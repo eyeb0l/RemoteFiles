@@ -33,7 +33,7 @@ public struct ManagedTransfer: Identifiable, Codable, Equatable, Sendable {
     public var partialVersion: TransferSourceVersion?
     /// A failed preflight can invalidate the saved bytes without resolving an interrupted Replace.
     var pendingRestoration: Bool?
-    var mayHaveBackup: Bool { pendingRestoration == true || (partialVersion != nil && conflict == .replace) }
+    var mayHaveBackup: Bool { pendingRestoration ?? (partialVersion != nil && conflict == .replace) }
     /// A non-resumable retry needs a fresh private file. The row, staging and
     /// any backup of the original name remain tied to the stable transfer id.
     var partialID: UUID?
@@ -277,6 +277,7 @@ public final class TransferManager {
     /// Partial copies to remove from servers once the worker's slot is free. See `discardSavedPartial`.
     private var cleanups: [(item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64, action: UploadCleanup)] = []
     private struct ActiveCleanup {
+        let generation: UUID
         let item: ManagedTransfer
         let service: any RemoteFileUploading
         let task: Task<Void, Never>
@@ -428,7 +429,10 @@ public final class TransferManager {
             // version. It is no more resumable than an undated source.
             items[index].abandonPartial()
         }
-        if let conflict { items[index].conflict = conflict }
+        if let conflict {
+            if items[index].mayHaveBackup { items[index].pendingRestoration = true }
+            items[index].conflict = conflict
+        }
         contexts[id] = .init(service: service, onFailure: onFailure, onCompletion: onCompletion)
         items[index].state = .queued; items[index].message = nil; items[index].nameTaken = false
         stopped = false; publishAndStartNext()
@@ -552,20 +556,23 @@ public final class TransferManager {
             guard next.epoch == cleanupEpoch else { continue }
             if !used.contains(where: { ($0 as AnyObject) === (next.service as AnyObject) }) { used.append(next.service) }
             // The worker's own task may be cancelled, and the removal must still be asked for.
-            let epoch = next.epoch
+            let epoch = next.epoch, generation = UUID()
             let cleanup = Task<Void, Never> {
                 guard !Task.isCancelled, self.isForeground, self.cleanupEpoch == epoch else { return }
                 let item = next.item
-                let restore = item.conflict == .replace || item.mayHaveBackup ? item.filename : nil
+                let restore = item.mayHaveBackup ? item.filename : nil
                 if let managed = next.service as? any ManagedUploadCleaning {
                     try? await managed.cleanUpUpload(profile: item.destination, directory: item.directory,
-                                                     partialName: item.partialName, backupID: item.id, restoring: restore, action: next.action)
+                                                     partialName: item.partialName, backupID: item.id, restoring: restore,
+                                                     action: next.action, onRestored: { [weak self] in
+                        self?.didRestore(generation)
+                    })
                 } else if case .removePartial = next.action {
                     try? await next.service.removePartialUpload(profile: item.destination, directory: item.directory,
                                                                partialName: item.partialName, restoring: restore)
                 }
             }
-            activeCleanup = ActiveCleanup(item: next.item, service: next.service, task: cleanup)
+            activeCleanup = ActiveCleanup(generation: generation, item: next.item, service: next.service, task: cleanup)
             await cleanup.value
             // An interrupted channel can retain its operation past the cleanup
             // deadline. It must not keep the staged file alive as well.
@@ -577,6 +584,23 @@ public final class TransferManager {
             activeCleanup = nil
         }
         return used
+    }
+
+    /// No new attempt can start while this cleanup owns the slot. Remove may
+    /// already have queued another cleanup of the same abandoned generation.
+    private func didRestore(_ generation: UUID) {
+        guard let activeCleanup, activeCleanup.generation == generation else { return }
+        let id = activeCleanup.item.id
+        cleanups.removeAll { next in
+            guard next.item.id == id, case .restoreOnly = next.action else { return false }
+            return true
+        }
+        for index in cleanups.indices where cleanups[index].item.id == id {
+            cleanups[index].item.pendingRestoration = false
+        }
+        guard let index = index(id), items[index].mayHaveBackup else { return }
+        items[index].pendingRestoration = items[index].partialVersion == nil ? nil : false
+        publish()
     }
 
     /// A removal can be all that still uses a forgotten host. Its row may be
@@ -1040,6 +1064,7 @@ public final class TransferManager {
         guard items[index].state == .transferring || items[index].state == .paused || items[index].state == .interrupted else { return }
         // Kept even for a source that can't be continued from: it marks that the server holds a partial
         // copy, which a cancellation or removal then asks it to drop.
+        if items[index].pendingRestoration == false { items[index].pendingRestoration = nil }
         items[index].partialVersion = version
         items[index].sentBytes = offset
         // What is being sent is this version. A size read from a folder's list some time ago may not be its.

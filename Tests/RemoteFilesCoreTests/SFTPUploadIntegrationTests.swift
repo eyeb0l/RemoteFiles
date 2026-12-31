@@ -481,6 +481,69 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor func testOnlyAnAcknowledgedRestoreConsumesTheNewestBackupAcrossRemoveAndRelaunch() async throws {
+        enum Action { case link, rename, removeWhileLinked, occupied }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Restore once")
+        let root = try uploadFolder(in: fixture), name = "report"
+        let older = Data("older".utf8), recent = Data("recent".utf8), unrelated = Data("occupied".utf8)
+        for action in [Action.link, .rename, .removeWhileLinked, .occupied] {
+            await service.setPublishesWithHardLinks(action != .rename)
+            let directory = temporaryURL(), folder = try uploadFolder(in: fixture)
+            let manager = try TransferManager(directory: directory)
+            let seed = OverlappingUploadFixture(failures: [name: RemoteFileError.connectionEnded])
+            await seed.releaseAll()
+            let entry = RemoteEntry(name: name, path: root + "/" + name, kind: .file, size: 8)
+            let id = try manager.enqueueCopy(of: entry, from: profile, to: profile, directory: folder, conflict: .replace, service: seed)
+            try await waitUntil { manager.activeID == nil }
+            let paths = SFTPRemoteFileService.backupPaths(for: UploadRequest.partialName(for: id), in: folder)
+            let old = URL(fileURLWithPath: paths[0]), latest = URL(fileURLWithPath: paths[1])
+            let final = URL(fileURLWithPath: folder + "/" + name), moved = URL(fileURLWithPath: folder + "/moved")
+            try older.write(to: old)
+            try recent.write(to: latest)
+            if action == .occupied { try unrelated.write(to: final) }
+            // The source disappeared. The preflight failure still has to settle
+            // the newer of the two interrupted fallback replacements.
+            let linked = LockedTestFlag(), proceed = ListingGate()
+            try UploadCleanupProbe.$observer.withValue({ event in
+                guard action == .removeWhileLinked, case .linkedBackup = event else { return }
+                _ = linked.setOnce()
+                await proceed.wait()
+            }) {
+                try manager.retry(id, profiles: [profile], service: service)
+            }
+            do {
+                if action == .removeWhileLinked {
+                    try await waitUntil { linked.isSet }
+                    manager.remove(id, service: service)
+                    try FileManager.default.moveItem(at: final, to: moved)
+                    await proceed.open()
+                    try await waitUntil { manager.activeID == nil }
+                    XCTAssertTrue(manager.items.isEmpty)
+                    XCTAssertEqual(try Data(contentsOf: latest), recent)
+                } else {
+                    try await waitUntil { manager.activeID == nil }
+                    XCTAssertEqual(manager.items[0].state, .failed)
+                    try FileManager.default.moveItem(at: final, to: moved)
+                    let reopened = try TransferManager(directory: directory)
+                    XCTAssertEqual(reopened.items[0].mayHaveBackup, action == .occupied)
+                    reopened.remove(id, service: service)
+                    try await reopened.enqueueUpload(consuming: stage(Data([7]), modified: .now), named: "sentinel",
+                                                     to: profile, directory: folder, service: service)
+                    try await waitUntil { reopened.activeID == nil && reopened.items.last?.state == .completed }
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: latest.path))
+                }
+                XCTAssertEqual(try Data(contentsOf: old), older)
+                XCTAssertEqual(try Data(contentsOf: moved), action == .occupied ? unrelated : recent)
+                if action == .occupied { XCTAssertEqual(try Data(contentsOf: final), recent) }
+                else { XCTAssertFalse(FileManager.default.fileExists(atPath: final.path)) }
+            } catch {
+                await proceed.open()
+                await manager.interrupt(reason: "Test cleanup")
+                throw error
+            }
+        }
+    }
+
     func testRestoredLinkCleanupRequiresBothNamesAndTheOriginalDirectoryEvenAfterHardLinkSucceeded() async throws {
         enum Change { case backup, final, directory, cancel }
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Linked backup")

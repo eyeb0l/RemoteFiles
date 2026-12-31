@@ -2755,7 +2755,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     /// positive missing-name reply lets us put it back. A newer unidentified backup
     /// stops the search, so we cannot restore an older one in its place.
     private nonisolated static func restoreBackup(for partialName: String, as name: String, in directory: String,
-                                                  hardLinks: Bool, sftp: SFTPClient) async throws {
+                                                  hardLinks: Bool, sftp: SFTPClient, onRestored: UploadRestored?) async throws {
         func describe(_ path: String) async throws -> SFTPFileAttributes? {
             do { return try await sftp.sendLinkAttributes(at: path).get() }
             catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return nil }
@@ -2793,6 +2793,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                     // Restoration has committed. A refusal or lost response
                     // while tidying this second name must never trigger RENAME.
                     await UploadCleanupProbe.observer?(.linkedBackup)
+                    await onRestored?()
                     try? await retireLink(backup, original: original)
                     return
                 } catch is SFTPMessage.Status {
@@ -2805,6 +2806,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             // As for NoReplaceMove, v3 cannot exclude another process creating
             // the name in the interval between the final LSTAT and RENAME.
             try await sftp.rename(at: backup, to: destination)
+            await onRestored?()
             return
         }
     }
@@ -2815,13 +2817,14 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     }
 
     func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
-                       restoring name: String?, action: UploadCleanup) async throws {
+                       restoring name: String?, action: UploadCleanup, onRestored: UploadRestored? = nil) async throws {
         try await cleanUpUpload(profile: profile, directory: directory, partialName: partialName, backupID: backupID,
-                                restoring: name, action: action, reader: nil)
+                                restoring: name, action: action, reader: nil, onRestored: onRestored)
     }
 
     func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
-                       restoring name: String?, action: UploadCleanup, reader: SFTPRemoteFileService?) async throws {
+                       restoring name: String?, action: UploadCleanup, reader: SFTPRemoteFileService?,
+                       onRestored: UploadRestored?) async throws {
         guard UploadRequest.isPartialName(partialName), name.map(UploadRequest.isValidName) ?? true else { throw RemoteUploadError.invalidName }
         switch action {
         case .removePartial: break
@@ -2833,7 +2836,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             guard try await sftp.getRealPath(atPath: requested).utf8.elementsEqual(requested.utf8) else { throw RemoteUploadError.destinationMoved }
             if let name {
                 let backupName = backupID.map(UploadRequest.partialName(for:)) ?? partialName
-                try await Self.restoreBackup(for: backupName, as: name, in: requested, hardLinks: hardLinks, sftp: sftp)
+                try await Self.restoreBackup(for: backupName, as: name, in: requested, hardLinks: hardLinks,
+                                             sftp: sftp, onRestored: onRestored)
             }
             if case .restoreOnly = action { return }
             try Task.checkCancellation()
