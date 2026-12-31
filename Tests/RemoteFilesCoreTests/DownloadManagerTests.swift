@@ -1301,6 +1301,164 @@ final class OverlappedDownloadTests: XCTestCase {
         }
     }
 
+    /// Only the first `closed` files have reported a successful CLOSE,
+    /// and even those are still inside the transport, before the manager can validate their files.
+    private func closingSelection(payloads: Int = 16, closed: Int = 16, bytes: Int = 8_192, adaptive: Bool = true, nextBytes: Int? = nil)
+        async throws -> (PacedSelection, URL) {
+        let (service, manager, directory) = try await queue(17, bytes: bytes)
+        if let nextBytes { await service.put(path(16), Data(repeating: 17, count: nextBytes)) }
+        let origin = ContinuousClock.now, clock = OSAllocatedUnfairLock(initialState: origin)
+        manager.pacingClock = { clock.withLock { $0 } }
+        manager.adaptsSmallDownloads = adaptive
+        await service.gateReads(throughReturn: true)
+        addTeardownBlock { await service.releaseAll() }
+        let entries = (0..<17).map { index in
+            RemoteEntry(name: name(index), path: path(index), kind: .file, size: UInt64(index == 16 ? nextBytes ?? bytes : bytes))
+        }
+        let ids = try manager.enqueueSelection(profile: profile, entries: entries).map { try $0.get() }
+        let selection = PacedSelection(service: service, manager: manager, ids: ids, paths: entries.map(\.path),
+                                       origin: origin, clock: clock)
+        try await selection.advance(.start, 0..<16, at: 0)
+        try await selection.advance(.payload, 0..<payloads, at: 150_000)
+        clock.withLock { $0 = origin + .milliseconds(306) }
+        let acknowledged = Array(selection.paths.prefix(closed))
+        await service.advance(acknowledged)
+        try await waitUntil("acknowledged CLOSEs", every: .milliseconds(1)) {
+            await service.waiting(acknowledged, at: .returning)
+        }
+        return (selection, directory)
+    }
+
+    func testOnlyAnEntireClosedGroupCanDeferAnOrdinaryRefillForOneTurn() async throws {
+        for (payloads, closed, bytes, adaptive, nextBytes, deferRefill) in [
+            (16, 16, 8_192, true, 8_192, true), (16, 16, 0, true, 0, true),
+            (15, 15, 8_192, true, 8_192, false), (16, 15, 8_192, true, 8_192, false),
+            (16, 16, 8_192, false, 8_192, false), (16, 16, 8_192, true, 1_000, false)
+        ] {
+            let (selection, _) = try await closingSelection(payloads: payloads, closed: closed, bytes: bytes,
+                                                            adaptive: adaptive, nextBytes: nextBytes)
+            let manager = selection.manager, service = selection.service
+            let write = manager.writeList
+            var first: SavedQueue<ManagedDownload>?
+            manager.writeList = { data, url in
+                if first == nil { first = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: data) }
+                try write(data, url)
+            }
+            await service.advance([path(0)])
+            // No other worker can return. A deferred refill must still run after the existing yield.
+            try await waitUntil("refilling beside delayed returns", every: .milliseconds(1)) {
+                await service.waiting([self.path(16)], at: .start)
+            }
+            manager.writeList = write
+            let saved = try XCTUnwrap(first)
+            XCTAssertEqual(saved.items.map(\.id), selection.ids)
+            XCTAssertEqual(saved.items[0].state, .completed)
+            XCTAssertTrue(saved.items[1..<16].allSatisfy { $0.state == .downloading })
+            XCTAssertEqual(saved.items[16].state, deferRefill ? .queued : .downloading)
+            XCTAssertEqual(manager.activeIDs, Set(selection.ids[1...]))
+            await service.releaseAll()
+            try await idle(manager)
+            try checkBytes(Array(selection.ids.prefix(16)), manager, bytes: bytes)
+            XCTAssertEqual(try Data(contentsOf: manager.completedURL(selection.ids[16])), Data(repeating: 17, count: nextBytes))
+        }
+    }
+
+    func testDeferredRefillRechecksDeviceRoomAfterTheCompletionSave() async throws {
+        let (selection, _) = try await closingSelection()
+        let manager = selection.manager, service = selection.service
+        let write = manager.writeList
+        var attempts = 0
+        manager.writeList = { data, url in
+            attempts += 1
+            if attempts == 1 { throw CocoaError(.fileWriteNoPermission) }
+            try write(data, url)
+        }
+        var rechecked = false
+        manager.didChange = { [weak manager] in
+            guard let manager, manager.items[0].state == .completed else { return }
+            manager.didChange = nil
+            XCTAssertEqual(attempts, 2, "Retry the completion save before yielding")
+            XCTAssertNil(manager.persistenceError)
+            manager.availableDeviceBytes = { _ in
+                rechecked = true
+                return Int64(DownloadManager.reservedDeviceBytes)
+            }
+        }
+        await service.advance([path(0)])
+        try await waitUntil { rechecked || manager.items[16].state == .downloading }
+        manager.writeList = write
+        XCTAssertTrue(rechecked)
+        XCTAssertEqual(manager.items[16].state, .queued)
+        XCTAssertEqual(manager.activeIDs, Set(selection.ids[1..<16]))
+        manager.availableDeviceBytes = { _ in Int64(64) << 30 }
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(selection.ids, manager, bytes: 8_192)
+    }
+
+    func testAnAcknowledgedCloseIsNotAValidatedFileOnInterruption() async throws {
+        let (selection, directory) = try await closingSelection()
+        let drain = selection.manager.interruptNow(reason: "Stopped before return")
+        let data = try Data(contentsOf: directory.appendingPathComponent(DownloadManager.listName))
+        let saved = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: data)
+        XCTAssertEqual(saved.items.map(\.state), Array(repeating: .interrupted, count: 17))
+        await selection.service.releaseAll()
+        await drain.value
+        XCTAssertTrue(selection.manager.activeIDs.isEmpty)
+        XCTAssertEqual(selection.manager.items.map(\.state), saved.items.map(\.state))
+    }
+
+    func testFailedCloseDrainsTheLaneBeforeAnyRefill() async throws {
+        let (selection, _) = try await closingSelection(closed: 15)
+        let manager = selection.manager, service = selection.service
+        await service.failClose(path(15))
+        await service.advance([path(15)])
+        try await waitUntil { !manager.isActive(selection.ids[15]) }
+        XCTAssertEqual(manager.items[15].state, .failed)
+        await service.advance([path(0)])
+        try await waitUntil { !manager.isActive(selection.ids[0]) }
+        XCTAssertEqual(manager.items[16].state, .queued)
+        await service.releaseAll()
+        try await idle(manager)
+        let batches = await service.batches
+        XCTAssertEqual(batches, 2)
+        XCTAssertEqual(manager.items[16].state, .completed)
+    }
+
+    func testCancellingAClosedPeerAndRetryingIgnoresItsOldLaneCallbacks() async throws {
+        let (selection, _) = try await closingSelection()
+        let manager = selection.manager, service = selection.service
+        let id = selection.ids[1], oldCallbacks = await service.returnCallbacks[path(1)]
+        let (started, progress) = try XCTUnwrap(oldCallbacks)
+        // Cancel between the first persisted completion and the deferred refill.
+        manager.didChange = { [weak manager] in
+            guard let manager, manager.items[0].state == .completed else { return }
+            manager.didChange = nil
+            manager.cancel(id)
+        }
+        await service.advance([path(0)])
+        try await waitUntil { !manager.isActive(selection.ids[0]) }
+        XCTAssertTrue(manager.isActive(id))
+        XCTAssertEqual(manager.items[1].state, .cancelled)
+        XCTAssertEqual(manager.items[16].state, .queued)
+        await service.releaseAll()
+        try await idle(manager)
+        XCTAssertEqual(manager.items[1].state, .cancelled)
+        let batches = await service.batches
+        XCTAssertEqual(batches, 2)
+
+        await service.gateReads()
+        try manager.retry(id, profile: profile)
+        try await waitUntil { await service.waiting([self.path(1)], at: .start) }
+        await started(RemoteFileVersion(size: 8_192, modifiedAt: Date(timeIntervalSince1970: 123)), 0)
+        await progress(.init(receivedBytes: 8_192, totalBytes: 8_192, isComplete: true))
+        XCTAssertNil(manager.items[1].partialVersion)
+        XCTAssertEqual(manager.items[1].receivedBytes, 0)
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(selection.ids, manager, bytes: 8_192)
+    }
+
     private func widenedSelection(initialCount: Int = 100) async throws -> PacedSelection {
         let (service, manager, _) = try await queue(100, bytes: 8_192)
         let origin = ContinuousClock.now, clock = OSAllocatedUnfairLock(initialState: origin)
@@ -4051,8 +4209,12 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     func checkMetadata(_ check: @escaping @Sendable (String, SnapshotTransferBatch) async throws -> Void) { metadata = check }
     private var nextRead: [String: @Sendable (Int, SnapshotTransferBatch) async throws -> Void] = [:]
     func onNextRead(_ path: String, _ read: @escaping @Sendable (Int, SnapshotTransferBatch) async throws -> Void) { nextRead[path] = read }
-    enum Gate: Equatable, Sendable { case start, payload, close }
+    enum Gate: Equatable, Sendable { case start, payload, close, returning }
     private var gated = false
+    private var gateReturns = false
+    private(set) var returnCallbacks: [String: (ManagedDownloadStartHandler, DownloadProgressHandler)] = [:]
+    private var failedClose: String?
+    func failClose(_ path: String) { failedClose = path }
     private var gates: [String: (Gate, CheckedContinuation<Void, Never>)] = [:]
     enum ExcessStop: CaseIterable, Sendable { case pause, cancel, timeout }
     private var excessClose: (path: String, stop: ExcessStop)?
@@ -4070,7 +4232,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         // A cancelled task may still report the original size error when CLOSE returns.
         if excessClose.stop == .cancel { try Task.checkCancellation() }
     }
-    func gateReads() { gated = true; reportsReadProgress = true }
+    func gateReads(throughReturn: Bool = false) { gated = true; reportsReadProgress = true; gateReturns = throughReturn }
     func waiting(_ paths: [String], at gate: Gate) -> Bool { paths.allSatisfy { gates[$0]?.0 == gate } }
     func advance(_ paths: [String]) {
         for path in paths { gates.removeValue(forKey: path)?.1.resume() }
@@ -4110,7 +4272,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     func release(_ path: String) { released.insert(path) }
     func releaseAll() {
         holding = nil; released.formUnion(active)
-        gated = false; advance(Array(gates.keys))
+        gated = false; gateReturns = false; advance(Array(gates.keys))
     }
     func fail(_ path: String, after bytes: Int, with error: Error) { failures[path] = (bytes, error) }
     func refuseConnections(_ error: Error) { refusal = error }
@@ -4132,6 +4294,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
                                 batch: SnapshotTransferBatch, started: @escaping ManagedDownloadStartHandler,
                                 progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         if gated { XCTAssertTrue(canonical); XCTAssertEqual(root, "/safe") }
+        if gateReturns { returnCallbacks[path] = (started, progress) }
         return try await download(path, to: destination, limit: limit, batch: batch, overlapped: true, resume: nil, started: started, progress: progress)
     }
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
@@ -4198,7 +4361,13 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         try handle.write(contentsOf: data.suffix(from: offset))
         if reportsReadProgress, !data.isEmpty { await progress(.init(receivedBytes: UInt64(data.count), totalBytes: UInt64(data.count))) }
         if gated { await wait(.close, on: path) }
+        if failedClose == path {
+            failedClose = nil
+            batch?.downloadCheckFailed.set()
+            throw RemoteFileError.permissionDenied
+        }
         await progress(.init(receivedBytes: UInt64(data.count), totalBytes: UInt64(data.count), isComplete: true))
+        if gateReturns { await wait(.returning, on: path) }
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(data.count))
     }
 }
