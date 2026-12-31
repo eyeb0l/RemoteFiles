@@ -481,6 +481,52 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
     }
 
+    func testRestoredLinkCleanupRequiresBothNamesAndTheOriginalDirectoryEvenAfterHardLinkSucceeded() async throws {
+        enum Change { case backup, final, directory, cancel }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Linked backup")
+        let original = Data("original".utf8), other = Data("another owner's file".utf8)
+        for change in [Change.backup, .final, .directory, .cancel] {
+            let folder = try uploadFolder(in: fixture), partial = UploadRequest.partialName(for: UUID())
+            let backup = URL(fileURLWithPath: SFTPRemoteFileService.backupPaths(for: partial, in: folder)[0])
+            let final = URL(fileURLWithPath: folder + "/report")
+            try original.write(to: backup)
+            let linked = LockedTestFlag(), proceed = ListingGate()
+            let cleanup = Task {
+                try await UploadCleanupProbe.$observer.withValue({ event in
+                    guard case .linkedBackup = event else { return }
+                    _ = linked.setOnce()
+                    await proceed.wait()
+                }) {
+                    try await service.cleanUpUpload(profile: profile, directory: folder, partialName: partial,
+                                                    backupID: nil, restoring: "report", action: .restoreOnly)
+                }
+            }
+            do {
+                try await waitUntil { linked.isSet }
+                XCTAssertEqual(try Data(contentsOf: final), original)
+                switch change {
+                case .backup: try other.write(to: backup, options: .atomic)
+                case .final: try other.write(to: final, options: .atomic)
+                case .directory:
+                    // Both names still report identical metadata through the redirect.
+                    let moved = try uploadFolder(in: fixture) + "/moved"
+                    try FileManager.default.moveItem(atPath: folder, toPath: moved)
+                    try FileManager.default.createSymbolicLink(atPath: folder, withDestinationPath: moved)
+                case .cancel: cleanup.cancel()
+                }
+                await proceed.open()
+                do { try await cleanup.value } catch is CancellationError where change == .cancel {}
+                XCTAssertEqual(try Data(contentsOf: final), change == .final ? other : original)
+                XCTAssertEqual(try Data(contentsOf: backup), change == .backup ? other : original)
+            } catch {
+                cleanup.cancel()
+                await proceed.open()
+                _ = await cleanup.result
+                throw error
+            }
+        }
+    }
+
     @MainActor func testManagedRetryChecksTheSavedPrefixAndLeavesReplacementsAloneEvenOnAnotherRetry() async throws {
         enum Partial { case matching, different, shorter, link }
         let server = try await connected(name: "Saved partial"), bytes = Self.pattern(4_123)

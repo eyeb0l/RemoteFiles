@@ -2761,26 +2761,44 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return nil }
         }
         let destination = RemotePath.appending(name, to: directory)
+        func mayRestore(_ backup: String, original: SFTPFileAttributes) async throws -> Bool {
+            try Task.checkCancellation()
+            guard try await sftp.getRealPath(atPath: directory).utf8.elementsEqual(directory.utf8) else {
+                throw RemoteUploadError.destinationMoved
+            }
+            guard let current = try await describe(backup), sameUploadEntry(original, current) else { throw RemoteUploadError.refused }
+            return try await describe(destination) == nil
+        }
+        func retireLink(_ backup: String, original: SFTPFileAttributes) async throws {
+            try Task.checkCancellation()
+            guard original.size != nil, original.uidgid != nil, original.accessModificationTime != nil else { return }
+            let resolved = sftp.sendRealPath(atPath: directory)
+            let visible = sftp.sendLinkAttributes(at: destination)
+            let hidden = sftp.sendLinkAttributes(at: backup)
+            guard try await resolved.get().utf8.elementsEqual(directory.utf8),
+                  sameUploadEntry(original, try await visible.get()),
+                  sameUploadEntry(original, try await hidden.get()) else { return }
+            try Task.checkCancellation()
+            try await sftp.remove(at: backup)
+        }
         for backup in backupPaths(for: partialName, in: directory).reversed() {
             guard let original = try await describe(backup) else { continue }
             let kind = entry(name: "", path: backup, attributes: original).kind
             guard kind == .file || kind == .symlink else { throw RemoteUploadError.refused }
-            guard try await describe(destination) == nil else { return }
+            guard try await mayRestore(backup, original: original) else { return }
             try Task.checkCancellation()
             if kind == .file, hardLinks, sftp.supportsExtension("hardlink@openssh.com", version: "1") {
                 do {
                     try await sftp.hardLink(at: backup, to: destination)
-                    try? await sftp.remove(at: backup)
+                    // Restoration has committed. A refusal or lost response
+                    // while tidying this second name must never trigger RENAME.
+                    await UploadCleanupProbe.observer?(.linkedBackup)
+                    try? await retireLink(backup, original: original)
                     return
                 } catch is SFTPMessage.Status {
                     // Some servers advertise hard links but forbid them. Recheck
                     // both names without following links before the rename fallback.
-                    guard let current = try await describe(backup),
-                          entry(name: "", path: backup, attributes: current).kind == kind,
-                          current.size == original.size,
-                          current.accessModificationTime?.modificationTime == original.accessModificationTime?.modificationTime
-                    else { throw RemoteUploadError.refused }
-                    guard try await describe(destination) == nil else { return }
+                    guard try await mayRestore(backup, original: original) else { return }
                     try Task.checkCancellation()
                 }
             }
@@ -3869,6 +3887,12 @@ enum TransferChannelRefusal {
 /// channel. It must not yield the service actor during that decision.
 enum TransferChannelAdmission {
     @TaskLocal static var observer: (@Sendable (SnapshotTransferBatch) -> Void)?
+}
+
+/// Tests can stop between restoration and a subsequent destructive request.
+enum UploadCleanupProbe: Sendable {
+    case linkedBackup
+    @TaskLocal static var observer: (@Sendable (UploadCleanupProbe) async -> Void)?
 }
 
 /// Only the source read before destination creation may report a retryable refusal.
