@@ -49,9 +49,7 @@ struct TransfersView: View {
                 } footer: {
                     // Only while it matters: nothing is running once the list is all results.
                     if queue.items.contains(where: \.isPending) {
-                        Text(model.backgroundTransfers.status)
-                            .font(.footnote).foregroundStyle(.secondary)
-                            .padding(.top, 8)
+                        ActivityStatusFooter(coordinator: model.backgroundTransfers)
                     }
                 }
             } else if let error = model.transferError ?? model.downloadError { Text(error).foregroundStyle(.red) }
@@ -77,6 +75,17 @@ struct TransfersView: View {
         })
         .onAppear { model.transferProblemsSeen() }
         .onChange(of: model.transfers?.items.count) { model.transferProblemsSeen() }
+    }
+}
+
+/// The list follows its window's choice of queue. Only the footer observes changes
+/// to the background time iOS grants that queue.
+struct ActivityStatusFooter: View {
+    let coordinator: BackgroundDownloadCoordinator
+    var body: some View {
+        Text(coordinator.status)
+            .font(.footnote).foregroundStyle(.secondary)
+            .padding(.top, 8)
     }
 }
 
