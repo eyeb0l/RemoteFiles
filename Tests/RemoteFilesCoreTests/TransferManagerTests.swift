@@ -772,6 +772,7 @@ final class TransferManagerTests: XCTestCase {
         try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(saves.values.count, 1 + 2 * files.count)
         for (index, bytes) in saves.values.enumerated() {
+            guard index <= 2 * files.count else { XCTFail("Unexpected extra save at index \(index)"); continue }
             let killed = temporaryURL()
             try FileManager.default.createDirectory(at: killed, withIntermediateDirectories: false)
             try bytes.write(to: killed.appendingPathComponent(TransferManager.listName))
@@ -890,7 +891,9 @@ final class TransferManagerTests: XCTestCase {
         try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(events.values, ["save"] + files.flatMap { ["ask " + $0.name, "save", "send " + $0.name, "save"] })
 
+        XCTAssertEqual(kills.values.count, 1 + 2 * files.count)
         for (index, folder) in kills.values.enumerated() {
+            guard index <= 2 * files.count else { XCTFail("Unexpected extra save at index \(index)"); continue }
             let reopened = try TransferManager(directory: folder), message = "Killed before save \(index)"
             XCTAssertEqual(Array(reopened.items.prefix(earlier.count)), earlier, message)
             let added = reopened.items.dropFirst(earlier.count)
@@ -899,6 +902,28 @@ final class TransferManagerTests: XCTestCase {
             XCTAssertEqual(added.map(\.state), Array(repeating: .completed, count: copied) + Array(repeating: .interrupted, count: files.count - copied), message)
             XCTAssertEqual(added.filter { $0.partialVersion != nil }.map(\.filename), index % 2 == 0 ? [files[copied].name] : [], message)
         }
+    }
+
+    func testChangingSerialServicesSavesTheResultBeforeWaitingForTheOldSessionToClose() async throws {
+        let manager = try TransferManager(directory: temporaryURL())
+        let saves = recordSaves(of: manager)
+        let first = UploadFixture(holdsClose: true), second = UploadFixture()
+        addTeardownBlock { await first.finishClose() }
+        manager.setForeground(false)
+        try await manager.enqueueUpload(consuming: file("first"), named: "first", to: profile, directory: "/srv", service: first)
+        try await manager.enqueueUpload(consuming: file("second"), named: "second", to: profile, directory: "/srv", service: second)
+        manager.setForeground(true)
+        try await waitUntil { await first.closing }
+        let held = try JSONDecoder().decode(SavedQueue<ManagedTransfer>.self, from: XCTUnwrap(saves.values.last))
+        XCTAssertEqual(held.items.map(\.state), [.completed, .queued])
+        let requests = await second.requests
+        XCTAssertTrue(requests.isEmpty)
+        let before = saves.values.count
+        await first.finishClose()
+        try await waitUntil { manager.activeID == nil }
+        let later = try saves.values.dropFirst(before).map { try JSONDecoder().decode(SavedQueue<ManagedTransfer>.self, from: $0) }
+        XCTAssertEqual(later.first?.items.map(\.state), [.completed, .transferring])
+        XCTAssertEqual(later.last?.items.map(\.state), [.completed, .completed])
     }
 
     func testAppKilledBeforeARetryOfSeveralIsSavedStillListsThemAsTheyWere() async throws {
@@ -1450,12 +1475,17 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
     func disconnect() async { liveHosts.removeAll(); disconnects += 1 }
 }
 
-/// Calls back once the queue has been told a file has started, where a real transport would begin to send it.
-private struct StartedFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileService {
+/// One serial session across the queue. Its identity lets the next file start without an intervening disconnect.
+private final class StartedFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileService {
     static let version = TransferSourceVersion(size: 8, modifiedAt: Date(timeIntervalSince1970: 1_790_000_000))
     let sending: @MainActor @Sendable (String) -> Void
     /// As the queue first asks for the file, before anything of it is known.
-    var called: @MainActor @Sendable (String) -> Void = { _ in }
+    let called: @MainActor @Sendable (String) -> Void
+    init(sending: @escaping @MainActor @Sendable (String) -> Void,
+         called: @escaping @MainActor @Sendable (String) -> Void = { _ in }) {
+        self.sending = sending
+        self.called = called
+    }
     func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         await called(request.name)
