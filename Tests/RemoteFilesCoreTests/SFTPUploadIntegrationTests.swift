@@ -866,3 +866,234 @@ private struct PacedSource: TransferSource {
         }
     }
 }
+
+extension SFTPUploadIntegrationTests {
+    func testCancellingOneWriterKeepsTheOtherHandlesAndBatchUsable() async throws {
+        try await checkIndependentTransferCancellation(copy: false)
+    }
+
+    func testCancellingOneCopyLeavesBothSharedChannelsUsable() async throws {
+        try await checkIndependentTransferCancellation(copy: true)
+    }
+
+    private func checkIndependentTransferCancellation(copy: Bool) async throws {
+        let destination = try await connected(name: "Independent writers")
+        let writer = destination.service, target = destination.profile, folder = destination.folder
+        let reads = SnapshotTransferBatch(overlappingTransfers: true), writes = SnapshotTransferBatch(overlappingTransfers: true)
+        let arrived = LockedCount(), release = LockedTestFlag()
+        let bytes = (0..<3).map { Self.pattern(1_024 + $0) }
+        let ids = (0..<3).map { _ in UUID() }
+        var inputs: [any TransferSource] = []
+        var reader: SFTPRemoteFileService?
+        if copy {
+            let source = try await connected(name: "Independent readers")
+            reader = source.service
+            for index in bytes.indices {
+                let path = source.folder + "/source-\(index)"
+                try bytes[index].write(to: URL(fileURLWithPath: path))
+                var remote = RemoteFileTransferSource(service: source.service, profile: source.profile, path: path, canonicalRoot: source.folder)
+                remote.batch = reads
+                inputs.append(HeldUploadRead(base: remote, arrived: arrived, release: release))
+            }
+        } else {
+            for data in bytes { inputs.append(LocalFileTransferSource(url: try stage(data, modified: .now))) }
+        }
+        let sources = inputs
+        let before = await writer.metrics()
+        let jobs = bytes.indices.map { index in
+            Task {
+                try await writer.uploadFile(profile: target,
+                    request: .init(directory: folder, name: "target-\(index)", conflict: .fail,
+                                   partialName: UploadRequest.partialName(for: ids[index]), limit: 65_536),
+                    source: sources[index], batch: writes, started: { _, _ in
+                        if !copy {
+                            arrived.increment()
+                            while !release.isSet, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+                        }
+                    }, progress: { _ in })
+            }
+        }
+        do {
+            // Uploads wait after destination OPEN. Copies wait with both handles open, on the first READ.
+            try await waitUntil { arrived.value == 3 }
+            jobs[1].cancel()
+            do { _ = try await jobs[1].value; XCTFail("The cancelled file was published") }
+            catch is CancellationError {}
+            _ = release.setOnce()
+            for index in [0, 2] {
+                let entry = try await jobs[index].value
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes[index])
+            }
+            // The sources and destinations must both use the original open batches.
+            let again = try await writer.uploadFile(profile: target,
+                request: .init(directory: folder, name: "again", conflict: .fail,
+                               partialName: UploadRequest.partialName(for: UUID()), limit: 65_536),
+                source: sources[2], batch: writes, started: { _, _ in }, progress: { _ in })
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: again.path)), bytes[2])
+            let after = await writer.metrics()
+            XCTAssertEqual(after.sftpChannels - before.sftpChannels, 1)
+            XCTAssertEqual(after.connections, 1)
+            if let reader {
+                let metrics = await reader.metrics()
+                XCTAssertEqual(metrics.connections, 1)
+                XCTAssertEqual(metrics.sftpChannels, 2, "One foreground description channel and one shared read channel")
+            }
+        } catch {
+            for job in jobs { job.cancel() }
+            _ = release.setOnce()
+            for job in jobs { _ = await job.result }
+            if let reader { await reader.endSnapshotBatch(reads) }
+            await writer.endSnapshotBatch(writes)
+            throw error
+        }
+        if let reader { await reader.endSnapshotBatch(reads) }
+        await writer.endSnapshotBatch(writes)
+        try await writer.removePartialUpload(profile: target, directory: folder, partialName: UploadRequest.partialName(for: ids[1]), restoring: nil)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), ["again", "target-0", "target-2"])
+    }
+}
+
+private struct HeldUploadRead: TransferSource {
+    let base: RemoteFileTransferSource
+    let arrived: LockedCount
+    let release: LockedTestFlag
+
+    func describe() async throws -> TransferSourceVersion { try await base.describe() }
+    func read(at offset: UInt64, count: Int) async throws -> Data { try await base.read(at: offset, count: count) }
+    func send(from offset: UInt64, expecting version: TransferSourceVersion,
+              to sink: @escaping @Sendable (Data) async throws -> Void) async throws {
+        let first = LockedTestFlag()
+        try await base.send(from: offset, expecting: version) { bytes in
+            if first.setOnce() {
+                arrived.increment()
+                while !release.isSet { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            try Task.checkCancellation()
+            try await sink(bytes)
+        }
+    }
+}
+
+extension SFTPUploadIntegrationTests {
+    func testATricklingPeerCannotKeepASilentUploadAlive() async throws {
+        let server = try await connected(name: "Independent transfer deadlines")
+        let service = server.service, profile = server.profile, folder = server.folder
+        let batch = SnapshotTransferBatch(overlappingTransfers: true)
+        await service.setTransferTimings(idle: .seconds(2), closeGrace: .seconds(1))
+        await service.setProgressInterval(.zero)
+        let bytes = Self.pattern(32 * 1_024)
+        let base = LocalFileTransferSource(url: try stage(bytes, modified: .now))
+        let busy = PacedSource(base: base, chunk: 1_024, pause: .milliseconds(200))
+        let silent = StallingSource(base: base, limit: 0)
+        let confirmed = LockedTestFlag(), complete = LockedTestFlag()
+        let stalledName = UploadRequest.partialName(for: UUID())
+        let before = await service.metrics()
+        let peer = Task {
+            try await service.uploadFile(profile: profile,
+                request: .init(directory: folder, name: "trickle", conflict: .fail,
+                               partialName: UploadRequest.partialName(for: UUID()), limit: 65_536),
+                source: busy, batch: batch, started: { _, _ in }, progress: { update in
+                    if update.receivedBytes > 0 { _ = confirmed.setOnce() }
+                    if update.isComplete { _ = complete.setOnce() }
+                })
+        }
+        do {
+            try await waitUntil { confirmed.isSet }
+            do {
+                _ = try await service.uploadFile(profile: profile,
+                    request: .init(directory: folder, name: "silent", conflict: .fail, partialName: stalledName, limit: 65_536),
+                    source: silent, batch: batch, started: { _, _ in }, progress: { _ in })
+                XCTFail("The silent upload was published")
+            } catch RemoteFileError.timedOut {}
+            // Only a stopped member should time out. A shared-idle implementation would fail here.
+            XCTAssertFalse(complete.isSet, "The silent job borrowed its peer's idle credit")
+            let entry = try await peer.value
+            XCTAssertTrue(complete.isSet)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes)
+            let after = await service.metrics()
+            XCTAssertEqual(after.sftpChannels - before.sftpChannels, 1)
+            XCTAssertEqual(after.connections, 1)
+        } catch {
+            peer.cancel()
+            _ = await peer.result
+            await service.endSnapshotBatch(batch)
+            throw error
+        }
+        await service.endSnapshotBatch(batch)
+        try await service.removePartialUpload(profile: profile, directory: folder, partialName: stalledName, restoring: nil)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["trickle"])
+    }
+}
+
+extension SFTPUploadIntegrationTests {
+    /// Both writers must get past the early name check. A later fallback rename must
+    /// recheck after its peer and leave exactly one complete, untouched file.
+    func testOverlappingFallbackPublicationRefusesTheSecondWriter() async throws {
+        let server = try await connected(name: "Fallback publication")
+        let service = server.service, profile = server.profile, folder = server.folder
+        await service.setPublishesWithHardLinks(false)
+        let batch = SnapshotTransferBatch(overlappingTransfers: true)
+        let inputs = [Data(), Self.pattern(8_192)]
+        let sources = try inputs.map { LocalFileTransferSource(url: try stage($0, modified: .now)) }
+        let ids = inputs.map { _ in UUID() }
+        let arrived = LockedCount(), release = LockedTestFlag()
+        let jobs = inputs.indices.map { index in
+            Task {
+                try await service.uploadFile(profile: profile,
+                    request: .init(directory: folder, name: "target", conflict: .fail,
+                                   partialName: UploadRequest.partialName(for: ids[index]), limit: 8_192),
+                    source: sources[index], batch: batch, started: { _, _ in
+                        arrived.increment()
+                        while !release.isSet, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+                    }, progress: { _ in })
+            }
+        }
+        do { try await waitUntil { arrived.value == 2 } }
+        catch {
+            for job in jobs { job.cancel() }
+            _ = release.setOnce()
+            for job in jobs { _ = await job.result }
+            await service.endSnapshotBatch(batch)
+            throw error
+        }
+        _ = release.setOnce()
+        var winners = [Int](), conflicts = [Int]()
+        for index in jobs.indices {
+            do { _ = try await jobs[index].value; winners.append(index) }
+            catch RemoteUploadError.destinationExists("target") { conflicts.append(index) }
+            catch { XCTFail("Unexpected outcome for \(index) — \(error)") }
+        }
+        await service.endSnapshotBatch(batch)
+        XCTAssertEqual(winners.count, 1)
+        XCTAssertEqual(conflicts.count, 1)
+        let winner = try XCTUnwrap(winners.first), loser = try XCTUnwrap(conflicts.first)
+        let partial = UploadRequest.partialName(for: ids[loser])
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/target")), inputs[winner])
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + partial)), inputs[loser])
+        try await service.removePartialUpload(profile: profile, directory: folder, partialName: partial, restoring: nil)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["target"])
+    }
+
+    func testOutgrownReservationReturnsBeforeAnyDestinationMutation() async throws {
+        let server = try await connected(name: "Grown transfer")
+        let batch = SnapshotTransferBatch(overlappingTransfers: true)
+        var request = UploadRequest(directory: server.folder, name: "grown", conflict: .fail,
+                                    partialName: UploadRequest.partialName(for: UUID()), limit: 4_096)
+        request.overlapLimit = 0
+        let source = LocalFileTransferSource(url: try stage(Self.pattern(4_096), modified: .now))
+        do {
+            _ = try await server.service.uploadFile(profile: server.profile, request: request, source: source, batch: batch,
+                started: { _, _ in XCTFail("Opened before obtaining the full reservation") },
+                progress: { _ in XCTFail("Reported bytes without a reservation") })
+            XCTFail("The file grew beyond its reservation")
+        } catch is TransferNeedsOwnSlot {}
+        request.limit -= 1
+        do {
+            _ = try await server.service.uploadFile(profile: server.profile, request: request, source: source, batch: batch,
+                started: { _, _ in XCTFail("Opened an oversized file") }, progress: { _ in })
+            XCTFail("The file exceeded the hard limit")
+        } catch RemoteUploadError.tooLarge(4_095) {}
+        await server.service.endSnapshotBatch(batch)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: server.folder), [])
+    }
+}

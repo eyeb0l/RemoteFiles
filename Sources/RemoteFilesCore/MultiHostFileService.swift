@@ -15,7 +15,7 @@ public protocol HostSessionClosing: Sendable {
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
     ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, OverlappedRemoteFileDownloading, HostKeyAttesting,
-    SnapshotBatchDownloading, BatchedTransferring, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
+    SnapshotBatchDownloading, OverlappedRemoteFileUploading, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
     @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
     private let lock = NSLock()
@@ -207,6 +207,8 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
 
     // MARK: Uploads and copies
+
+    var supportsMultipleTransferHosts: Bool { true }
 
     public func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                            started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {

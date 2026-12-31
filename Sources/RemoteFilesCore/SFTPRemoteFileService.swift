@@ -1471,12 +1471,21 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             control.close()
             drained.closeIfStalled(after: grace) { session.control.close() }
         }
-        let sharer = sharing ? UUID() : nil
+        // Uploads and both legs of a copy share cancellation accounting, but never one
+        // another's idle credit. One stalled file must time out even beside a busy one.
+        let independent = batch.overlappingTransfers
+        let sharer = sharing || independent ? UUID() : nil
         if let sharer { batch.share(sharer) }
         // Set here too, for a file cancelled before its operation began.
         defer { if let sharer { batch.leave(sharer); drained.set() } }
         let close: @Sendable () -> Void = {
             guard let sharer, batch.stop(sharer) else { closeNow(); return }
+            if independent {
+                // Give just this operation time to drain its replies and close its own handles.
+                // A missing reply can't be abandoned on a live channel indefinitely.
+                drained.closeIfStalled(after: grace) { control.close(); session.control.close() }
+                return
+            }
             Task {
                 var arrivals = batch.arrivals
                 while true {
@@ -1491,10 +1500,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         do {
             return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(), close: close) { activity in
                 defer { drained.set() }
-                if let sharer { batch.share(sharer, received: activity.receivedBytes) }
+                if sharing, let sharer { batch.share(sharer, received: activity.receivedBytes) }
                 let sftp = try await self.batchClient(opening, id: openingID, batch: batch)
                 try Task.checkCancellation()
-                return try await operation(sftp, sharer == nil ? activity : TransferActivity { batch.received($0) })
+                return try await operation(sftp, sharing ? TransferActivity { batch.received($0) } : activity)
             }
         } catch {
             retireBrokenSocket(error, session: session)
@@ -1925,7 +1934,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
 // MARK: - Uploads and copies between servers
 
-extension SFTPRemoteFileService: BatchedTransferring {
+extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
+    nonisolated var supportsMultipleTransferHosts: Bool { false }
     /// File bytes in one WRITE. Every server takes a request this size: the protocol asks for 34,000-byte packets.
     static let uploadChunkBytes = 32 * 1024
     /// Writes an upload starts with (1 MiB in flight), and the most it grows to on a fast, distant connection
@@ -1969,6 +1979,7 @@ extension SFTPRemoteFileService: BatchedTransferring {
             session = try await self.session(for: profile)
         }
         guard version.size <= request.limit, version.size < UInt64(Int.max) else { throw RemoteUploadError.tooLarge(request.limit) }
+        if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot() }
         let usesServerCopyData = usesServerCopyData && !session.serverCopyDataUnavailable
         let reportInterval = progressInterval, atomicReplace = replacesWithPosixRename, hardLinks = publishesWithHardLinks
         let windowFloor = transferWindowFloor, windowLimit = transferWindowLimit
@@ -2007,6 +2018,7 @@ extension SFTPRemoteFileService: BatchedTransferring {
             let occupied = try await finalName.kind() != nil
             // Known before a byte is sent, so a large file isn't sent only to be refused its name.
             if request.conflict == .fail, occupied { throw RemoteUploadError.destinationExists(request.name) }
+            try Task.checkCancellation()
 
             var start: UInt64 = 0
             var opened: SFTPFile?
@@ -2030,8 +2042,10 @@ extension SFTPRemoteFileService: BatchedTransferring {
             }
             let file: SFTPFile
             if let opened { file = opened } else {
+                try Task.checkCancellation()
                 if partial != nil || partialIsLink { try await Self.removeIgnoringMissing(partialPath, sftp: sftp) }
                 // Exclusive, so the server makes a new file and never follows a name planted since.
+                try Task.checkCancellation()
                 do { file = try await sftp.openFile(filePath: partialPath, flags: [.write, .create, .forceCreate]) }
                 catch let status as SFTPMessage.Status where status.errorCode == .failure { throw RemoteUploadError.refused }
             }
@@ -2069,7 +2083,7 @@ extension SFTPRemoteFileService: BatchedTransferring {
                 guard try await recheck.get().utf8.elementsEqual(directory.utf8) else { throw RemoteUploadError.destinationMoved }
                 try Task.checkCancellation()
                 let published = try await Self.publish(partialPath, in: directory, request: request, atomicReplace: atomicReplace,
-                                                       hardLinks: hardLinks, asked: nameTaken, sftp: sftp)
+                                                       hardLinks: hardLinks, asked: nameTaken, sftp: sftp, gate: batch?.publication)
                 await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
                 let entry = RemoteEntry(name: published.name, path: RemotePath.appending(published.name, to: directory), kind: .file,
                                         size: version.size, modifiedAt: version.modifiedAt)
@@ -2217,12 +2231,22 @@ extension SFTPRemoteFileService: BatchedTransferring {
     struct NoReplaceMove {
         let sftp: SFTPClient
         var usesHardLinks: Bool
+        var gate: UploadPublicationGate? = nil
         private(set) var linked = false
 
         /// False if the name is taken, and `source` is then untouched.
         mutating func move(_ source: String, to destination: String) async throws -> Bool {
             guard usesHardLinks else { return try await rename(source, to: destination) }
-            do { try await sftp.hardLink(at: source, to: destination) }
+            do {
+                if let gate {
+                    try await gate.perform(exclusive: false) { [sftp] waited in
+                        if waited { try await Self.recheckFolder(of: destination, sftp: sftp) }
+                        try await sftp.hardLink(at: source, to: destination)
+                    }
+                } else {
+                    try await sftp.hardLink(at: source, to: destination)
+                }
+            }
             catch is SFTPMessage.Status {
                 if try await SFTPRemoteFileService.occupant(of: destination, sftp: sftp) != nil { return false }
                 // The name is free and the link was still refused: no hard links here.
@@ -2237,9 +2261,31 @@ extension SFTPRemoteFileService: BatchedTransferring {
             return true
         }
 
+        private static func recheckFolder(of destination: String, sftp: SFTPClient) async throws {
+            let folder = RemotePath.parent(of: destination)
+            guard try await sftp.getRealPath(atPath: folder).utf8.elementsEqual(folder.utf8) else {
+                throw RemoteUploadError.destinationMoved
+            }
+            try Task.checkCancellation()
+        }
+
         /// Looks, then renames. Enough where only this transfer's own names can be in the way.
         func rename(_ source: String, to destination: String) async throws -> Bool {
+            if let gate {
+                // A server's path aliases need not be the client's. Keep the final look and
+                // rename exclusive even against a peer whose hard link would succeed.
+                return try await gate.perform(exclusive: true) { [sftp] _ in
+                    try await Self.recheckFolder(of: destination, sftp: sftp)
+                    return try await Self.renameIfFree(source, to: destination, sftp: sftp, cancellable: true)
+                }
+            }
+            // A serial Replace may be putting the original back after cancellation.
+            return try await Self.renameIfFree(source, to: destination, sftp: sftp, cancellable: false)
+        }
+
+        private static func renameIfFree(_ source: String, to destination: String, sftp: SFTPClient, cancellable: Bool) async throws -> Bool {
             guard try await SFTPRemoteFileService.occupant(of: destination, sftp: sftp) == nil else { return false }
+            if cancellable { try Task.checkCancellation() }
             do { try await sftp.rename(at: source, to: destination); return true }
             catch {
                 // Taken between the look and the rename.
@@ -2264,8 +2310,9 @@ extension SFTPRemoteFileService: BatchedTransferring {
     /// aside under a name of this transfer's own, names the new one, and only then removes what was moved
     /// aside, so a failure part-way leaves the old file on the server, under its name or the hidden one.
     nonisolated static func publish(_ partialPath: String, in directory: String, request: UploadRequest, atomicReplace: Bool,
-                                    hardLinks: Bool, asked: PendingOccupant?, sftp: SFTPClient) async throws -> (name: String, linked: Bool) {
-        var mover = NoReplaceMove(sftp: sftp, usesHardLinks: hardLinks)
+                                    hardLinks: Bool, asked: PendingOccupant?, sftp: SFTPClient,
+                                    gate: UploadPublicationGate? = nil) async throws -> (name: String, linked: Bool) {
+        var mover = NoReplaceMove(sftp: sftp, usesHardLinks: hardLinks, gate: gate)
         switch request.conflict {
         case .fail:
             guard try await mover.move(partialPath, to: RemotePath.appending(request.name, to: directory)) else {
@@ -2944,12 +2991,58 @@ protocol BatchedTransferring: RemoteFileUploading, RemoteFileStreaming {
     func endSnapshotBatch(_ batch: SnapshotTransferBatch) async
 }
 
+/// Only these transports isolate a stop on either side of an overlapping batch and honour
+/// UploadRequest.overlapLimit before any destination mutation.
+protocol OverlappedRemoteFileUploading: AnyObject, BatchedTransferring {
+    var supportsMultipleTransferHosts: Bool { get }
+}
+
+/// Only before a partial has been opened or changed. It is safe to try the file by itself.
+struct TransferNeedsOwnSlot: Error {}
+
+/// One per bounded writer batch. Hard links can proceed together, but a server that
+/// refuses them may implement RENAME by replacing an existing file. No peer may publish
+/// between the fallback's occupant check and rename. Waiting remains cancellable.
+actor UploadPublicationGate {
+    private var users = 0
+    private var renaming = false
+    private var waiters: [AsyncStream<Void>.Continuation] = []
+
+    func perform<T: Sendable>(exclusive: Bool, _ operation: @Sendable (_ waited: Bool) async throws -> T) async throws -> T {
+        var waited = false
+        while renaming || (exclusive && users > 0) {
+            try Task.checkCancellation()
+            waited = true
+            let (turn, resume) = AsyncStream<Void>.makeStream()
+            waiters.append(resume)
+            for await _ in turn {}
+        }
+        try Task.checkCancellation()
+        users += 1
+        renaming = exclusive
+        defer {
+            users -= 1
+            if users == 0 {
+                renaming = false
+                for waiter in waiters { waiter.finish() }
+                waiters.removeAll()
+            }
+        }
+        return try await operation(waited)
+    }
+}
+
 /// The files of one offline folder share an SFTP channel, opened by the first of them and closed by
 /// `endSnapshotBatch`. Each file still sends every request it sent on a channel of its own, in the same order
 /// and judged the same way; what it saves is the channel's open, subsystem, version and close, four of about
 /// nine round trips. Files may overlap on it. One that fails closes only its own handle, so those beside it
 /// finish and the folder reports what a save of one file at a time would have.
 final class SnapshotTransferBatch: @unchecked Sendable {
+    let publication: UploadPublicationGate?
+    var overlappingTransfers: Bool { publication != nil }
+    init(overlappingTransfers: Bool = false) {
+        publication = overlappingTransfers ? UploadPublicationGate() : nil
+    }
     // Actor-isolated to SFTPRemoteFileService.
     fileprivate var session: LiveSession?
     fileprivate var openingID = UUID()
