@@ -76,7 +76,7 @@ def numbers(data, fields, *, counts=False):
                 and math.isfinite(value) and value >= 0, f"invalid {key}")
 
 
-def check_receipt(row, pins):
+def check_receipt(row, pins, *, guest):
     build, link = row["build"], row["link"]
     require(all(type(s) is int and s == 3 for s in (row["schema"], build["schema"])), "expected schema 3")
     require(build["flags"] == bench.FLAGS and build["dirty"] is False
@@ -87,11 +87,11 @@ def check_receipt(row, pins):
                 (build["binarySHA256"], row["runnerSHA256"], row["manifestSHA256"])), "invalid receipt digest")
     require(all(isinstance(v, str) and v for v in (build["swift"], row["campaign"], row["started"],
                 *(row["environment"][key] for key in ("machine", "os", "sshd", "xcode")))), "missing provenance")
-    # The public format describes the local stream relay. Guest frame loss
-    # and experimental scheduler switches need their own labelled reports.
-    require(set(link) == {"mbit", "jitterMS", "stallMS", "stallEveryBytes", "seed",
-                          "counters", "browse", "idleBrowser"}
-            and not any(key.startswith("guest") for key in row), "unsupported network profile")
+    # Guest campaigns have a distinct, strictly validated frame profile.
+    if not guest:
+        require(set(link) == {"mbit", "jitterMS", "stallMS", "stallEveryBytes", "seed",
+                              "counters", "browse", "idleBrowser"}
+                and not any(key.startswith("guest") for key in row), "unsupported network profile")
     require(not (set(row["settings"]) - {"width", "credit", "adaptive"}), "unlabelled experiment")
     numbers(link, "mbit jitterMS stallMS")
     numbers(link, "stallEveryBytes", counts=True)
@@ -243,7 +243,7 @@ def check_counters(row, case, transport):
 def validate(row, pins, guest=False):
     require(isinstance(row, dict) and row.get("verified") is True and "unsupported" not in row and "error" not in row,
             "unsupported or unverified sample")
-    check_receipt(row, pins)
+    check_receipt(row, pins, guest=guest)
     numbers(row, "position run payloadBytes", counts=True)
     require(row["position"] and row["run"], "expected positive position and run")
     require(isinstance(row["load"], list) and len(row["load"]) == 3
