@@ -268,8 +268,8 @@ final class FolderUploadRecoveryTests: XCTestCase {
         try prefix.write(to: fixture.part(final))
         try prefix.write(to: otherPart)
         try files.createSymbolicLink(atPath: fixture.part(link).path, withDestinationPath: otherPart.path)
-        let finalAliases = files.fileExists(atPath: fixture.final(final).path)
-        let partAliases = files.fileExists(atPath: fixture.part(part).path)
+        let finalAliases = try await fixture.serverFinds(fixture.final(final).path)
+        let partAliases = try await fixture.serverFinds(fixture.part(part).path)
         let result = try await fixture.reconcile([final, part, link])
         XCTAssertEqual(result[final.id], finalAliases ? .conflict : .absent)
         XCTAssertEqual(result[part.id], partAliases ? .conflict : .absent)
@@ -340,12 +340,7 @@ final class FolderUploadRecoveryTests: XCTestCase {
             // Supply the raw name to the filesystem without a URL round trip.
             let path = fixture.remote.path + "/" + existing
             guard rename(scratch.path, path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            var info = stat()
-            let aliases = lstat(fixture.remote.path + "/" + requested, &info) == 0
-            if !aliases {
-                let code = errno
-                XCTAssertEqual(code, ENOENT)
-            }
+            let aliases = try await fixture.serverFinds(fixture.remote.path + "/" + requested)
             let result = try await fixture.reconcile([member])
             XCTAssertEqual(result[member.id], aliases ? .conflict : .absent)
             XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), bytes)
@@ -360,7 +355,7 @@ final class FolderUploadRecoveryTests: XCTestCase {
         try bytes.write(to: fixture.final(member))
         try bytes.write(to: other)
         let original = try identity(other)
-        let aliases = FileManager.default.fileExists(atPath: exact.path)
+        let aliases = try await fixture.serverFinds(exact.path)
         let result = try await fixture.reconcile([member])
         // On a case-sensitive volume the unrelated name does not obstruct
         // the genuine final. On a folding volume LSTAT and READDIR disagree.
@@ -606,6 +601,16 @@ final class FolderUploadRecoveryTests: XCTestCase {
             let id = try XCTUnwrap(directories[Data(relative.utf8)])
             let parent = relative.isEmpty ? remote : remote.appendingPathComponent(relative)
             return parent.appendingPathComponent(UploadRequest.partialName(for: id) + ".folder")
+        }
+
+        /// The server decides which spellings match. A simulator can treat case
+        /// as significant on a volume where the Mac's own server does not.
+        func serverFinds(_ path: String) async throws -> Bool {
+            try await service.host.manage(profile: service.job.profile) { sftp in
+                do { _ = try await sftp.sendLinkAttributes(at: path).get() }
+                catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return false }
+                return true
+            }
         }
 
         func reconcile(_ members: [FolderMember]) async throws -> [UUID: FolderPublicationResult] {
