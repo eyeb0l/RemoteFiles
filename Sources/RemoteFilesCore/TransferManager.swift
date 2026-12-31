@@ -185,7 +185,13 @@ public final class TransferManager {
     private var cleanupEpoch: UInt64 = 0
     /// Partial copies to remove from servers once the worker's slot is free. See `discardRemotePartial`.
     private var cleanups: [(item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64)] = []
-    private var activeCleanup: (item: ManagedTransfer, task: Task<Void, Never>)?
+    private struct ActiveCleanup {
+        let item: ManagedTransfer
+        let service: any RemoteFileUploading
+        let task: Task<Void, Never>
+        var closing: Task<Void, Never>?
+    }
+    private var activeCleanup: ActiveCleanup?
     /// Free bytes on the staging volume, or nil when the system cannot say. Injectable for fixtures.
     var availableDeviceBytes: @Sendable (URL) -> Int64? = { url in
         (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
@@ -434,12 +440,34 @@ public final class TransferManager {
                                                             partialName: UploadRequest.partialName(for: next.item.id),
                                                             restoring: next.item.conflict == .replace ? next.item.filename : nil)
             }
-            activeCleanup = (next.item, cleanup)
+            activeCleanup = ActiveCleanup(item: next.item, service: next.service, task: cleanup)
             await cleanup.value
+            if let closing = activeCleanup?.closing {
+                await closing.value
+                used.removeAll { ($0 as AnyObject) === (next.service as AnyObject) }
+            }
             activeCleanup = nil
         }
         return used
     }
+
+    /// A removal can be all that still uses a forgotten host. Its row may be
+    /// gone, so neither looking through the list nor joining a transfer suffices.
+    private func interruptCleanup(where matching: (ManagedTransfer) -> Bool) -> Task<Void, Never>? {
+        guard let current = activeCleanup, matching(current.item) else { return nil }
+        if let closing = current.closing { return closing }
+        current.task.cancel()
+        let closing = Task {
+            await current.task.value
+            await Self.close(current.service, lockingKeys: false)
+        }
+        activeCleanup?.closing = closing
+        if let group, group.closing == nil, (group.service as AnyObject) === (current.service as AnyObject) {
+            group.closing = closing
+        }
+        return closing
+    }
+
     private func canHandOff(_ group: Group) -> Bool {
         // Re-admitting the leader alone must first publish the old group's outcome.
         // The coordinator would otherwise see the same active ID in both runs.
@@ -575,7 +603,7 @@ public final class TransferManager {
     public func interrupt(reason: String, where matching: (ManagedTransfer) -> Bool) async {
         staging = staging.filter { !matching($0.value) }
         cleanups.removeAll { matching($0.item) }
-        if let activeCleanup, matching(activeCleanup.item) { activeCleanup.task.cancel() }
+        let stoppingCleanup = interruptCleanup(where: matching)
         let selected = Set(items.filter(matching).map(\.id))
         var changed = false
         for index in items.indices where selected.contains(items[index].id) && items[index].isPending {
@@ -599,6 +627,7 @@ public final class TransferManager {
             }
         }
         if changed { publish() }
+        await stoppingCleanup?.value
         await closing?.value
         for task in stopping { await task.value }
     }

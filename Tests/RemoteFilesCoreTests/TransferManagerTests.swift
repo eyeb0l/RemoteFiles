@@ -159,6 +159,7 @@ final class TransferManagerTests: XCTestCase {
             let paused = row("paused.bin", .paused, to: other, partial: true)
             let (manager, _) = try openQueue(of: [paused])
             let service = UploadFixture(held: ["active.bin"], holdsClose: true)
+            addTeardownBlock { await service.finishClose() }
             if interruptRemoval { await service.holdCleanups() }
             try await manager.enqueueUpload(consuming: file("active.bin"), named: "active.bin", to: profile,
                                             directory: "/srv", service: service)
@@ -174,6 +175,8 @@ final class TransferManagerTests: XCTestCase {
             if interruptRemoval {
                 try await waitUntil { await service.removedPartials.count == 1 }
                 await manager.interrupt(reason: "Forgot the cleanup host") { $0.destination.id == self.other.id }
+                let remaining = await service.liveHosts
+                XCTAssertTrue(remaining.isEmpty, "The second interruption must join its own cleanup session")
             }
             await interrupt.value
             XCTAssertNil(manager.activeID)
@@ -191,6 +194,32 @@ final class TransferManagerTests: XCTestCase {
             XCTAssertEqual(logins, [profile.id, other.id, other.id])
             XCTAssertEqual(manager.items.map(\.state), [.interrupted, .completed])
         }
+    }
+
+    func testForgettingARemovedRowsHostWaitsForItsCleanupSessionToClose() async throws {
+        let paused = row("gone.txt", .paused, partial: true)
+        let (manager, _) = try openQueue(of: [paused])
+        let service = UploadFixture(holdsClose: true)
+        addTeardownBlock { await service.finishClose() }
+        await service.holdCleanups()
+        manager.remove(paused.id, service: service)
+        try await waitUntil { await service.removedPartials.count == 1 }
+        XCTAssertTrue(manager.items.isEmpty)
+        XCTAssertNil(manager.activeID)
+
+        var returned = false
+        let reset = Task {
+            await manager.interrupt(reason: "Forgotten host") { $0.destination.id == self.profile.id }
+            returned = true
+        }
+        try await waitUntil { await service.closing }
+        XCTAssertFalse(returned, "A scoped reset must not return during the matching cleanup's close")
+        await service.finishClose()
+        await reset.value
+        let cancelled = await service.cancelledCleanup, closes = await service.sessionCloses
+        XCTAssertTrue(returned)
+        XCTAssertTrue(cancelled)
+        XCTAssertEqual(closes, 1)
     }
 
     func testAnUploadTakesItsFileSendsItAndKeepsNothingOnceItIsThere() async throws {
