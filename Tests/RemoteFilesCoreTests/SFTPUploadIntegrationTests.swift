@@ -920,17 +920,34 @@ final class SFTPUploadIntegrationTests: XCTestCase {
     }
 
     func testCopyReaderWaitsForGrantedAndRetiredDescriptionsOnTheOnlySlot() async throws {
+        try await checkReaderAdmission([.granted, .retired])
+    }
+
+    func testWaitingForTheSourceSlotPreservesTheDestinationIdleBudget() async throws {
+        try await checkReaderAdmission([.lent, .draining])
+    }
+
+    private enum ReaderSchedule { case granted, retired, lent, draining }
+
+    private func checkReaderAdmission(_ schedules: [ReaderSchedule]) async throws {
         let (port, _) = try await startLimitedSSHD(sessions: 1)
-        for acquired in [false, true] {
-            let source = try await connected(name: "Granted reader", port: port)
+        for schedule in schedules {
+            let acquired = schedule == .retired || schedule == .draining
+            let proxy = schedule == .lent ? try await ReplyStallingProxy.start(target: port) : nil
+            if let proxy { addTeardownBlock { await proxy.stop() } }
+            let source = try await connected(name: "Granted reader", port: proxy?.port ?? port)
             let target = try await connected(name: "Granted writer")
             let next = try uploadFolder(in: OpenSSHFixture())
             let reader = source.service, writer = target.service
             let reads = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
             let writes = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
             let grace = Duration.seconds(1)
-            await reader.setTransferTimings(idle: .seconds(30), closeGrace: grace)
+            let idle = Duration.seconds(schedule == .lent ? 4 : schedule == .draining ? 2 : 30)
+            await reader.setTransferTimings(idle: idle, closeGrace: grace)
+            await writer.setTransferTimings(idle: idle, closeGrace: grace)
+            if proxy != nil { await reader.setTransferWindow(floor: 1, limit: 1) }
             let names = ["leader", "granted", "ready", "next"]
+            let parts = names.map { _ in UploadRequest.partialName(for: UUID()) }
             let bytes = names.indices.map { Self.pattern(1_024 + $0) }
             let inputs = try names.indices.map { index -> RemoteFileTransferSource in
                 let path = source.folder + "/" + names[index]
@@ -949,14 +966,17 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 return Task {
                     try await writer.uploadFile(profile: target.profile,
                         request: .init(directory: folder, name: name, conflict: .fail,
-                                       partialName: UploadRequest.partialName(for: UUID()), limit: 4_096),
+                                       partialName: parts[index], limit: 4_096),
                         source: input, batch: writes, started: { _, _ in
                             started.add(name)
                             if index == 2 { await stream.wait() }
                         }, progress: { _ in })
                 }
             }
-            var jobs = [copy(2)] // Described and ready to stream, before the slot is lent.
+            let waits = LockedList<Bool>()
+            // Described and ready to stream before the slot is lent.
+            let ready = TransferQueueing.$observer.withValue({ waits.add($0) }) { copy(2) }
+            var jobs = [ready]
             do {
                 try await waitUntil { started.values == ["ready"] }
                 if !acquired {
@@ -980,24 +1000,53 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                     // Queue a description first, then a reader. Returning the
                     // loan grants the description before either task resumes.
                     try await waitUntil { await reader.foregroundLoanWaiterCount == 1 }
+                    if proxy != nil { await describe.open() }
                     await stream.open()
                     try await waitUntil { await reader.foregroundLoanWaiterCount == 2 }
-                    _ = finish.setOnce()
+                    if let proxy {
+                        // Two live intervals, each below four seconds. Only
+                        // the queued reader sees their sum with no progress.
+                        try await Task.sleep(for: .milliseconds(2_300))
+                        proxy.stallReplies()
+                        _ = finish.setOnce()
+                        let partial = URL(fileURLWithPath: target.folder + "/" + parts[0])
+                        try await waitUntil(within: .seconds(3)) {
+                            proxy.heldReplyBytes > 0 && (try? Data(contentsOf: partial)) == bytes[0]
+                        }
+                        try await Task.sleep(for: .milliseconds(2_300))
+                        XCTAssertEqual(waits.values, [true])
+                        proxy.resumeReplies()
+                    } else {
+                        _ = finish.setOnce()
+                    }
                     try await waitUntil { granted.isSet }
                 }
-                try await waitUntil("A granted user must be drained before OPEN", within: .seconds(5)) {
-                    await reader.waitingForForegroundUsers
+                if proxy == nil {
+                    try await waitUntil("A granted user must be drained before OPEN", within: .seconds(5)) {
+                        await reader.waitingForForegroundUsers
+                    }
+                    if schedule == .draining {
+                        // Both reader and writer have started their timers.
+                        try await waitUntil { waits.values == [true] }
+                        try await Task.sleep(for: idle + .milliseconds(250))
+                        XCTAssertEqual(waits.values, [true])
+                    } else if acquired {
+                        try await Task.sleep(for: grace + .milliseconds(150))
+                    }
+                    let stillWaiting = await reader.waitingForForegroundUsers
+                    let open = await reader.activeTransferChannelCount
+                    XCTAssertTrue(stillWaiting)
+                    XCTAssertEqual(open, 0)
+                    await describe.open()
                 }
-                if acquired { try await Task.sleep(for: grace + .milliseconds(150)) }
-                let stillWaiting = await reader.waitingForForegroundUsers
-                let open = await reader.activeTransferChannelCount
-                XCTAssertTrue(stillWaiting)
-                XCTAssertEqual(open, 0)
-                await describe.open()
                 for job in jobs { _ = try await job.value }
+                let events = waits.values
+                XCTAssertFalse(events.isEmpty)
+                XCTAssertEqual(events, Array(repeating: [true, false], count: events.count / 2).flatMap { $0 })
                 // Hand both batches to another group in a different folder.
                 _ = try await copy(3).value
             } catch {
+                proxy?.resumeReplies()
                 _ = finish.setOnce()
                 await describe.open(); await stream.open()
                 for job in jobs { job.cancel() }
@@ -1062,9 +1111,12 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                         }, progress: { _ in })
                 }
             }
-            let stopped = TransferChannelRefusal.$observer.withValue({ _ in
-                if point == .beforeRefusal, refused.setOnce() { await handleRefusal.wait() }
-            }) { copy(0) }
+            let waits = LockedList<Bool>()
+            let stopped = TransferQueueing.$observer.withValue({ waits.add($0) }) {
+                TransferChannelRefusal.$observer.withValue({ _ in
+                    if point == .beforeRefusal, refused.setOnce() { await handleRefusal.wait() }
+                }) { copy(0) }
+            }
             var jobs = [stopped]
             do {
                 try await waitUntil { started.values == ["stopped"] }
@@ -1085,6 +1137,7 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                     try await waitUntil(within: .seconds(5)) { refused.isSet }
                 } else {
                     try await waitUntil(within: .seconds(5)) { await reader.waitingForForegroundUsers }
+                    try await waitUntil(within: .seconds(5)) { waits.values == [true] }
                 }
                 // The only withheld replies now belong to the peer's real
                 // description. Its metadata budget is longer than close grace.
@@ -1095,6 +1148,7 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 try await waitUntil(within: .seconds(2)) { await reader.channelOpenWaiterCount(in: reads) == 0 }
                 await handleRefusal.open()
                 do { _ = try await stopped.value; XCTFail("The stopped reader completed") } catch is CancellationError {}
+                XCTAssertEqual(waits.values, point == .beforeRefusal ? [] : [true, false])
                 try await waitUntil(within: .seconds(2)) { await !reader.hasPendingChannelOpen(in: reads) }
                 try await Task.sleep(for: grace + .milliseconds(150))
                 let waiting = await reader.waitingForForegroundUsers

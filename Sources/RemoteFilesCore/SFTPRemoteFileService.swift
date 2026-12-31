@@ -1594,7 +1594,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(), close: close) { activity in
                 defer { drained.set() }
                 if sharing, let sharer { batch.share(sharer, received: activity.receivedBytes) }
-                if let waiting { try await withCheckedThrowingContinuation { waiting.install($0) } }
+                if let waiting {
+                    if copySource {
+                        try await self.waitForCopyOpen(waiting, in: batch, id: openingID, observe: activity.queueObserver)
+                    } else {
+                        try await withCheckedThrowingContinuation { waiting.install($0) }
+                    }
+                }
                 let sftp = try await self.batchClient(opening, id: openingID, batch: batch)
                 try Task.checkCancellation()
                 let client = replies.map { replies in
@@ -1606,6 +1612,22 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             retireBrokenSocket(error, session: session)
             throw Self.mapped(error)
         }
+    }
+
+    /// A shared opener can enter the foreground queue before or after this
+    /// reader joins. Pair the wait on this ticket, even if it is cancelled
+    /// while the other files are still waiting for their turn.
+    private func waitForCopyOpen(_ ticket: FirstOutcome<Void>, in batch: SnapshotTransferBatch, id: UUID,
+                                 observe: @escaping @Sendable (Bool) -> Void) async throws {
+        let pending = batch.openingID == id ? batch.pendingOpen : nil
+        let key = ObjectIdentifier(ticket)
+        pending?.queueObservers[key] = observe
+        if pending?.queuedLoan != nil { observe(true) }
+        defer {
+            pending?.queueObservers[key] = nil
+            if pending?.queuedLoan != nil { observe(false) }
+        }
+        try await withCheckedThrowingContinuation { ticket.install($0) }
     }
 
     private func stopBatchUser(_ user: UUID, batch: SnapshotTransferBatch, id: UUID, drained: LockedFlag) {
@@ -2175,7 +2197,16 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
                 catch { throw Self.sourceFailure(error) }
             }
             let sendSource: @Sendable (UInt64, @escaping @Sendable (Data) async throws -> Void) async throws -> Void = { offset, sink in
-                guard let within else { return try await source.send(from: offset, expecting: version, to: sink) }
+                guard let within else {
+                    guard let remote = source as? RemoteFileTransferSource, remote.batch?.overlappingTransfers == true else {
+                        return try await source.send(from: offset, expecting: version, to: sink)
+                    }
+                    // The writer has no bytes in flight before its source is
+                    // admitted. Only an explicit reader queue pauses its clock.
+                    return try await TransferQueueing.$observer.withValue(activity.queueObserver) {
+                        try await remote.send(from: offset, expecting: version, to: sink)
+                    }
+                }
                 // What `sink` throws is the write's own failure, and passes through as it is.
                 let failure = ConsumerFailure()
                 do {
@@ -3218,8 +3249,8 @@ actor UploadPublicationGate {
         if waited {
             // Only this wait is local queue time. Resume before the folder
             // recheck, occupant lookup and publication, even on cancellation.
-            let resume = try activity.pauseForPublication?()
-            defer { resume?() }
+            guard activity.setQueued?(true) != false else { throw RemoteFileError.timedOut }
+            defer { _ = activity.setQueued?(false) }
             let turn = FirstOutcome<Void>()
             waiters.append(Waiter(exclusive: exclusive, turn: turn))
             do {
@@ -3263,7 +3294,10 @@ actor UploadPublicationGate {
 /// the collection. A caller can withdraw through its own FirstOutcome without
 /// cancelling the shared operation or losing another file's slot.
 private final class PendingTransferChannel {
-    var queuedLoan: ForegroundLoan?
+    var queueObservers = [ObjectIdentifier: @Sendable (Bool) -> Void]()
+    var queuedLoan: ForegroundLoan? {
+        didSet { for observe in queueObservers.values { observe(queuedLoan != nil) } }
+    }
     var unclaimed: UUID?
     var waiters = [UUID: FirstOutcome<Void>]()
     func join(_ id: UUID) -> FirstOutcome<Void> {

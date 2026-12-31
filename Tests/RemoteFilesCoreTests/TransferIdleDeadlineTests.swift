@@ -183,6 +183,40 @@ final class TransferIdleDeadlineTests: XCTestCase {
         }
     }
 
+    func testRepeatedSourceQueueWaitsPreserveOnlyTheUnusedWriterBudget() async throws {
+        let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount()
+        let events = LockedList<Bool>()
+        let task = Task {
+            try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) { activity in
+                let observe = TransferQueueing.$observer.withValue({ events.add($0) }) { activity.queueObserver }
+                for spent in [50, 4] {
+                    clock.advance(by: .seconds(spent))
+                    observe(true)
+                    clock.advance(by: .seconds(300))
+                    observe(false)
+                }
+                return try await transfer.run(activity)
+            }
+        }
+        do {
+            try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
+            XCTAssertEqual(events.values, [true, false, true, false])
+            clock.advance(by: .seconds(5))
+            XCTAssertEqual(closed.value, 0)
+            clock.advance(by: .seconds(1))
+            try await waitUntil(within: .seconds(3)) { closed.value == 1 }
+            await transfer.finish(.success(0))
+            do { _ = try await task.value; XCTFail("Queueing replenished the writer's idle budget") }
+            catch RemoteFileError.timedOut {}
+            XCTAssertEqual(clock.pendingSleeps, 0)
+        } catch {
+            task.cancel()
+            await transfer.finish(.failure(TestFailure.channelClosed))
+            _ = await task.result
+            throw error
+        }
+    }
+
     func testCancellationClosesImmediatelyAndDrainsBeforeReturning() async throws {
         let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount(), returned = LockedCount()
         let task = Task {
