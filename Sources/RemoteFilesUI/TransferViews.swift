@@ -43,10 +43,8 @@ struct TransfersView: View {
                 Section {
                     ForEach(queue.items) { item in
                         TransferRow(item: item, isActive: queue.activeID == item.id, canRetry: model.canTransfer,
-                                    pause: { model.pauseTransfer(item.id) },
-                                    cancel: { queue.cancel(item.id) },
-                                    retry: { model.retryTransfer(item, conflict: $0) },
-                                    remove: { model.removeTransfer(item) })
+                                    model: model, queue: queue)
+                            .equatable()
                     }
                 } footer: {
                     // Only while it matters: nothing is running once the list is all results.
@@ -82,16 +80,47 @@ struct TransfersView: View {
     }
 }
 
-private struct TransferRow: View {
+struct TransferRow: View, Equatable {
     @ScaledMetric(relativeTo: .body) private var iconColumn = RemoteFilesStyle.iconColumn
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let item: ManagedTransfer
     let isActive: Bool
     let canRetry: Bool
-    let pause: () -> Void
-    let cancel: () -> Void
-    let retry: (UploadConflictPolicy?) -> Void
-    let remove: () -> Void
+    let model: AppModel
+    let queue: TransferManager
+
+    // The item includes both ends of a copy, its final name, conflict and partial bytes.
+    // Two windows sharing the same queue still have different actions and credentials.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.queue === rhs.queue
+            && lhs.isActive == rhs.isActive && lhs.canRetry == rhs.canRetry && lhs.item == rhs.item
+            && lhs.item.filename.utf8.elementsEqual(rhs.item.filename.utf8)
+            && lhs.item.message.map(RemotePathKey.init) == rhs.item.message.map(RemotePathKey.init)
+    }
+
+    private var current: ManagedTransfer? {
+        guard model.transfers === queue else { return nil }
+        return queue.items.first { $0.id == item.id }
+    }
+    func pause() {
+        guard let current, current.isPending else { return }
+        model.pauseTransfer(current.id)
+    }
+    func cancel() {
+        guard let current, current.isPending else { return }
+        queue.cancel(current.id)
+    }
+    func retry(_ conflict: UploadConflictPolicy?) {
+        // Never apply a delayed Replace or Keep Both to a different kind of failure.
+        guard let current, current.state == item.state,
+              (current.state == .failed && current.nameTaken) == (conflict != nil) else { return }
+        model.retryTransfer(current, conflict: conflict)
+    }
+    func remove() {
+        guard let current else { return }
+        model.removeTransfer(current)
+    }
+
     private var stateText: String {
         switch item.state {
         case .transferring: return item.progress.transferLabel()

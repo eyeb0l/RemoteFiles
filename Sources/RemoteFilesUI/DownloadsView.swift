@@ -6,9 +6,10 @@ import RemoteFilesCore
 struct DownloadsView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @State private var saving: DownloadSaveFile?
+    @State private var exporter = DownloadExporter()
     @State private var confirmClearFinished = false
     var body: some View {
+        @Bindable var exporter = self.exporter
         List {
             if let manager = model.downloads {
                 let failed = manager.items.filter { $0.state == .failed && !manager.isActive($0.id) }
@@ -23,17 +24,8 @@ struct DownloadsView: View {
                 Section {
                     ForEach(manager.items) { item in
                         DownloadRow(item: item, isActive: manager.isActive(item.id), canRetry: model.isForeground,
-                                    save: {
-                                        do { saving = .init(url: try manager.completedURL(item.id)) }
-                                        catch { model.errorMessage = error.localizedDescription }
-                                    },
-                                    finish: { manager.finalizePendingDownloads() },
-                                    pause: { model.pauseDownload(item.id) },
-                                    cancel: { manager.cancel(item.id) },
-                                    retry: { model.retryDownload(item) },
-                                    remove: {
-                                        do { try manager.remove(item.id) } catch { model.errorMessage = error.localizedDescription }
-                                    })
+                                    model: model, manager: manager, exporter: exporter)
+                            .equatable()
                     }
                 } footer: {
                     Text(model.backgroundDownloads.status)
@@ -69,21 +61,68 @@ struct DownloadsView: View {
             isAvailable: model.downloads?.items.isEmpty == false) { [store = model.downloads] in
             try store?.removeAll()
         })
-        .sheet(item: $saving) { value in SaveToFilesPicker(url: value.url) }
+        .sheet(item: $exporter.file) { value in SaveToFilesPicker(url: value.url) }
     }
 }
-private struct DownloadRow: View {
+
+/// The list presents the picker even if its originating row scrolls away.
+@MainActor @Observable final class DownloadExporter {
+    struct File: Identifiable { let id = UUID(); let url: URL }
+    var file: File?
+}
+
+struct DownloadRow: View, Equatable {
     @ScaledMetric(relativeTo: .body) private var iconColumn = RemoteFilesStyle.iconColumn
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let item: ManagedDownload
     let isActive: Bool
     let canRetry: Bool
-    let save: () -> Void
-    let finish: () -> Void
-    let pause: () -> Void
-    let cancel: () -> Void
-    let retry: () -> Void
-    let remove: () -> Void
+    let model: AppModel
+    let manager: DownloadManager
+    let exporter: DownloadExporter
+
+    // Progress elsewhere in the queue doesn't change this row. Include its window and
+    // picker as well as its presentation, since SwiftUI can retain all of its actions.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.manager === rhs.manager && lhs.exporter === rhs.exporter
+            && lhs.isActive == rhs.isActive && lhs.canRetry == rhs.canRetry
+            && lhs.item.id == rhs.item.id && lhs.item.state == rhs.item.state
+            && lhs.item.progress == rhs.item.progress && lhs.item.keepsPartialBytes == rhs.item.keepsPartialBytes
+            && lhs.item.profile == rhs.item.profile && lhs.item.filename.utf8.elementsEqual(rhs.item.filename.utf8)
+            && lhs.item.message.map(RemotePathKey.init) == rhs.item.message.map(RemotePathKey.init)
+    }
+
+    // A menu can outlive a queue update or a switch between the library and Demo.
+    private var current: ManagedDownload? {
+        guard model.downloads === manager else { return nil }
+        return manager.items.first { $0.id == item.id }
+    }
+    func save() {
+        guard let current, current.state == .completed else { return }
+        do { exporter.file = .init(url: try manager.completedURL(current.id)) }
+        catch { model.errorMessage = error.localizedDescription }
+    }
+    func finish() {
+        guard model.isForeground, current?.state == .pendingFinalization else { return }
+        manager.finalizePendingDownloads()
+    }
+    func pause() {
+        guard let current, current.isPending else { return }
+        model.pauseDownload(current.id)
+    }
+    func cancel() {
+        guard let current, current.isPending else { return }
+        manager.cancel(current.id)
+    }
+    func retry() {
+        guard let current, current.state == item.state, !manager.isActive(current.id) else { return }
+        model.retryDownload(current)
+    }
+    func remove() {
+        guard let current, !manager.isActive(current.id) else { return }
+        do { try manager.remove(current.id) } catch { model.errorMessage = error.localizedDescription }
+    }
+
     private var stateText: String {
         switch item.state {
         case .downloading: return item.progress.sizeLabel()
@@ -161,7 +200,6 @@ private struct DownloadRow: View {
         .buttonStyle(.borderless)
     }
 }
-private struct DownloadSaveFile: Identifiable { let id = UUID(); let url: URL }
 /// The system's sheet for saving a copy of a local file to Files.
 struct SaveToFilesPicker: UIViewControllerRepresentable {
     let url: URL
