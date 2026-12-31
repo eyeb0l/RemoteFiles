@@ -18,8 +18,9 @@ commands and never changes host traffic control.
 
 Only qemu_sftp_fixture.py uses --sftp-only-guest (stock guest port 22, no management login)
 and --control-stdin. The latter accepts one atomic JSON line containing loss_percent, rtt_ms,
-and seed per request, with a configured or busy response. Switching after a quiet interval
-resets the counters and random streams and returns the previous profile's observations.
+and seed per request, with a configured or busy response. Each controlled profile admits
+only connections opened by a fresh SYN. Late packets on retired connections pass through
+without consuming a draw, adding delay or affecting the quiet interval.
 """
 import argparse
 import asyncio
@@ -89,9 +90,41 @@ async def together(*coroutines):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+class ProfileFlows:
+    """Attribute both directions to one profile for the lifetime of a controlled filter."""
+
+    def __init__(self):
+        self.current = {}
+        self.retired = set()
+
+    def advance(self):
+        self.retired.update(self.current)
+        self.current.clear()
+
+    def admits(self, frame, to_guest):
+        # matches() already validated the header and the fixed guest IP/port.
+        tcp = 14 + (frame[14] & 15) * 4
+        client = ((frame[26:30], frame[tcp:tcp + 2]) if to_guest else
+                  (frame[30:34], frame[tcp + 2:tcp + 4]))
+        flags = frame[tcp + 13]
+        if to_guest and flags & 0x17 == 0x02:  # SYN without ACK, RST or FIN
+            sequence = frame[tcp + 4:tcp + 8]
+            # A retransmitted opening SYN is eligible, including after a drop.
+            # Reuse could misattribute delayed packets from the old connection.
+            if client in self.retired or self.current.setdefault(client, sequence) != sequence:
+                raise ValueError("Ambiguous guest TCP endpoint reuse")
+        if client not in self.current:
+            self.retired.add(client)
+            return False
+        if flags & 0x05:  # Keep counting teardown, but disallow a new SYN after FIN/RST.
+            self.current[client] = None
+        return True
+
+
 class Direction:
-    def __init__(self, args, queue):
+    def __init__(self, args, queue, flows=None):
         self.args = args
+        self.flows = flows
         # QEMU net/filter-mirror.c: TX is sent by the user-mode backend to its peer (the guest NIC).
         self.to_guest = queue == "tx"
         self.queue = queue
@@ -144,7 +177,8 @@ class Direction:
                 if not 0 < size <= MAX_FRAME:
                     raise ValueError("invalid QEMU frame size")
                 frame = await reader.readexactly(size)
-                if matches(frame, self.to_guest, self.args.guest_port):
+                if (matches(frame, self.to_guest, self.args.guest_port)
+                        and (self.flows is None or self.flows.admits(frame, self.to_guest))):
                     if self.drop(frame):
                         continue
                     self.stats["queued_frames"] += 1
@@ -172,7 +206,8 @@ class Direction:
 
 async def serve(args):
     loop = asyncio.get_running_loop()
-    directions = {queue: Direction(args, queue) for queue in ("tx", "rx")}
+    flows = ProfileFlows() if args.control_stdin else None
+    directions = {queue: Direction(args, queue, flows) for queue in ("tx", "rx")}
 
     def snapshot():
         return dict(seed=args.seed, loss_percent=args.loss_percent, rtt_ms=args.rtt_ms,
@@ -203,6 +238,7 @@ async def serve(args):
             report("busy")
             return
         previous = snapshot()
+        flows.advance()
         args.loss_percent, args.rtt_ms, args.seed = loss, rtt, seed
         for direction in directions.values():
             direction.reset()

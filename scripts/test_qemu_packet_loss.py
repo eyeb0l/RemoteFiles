@@ -20,11 +20,12 @@ import qemu_sftp_fixture as guest
 BASE = ["--host-port", "23001", "--guest-port", "22401", "--loss-percent", "25", "--seed", "19"]
 
 
-def frame(to_guest=True, port=22401, ip="10.0.2.15", options=b"", payload=b"synthetic", sequence=1):
+def frame(to_guest=True, port=22401, ip="10.0.2.15", options=b"", payload=b"synthetic", sequence=1,
+          client_port=47000, flags=0x10):
     """Ethernet/IPv4/TCP, no checksums needed by this filter."""
-    guest, client = (socket.inet_aton(ip), port), (socket.inet_aton("10.0.2.2"), 47000)
+    guest, client = (socket.inet_aton(ip), port), (socket.inet_aton("10.0.2.2"), client_port)
     (source, sport), (destination, dport) = (client, guest) if to_guest else (guest, client)
-    tcp = struct.pack("!HHIIBBHHH", sport, dport, sequence, 1, 0x50, 0x10, 4096, 0, 0) + payload
+    tcp = struct.pack("!HHIIBBHHH", sport, dport, sequence, 1, 0x50, flags, 4096, 0, 0) + payload
     ip = struct.pack("!BBHHHBBH4s4s", 0x45 + len(options) // 4, 0, 20 + len(options) + len(tcp),
                      0, 0x4000, 64, 6, 0, source, destination)
     return b"\x00" * 12 + b"\x08\x00" + ip + options + tcp
@@ -58,6 +59,25 @@ class FilterTests(unittest.TestCase):
                               ("--rtt-ms", "inf"), ("--guest-port", "22"), ("--host-port", "65536"), ("--bind", "0.0.0.0")):
             with self.subTest(option=option, value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 loss.arguments([*BASE, option, value])
+
+    def test_flow_admission_requires_a_fresh_syn_and_rejects_ambiguous_reuse(self):
+        flows = loss.ProfileFlows()
+        syn = frame(flags=0x02, payload=b"", options=b"\x01" * 4)
+        self.assertTrue(flows.admits(syn, True))
+        self.assertTrue(flows.admits(syn, True))  # retransmit after a lost SYN
+        self.assertTrue(flows.admits(frame(False, flags=0x12), False))
+        self.assertFalse(flows.admits(frame(False, client_port=47001), False))
+        with self.assertRaisesRegex(ValueError, "reuse"):
+            flows.admits(frame(flags=0x02, sequence=2), True)
+        self.assertTrue(flows.admits(frame(False, flags=0x11), False))
+        self.assertTrue(flows.admits(frame(), True))  # final ACK
+        with self.assertRaisesRegex(ValueError, "reuse"):
+            flows.admits(syn, True)
+        flows.advance()
+        self.assertFalse(flows.admits(frame(), True))
+        self.assertFalse(flows.admits(frame(False), False))
+        with self.assertRaisesRegex(ValueError, "reuse"):
+            flows.admits(syn, True)
 
 
 class FramingTests(unittest.IsolatedAsyncioTestCase):
@@ -195,24 +215,60 @@ class SocketTests(unittest.TestCase):
         self.connect()
         self.process.stdin.write(b'{"loss_percent":100,"rtt_ms":0,"seed":false}\n')
         self.event("invalid")
-        ack = packet(frame(port=22, payload=b""))
-        data = packet(frame(port=22, payload=b"repeated"))
-        for _ in range(2):
+        for client in (47000, 47001):
+            syn = packet(frame(port=22, payload=b"", client_port=client, flags=0x02))
+            ack = packet(frame(port=22, payload=b"", client_port=client))
+            data = packet(frame(port=22, payload=b"repeated", client_port=client))
             previous = guest.configure(self.process, 0, 25, 19)
             self.assertEqual(previous["loss_percent"], 0)
             # Seed 19 drops the fourth (data) and fifth (ACK) of these six frames.
-            self.exchange("tx", ack * 3 + data + ack + data, ack * 3 + data)
+            self.exchange("tx", syn + ack * 2 + data + ack + data, syn + ack * 2 + data)
             sample = guest.configure(self.process, 0, 0, 0)
             self.assertEqual(sample["to_guest"]["dropped_frames"], 2)
             self.assertEqual(sample["to_guest"]["dropped_data_frames"], 1)
             self.assertEqual(sample["to_guest"]["repeated_data_ranges"], 1)
         self.exchange("tx", data, data)
+        self.assertEqual(self.finish()["to_guest"]["matched_frames"], 0)
+
+    def test_late_previous_flow_cannot_become_the_new_profiles_only_drop(self):
+        self.start(0, controlled=True)
+        self.connect()
+        old = packet(frame(port=22, flags=0x02, payload=b""))
+        self.exchange("tx", old, old)
+        samples = []
+        for client, late in ((47001, True), (47002, False)):
+            guest.configure(self.process, 0, 25, 19)
+            # Seed 19 would drop the fourth TX frame and the third RX frame.
+            # Neither of these late FINs belongs to the new profile.
+            for queue, flags in (("tx", [0x02, 0x10, 0x10]), ("rx", [0x12, 0x10])):
+                outgoing = queue == "tx"
+                frames = b"".join(packet(frame(outgoing, port=22, client_port=client, flags=flag, payload=b""))
+                                  for flag in flags)
+                if late:
+                    frames += packet(frame(outgoing, port=22, flags=0x11, payload=b""))
+                self.exchange(queue, frames, frames)
+            samples.append(guest.configure(self.process, 0, 0, 0))
+        self.assertEqual(samples[0], samples[1])
+        for name, count in (("to_guest", 3), ("from_guest", 2)):
+            self.assertEqual(samples[0][name]["matched_frames"], count)
+            self.assertEqual(samples[0][name]["dropped_frames"], 0)
+        self.finish()
+
+    def test_retired_packets_bypass_the_new_delay_queue(self):
+        self.start(0, controlled=True)
+        self.connect()
+        old = packet(frame(port=22, flags=0x02, payload=b""))
+        self.exchange("tx", old, old)
+        guest.configure(self.process, 400, 0, 19)
+        new = packet(frame(port=22, flags=0x02, client_port=47001, payload=b""))
+        late = packet(frame(port=22, flags=0x11, payload=b""))
+        self.exchange("tx", new + late, late + new)
         self.assertEqual(self.finish()["to_guest"]["matched_frames"], 1)
 
     def test_pending_frame_prevents_profile_switch_and_is_delivered_once(self):
         self.start(0, rtt=400, controlled=True)
         self.connect()
-        data, unrelated = packet(frame(port=22)), packet(frame())
+        data, unrelated = packet(frame(port=22, flags=0x02, payload=b"")), packet(frame())
         self.exchange("tx", data + unrelated, unrelated)
         self.process.stdin.write(b'{"loss_percent":100,"rtt_ms":0,"seed":1}\n')
         self.assertEqual(self.event("busy")["rtt_ms"], 400)
