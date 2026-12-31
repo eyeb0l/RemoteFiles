@@ -310,7 +310,10 @@ struct SmallDownloadPacing {
         guard burst.count == Self.initialFiles else { return }
         defer { burst.removeAll(keepingCapacity: true) }
         credit = nil
-        guard let sampling, checkDelivery(in: sampling), let first = burst.min(by: { $0.arrival < $1.arrival }),
+        // A burst can offer credit, but only an actual refill can spend it.
+        // An unrelated CLOSE may be processed between two out-of-order
+        // payload callbacks. Leave their rate check to claimRefill.
+        guard let sampling, let first = burst.min(by: { $0.arrival < $1.arrival }),
               let last = burst.map(\.arrival).max(), let shortest = burst.map(\.latency).min(),
               shortest >= sampling.minimumLatency, burst.allSatisfy({ $0.latency <= shortest + shortest / 4 }) else { return }
         let span = first.arrival.duration(to: last)
