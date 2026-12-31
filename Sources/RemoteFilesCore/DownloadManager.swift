@@ -131,7 +131,13 @@ struct SmallDownloadPacing {
         }
     }
     private enum Read {
-        case started(ContinuousClock.Instant, UInt64), arrived(Sample), stale, inconsistent
+        case checkpoint(ContinuousClock.Instant), started(ContinuousClock.Instant, UInt64), arrived(Sample), stale, inconsistent
+        var waitingSince: ContinuousClock.Instant? {
+            switch self {
+            case .checkpoint(let start), .started(let start, _): return start
+            default: return nil
+            }
+        }
         var blocksWidening: Bool {
             if case .inconsistent = self { return true }
             return false
@@ -142,9 +148,17 @@ struct SmallDownloadPacing {
     private var sampling: Window?
     private var credit: (until: ContinuousClock.Instant, latency: Duration)?
 
-    func refill(at now: ContinuousClock.Instant) -> Window? {
-        guard let credit, now <= credit.until, !reads.values.contains(where: \.blocksWidening) else { return nil }
-        return sampling
+    mutating func claimRefill(at now: ContinuousClock.Instant) -> Window? {
+        guard let credit, now <= credit.until, let sampling else { return nil }
+        // A silent peer can already be outside the same tolerance as a late reply.
+        // Empty files report only after both the EOF probe and CLOSE.
+        let longest = credit.latency + credit.latency / 4
+        let cutoff = now - (sampling == .empty ? longest * 2 : longest)
+        if reads.values.contains(where: { ($0.waitingSince ?? now) < cutoff }) {
+            reset()
+            return nil
+        }
+        return reads.values.contains(where: \.blocksWidening) ? nil : sampling
     }
     private mutating func sample(_ window: Window) {
         if let sampling, sampling != window { reset() }
@@ -155,15 +169,17 @@ struct SmallDownloadPacing {
         sampling = nil; credit = nil
         burst.removeAll(keepingCapacity: true)
         // Replies and CLOSEs for older reads can still arrive. They must neither restore the old
-        // evidence nor discard a new burst. A file with a mismatched size blocks widening until it ends.
-        reads = reads.mapValues { $0.blocksWidening ? .inconsistent : .stale }
+        // evidence nor discard a new burst. Don't forget silent peers when discarding their timings.
+        reads = reads.mapValues { $0.blocksWidening || $0.waitingSince != nil ? .inconsistent : .stale }
         if let id { reads[id] = .inconsistent }
     }
-    mutating func opened(_ id: UUID, version: RemoteFileVersion?, offset: UInt64, listed: UInt64?) {
+    mutating func opened(_ id: UUID, version: RemoteFileVersion?, offset: UInt64, listed: UInt64?, at now: ContinuousClock.Instant) {
         // A peer can finish during the version checkpoint, before this file reports any progress.
         // Without an mtime even a known, changed FSTAT size produces a nil version.
         guard offset == 0, let version, version.size == listed, let window = Window(listed) else { reset(inconsistent: id); return }
         sample(window)
+        // A stalled checkpoint also withholds extra slots. Its duration must not count as READ latency.
+        reads[id] = .checkpoint(now)
     }
     mutating func observe(_ progress: DownloadProgress, id: UUID, listed: UInt64?, at now: ContinuousClock.Instant) {
         guard let listed, let window = Window(listed), progress.totalBytes == listed,
@@ -174,7 +190,8 @@ struct SmallDownloadPacing {
         if progress.isComplete, listed > 0 { return }
         switch reads[id] {
         case .stale?, .inconsistent?: break
-        case nil where progress.receivedBytes == 0 && !progress.isComplete:
+        case nil, .checkpoint?:
+            guard progress.receivedBytes == 0, !progress.isComplete else { reset(inconsistent: id); return }
             sample(window)
             reads[id] = .started(now, listed)
         case .started(let start, let expected)? where expected == listed && progress.receivedBytes == listed && (listed > 0 || progress.isComplete):
@@ -687,7 +704,7 @@ public final class DownloadManager {
         let active = lane.map { lane in items.filter { lane.reserved[$0.id] != nil } } ?? []
         let asked = active.reduce(item.expectedBytes ?? 0) { $0 + ($1.expectedBytes ?? 0) }
         if active.count >= Self.filesAtOnce || asked > UInt64(Self.bytesAtOnce) {
-            guard canAdapt, let window = lane?.pacing.refill(at: pacingClock()),
+            guard canAdapt, let window = lane?.pacing.claimRefill(at: pacingClock()),
                   active.count < window.maximumFiles, asked <= window.maximumBytes,
                   SmallDownloadPacing.Window(item.expectedBytes) == window,
                   active.allSatisfy({ SmallDownloadPacing.Window($0.expectedBytes) == window }) else { return false }
@@ -1068,7 +1085,7 @@ public final class DownloadManager {
         guard let index = index(id), isActive(id), items[index].state == .downloading || items[index].state == .paused else { return }
         lane?.opened.insert(id)
         if let lane, lane.overlapped, canAdapt {
-            lane.pacing.opened(id, version: version, offset: offset, listed: items[index].expectedBytes)
+            lane.pacing.opened(id, version: version, offset: offset, listed: items[index].expectedBytes, at: pacingClock())
         }
         items[index].partialVersion = version; items[index].receivedBytes = offset
         let save = startsSave ?? Task { startsSave = nil; publish() }

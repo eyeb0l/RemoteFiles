@@ -1212,6 +1212,14 @@ private actor ResumableDownloadFixture: FakeFileService, ManagedRemoteFileDownlo
     func disconnect() {}
 }
 
+private extension SmallDownloadPacing {
+    /// Probe a snapshot when comparing hypothetical refill times on the same evidence.
+    func refill(at now: ContinuousClock.Instant) -> Window? {
+        var copy = self
+        return copy.claimRefill(at: now)
+    }
+}
+
 /// Small files downloaded side by side. The tests above run on transports that take one file at a time, and so pin
 /// the queue as it is for those, and for large, unknown-size and resumed files.
 @MainActor
@@ -1240,6 +1248,94 @@ final class OverlappedDownloadTests: XCTestCase {
     private func idle(_ manager: DownloadManager) async throws {
         try await waitUntil { manager.activeID == nil }
         XCTAssertTrue(manager.activeIDs.isEmpty)
+    }
+
+    /// Advance the injected clock only after every selected path has reached its next gate.
+    /// Closing a file includes waiting for its manager turn, storage protection and queue refill.
+    @MainActor private struct PacedSelection {
+        let service: SharedChannelFixture
+        let manager: DownloadManager
+        let ids: [UUID]
+        let paths: [String]
+        let origin: ContinuousClock.Instant
+        let clock: OSAllocatedUnfairLock<ContinuousClock.Instant>
+
+        func advance(_ gate: SharedChannelFixture.Gate, _ rows: Range<Int>, at microseconds: Int) async throws {
+            let selected = Array(paths[rows])
+            try await waitUntil("waiting for \(gate) on \(rows)", every: .milliseconds(1)) {
+                await service.waiting(selected, at: gate)
+            }
+            clock.withLock { $0 = origin + .microseconds(microseconds) }
+            await service.advance(selected)
+            if gate == .close {
+                try await waitUntil("finalising \(rows)", every: .milliseconds(1)) {
+                    manager.activeIDs.isDisjoint(with: ids[rows])
+                }
+            } else {
+                try await waitUntil("passing \(gate) on \(rows)", every: .milliseconds(1)) {
+                    await service.waiting(selected, at: gate == .start ? .payload : .close)
+                }
+            }
+        }
+
+        func payloads(_ rows: Range<Int>, from first: Int, spacing: Int = 400) async throws {
+            for (index, row) in rows.enumerated() {
+                try await advance(.payload, row..<(row + 1), at: first + spacing * index)
+            }
+        }
+
+        func fastBurst(_ rows: Range<Int>, at start: Int) async throws {
+            try await advance(.start, rows, at: start)
+            try await payloads(rows, from: start + 150_000)
+            try await advance(.close, rows, at: start + 306_000)
+        }
+
+        func checkNoExtraStarts(remaining: Range<Int>) async {
+            XCTAssertEqual(manager.activeIDs, Set(ids[remaining]))
+            XCTAssertTrue(manager.items[64...].allSatisfy { $0.state == .queued })
+            let starts = await service.starts
+            XCTAssertEqual(starts.count, 64)
+            XCTAssertEqual(Set(starts.map(\.path)), Set(paths.prefix(64)))
+        }
+    }
+
+    private func widenedSelection() async throws -> PacedSelection {
+        let (service, manager, _) = try await queue(100, bytes: 8_192)
+        let origin = ContinuousClock.now, clock = OSAllocatedUnfairLock(initialState: origin)
+        manager.pacingClock = { clock.withLock { $0 } }
+        await service.gateReads()
+        addTeardownBlock { await service.releaseAll() }
+        let entries = (0..<100).map { RemoteEntry(name: name($0), path: path($0), kind: .file, size: 8_192) }
+        let ids = try manager.enqueueSelection(profile: profile, entries: entries).map { try $0.get() }
+        XCTAssertTrue(manager.items.allSatisfy { $0.canonicalRoot == "/safe" })
+        XCTAssertEqual(manager.activeIDs, Set(ids.prefix(16)))
+        let selection = PacedSelection(service: service, manager: manager, ids: ids, paths: entries.map(\.path),
+                                       origin: origin, clock: clock)
+        try await selection.fastBurst(0..<16, at: 0)
+        XCTAssertEqual(manager.activeIDs, Set(ids[16..<64]))
+        return selection
+    }
+
+    private func checkFreshBurstRecovers(_ selection: PacedSelection) async throws {
+        let manager = selection.manager, ids = selection.ids
+        XCTAssertEqual(manager.activeIDs, Set(ids[64..<80]))
+        try await selection.fastBurst(64..<80, at: 2_000_000)
+        XCTAssertEqual(manager.activeIDs, Set(ids[80..<100]), "A new successful burst can again open more than sixteen files")
+        await selection.service.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 8_192)
+    }
+
+    func testSelectionCannotRenewFromSixteenClosesWhileOtherReadsAreOverdue() async throws {
+        let selection = try await widenedSelection()
+        // The first grant has expired before these 48 READs start together.
+        try await selection.advance(.start, 16..<64, at: 1_000_000)
+        try await selection.payloads(16..<32, from: 1_150_000)
+        try await selection.advance(.close, 16..<32, at: 1_306_000)
+        await selection.checkNoExtraStarts(remaining: 32..<64)
+        try await selection.advance(.payload, 32..<64, at: 1_350_000)
+        try await selection.advance(.close, 32..<64, at: 1_500_000)
+        try await checkFreshBurstRecovers(selection)
     }
 
     func testOnlyRecentFastSingleReadBurstsAllowAWiderRefill() {
@@ -1323,7 +1419,7 @@ final class OverlappedDownloadTests: XCTestCase {
         let changes: [(SmallDownloadPacing, UInt64)] = [(empty, 1), (tiny, 0), (tiny, 1025)]
         for (source, next) in changes {
             var changed = source
-            changed.opened(UUID(), version: RemoteFileVersion(size: next, modifiedAt: .now), offset: 0, listed: next)
+            changed.opened(UUID(), version: RemoteFileVersion(size: next, modifiedAt: .now), offset: 0, listed: next, at: now)
             XCTAssertNil(changed.refill(at: now))
         }
         var slowed = tiny
@@ -1372,6 +1468,37 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertNil(live.refill(at: now + .milliseconds(99)), "Apply the same lower bound to a live grant")
     }
 
+    func testSilentPeerRevokesALiveGrantAtTheReadDeadlineOrAfterTwoTurnsForEmptyFiles() {
+        let start = ContinuousClock.now
+        for bytes in [UInt64(0), 64, 1_024, 8_192] {
+            var pacing = SmallDownloadPacing()
+            let empty = bytes == 0, expected = SmallDownloadPacing.Window(bytes)
+            let payload = DownloadProgress(receivedBytes: bytes, totalBytes: bytes, isComplete: empty)
+            let delay = empty ? 80_000 : 150_000
+            for index in 0..<16 {
+                let id = UUID()
+                pacing.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: start)
+                pacing.observe(payload, id: id, listed: bytes, at: start + .microseconds(delay + index * 100))
+                pacing.completed(id, bytes: bytes)
+            }
+            let peer = UUID(), opened = start + .milliseconds(empty ? 90 : 300)
+            let allowance = Duration.microseconds(empty ? 100_000 : 187_500)
+            let version = RemoteFileVersion(size: bytes, modifiedAt: .now)
+            pacing.opened(peer, version: version, offset: 0, listed: bytes, at: opened)
+            var checkpoint = pacing
+            XCTAssertEqual(checkpoint.claimRefill(at: opened + allowance), expected)
+            XCTAssertNil(checkpoint.claimRefill(at: opened + allowance + .microseconds(1)))
+            let sent = opened + .milliseconds(5)
+            pacing.observe(.init(totalBytes: bytes), id: peer, listed: bytes, at: sent)
+            XCTAssertEqual(pacing.claimRefill(at: sent + allowance), expected, "Exclude the checkpoint from the READ")
+            XCTAssertNil(pacing.claimRefill(at: sent + allowance + .microseconds(1)))
+            // Even a timely timestamp delivered late to the manager cannot revive revoked evidence.
+            pacing.observe(payload, id: peer, listed: bytes, at: sent + .microseconds(delay))
+            pacing.completed(peer, bytes: bytes)
+            XCTAssertNil(pacing.claimRefill(at: sent + allowance + .microseconds(2)))
+        }
+    }
+
     func testSlowTinyReadBeforePeerClosesPreventsRenewingExpiredCredit() {
         let start = ContinuousClock.now, bytes: UInt64 = 1024
         let payload = DownloadProgress(receivedBytes: bytes, totalBytes: bytes)
@@ -1392,15 +1519,21 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertNil(pacing.refill(at: next))
         let pending = (0..<16).map { _ in UUID() }
         let closing = burst(at: next, alongside: pending)
-        var consistent = pacing
-        consistent.observe(payload, id: pending[0], listed: bytes, at: next + .milliseconds(42))
+        var consistent = pacing, withheld = pacing
+        for (index, id) in pending.enumerated() {
+            let arrival = next + .microseconds(42_000 + 100 * index)
+            consistent.observe(payload, id: id, listed: bytes, at: arrival)
+            if index != 0 { withheld.observe(payload, id: id, listed: bytes, at: arrival) }
+        }
         pacing.observe(payload, id: pending[0], listed: bytes, at: next + .milliseconds(60))
         for id in closing {
             consistent.completed(id, bytes: bytes)
+            withheld.completed(id, bytes: bytes)
             pacing.completed(id, bytes: bytes)
         }
         let refill = next + .milliseconds(82)
         XCTAssertEqual(consistent.refill(at: refill), .tiny, "A peer awaiting CLOSE can agree with the burst")
+        XCTAssertNil(withheld.claimRefill(at: refill), "A single overdue tiny READ withholds new slots")
         XCTAssertNil(pacing.refill(at: refill), "The slow READ is already known even though its CLOSE is pending")
         for id in pending.dropFirst() { pacing.observe(payload, id: id, listed: bytes, at: refill) }
         for id in pending { pacing.completed(id, bytes: bytes) }
@@ -1429,8 +1562,15 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertNil(pacing.refill(at: next))
         let peers = (0..<32).map { _ in UUID() }
         let closing = burst(at: next, alongside: peers)
-        var consistent = pacing, oneSlow = pacing
-        consistent.observe(payload, id: peers[0], listed: bytes, at: next + .milliseconds(160))
+        var consistent = pacing, oneSlow = pacing, withheld = pacing
+        for (index, id) in peers.enumerated() {
+            let arrival = next + .microseconds(160_000 + 400 * index)
+            consistent.observe(payload, id: id, listed: bytes, at: arrival)
+            if index != 0 {
+                oneSlow.observe(payload, id: id, listed: bytes, at: arrival)
+                withheld.observe(payload, id: id, listed: bytes, at: arrival)
+            }
+        }
         oneSlow.observe(payload, id: peers[0], listed: bytes, at: next + .milliseconds(220))
         // The first sixteen arrive in 6 ms. The next 32 slow to 16.384 Mbit/s before the first CLOSEs.
         for (index, id) in peers.enumerated() {
@@ -1439,10 +1579,12 @@ final class OverlappedDownloadTests: XCTestCase {
         for id in closing {
             consistent.completed(id, bytes: bytes)
             oneSlow.completed(id, bytes: bytes)
+            withheld.completed(id, bytes: bytes)
             pacing.completed(id, bytes: bytes)
         }
         let refill = next + .milliseconds(306)
         XCTAssertEqual(consistent.refill(at: refill), .small)
+        XCTAssertNil(withheld.claimRefill(at: refill), "One overdue peer is enough even without a payload callback")
         XCTAssertNil(oneSlow.refill(at: refill), "One conflicting READ is enough, even before its CLOSE")
         XCTAssertNil(pacing.refill(at: refill), "Do not refill from 32 back to 48 on the earlier fast burst")
         for id in peers { pacing.completed(id, bytes: bytes) }
@@ -1472,7 +1614,7 @@ final class OverlappedDownloadTests: XCTestCase {
                 var duringSave = pacing
                 for id in closing.dropFirst() { duringSave.completed(id, bytes: bytes) }
                 let version = RemoteFileVersion(size: changedSize, modifiedAt: date)
-                duringSave.opened(changed, version: version, offset: 0, listed: bytes)
+                duringSave.opened(changed, version: version, offset: 0, listed: bytes, at: start + .milliseconds(300))
                 duringSave.completed(closing[0], bytes: bytes)
                 XCTAssertNil(duringSave.refill(at: start + .milliseconds(300)), "No refill during the save")
                 duringSave.observe(.init(totalBytes: changedSize), id: changed, listed: bytes, at: start + .milliseconds(301))
@@ -3172,6 +3314,17 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     private var holding: Int?
     private var reportsReadProgress = false
     func reportReadProgress() { reportsReadProgress = true }
+    enum Gate: Equatable, Sendable { case start, payload, close }
+    private var gated = false
+    private var gates: [String: (Gate, CheckedContinuation<Void, Never>)] = [:]
+    func gateReads() { gated = true; reportsReadProgress = true }
+    func waiting(_ paths: [String], at gate: Gate) -> Bool { paths.allSatisfy { gates[$0]?.0 == gate } }
+    func advance(_ paths: [String]) {
+        for path in paths { gates.removeValue(forKey: path)?.1.resume() }
+    }
+    private func wait(_ gate: Gate, on path: String) async {
+        await withCheckedContinuation { gates[path] = (gate, $0) }
+    }
     private var released: Set<String> = []
     private var dropped: Set<String> = []
     private var dropError: Error = RemoteFileError.connectionEnded
@@ -3200,7 +3353,10 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     func stopHolding() { holding = nil }
     func holdCancelled(_ value: Bool) { holdsCancelled = value }
     func release(_ path: String) { released.insert(path) }
-    func releaseAll() { holding = nil; released.formUnion(active) }
+    func releaseAll() {
+        holding = nil; released.formUnion(active)
+        gated = false; advance(Array(gates.keys))
+    }
     func fail(_ path: String, after bytes: Int, with error: Error) { failures[path] = (bytes, error) }
     func refuseConnections(_ error: Error) { refusal = error }
     func limitHandles(to count: Int, refusal: Error) { handleLimit = (count, refusal) }
@@ -3220,7 +3376,8 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     func downloadOverlappedFile(profile: ConnectionProfile, path: String, root: String, canonical: Bool, destination: URL, limit: Int,
                                 batch: SnapshotTransferBatch, started: @escaping ManagedDownloadStartHandler,
                                 progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
-        try await download(path, to: destination, limit: limit, batch: batch, overlapped: true, resume: nil, started: started, progress: progress)
+        if gated { XCTAssertTrue(canonical); XCTAssertEqual(root, "/safe") }
+        return try await download(path, to: destination, limit: limit, batch: batch, overlapped: true, resume: nil, started: started, progress: progress)
     }
     func downloadManagedFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
                              batch: SnapshotTransferBatch?, resumeVersion: RemoteFileVersion?, started: @escaping ManagedDownloadStartHandler,
@@ -3250,9 +3407,11 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         guard data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
         if offset == 0 { try Data().write(to: destination) }
         opened += 1; whenOpened?(opened)
+        if gated { await wait(.start, on: path) }
         await started(version, UInt64(offset))
         if reportsReadProgress { await progress(.init(receivedBytes: UInt64(offset), totalBytes: UInt64(data.count))) }
         whenStarted?(path); writing += 1
+        if gated { await wait(.payload, on: path) }
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
         try handle.seekToEnd()
@@ -3276,6 +3435,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         if dropped.contains(path) { throw dropError }
         try handle.write(contentsOf: data.suffix(from: offset))
         if reportsReadProgress, !data.isEmpty { await progress(.init(receivedBytes: UInt64(data.count), totalBytes: UInt64(data.count))) }
+        if gated { await wait(.close, on: path) }
         await progress(.init(receivedBytes: UInt64(data.count), totalBytes: UInt64(data.count), isComplete: true))
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(data.count))
     }
