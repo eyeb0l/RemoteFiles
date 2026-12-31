@@ -38,7 +38,7 @@ Without `--guest-image`, the [Release driver](../../docs/AVALANCHE.md) uses the 
 ```sh
 python3 -B scripts/benchmark_avalanche.py run \
   --guest-image "$IMAGE" --loss-percent "$PERCENT" --seed 19 \
-  --arm "baseline=$BASE" --arm "candidate=$CANDIDATE" --runs 2 \
+  --arm "raw=$BASE" --arm "candidate=$CANDIDATE" --runs 3 --mbit 20 \
   --case download:100:8192:wide:40:cold --case upload:100:8192:wide:40:cold \
   --output "$OUTPUT"
 python3 -B scripts/benchmark_avalanche.py summary "$OUTPUT"
@@ -57,6 +57,8 @@ Discard failed or interrupted runs. Retired trees and outputs remain on the disp
 The smoke and benchmark require the guest's SFTP `statvfs@openssh.com` extension. The benchmark checks unprivileged available bytes and inodes for the remaining menu before each case and rechecks host space. Missing or inconsistent capacity information aborts the campaign. Other processes can still consume space after these checks. Use small campaigns and allow time for serial readback. Each invocation boots its own guest.
 
 ## Interpreting observations
+
+The [paired Release results and sanitised samples](../../docs/benchmarks/avalanche/guest.md) use the command above in separate guest boots at 0% and 1% target loss. The report includes the observed frame counts, teardown events and offline replay commands.
 
 - The relay's `network` counters cover encrypted stream bytes from READY to SETTLED, excluding TCP headers and retransmissions. With `--no-counters` the deferred CLOSE drain is unproven and stream accounting is marked incomplete. The raw `guestPackets` profile covers the whole client process, including setup, warm-up and teardown. Verification traffic is outside both intervals.
 - QEMU terminates the host TCP connection. Frame loss occurs only between QEMU's user network backend and the guest. This measures one virtualised TCP path. A stream-level stall is a separate modelled impairment.
