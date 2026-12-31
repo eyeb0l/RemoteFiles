@@ -1232,10 +1232,29 @@ class QueueScreenTests(unittest.TestCase):
         check(False, **twenty, p95GapMS=34, gapsOverTwiceIdle=2)
         check(False, **twenty, p95GapMS=35, gapsOverTwiceIdle=1)
         check(True, **twenty, p95GapMS=35, gapsOverTwiceIdle=2)
-        check(True, **twenty, medianGapMS=34, gapsOverTwiceIdle=9)
-        check(False, **twenty, medianGapMS=34, gapsOverTwiceIdle=10)
-        check(True, **twenty, medianGapMS=35, gapsOverTwiceIdle=10)
-        check(False, **twenty, medianGapMS=35, gapsOverTwiceIdle=9)
+        for median, long_count, wrong_count in ((34, 9, 10), (35, 10, 9)):
+            # At least eight of the ten gaps at or above the median are wholly inside the timer.
+            check(False, **twenty, elapsedMS=200, medianGapMS=median, gapsOverTwiceIdle=long_count)
+            check(True, **twenty, elapsedMS=540, medianGapMS=median, gapsOverTwiceIdle=long_count)
+            check(False, **twenty, elapsedMS=540, medianGapMS=median, gapsOverTwiceIdle=wrong_count)
+
+        # The shortest 58 of 60 gaps include ranks 31–40 at >=17, 41–56 above 34 and 57–58
+        # at >=40.5. Their infimum is 795 ms. Apply the same rounding tolerance as at the top.
+        sixty = dict(frames=60, idleMedianMS=16.5, gapsOverTwiceIdle=20, estimatedRefreshGaps=59,
+                     estimatedMissedRefreshShare=3 / 62)
+        check(True, **sixty, elapsedMS=795 - 1e-8)
+        check(False, **sixty, elapsedMS=795 - 1e-4)
+
+    def test_queue_window_allows_both_endpoints_to_cut_through_the_longest_gaps(self):
+        for count in (2, 3, 19, 20, 21, 40, 61, 120):
+            # A late callback across synchronous admission and another just after drain.
+            gaps = [85.5] + [1000 / (60 if i % 2 else 120) for i in range(count - 2)] + [67.25]
+            ordered = sorted(gaps)
+            record = dict(frames=count, idleMedianMS=16.5, gapsOverTwiceIdle=2,
+                          medianGapMS=ordered[count // 2], p95GapMS=ordered[(count * 95 - 1) // 100],
+                          maxGapMS=ordered[-1], elapsedMS=sum(gaps[1:-1]) + 0.01)
+            with self.subTest(count=count):
+                self.assertTrue(lab.consistent_queue_window(record))
 
     def test_missing_duplicate_or_mislabelled_evidence_fails_even_when_xctest_passes(self):
         self.manifest()

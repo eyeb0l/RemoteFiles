@@ -1890,7 +1890,7 @@ def queue_guest_environment(root, endpoint):
 
 
 def consistent_queue_window(result):
-    """Bound the sum of all callback gaps using QueueTiming's sorted ranks and long-gap count."""
+    """Bound elapsed time using QueueTiming's sorted ranks and long-gap count."""
     count = result["frames"]
     short = count - result["gapsOverTwiceIdle"]
     threshold = 2 * result["idleMedianMS"] + 1
@@ -1908,8 +1908,16 @@ def consistent_queue_window(result):
             covered = short
         upper_ms += (rank - covered) * gap
         covered, previous = rank, gap
-    # The last idle tick precedes admission and the final tick follows drain. Allow 1 ns for rounding.
-    return result["elapsedMS"] <= upper_ms + 1e-6
+    # Only the first and last gaps can straddle admission and drain. The shortest count - 2
+    # gaps must fit even if those endpoints absorbed the two longest. Each known rank sets
+    # a floor up to the next higher rank, including the threshold at the first long gap.
+    lower_ms = 0
+    stop = count - 1  # Exclusive end of the interior ranks, using one-based indexing.
+    for rank, floor in sorted((*ranks, (short + 1, threshold)), reverse=True):
+        if rank < stop:
+            lower_ms += (stop - rank) * floor
+            stop = rank
+    return lower_ms - 1e-6 <= result["elapsedMS"] <= upper_ms + 1e-6  # Allow 1 ns for rounding.
 
 
 def queue_screen_result(text, args, *, device_os=None):
