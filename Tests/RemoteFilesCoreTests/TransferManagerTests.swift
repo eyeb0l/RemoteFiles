@@ -1985,6 +1985,66 @@ extension TransferManagerTests {
         XCTAssertEqual(last?.writer.overlappingTransfers, false)
     }
 
+    func testColdRetryOfOneMixedGroupMemberChecksBothRoutesAndLeavesEveryPeerAlone() async throws {
+        var source = other, target = profile
+        target.username = "caf\u{E9}"
+        source.jumpHost = JumpHost(host: "bastion.invalid", username: "r\u{E9}seau", identityID: UUID())
+        let service = OverlappingUploadFixture(failures: [
+            "timeout": RemoteFileError.timedOut, "taken": RemoteUploadError.destinationExists("taken"),
+            "denied": RemoteFileError.permissionDenied
+        ])
+        let directory = temporaryURL(), manager = try TransferManager(directory: directory)
+        let ids = try ["timeout", "taken", "denied", "arrived"].map { name in
+            try manager.enqueueCopy(of: .init(name: name, path: "/data/" + name, kind: .file, size: 8),
+                                    from: source, to: target, directory: "/srv", service: service)
+        }
+        try await waitUntil { await service.waiting.count == ids.count }
+        await service.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let restored = try TransferManager(directory: directory)
+        let rows = restored.items
+        XCTAssertEqual(rows, manager.items)
+        XCTAssertEqual(rows.map(\.state), [.failed, .failed, .failed, .completed])
+        XCTAssertEqual(rows.map(\.sentBytes), [1, 1, 0, 8])
+        XCTAssertEqual(rows.map(\.partialVersion), [StartedFixture.version, StartedFixture.version, nil, nil])
+        XCTAssertEqual(rows.map(\.nameTaken), [false, true, false, false])
+        let fresh = OverlappingUploadFixture()
+        var otherAccount = target, otherHop = source
+        otherAccount.username = "cafe\u{301}"
+        otherHop.jumpHost?.username = "re\u{301}seau"
+        for routes in [[source, otherAccount], [otherHop, target]] {
+            XCTAssertEqual(routes, [source, target], "The spellings are equal as Swift strings")
+            XCTAssertThrowsError(try restored.retry(ids[1], profiles: routes, conflict: .keepBoth, service: fresh)) {
+                guard case TransferManagerError.unavailable = $0 else { return XCTFail("Unexpected error: \($0)") }
+            }
+            XCTAssertNil(restored.activeID)
+            XCTAssertEqual(restored.items, rows)
+        }
+        let refused = await fresh.calls
+        XCTAssertTrue(refused.isEmpty)
+        try restored.retry(ids[1], profiles: [source, target], conflict: .keepBoth, service: fresh)
+        try await waitUntil { await fresh.waiting.count == 1 }
+        XCTAssertEqual(restored.activeIDs, [ids[1]])
+        let calls = await fresh.calls
+        XCTAssertEqual(calls.count, 1)
+        let retry = try XCTUnwrap(calls.first)
+        XCTAssertEqual(retry.request.partialName, UploadRequest.partialName(for: ids[1]))
+        XCTAssertEqual(retry.request.resumeVersion, rows[1].partialVersion)
+        XCTAssertEqual(retry.request.conflict, .keepBoth)
+        XCTAssertNil(retry.request.overlapLimit)
+        XCTAssertFalse(retry.writer.overlappingTransfers)
+        XCTAssertEqual(retry.reader?.overlappingTransfers, false)
+        await fresh.releaseAll()
+        try await waitUntil { restored.activeID == nil }
+        let allCalls = await fresh.calls
+        XCTAssertEqual(allCalls.map(\.request.name), ["taken"])
+        XCTAssertEqual(restored.items.filter { $0.id != ids[1] }, rows.filter { $0.id != ids[1] })
+        XCTAssertEqual(restored.items[1].state, .completed)
+        XCTAssertNil(restored.items[1].partialVersion)
+        XCTAssertFalse(restored.items[1].nameTaken)
+        XCTAssertEqual(restored.arrivals(on: target.id, in: "/srv"), 1)
+    }
+
     func testScopedInterruptionOfOneReaderThenItsWholeRouteLeavesNextDestinationAlone() async throws {
         let service = OverlappingUploadFixture()
         let manager = try TransferManager(directory: temporaryURL())

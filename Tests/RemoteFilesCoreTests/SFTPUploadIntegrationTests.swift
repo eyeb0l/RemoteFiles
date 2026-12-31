@@ -158,6 +158,60 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: server.folder + "/" + UploadRequest.partialName(for: id)))
     }
 
+    @MainActor func testColdRetryRefusesANewOccupantThenKeepsBothWithoutSendingThePartialAgain() async throws {
+        let server = try await connected(name: "Cold conflict")
+        let profile = server.profile, folder = server.folder, service = server.service
+        let bytes = Self.pattern(8_192), sibling = Self.pattern(13)
+        let directory = temporaryURL(), manager = try TransferManager(directory: directory)
+        manager.setForeground(false)
+        let id = try await manager.enqueueUpload(consuming: stage(bytes, modified: .now), named: "letter.txt",
+                                                 to: profile, directory: folder, service: service)
+        try await manager.enqueueUpload(consuming: stage(sibling, modified: .now), named: "peer",
+                                        to: profile, directory: folder, service: service)
+        // The writer reports confirmed bytes before its final cancellation
+        // check and rename. Pause exactly there, with a complete hidden file.
+        manager.didChange = { [weak manager] in
+            guard let manager, let row = manager.items.first, row.state == .transferring,
+                  row.sentBytes == UInt64(bytes.count) else { return }
+            manager.pause(id)
+        }
+        manager.setForeground(true)
+        try await waitUntil { manager.activeID == nil }
+        manager.didChange = nil
+        XCTAssertEqual(manager.items.map(\.state), [.paused, .completed])
+        let version = try XCTUnwrap(manager.items[0].partialVersion)
+        let hidden = URL(fileURLWithPath: folder + "/" + UploadRequest.partialName(for: id))
+        XCTAssertEqual(try Data(contentsOf: hidden), bytes)
+        let occupied = URL(fileURLWithPath: folder + "/letter.txt"), existing = Data("other writer".utf8)
+        try existing.write(to: occupied, options: .withoutOverwriting)
+        let before = await service.metrics()
+
+        let restored = try TransferManager(directory: directory)
+        try restored.retry(id, profiles: [profile], service: service)
+        try await waitUntil { restored.activeID == nil }
+        XCTAssertEqual(restored.items.map(\.state), [.failed, .completed])
+        XCTAssertTrue(restored.items[0].nameTaken)
+        XCTAssertEqual(restored.items[0].partialVersion, version)
+        XCTAssertEqual(restored.items[0].sentBytes, UInt64(bytes.count))
+        XCTAssertEqual(try Data(contentsOf: occupied), existing)
+        XCTAssertEqual(try Data(contentsOf: hidden), bytes)
+        let again = try TransferManager(directory: directory)
+        XCTAssertEqual(again.items, restored.items)
+        try again.retry(id, profiles: [profile], conflict: .keepBoth, service: service)
+        try await waitUntil { again.activeID == nil }
+        XCTAssertEqual(again.items.map(\.state), [.completed, .completed])
+        XCTAssertEqual(again.items[0].filename, "letter 2.txt")
+        XCTAssertNil(again.items[0].partialVersion)
+        XCTAssertFalse(again.items[0].nameTaken)
+        XCTAssertEqual(again.arrivals(on: profile.id, in: folder), 1)
+        XCTAssertEqual(try Data(contentsOf: occupied), existing)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/letter 2.txt")), bytes)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/peer")), sibling)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), ["letter 2.txt", "letter.txt", "peer"])
+        let after = await service.metrics()
+        XCTAssertEqual(after.bytesSent, before.bytesSent)
+    }
+
     /// A queue's uploads share one SFTP channel. A file that is refused closes only its own handle, so the
     /// files after it still go over the same channel.
     func testAQueueOfUploadsSharesOneChannelAndARefusedFileLeavesItUsable() async throws {
