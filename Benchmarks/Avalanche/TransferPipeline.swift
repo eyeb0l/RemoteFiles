@@ -113,5 +113,24 @@ private extension AdaptiveDownloads {
 }
 extension DownloadManager: AdaptiveDownloads {
     func useFixedWindow() { (self as any AdaptiveDownloads).adaptsSmallDownloads = false }
+    var adaptiveForBenchmark: Bool { (self as any AdaptiveDownloads).adaptsSmallDownloads }
+}
+
+@MainActor private protocol TransferWindow: AnyObject {
+    var activeIDs: Set<UUID> { get }
+    static var filesAtOnce: Int { get }
+    static var bytesAtOnce: UInt64 { get }
+}
+private extension TransferWindow where Self: TransferManager {
+    var activeIDs: Set<UUID> { activeID.map { [$0] } ?? [] }
+    static var filesAtOnce: Int { 1 }
+    static var bytesAtOnce: UInt64 { 0 }
+}
+extension TransferManager: TransferWindow {
+    var activeRowsForBenchmark: Int { (self as any TransferWindow).activeIDs.count }
+    static var settingsForBenchmark: [String: Int] {
+        let type: any TransferWindow.Type = self
+        return ["width": type.filesAtOnce, "credit": Int(type.bytesAtOnce)]
+    }
 }
 #endif

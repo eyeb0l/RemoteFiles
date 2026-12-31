@@ -112,10 +112,13 @@ final class Timeline: @unchecked Sendable {
 }
 
 struct AvalancheResult: Encodable {
+    let schema = 2
+    let settings: [String: Int]
     let times: [String: Double]
     let resources: [String: Double]
     let requests: SFTPRequestMetrics.Snapshot?
     let persistence: QueuePersistenceMetrics.Snapshot?
     let browseMS: [Double]
+    let trailingBrowseMS: Double?
 }
 #endif

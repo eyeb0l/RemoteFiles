@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import functools
 import hashlib
 import json
 import math
@@ -24,6 +25,8 @@ import avalanche_fixtures as fixtures
 import avalanche_results as results
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / ".build/avalanche"
+SCHEMA = 2
 BUNDLE = "AvalancheBenchmarks.xctest"
 TEST = "AvalancheBenchmarks.TransferBenchmarks/testOperation"
 FLAGS = ["--force-resolved-versions", "-c", "release", "--jobs", "2", "-Xswiftc", "-enable-testing",
@@ -97,18 +100,58 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def benchmark_package():
+    """Use an isolated SwiftPM client of the real library, retaining the project's pins."""
+    tests = PACKAGE / "Tests/AvalancheBenchmarks"
+    tests.mkdir(parents=True, exist_ok=True)
+    inputs = {PACKAGE / "Package.swift": ROOT / "Benchmarks/AvalanchePackage.swift",
+              PACKAGE / "Package.resolved": ROOT / "Package.resolved"}
+    inputs.update({tests / source.name: source for source in (ROOT / "Benchmarks/Avalanche").glob("*.swift")})
+    for old in tests.glob("*.swift"):
+        if old not in inputs:
+            old.unlink()
+    for target, source in inputs.items():
+        if not target.exists() or sha256(source) != sha256(target):
+            shutil.copyfile(source, target)
+
+
+def input_identity():
+    """Identify all tracked changes, including the index, and any extra compiled sources."""
+    files = ["Package.swift", "Package.resolved", "Sources", "Vendor", "Benchmarks"]
+    digest = hashlib.sha256(subprocess.check_output(["git", "diff", "--binary", "HEAD", "--", *files], cwd=ROOT))
+    for name in subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z", "--", *files],
+                                        cwd=ROOT).split(b"\0"):
+        if name:
+            digest.update(name + b"\0" + sha256(ROOT / os.fsdecode(name)).encode())
+    return {"revision": output("git", "rev-parse", "HEAD"), "sourceDeltaSHA256": digest.hexdigest(),
+            "dirty": digest.hexdigest() != hashlib.sha256().hexdigest()}
+
+
+@functools.lru_cache(maxsize=1)
+def runner_digest():
+    digest = hashlib.sha256()
+    for name in ("benchmark_avalanche.py", "avalanche_fixtures.py", "latency_proxy.py", "test-openssh.sh"):
+        digest.update((ROOT / "scripts" / name).read_bytes())
+    return digest.hexdigest()
+
+
 def build(directory):
     """Freeze a built arm independently of later edits and rebuilds in the same checkout."""
     if directory.exists():
         raise ValueError(f"Refusing to replace {directory}")
-    subprocess.run(["swift", "build", "--build-tests", *FLAGS], cwd=ROOT, check=True)
-    products = Path(output("swift", "build", "-c", "release", "--show-bin-path").splitlines()[-1])
+    identity = input_identity()
+    benchmark_package()
+    command = ["swift", "build", "--package-path", str(PACKAGE)]
+    subprocess.run([*command, "--build-tests", *FLAGS], cwd=ROOT, check=True)
+    if input_identity() != identity:
+        raise ValueError("Source inputs changed during the build")
+    products = Path(output(*command, "-c", "release", "--show-bin-path").splitlines()[-1])
     bundle = products / BUNDLE
     binary = bundle / "Contents/MacOS/AvalancheBenchmarks"
     digest = sha256(binary)
     directory.mkdir(mode=0o700, parents=True)
     shutil.copytree(bundle, directory / BUNDLE)
-    info = {"revision": output("git", "rev-parse", "HEAD"), "dirty": bool(output("git", "status", "--porcelain")),
+    info = {**identity, "schema": SCHEMA, "pinsSHA256": sha256(ROOT / "Package.resolved"),
             "binarySHA256": digest, "swift": output("swift", "--version"), "flags": FLAGS}
     (directory / "build.json").write_text(json.dumps(info, indent=2) + "\n")
     print(json.dumps(info))
@@ -120,6 +163,8 @@ def arms(specs, windows):
         name, path = text.split("=", 1)
         folder = Path(path).resolve()
         info = json.loads((folder / "build.json").read_text())
+        if info.get("schema") != SCHEMA:
+            raise ValueError("Rebuild both arms with this version of the harness")
         binary = folder / BUNDLE / "Contents/MacOS/AvalancheBenchmarks"
         if sha256(binary) != info["binarySHA256"]:
             raise ValueError("Binary changed after build")
@@ -186,25 +231,38 @@ def run_test(bundle, port, snapshot, timeout):
                           stdin=subprocess.PIPE, text=True) as test:
         deadline = threading.Timer(timeout, test.kill)
         deadline.start()
-        before, lines = None, []
+        before, after, lines = None, None, []
         try:
             for line in test.stdout:
                 if line.rstrip() == "AVALANCHE READY":
                     before = snapshot()
                     test.stdin.write("GO\n")
                     test.stdin.flush()
+                elif line.rstrip() == "AVALANCHE SETTLED":
+                    after = snapshot()
+                    test.stdin.write("CHECK\n")
+                    test.stdin.flush()
                 elif "Test Case" in line or "error:" in line or "threw error" in line:
                     lines.append(line.strip())
             code = test.wait()
-            if code or before is None or not any("passed (" in line for line in lines):
+            if code or before is None or after is None or not any("passed (" in line for line in lines):
                 raise RuntimeError(f"XCTest exited {code}: " + " ".join(lines[-5:]))
-            after = snapshot()
+            end = snapshot()
+            drain = time.monotonic() + 10
+            while end["active"] and time.monotonic() < drain:
+                time.sleep(.01)
+                end = snapshot()
         finally:
             deadline.cancel()
             if test.poll() is None:
                 test.kill()
                 test.wait()
-    return {key: after[key] - before[key] for key in after if key not in ("sequence", "active")}
+    net = {key: after[key] - before[key] for key in after if key not in ("sequence", "active")}
+    net.update(activeBefore=before["active"], activeAfter=after["active"], activeAtExit=end["active"],
+               warmupErrors=before["errors"], teardownErrors=end["errors"] - after["errors"])
+    # Incomplete counters cannot support byte, overhead or utilisation claims.
+    net["complete"] = not (after["errors"] or end["active"])
+    return net
 
 
 def actual_manifest(case, source, work, destination):
@@ -215,17 +273,25 @@ def actual_manifest(case, source, work, destination):
     logical = {}
     if case.mode == "walk":
         data = json.loads((work / "walk.json").read_text())
-        for directory in data["directories"][0]:
-            relative = Path(directory).relative_to(source).as_posix()
-            if relative != ".":
-                logical[relative] = None
-        paths = [(Path(path).relative_to(source).as_posix(), blob, "original") for path, blob in data["paths"]]
+        def relative(path):
+            prefix = str(source) + "/"
+            if not path.startswith(prefix) or any(part in ("", ".", "..") for part in path[len(prefix):].split("/")):
+                raise ValueError("Noncanonical walk member")
+            return path[len(prefix):]
+
+        (directories,) = data["directories"]
+        if directories.count(str(source)) != 1 or len(set(directories)) != len(directories):
+            raise ValueError("Missing root or duplicate walk directory")
+        for directory in directories:
+            if directory != str(source):
+                logical[relative(directory)] = None
+        paths = [(relative(path), blob, "original") for path, blob in data["paths"]]
     else:
         saved = json.loads((queue / "downloads.json").read_text())
         del found["downloads.json"]
         paths = [(item["filename"], item["id"], item["filename"]) for item in saved["items"]]
     for name, identifier, leaf in paths:
-        if name in logical or found.pop(identifier) is not None:
+        if str(uuid.UUID(identifier)).upper() != identifier or name in logical or found.pop(identifier) is not None:
             raise ValueError("Duplicate file or invalid package")
         logical[name] = found.pop(identifier + "/" + leaf)
     # OfflineFolderDownload gives each exporter its own scratch directory. release()
@@ -242,6 +308,40 @@ def actual_manifest(case, source, work, destination):
     return logical
 
 
+def validate_metrics(case, data, observe, payload, net):
+    if data.get("schema") != SCHEMA:
+        raise ValueError("Unexpected benchmark output version")
+    if observe:
+        requests = data["requests"]
+        operations = requests["operations"]
+        capture = data["times"]["requestCaptureMS"]
+        if (requests["outstanding"] or requests["total"] <= 0 or capture <= 0 or
+                sum(value["count"] for value in operations.values()) != requests["total"] or
+                any(value["outstanding"] or sum(value["latencyHistogram"]) != value["count"]
+                    for value in operations.values())):
+            raise ValueError("Unbalanced SFTP accounting")
+        if case.mode in ("selection", "download", "upload", "copy", "cross"):
+            queue = data["persistence"]["downloads" if case.mode in ("selection", "download") else "transfers"]
+            if (queue["saves"] != queue["writes"] or queue["writes"] <= 0 or
+                    any(queue[key] for key in ("inFlight", "encodingFailures", "writeFailures",
+                                               "fallbackWrites", "fallbackFailures"))):
+                raise ValueError("Missing or failed queue saves")
+    if case.mode != "copy":
+        if case.mode in ("cross", "upload", "pipeput") and net["client_to_server_bytes"] < payload:
+            raise ValueError("Incomplete upload byte accounting")
+        if case.mode not in ("upload", "pipeput") and net["server_to_client_bytes"] < payload:
+            raise ValueError("Incomplete download byte accounting")
+
+
+def order(arms, iteration):
+    """Rotate every arm through every position. Reverse successive full rotations."""
+    items = list(arms.items())
+    cycle, shift = divmod(iteration, len(items))
+    if cycle % 2 and len(items) > 2:
+        items.reverse()
+    return items[shift:] + items[:shift]
+
+
 def sample(args, root, case, arm, expected):
     bundle, info, width, credit = arm
     tree = root / "files/avalanche"
@@ -251,7 +351,8 @@ def sample(args, root, case, arm, expected):
     work.mkdir()
     destination.mkdir()
     try:
-        request = dict(asdict(case), browse=args.browse, observe=not args.no_counters, width=width, credit=credit)
+        request = dict(asdict(case), browse=args.browse, idleBrowser=args.idle_browser, observe=not args.no_counters,
+                       width=width, credit=credit)
         (root / "request.json").write_text(json.dumps(request))
         with relay(args, root, case) as (port, snapshot):
             net = run_test(bundle, port, snapshot, args.timeout)
@@ -259,12 +360,16 @@ def sample(args, root, case, arm, expected):
         started = time.monotonic()
         fixtures.verify(expected, actual_manifest(case, source, work, destination))
         verify_ms = (time.monotonic() - started) * 1000
+        started = time.monotonic()
+        fixtures.verify(expected, fixtures.manifest(source))
+        data["sourceCheckMS"] = (time.monotonic() - started) * 1000
         wall = data["times"]["wallMS"]
         if not wall > 0 or not data["times"].get("firstMS") or data["times"]["firstMS"] > wall:
             raise ValueError("Missing first completion or invalid duration")
         if args.browse and not data["browseMS"]:
             raise ValueError("No concurrent listing finished")
         payload = sum(entry[0] for entry in expected.values() if entry is not None)
+        validate_metrics(case, data, not args.no_counters, payload, net)
         data.update(build=info, network=net, payloadBytes=payload, filesPerSecond=case.count * 1000 / wall,
                     verifyMS=verify_ms, verifiedMS=wall + data["times"]["stateCheckMS"] + verify_ms,
                     payloadMbit=payload * .008 / wall, verified=True)
@@ -277,12 +382,12 @@ def sample(args, root, case, arm, expected):
             capture = data["times"].get("requestCaptureMS")
             if capture:
                 data["meanOutstanding"] = sum(v["totalLatencyUS"] for v in requests["operations"].values()) / (capture * 1000)
-        if not args.browse and case.mode != "copy":
+        if net["complete"] and not args.browse and case.mode != "copy":
             directions = 2 if case.mode == "cross" else 1
             data["overheadBytes"] = net["server_to_client_bytes"] + net["client_to_server_bytes"] - directions * payload
             if data["overheadBytes"] < 0:
                 raise ValueError("Incomplete SSH stream byte accounting")
-        if args.mbit and not args.browse and case.mode != "copy":
+        if net["complete"] and args.mbit and not args.browse and case.mode != "copy":
             data["payloadUtilisation"] = data["payloadMbit"] / args.mbit
         return data
     finally:
@@ -318,7 +423,9 @@ def run(args):
     environment = dict(machine=output("sysctl", "-n", "machdep.cpu.brand_string"), os=platform.mac_ver()[0],
                        sshd=output("/usr/sbin/sshd", "-V"), xcode=output("xcodebuild", "-version"))
     link = dict(mbit=args.mbit, jitterMS=args.jitter_ms, seed=args.seed, stallMS=args.stall_ms,
-                stallEveryBytes=args.stall_every_bytes, browse=args.browse, counters=not args.no_counters)
+                stallEveryBytes=args.stall_every_bytes, browse=args.browse, idleBrowser=args.idle_browser,
+                counters=not args.no_counters)
+    campaign = str(uuid.uuid4())
     with args.output.open("a", encoding="utf-8") as stream:
         def emit(record):
             stream.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
@@ -339,11 +446,9 @@ def run(args):
                 raise ValueError("Fixture count mismatch")
             digest = hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
             for iteration in range(args.runs):
-                ordered = list(built.items())
-                if iteration % 2:
-                    ordered.reverse()
-                for label, arm in ordered:
+                for position, (label, arm) in enumerate(order(built, iteration), 1):
                     record = dict(case=spec, label=label, run=iteration + 1, link=link, environment=environment,
+                                  campaign=campaign, position=position, runnerSHA256=runner_digest(),
                                   started=datetime.datetime.now(datetime.timezone.utc).isoformat(), load=os.getloadavg(),
                                   manifestSHA256=digest)
                     try:
@@ -354,7 +459,6 @@ def run(args):
                     emit(record)
                     print(f"{spec} {label} #{iteration+1}: {record['times']['wallMS']:.1f} ms, "
                           f"{record['filesPerSecond']:.1f} files/s, verified", flush=True)
-            fixtures.verify(expected, fixtures.manifest(source))
             shutil.rmtree(source)
 
 
@@ -382,7 +486,9 @@ def main():
     command.add_argument("--seed", type=int, default=0)
     command.add_argument("--stall-every-bytes", type=int, default=0)
     command.add_argument("--stall-ms", type=float, default=0)
-    command.add_argument("--browse", action="store_true")
+    browser = command.add_mutually_exclusive_group()
+    browser.add_argument("--browse", action="store_true")
+    browser.add_argument("--idle-browser", action="store_true", help="matched preconnected, idle browser control")
     command.add_argument("--no-counters", action="store_true")
     command.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

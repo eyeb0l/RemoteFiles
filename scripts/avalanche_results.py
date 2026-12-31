@@ -48,7 +48,8 @@ def summarise(paths):
                     continue
                 if sample.get("verified") is not True:
                     raise ValueError(f"Unverified record in {path}, line {number}")
-                key = {name: sample[name] for name in ("case", "label", "link", "environment", "manifestSHA256", "build")}
+                key = {name: sample[name] for name in ("schema", "campaign", "case", "label", "link", "environment",
+                                                       "manifestSHA256", "build", "runnerSHA256", "settings")}
                 identity = json.dumps(key, sort_keys=True)
                 stamp = (identity, sample["started"])
                 if stamp in seen:
@@ -60,9 +61,13 @@ def summarise(paths):
         result["n"] = len(rows)
         metrics = defaultdict(list)
         for row in rows:
-            for group in ("times", "resources", "network"):
+            for group in ("times", "resources"):
                 for name, value in row[group].items():
                     metrics[name].append(value)
+            if row["network"]["complete"]:
+                for name, value in row["network"].items():
+                    if name != "complete":
+                        metrics[name].append(value)
             for name in ("filesPerSecond", "payloadMbit", "payloadUtilisation", "requestsPerFile",
                          "meanOutstanding", "overheadBytes", "verifyMS", "verifiedMS"):
                 if name in row:
@@ -81,5 +86,6 @@ def summarise(paths):
                 metrics["browseMedianMS"].append(statistics.median(values))
                 metrics["browseP95MS"].append(values[(95 * len(values) - 1) // 100])
                 metrics["browseMaxMS"].append(values[-1])
+        result["incompleteNetworkRuns"] = sum(not row["network"]["complete"] for row in rows)
         result["metrics"] = {name: stats(samples) for name, samples in metrics.items() if len(samples) == len(rows)}
         yield result

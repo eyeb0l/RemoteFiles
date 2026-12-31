@@ -1,6 +1,6 @@
 # Performance
 
-[Documentation](README.md) · [Build and test](DEVELOPMENT.md)
+[Documentation](README.md) · [Build and test](DEVELOPMENT.md) · [Operation Avalanche](AVALANCHE.md)
 
 What limits each operation, what was measured from 7 November 2026 on, and how to benchmark a change. Measured on iPhone means a physical iPhone 17 Pro; measured on Mac means the same code on a Mac, which says little about absolute speed on a phone. Raw samples, one-off drivers and saved experiments are no longer in the tree: links below go to commit [`44a44de`](https://github.com/eyeb0l/RemoteFiles/tree/44a44de/docs/performance/), the last to hold them.
 

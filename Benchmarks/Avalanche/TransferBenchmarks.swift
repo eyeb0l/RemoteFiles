@@ -13,6 +13,7 @@ final class TransferBenchmarks: XCTestCase {
         let count: Int
         let warm: Bool
         let browse: Bool
+        let idleBrowser: Bool
         let observe: Bool
         let width: Int?
         let credit: Int?
@@ -38,6 +39,7 @@ final class TransferBenchmarks: XCTestCase {
         let destination: ConnectionProfile
         let service: MultiHostFileService
         let browser: MultiHostFileService
+        let competitor: MultiHostFileService
 
         init() async throws {
             let env = ProcessInfo.processInfo.environment
@@ -70,10 +72,11 @@ final class TransferBenchmarks: XCTestCase {
             try await metadata.save(saved)
             func transport() -> MultiHostFileService {
                 MultiHostFileService {
-                    SFTPRemoteFileService(identityStore: identity, trustStore: trust, metadataStore: metadata, timeoutSeconds: 240)
+                    SFTPRemoteFileService(identityStore: identity, trustStore: trust, metadataStore: metadata)
                 }
             }
             browser = transport()
+            competitor = transport()
             service = transport()
         }
 
@@ -96,13 +99,15 @@ final class TransferBenchmarks: XCTestCase {
                     _ = try await browser.listDirectory(profile: profile, path: empty)
                 }
             }
-            if request.browse { _ = try await browser.listDirectory(profile: profile, path: browsePath) }
+            if request.browse || request.idleBrowser {
+                _ = try await competitor.listDirectory(profile: profile, path: browsePath)
+            }
         }
     }
 
     @MainActor func testOperation() async throws {
         let setup = try await Setup()
-        addTeardownBlock { await setup.browser.disconnect(); await setup.service.disconnect() }
+        addTeardownBlock { await setup.competitor.disconnect(); await setup.browser.disconnect(); await setup.service.disconnect() }
         SFTPRequestMetrics.start()
         try await setup.warmConnections()
         let request = setup.request
@@ -130,8 +135,10 @@ final class TransferBenchmarks: XCTestCase {
         case "upload", "copy", "cross":
             check = try await send(setup, time)
         case "walk":
+            settings = ["width": request.width ?? OfflineFolderDownload.concurrentFiles, "credit": OfflineFolderDownload.overlapPool]
             check = try await walk(setup, time)
         case "pipeget", "pipeput":
+            settings = ["width": request.width ?? 16, "credit": request.credit ?? (1 << 20)]
             check = try await pipeline(setup, time)
         default:
             throw Failure("Unknown operation")
@@ -142,13 +149,15 @@ final class TransferBenchmarks: XCTestCase {
         // Finish an in-flight listing. Cancelling abandons pending READDIR replies on
         // the separate browsing channel and would invalidate the request accounting.
         stop.finish()
-        let browseSamples = try await browsing?.value ?? []
+        let browseSamples = try await browsing?.value
         if request.observe { try await drainListings() }
         let requests = request.observe ? SFTPRequestMetrics.stop() : nil
         let captureMS = (ContinuousClock.now - captureStart) / .milliseconds(1)
         let persistence = request.observe ? QueuePersistenceMetrics.stop() : nil
         try require((requests?.outstanding ?? 0) == 0 && (persistence?.downloads.inFlight ?? 0) == 0
                     && (persistence?.transfers.inFlight ?? 0) == 0, "SFTP or persisted queue did not drain")
+        FileHandle.standardOutput.write(Data("AVALANCHE SETTLED\n".utf8))
+        try require(readLine() == "CHECK", "The relay did not capture the sample")
         let transport = await sourceTransport.metrics()
         let verify = ContinuousClock.now
         try check()
@@ -164,16 +173,27 @@ final class TransferBenchmarks: XCTestCase {
         if transport.connections > original.connections {
             times["lastSourceConnectMS"] = transport.lastConnectionSeconds * 1_000
         }
-        let result = AvalancheResult(times: times, resources: final.changes(since: initial).merging(probeResults) { a, _ in a },
-                                     requests: requests, persistence: persistence, browseMS: browseSamples)
+        let result = AvalancheResult(settings: settings, times: times,
+            resources: final.changes(since: initial).merging(probeResults) { a, _ in a },
+            requests: requests, persistence: persistence, browseMS: browseSamples?.finished ?? [],
+            trailingBrowseMS: browseSamples?.trailing)
         try JSONEncoder().encode(result).write(to: setup.work.appendingPathComponent("result.json"), options: .atomic)
     }
+
+    @MainActor private var settings: [String: Int] = [:]
 
     // Foreground directory reads deliberately defer CLOSE. Allow those replies to
     // settle on the live browser channel on each side of the measured interval.
     private func drainListings() async throws {
         let deadline = ContinuousClock.now + .seconds(10)
-        while SFTPRequestMetrics.snapshot().outstanding > 0 {
+        while true {
+            let snapshot = SFTPRequestMetrics.snapshot()
+            func successes(_ name: String) -> Int {
+                guard let op = snapshot.operations[name] else { return 0 }
+                return op.count - op.failed
+            }
+            try require((snapshot.operations["CLOSE"]?.failed ?? 0) == 0, "SFTP handle close failed")
+            if snapshot.outstanding == 0 && successes("OPEN") + successes("OPENDIR") == successes("CLOSE") { return }
             try require(.now < deadline, "Timed out waiting for deferred SFTP replies")
             try await Task.sleep(for: .milliseconds(2))
         }
@@ -186,19 +206,24 @@ final class TransferBenchmarks: XCTestCase {
         func finish() { lock.withLock { finished = true } }
     }
 
-    private func concurrentBrowsing(_ setup: Setup, stop: BrowseStop) -> Task<[Double], Error> {
+    private struct BrowseResults {
+        var finished: [Double] = []
+        var trailing: Double?
+    }
+    private func concurrentBrowsing(_ setup: Setup, stop: BrowseStop) -> Task<BrowseResults, Error> {
         Task {
-            var samples = [Double]()
+            var samples = BrowseResults()
             while !Task.isCancelled && !stop.stopped {
                 let started = ContinuousClock.now
                 do {
-                    let folder = try await setup.browser.listDirectory(profile: setup.profile, path: setup.browsePath)
+                    let folder = try await setup.competitor.listDirectory(profile: setup.profile, path: setup.browsePath)
                     try require(folder.entries.count == 100, "Incomplete competing listing")
-                    if stop.stopped || Task.isCancelled { break }
-                    samples.append((ContinuousClock.now - started) / .milliseconds(1))
+                    let elapsed = (ContinuousClock.now - started) / .milliseconds(1)
+                    if stop.stopped || Task.isCancelled { samples.trailing = elapsed; break }
+                    samples.finished.append(elapsed)
                     try await Task.sleep(for: .milliseconds(20))
                 } catch is CancellationError where Task.isCancelled { break }
-                catch { throw Failure("Concurrent browse failed after \(samples.count) completed listings: \(error)") }
+                catch { throw Failure("Concurrent browse failed after \(samples.finished.count) completed listings: \(error)") }
             }
             return samples
         }
@@ -214,6 +239,8 @@ final class TransferBenchmarks: XCTestCase {
         if let width = setup.request.width { DownloadManager.filesAtOnce = width }
         if let credit = setup.request.credit { DownloadManager.bytesAtOnce = credit }
         if setup.request.width != nil { manager.useFixedWindow() }
+        settings = ["width": DownloadManager.filesAtOnce, "credit": DownloadManager.bytesAtOnce,
+                    "adaptive": manager.adaptiveForBenchmark ? 1 : 0]
         var first = false
         manager.didChange = { [weak manager] in
             guard let manager else { return }
@@ -231,15 +258,25 @@ final class TransferBenchmarks: XCTestCase {
                         manager.items.first { $0.state != .completed }?.message ?? "Incomplete download queue")
             let saved = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: Data(contentsOf: setup.queue.appendingPathComponent("downloads.json")))
             try require(saved.items.map(\.id) == ids && saved.items.allSatisfy { $0.state == .completed }, "Missing saved downloads")
-            for id in ids { _ = try manager.completedURL(id) }
+            for (item, entry) in zip(saved.items, entries) {
+                let file = try manager.completedURL(item.id)
+                let source = entry.selectedForTransfer
+                try require(item.path.utf8.elementsEqual(source.path.utf8) && item.filename.utf8.elementsEqual(entry.name.utf8)
+                    && item.canonicalRoot.map(RemotePathKey.init) == source.canonicalRoot.map(RemotePathKey.init)
+                    && item.profile == setup.profile && item.expectedBytes == entry.size && item.receivedBytes == entry.size
+                    && item.message == nil && item.partialVersion == nil, "Wrong persisted download")
+                let length = try LocalFileTransferSource.version(of: file).size
+                try require(length == item.receivedBytes, "Unrecoverable download")
+            }
         }
     }
 
     @MainActor private func send(_ setup: Setup, _ time: Timeline) async throws -> () throws -> Void {
         let manager = try TransferManager(directory: setup.queue)
+        settings = TransferManager.settingsForBenchmark
         manager.didChange = { [weak manager] in
             guard let manager else { return }
-            time.published(active: manager.items.count { $0.state == .transferring })
+            time.published(active: manager.activeRowsForBenchmark)
         }
         if setup.request.mode == "upload" {
             let incoming = setup.queue.appendingPathComponent(TransferManager.incomingFolderName)
@@ -281,6 +318,19 @@ final class TransferBenchmarks: XCTestCase {
                         manager.items.first { $0.state != .completed }?.message ?? "Incomplete transfer queue")
             let saved = try TransferManager.files(in: setup.queue).open()
             try require(saved.items == manager.items, "Saved transfer queue diverged")
+            for item in saved.items {
+                let length = try LocalFileTransferSource.version(of: setup.source.appendingPathComponent(item.filename)).size
+                try require(item.sentBytes == length && item.expectedBytes == length && item.partialVersion == nil
+                    && item.message == nil && item.destination == setup.destination, "Wrong persisted transfer")
+            }
+            let allowed = [TransferManager.listName, TransferManager.incomingFolderName]
+            let names = try FileManager.default.contentsOfDirectory(atPath: setup.queue.path)
+            try require(names.allSatisfy(allowed.contains), "Unexpected staged transfer or fallback file")
+            if names.contains(TransferManager.incomingFolderName) {
+                let path = setup.queue.appendingPathComponent(TransferManager.incomingFolderName).path
+                let remaining = try FileManager.default.contentsOfDirectory(atPath: path)
+                try require(remaining.isEmpty, "Leftover upload staging files")
+            }
         }
     }
 
