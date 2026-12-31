@@ -1913,7 +1913,7 @@ final class OverlappedDownloadTests: XCTestCase {
     }
 
     func testGrowthAtTheEOFProbeDiscardsExtraSlotBytesBeforeTheSoloRetry() async throws {
-        let (service, manager, _, _, _) = try await afterFastReads(32)
+        let (service, manager, _, first, _) = try await afterFastReads(32)
         let target = path(32), original = Data(repeating: 33, count: 8_192)
         await service.put(target, original)
         await service.fail(target, after: original.count, with: RemoteFileError.tooLarge(original.count))
@@ -1922,6 +1922,7 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertEqual(state(id, manager), .queued)
         XCTAssertEqual(manager.items.last?.receivedBytes, 0)
         XCTAssertNil(manager.items.last?.partialVersion)
+        XCTAssertEqual(manager.group(startedBy: first[0]).map(\.id), first, "The old group also excludes a clean retry after READ")
         let grown = original + Data([34])
         await service.put(target, grown)
         await service.releaseAll()
@@ -2030,16 +2031,80 @@ final class OverlappedDownloadTests: XCTestCase {
         let bytes = 12 * 1024
         let (service, manager, _, ids, _) = try await afterFastReads(50, bytes: bytes, grown: 32)
         try await waitUntil { await service.starts.count == 48 && self.state(ids[32], manager) == .queued }
-        XCTAssertEqual(manager.group(startedBy: ids[0]).map(\.id), Array(ids.prefix(48)))
+        let initial = await service.starts
+        XCTAssertEqual(Set(initial.map(\.path)), Set((0..<48).map(path)))
+        let accepted = Array(ids.prefix(32)) + Array(ids[33..<48])
+        XCTAssertEqual(manager.group(startedBy: ids[0]).map(\.id), accepted)
         XCTAssertEqual(state(ids[48], manager), .queued, "32 × 12 KiB consumes the entire wider window")
+        var firstGroup: [ManagedDownload]?
+        manager.didChange = { [weak manager] in
+            guard let manager, manager.activeID == nil, firstGroup == nil else { return }
+            firstGroup = manager.group(startedBy: ids[0])
+            XCTAssertEqual(manager.items[32].state, .queued, "Check the group before the solo retry starts")
+            #if os(iOS)
+            XCTAssertTrue(manager.transferSucceeded(ids[0]), "One byte of growth must not fail the previous task")
+            #endif
+        }
         await service.releaseAll()
         try await idle(manager)
-        let attempts = await service.starts.filter { $0.path == self.path(32) }
+        let group = try XCTUnwrap(firstGroup)
+        XCTAssertEqual(group.map(\.id), accepted)
+        XCTAssertTrue(group.allSatisfy { $0.state == .completed })
+        let starts = await service.starts
+        XCTAssertEqual(starts.dropFirst(48).first?.path, path(32), "The solo retry keeps its place")
+        let attempts = starts.filter { $0.path == self.path(32) }
         XCTAssertEqual(attempts.map(\.overlapped), [true, false])
         XCTAssertEqual(attempts.first?.limit, bytes)
         XCTAssertEqual(attempts.last?.alongside, 0)
         XCTAssertEqual(try Data(contentsOf: manager.completedURL(ids[32])), Data(repeating: 33, count: bytes + 1))
         XCTAssertTrue(manager.items.allSatisfy { $0.state == .completed })
+    }
+
+    func testGrowthDeferralStillCountsInterruptedFilesBlockedCleanupAndFailedPeers() async throws {
+        enum Problem { case interrupted, blockedCleanup, deniedPeer }
+        for problem in [Problem.interrupted, .blockedCleanup, .deniedPeer] {
+            let (service, manager, _) = try await queue(3)
+            let share = OfflineFolderDownload.overlapLimit(size: 1_000, fileLimit: .max)
+            await service.put(path(1), Data(repeating: 2, count: share + 1))
+            await service.holdAll()
+            await service.holdBatchEnd()
+            let ids = try (0..<3).map { try add($0, to: manager) }
+            if problem == .blockedCleanup {
+                let blocked = ids[1].uuidString
+                manager.removeItem = { url in
+                    if url.lastPathComponent == blocked { throw CocoaError(.fileWriteNoPermission) }
+                    try FileManager.default.removeItem(at: url)
+                }
+            }
+            try await waitUntil { await service.starts.count == 3 && self.state(ids[1], manager) == .queued }
+            manager.setForeground(false)
+            if problem == .deniedPeer { await service.drop(path(2), with: RemoteFileError.permissionDenied) }
+            await service.releaseAll()
+            try await waitUntil { await service.activeAtBatchEnd == [0] }
+            let interrupted = problem == .interrupted ? manager.interruptNow(reason: "Disconnected") : nil
+            let expected = problem == .deniedPeer ? [ids[0], ids[2]] : ids
+            let live = manager.group(startedBy: ids[0])
+            XCTAssertEqual(live.map(\.id), expected)
+            switch problem {
+            case .interrupted: XCTAssertEqual(live.map(\.state), [.completed, .interrupted, .completed])
+            case .blockedCleanup:
+                XCTAssertEqual(live.map(\.state), [.completed, .queued, .completed])
+                XCTAssertNotNil(manager.items[1].message)
+            case .deniedPeer: XCTAssertEqual(live.map(\.state), [.completed, .failed])
+            }
+            #if os(iOS)
+            XCTAssertFalse(manager.transferSucceeded(ids[0]))
+            #endif
+            await service.releaseBatchEnd()
+            await interrupted?.value
+            try await idle(manager)
+            XCTAssertEqual(manager.group(startedBy: ids[0]).map(\.id), expected)
+            #if os(iOS)
+            XCTAssertFalse(manager.transferSucceeded(ids[0]))
+            #endif
+            manager.removeItem = { try FileManager.default.removeItem(at: $0) }
+            try manager.remove(ids[1])
+        }
     }
 
     func testExtraSlotsStillReserveSpaceAndCannotPassALargerFile() async throws {

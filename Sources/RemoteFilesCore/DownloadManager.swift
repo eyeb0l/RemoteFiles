@@ -293,8 +293,9 @@ public final class DownloadManager {
         var takesMore = true
         /// OPENs can race. Any of the participants in a wider window could be the one refused by the server.
         var widened: Set<UUID> = []
-        /// Unopened files handed back for a retry with fewer simultaneous handles.
-        var deferredOpens: Set<UUID> = []
+        /// Files handed back for fewer simultaneous OPENs or a solo retry with more room.
+        /// A dropped connection has its own failure accounting in `lost`.
+        var deferredRetries: Set<UUID> = []
         /// Which files opened, so the connection was up; and whether one of them has ended for good without
         /// completing. `lost` has those that went back to the queue as the connection dropped, and why (`settleLoss`).
         var opened: Set<UUID> = []
@@ -318,11 +319,11 @@ public final class DownloadManager {
     }
     private var lastGroup: (leader: UUID, members: Set<UUID>)?
     // iOS can ask how a group ended as soon as the last running row stops, even before
-    // the lane drains. Exclude only queued OPEN retries. Interruptions and cleanup failures count.
+    // the lane drains. Only clean, still-queued deferrals belong to the next group.
     private func groupMembers(of lane: Lane) -> Set<UUID> {
         var members = Set(lane.members)
-        if !lane.deferredOpens.isEmpty {
-            for item in items where lane.deferredOpens.contains(item.id) && item.state == .queued && !cleanupBlockedIDs.contains(item.id) {
+        if !lane.deferredRetries.isEmpty {
+            for item in items where lane.deferredRetries.contains(item.id) && item.state == .queued && !cleanupBlockedIDs.contains(item.id) {
                 members.remove(item.id)
             }
         }
@@ -908,11 +909,12 @@ public final class DownloadManager {
                   items[index].partialVersion == nil, items[index].receivedBytes == 0 else { return false }
             // Drain every peer and close the batch before retrying via the original job contexts.
             // The retry cannot itself widen, even if more fast files finish in the meantime.
-            lane.deferredOpens.insert(id)
+            lane.deferredRetries.insert(id)
             lane.takesMore = false
             keepInitialWindowUntilIdle = true
             return true
         case RemoteFileError.tooLarge, OriginalFileExportError.tooLarge:
+            lane.deferredRetries.insert(id)
             outgrown.insert(id)
             return true
         // A request dropped with the connection a neighbour lost; nobody stopped this file.
