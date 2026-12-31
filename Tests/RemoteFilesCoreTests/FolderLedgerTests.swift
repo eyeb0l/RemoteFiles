@@ -9,6 +9,17 @@ final class FolderLedgerTests: XCTestCase {
 
     override func tearDown() { try? files.removeItem(at: directory) }
 
+    func testJournalProtectionFailurePreservesItsOriginWithoutThePrivatePath() throws {
+        let problem = CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: database.path])
+        XCTAssertThrowsError(try FolderLedger.requireProtection { throw problem }) { error in
+            guard case FolderLedger.Failure.protection = error else { return XCTFail("Lost the ledger error") }
+            XCTAssertFalse(error.localizedDescription.contains(self.database.path))
+        }
+        var applied = false
+        try FolderLedger.requireProtection { applied = true }
+        XCTAssertTrue(applied)
+    }
+
     func testCreationIsExclusiveAndOpeningNeverCreatesOrReplacesData() throws {
         XCTAssertThrowsError(try FolderLedger(directory: directory, create: false))
         XCTAssertFalse(files.fileExists(atPath: directory.path))
