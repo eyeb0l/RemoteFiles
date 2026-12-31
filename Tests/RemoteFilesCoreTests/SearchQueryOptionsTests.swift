@@ -28,6 +28,10 @@ final class SearchQueryOptionsTests: XCTestCase {
         var accepted: Set<Unicode.Scalar> = []
         func check(_ scalar: Unicode.Scalar, for query: String, sensitive: Bool) throws {
             accepted.insert(scalar)
+            // The texts below are too short to ask about it themselves.
+            var questions = 1
+            let equivalents = sensitive ? ASCIIEquivalents.caseSensitive : .caseInsensitive
+            XCTAssertEqual(equivalents.contains(scalar.value, questions: &questions), true, "\(query) and U+\(String(scalar.value, radix: 16))")
             let filter = try XCTUnwrap(ASCIIRejection(query, sensitive: sensitive))
             for near in ["\(scalar)", "é\(scalar)é", "x\n(\(scalar))\r\n", "\(scalar)\u{301} \(scalar)"] {
                 XCTAssertFalse(filter.excludes(near), "\(query) and U+\(String(scalar.value, radix: 16))")
@@ -69,25 +73,28 @@ final class SearchQueryOptionsTests: XCTestCase {
     func testRejectionFollowsASystemThatAcceptsOtherCharacters() throws {
         for base in [String.CompareOptions.caseInsensitive, []] {
             let later = ASCIIEquivalents(base.union([.diacriticInsensitive, .widthInsensitive]))
-            for (text, query) in [("un café noir", "cafe"), ("cafe\u{301}s", "cafes"), ("ｚｅｂｒａ", "zebra"), ("a zébra", "zebra")] {
-                XCTAssertNotNil(text.range(of: query, options: later.options), text)
-                XCTAssertFalse(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty, equivalents: later)).excludes(text), text)
+            let padding = String(repeating: " -", count: 1_000)
+            for (words, query) in [("un café noir", "cafe"), ("cafe\u{301}s", "cafes"), ("ｚｅｂｒａ", "zebra"), ("a zébra", "zebra")] {
+                let text = words + padding
+                XCTAssertNotNil(text.range(of: query, options: later.options), words)
+                XCTAssertFalse(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty, equivalents: later)).excludes(text), words)
                 let matches = text.range(of: query, options: base) != nil
-                XCTAssertEqual(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty)).excludes(text), !matches, text)
+                XCTAssertEqual(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty)).excludes(text), !matches, words)
             }
-            XCTAssertTrue(try XCTUnwrap(ASCIIRejection("zebra", sensitive: base.isEmpty, equivalents: later)).excludes("un café noir"))
+            XCTAssertTrue(try XCTUnwrap(ASCIIRejection("zebra", sensitive: base.isEmpty, equivalents: later)).excludes("un café noir" + padding))
         }
     }
 
     func testRejectionLeavesTextWithManyNewCharactersToTheFullSearch() throws {
         let filter = try XCTUnwrap(ASCIIRejection("zebra", sensitive: false, equivalents: ASCIIEquivalents(.caseInsensitive)))
         let text = String(String.UnicodeScalarView((0x4E00..<0x5000).compactMap { Unicode.Scalar($0 as UInt32) }))
-        let limit = 32 + text.utf8.count / 512
+        let limit = text.utf8.count / 256
         // Each search learns a few more, so the last of them passes over the text.
         let searches = (text.unicodeScalars.count + limit - 1) / limit
         for _ in 1..<searches { XCTAssertFalse(filter.excludes(text)) }
         XCTAssertTrue(filter.excludes(text))
         XCTAssertFalse(filter.excludes(text + "zebra"))
+        XCTAssertFalse(filter.excludes("é"))
     }
 
     func testRejectionPassesOverAccentedTextHoweverMuchThereIs() throws {
@@ -122,6 +129,13 @@ final class SearchQueryOptionsTests: XCTestCase {
         for join in joins { texts += ["é\(join)\u{212A}iosk\(join)é", "ſtation\(join)", "\(join)te\u{FB06}"] }
         let documents = texts.enumerated().map {
             SearchIndexDocument(entry: .init(name: "\($0).txt", path: "/r/\($0).txt", kind: .file), segments: [.init(text: $1)], isTruncated: false)
+        }
+        // Otherwise the short ones would leave their new characters, and so themselves, to the full search.
+        for scalar in Set(texts.joined().unicodeScalars) {
+            for equivalents in [ASCIIEquivalents.caseSensitive, .caseInsensitive] {
+                var questions = 1
+                XCTAssertNotNil(equivalents.contains(scalar.value, questions: &questions))
+            }
         }
         let snapshot = SearchIndexSnapshot(documents: documents, includeHidden: false, extraction: .init(), isPartial: false)
         var queries = ["st", "station", "kiosk", "k", "s", "ss", "ff", "ffi", "fl", "file", "off", "strasse", "gross", "a;b", "x`y", ";", "`", "test", "-st", "st-", " st", "st ", "test file", "été kiosk", "zebra"]

@@ -129,9 +129,9 @@ struct ASCIIRejection {
         return text.withUTF8 { buffer in
             let mask: UInt8 = sensitive ? 0 : 32
             var start = 0, uncertain = false, checked = 0
-            // Asking about a character takes as long as searching some 200 bytes. Leave text with many
-            // new ones to the full search, and learn the rest from later documents.
-            var questions = 32 + buffer.count / 512
+            // Asking about a character takes about as long as searching 256 bytes in full. Leave short text, and
+            // text with many new ones, to the full search. Later documents teach the rest.
+            var questions = buffer.count / 256
             for i in 0...buffer.count {
                 let b = i == buffer.count ? 32 : buffer[i]
                 if b == 32 || b == 10 || b == 13 || b == 9 {
