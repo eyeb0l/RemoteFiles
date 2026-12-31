@@ -766,6 +766,113 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
     }
 
+    func testCopyReaderWaitsForGrantedAndRetiredDescriptionsOnTheOnlySlot() async throws {
+        let (port, _) = try await startLimitedSSHD(sessions: 1)
+        for acquired in [false, true] {
+            let source = try await connected(name: "Granted reader", port: port)
+            let target = try await connected(name: "Granted writer")
+            let next = try uploadFolder(in: OpenSSHFixture())
+            let reader = source.service, writer = target.service
+            let reads = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let writes = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let grace = Duration.seconds(1)
+            await reader.setTransferTimings(idle: .seconds(30), closeGrace: grace)
+            let names = ["leader", "granted", "ready", "next"]
+            let bytes = names.indices.map { Self.pattern(1_024 + $0) }
+            let inputs = try names.indices.map { index -> RemoteFileTransferSource in
+                let path = source.folder + "/" + names[index]
+                if !acquired || index != 0 { try bytes[index].write(to: URL(fileURLWithPath: path)) }
+                var remote = RemoteFileTransferSource(service: reader, profile: source.profile, path: path, canonicalRoot: source.folder)
+                remote.batch = reads
+                return remote
+            }
+            let reading = LockedCount(), finish = LockedTestFlag(), granted = LockedTestFlag()
+            let describe = ListingGate(), stream = ListingGate(), started = LockedList<String>()
+            func copy(_ index: Int) -> Task<RemoteEntry, Error> {
+                let input: any TransferSource
+                if index == 0 { input = HeldUploadRead(base: inputs[0], arrived: reading, release: finish) }
+                else { input = inputs[index] }
+                let name = names[index], folder = index == 3 ? next : target.folder
+                return Task {
+                    try await writer.uploadFile(profile: target.profile,
+                        request: .init(directory: folder, name: name, conflict: .fail,
+                                       partialName: UploadRequest.partialName(for: UUID()), limit: 4_096),
+                        source: input, batch: writes, started: { _, _ in
+                            started.add(name)
+                            if index == 2 { await stream.wait() }
+                        }, progress: { _ in })
+                }
+            }
+            var jobs = [copy(2)] // Described and ready to stream, before the slot is lent.
+            do {
+                try await waitUntil { started.values == ["ready"] }
+                if !acquired {
+                    jobs.append(copy(0))
+                    try await waitUntil { reading.value == 1 }
+                }
+                let peer = ForegroundAdmission.$observer.withValue({ hasChannel in
+                    if acquired == hasChannel, granted.setOnce() { await describe.wait() }
+                }) { copy(1) }
+                jobs.append(peer)
+                if acquired {
+                    // Retire a channel the granted description still owns. The
+                    // missing file must fail before touching the destination.
+                    try await waitUntil { granted.isSet }
+                    do { _ = try await copy(0).value; XCTFail("The missing file was copied") }
+                    catch RemoteFileError.notFound {}
+                    let cached = await reader.foregroundChannelUserCount
+                    XCTAssertEqual(cached, 0)
+                    await stream.open()
+                } else {
+                    // Queue a description first, then a reader. Returning the
+                    // loan grants the description before either task resumes.
+                    try await waitUntil { await reader.foregroundLoanWaiterCount == 1 }
+                    await stream.open()
+                    try await waitUntil { await reader.foregroundLoanWaiterCount == 2 }
+                    _ = finish.setOnce()
+                    try await waitUntil { granted.isSet }
+                }
+                try await waitUntil("A granted user must be drained before OPEN", within: .seconds(5)) {
+                    await reader.waitingForForegroundUsers
+                }
+                if acquired { try await Task.sleep(for: grace + .milliseconds(150)) }
+                let stillWaiting = await reader.waitingForForegroundUsers
+                let open = await reader.activeTransferChannelCount
+                XCTAssertTrue(stillWaiting)
+                XCTAssertEqual(open, 0)
+                await describe.open()
+                for job in jobs { _ = try await job.value }
+                // Hand both batches to another group in a different folder.
+                _ = try await copy(3).value
+            } catch {
+                _ = finish.setOnce()
+                await describe.open(); await stream.open()
+                for job in jobs { job.cancel() }
+                for job in jobs { _ = await job.result }
+                await reader.endSnapshotBatch(reads)
+                await writer.endSnapshotBatch(writes)
+                throw error
+            }
+            await reader.endSnapshotBatch(reads)
+            await writer.endSnapshotBatch(writes)
+            let valid = acquired ? [1, 2, 3] : [0, 1, 2, 3]
+            XCTAssertEqual(started.values.sorted(), valid.map { names[$0] }.sorted())
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.folder).sorted(),
+                           valid.dropLast().map { names[$0] }.sorted())
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: next), ["next"])
+            for index in valid {
+                let folder = index == 3 ? next : target.folder
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + names[index])), bytes[index])
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: inputs[index].path)), bytes[index])
+            }
+            let read = await reader.metrics(), written = await writer.metrics()
+            XCTAssertEqual(read.connections, 1)
+            XCTAssertEqual(written.connections, 1)
+            XCTAssertEqual(written.sftpChannels, 1)
+            XCTAssertEqual(written.bytesSent, valid.reduce(0) { $0 + bytes[$1].count })
+        }
+    }
+
     /// The next group's descriptions must be able to borrow the only slot back. Exercise
     /// server-side copying, same-channel streaming and separate source/destination sessions.
     @MainActor func testManagedCopyGroupsReturnTheOnlyChannelForTheNextDescriptions() async throws {

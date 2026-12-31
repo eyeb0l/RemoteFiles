@@ -50,6 +50,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     var foregroundLoanWaiterCount: Int { active?.foregroundLoan?.waiters.count ?? 0 }
     var activeTransferChannelCount: Int { active?.transferChannels.count ?? 0 }
     var foregroundChannelUserCount: Int { active?.sftp[.foreground]?.users ?? 0 }
+    var waitingForForegroundUsers: Bool { active?.foregroundLoan?.drained != nil }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -1134,6 +1135,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         do {
             // Outside the deadline: on a one-channel server this waits for a transfer, which may take a while.
             try await enterForeground(session)
+            let observe = ForegroundAdmission.observer
+            if let observe { await observe(false) }
             return try await Self.sharedDeadline(seconds: timeoutSeconds, from: budget?.start(waited: asked.duration(to: .now)),
                 extending: progress, grace: dedicatedCloseGrace,
                 closeChannel: { channel.close(); return repeats || channel.hasClient }, closeSession: { session.control.close() }) {
@@ -1148,6 +1151,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     throw CancellationError()
                 }
                 channel.install(shared.client, closing: shared.closing)
+                if let observe { await observe(true) }
                 let closes = DeferredCloses()
                 do {
                     try Task.checkCancellation()
@@ -1657,26 +1661,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// this copy reads. Its reader may then get the only slot without ever
     /// being refused. Make it returnable for the next group's descriptions.
     private func openCopyReader(for session: LiveSession) async throws -> TransferChannel {
-        func reserve() -> ForegroundLoan? {
-            guard session.foregroundLoan == nil, session.sftp[.foreground] == nil else { return nil }
-            let loan = ForegroundLoan()
-            session.foregroundLoan = loan
-            return loan
-        }
-        // Queue new descriptions during OPEN. Keep the ordinary opening path
-        // so a still-closing metadata channel can finish releasing its slot.
-        // An already opening foreground channel still gets the usual chance
-        // to lend its slot if the transfer is refused.
-        let reserved = session.openingSFTP[.foreground] == nil ? reserve() : nil
-        let channel: TransferChannel
-        do { channel = try await openTransferSFTP(for: session, purpose: .transfer) }
-        catch {
-            if let reserved { endLoan(reserved, in: session) }
-            throw error
-        }
+        let channel = try await openTransferSFTP(for: session, purpose: .transfer, copySource: true)
         // The metadata channel may also have retired while OPEN was in flight.
         // Only an actual refusal establishes a lasting one-slot limit.
-        guard channel.loan == nil, let loan = reserved ?? reserve() else { return channel }
+        guard channel.loan == nil, session.foregroundLoan == nil, session.sftp[.foreground] == nil else { return channel }
+        let loan = ForegroundLoan()
+        session.foregroundLoan = loan
         channel.sftp.closeFuture.whenComplete { _ in Task { await self.endLoan(loan, in: session) } }
         measurements.foregroundLoans += 1
         return TransferChannel(sftp: channel.sftp, loan: loan)
@@ -1690,13 +1680,16 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// optional walk channel (`reclaimWalk`); on a server allowing one channel, borrow browsing's (`lendForeground`).
     /// Each happens at most once. A transfer never shares a channel with browsing, so its cancellation and
     /// deadlines stay its own. Only an explicit channel-open refusal counts as a lack of room.
-    private func openTransferSFTP(for session: LiveSession, purpose: DedicatedChannelPurpose) async throws -> TransferChannel {
+    private func openTransferSFTP(for session: LiveSession, purpose: DedicatedChannelPurpose, copySource: Bool = false) async throws -> TransferChannel {
         let tracked = purpose == .transfer ? session.transferChannels : session.helperChannels
         var waited = false, reclaimed = false, settled = false
-        // A server that has had to lend browsing's slot allows one channel. Asking it for another while browsing
-        // holds or is opening its own would only race browsing for the slot; borrow it in turn instead.
-        if purpose == .transfer, session.lendsForeground, let lent = try await lendForeground(session) { return lent }
         while true {
+            // A missing metadata channel does not imply a free slot. A description
+            // may already have its turn, or still be using a retired channel.
+            // Check again after any refusal, before attempting another OPEN.
+            let reserving = copySource && session.sftp[.foreground] == nil
+            if purpose == .transfer, session.lendsForeground || reserving,
+               let lent = try await lendForeground(session, reserving: reserving) { return lent }
             do {
                 let client = session.client, expected = waited || reclaimed || settled || purpose == .search(expectsRoom: true)
                 let sftp = try await retryingRefusal(session, expected: expected) { try await client.openSFTP(logger: Self.sftpLogger()) }
@@ -1769,10 +1762,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// transfer's channel has closed, however that happens, and browsing then opens its channel again. Browsing
     /// waits for a single file; a folder save gives the slot back between files whenever browsing is waiting.
     /// Returns nil, having done nothing, if anything else holds a channel on this connection.
-    private func lendForeground(_ session: LiveSession) async throws -> TransferChannel? {
+    private func lendForeground(_ session: LiveSession, reserving: Bool = false) async throws -> TransferChannel? {
         guard session.foregroundLoan == nil, session.transferChannels.count == 0, session.helperChannels.count == 0,
               session.sftp[.walk] == nil, session.openingSFTP[.walk] == nil, session.walkReclamation == nil,
-              session.sftp[.foreground] != nil || session.openingSFTP[.foreground] != nil || session.foregroundUsers > 0 else { return nil }
+              reserving || session.sftp[.foreground] != nil || session.openingSFTP[.foreground] != nil || session.foregroundUsers > 0 else { return nil }
         let loan = ForegroundLoan()
         session.foregroundLoan = loan
         do {
@@ -1783,13 +1776,18 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
             try Task.checkCancellation()
             guard session.client.isConnected else { throw RemoteFileError.connectionEnded }
-            measurements.sftpChannels += 1
+            // A reservation is the initial attempt, already counted by the batch.
+            if !reserving { measurements.sftpChannels += 1 }
             let client = session.client
-            let sftp = try await retryingRefusal(session, expected: true) { try await client.openSFTP(logger: Self.sftpLogger()) }
+            // Failed metadata can have retired the shared channel just before
+            // this reservation. It still occupies the slot until SSH CLOSE.
+            let sftp = try await retryingRefusal(session, expected: true, replacingShared: reserving) {
+                try await client.openSFTP(logger: Self.sftpLogger())
+            }
             session.transferChannels.add(sftp.closeFuture)
             sftp.closeFuture.whenComplete { _ in Task { await self.endLoan(loan, in: session) } }
             measurements.foregroundLoans += 1
-            session.lendsForeground = true
+            if !reserving { session.lendsForeground = true }
             return TransferChannel(sftp: sftp, loan: loan)
         } catch {
             endLoan(loan, in: session)
@@ -3395,6 +3393,11 @@ enum TransferChannelRefusal {
 /// channel. It must not yield the service actor during that decision.
 enum TransferChannelAdmission {
     @TaskLocal static var observer: (@Sendable (SnapshotTransferBatch) -> Void)?
+}
+
+/// Test barriers on either side of acquiring a shared channel after a grant.
+enum ForegroundAdmission {
+    @TaskLocal static var observer: (@Sendable (_ acquired: Bool) async -> Void)?
 }
 
 /// Channels that the server may still count against its session limit: open, or closing but not yet closed.
