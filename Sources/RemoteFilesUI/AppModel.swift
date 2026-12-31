@@ -506,7 +506,7 @@ final class AppModel {
     var copySlots: Int {
         guard canTransfer, let transfers else { return 0 }
         return TransferManager.maximumItems - transfers.items.filter {
-            $0.id == transfers.activeID || ($0.state != .completed && $0.state != .cancelled)
+            transfers.isActive($0.id) || ($0.state != .completed && $0.state != .cancelled)
         }.count
     }
     func enqueueDownloads(profile: ConnectionProfile, entries: [RemoteEntry]) {

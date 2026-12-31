@@ -1402,3 +1402,409 @@ private struct UploadOnlyFixture: RemoteFileUploading {
     }
     func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {}
 }
+
+// The fixture deliberately finishes an already-issued OPEN
+// after the queue marks the row cancelled. No bytes can subsequently be sent.
+extension TransferManagerTests {
+    func testCancelledUploadWhoseOpenRepliesLateStillOwnsItsPartialUntilCleanup() async throws {
+        for action in ["cancel", "remove", "disconnect"] {
+            let service = LateUploadOpen()
+            let manager = try TransferManager(directory: temporaryURL())
+            let id = try await manager.enqueueUpload(consuming: file("late.bin"), named: "late.bin", to: profile,
+                                                     directory: "/srv", service: service)
+            do { try await waitUntil { await service.opening } }
+            catch {
+                let draining = manager.interruptNow(reason: "Fixture failed")
+                await service.confirmOpen()
+                await draining.value
+                throw error
+            }
+            manager.cancel(id)
+            if action == "remove" { manager.remove(id, service: service) }
+            let disconnect = action == "disconnect" ? manager.interruptNow(reason: "Disconnect") : nil
+            XCTAssertEqual(manager.items.first?.state, .cancelled)
+            await service.confirmOpen()
+            await disconnect?.value
+            try await waitUntil { manager.activeID == nil }
+            let removed = await service.removed
+            XCTAssertEqual(removed, action == "disconnect" ? [] : [UploadRequest.partialName(for: id)], action)
+            XCTAssertEqual(manager.items.map(\.state), action == "remove" ? [] : [.cancelled])
+            XCTAssertNil(manager.items.first?.partialVersion)
+            XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), 0)
+        }
+    }
+}
+
+private actor LateUploadOpen: RemoteFileUploading {
+    private var reply: CheckedContinuation<Void, Never>?
+    private var confirmed = false
+    var opening: Bool { reply != nil }
+    private(set) var removed: [String] = []
+
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        let version = try await source.describe()
+        if !confirmed { await withCheckedContinuation { reply = $0 } }
+        await started(version, 0)
+        try Task.checkCancellation()
+        XCTFail("A cancelled transfer cannot write after OPEN")
+        throw RemoteFileError.unsupportedFile
+    }
+
+    func confirmOpen() {
+        confirmed = true
+        let pending = reply
+        reply = nil
+        pending?.resume()
+    }
+
+    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
+        removed.append(partialName)
+        XCTAssertNil(name)
+    }
+}
+
+/// Holds individual transfers after a confirmed byte, without holding the other files' actor.
+/// The ordinary serial fixtures above do not opt in to overlap.
+actor OverlappingUploadFixture: OverlappedRemoteFileUploading, FakeFileService, RemoteFileSessionClosing {
+    nonisolated var supportsMultipleTransferHosts: Bool { true }
+    struct Call: Sendable {
+        let request: UploadRequest
+        let writer: SnapshotTransferBatch
+        let reader: SnapshotTransferBatch?
+        let sameConnection: Bool
+    }
+    private(set) var calls = [Call]()
+    private(set) var waiting = Set<String>()
+    private(set) var ended = [SnapshotTransferBatch]()
+    private(set) var removed = [String]()
+    private(set) var closes = 0, disconnects = 0, peak = 0
+    private var live = 0
+    private var released = Set<String>()
+    private var unblocked = false
+    private var failures: [String: Error]
+    private let sizes: [String: UInt64]
+    private var previous = [String: DownloadProgressHandler]()
+
+    init(sizes: [String: UInt64] = [:], failures: [String: Error] = [:]) {
+        self.sizes = sizes
+        self.failures = failures
+    }
+    func release(_ ids: [UUID]) { released.formUnion(ids.map { UploadRequest.partialName(for: $0) }) }
+    func releaseAll() { unblocked = true }
+    func lateProgress(_ id: UUID) async {
+        await previous[UploadRequest.partialName(for: id)]?(.init(receivedBytes: 99, totalBytes: 100))
+    }
+
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        XCTFail("A batch-capable transport was given no batch")
+        throw RemoteFileError.unsupportedFile
+    }
+
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch?,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        let writer = try XCTUnwrap(batch)
+        let remote = source as? RemoteFileTransferSource
+        calls.append(.init(request: request, writer: writer, reader: remote?.batch, sameConnection: remote?.sameConnection ?? false))
+        live += 1
+        peak = max(peak, live)
+        defer { live -= 1 }
+        let version = try await source.describe()
+        if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot() }
+        let confirmed = min(version.size, 1)
+        await started(version, request.resumeVersion == nil ? 0 : confirmed)
+        await progress(.init(receivedBytes: confirmed, totalBytes: version.size))
+        let partial = request.partialName
+        if previous[partial] == nil { previous[partial] = progress }
+        waiting.insert(partial)
+        defer { waiting.remove(partial) }
+        while !unblocked && !released.contains(partial) { try await Task.sleep(for: .milliseconds(5)) }
+        try Task.checkCancellation()
+        if let error = failures.removeValue(forKey: request.name) { throw error }
+        await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
+        return .init(name: request.name, path: RemotePath.appending(request.name, to: request.directory),
+                     kind: .file, size: version.size, modifiedAt: version.modifiedAt)
+    }
+
+    func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
+        .init(size: sizes[path] ?? 8, modifiedAt: Date(timeIntervalSince1970: 1_790_000_000))
+    }
+    func readFileRange(profile: ConnectionProfile, path: String, canonicalRoot: String, offset: UInt64, count: Int) async throws -> Data {
+        throw RemoteFileError.unsupportedFile
+    }
+    func streamFile(profile: ConnectionProfile, path: String, canonicalRoot: String, from offset: UInt64,
+                    expecting version: TransferSourceVersion, consume: @escaping @Sendable (Data) async throws -> Void) async throws {
+        throw RemoteFileError.unsupportedFile
+    }
+    func streamFile(profile: ConnectionProfile, path: String, canonicalRoot: String, from offset: UInt64,
+                    expecting version: TransferSourceVersion, batch: SnapshotTransferBatch?,
+                    consume: @escaping @Sendable (Data) async throws -> Void) async throws {
+        throw RemoteFileError.unsupportedFile
+    }
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) async {
+        XCTAssertEqual(live, 0)
+        XCTAssertFalse(ended.contains { $0 === batch })
+        ended.append(batch)
+    }
+    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
+        XCTAssertEqual(live, 0, "Cleanup overlapped an outstanding worker")
+        removed.append(partialName)
+    }
+    func closeSessionPreservingUnlockedIdentities() async { closes += 1 }
+    func disconnect() async { disconnects += 1 }
+}
+
+extension TransferManagerTests {
+    private func heldUploads(_ sizes: [Int], manager: TransferManager, service: OverlappingUploadFixture) async throws -> [UUID] {
+        var ids = [UUID]()
+        for (number, bytes) in sizes.enumerated() {
+            let name = "file-\(number)"
+            let id = try await manager.enqueueUpload(consuming: file(name, Data(count: bytes)), named: name, to: profile,
+                                                     directory: "/srv", service: service)
+            ids.append(id)
+        }
+        return ids
+    }
+
+    func testSmallUploadsBoundEmptyFilesAndBytesAndReuseOneChannelBetweenGroups() async throws {
+        let manager = try TransferManager(directory: temporaryURL())
+        let service = OverlappingUploadFixture()
+        let files = TransferManager.filesAtOnce, size = 64 * 1_024
+        let fits = Int(TransferManager.bytesAtOnce) / size
+        let ids = try await heldUploads(Array(repeating: 0, count: files) + Array(repeating: size, count: fits + 1),
+                                        manager: manager, service: service)
+        try await waitUntil { await service.waiting.count == files }
+        XCTAssertEqual(manager.activeIDs, Set(ids.prefix(files)))
+        await service.release([ids[0]])
+        try await waitUntil { manager.items[0].state == .completed }
+        XCTAssertEqual(manager.activeID, ids[0])
+        XCTAssertEqual(manager.items[files].state, .queued, "The next group must wait even after the first file finished")
+        await service.release(Array(ids.prefix(files)))
+        try await waitUntil { manager.activeID == ids[files] }
+        XCTAssertEqual(manager.activeIDs, Set(ids[files..<(files + fits)]))
+        XCTAssertEqual(manager.items.last?.state, .queued)
+        await service.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let calls = await service.calls, ended = await service.ended, closes = await service.closes, peak = await service.peak
+        XCTAssertEqual(peak, files)
+        XCTAssertEqual(calls.count, ids.count)
+        XCTAssertEqual(ended.count, 1)
+        XCTAssertEqual(closes, 1)
+        let writer = try XCTUnwrap(ended.first)
+        XCTAssertTrue(calls.allSatisfy { $0.writer === writer && $0.writer.overlappingTransfers && $0.reader == nil })
+        XCTAssertEqual(calls.compactMap(\.request.overlapLimit).reduce(0, +), UInt64((fits + 1) * size))
+        XCTAssertTrue(manager.items.allSatisfy { $0.state == .completed })
+        XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), ids.count)
+    }
+
+    func testPausingCancellingRemovingAndResumingIndividualUploadsWhilePeersFinish() async throws {
+        let directory = temporaryURL(), service = OverlappingUploadFixture()
+        let manager = try TransferManager(directory: directory)
+        let ids = try await heldUploads([8, 8, 8, 8], manager: manager, service: service)
+        try await waitUntil { await service.waiting.count == 4 }
+        let version = try XCTUnwrap(manager.items[0].partialVersion)
+        manager.pause(ids[0])
+        manager.cancel(ids[1])
+        manager.remove(ids[2], service: service)
+        try await waitUntil { await service.waiting.count == 1 }
+        try manager.retry(ids[0], profiles: [profile], service: service)
+        XCTAssertEqual(manager.items.map(\.state), [.paused, .cancelled, .cancelled, .transferring])
+        let early = await service.removed
+        XCTAssertTrue(early.isEmpty)
+        XCTAssertTrue(manager.items[0].keepsPartialBytes)
+        manager.removeFinished()
+        manager.setForeground(false)
+        await service.release([ids[3]])
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.map(\.state), [.paused, .completed])
+        let kept = try TransferManager(directory: directory)
+        XCTAssertEqual(kept.items, manager.items)
+        try manager.retry(ids[0], profiles: [profile], service: service)
+        XCTAssertNil(manager.activeID)
+        manager.setForeground(true)
+        try await waitUntil { await service.waiting.count == 1 }
+        await service.lateProgress(ids[0])
+        XCTAssertEqual(manager.items[0].sentBytes, 1, "A callback from the paused attempt cannot update Retry")
+        let retry = await service.calls.last, cleanup = await service.removed
+        XCTAssertEqual(retry?.request.resumeVersion, version)
+        XCTAssertEqual(retry?.writer.overlappingTransfers, false)
+        XCTAssertNil(retry?.request.overlapLimit)
+        XCTAssertEqual(cleanup.sorted(), ids[1...2].map { UploadRequest.partialName(for: $0) }.sorted())
+        await service.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.map(\.state), [.completed, .completed])
+        XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), 2)
+    }
+}
+
+extension TransferManagerTests {
+    func testSmallUploadsStopAtEachNameConflictSizeRouteAndTransportBarrier() async throws {
+        let manager = try TransferManager(directory: temporaryURL())
+        manager.setForeground(false)
+        let service = OverlappingUploadFixture(), secondService = OverlappingUploadFixture()
+        var first = profile
+        first.username = "caf\u{E9}"
+        var edited = first
+        edited.username = "cafe\u{301}"
+        XCTAssertEqual(first, edited)
+        XCTAssertNotEqual(OfflinePin.routeKey(first), OfflinePin.routeKey(edited))
+        var stronger = edited
+        stronger.requiresPostQuantumKeyExchange.toggle()
+        var ids = [UUID]()
+        func add(_ name: String, conflict: UploadConflictPolicy = .fail, count: Int = 1,
+                 to target: ConnectionProfile? = nil, otherService: Bool = false) async throws {
+            let id = try await manager.enqueueUpload(consuming: file(name, Data(count: count)), named: name, to: target ?? first,
+                                                     directory: "/srv", conflict: conflict, service: otherService ? secondService : service)
+            ids.append(id)
+        }
+        try await add("caf\u{E9}.txt")
+        try await add("CAFE\u{301}.txt")
+        try await add("keep", conflict: .keepBoth)
+        try await add("replace", conflict: .replace)
+        try await add("large", count: 65_537)
+        try await add("before")
+        try await add("after", to: edited)
+        try await add("policy", to: stronger)
+        try await add("window", to: stronger, otherService: true)
+        manager.setForeground(true)
+        for id in ids {
+            try await waitUntil { manager.activeID == id }
+            XCTAssertEqual(manager.activeIDs, [id])
+            await service.release([id])
+            await secondService.release([id])
+        }
+        try await waitUntil { manager.activeID == nil }
+        let calls = await service.calls
+        XCTAssertEqual(calls.map { $0.writer.overlappingTransfers }, [true, true, false, false, false, true, true, true])
+        XCTAssertEqual(calls.map { Array($0.request.name.utf8) }, manager.items.dropLast().map { Array($0.filename.utf8) })
+        XCTAssertTrue(manager.items.allSatisfy { $0.state == .completed })
+    }
+
+    func testGrowingSmallCopyRunsAloneAndOnlyBeforeItOpenedAPartial() async throws {
+        let manager = try TransferManager(directory: temporaryURL())
+        let service = OverlappingUploadFixture(sizes: ["/data/grown": 123_456])
+        let grown = try manager.enqueueCopy(of: .init(name: "grown", path: "/data/grown", kind: .file, size: 0),
+                                            from: other, to: profile, directory: "/srv", service: service)
+        let peer = try manager.enqueueCopy(of: .init(name: "peer", path: "/data/peer", kind: .file, size: 8),
+                                           from: other, to: profile, directory: "/srv", service: service)
+        XCTAssertEqual(manager.activeIDs, [grown, peer])
+        try await waitUntil { manager.items.first?.state == .queued && manager.items.last?.sentBytes == 1 }
+        XCTAssertNil(manager.items[0].partialVersion)
+        await service.release([peer])
+        try await waitUntil { manager.activeIDs == [grown] && manager.items[0].sentBytes == 1 }
+        XCTAssertEqual(manager.items[0].expectedBytes, 123_456)
+        let calls = await service.calls
+        XCTAssertEqual(calls.count, 3)
+        let first = try XCTUnwrap(calls.first)
+        XCTAssertNotNil(first.reader)
+        XCTAssertTrue(calls.prefix(2).allSatisfy { $0.reader === first.reader && $0.writer === first.writer && !$0.sameConnection })
+        XCTAssertFalse(first.writer === first.reader)
+        XCTAssertEqual(calls.last?.request.name, "grown")
+        XCTAssertNil(calls.last?.request.overlapLimit)
+        XCTAssertEqual(calls.last?.request.limit, TransferManager.maximumCopyBytes)
+        XCTAssertEqual(calls.last?.writer.overlappingTransfers, false)
+        await service.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.map(\.sentBytes), [123_456, 8])
+        let ended = await service.ended
+        XCTAssertEqual(ended.count, 4, "Both ends of each batch were retired once")
+    }
+
+    func testOneFailureDoesNotCancelOrReplayOtherWritesAndOnlyIrrecoverableBytesAreRemoved() async throws {
+        let directory = temporaryURL()
+        let service = OverlappingUploadFixture(failures: [
+            "file-0": RemoteFileError.timedOut, "file-1": RemoteUploadError.destinationExists("file-1"),
+            "file-2": RemoteFileError.permissionDenied, "file-3": RemoteUploadError.sourceChanged
+        ])
+        let manager = try TransferManager(directory: directory)
+        let ids = try await heldUploads([8, 8, 8, 8, 8], manager: manager, service: service)
+        try await waitUntil { await service.waiting.count == 5 }
+        let saved = try XCTUnwrap(Self.readList(directory.appendingPathComponent(TransferManager.listName)))
+        XCTAssertTrue(saved.items.allSatisfy { $0.partialVersion?.size == 8 && $0.state == .transferring })
+        await service.release(Array(ids.prefix(4)))
+        try await waitUntil { manager.problemTransferIDs == Set(ids.prefix(4)) }
+        XCTAssertEqual(manager.items.last?.state, .transferring)
+        let whileBusy = await service.removed
+        XCTAssertTrue(whileBusy.isEmpty)
+        await service.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let calls = await service.calls, removed = await service.removed
+        XCTAssertEqual(calls.count, 5)
+        XCTAssertEqual(removed.sorted(), ids[2...3].map { UploadRequest.partialName(for: $0) }.sorted())
+        XCTAssertEqual(manager.items.map(\.keepsPartialBytes), [true, true, false, false, false])
+        XCTAssertEqual(manager.items.map(\.nameTaken), [false, true, false, false, false])
+        XCTAssertEqual(manager.items.last?.state, .completed)
+        XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), 1)
+        try manager.retry(ids[1], profiles: [profile], conflict: .keepBoth, service: service)
+        try await waitUntil { manager.activeID == nil }
+        let last = await service.calls.last
+        XCTAssertEqual(last?.request.resumeVersion, saved.items[1].partialVersion)
+        XCTAssertEqual(last?.request.conflict, .keepBoth)
+        XCTAssertEqual(last?.writer.overlappingTransfers, false)
+    }
+
+    func testScopedInterruptionOfOneReaderThenItsWholeRouteLeavesNextDestinationAlone() async throws {
+        let service = OverlappingUploadFixture()
+        let manager = try TransferManager(directory: temporaryURL())
+        let ids = try ["one", "two", "three"].map { name in
+            try manager.enqueueCopy(of: .init(name: name, path: "/data/" + name, kind: .file, size: 8), from: other,
+                                    to: profile, directory: "/srv", service: service)
+        }
+        let next = try await manager.enqueueUpload(consuming: file("next"), named: "next", to: profile, directory: "/srv", service: service)
+        try await waitUntil { await service.waiting.count == 3 }
+        await manager.interrupt(reason: "One affected") { $0.id == ids[1] }
+        let before = await service.closes
+        XCTAssertEqual(before, 0)
+        XCTAssertEqual(manager.items.map(\.state), [.transferring, .interrupted, .transferring, .queued])
+        manager.cancel(ids[0])
+        await manager.interrupt(reason: "Source key forgotten") { $0.sourceProfile?.id == self.other.id }
+        try await waitUntil { manager.activeIDs == [next] && manager.items.last?.sentBytes == 1 }
+        let closed = await service.closes, removed = await service.removed
+        XCTAssertEqual(closed, 1)
+        XCTAssertEqual(removed, [], "The earlier Cancel cannot reconnect after its source was invalidated")
+        XCTAssertEqual(manager.items.map(\.state), [.cancelled, .interrupted, .interrupted, .transferring])
+        XCTAssertEqual(manager.items[1].message, "One affected")
+        XCTAssertEqual(manager.items[2].message, "Source key forgotten")
+        XCTAssertTrue(manager.items[2].keepsPartialBytes)
+        await service.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.last?.state, .completed)
+    }
+
+    func testInterruptSnapshotsEveryRunningAndQueuedUploadAndWaitsForAllWorkers() async throws {
+        let service = OverlappingUploadFixture(), directory = temporaryURL()
+        let manager = try TransferManager(directory: directory)
+        let ids = try await heldUploads(Array(repeating: 8, count: TransferManager.filesAtOnce + 1), manager: manager, service: service)
+        try await waitUntil { await service.waiting.count == TransferManager.filesAtOnce }
+        let drain = manager.interruptNow(reason: "Background time expired")
+        let saved = try XCTUnwrap(Self.readList(directory.appendingPathComponent(TransferManager.listName)))
+        XCTAssertEqual(saved.items.map(\.state), Array(repeating: .interrupted, count: ids.count))
+        XCTAssertTrue(saved.items.dropLast().allSatisfy { $0.keepsPartialBytes })
+        XCTAssertNil(saved.items.last?.partialVersion)
+        let later = try await manager.enqueueUpload(consuming: file("later"), named: "later", to: profile,
+                                                    directory: "/srv", service: service)
+        await drain.value
+        try await waitUntil { manager.activeIDs == [later] && manager.items.last?.sentBytes == 1 }
+        let calls = await service.calls, disconnects = await service.disconnects
+        XCTAssertEqual(calls.count, ids.count, "The old queued file never ran")
+        XCTAssertEqual(disconnects, 1)
+        XCTAssertEqual(manager.items.dropLast().map(\.state), saved.items.map(\.state))
+        await service.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.last?.state, .completed)
+    }
+
+    func testRemoveAllDoesNotStartWaitingTransfersWhilePeersStop() async throws {
+        let manager = try TransferManager(directory: temporaryURL())
+        let service = OverlappingUploadFixture()
+        let ids = try await heldUploads(Array(repeating: 2, count: TransferManager.filesAtOnce + 2), manager: manager, service: service)
+        try await waitUntil { await service.waiting.count == TransferManager.filesAtOnce }
+        manager.removeAll(service: service)
+        try await waitUntil { manager.activeID == nil }
+        let calls = await service.calls, removed = await service.removed
+        XCTAssertTrue(manager.items.isEmpty)
+        XCTAssertEqual(calls.count, TransferManager.filesAtOnce)
+        XCTAssertEqual(removed.sorted(), ids.dropLast(2).map { UploadRequest.partialName(for: $0) }.sorted())
+    }
+}

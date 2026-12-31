@@ -315,6 +315,62 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(metrics.foregroundLoans, 1, "The copy borrowed browsing's channel: the server allows one")
         XCTAssertTrue(try String(contentsOf: logURL, encoding: .utf8).contains("no more sessions"), "The fixture must actually refuse a second channel")
     }
+
+    /// The next group's descriptions must be able to borrow the only slot back. Exercise
+    /// server-side copying, same-channel streaming and separate source/destination sessions.
+    @MainActor func testManagedCopyGroupsReturnTheOnlyChannelForTheNextDescriptions() async throws {
+        let (port, _) = try await startLimitedSSHD(sessions: 1)
+        let fixture = try OpenSSHFixture(port: port), stores = try OpenSSHStores(fixture: fixture)
+        let key = try await stores.identity.generate(name: "Grouped copies")
+        try fixture.authorize(key.publicKey)
+        try await stores.trustFixtureHost()
+        let source = try await stores.profile(identity: key)
+        var target = source
+        target.id = UUID()
+        target.name = "Second connection"
+        var library = AppMetadata()
+        library.identities = [key]; library.connections = [source, target]
+        try await stores.metadata.save(library)
+
+        let root = try uploadFolder(in: fixture)
+        let count = TransferManager.filesAtOnce + 2
+        var expected = [String: Data]()
+        for index in 0..<count {
+            let name = "source-\(index).bin"
+            let bytes = Self.pattern(index == 0 ? 0 : index * 91)
+            try bytes.write(to: URL(fileURLWithPath: root + "/" + name))
+            expected[name] = bytes
+        }
+        for (same, copyData) in [(true, true), (true, false), (false, false)] {
+            let pool = MultiHostFileService { stores.service() }
+            addTeardownBlock { await pool.disconnect() }
+            let destination = same ? source : target
+            let reader = pool.host(source), writer = pool.host(destination)
+            await writer.setUsesServerCopyData(copyData)
+            let folder = try uploadFolder(in: fixture)
+            let manager = try TransferManager(directory: temporaryURL())
+            manager.setForeground(false)
+            for name in expected.keys.sorted() {
+                let bytes = try XCTUnwrap(expected[name])
+                let entry = RemoteEntry(name: name, path: root + "/" + name, kind: .file, size: UInt64(bytes.count))
+                try manager.enqueueCopy(of: entry, from: source, to: destination, directory: folder, service: pool)
+            }
+            manager.setForeground(true)
+            XCTAssertEqual(manager.activeIDs.count, TransferManager.filesAtOnce)
+            try await waitUntil { manager.activeID == nil }
+            XCTAssertEqual(manager.items.map(\.state), Array(repeating: .completed, count: count),
+                           manager.items.compactMap(\.message).joined(separator: ", "))
+            let read = await reader.metrics(), written = await writer.metrics()
+            XCTAssertEqual(read.connections, 1)
+            XCTAssertEqual(written.connections, 1)
+            XCTAssertGreaterThanOrEqual(read.foregroundLoans, 1)
+            XCTAssertEqual(written.serverSideCopies, copyData ? count - 1 : 0)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), expected.keys.sorted())
+            for (name, bytes) in expected {
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + name)), bytes)
+            }
+        }
+    }
     #endif
 
     /// A server without `posix-rename@openssh.com` replaces by moving the old file aside first, so that no
