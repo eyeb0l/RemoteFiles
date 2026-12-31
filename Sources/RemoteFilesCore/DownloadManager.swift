@@ -39,6 +39,17 @@ public struct ManagedDownload: Identifiable, Codable, Sendable {
     }
 }
 
+extension SavedQueueEncoder where Item == ManagedDownload {
+    func encodeDownloads(_ queue: SavedQueue<ManagedDownload>) throws -> Data {
+        // A manager never reuses a UUID or replaces its profile, paths, name or listed size.
+        // Compare every mutable field, including the exact spelling of a new message.
+        try encode(queue) { old, new in
+            old.state == new.state && old.receivedBytes == new.receivedBytes && old.partialVersion == new.partialVersion
+                && old.message.map(RemotePathKey.init) == new.message.map(RemotePathKey.init)
+        }
+    }
+}
+
 public enum DownloadManagerError: LocalizedError {
     case queueFull, storageFull, deviceStorageFull, unavailable
     public var errorDescription: String? {
@@ -853,6 +864,7 @@ public final class DownloadManager {
     private func publish() { updateStatus(); persist(); didChange?() }
     static let listName = "downloads.json", unsavedListName = "downloads-unsaved.json"
     private let files: SavedQueueFiles<ManagedDownload>
+    private let encoder = SavedQueueEncoder<ManagedDownload>()
     private var revision: UInt64 = 0
     /// Writes the saved list. Replaced in tests to stand for a locked device, which refuses it.
     var writeList: (Data, URL) throws -> Void = { bytes, url in
@@ -861,7 +873,7 @@ public final class DownloadManager {
     private func persist() {
         guard revision < UInt64.max else { persistenceError = DownloadManagerError.unavailable.localizedDescription; return }
         revision += 1
-        persistenceError = files.write(.init(revision: revision, items: items), using: writeList)
+        persistenceError = files.write(.init(revision: revision, items: items), encode: encoder.encodeDownloads, using: writeList)
     }
     private func removeDirectory(_ url: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else { return }

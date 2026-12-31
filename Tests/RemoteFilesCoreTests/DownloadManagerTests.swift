@@ -166,6 +166,49 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(manager.items.last?.state, .completed)
     }
 
+    func testSavedDownloadRowsKeepExactSpellingsAndEveryChangedField() async throws {
+        let encoder = SavedQueueEncoder<ManagedDownload>()
+        func item(_ name: String) -> ManagedDownload {
+            var route = profile
+            route.username = name
+            return .init(id: UUID(), profile: route, path: "/\(name)/\(name)", canonicalRoot: "/\(name)", filename: name,
+                         expectedBytes: 10, state: .queued, receivedBytes: 0, message: nil)
+        }
+        var revision: UInt64 = 0
+        func check(_ items: [ManagedDownload], line: UInt = #line) throws {
+            revision += 1
+            let queue = SavedQueue(revision: revision, items: items)
+            let bytes = try encoder.encodeDownloads(queue)
+            let decoded = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: bytes)
+            XCTAssertEqual(decoded.revision, revision, line: line)
+            XCTAssertEqual(decoded.items.map(\.id), items.map(\.id), line: line)
+            let canonical = JSONEncoder()
+            canonical.outputFormatting = [.sortedKeys]
+            XCTAssertEqual(try canonical.encode(decoded), try canonical.encode(queue), line: line)
+        }
+        let first = item("caf\u{e9}"), second = item("cafe\u{301}")
+        var changed = first
+        try check([first, second])
+        try check([second, first])
+        changed.state = .downloading
+        try check([second, changed])
+        changed.partialVersion = .init(size: 10, modifiedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        try check([second, changed])
+        changed.receivedBytes = 4
+        try check([second, changed])
+        changed.state = .interrupted
+        try check([second, changed])
+        changed.message = first.filename
+        try check([second, changed])
+        changed.message = second.filename
+        try check([second, changed])
+        changed.partialVersion = nil
+        try check([second, changed])
+        changed.message = nil
+        try check([changed])
+        try check([])
+    }
+
     func testPausePreservesBytesAcrossRelaunchAndResumeWaitsForForeground() async throws {
         let directory = temporaryURL()
         let content = Data("abcdef".utf8), service = ResumableDownloadFixture(content: content)
