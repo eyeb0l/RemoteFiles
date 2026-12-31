@@ -3605,6 +3605,61 @@ private final class ChangingNetwork: @unchecked Sendable {
 }
 
 final class BoundedPreviewReaderTests: XCTestCase {
+    func testOnlyRejectedReadsVetoRefillsWhileTheOtherReplyDrains() async throws {
+        enum First: CaseIterable, Sendable { case denied, changedProbe, oversized, writeFailed, eof, cancelled }
+        for first in First.allCases {
+            let started = ListingGate(), release = ListingGate()
+            let failure = LockedFlag(), joining = LockedFlag(), returned = LockedFlag()
+            let reader = Task {
+                defer { returned.set() }
+                return try await BoundedPreviewReader.stream(initialSize: 1, limit: 1, window: 2, failure: failure,
+                                                             readChunk: { offset, amount in
+                    // Both the byte and EOF probe are outstanding. Hold one reply
+                    // even after cancellation, as a real SFTP request can be.
+                    if offset == (first == .changedProbe ? 0 : 1) {
+                        return try await withTaskCancellationHandler {
+                            await started.open()
+                            await release.wait()
+                            throw RemoteFileError.notFound
+                        } onCancel: { joining.set() }
+                    }
+                    await started.wait()
+                    switch first {
+                    case .denied: throw RemoteFileError.permissionDenied
+                    case .changedProbe: throw RemoteResourceError.changed
+                    case .oversized: return ByteBuffer(repeating: 1, count: Int(amount) + 1)
+                    case .writeFailed: return ByteBuffer(repeating: 1, count: 1)
+                    case .eof: return ByteBuffer()
+                    case .cancelled: throw CancellationError()
+                    }
+                }) { _ in
+                    XCTAssertEqual(first, .writeFailed)
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+            }
+            addTeardownBlock { reader.cancel(); await release.open() }
+            // Cancellation of the sibling independently proves the group made
+            // its decision. Only now can we distinguish a late or spurious veto.
+            try await waitUntil("the reader to cancel its other request") { joining.isSet || returned.isSet }
+            XCTAssertTrue(joining.isSet)
+            XCTAssertFalse(returned.isSet)
+            let rejected = first != .eof && first != .cancelled
+            XCTAssertEqual(failure.isSet, rejected)
+            await release.open()
+            do {
+                let result = try await reader.value
+                XCTAssertEqual(first, .eof)
+                XCTAssertEqual(result.bytes, 0)
+                XCTAssertEqual(result.requests, 2)
+            } catch RemoteFileError.permissionDenied where first == .denied {}
+            catch RemoteResourceError.changed where first == .changedProbe {}
+            catch RemoteFileError.tooLarge(1) where first == .oversized {}
+            catch let error as CocoaError where first == .writeFailed { XCTAssertEqual(error.code, .fileWriteOutOfSpace) }
+            catch is CancellationError where first == .cancelled {}
+            XCTAssertEqual(failure.isSet, rejected)
+        }
+    }
+
     func testGrowthBeyondInitialStatIsRejectedWhileReceiving() async throws {
         // The two reads start together, in either order, so the file answers each by its offset.
         let file = PipelinedPreviewFile(Array("123456789".utf8))

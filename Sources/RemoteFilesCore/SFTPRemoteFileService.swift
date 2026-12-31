@@ -796,6 +796,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 var window = WindowSample()
                 window.settled = try await BoundedPreviewReader.stream(initialSize: attributes.size, limit: limit, startOffset: start,
                                                                        window: windowStart, windowLimit: windowLimit, windowFloor: windowFloor,
+                                                                       failure: batch?.downloadCheckFailed,
                                                                        observe: { window.add(window: $0, inFlight: $1) }, readChunk: { offset, amount in
                     batch?.requested(Int(amount))
                     defer { batch?.answered(Int(amount)) }
@@ -3333,7 +3334,7 @@ enum BoundedPreviewReader {
     /// range went out with a whole window in flight, if the connection had been judged by then. The final window
     /// says nothing: the end of a file always shrinks it, because fewer reads are left to ask for.
     static func stream(initialSize: UInt64?, limit: Int, startOffset: Int = 0, chunkSize: Int = 64 * 1024, window: Int = 8, windowLimit: Int? = nil,
-                       windowFloor: Int? = nil,
+                       windowFloor: Int? = nil, failure: LockedFlag? = nil,
                        observe: (_ window: Int, _ inFlight: Int) -> Void = { _, _ in },
                        readChunk: @escaping @Sendable (UInt64, UInt32) async throws -> ByteBuffer,
                        consume: (ByteBuffer) async throws -> Void) async throws -> (bytes: Int, requests: Int, settledWindow: Int?) {
@@ -3367,6 +3368,12 @@ enum BoundedPreviewReader {
                 sentAt[id] = clock.now
                 group.addTask { (id, try await readChunk(UInt64(request.offset), UInt32(request.amount))) }
             }
+            // Signal a rejection here, before the group joins the other reads.
+            // A child can still fail harmlessly after the reader has accepted EOF.
+            func rejected(_ error: Error) -> Error {
+                if !Task.isCancelled, !(error is CancellationError) { failure?.set() }
+                return error
+            }
             while true {
                 try Task.checkCancellation()
                 // Gaps hold back in-order delivery, so they take free slots before new ranges.
@@ -3378,14 +3385,17 @@ enum BoundedPreviewReader {
                     nextOffset += amount
                     if pacing.isJudged, inFlight >= pacing.window { settledWindow = pacing.window }
                 }
+                let reply: (Int, ByteBuffer)?
+                do { reply = try await group.next() }
+                catch { throw rejected(error) }
                 // Every byte through the probe was requested and accepted: only growth gets here.
-                guard let (id, buffer) = try await group.next() else { throw RemoteFileError.tooLarge(limit) }
+                guard let (id, buffer) = reply else { throw RemoteFileError.tooLarge(limit) }
                 observe(pacing.window, inFlight)
                 inFlight -= 1
                 let request = issued[id]!
                 // Refused on arrival, not when its turn comes: replies wait here for the ones before them, and a
                 // server answering each read with far more than was asked could otherwise fill memory meanwhile.
-                guard buffer.readableBytes <= request.amount else { throw RemoteFileError.tooLarge(limit) }
+                guard buffer.readableBytes <= request.amount else { throw rejected(RemoteFileError.tooLarge(limit)) }
                 received[id] = buffer
                 if let started = sentAt.removeValue(forKey: id) {
                     let now = clock.now
@@ -3416,8 +3426,9 @@ enum BoundedPreviewReader {
                         group.cancelAll()
                         return (consumed, sent, settledWindow)
                     }
-                    guard buffer.readableBytes <= limit - consumed else { throw RemoteFileError.tooLarge(limit) }
-                    try await consume(buffer)
+                    guard buffer.readableBytes <= limit - consumed else { throw rejected(RemoteFileError.tooLarge(limit)) }
+                    do { try await consume(buffer) }
+                    catch { throw rejected(error) }
                     consumed += buffer.readableBytes
                 }
             }
