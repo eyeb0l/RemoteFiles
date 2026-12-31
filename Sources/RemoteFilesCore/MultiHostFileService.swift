@@ -78,6 +78,10 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     func listDirectoryForWalk(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         try await host(profile).listDirectoryForWalk(profile: profile, path: path)
     }
+    func enumerateForTransfer(profile: ConnectionProfile, path: String, canonicalRoot: String,
+                              receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        try await host(profile).enumerateForTransfer(profile: profile, path: path, canonicalRoot: canonicalRoot, receive: receive)
+    }
     func resolvingLinks(in entries: [RemoteEntry], profile: ConnectionProfile) async throws -> [RemoteEntry] {
         try await host(profile).resolvingLinks(in: entries, profile: profile)
     }

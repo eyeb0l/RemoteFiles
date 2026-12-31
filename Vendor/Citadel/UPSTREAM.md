@@ -319,6 +319,11 @@ as long as the server liked. `sendRemoveDirectory` requires an `ok` status like 
 `rmdir` discarded the reply, so a directory the server refused to remove counted as removed.
 `SFTPFileManagementIntegrationTests` exercises these against real OpenSSH.
 
+Checked folder transfers use `sendLinkAttributes` on the listing channel in bounded groups when
+`READDIR` omits the entry type or gives unrecognised type bits. This identifies links without
+following them. The transfer keeps the listed size and modification time and fails the pass if
+the type remains unknown. Each accepted page of a large `NAME` reply renews the idle deadline.
+
 `SFTPUploadIntegrationTests` exercises all of these against real OpenSSH, including replacement with
 `posix-rename` and, through a test switch, without it.
 

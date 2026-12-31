@@ -468,6 +468,44 @@ final class SFTPIntegrationTests: XCTestCase {
     }
     #endif
 
+    func testCancellingOneTransferWalkLetsItsPeerFinishOnTheSharedChannel() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Concurrent transfer walks")
+        let (folder, files) = try smallFiles(820, size: 8, in: fixture)
+        let root = try await service.listDirectory(profile: profile, path: folder).path
+        let before = await service.metrics()
+        let gate = ListingGate(), pages = LockedList<[RemoteEntry]>()
+        // Both handles initially have eight READDIRs. The survivor must refill after cancellation,
+        // so replies that were already buffered are insufficient for this test to pass.
+        let survivor = Task {
+            try await service.enumerateForTransfer(profile: profile, path: root, canonicalRoot: root) { entries in
+                pages.add(entries)
+                await gate.wait()
+            }
+        }
+        addTeardownBlock { survivor.cancel(); await gate.open() }
+        try await waitUntil("the first directory page") { !pages.values.isEmpty }
+        let started = LockedTestFlag()
+        let cancelled = Task {
+            try await service.enumerateForTransfer(profile: profile, path: root, canonicalRoot: root) { _ in
+                _ = started.setOnce()
+                try await Task.sleep(for: .seconds(30))
+            }
+        }
+        addTeardownBlock { cancelled.cancel() }
+        try await waitUntil("two simultaneous walkers") { started.isSet }
+        cancelled.cancel()
+        do { try await cancelled.value; XCTFail("A cancelled walk must not succeed") } catch is CancellationError {}
+        await gate.open()
+        try await survivor.value
+        let entries = pages.values.flatMap { $0 }
+        XCTAssertEqual(entries.count, files.count)
+        XCTAssertEqual(Set(entries.map(\.name)), Set(files.indices.map { "\($0).bin" }))
+        let after = await service.metrics()
+        XCTAssertEqual(after.connections, before.connections)
+        XCTAssertEqual(after.sftpChannels, before.sftpChannels + 1)
+        XCTAssertEqual(after.directoryOperations, before.directoryOperations + 1)
+    }
+
     func testOfflineFolderSnapshotStaysConfinedAndReadableAfterDisconnect() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Offline folder")
         let tree = fixture.files + "/offline-tree-" + UUID().uuidString

@@ -361,6 +361,52 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         try await listDirectory(profile: profile, path: path, partial: nil, resolvesLinks: false, role: .walk)
     }
 
+    /// A transfer journals each page before accepting the next. Only success, including the directory
+    /// handle's CLOSE, seals a pass. The walk channel never silently repeats a partially delivered pass.
+    /// The consumer must cooperate with cancellation. It owns the skip policy and cross-page deduplication.
+    func enumerateForTransfer(profile: ConnectionProfile, path: String, canonicalRoot: String,
+                              receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        try Task.checkCancellation()
+        guard OfflineFolderPin.validPath(canonicalRoot), OfflineFolderPin.validPath(path) else { throw RemoteFileError.invalidPath }
+        guard RemoteResourcePath.contains(path, in: canonicalRoot) else { throw RemoteDocumentLinkError.outsideConnection }
+        let session = try await session(for: profile)
+        let pages = TransferDirectoryPages(path: path, receive: receive)
+        do {
+            try await performRead(session: session, role: .walk) { sftp, _, progress in
+                // As in snapshot, pipeline REALPATH with OPENDIR. Check both paths before the first
+                // delivery and even for an empty folder. Drain both replies if either check fails.
+                let paths = path.utf8.elementsEqual(canonicalRoot.utf8) ? [path] : [canonicalRoot, path]
+                let requests = paths.map { sftp.sendRealPath(atPath: $0) }
+                let checked = EventLoopFuture.whenAllComplete(requests, on: requests[0].eventLoop).flatMapThrowing { results -> Void in
+                    for (expected, result) in zip(paths, results) {
+                        guard try result.get().utf8.elementsEqual(expected.utf8) else { throw RemoteDocumentLinkError.outsideConnection }
+                    }
+                }
+                let listed: Result<Void, Error>
+                do {
+                    _ = try await sftp.listDirectory(atPath: path, resolvingPath: false, concurrentReads: Self.walkReadWindow,
+                                                     maximumEntries: Self.directoryEntryLimit,
+                                                     maximumMetadataBytes: Self.walkMetadataLimit, onBatch: { components in
+                        progress.record()
+                        try await checked.get()
+                        try await pages.accept(components, on: sftp, progress: progress)
+                    })
+                    listed = .success(())
+                } catch { listed = .failure(error) }
+                try await checked.get()
+                try listed.get()
+            }
+            try Task.checkCancellation()
+            measurements.directoryOperations += 1
+        } catch {
+            // A cancelled walk can still be draining on the shared channel. Its consumer must be
+            // finished before the transfer worker is free to close the journal or start a new pass.
+            await pages.stop()
+            if let rejection = error as? TransferDirectoryPages.Rejection { throw rejection.cause }
+            throw error
+        }
+    }
+
     func resolvingLinks(in entries: [RemoteEntry], profile: ConnectionProfile) async throws -> [RemoteEntry] {
         guard entries.contains(where: { $0.kind == .symlink }) else { return entries }
         let session = try await session(for: profile)
@@ -1795,15 +1841,21 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         return path.isEmpty ? "." : path
     }
 
-    nonisolated static func entry(name: String, path: String, attributes: SFTPFileAttributes) -> RemoteEntry {
-        let kind: RemoteEntry.Kind
+    /// Absent or unrecognised type bits are distinct from a known special file. Browsing can show
+    /// either as "other", but a transfer must not silently skip a directory whose mode is missing.
+    fileprivate nonisolated static func entryKind(_ attributes: SFTPFileAttributes) -> RemoteEntry.Kind? {
         switch (attributes.permissions ?? 0) & 0o170000 {
-        case 0o040000: kind = .directory
-        case 0o100000: kind = .file
-        case 0o120000: kind = .symlink
-        default: kind = .other
+        case 0o040000: return .directory
+        case 0o100000: return .file
+        case 0o120000: return .symlink
+        // FIFO, character and block devices, socket, BSD whiteout.
+        case 0o010000, 0o020000, 0o060000, 0o140000, 0o160000: return .other
+        default: return nil
         }
-        return RemoteEntry(name: name, path: path, kind: kind, size: attributes.size,
+    }
+
+    nonisolated static func entry(name: String, path: String, attributes: SFTPFileAttributes) -> RemoteEntry {
+        return RemoteEntry(name: name, path: path, kind: entryKind(attributes) ?? .other, size: attributes.size,
                            modifiedAt: attributes.accessModificationTime?.modificationTime)
     }
 
@@ -2728,6 +2780,87 @@ final class DeferredCloses: @unchecked Sendable {
         for future in futures where (try? await future.get()) == nil { succeeded = false }
         watchdog.cancel()
         return succeeded && !fired.isSet
+    }
+}
+
+/// A walk's cumulative path budget still applies when we retain only one page at a time.
+/// Citadel awaits each call in sequence. Only cancellation or a deadline can race delivery.
+private actor TransferDirectoryPages {
+    /// Keep a consumer's error out of the transport's error mapping and socket retirement logic.
+    struct Rejection: Error { let cause: Error }
+    private let prefix: String
+    private var receive: (@Sendable ([RemoteEntry]) async throws -> Void)?
+    private var retained = 0
+    private var delivering = false
+    private var stopWaiter: CheckedContinuation<Void, Never>?
+
+    init(path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) {
+        self.prefix = RemotePath.childPrefix(of: path)
+        self.receive = receive
+    }
+
+    func accept(_ components: [SFTPPathComponent], on sftp: SFTPClient, progress: DeadlineExtension) async throws {
+        try Task.checkCancellation()
+        var page = [RemoteEntry]()
+        var missingTypes = [Int]()
+        for component in components {
+            let name = component.filename
+            if RemotePath.isDotName(name) { continue }
+            guard RemotePath.isSingleName(name), !name.utf8.contains(0) else { throw RemoteFileError.invalidPath }
+            let bytes = name.utf8.count
+            guard bytes <= SFTPRemoteFileService.directoryNameLimit else { throw RemoteFileError.listingTooLarge }
+            retained += prefix.utf8.count + 2 * bytes
+            guard retained <= SFTPRemoteFileService.walkMetadataLimit else { throw RemoteFileError.listingTooLarge }
+            let kind = SFTPRemoteFileService.entryKind(component.attributes)
+            if kind == nil { missingTypes.append(page.count) }
+            page.append(RemoteEntry(name: name, path: prefix + name, kind: kind ?? .other, size: component.attributes.size,
+                                    modifiedAt: component.attributes.accessModificationTime?.modificationTime))
+            // OpenSSH usually sends up to 100 names. Bound the journal batch on other servers too.
+            if page.count == 128 {
+                try await deliver(&page, missingTypes: missingTypes, on: sftp, progress: progress)
+                page.removeAll(keepingCapacity: true)
+                missingTypes.removeAll(keepingCapacity: true)
+            }
+        }
+        if !page.isEmpty { try await deliver(&page, missingTypes: missingTypes, on: sftp, progress: progress) }
+    }
+
+    private func deliver(_ page: inout [RemoteEntry], missingTypes: [Int], on sftp: SFTPClient, progress: DeadlineExtension) async throws {
+        // LSTAT does not follow a final link. Use the channel already holding this listing and
+        // drain every issued request, even if one fails or the caller leaves during the lookup.
+        let window = SFTPRemoteFileService.walkReadWindow
+        for start in stride(from: 0, to: missingTypes.count, by: window) {
+            try Task.checkCancellation()
+            let indices = missingTypes[start...].prefix(window)
+            let requests = indices.map { sftp.sendLinkAttributes(at: page[$0].path) }
+            let replies = try await EventLoopFuture.whenAllComplete(requests, on: requests[0].eventLoop).get()
+            try Task.checkCancellation()
+            for (index, result) in zip(indices, replies) {
+                guard let kind = SFTPRemoteFileService.entryKind(try result.get()) else {
+                    throw RemoteFileError.operationFailed("The server didn’t identify the type of an item in this folder.")
+                }
+                // Only supply the kind. Keep the original listing version for replay and leave
+                // an unknown length to the worker's checked size lookup before a download.
+                let listed = page[index]
+                page[index] = RemoteEntry(name: listed.name, path: listed.path, kind: kind,
+                                          size: listed.size, modifiedAt: listed.modifiedAt)
+            }
+            progress.record()
+        }
+        try Task.checkCancellation()
+        guard let receive else { throw CancellationError() }
+        // Only an active consumer can still touch the journal. Cancellation need not wait here
+        // for a pending LSTAT, which drains under the shared channel's existing deadline.
+        delivering = true
+        defer { delivering = false; stopWaiter?.resume(); stopWaiter = nil }
+        do { try await receive(page) } catch { throw Rejection(cause: error) }
+        try Task.checkCancellation()
+        progress.record()
+    }
+
+    func stop() async {
+        receive = nil
+        if delivering { await withCheckedContinuation { stopWaiter = $0 } }
     }
 }
 
