@@ -6,6 +6,67 @@ Each time is a median with the minimum and maximum in parentheses. **n is the nu
 
 Elapsed time starts before the selected operation's preparation. It ends when the worker and its required saves have drained. The verifier separately checks saved state and compares the entire destination manifest, including names, directories and file SHA-256s. Verified time includes those checks. In a cold run the timed operation opens its own connection. In a warm run setup already established that connection. The two have separate results throughout.
 
+## Saved queues after the recovery and pacing changes
+
+[All 80 verified samples](ordinary-17.csv) cover 6,720 files, 70,064 numbered requests and four alternating pairs per workload (AB, BA, AB, BA). Each sample had a new process, new destination and an uncapped relay with no jitter, browsing or artificial loss. The same isolated server accepted both logins in the two-profile case.
+
+The instrumented client at `2fee0263` combines the branches for upload and copy ([#335](https://github.com/eyeb0l/RemoteFiles/pull/335)), paced downloads ([#337](https://github.com/eyeb0l/RemoteFiles/pull/337)), saved queues, traversal and folder staging. Its sources and tests match the combined production build at `ef30bf35`. The instrumented build also includes the reporting package and Citadel counters. Each comparison uses the same driver (digest `a09b78ed3b7d4a1d`). The references were `178ed101` for uploads and copies and `75d6826f` for selected downloads with protected checkpoints. These measurements describe the whole combination. They predate the explicit strong capture in upload cleanup and the interrupted-download guard that makes an uncertain retry run alone.
+
+The upload clock includes enumerating and staging local files, admission, queue writes, service setup, all remote changes, confirmation and client drain. Copy starts before fetching the source listing. The selected download starts with entries already chosen and does not enumerate a folder. Verification adds a fresh read of saved state and independent destination and SHA-256 checks. It does not include manufacturing the reference data. CPU and footprint refer to the client process. The 16 ms timer in the CSV measures main-thread scheduling delays. It cannot detect dropped frames.
+
+| Workload | Baseline s | Candidate s | Saved s | Speed-up | Faster pairs | First completion s | Including verification s | CPU s | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Selected download · 100 × 8 KiB, 150 ms cold | 6.758 (6.729–6.811) | 4.469 (4.427–4.495) | +2.289 | 1.51× | 4/4 | 1.982 → 1.975 | 6.792 → 4.495 | 1.00 → 0.69 | 11.3 → 13.0 |
+| Selected download · 100 × 8 KiB, 150 ms warm | 6.135 (6.099–6.165) | 3.859 (3.810–3.891) | +2.276 | 1.59× | 4/4 | 1.330 → 1.352 | 6.179 → 3.890 | 1.06 → 0.70 | 11.5 → 12.7 |
+| Selected download · 100 × 1 KiB, 0 ms cold | 0.276 (0.263–0.276) | 0.286 (0.269–0.373) | -0.011 | 0.96× | 1/4 | 0.088 → 0.093 | 0.299 → 0.310 | 0.30 → 0.30 | 10.1 → 10.3 |
+| Selected download · 100 × empty, 100 ms warm | 4.196 (4.121–4.222) | 3.221 (3.163–3.238) | +0.975 | 1.30× | 4/4 | 0.921 → 0.935 | 4.228 → 3.255 | 0.80 → 0.57 | 10.2 → 10.8 |
+| Selected download · 100 × 64 KiB, 10 ms warm | 2.523 (2.468–2.814) | 2.496 (2.461–2.635) | +0.026 | 1.01× | 3/4 | 0.185 → 0.184 | 2.552 → 2.523 | 0.96 → 0.95 | 10.3 → 10.6 |
+| Upload · 100 × 1 KiB, 40 ms cold | 27.843 (27.758–27.961) | 2.525 (2.505–2.554) | +25.318 | 11.03× | 4/4 | 0.700 → 0.712 | 27.883 → 2.559 | 2.86 → 0.51 | 9.7 → 10.8 |
+| Upload · 100 × 1 KiB, 0 ms cold | 0.511 (0.497–0.519) | 0.314 (0.306–0.391) | +0.197 | 1.63× | 4/4 | 0.141 → 0.149 | 0.527 → 0.331 | 0.31 → 0.31 | 9.6 → 10.6 |
+| Upload · 100 × empty, 10 ms warm | 7.053 (6.820–7.194) | 0.711 (0.695–0.714) | +6.343 | 9.92× | 4/4 | 0.211 → 0.211 | 7.071 → 0.728 | 1.01 → 0.30 | 9.7 → 10.4 |
+| Same profile · 20 × 8 KiB, 40 ms warm | 10.970 (10.934–11.016) | 1.387 (1.375–1.417) | +9.583 | 7.91× | 4/4 | 0.770 → 0.783 | 10.984 → 1.395 | 0.93 → 0.16 | 8.2 → 9.0 |
+| Two profiles · 20 × 8 KiB, 40 ms warm | 10.249 (10.118–10.278) | 1.624 (1.566–1.636) | +8.625 | 6.31× | 4/4 | 0.860 → 0.981 | 10.262 → 1.632 | 0.97 → 0.22 | 8.6 → 11.1 |
+
+### Requests, persistence and responsiveness
+
+The upload rows use 1 KiB and 40 ms. The download rows use 8 KiB and 150 ms. Each column gives the median of four values computed separately for each run. TCP counts encrypted stream bytes in both directions, including setup. The worst delay is the largest amount by which the main actor missed a scheduled tick in a run. The energy counter estimates process energy on this Mac. It excludes the server and display.
+
+| Cold, 100 files | Files/s | Mean outstanding | TCP / payload | Queue saves | Time saving queue (ms) | Main CPU / wall | Worst delay (ms) | Process J |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Upload, original | 3.6 | 1.9 | 3.59× | 314.0 | 422.7 | 3.8% | 78.2 | 1.197 |
+| Upload, combined | 39.6 | 19.0 | 3.37× | 302.0 | 188.0 | 10.4% | 82.2 | 0.796 |
+| Download, protected | 14.8 | 20.5 | 1.24× | 136.0 | 104.9 | 7.8% | 63.9 | 0.982 |
+| Download, combined | 22.4 | 31.0 | 1.24× | 117.5 | 86.4 | 6.6% | 64.5 | 0.534 |
+
+The upload queue spent 1.056 → 0.262 CPU seconds on the main thread. Its share of wall time rose because the batch got much shorter. Faster completion did little for the longest scheduling delay. These ticks cannot establish how many display frames were lost.
+
+### What changed on the wire
+
+- For the 40 ms upload, two no-follow metadata lookups replaced the previous lookups of both names and a separate link probe. There were 1,100 requests instead of 1,200, with 64 in flight at peak instead of five. Each transfer still opened, wrote, set metadata, closed, published by hard link and retired its temporary name. All 200 missing-name responses per candidate run were expected. Most of the 25.32 seconds saved came after the first file.
+- Cross-profile copy still used 519 requests per run. It rechecked the destination before creation after staging a small source. The first file took 121 ms longer at the median, despite the large reduction in total time. Same-profile copy used the server's copy extension.
+- The 150 ms download needed 900 requests on both arms. The median peak rose from 48 to 144. The first completion barely moved. The later paced result was slower than the [earlier candidate](#combined-queues-with-four-pairs-per-workload) in a separate campaign with a different driver. The matched follow-up below checks both effects. Keep the safety checks in place when investigating these costs.
+- All timed and warm-up relay intervals were error-free. Five errors occurred on the original arm after the final stream snapshot in three runs (one upload and two cross-profile copies). The completed manifests and queue state were checked in every case. All numbered requests drained. The measurement retains every shutdown count.
+
+### Rechecking the selected download regression
+
+The [72-run recheck](ordinary-18-recheck.csv) used one driver, alternating AB/BA order, the same pinned dependencies, no competing browser or bandwidth cap, and fresh destinations. Every row transferred 100 files and passed the manifest and queue checks. The relay reported no errors during setup, measurement or shutdown. All 64,000 numbered requests drained. Values are medians and full ranges in milliseconds. A win means the second arm took less wall time than the first in that pair. The paired difference is the median of second minus first, so positive numbers mean time lost.
+
+| Workload | First arm | Second arm | Pairs | First time | Second time | Paired difference | Wins | First completed file | Peak requests |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 8 KiB, 150 ms cold | old | current | 4 | 3,689.3 (3,654.3–3,704.3) | 4,452.1 (4,446.3–4,530.9) | 771.0 (747.6–854.7) | 0/4 | 1,999.7 → 1,969.0 | 144.0 → 144.0 |
+| 8 KiB, 150 ms warm | old | current | 4 | 2,991.3 (2,969.8–3,081.6) | 3,863.1 (3,825.6–3,881.4) | 854.1 (799.8–891.0) | 0/4 | 1,339.9 → 1,355.8 | 144.0 → 144.0 |
+| Empty, 100 ms warm | old | current | 4 | 2,667.9 (2,596.4–2,690.6) | 3,236.9 (3,228.2–3,255.9) | 569.5 (560.5–635.6) | 0/4 | 913.0 → 943.6 | 96.0 → 96.0 |
+| 1 KiB, 0 ms cold | protected | current | 12 | 265.5 (248.4–470.3) | 277.0 (261.2–370.4) | 6.1 (-145.0–110.7) | 5/12 | 84.0 → 86.3 | 40.0 → 43.0 |
+| 8 KiB, 0 ms cold | protected | current | 12 | 323.3 (248.4–828.0) | 299.6 (282.2–670.7) | -4.0 (-415.1–297.3) | 6/12 | 95.9 → 92.1 | 44.5 → 42.0 |
+
+The high-latency comparison uses two paced versions, old (`ef136774`) and current (`2fee0263`). The first file finished at a similar time and the same number of requests could be in flight. The new version was slower in all twelve pairs. The earlier version could grant new work while a slow group was still outstanding. Restoring that behaviour would discard a safeguard. The loopback comparison uses the protected 16-file queue (`75d6826f`) as its first arm. Neither size shows a consistent win on loopback. Both comparisons predate the additional guard for interrupted retries.
+
+### Why the selected download waited again
+
+We traced the transition from the initial 16 places to a 48-file limit in [six more samples and four checks with tracing off](selection-admission.csv). These use one instrumented build (`76e7b898`) and 100 × 8 KiB at 150 ms. The trace and disabled checks ran in separate blocks. The observed median time with the trace was 4.496 s cold and 3.830 s warm (three samples each), compared with 4.474 and 3.817 s with the trace off (two each). The trace identifies a sequence of events. These blocks cannot establish the cost of tracing.
+
+All six runs admitted file 17 separately. The next group, files 18–64, started a median 23.7 ms later (19.2–28.7). Its READ replies arrived within 5.5 ms (1.6–9.5). The 16 replies used for the next rate decision spanned 37.3 ms (30.6–44.9) against a 12.5 ms allowance for 120 KiB after the first reply. In each case the scheduler reached 80 admissions, then refused to widen again. The later files had to wait for another group to finish. The split in admission is a candidate explanation for the spread. The trace alone does not separate client scheduling from service or network delays.
+
 ## Combined queues with four pairs per workload
 
 [All 80 verified samples](ordinary.csv). Four interleaved pairs per workload, in AB, BA, AB, BA order. The driver ran on the Mac mini. Each run used a fresh process, a flat directory and an uncapped stream relay with no jitter, competing browser or simulated loss. The two profiles in the last row connect to the same isolated OpenSSH server. The transfer still reads from one profile and writes to the other.

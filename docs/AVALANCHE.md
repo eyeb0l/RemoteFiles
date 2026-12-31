@@ -82,10 +82,10 @@ These are measurements of separate changes. Multiplying the factors would double
 |---|---|---:|---:|---:|---|
 | 1 · [#324](https://github.com/eyeb0l/RemoteFiles/pull/324) | Save a selection of 100 downloads | 88.9 → 8.1 ms | 80.8 ms | 10.96× | High for admission, low risk. Simulator display gaps inconclusive. |
 | 2 · [#326](https://github.com/eyeb0l/RemoteFiles/pull/326) | 100 × 64 KiB downloads, warm 10 ms | 2.507 → 2.473 s | 0.034 s | 1.01× | Six pairs. Valuable for fewer saves and disk writes. Keep lifecycle and relaunch tests. |
-| 3 · Parallel uploads | 100 × 1 KiB uploads, cold 40 ms | 27.773 → 2.536 s | 25.237 s | 10.95× | Four pairs. Test cancellation, late replies, limited servers and conflicts after each revision. |
-| 3 · Same-profile copies | 20 × 8 KiB, warm 40 ms | 10.919 → 1.383 s | 9.536 s | 7.89× | Four pairs. Same server. Keep the single-channel fallback tests. |
-| 3 · Two-profile copies | 20 × 8 KiB, warm 40 ms | 10.216 → 1.481 s | 8.735 s | 6.90× | Four pairs on one physical test server. |
-| 4 · Paced reads | 100 × 8 KiB selected downloads, cold 150 ms | 6.770 → 3.655 s | 3.115 s | 1.85× | Four pairs. Warm 6.119 → 3.044 s. No clear loopback gain. Test late replies and growth retries. |
+| 3 · [#335](https://github.com/eyeb0l/RemoteFiles/pull/335) parallel uploads | 100 × 1 KiB uploads, cold 40 ms | 27.843 → 2.525 s | 25.318 s | 11.03× | Four pairs. CPU 2.86 → 0.51 s, peak 9.7 → 10.8 MiB. Verify independent cancellation and safe retry with shared channels. |
+| 3 · Same-profile copies | 20 × 8 KiB, warm 40 ms | 10.970 → 1.387 s | 9.583 s | 7.91× | Four pairs. Server copy extension. Keep the single-channel and streaming fallback tests. |
+| 3 · Two-profile copies | 20 × 8 KiB, warm 40 ms | 10.249 → 1.624 s | 8.625 s | 6.31× | Four pairs on one server. First completion 121 ms later. Check both connections and changed sources. |
+| 4 · [#337](https://github.com/eyeb0l/RemoteFiles/pull/337) paced reads | 100 × 8 KiB selected downloads, cold 150 ms | 6.758 → 4.469 s | 2.289 s | 1.51× | Four pairs. Warm 6.135 → 3.859 s. CPU 1.00 → 0.69 s and peak 11.3 → 13.0 MiB cold. Check slow replies, refusals and LAN latency. |
 | 5 · Folder journal locality | 50,000 × 1 KiB folder download, cold loopback | 37.382 → 32.123 s | 5.259 s | 1.16× | Two pairs, low timing confidence. Keep rebuild, low-space and interrupted-commit tests. |
 | 6 · Early folder channel | 100 × 8 KiB folder download, cold 150 ms, fixed 100 | 3.001 → 2.587 s | 0.415 s | 1.16× | Three pairs. Check recovery when the server permits only one channel. |
 | 7 · [Missing file sizes](AVALANCHE_AIR_LISTED_SIZES.md) | 1,000 × 1 KiB folder downloads, cold 150 ms, size withheld | 162.452 → 13.654 s | 148.798 s | 11.90× | Three pairs on M3 Air. Applies only to missing metadata. Peak outstanding requests rose from 300 to 390. |
@@ -94,11 +94,15 @@ These are measurements of separate changes. Multiplying the factors would double
 | Rejected · [Staged uploads](benchmarks/avalanche/staged-uploads.md) | 10,000 × 1 KiB folder upload, cold 150 ms | 195.784 → 387.213 s | -191.429 s | 0.51× | Three pairs. Both arms backed off. High timing variability. |
 | Research only · Fixed window | 10,000 × 1 KiB folder download, cold 150 ms, 100 → 512 | 80.022 → 18.198 s | 61.824 s | 4.40× | Three pairs. Requires real device and descriptor-limit evidence before adoption. Peak memory climbed from 20 to 38 MiB. |
 
+The upload, copy and paced read rows use the [newer combined client](benchmarks/avalanche/README.md#saved-queues-after-the-recovery-and-pacing-changes). Uploads and copies finished sooner in all four pairs for every workload tested. Loopback selected downloads of 100 × 1 KiB were slower in three pairs (0.276 → 0.286 s at the median). In the [12-pair loopback recheck](benchmarks/avalanche/README.md#rechecking-the-selected-download-regression) the 1 KiB candidate won five pairs, the 8 KiB candidate six. The same driver confirmed a 0.763 s loss against the earlier paced candidate for cold 150 ms downloads. These are saved-queue results on the Mac. Folder transfers have a separate journal and admission policy.
+
 The missing-size row uses the difference and ratio of medians. The median of the paired savings was 148.873 s and the median paired speed-up was 11.91×. With ordinary OpenSSH listings the change saved only 0.040 s per pair at the median, and one of the three pairs was slower.
 
 Each row uses the stated implementation revision in the linked data. These measurements precede subsequent correctness work. The report distinguishes original controls, isolated research branches, release candidates and the first standalone folder workload. The folder-specific modes require the folder engine and its corresponding harness extension.
 
 **Review order.** [#325](https://github.com/eyeb0l/RemoteFiles/pull/325) documents the experiments. [#328](https://github.com/eyeb0l/RemoteFiles/pull/328) adds an opt-in foreground measurement and device readiness checks. Neither changes production scheduling. Keep the activity-row and footer experiments separate. Their [simulator measurements](AVALANCHE_AIR_FOOTER_V2.md) show a shorter drain with more estimated missed refreshes. [#329](https://github.com/eyeb0l/RemoteFiles/pull/329) adds the bounded folder journal and [#330](https://github.com/eyeb0l/RemoteFiles/pull/330) adds its integrity-checked capture. These are prerequisites for recovery. Neither enables folder transfer by itself. The locality experiment above measures an additional change.
+
+Use [#333](https://github.com/eyeb0l/RemoteFiles/pull/333) on top of [#325](https://github.com/eyeb0l/RemoteFiles/pull/325) to reproduce packet loss in a disposable Linux guest with ordinary OpenSSH. Follow #326 with [#337](https://github.com/eyeb0l/RemoteFiles/pull/337) for selected downloads. Follow #332 with [#335](https://github.com/eyeb0l/RemoteFiles/pull/335) for uploads and copies. These two paths can be reviewed independently. The full folder stack depends on both and on #330.
 
 ### First pass
 
