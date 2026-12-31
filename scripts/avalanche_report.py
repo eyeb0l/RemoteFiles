@@ -125,7 +125,7 @@ def frame_totals(packets):
 
 
 def check_guest(row, case):
-    link, packets = row["link"], row["guestPackets"]
+    link, packets, net = row["link"], row["guestPackets"], row["network"]
     require(case.mode in ("download", "upload")
             and set(link) == GUEST_LINK.keys() | {"mbit", "seed", "lossPercent", "lossObserved"}
             and all(link[k] == v for k, v in GUEST_LINK.items()) and link["guestInodeEvidence"] is False,
@@ -137,23 +137,37 @@ def check_guest(row, case):
     require(0 < row["guestVerifyMS"] <= row["verifyMS"], "missing or inconsistent guest verification")
     numbers(link, "lossPercent relayRTTMS")
     numbers(packets, "loss_percent observedLossPercent rtt_ms")
-    require(set(packets) == {"seed", "rtt_ms", "loss_percent", "observedLossPercent", "to_guest", "from_guest"}
+    fields = {"seed", "rtt_ms", "loss_percent", "observedLossPercent", "to_guest", "from_guest"}
+    require(("initial_connections" in packets) == ("lifetimeConnections" in net),
+            "incomplete guest and relay connection counts")
+    if "initial_connections" in packets:
+        fields.add("initial_connections")
+        numbers(packets, "initial_connections", counts=True)
+        numbers(net, "lifetimeConnections connections", counts=True)
+        # The relay's READY–SETTLED delta can be zero on a warm client.
+        require(0 < packets["initial_connections"] == net["lifetimeConnections"]
+                and net["connections"] <= net["lifetimeConnections"],
+                "inconsistent guest and relay connection counts")
+    require(set(packets) == fields
             and type(packets["seed"]) is int and packets["seed"] == link["seed"]
             and packets["rtt_ms"] == case.rtt and packets["loss_percent"] == link["lossPercent"] < 100,
             "applied guest profile differs from requested profile")
-    for d in (packets["to_guest"], packets["from_guest"]):
+    for direction, stream in (("to_guest", "client_to_server_bytes"), ("from_guest", "server_to_client_bytes")):
+        d = packets[direction]
         numbers(d, "queued_frames " + " ".join(FRAME_FIELDS.values()), counts=True)
         forwarded = d["matched_frames"] - d["dropped_frames"]
-        # The filter matches Ethernet + IPv4 + TCP headers and counts a
-        # repeated range only on a forwarded frame carrying data.
+        # The whole-process frames must be able to carry the shorter relay
+        # interval's encrypted stream, even with minimum Ethernet + IPv4 + TCP headers.
         headers = 14 + 20 + 20
+        capacity = d["matched_bytes"] - d["dropped_bytes"] - headers * forwarded
         require(set(d) == set(FRAME_FIELDS.values()) | {"queued_frames"} and not d["queued_frames"]
                 and forwarded > 0 and d["repeated_data_ranges"] <= forwarded
                 and d["repeated_data_ranges"] <= d["dropped_data_frames"] <= d["dropped_frames"]
                 and bool(d["dropped_bytes"]) == bool(d["dropped_frames"])
                 and d["dropped_bytes"] >= headers * d["dropped_frames"] + d["dropped_data_frames"]
-                and d["matched_bytes"] - d["dropped_bytes"] >= headers * forwarded + d["repeated_data_ranges"],
+                and capacity >= d["repeated_data_ranges"],
                 "inconsistent or undrained guest frames")
+        require(capacity >= net[stream], f"insufficient forwarded {direction} bytes for the relay stream")
     totals = frame_totals(packets)
     dropped = totals["droppedFrames"]
     require(link["lossObserved"] is bool(dropped) and bool(dropped) == bool(link["lossPercent"])
@@ -169,6 +183,8 @@ def check_guest_plan(rows, arms):
     except ValueError:
         raise Invalid("incomplete guest campaign or missing plan") from None
     plan = rows[0]["guestPlan"]
+    require(len({"initial_connections" in row["guestPackets"] for row in rows}) == 1,
+            "mixed guest connection evidence")
     require(set(plan) == {"cases", "labels", "runs"} and len(arms) == 2 and plan["labels"] == list(arms)
             and rows[0]["case"] == plan["cases"][0]
             and rows[0]["run"] == rows[0]["position"] == 1, "expected a paired guest plan in recorded arm order")
@@ -461,6 +477,13 @@ def summary(path, pins, pair=None, runs=None, *, guest=False):
                   f"Stream bytes cover `{link['streamScope']}`. Independent guest readback is in verification, "
                   "outside both intervals. Repeated ranges count forwarded matches after data drops. "
                   "They do not measure all retransmissions. Remote inode independence is unproven."]
+        if "initial_connections" in packets:
+            connections = sum(row["guestPackets"]["initial_connections"] for row in rows)
+            lines += ["", f"The filter counted {connections} initial guest connections across all samples. "
+                      "Each sample matched the relay's lifetime connection count."]
+        else:
+            lines += ["", "This campaign lacks independent guest and relay lifetime connection counts. "
+                      "Only the directional byte bounds could be checked against the relay."]
         metrics.update(guestVerifyMS="Guest verification ms")
     if link["browse"]:
         lines += ["", "Requests and stream bytes include the competing browser. "

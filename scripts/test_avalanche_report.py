@@ -96,22 +96,27 @@ def guest_campaign(loss=1):
             row["link"].update(mbit=20, seed=19, transport="qemuGuestTCP", lossPercent=loss,
                                lossObserved=bool(loss), guestFileCache="uncontrolled", guestInodeEvidence=False,
                                relayRTTMS=0, packetScope="wholeClientProcess", streamScope="readyToSettled")
-            counts = dict(matched_frames=1000, matched_bytes=2000000, queued_frames=0,
+            counts = dict(matched_frames=1000, queued_frames=0,
                           dropped_frames=10 * loss, dropped_bytes=8000 * loss,
                           dropped_data_frames=7 * loss, repeated_data_ranges=5 * loss)
-            row["guestPackets"] = dict(seed=19, loss_percent=loss, rtt_ms=40, observedLossPercent=float(loss),
-                                       to_guest=counts, from_guest=dict(counts))
             row["requests"]["total"] = 300
             operations = row["requests"]["operations"]
             for op in operations.values():
                 op.update(count=100, latencyHistogram=[0, 100])
+            # The first impaired download and upload in guest-relay14 have
+            # these encrypted stream and forwarded frame sizes. Counts are synthetic.
             if spec.startswith("upload"):
                 row["settings"].pop("adaptive")
                 row["persistence"]["transfers"] = row["persistence"]["downloads"].copy()
                 operations["WRITE"] = operations.pop("READ")
-                net = row["network"]
-                net["client_to_server_bytes"], net["server_to_client_bytes"] = (
-                    net["server_to_client_bytes"], net["client_to_server_bytes"])
+                sent, received, to_guest, from_guest = 983145, 96551, 1093577, 157407
+            else:
+                sent, received, to_guest, from_guest = 94042, 937978, 167428, 991988
+            row["network"].update(client_to_server_bytes=sent, server_to_client_bytes=received)
+            row["overheadBytes"] = sent + received - row["payloadBytes"]
+            row["guestPackets"] = dict(seed=19, loss_percent=loss, rtt_ms=40, observedLossPercent=float(loss),
+                                       to_guest=dict(counts, matched_bytes=to_guest + counts["dropped_bytes"]),
+                                       from_guest=dict(counts, matched_bytes=from_guest + counts["dropped_bytes"]))
             rows.append(row)
     rows[0]["guestPlan"] = dict(cases=cases, labels=["base", "trial"], runs=3)
     return rows
@@ -228,6 +233,56 @@ class ReportTests(unittest.TestCase):
             report.extract([path], PINS, runs=2, guest=True)
         with self.assertRaises(report.Invalid):
             report.extract([path, self.write(paired(), "ordinary")], PINS, guest=True)
+
+    def test_guest_rejects_crossed_download_and_upload_packets(self):
+        rows = guest_campaign()
+        download, upload = rows[0], rows[6]
+        report.extract([self.write(rows)], PINS, guest=True)
+        download["guestPackets"], upload["guestPackets"] = upload["guestPackets"], download["guestPackets"]
+        with self.assertRaisesRegex(report.Invalid, "insufficient forwarded from_guest"):
+            report.extract([self.write(rows)], PINS, guest=True)
+        download["guestPackets"] = upload["guestPackets"]  # Isolate the crossed upload.
+        with self.assertRaisesRegex(report.Invalid, "insufficient forwarded to_guest"):
+            report.summary(self.write(rows), PINS, guest=True)
+
+    def test_guest_bounds_both_encrypted_streams_after_drops_and_headers(self):
+        for direction, stream in (("to_guest", "client_to_server_bytes"), ("from_guest", "server_to_client_bytes")):
+            rows = guest_campaign()
+            packets = rows[0]["guestPackets"][direction]
+            # The 990 forwarded frames need at least 53,460 header bytes.
+            packets["matched_bytes"] = rows[0]["network"][stream] + 53460 + packets["dropped_bytes"]
+            report.extract([self.write(rows)], PINS, guest=True)
+            packets["matched_bytes"] -= 1
+            with self.subTest(direction=direction), self.assertRaisesRegex(report.Invalid, "insufficient forwarded"):
+                report.extract([self.write(rows)], PINS, guest=True)
+
+    def test_guest_connection_evidence_is_paired_and_campaign_wide(self):
+        rows = guest_campaign()
+        self.assertIn("lacks independent guest and relay lifetime connection counts",
+                      report.summary(self.write(rows), PINS, guest=True))
+        for row in rows:
+            row["case"] = row["case"].replace("cold", "warm")
+            row["guestPackets"]["initial_connections"] = 2
+            row["network"].update(lifetimeConnections=2, connections=0)
+        rows[0]["guestPlan"]["cases"] = list(dict.fromkeys(r["case"] for r in rows))
+        self.assertIn("24 initial guest connections", report.summary(self.write(rows), PINS, guest=True))
+        del rows[-1]["guestPackets"]["initial_connections"]
+        del rows[-1]["network"]["lifetimeConnections"]
+        with self.assertRaisesRegex(report.Invalid, "mixed guest connection evidence"):
+            report.extract([self.write(rows)], PINS, guest=True)
+
+    def test_guest_rejects_missing_impossible_or_mismatched_connection_counts(self):
+        for initial, lifetime, window in ((None, 1, 1), (1, None, 1), (0, 0, 0), (2, 1, 1), (1, 2, 1),
+                                          (1, 1, 2), (1, 1, -1), (1, 1, True), (True, 1, 1), (1, 1.0, 1)):
+            rows = guest_campaign()
+            for row in rows:
+                if initial is not None:
+                    row["guestPackets"]["initial_connections"] = initial
+                if lifetime is not None:
+                    row["network"]["lifetimeConnections"] = lifetime
+                row["network"]["connections"] = window
+            with self.subTest(counts=(initial, lifetime, window)), self.assertRaises(report.Invalid):
+                report.extract([self.write(rows)], PINS, guest=True)
 
     def test_guest_rejects_unmarked_or_impossible_observations(self):
         changes = [

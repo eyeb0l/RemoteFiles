@@ -40,6 +40,10 @@ The control dropped 0 of 29,463 matched frames. At the 1% target the filter drop
 
 The `qemuGuestTCP` filter observes only the virtual guest leg, over the whole client process including setup and teardown. QEMU terminates host TCP. The relay counts encrypted stream bytes from READY to SETTLED and applies the rate cap without additional RTT. Verification runs outside both intervals. Equal seeds reproduce draw positions, while traffic order and packetisation can vary.
 
+In each direction the reporter subtracts dropped bytes and at least 54 bytes of Ethernet, IPv4 and TCP headers per forwarded frame. The remaining capacity must cover the relay's encrypted stream in that direction, including SSH overhead. This check can reject crossed download and upload evidence, but cannot identify individual connections.
+
+**These 24 samples predate independent connection counts.** The recorded `network.connections` covers only READY to SETTLED. A warm client can reuse a connection opened earlier. Where available, the reporter checks the filter's `guestPackets.initial_connections` against the relay's `network.lifetimeConnections` for each sample. The Markdown summary states whether that check was possible. The CSV keeps its existing columns.
+
 ## Reproduce the report
 
 The runner digest starts with `94070e3c47b7bcc7` and the package-lock digest with `6d110644253c1fb5`. The host used an Apple M2, macOS 27.3.1 and Xcode 27.3. QEMU 11.2.0 ran Ubuntu 24.04 with OpenSSH 9.6p1.
