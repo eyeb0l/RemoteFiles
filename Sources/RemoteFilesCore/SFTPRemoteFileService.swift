@@ -3335,6 +3335,7 @@ enum BoundedPreviewReader {
     /// says nothing: the end of a file always shrinks it, because fewer reads are left to ask for.
     static func stream(initialSize: UInt64?, limit: Int, startOffset: Int = 0, chunkSize: Int = 64 * 1024, window: Int = 8, windowLimit: Int? = nil,
                        windowFloor: Int? = nil, failure: LockedFlag? = nil,
+                       beforeRead: (@Sendable (UInt64) async -> Void)? = nil,
                        observe: (_ window: Int, _ inFlight: Int) -> Void = { _, _ in },
                        readChunk: @escaping @Sendable (UInt64, UInt32) async throws -> ByteBuffer,
                        consume: (ByteBuffer) async throws -> Void) async throws -> (bytes: Int, requests: Int, settledWindow: Int?) {
@@ -3342,6 +3343,7 @@ enum BoundedPreviewReader {
         guard startOffset >= 0, startOffset <= limit else { throw RemoteFileError.tooLarge(limit) }
         if let size = initialSize, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
         struct Request { let offset: Int; let amount: Int; let fillsShortRead: Int? }
+        struct UnsentRead: Error {}
         let clock = ContinuousClock()
         var pacing = TransferPacing(window: max(1, window), limit: windowLimit ?? max(1, window), chunkSize: max(1, chunkSize), floor: windowFloor)
         var settledWindow: Int?
@@ -3366,7 +3368,13 @@ enum BoundedPreviewReader {
                 let request = issued[id]!
                 inFlight += 1; sent += 1
                 sentAt[id] = clock.now
-                group.addTask { (id, try await readChunk(UInt64(request.offset), UInt32(request.amount))) }
+                group.addTask {
+                    let offset = UInt64(request.offset)
+                    await beforeRead?(offset)
+                    // The group may have stopped before this child first ran.
+                    guard !Task.isCancelled else { throw UnsentRead() }
+                    return (id, try await readChunk(offset, UInt32(request.amount)))
+                }
             }
             // Signal a rejection here, before the group joins the other reads.
             // A child can still fail harmlessly after the reader has accepted EOF.
@@ -3387,6 +3395,7 @@ enum BoundedPreviewReader {
                 }
                 let reply: (Int, ByteBuffer)?
                 do { reply = try await group.next() }
+                catch is UnsentRead { throw CancellationError() }
                 catch { throw rejected(error) }
                 // Every byte through the probe was requested and accepted: only growth gets here.
                 guard let (id, buffer) = reply else { throw RemoteFileError.tooLarge(limit) }
@@ -3423,7 +3432,14 @@ enum BoundedPreviewReader {
                     order.removeFirst()
                     issued[head] = nil
                     if buffer.readableBytes == 0 {
-                        group.cancelAll()
+                        if inFlight > 0 {
+                            group.cancelAll()
+                            // EOF is final. Join issued reads without using their late data
+                            // or errors, and exclude only requests that never went out.
+                            while let result = await group.nextResult() {
+                                if case .failure(let error) = result, error is UnsentRead { sent -= 1 }
+                            }
+                        }
                         return (consumed, sent, settledWindow)
                     }
                     guard buffer.readableBytes <= limit - consumed else { throw rejected(RemoteFileError.tooLarge(limit)) }

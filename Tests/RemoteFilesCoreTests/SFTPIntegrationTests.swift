@@ -3605,6 +3605,66 @@ private final class ChangingNetwork: @unchecked Sendable {
 }
 
 final class BoundedPreviewReaderTests: XCTestCase {
+    func testCancelledChildSkipsAnUnsentProbeButJoinsIssuedReads() async throws {
+        enum Stop: Sendable { case denied, paused, eof }
+        let cases: [(Stop, Bool)] = [(.denied, false), (.paused, false), (.eof, false), (.denied, true), (.eof, true)]
+        for (stop, lateData) in cases {
+            let probe: UInt64 = lateData ? 2 : 1
+            let delayed = ListingGate(), issued = ListingGate(), release = ListingGate()
+            let first = LockedFlag(), joining = LockedFlag(), returned = LockedFlag()
+            let failure = LockedFlag(), sentProbe = LockedFlag(), settled = LockedFlag()
+            let reader = Task {
+                defer { returned.set() }
+                return try await BoundedPreviewReader.stream(initialSize: probe, limit: Int(probe), chunkSize: 1, window: 3,
+                                                             failure: failure, beforeRead: { offset in
+                    guard offset == probe else { return }
+                    // Hold just the probe before its first chance to issue a READ.
+                    await withTaskCancellationHandler {
+                        await delayed.open()
+                        await release.wait()
+                    } onCancel: { joining.set() }
+                }, readChunk: { offset, _ in
+                    if offset == probe { sentProbe.set(); return ByteBuffer() }
+                    if offset == 1 {
+                        await issued.open()
+                        await release.wait()
+                        settled.set()
+                        return ByteBuffer(repeating: 1, count: 1)
+                    }
+                    await delayed.wait()
+                    if lateData { await issued.wait() }
+                    first.set()
+                    switch stop {
+                    case .denied: throw RemoteFileError.permissionDenied
+                    case .paused: await release.wait(); throw CancellationError()
+                    case .eof: return ByteBuffer()
+                    }
+                }) { _ in XCTFail("No bytes follow the first rejection or EOF") }
+            }
+            addTeardownBlock { reader.cancel(); await delayed.open(); await issued.open(); await release.open() }
+            if stop == .paused {
+                try await waitUntil("the first READ to start") { first.isSet || returned.isSet }
+                reader.cancel()
+            }
+            try await waitUntil("cancellation before the probe is issued") { joining.isSet || returned.isSet }
+            XCTAssertTrue(first.isSet)
+            XCTAssertTrue(joining.isSet)
+            XCTAssertFalse(returned.isSet)
+            XCTAssertEqual(failure.isSet, stop == .denied)
+            await release.open()
+            do {
+                let result = try await reader.value
+                XCTAssertEqual(stop, .eof)
+                XCTAssertEqual(result.bytes, 0)
+                XCTAssertEqual(result.requests, lateData ? 2 : 1)
+            } catch RemoteFileError.permissionDenied where stop == .denied {}
+            catch is CancellationError where stop == .paused {}
+            XCTAssertFalse(sentProbe.isSet)
+            XCTAssertEqual(settled.isSet, lateData)
+            XCTAssertEqual(failure.isSet, stop == .denied)
+        }
+    }
+
     func testOnlyRejectedReadsVetoRefillsWhileTheOtherReplyDrains() async throws {
         enum First: CaseIterable, Sendable { case denied, changedProbe, oversized, writeFailed, eof, cancelled }
         for first in First.allCases {
