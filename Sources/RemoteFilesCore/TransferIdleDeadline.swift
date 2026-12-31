@@ -64,6 +64,7 @@ struct TransferActivity: Sendable {
 enum TransferIdleDeadline {
     /// Structured children keep the caller occupied until the channel operation drains.
     /// Only positive byte receipts reset the deadline; status/progress UI updates do not.
+    /// Signal expiry before requesting a close. Cancellation alone also closes, without this signal.
     static func run<C: Clock, T: Sendable>(idle: Duration, clock: C,
         timeoutFailure: LockedFlag? = nil,
         close: @escaping @Sendable () -> Void,
@@ -72,7 +73,9 @@ enum TransferIdleDeadline {
         let state = IdleState(clock: clock, interval: idle)
         let activity = TransferActivity { state.received($0) }
         let closeAfterTimeout: @Sendable () -> Void = {
-            if state.claimExpirationClose() { close() }
+            guard state.claimExpirationClose() else { return }
+            timeoutFailure?.set()
+            close()
         }
         return try await withTaskCancellationHandler {
             do {

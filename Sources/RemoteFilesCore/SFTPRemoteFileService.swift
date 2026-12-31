@@ -1504,7 +1504,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
         }
         do {
-            return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(), close: close) { activity in
+            // A peer can finish and refill the queue while the timed-out GET still awaits its replies.
+            return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(),
+                timeoutFailure: sharing ? batch.downloadCheckFailed : nil, close: close) { activity in
                 defer { drained.set() }
                 if let sharer { batch.share(sharer, received: activity.receivedBytes) }
                 let sftp = try await self.batchClient(opening, id: openingID, batch: batch)
