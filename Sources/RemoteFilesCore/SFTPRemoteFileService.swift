@@ -1470,6 +1470,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// channel closes at once if every file on it is stopping, or once a grace period passes with nothing arriving
     /// for any of them. Their idle deadlines are shared too (`OverlappedRemoteFileDownloading`).
     private func performOnBatchChannel<T: Sendable>(session: LiveSession, batch: SnapshotTransferBatch, sharing: Bool = false, copySource: Bool = false,
+                                                    settleReplies: Bool = false,
                                                     operation: @escaping @Sendable (SFTPClient, TransferActivity) async throws -> T) async throws -> T {
         // A wake-up can race another foreground loan or stop. Recheck on the
         // service actor after every suspension, then select and join without one.
@@ -1556,7 +1557,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         // Uploads and both legs of a copy share cancellation accounting, but never one
         // another's idle credit. One stalled file must time out even beside a busy one.
         let independent = batch.overlappingTransfers
-        let replies = independent ? TransferReplies(socket: session.control, grace: grace) : nil
+        // Even a serial PUT can hand its channel to the next group after a failed probe.
+        let replies = independent || settleReplies ? TransferReplies(socket: session.control, grace: grace) : nil
         let sharer = sharing || independent ? UUID() : nil
         if independent { TransferChannelAdmission.observer?(batch) }
         let waiting = sharer.flatMap { pending?.join($0) }
@@ -1618,7 +1620,11 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 let client = replies.map { replies in
                     sftp.observingRequests { replies.request(started: $0) }
                 } ?? sftp
-                return try await operation(client, sharing ? TransferActivity(receivedBytes: { batch.received($0) }) : activity)
+                let credit = sharing ? TransferActivity(receivedBytes: { batch.received($0) }) : activity
+                if settleReplies, let replies {
+                    return try await replies.settling { try await operation(client, credit) }
+                }
+                return try await operation(client, credit)
             }
         } catch {
             retireBrokenSocket(error, session: session)
@@ -2383,7 +2389,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
         let result: (entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool)
         do {
             if let batch {
-                result = try await performOnBatchChannel(session: session, batch: batch, copySource: within != nil, operation: operation)
+                result = try await performOnBatchChannel(session: session, batch: batch, copySource: within != nil,
+                                                         settleReplies: true, operation: operation)
             } else {
                 result = try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
             }
@@ -2959,7 +2966,10 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             try await Self.streamOpen(path, root: canonicalRoot, offset: offset, version: version, windowFloor: windowFloor,
                                       windowLimit: windowLimit, sftp: sftp, activity: activity, consume: consume)
         }
-        if let batch { return try await performOnBatchChannel(session: session, batch: batch, copySource: true, operation: operation) }
+        if let batch {
+            return try await performOnBatchChannel(session: session, batch: batch, copySource: true,
+                                                    settleReplies: true, operation: operation)
+        }
         return try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
     }
 
@@ -3787,11 +3797,12 @@ private final class ConnectionAttempt: @unchecked Sendable {
 /// A stopped file may force its socket closed only while this connection
 /// continuously owes it replies. A late file CLOSE after the other leg drains
 /// starts a fresh wait. Once the channel closes, its generation is finished.
-private final class TransferReplies: @unchecked Sendable {
+final class TransferReplies: @unchecked Sendable {
     private let lock = NSLock()
     private let socket: SocketControl
     private let grace: Duration
     private var pending = 0
+    private var drain: FirstOutcome<Void>?
     private var stopped = false, closed = false
     private var watchdog: Task<Void, Never>?
 
@@ -3801,11 +3812,34 @@ private final class TransferReplies: @unchecked Sendable {
     }
 
     func request(started: Bool) {
-        lock.withLock {
+        let ready = lock.withLock { () -> FirstOutcome<Void>? in
             pending += started ? 1 : -1
             if stopped { updateWatchdog() }
+            guard pending == 0, let waiting = drain else { return nil }
+            drain = nil
+            return waiting
         }
+        ready?.resolve(.success(()))
     }
+
+    /// Once the file has stopped submitting requests, keep its slot and original idle deadline
+    /// until all its own replies arrive or the channel fails them. A rejected prerequisite
+    /// can leave several later probes in flight. Their results cannot replace the file's result.
+    func settling<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        let result: Result<T, Error>
+        do { result = .success(try await operation()) }
+        catch { result = .failure(error) }
+        let waiting = lock.withLock { () -> FirstOutcome<Void>? in
+            guard pending > 0 else { return nil }
+            let waiter = FirstOutcome<Void>()
+            drain = waiter
+            return waiter
+        }
+        if let waiting { try await withCheckedThrowingContinuation { waiting.install($0) } }
+        return try result.get()
+    }
+
+    var isDraining: Bool { lock.withLock { drain != nil } }
 
     func stop() {
         lock.withLock { stopped = true; updateWatchdog() }

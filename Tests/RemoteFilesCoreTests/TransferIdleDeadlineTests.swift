@@ -45,6 +45,63 @@ final class TransferIdleDeadlineTests: XCTestCase {
         XCTAssertEqual(clock.pendingSleeps, 0)
     }
 
+    func testRejectedUploadKeepsItsSlotAndDeadlineUntilItsOwnProbesSettle() async throws {
+        enum End: CaseIterable { case replies, cancel, timeout }
+        for end in End.allCases {
+            let clock = ManualTransferClock(), socket = SocketControl(), closed = LockedCount()
+            let file = TransferReplies(socket: socket, grace: .seconds(60))
+            let peer = TransferReplies(socket: socket, grace: .seconds(60))
+            // REALPATH was denied. STAT and both no-follow probes are still pending.
+            for _ in 0..<4 { file.request(started: true) }
+            file.request(started: false)
+            var remaining = 3
+            let returned = LockedTestFlag()
+            let task = Task<Void, Error> {
+                defer { _ = returned.setOnce() }
+                try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: {
+                    closed.increment()
+                    file.stop()
+                }) { _ in
+                    try await file.settling { () -> Void in throw RemoteFileError.permissionDenied }
+                }
+            }
+            defer {
+                task.cancel()
+                for _ in 0..<remaining { file.request(started: false) }
+            }
+            try await waitUntil(within: .seconds(3)) { returned.isSet || (file.isDraining && clock.pendingSleeps == 1) }
+            XCTAssertTrue(file.isDraining)
+            let value = try await peer.settling {
+                peer.request(started: true)
+                peer.request(started: false)
+                return 42
+            }
+            XCTAssertEqual(value, 42)
+            for _ in 0..<2 { file.request(started: false); remaining -= 1 }
+            XCTAssertTrue(file.isDraining)
+            switch end {
+            case .replies: break
+            case .cancel: task.cancel()
+            case .timeout: clock.advance(by: .seconds(60))
+            }
+            if end != .replies {
+                try await waitUntil(within: .seconds(3)) { closed.value == 1 }
+                // Asking for a close must not itself release a file slot.
+                XCTAssertTrue(file.isDraining)
+            }
+            XCTAssertFalse(returned.isSet)
+            file.request(started: false)
+            remaining -= 1
+            do { try await task.value; XCTFail("A denied upload cannot complete") }
+            catch is CancellationError where end == .cancel {}
+            catch RemoteFileError.timedOut where end == .timeout {}
+            catch RemoteFileError.permissionDenied where end == .replies {}
+            XCTAssertFalse(file.isDraining)
+            XCTAssertEqual(closed.value, end == .replies ? 0 : 1)
+            XCTAssertEqual(clock.pendingSleeps, 0)
+        }
+    }
+
     func testEmptyReadsAndLateBytesCannotExtendAnExpiredDeadline() async throws {
         let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount()
         let task = Task {
