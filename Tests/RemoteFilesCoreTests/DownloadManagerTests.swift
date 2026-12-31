@@ -127,9 +127,17 @@ final class DownloadManagerTests: XCTestCase {
         let next = try manager.enqueueSelection(profile: profile, entries: [entry("over", size: 3), entry("later", size: 1)])
             .map { try $0.get() }
         XCTAssertEqual(manager.items[3].message, DownloadManagerError.storageFull.localizedDescription)
+        func fallback() throws -> SavedQueue<ManagedDownload> {
+            let bytes = try Data(contentsOf: directory.appendingPathComponent(DownloadManager.unsavedListName))
+            return try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: bytes)
+        }
+        let admitted = try fallback()
+        XCTAssertEqual(admitted.items.map(\.id), ids + next)
+        XCTAssertEqual(admitted.items.map(\.state), [.failed, .failed, .pendingFinalization, .failed, .downloading])
+        XCTAssertEqual(admitted.items[3].message, DownloadManagerError.storageFull.localizedDescription)
         let draining = manager.interruptNow(reason: "Stopped before suspension")
-        let bytes = try Data(contentsOf: directory.appendingPathComponent(DownloadManager.unsavedListName))
-        let saved = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: bytes)
+        let saved = try fallback()
+        XCTAssertEqual(saved.revision, admitted.revision + 1)
         XCTAssertEqual(saved.items.map(\.id), ids + next)
         XCTAssertEqual(saved.items.map(\.state), [.failed, .failed, .pendingFinalization, .failed, .interrupted])
         await draining.value
