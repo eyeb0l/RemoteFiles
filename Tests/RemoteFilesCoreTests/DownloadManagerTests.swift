@@ -2526,6 +2526,81 @@ final class OverlappedDownloadTests: XCTestCase {
         }
     }
 
+    func testInterruptedEOFProbeCloseKeepsTheExtraSlotRetrySolo() async throws {
+        let cases: [(SharedChannelFixture.ExcessStop, Bool)] = [(.cancel, true), (.pause, false), (.timeout, false), (.pause, true)]
+        for (stop, versioned) in cases {
+            let (service, manager, directory, first, _) = try await afterFastReads(32)
+            addTeardownBlock { await service.releaseAll() }
+            let target = path(32), original = Data(repeating: 33, count: 8_192)
+            let grown = original + Data(repeating: 34, count: 128 * 1024 - original.count)
+            let next = Data(repeating: 35, count: 96 * 1024)
+            await service.put(target, original)
+            await service.put(path(33), next)
+            if !versioned { await service.omitVersion(for: target) }
+            // OPEN and FSTAT succeed. Only the probe beyond the last permitted byte sees the growth.
+            await service.fail(target, after: original.count, with: RemoteFileError.tooLarge(original.count))
+            await service.holdExcessClose(target, stop: stop)
+            let id = try add(32, size: UInt64(original.count), to: manager)
+            let follower = try add(33, size: UInt64(next.count), to: manager)
+            try await waitUntil { await service.waiting([target], at: .close) }
+            XCTAssertEqual(manager.items[32].receivedBytes, 8_192)
+            XCTAssertEqual(manager.items[32].partialVersion?.size, versioned ? 8_192 : nil)
+            XCTAssertEqual(state(follower, manager), .queued)
+            await service.put(target, grown)
+
+            if stop == .timeout {
+                // A different stopped row already accounts for the shared loss. After the
+                // last peer's reply, the deadline leaves this row queued for automatic retry.
+                manager.pause(first[16])
+                for row in 17..<32 { await service.release(path(row)) }
+                try await waitUntil { manager.activeIDs == [id] }
+                await service.advance([target])
+            } else {
+                if stop == .cancel { manager.cancel(id) } else { manager.pause(id) }
+                await service.advance([target])
+                try await waitUntil { !manager.isActive(id) }
+                XCTAssertEqual(state(id, manager), stop == .cancel ? .cancelled : .paused)
+                let kept = versioned && stop == .pause
+                XCTAssertEqual(manager.items[32].partialVersion?.size, kept ? 8_192 : nil)
+                XCTAssertEqual(manager.items[32].receivedBytes, kept ? 8_192 : 0)
+                let local = directory.appendingPathComponent(id.uuidString).appendingPathComponent(name(32))
+                if kept { XCTAssertEqual(try Data(contentsOf: local), original) }
+                else { XCTAssertFalse(FileManager.default.fileExists(atPath: local.path)) }
+                try manager.retry(id, profile: profile)
+                XCTAssertEqual(state(id, manager), .queued)
+                for row in 16..<32 { await service.release(path(row)) }
+            }
+
+            try await waitUntil { await service.starts.filter { $0.path == target }.count == 2 }
+            XCTAssertEqual(manager.activeIDs, [id], "\(stop), versioned \(versioned)")
+            XCTAssertEqual(state(follower, manager), .queued)
+            await service.releaseAll()
+            try await idle(manager)
+            let attempts = await service.starts.filter { $0.path == target }
+            XCTAssertEqual(attempts.map(\.overlapped), [true, false])
+            XCTAssertEqual(attempts.first?.limit, original.count)
+            XCTAssertEqual(attempts.last?.offset, 0, "The grown file has a different version")
+            XCTAssertEqual(attempts.last?.alongside, 0)
+            XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), grown)
+            XCTAssertEqual(try Data(contentsOf: manager.completedURL(follower)), next)
+            if stop == .timeout { XCTAssertEqual(state(first[16], manager), .paused) }
+        }
+    }
+
+    func testSuccessfulExtraSlotCloseStillCompletesAfterPause() async throws {
+        let selection = try await widenedSelection(initialCount: 64)
+        let manager = selection.manager, id = selection.ids[32]
+        try await selection.advance(.start, 32..<33, at: 310_000)
+        try await selection.advance(.payload, 32..<33, at: 460_000)
+        manager.pause(id)
+        try await selection.advance(.close, 32..<33, at: 461_000)
+        XCTAssertEqual(state(id, manager), .completed)
+        XCTAssertNil(manager.items[32].partialVersion)
+        await selection.service.releaseAll()
+        try await idle(manager)
+        try checkBytes(selection.ids, manager, bytes: 8_192)
+    }
+
     func testGrowthAtTheEOFProbeDiscardsExtraSlotBytesBeforeTheSoloRetry() async throws {
         let (service, manager, _, first, _) = try await afterFastReads(32)
         let target = path(32), original = Data(repeating: 33, count: 8_192)
@@ -3868,6 +3943,19 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     enum ExcessStop: CaseIterable, Sendable { case pause, cancel, timeout }
     private var excessClose: (path: String, stop: ExcessStop)?
     func holdExcessClose(_ path: String, stop: ExcessStop) { excessClose = (path, stop) }
+    private func closeAfterExcess(_ path: String, batch: SnapshotTransferBatch?) async throws {
+        guard let batch, let excessClose, excessClose.path == path else { return }
+        self.excessClose = nil
+        batch.downloadCheckFailed.set()
+        await wait(.close, on: path)
+        if excessClose.stop == .timeout {
+            XCTAssertFalse(Task.isCancelled)
+            throw RemoteFileError.timedOut
+        }
+        XCTAssertTrue(Task.isCancelled)
+        // A cancelled task may still report the original size error when CLOSE returns.
+        if excessClose.stop == .cancel { try Task.checkCancellation() }
+    }
     func gateReads() { gated = true; reportsReadProgress = true }
     func waiting(_ paths: [String], at gate: Gate) -> Bool { paths.allSatisfy { gates[$0]?.0 == gate } }
     func advance(_ paths: [String]) {
@@ -3889,6 +3977,8 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     private var endWaiter: CheckedContinuation<Void, Never>?
     private var dropsAll = false, holdsCancelled = false
     private let modified = Date(timeIntervalSince1970: 1_700_000_000)
+    private var unversionedPath: String?
+    func omitVersion(for path: String) { unversionedPath = path }
 
     /// Told of each file once its start has been recorded, before any of its bytes are written.
     private var whenStarted: (@Sendable (String) -> Void)?
@@ -3943,9 +4033,10 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     private func download(_ path: String, to destination: URL, limit: Int, batch: SnapshotTransferBatch?, overlapped: Bool, resume: RemoteFileVersion?,
                           started: ManagedDownloadStartHandler, progress: DownloadProgressHandler) async throws -> RemoteEntry {
         if let batch { seen[ObjectIdentifier(batch)] = batch }
-        guard let data = files[path], let version = RemoteFileVersion(size: UInt64(data.count), modifiedAt: modified) else { throw RemoteFileError.notFound }
+        guard let data = files[path] else { throw RemoteFileError.notFound }
+        let version = RemoteFileVersion(size: UInt64(data.count), modifiedAt: unversionedPath == path ? nil : modified)
         var offset = 0
-        if resume == version, let local = try? Data(contentsOf: destination), data.prefix(local.count) == local { offset = local.count }
+        if let resume, resume == version, let local = try? Data(contentsOf: destination), data.prefix(local.count) == local { offset = local.count }
         starts.append(.init(path: path, limit: limit, overlapped: overlapped, alongside: active.count, offset: offset))
         if let refusal { throw refusal }
         if let error = openFailures[path] { throw error }
@@ -3955,16 +4046,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         }
         active.insert(path); mostActive = max(mostActive, active.count)
         defer { active.remove(path); released.remove(path); dropped.remove(path) }
-        if let batch, let excessClose, excessClose.path == path, data.count > limit {
-            batch.downloadCheckFailed.set()
-            await wait(.close, on: path)
-            if excessClose.stop == .timeout {
-                XCTAssertFalse(Task.isCancelled)
-                throw RemoteFileError.timedOut
-            }
-            XCTAssertTrue(Task.isCancelled)
-            if excessClose.stop == .cancel { try Task.checkCancellation() }
-        }
+        if data.count > limit { try await closeAfterExcess(path, batch: batch) }
         if let batch { try await metadata?(path, batch) }
         guard data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
         if offset == 0 { try Data().write(to: destination) }
@@ -3983,7 +4065,10 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
             offset = min(stop, data.count)
             await progress(.init(receivedBytes: UInt64(offset), totalBytes: UInt64(data.count)))
         }
-        if let failure { throw failure.error }
+        if let failure {
+            if case RemoteFileError.tooLarge = failure.error { try await closeAfterExcess(path, batch: batch) }
+            throw failure.error
+        }
         var waits = 0
         while holding != nil, !released.contains(path), !dropped.contains(path) {
             waits += 1
