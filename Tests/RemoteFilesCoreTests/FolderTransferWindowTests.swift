@@ -252,6 +252,38 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(phone.files, 256, "A fast link cannot override the device ceiling")
     }
 
+    func testTheOpenFileLimitRisesOnlyAsFarAsItMay() {
+        func check(_ soft: rlim_t, hard: rlim_t = .max, process: Int? = 10_240, works: Bool = true,
+                   asks: rlim_t?, gives: Int, line: UInt = #line) {
+            var asked: rlim_t?
+            let limit = FolderFileWindow.openFileLimit(rlimit(rlim_cur: soft, rlim_max: hard), processLimit: process) {
+                XCTAssertEqual($0.rlim_max, hard, line: line)
+                asked = $0.rlim_cur
+                return works
+            }
+            XCTAssertEqual(asked, asks, line: line)
+            XCTAssertEqual(limit, gives, line: line)
+        }
+        check(256, asks: 1024, gives: 1024)
+        check(256, hard: 512, asks: 512, gives: 512)
+        check(256, process: 700, asks: 700, gives: 700)
+        check(256, works: false, asks: 1024, gives: 256)
+        check(256, process: nil, asks: nil, gives: 256)
+        check(256, hard: 256, asks: nil, gives: 256)
+        check(1024, asks: nil, gives: 1024)
+        check(4096, asks: nil, gives: 4096)
+    }
+
+    func testARaisedLimitLeavesRoomForAFullWindowAndTheRestOfTheApp() {
+        func slots(used: Int, memory: Int? = nil) -> Int {
+            FolderFileWindow.capacity(limit: 1024, mobileHeadroom: memory) { Int($0) >= used }
+        }
+        XCTAssertEqual(slots(used: 320), 512)
+        XCTAssertEqual(slots(used: 321), 384)
+        XCTAssertEqual(slots(used: 256, memory: 128 << 20), 256)
+        XCTAssertEqual(slots(used: 257, memory: 128 << 20), 192)
+    }
+
     #if os(macOS)
     /// The soft limit after a download grew as far as this process lets it.
     private func limitAfterGrowing(from soft: rlim_t) -> (files: Int, limit: rlim_t) {
