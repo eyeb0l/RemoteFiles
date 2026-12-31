@@ -313,7 +313,35 @@ final class FolderTransferWindowTests: XCTestCase {
         var window = candidate(total: 10_000)
         let run = RollingServer(size: { $0 % 300 == 299 ? 9216 : 1024 }).run(&window, files: 10_000)
         XCTAssertFalse(run.widths.isEmpty)
-        for step in run.widths { XCTAssertLessThanOrEqual(step.files, 2 * step.busiest) }
+        var width = 100
+        for step in run.widths {
+            if step.files > width { XCTAssertGreaterThanOrEqual(step.busiest * 4, width * 3, "\(width) to \(step.files)") }
+            width = step.files
+        }
+    }
+
+    func testASlowServerIsNotGivenALongerQueueEveryFewSeconds() {
+        // Thirty-two files already wait for each other here, so nothing
+        // narrower than that shows the round trip.
+        for (trip, rate, limit) in [(40, 50.0, 0.12), (40, 100, 0.05), (150, 20, 0.2), (150, 40, 0.05), (300, 15, 0.15)] {
+            var window = candidate(total: 5000, trip: trip)
+            let run = RollingServer(trip: { _ in Double(trip) / 1000 }, rate: { _ in rate },
+                                    extra: { Double($0 * 7919 % 5) / 1000 }).run(&window, files: 5000)
+            let settled = run.widths.filter { $0.at > 20 }.map(\.files)
+            XCTAssertLessThanOrEqual(settled.max() ?? window.files, 48, "\(trip) ms, \(rate) files/s")
+            let waits = run.waits.filter { $0.at > 20 }.map(\.seconds).sorted()
+            XCTAssertLessThan(waits[waits.count * 95 / 100], limit, "\(trip) ms, \(rate) files/s")
+        }
+    }
+
+    func testARunOfEmptyFilesStillNoticesLostCapacity() {
+        let available = OSAllocatedUnfairLock(initialState: 512)
+        var window = candidate(total: 25_000) { available.withLock { $0 } }
+        _ = RollingServer(size: { $0 < 5000 ? 1024 : 0 }).run(&window, files: 5000)
+        XCTAssertEqual(window.files, 512)
+        available.withLock { $0 = 0 }
+        _ = RollingServer(size: { _ in 0 }).run(&window, files: 2000)
+        XCTAssertEqual(window.files, 100, "An empty file has no READ to time")
     }
 
     func testALongerRouteIsMeasuredAgain() {
@@ -989,7 +1017,7 @@ private struct RollingServer {
     struct Run {
         var seconds = 0.0
         var finished = 0
-        /// Each new width, with the most files active until then.
+        /// Each new width, with the most files active under the last one.
         var widths: [(at: Double, files: Int, busiest: Int)] = []
         /// What a request from someone else would have waited.
         var waits: [(at: Double, seconds: Double)] = []
@@ -1039,6 +1067,7 @@ private struct RollingServer {
             if window.files != width {
                 width = window.files
                 result.widths.append((now, width, busiest))
+                busiest = active
             }
         }
         result.seconds = now
