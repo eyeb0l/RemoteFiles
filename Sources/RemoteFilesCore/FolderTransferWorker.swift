@@ -21,6 +21,7 @@ struct FolderFileWindow {
     private var widened = false
     private var queueing: Queueing?
     private var refillsHeld = false
+    private var unchecked = 0
     private let capacity: @Sendable () -> Int
     private let clock: @Sendable () -> ContinuousClock.Instant
     let activity: Activity
@@ -67,7 +68,9 @@ struct FolderFileWindow {
         guard peakDuringDrain == nil else { return false }
         queueing?.active = active
         if adaptive, files > Self.distantFiles, !activity.alone { files = Self.distantFiles }
-        guard active < (refillsHeld && adaptive ? min(files, Self.ordinary) : files),
+        // Empty files have no READ to time, so they never reach a decision.
+        if adaptive, files > Self.distantFiles, unchecked >= 128 { limitToCapacity() }
+        guard active < (refillsHeld && adaptive ? min(limit, Self.ordinary) : limit),
               active == 0 || (size <= bytes && reserved <= bytes - size) else { return false }
         // The checked-size reader may issue a one-byte EOF probe alongside
         // each READ. Keep those reservations through CLOSE, even on backoff.
@@ -79,7 +82,16 @@ struct FolderFileWindow {
         }
         if restricted { ordinaryOnly += 1 }
         queueing?.active = active + 1
+        unchecked += 1
         return true
+    }
+
+    /// The earned width, or less while the bare round trip is measured again.
+    private var limit: Int { min(files, queueing?.narrow ?? files) }
+
+    private mutating func limitToCapacity() {
+        unchecked = 0
+        files = min(files, max(Self.distantFiles, capacity()))
     }
 
     private enum Report {
@@ -102,7 +114,7 @@ struct FolderFileWindow {
             // A larger file's own bytes delay every READ beside it, and a
             // window still draining to a new width tells us about the old one.
             var active = queueing?.active
-            if size > smallLimit || ordinaryOnly > 0 || active ?? 0 > files { active = nil }
+            if size > smallLimit || ordinaryOnly > 0 || active ?? 0 > limit { active = nil }
             reports[id] = .opened(now, active: active)
             awaitingPayload += 1
             if let peak = peakDuringDrain { peakDuringDrain = max(peak, awaitingPayload) }
@@ -135,8 +147,7 @@ struct FolderFileWindow {
         }
         files = queueing?.decide(files: files, unanswered: unanswered, at: now) ?? files
         guard files > Self.distantFiles else { return }
-        let earned = (queueing?.listed ?? 0) >= 512 && activity.alone
-        files = min(files, earned ? max(Self.distantFiles, capacity()) : Self.distantFiles)
+        if (queueing?.listed ?? 0) >= 512, activity.alone { limitToCapacity() } else { files = Self.distantFiles }
         if files > Self.distantFiles { expanded = true }
     }
 
@@ -212,7 +223,8 @@ extension FolderFileWindow {
         private var used = 0
         private var doubling = true
         private var unseen = 0
-        private var remeasuring = false
+        /// Fewer files than the width, for one decision that measures the route.
+        private(set) var narrow: Int?
 
         /// Other people browsing the same server wait behind our queue too.
         /// Add at most half a round trip to each of theirs, and at most 40 ms.
@@ -234,24 +246,27 @@ extension FolderFileWindow {
             let fastest = delays[0], middle = delays[delays.count / 2]
             delays.removeAll(keepingCapacity: true)
             used = 0
+            // The floor only keeps an instant reply out of the division below.
+            base = max(.milliseconds(1), narrow == nil ? min(base, fastest) : fastest)
             // A file looks up its path, opens and checks before its READ. Wait
             // those three round trips for files admitted at the new width.
             since = now + base * 3
-
-            // The floor only keeps an instant reply out of the division below.
-            base = max(.milliseconds(1), remeasuring ? fastest : min(base, fastest))
+            guard narrow == nil else {
+                narrow = nil
+                doubling = true
+                return files
+            }
             let median = max(base, middle)
-            remeasuring = false
             unseen = fastest > base + allowance / 2 ? unseen + 1 : 0
             if unseen == 8 {
                 // Either the route is longer or our own queue never empties.
                 // Half the width empties an allowed queue, so what is left is
-                // the route. Doubling then restores the width if it was right.
-                // Eight decisions are some fifty round trips, so it costs little.
+                // the route. That holds below the ordinary width too. The next
+                // decision restores the width. Eight decisions are some fifty
+                // round trips, so it costs little.
                 unseen = 0
-                remeasuring = true
-                doubling = true
-                return max(FolderFileWindow.ordinary, files / 2)
+                narrow = files / 2
+                return files
             }
             guard median <= late else {
                 doubling = false
