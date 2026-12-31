@@ -79,7 +79,10 @@ These are measurements of separate changes. Multiplying the factors would double
 | 4 · Paced reads | 100 × 8 KiB selected downloads, cold 150 ms | 6.770 → 3.655 s | 3.115 s | 1.85× | Four pairs. Warm 6.119 → 3.044 s. No clear loopback gain. Test late replies and growth retries. |
 | 5 · Folder journal locality | 50,000 × 1 KiB folder download, cold loopback | 37.382 → 32.123 s | 5.259 s | 1.16× | Two pairs, low timing confidence. Keep rebuild, low-space and interrupted-commit tests. |
 | 6 · Early folder channel | 100 × 8 KiB folder download, cold 150 ms, fixed 100 | 3.001 → 2.587 s | 0.415 s | 1.16× | Three pairs. Check recovery when the server permits only one channel. |
+| 7 · [Missing file sizes](AVALANCHE_AIR_LISTED_SIZES.md) | 1,000 × 1 KiB folder downloads, cold 150 ms, size withheld | 162.452 → 13.654 s | 148.798 s | 11.90× | Three pairs on M3 Air. Applies only to missing metadata. Peak outstanding requests rose from 300 to 390. |
 | Research only · Fixed window | 10,000 × 1 KiB folder download, cold 150 ms, 100 → 512 | 80.022 → 18.198 s | 61.824 s | 4.40× | Three pairs. Requires real device and descriptor-limit evidence before adoption. Peak memory climbed from 20 to 38 MiB. |
+
+The missing-size row uses the difference and ratio of medians. The median of the paired savings was 148.873 s and the median paired speed-up was 11.91×. With ordinary OpenSSH listings the change saved only 0.040 s per pair at the median, and one of the three pairs was slower.
 
 Each row uses the stated implementation revision in the linked data. These measurements precede subsequent correctness work. The report distinguishes original controls, isolated research branches, release candidates and the first standalone folder workload. The folder-specific modes require the folder engine and its corresponding harness extension.
 

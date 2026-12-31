@@ -88,6 +88,18 @@ These include discovery, the folder manager, the private journal, verified captu
 | folderget 10,000 × 1 KiB, 0 ms cold | 3 | 7.263 (7.166–7.626) | 1,376.8 | 0.136 | 9.011 | 12.18 | 18.2 | 10.01 |
 | folderput 10,000 × 1 KiB, 0 ms cold | 3 | 13.303 (11.661–13.423) | 751.7 | 4.233 | 19.597 | 10.67 | 18.4 | 13.00 |
 
+### When a listing omits the file size
+
+The [M3 Air study](../../AVALANCHE_AIR_LISTED_SIZES.md) includes 26 samples, the raw fields needed to check every comparison, the exact driver revisions and a portable verifier. It used the folder manager on macOS with a new SSH login and full source, destination and reopened-state checks. The test adapter hid the size fields **after** parsing ordinary OpenSSH directory pages. Both builds retained all path and identity checks. After one successful lookup the bounded version can ask for up to 32 missing sizes concurrently. It applies the replies in listing order.
+
+| 1,000 × 1 KiB, three pairs each | Serial wall s | Bounded wall s | First file s | Through verification s | CPU s | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Hidden sizes, 150 ms | 162.452 (162.393–162.598) | 13.654 (13.579–19.437) | 17.370 → 3.014 | 162.592 → 13.777 | 17.14 → 2.96 | 14.6 → 16.5 |
+| Normal listing, 150 ms | 9.727 (9.711–9.761) | 9.671 (9.659–9.772) | 2.250 → 2.253 | 9.864 → 9.796 | 2.34 → 2.28 | 15.4 → 15.3 |
+| Normal listing, loopback | 0.946 (0.911–0.970) | 0.931 (0.908–0.937) | 0.105 → 0.104 | 1.087 → 1.065 | 1.47 → 1.45 | 11.6 → 11.7 |
+
+For each masked run, 1,000 STATs and 2,000 additional REALPATHs brought the total to 13,019 requests. At one STAT in flight, 1,000 × 150 ms already costs at least 150 s. A first successful lookup followed by groups of at most 32 needs at least 33 waves or 4.95 s for STAT alone. Listing boundaries can add waves. Transfer, discovery and path checks also need time. These phases overlap. The third bounded run took 19.437 s and is retained. The normal-listing controls made zero STAT calls and show no consistent time saving. The tests cover missing or failed attributes, ordered emission across out-of-order replies, cancellation and a blocked first lookup. Retest against servers with tight request limits before widening this group.
+
 ## Controlled experiments
 
 The table isolates one change per paired series. The early-opening experiment starts a second channel handshake while the root is listed or prepared. The 100-file limit and 1 MiB allowance are fixed in both arms. Temporary lookup indexes are rebuilt from durable rows. They retain the identity digest, transaction settings, journal rebuild and exact name verification.
