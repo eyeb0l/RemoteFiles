@@ -2,13 +2,14 @@ import Darwin
 import Foundation
 import os
 
-/// Root probes select the first window. A fresh download then follows the
-/// delay of its own small READs: wider while they come straight back and
-/// narrower once they queue. Uploads and restored jobs only ever narrow.
+/// Root probes select the first window. A fresh job then follows the delay of
+/// its own small READs or WRITEs: wider while they come straight back and
+/// narrower once they queue. Restored jobs only ever narrow.
 struct FolderFileWindow {
     static let ordinary = 32
     // At most 128 active publication intents and another 31 awaiting the next
-    // completion commit fit the journal's recovery limit of 160.
+    // completion commit fit the journal's recovery limit of 160. No upload
+    // may be wider than this.
     static let maximum = 128
     static let distantFiles = 100
     private static let capacitySteps = [192, 256, 384, 512]
@@ -19,6 +20,7 @@ struct FolderFileWindow {
     private var smallLimit: UInt64 = .max
     private var ordinaryOnly = 0
     private var widened = false
+    private var uploading = false
     private var queueing: Queueing?
     private var refillsHeld = false
     private var unchecked = 0
@@ -45,20 +47,22 @@ struct FolderFileWindow {
     mutating func configure(_ sample: FolderTransferTiming.Sample?, direction: FolderTransfer.Direction) {
         guard !configured else { return }
         configured = true
-        defer { if direction != .download || latency == nil { queueing = nil } }
+        uploading = direction == .upload
+        defer { if latency == nil { queueing = nil } }
         guard let sample else { return }
         let shortest = min(sample.lookup, sample.followUp)
         let spread = max(sample.lookup, sample.followUp) - shortest
         // Require delay on both the short lookup and its dependent operation.
         // An isolated slow listing or lookup cannot qualify.
         let steady = shortest >= .milliseconds(30) && spread <= min(.milliseconds(40), shortest / 4)
-        // The first page also carries the server's work on the folder. A window
-        // that times its own READs can start narrow and earn the rest. Under
-        // 10 ms, half a round trip of queue is too small to tell from jitter.
-        let earns = direction == .download && adaptive && shortest >= .milliseconds(10)
+        // The first page or marker also carries the server's work on the folder.
+        // A window that times its own files can start narrow and earn the rest.
+        // Under 10 ms, half a round trip of queue is too small to tell from jitter.
+        let earns = adaptive && shortest >= .milliseconds(10)
         guard shortest <= .seconds(1), steady || earns else { return }
         latency = shortest
         queueing?.base = shortest
+        if uploading { queueing?.slowPublication = nil }
         let distant = shortest >= .milliseconds(100)
         if steady { files = distant ? Self.distantFiles : 64 }
         // Extra slots require a whole cohort of small, fresh files. At most
@@ -97,13 +101,13 @@ struct FolderFileWindow {
 
     private mutating func limitToCapacity() {
         unchecked = 0
-        files = min(files, max(Self.distantFiles, capacity()))
+        files = min(files, max(Self.distantFiles, capacity()), uploading ? Self.maximum : .max)
     }
 
     private enum Report {
         /// `active` is nil for a READ that says nothing about the window.
         case opened(ContinuousClock.Instant, active: Int?)
-        case received
+        case received(ContinuousClock.Instant)
     }
     private var reports: [UUID: Report] = [:]
     private var awaitingPayload = 0
@@ -114,7 +118,7 @@ struct FolderFileWindow {
         switch reports[id] {
         case nil:
             guard progress.receivedBytes == 0, !progress.isComplete, progress.totalBytes == size else {
-                reports[id] = .received
+                reports[id] = .received(now)
                 return
             }
             // A larger file's own bytes delay every READ beside it, and a
@@ -126,7 +130,7 @@ struct FolderFileWindow {
             if let peak = peakDuringDrain { peakDuringDrain = max(peak, awaitingPayload) }
         case .opened(let start, let active)?:
             guard progress.receivedBytes > 0 || progress.isComplete else { return }
-            reports[id] = .received
+            reports[id] = .received(now)
             awaitingPayload -= 1
             guard let latency, size <= smallLimit, progress.receivedBytes > 0, !progress.isComplete else { return }
             // The initial report precedes the READ or WRITE, so this is one
@@ -139,7 +143,9 @@ struct FolderFileWindow {
                 // No outstanding file loses its slot or its reserved bytes.
                 backOff()
             }
-        case .received?: break
+        case .received(let start)?:
+            // A larger file was still sending after its first report.
+            if uploading, size <= smallLimit, progress.isComplete { queueing?.published(after: start.duration(to: now)) }
         }
     }
 
@@ -154,7 +160,7 @@ struct FolderFileWindow {
         files = queueing?.decide(files: files, unanswered: unanswered, at: now) ?? files
         guard files > Self.distantFiles else { return }
         if (queueing?.listed ?? 0) >= 512, activity.alone { limitToCapacity() } else { files = Self.distantFiles }
-        if files > Self.distantFiles { expanded = true }
+        if files > Self.distantFiles, !uploading { expanded = true }
     }
 
     mutating func finish(_ id: UUID, size: UInt64, resume: Bool) {
@@ -164,9 +170,10 @@ struct FolderFileWindow {
     }
 
     /// One bad file says nothing lasting about the connection. If the server
-    /// is in trouble, the delay of the other files shows it.
+    /// is in trouble, the delay of the other files shows it. An upload has no
+    /// retry for a refused OPEN, so there fewer files should meet the refusal.
     mutating func fileFailed(lasting: Bool) {
-        if lasting || !adaptive { backOff() }
+        if lasting || uploading || !adaptive { backOff() }
     }
 
     /// Keep refills to the ordinary window while a file whose check failed
@@ -216,7 +223,7 @@ struct FolderFileWindow {
 }
 
 extension FolderFileWindow {
-    /// How long small READs wait beyond one bare round trip. Files in flight
+    /// How long small READs or WRITEs wait beyond one bare round trip. Files in flight
     /// divided by round trip is throughput, so one measurement of the wait
     /// gives the width that would leave only the wait we allow.
     private struct Queueing {
@@ -234,6 +241,8 @@ extension FolderFileWindow {
         private var last = (median: Duration.zero, width: 0)
         /// How far above the fastest reply the route's own variation puts an ordinary one.
         private var spread = Duration.zero
+        /// Nil until an upload has published a file. It may not widen before.
+        var slowPublication: Bool? = false
         /// Fewer files than the width, for one decision that measures the route.
         private(set) var narrow: Int?
 
@@ -245,12 +254,19 @@ extension FolderFileWindow {
         /// The most variation to believe. A longer wait is an overload.
         private let mostSpread = Duration.milliseconds(80)
 
-        /// True once there are enough READs for a decision.
+        /// True once there are enough replies for a decision.
         mutating func add(_ delay: Duration, active: Int, opened: ContinuousClock.Instant) -> Bool {
             if let since, opened < since { return false }
             delays.append(delay)
             used += active
             return delays.count >= max(16, self.active / 2)
+        }
+
+        /// Files uploaded together also publish together, after their WRITEs, so
+        /// no WRITE waits behind a slow HARDLINK. That costs no throughput, but
+        /// everything after a file's last WRITE shares one 60 s idle limit.
+        mutating func published(after wait: Duration) {
+            slowPublication = slowPublication == true || wait > .seconds(10)
         }
 
         mutating func decide(files: Int, unanswered: [Duration], at now: ContinuousClock.Instant) -> Int {
@@ -262,8 +278,9 @@ extension FolderFileWindow {
             used = 0
             // The floor only keeps an instant reply out of the division below.
             base = max(.milliseconds(1), narrow == nil ? min(base, fastest) : fastest)
-            // A file looks up its path, opens and checks before its READ. Wait
-            // those three round trips for files admitted at the new width.
+            // A file looks up its path, opens and checks before its READ, and an
+            // upload does no more before its WRITE. Wait those three round trips
+            // for files admitted at the new width.
             since = now + base * 3
             guard narrow == nil else {
                 narrow = nil
@@ -273,6 +290,11 @@ extension FolderFileWindow {
                 // route does not. Something else may have kept them the same.
                 if width * 4 <= last.width * 3 { spread = min(mostSpread, max(.zero, middle * 2 - last.median - base)) }
                 return files
+            }
+            if slowPublication == true {
+                slowPublication = false
+                doubling = false
+                return max(FolderFileWindow.ordinary, files / 2)
             }
             let median = max(base, middle)
             last = (median, width)
@@ -298,7 +320,7 @@ extension FolderFileWindow {
                 return max(FolderFileWindow.ordinary, files / 2, Int(Double(min(files, width)) * (late / median)))
             }
             // Growth needs evidence from the width itself.
-            guard width * 4 >= files * 3 else { return files }
+            guard slowPublication != nil, width * 4 >= files * 3 else { return files }
             defer { doubling = clear }
             return clear && doubling ? files * 2 : Int((Double(files) * (late / median)).rounded(.up))
         }
@@ -511,6 +533,7 @@ actor FolderTransferWorker {
                         guard job.awaitingConfirmation == 0 else { throw FolderTransferFailure.publication }
                     }
                     try await uploadDirectories()
+                    admission.discovered(files: job.files)
                     discoveryFinished = true
                 }
                 try await transfer()
@@ -1931,7 +1954,7 @@ extension FolderTransferWorker {
 
     private func receive(_ sample: DownloadProgress, for id: UUID, limit: UInt64) async {
         guard let previous = active[id] else { return }
-        if previous == 0 { admission.observe(sample, id: id, size: limit) }
+        if previous == 0 || sample.isComplete { admission.observe(sample, id: id, size: limit) }
         guard sample.receivedBytes <= limit, sample.receivedBytes >= previous else { return }
         active[id] = sample.receivedBytes
         inFlight += sample.receivedBytes - previous
