@@ -21,7 +21,7 @@ extension FolderUploadConfirmation {
         return lines.joined(separator: "\n")
     }
     var readLimit: String {
-        "These checks can read up to \(reviewSize(review.maximumReadBytes)) of file contents from the server in total."
+        "These checks can read up to \(reviewSize(review.maximumReadBytes)) of file contents from the server in total, including a check for file growth."
     }
     var checksFinals: Bool { review.entries.contains(where: \.canAcceptFinal) }
     var checksTemporaryPrefixes: Bool { review.entries.contains { !$0.canAcceptFinal } }

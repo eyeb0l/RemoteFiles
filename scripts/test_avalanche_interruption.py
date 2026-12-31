@@ -96,7 +96,7 @@ class InterruptionControlTests(unittest.TestCase):
             output = [f"{probe.PREFIX}51 RESUMED {job} 5001 {5001 * 1024}",
                       f"{probe.PREFIX}51 DRAINED {job} 10000", "testFolderRecovery passed (2 seconds)"]
             if enabled and intents:
-                maximum = 1024 if writing else 2048
+                maximum = 1025 if writing else 2050
                 output.insert(0, f"{probe.PREFIX}51 REVIEW {job} {maximum} {json.dumps(intents, ensure_ascii=False)}")
             with patch.object(probe, "check_receipt", return_value=Path("arm")), \
                     patch.object(probe.bench, "output", return_value="xctest"), \
@@ -221,7 +221,7 @@ class InterruptionEvidenceTests(unittest.TestCase):
                                              dict(event="DRAINED", completedFiles=probe.COUNT)])
 
     def review(self, *entries):
-        maximum = sum(2 * probe.SIZE if entry["canAcceptFinal"] else probe.SIZE for entry in entries)
+        maximum = sum((probe.SIZE + 1) * (2 if entry["canAcceptFinal"] else 1) for entry in entries)
         self.record["retry"]["review"] = dict(event="REVIEW", id=self.job["id"],
                                                maximumReadBytes=maximum,
                                                entries=sorted(entries, key=lambda entry: entry["id"]))
@@ -290,7 +290,7 @@ class InterruptionEvidenceTests(unittest.TestCase):
                 self.review(private, matched)
                 self.checkpoint(before)
                 self.assertEqual(self.record["errors"], [])
-                self.assertEqual(self.record["retry"]["review"]["maximumReadBytes"], 3 * probe.SIZE)
+                self.assertEqual(self.record["retry"]["review"]["maximumReadBytes"], 3 * (probe.SIZE + 1))
                 self.assertEqual(self.record["final"]["confirmed"], [matched])
                 self.assertEqual(self.record["final"]["uploadedAfterReview"], [private])
 

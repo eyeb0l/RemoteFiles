@@ -190,7 +190,7 @@ final class FolderLedger {
     }
 
     enum Failure: LocalizedError {
-        case closed, invalidLedger, invalidMember, conflict, limit, database(Int32)
+        case closed, invalidLedger, invalidMember, conflict, limit, protection, database(Int32)
 
         var errorDescription: String? {
             switch self {
@@ -199,9 +199,18 @@ final class FolderLedger {
             case .invalidMember: return "This folder contains an invalid file or folder entry."
             case .conflict: return "An entry in the folder transfer conflicts with another entry."
             case .limit: return "The folder transfer exceeds the storage or entry limit."
+            case .protection: return "The folder transfer list could not be protected."
             case .database(let code): return "The folder transfer list is unavailable (SQLite \(code))."
             }
         }
+    }
+
+    /// A protection failure can roll back an otherwise valid change. Preserve its
+    /// origin after SQLite has successfully rolled back and the ledger is closed.
+    /// A Foundation error may also contain the private path to the journal.
+    static func requireProtection(_ apply: () throws -> Void) throws {
+        do { try apply() }
+        catch { throw Failure.protection }
     }
 
     private static let maximumCount = 100_001
@@ -327,12 +336,14 @@ final class FolderLedger {
             }
             try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
             try root.excludeFromBackup()
-            try files.protect(root, as: .complete)
+            try Self.requireProtection { try files.protect(root, as: .complete) }
             if create { try Data().write(to: database, options: [.withoutOverwriting, .protected]) }
             try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
             try database.excludeFromBackup()
-            try files.protect(database, as: .complete)
-            if files.fileExists(atPath: journal.path) { try files.protect(journal, as: .complete) }
+            try Self.requireProtection {
+                try files.protect(database, as: .complete)
+                if files.fileExists(atPath: journal.path) { try files.protect(journal, as: .complete) }
+            }
 
             var flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW
             #if os(iOS)
@@ -654,7 +665,7 @@ final class FolderLedger {
             // The directory and SQLite's open flags protect files from creation. Reassert the class
             // on the rollback journal as well. SQLite may omit it for an unchanged update.
             if FileManager.default.fileExists(atPath: journal.path) {
-                try FileManager.default.protect(journal, as: .complete)
+                try Self.requireProtection { try FileManager.default.protect(journal, as: .complete) }
             }
             #endif
             try Self.execute(db, "COMMIT")

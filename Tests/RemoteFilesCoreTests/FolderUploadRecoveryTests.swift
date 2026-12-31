@@ -1342,6 +1342,31 @@ extension FolderUploadRecoveryTests {
         }
     }
 
+    func testFallbackDoesNotCreditAFileChangedWhileSavingTheFinalIntent() async throws {
+        let fixture = try await fixture(denying: "hardlink"), bytes = Data([1, 2, 3])
+        let member = try fixture.member("changed", bytes, state: .started)
+        let part = fixture.part(member), original = part.appendingPathExtension("previous")
+        let first = LockedTestFlag()
+        let trace = UploadTrace(part, reviewed: false) { phase in
+            guard phase == .publishing, !first.setOnce() else { return }
+            // A concurrent writer replaces the temporary file while the
+            // fallback's checkpoint is committing, after its last probe.
+            try FileManager.default.moveItem(at: part, to: original)
+            try Data([4]).write(to: part, options: .withoutOverwriting)
+        }
+
+        do {
+            _ = try await fixture.put(member, resume: false, trace: trace)
+            XCTFail("RENAME alone cannot confirm that the expected file landed")
+        } catch FolderTransferFailure.conflict {}
+        trace.check(.publication, after: [.writing, .publishing, .publishing])
+        XCTAssertEqual(trace.refusals.values, [.writing])
+        XCTAssertFalse(trace.attempt.receivedRefusal)
+        XCTAssertEqual(try Data(contentsOf: original), bytes)
+        XCTAssertEqual(try Data(contentsOf: fixture.final(member)), Data([4]))
+        assertAbsent(part)
+    }
+
     func testPutRecordsDeniedRenameAsATemporaryFileOnly() async throws {
         let fixture = try await fixture(denying: "hardlink,rename"), bytes = Data([9, 8, 7])
         let member = try fixture.member("denied-final", bytes, state: .started)

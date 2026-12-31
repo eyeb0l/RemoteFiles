@@ -1,5 +1,6 @@
 import Citadel
 import Foundation
+import NIOCore
 import os
 
 /// One job owns its connection. Closing it to abort a blocked read can never
@@ -40,6 +41,51 @@ struct FolderTransferTiming: Sendable {
     func record(lookup: Duration, followUp: Duration) {
         first.withLock { value in
             if value == nil { value = Sample(lookup: lookup, followUp: followUp) }
+        }
+    }
+}
+
+/// A shared management deadline can return before the underlying request.
+/// Fence the one RMDIR so a detached caller can neither submit it late nor
+/// leave the folder's owner while its reply is still pending.
+struct FolderMarkerRemoval: Sendable {
+    private enum State: Sendable {
+        case ready, submitted(EventLoopFuture<Void>), finished
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State.ready)
+
+    func submit(_ send: @Sendable () -> EventLoopFuture<Void>) async throws {
+        let reply = try state.withLock { value in
+            guard case .ready = value else { throw CancellationError() }
+            try Task.checkCancellation()
+            let reply = send()
+            value = .submitted(reply)
+            return reply
+        }
+        defer { state.withLock { $0 = .finished } }
+        try await reply.get()
+    }
+
+    static func withDrain(close: @Sendable () async -> Void,
+                          operation: (Self) async throws -> Void) async throws {
+        let removal = Self()
+        do { try await operation(removal) }
+        catch {
+            let pending = removal.state.withLock { value -> EventLoopFuture<Void>? in
+                defer { value = .finished }
+                if case .submitted(let reply) = value { return reply }
+                return nil
+            }
+            if let pending {
+                // Only detachment during RMDIR needs a forced close. A normal
+                // refusal has already settled and must not interrupt peers.
+                // Closing the private socket fails unanswered Citadel futures
+                // locally, without waiting for the remote operation deadline.
+                await close()
+                _ = try? await pending.get()
+            }
+            throw error
         }
     }
 }
@@ -107,14 +153,16 @@ struct FolderSFTPService: FolderTransferService, FolderTransferTimingReporting {
     }
 
     func confirm(_ path: String, id: UUID) async throws -> Bool {
-        try await check(path, id: id, removing: false)
+        try await check(path, id: id, removal: nil)
     }
 
     func release(_ path: String, id: UUID) async throws {
-        _ = try await check(path, id: id, removing: true)
+        try await FolderMarkerRemoval.withDrain(close: { await host.closeSessionPreservingUnlockedIdentities() }) { removal in
+            _ = try await check(path, id: id, removal: removal)
+        }
     }
 
-    private func check(_ path: String, id: UUID, removing: Bool) async throws -> Bool {
+    private func check(_ path: String, id: UUID, removal: FolderMarkerRemoval?) async throws -> Bool {
         let name = try marker(path, id: id)
         return try await host.manage(profile: job.profile) { sftp in
             let current = try await sftp.sendRealPath(atPath: path).get()
@@ -124,11 +172,10 @@ struct FolderSFTPService: FolderTransferService, FolderTransferTimingReporting {
             catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return false }
             guard let permissions = attributes.permissions, permissions & 0o170000 == 0o040000
             else { throw FolderTransferFailure.conflict }
-            if removing {
+            if let removal {
                 // RMDIR can remove only this exact empty marker. Never remove a
                 // file, a link or a nonempty folder to make cleanup succeed.
-                try Task.checkCancellation()
-                try await sftp.sendRemoveDirectory(at: name).get()
+                try await removal.submit { sftp.sendRemoveDirectory(at: name) }
             }
             return true
         }

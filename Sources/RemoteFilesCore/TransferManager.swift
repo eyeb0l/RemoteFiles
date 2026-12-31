@@ -114,6 +114,7 @@ public final class TransferManager {
         let onCompletion: ((ManagedTransfer) -> Void)?
         // Retries, including those without a recorded partial, always run by themselves.
         var fresh = false
+        var retryingCopy: TransferSourceVersion?
     }
     /// The complete group must fit both bounds. Empty files still take a handle and a slot.
     /// A single unknown or oversized source runs alone under its normal hard limit.
@@ -401,7 +402,8 @@ public final class TransferManager {
         attempt.removeWhenFinished = true
         // A running worker may still receive OPEN. Once it has returned, a paused or
         // failed row can still own a partial while its peers or the connection drain.
-        if attempt.returned, items[index].partialVersion != nil, let epoch = attempt.cleanupEpoch {
+        // Cancel below already removes a queued retry's partial.
+        if attempt.returned, !items[index].isPending, items[index].partialVersion != nil, let epoch = attempt.cleanupEpoch {
             discardRemotePartial(items[index], service: service ?? group.service, epoch: epoch)
         }
         cancel(id)
@@ -777,6 +779,7 @@ public final class TransferManager {
                                     partialName: UploadRequest.partialName(for: item.id), resumeVersion: item.partialVersion,
                                     limit: item.isCopy ? Self.maximumCopyBytes : Self.maximumUploadBytes)
         if group.overlapping { request.overlapLimit = item.expectedBytes }
+        else { request.retryingCopy = contexts[item.id]?.retryingCopy }
         let started: UploadStartHandler = { [weak self] version, offset in
             await self?.recordStart(version: version, offset: offset, id: item.id, attempt: attempt)
         }
@@ -820,12 +823,24 @@ public final class TransferManager {
                 items[index].expectedBytes = grown.size
                 items[index].state = .queued
                 requeued = true
+            } else if let refusal = error as? CopyOpenRefused, group.overlapping, group.attempts.count > 1,
+                      item.sourceProfile == item.destination, !Task.isCancelled, let index = index(item.id),
+                      items[index].state == .transferring, items[index].sentBytes == 0,
+                      attempt.opened == refusal.openedDestination,
+                      items[index].partialVersion == (attempt.opened ? refusal.version : nil) {
+                // Two destinations can occupy both handles before either source opens.
+                // The service confirmed refusal and closed any empty destination. Keep
+                // ownership until the solo attempt, including if cancelled in the queue.
+                contexts[item.id]?.fresh = false
+                contexts[item.id]?.retryingCopy = refusal.version
+                items[index].state = .queued
+                requeued = true
             } else if group.attempts.count > 1, error is CancellationError, !Task.isCancelled {
                 // Losing a shared connection can cancel a peer's request. Nobody stopped
                 // this file. Keep its confirmed bytes for Retry, without replaying a write.
                 failed(item, error: RemoteFileError.connectionEnded, attempt: attempt, context: context)
             } else {
-                failed(item, error: error, attempt: attempt, context: context)
+                failed(item, error: (error as? CopyOpenRefused)?.failure ?? error, attempt: attempt, context: context)
             }
         }
         if !requeued { contexts.removeValue(forKey: item.id) }

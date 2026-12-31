@@ -272,11 +272,16 @@ public final class FolderTransferManager {
         if save { try persist() }
     }
 
-    private func finish(_ result: FolderTransfer) {
-        guard result.id == activeID, let index = items.firstIndex(where: { $0.id == result.id }) else { return }
-        var final = result
+    private func finish(_ result: FolderTransferWorker.Outcome) {
+        var final = result.job
+        guard final.id == activeID, let index = items.firstIndex(where: { $0.id == final.id }) else { return }
         if let stop, final.state != .completed {
-            final.recordStop(stop.0, reason: final.prepared ? stop.1 : "Preparation didn’t finish. Choose the folder again.")
+            var reason = stop.1
+            if final.prepared, result.journalFailed, let diagnostic = final.message {
+                // Pause still wins. It must not hide a failed durable save.
+                reason = reason.map { $0 + "\n" + diagnostic } ?? diagnostic
+            }
+            final.recordStop(stop.0, reason: final.prepared ? reason : "Preparation didn’t finish. Choose the folder again.")
         }
         items[index] = final
         do { try persist() }

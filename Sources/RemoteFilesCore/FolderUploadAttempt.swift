@@ -17,9 +17,29 @@ final class FolderUploadAttempt: @unchecked Sendable {
     private let rejected: Record
     private let lock = NSLock()
     private var recorded = Outcome.untouched
+    private var preflightFailure: Error?
     private var negative = false
+    private var observingWrites = true
+    private var writeSave: Task<Void, Error>?
     var outcome: Outcome { lock.withLock { recorded } }
     var receivedRefusal: Bool { lock.withLock { negative } }
+    var writeRefusalSave: Task<Void, Error>? { lock.withLock { writeSave } }
+
+    /// Pause may overtake the drain of a *different* lookup. Only a decision
+    /// made before cancellation counts. A queued reply alone proves nothing.
+    func preflightFailed(_ error: Error) {
+        lock.withLock {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            preflightFailure = error
+        }
+    }
+
+    var failureBeforeStop: Error? {
+        lock.withLock {
+            if negative { return RemoteUploadError.refused }
+            return recorded == .untouched ? preflightFailure : nil
+        }
+    }
 
     init(requiresExclusivePublication: Bool, rejected: @escaping Record = { _ in },
          checkpoint: @escaping Record) {
@@ -80,6 +100,37 @@ final class FolderUploadAttempt: @unchecked Sendable {
         lock.withLock { negative = true }
         try await rejected(.writing)
     }
+
+    /// WRITE replies can arrive while the sender is waiting for an older
+    /// reply. Notify the worker once, without running its journal operation
+    /// on the event loop or tying it to cancellation of the sender.
+    func observeWriteFailure(_ error: Error) {
+        guard Self.refused(error) else { return }
+        lock.withLock {
+            guard observingWrites, recorded == .temporary, !negative else { return }
+            negative = true
+            writeSave = Task.detached(priority: .userInitiated) { [rejected] in
+                try await rejected(.writing)
+            }
+        }
+    }
+
+    /// Stop accepting replies and take the task under the same lock. A late
+    /// reply cannot start a new journal operation after the caller joins it.
+    func endWriteObservations() -> Task<Void, Error>? {
+        lock.withLock {
+            observingWrites = false
+            return writeSave
+        }
+    }
+
+    #if REMOTEFILES_SFTP_BENCHMARK
+    private var observer: FolderPutOccupancy.Observer?
+    var occupancy: FolderPutOccupancy.Observer? {
+        get { lock.withLock { observer } }
+        set { lock.withLock { observer = newValue } }
+    }
+    #endif
 
     /// Do this even when cancelled, before asking about another name or
     /// waiting for a fallback slot. A later RENAME needs its own new intent.

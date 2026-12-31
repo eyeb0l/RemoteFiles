@@ -156,8 +156,12 @@ public struct FolderUploadReview: Identifiable, Sendable {
     public let entries: [Entry]
     /// A private write can only require a comparison of the temporary name.
     /// Publication can require reads of both the final and the temporary name.
-    /// The entire job fits within the private storage budget.
-    public var maximumReadBytes: UInt64 { entries.reduce(0) { $0 + $1.size * ($1.canAcceptFinal ? 2 : 1) } }
+    /// Each comparison probes one byte past the expected end, even for
+    /// empty files. A concurrent append can make that probe return data.
+    /// The job budget bounds sizes and the ledger bounds the name count.
+    public var maximumReadBytes: UInt64 {
+        entries.reduce(0) { $0 + ($1.size + 1) * ($1.canAcceptFinal ? 2 : 1) }
+    }
 
     init(id: UUID = UUID(), jobID: UUID, entries: [Entry]) {
         self.id = id

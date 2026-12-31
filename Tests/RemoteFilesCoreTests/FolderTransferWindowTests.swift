@@ -302,17 +302,114 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(window.files, 1)
     }
 
+    func testSilentFirstPayloadVetoesFastClosuresAndExpandedRefills() {
+        let start = ContinuousClock.now
+        let ids = (0..<100).map { _ in UUID() }
+        var silent = candidate()
+        for (i, id) in ids.enumerated() {
+            XCTAssertTrue(silent.admit(size: 1024, resume: false, active: i, reserved: UInt64(i) * 1024, at: start))
+            silent.observe(.init(totalBytes: 1024), id: id, size: 1024, at: start)
+        }
+        for i in 0..<64 {
+            silent.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: ids[i], size: 1024,
+                           at: start + .milliseconds(150) + .microseconds(100 * i))
+        }
+        for i in 0..<64 {
+            let close = start + .milliseconds(300) + .microseconds(100 * i)
+            silent.observe(.init(receivedBytes: 1024, totalBytes: 1024, isComplete: true), id: ids[i], size: 1024, at: close)
+            silent.finish(ids[i], size: 1024, resume: false, completed: true, at: close)
+        }
+        XCTAssertEqual(silent.files, 32, "Thirty-six overdue peers are still awaiting their first payload")
+        XCTAssertFalse(silent.admit(size: 1024, resume: false, active: 36, reserved: 36 * 1024, at: start + .milliseconds(310)))
+
+        var expanded = candidate()
+        burst(&expanded, at: start)
+        XCTAssertEqual(expanded.files, 192)
+        let opened = start + .milliseconds(500)
+        expanded.observe(.init(totalBytes: 1024), id: UUID(), size: 1024, at: opened)
+        XCTAssertTrue(expanded.admit(size: 1024, resume: false, active: 100, reserved: 100 * 1024, at: opened + .milliseconds(225)))
+        XCTAssertFalse(expanded.admit(size: 1024, resume: false, active: 101, reserved: 101 * 1024,
+                                      at: opened + .milliseconds(225) + .nanoseconds(1)))
+        XCTAssertEqual(expanded.files, 32)
+    }
+
+    func testAllOverlappingPayloadsCountRegardlessOfCloseOrder() {
+        let start = ContinuousClock.now
+        for slowTail in [false, true] {
+            for reverse in [false, true] {
+                var window = candidate()
+                let ids = (0..<100).map { _ in UUID() }
+                let starts = ids.indices.map { i in
+                    let offset = slowTail && i >= 64 ? 10_000 + (i - 64) * 2500 : i * 100
+                    return start + .microseconds(offset)
+                }
+                for i in ids.indices {
+                    XCTAssertTrue(window.admit(size: 1024, resume: false, active: i, reserved: UInt64(i) * 1024, at: starts[i]))
+                    window.observe(.init(totalBytes: 1024), id: ids[i], size: 1024, at: starts[i])
+                }
+                for i in ids.indices {
+                    window.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: ids[i], size: 1024,
+                                   at: starts[i] + .milliseconds(150))
+                }
+                let order = reverse ? Array(ids.reversed()) : ids
+                for (i, id) in order.enumerated() {
+                    let close = start + .milliseconds(300) + .microseconds(i * 100)
+                    window.observe(.init(receivedBytes: 1024, totalBytes: 1024, isComplete: true), id: id, size: 1024, at: close)
+                    window.finish(id, size: 1024, resume: false, completed: true, at: close)
+                    if i == 63 { XCTAssertEqual(window.files, 100, "Other observed payloads have not yet published") }
+                }
+                XCTAssertEqual(window.files, slowTail ? 100 : 192, "The same payloads must decide both CLOSE orders")
+            }
+        }
+    }
+
+    func testEarlierOpenKeepsItsDeadlineAndCanVetoTheNextBurst() {
+        var window = candidate()
+        let start = ContinuousClock.now
+        func report(_ ids: [UUID], _ sample: DownloadProgress, at milliseconds: Int) {
+            for (i, id) in ids.enumerated() {
+                let time = start + .milliseconds(milliseconds) + .microseconds(i * 100)
+                window.observe(sample, id: id, size: 1024, at: time)
+                if sample.isComplete { window.finish(id, size: 1024, resume: false, completed: true, at: time) }
+            }
+        }
+        let first = (0..<64).map { _ in UUID() }, pending = (0..<36).map { _ in UUID() }
+        let next = (0..<96).map { _ in UUID() }
+        let opened = DownloadProgress(totalBytes: 1024)
+        let payload = DownloadProgress(receivedBytes: 1024, totalBytes: 1024)
+        let closed = DownloadProgress(receivedBytes: 1024, totalBytes: 1024, isComplete: true)
+        report(first, opened, at: 0)
+        report(first, payload, at: 150)
+        report(pending, opened, at: 250)
+        report(first, closed, at: 300)
+        XCTAssertEqual(window.files, 192)
+        var silent = window
+        XCTAssertFalse(silent.admit(size: 1024, resume: false, active: 36, reserved: 36 * 1024, at: start + .milliseconds(438)))
+        XCTAssertEqual(silent.files, 32, "Expansion cannot extend the original 187.5 ms first-payload deadline")
+
+        // Each READ takes 150 ms. The 96 new ones arrive in 9.5 ms but
+        // the 132 actually overlapping deliveries take 109.5 ms.
+        report(next, opened, at: 350)
+        report(pending, payload, at: 400)
+        report(next, payload, at: 500)
+        report(pending, closed, at: 550)
+        report(next, closed, at: 650)
+        XCTAssertEqual(window.files, 100, "An earlier OPEN can veto a renewal even though it cannot earn one")
+    }
+
     private func start(_ server: WindowServer, direction: FolderTransfer.Direction = .download,
-                       source: URL? = nil) throws -> (FolderTransferManager, FolderTransfer) {
+                       source: URL? = nil, directory: URL? = nil) throws -> (FolderTransferManager, FolderTransfer) {
         let key = try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
         let profile = ConnectionProfile(name: "Folder", host: "folder.invalid", username: "user",
                                         identityID: UUID(), startingDirectory: "/srv")
         let job = FolderTransfer(profile: profile, name: "Bundle", remotePath: "/srv/Bundle", direction: direction,
                                  trusted: ServerHostKeys(destination: try HostKeyDetails(publicKey: key)))
-        let manager = try FolderTransferManager(directory: temporaryURL())
+        let manager = try FolderTransferManager(directory: directory ?? temporaryURL())
         manager.availableBytes = { _ in Int64.max }
         manager.setForeground(true, sceneID: UUID())
-        try manager.start(job, source: source, service: server)
+        try FolderTransferWorker.$sampling.withValue(server.timeline?.sampling) {
+            try manager.start(job, source: source, service: server)
+        }
         addTeardownBlock { @MainActor in
             if let active = manager.activeID { manager.cancel(active) }
             await server.releaseAll()
@@ -383,6 +480,186 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(manager.items.first?.completedFiles, 100)
     }
 
+    private func verifyBundle(_ job: FolderTransfer, in directory: URL, child: Bool) throws {
+        let reopened = try FolderTransferManager(directory: directory)
+        let saved = try XCTUnwrap(reopened.items.first)
+        XCTAssertEqual(saved.id, job.id)
+        XCTAssertEqual(saved.state, .completed, saved.message ?? "")
+        XCTAssertTrue(saved.discoveryComplete)
+        XCTAssertEqual(saved.failed, 0)
+        XCTAssertEqual(saved.files, 512)
+        XCTAssertEqual(saved.completedFiles, saved.files)
+        XCTAssertEqual(saved.bytes, 512 * 1024)
+        XCTAssertEqual(saved.totalBytes, saved.bytes)
+        let root = try reopened.completedURL(job.id)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).count, 512 + (child ? 1 : 0))
+        if child {
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("child").path).isEmpty)
+        }
+        for i in 0..<512 {
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("file-\(i)")), WindowServer.payload(i, count: 1024))
+        }
+    }
+
+    private func reopenStopped(_ job: FolderTransfer, in directory: URL, child: Bool,
+                               state: FolderTransfer.State = .cancelled) async throws {
+        let reopened = try FolderTransferManager(directory: directory)
+        let saved = try XCTUnwrap(reopened.items.first)
+        XCTAssertEqual(saved.state, state)
+        XCTAssertEqual(saved.completedFiles, 100)
+        XCTAssertEqual(saved.bytes, 100 * 1024)
+        XCTAssertThrowsError(try reopened.completedURL(job.id))
+        let resume = WindowServer(count: 512, bytes: 1024, handles: 192, child: child)
+        await resume.releaseAll()
+        reopened.availableBytes = { _ in Int64.max }
+        reopened.setForeground(true, sceneID: UUID())
+        try reopened.start(saved, source: nil, service: resume)
+        try await waitUntil { reopened.activeID == nil }
+        let attempts = await resume.attempts
+        XCTAssertEqual(Set(attempts.keys), Set(100..<512), "Never reopen committed files")
+        XCTAssertTrue(attempts.values.allSatisfy { $0 == 1 })
+        try verifyBundle(job, in: directory, child: child)
+    }
+
+    func testExpandedRefusalsDrainBeforeRetryAndSurviveCancellation() async throws {
+        for (handles, cancel) in [(191, false), (190, false), (190, true)] {
+            let timeline = WindowTimeline()
+            let server = WindowServer(count: 512, bytes: 1024, handles: handles, timeline: timeline)
+            let directory = temporaryURL()
+            let (manager, job) = try start(server, directory: directory)
+            try await waitUntil("initial automatic cohort") { await server.held == 100 }
+            await server.releaseHeld()
+            try await waitUntil("worker accepted all refusals from the expanded wave") {
+                let held = await server.held
+                return held == handles && timeline.deferred == 192 - handles
+            }
+            let peak = await server.peak, before = await server.attempts
+            XCTAssertEqual(peak, handles)
+            XCTAssertEqual(before.count, 100 + 192)
+            XCTAssertTrue(before.values.allSatisfy { $0 == 1 })
+            if cancel {
+                manager.cancel(job.id)
+                XCTAssertEqual(manager.activeID, job.id, "Cancellation must still join all held reads")
+                try await waitUntil("held reads received cancellation") { timeline.cancelled }
+            } else {
+                await server.releaseHeld(handles - 1)
+                try await waitUntil("one original READ still held") { await server.open == 1 }
+                let during = await server.attempts
+                XCTAssertEqual(during, before, "Neither retries nor fresh work may jump the drain")
+            }
+            await server.releaseAll()
+            try await waitUntil { manager.activeID == nil }
+            let attempts = await server.attempts, early = await server.overlappedRetry, failures = await server.refusals
+            XCTAssertFalse(early)
+            XCTAssertEqual(failures, 192 - handles)
+            if cancel {
+                XCTAssertEqual(attempts, before)
+                try await reopenStopped(job, in: directory, child: false)
+            } else {
+                XCTAssertEqual(attempts.count, 512)
+                XCTAssertEqual(attempts.values.filter { $0 == 2 }.count, 192 - handles)
+                XCTAssertTrue(attempts.values.allSatisfy { (1...2).contains($0) })
+                try verifyBundle(job, in: directory, child: false)
+            }
+        }
+    }
+
+    func testLateChildOpenUsesSharedHandleBudgetAndCancellationJoinsTheDrain() async throws {
+        for cancel in [false, true] {
+            let timeline = WindowTimeline()
+            let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline, child: true)
+            let directory = temporaryURL()
+            let (manager, job) = try start(server, directory: directory)
+            try await waitUntil("root CLOSE reply held") {
+                let held = await server.held, closing = await server.rootClosing
+                return closing && held == 100
+            }
+            await server.releaseHeld()
+            try await waitUntil("extra slots available during root enumeration") { await server.held == 192 }
+            await server.releaseRoot()
+            try await waitUntil("child OPENDIR waiting for file handles") { timeline.waitingForWalk }
+            let premature = await server.childOpens
+            XCTAssertTrue(premature.isEmpty)
+            if cancel {
+                manager.cancel(job.id)
+                XCTAssertEqual(manager.activeID, job.id)
+                try await waitUntil("directory drain cancelled with held reads") { timeline.cancelled }
+            } else {
+                await server.releaseHeld(92)
+                try await waitUntil("child OPENDIR under the original file cap") { await server.childOpens == [100] }
+                await server.releaseOne()
+                try await waitUntil("ordinary work continues during the OPENDIR") {
+                    let held = await server.held, attempts = await server.attempts
+                    return held == 100 && attempts.count == 293
+                }
+                await server.releaseChild()
+                try await waitUntil("empty walk settled, wider work may resume") { await server.held == 192 }
+            }
+            await server.releaseAll()
+            try await waitUntil { manager.activeID == nil }
+            let children = await server.childOpens, failures = await server.refusals, attempts = await server.attempts
+            XCTAssertEqual(failures, 0)
+            XCTAssertEqual(children, cancel ? [] : [100])
+            XCTAssertTrue(attempts.values.allSatisfy { $0 == 1 })
+            if cancel {
+                XCTAssertEqual(attempts.count, 292)
+                try await reopenStopped(job, in: directory, child: true)
+            } else {
+                try verifyBundle(job, in: directory, child: true)
+            }
+        }
+    }
+
+    func testPartiallyDeliveredRootFailureRetiresExpansionWithoutRepeatingTheListing() async throws {
+        let timeline = WindowTimeline()
+        let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline, failListing: true)
+        let (manager, _) = try start(server)
+        try await waitUntil("first wave under a failed listing") { await server.held == 100 }
+        await server.releaseHeld()
+        try await waitUntil("the next ordinary wave continues") { await server.held >= 100 }
+        await server.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let opens = await server.rootOpens, peak = await server.peak
+        XCTAssertEqual(opens, 1)
+        XCTAssertEqual(peak, 100)
+        XCTAssertEqual(manager.items.first?.state, .failed)
+        XCTAssertEqual(manager.items.first?.completedFiles, 512)
+        XCTAssertEqual(manager.items.first?.failed, 1)
+        XCTAssertEqual(manager.items.first?.discoveryComplete, false)
+    }
+
+    func testExpandedSizeChangeAndDescriptorExhaustionNeverPublishTheAffectedFile() async throws {
+        for fault in [WindowServer.Fault.changedSize, .descriptors] {
+            let timeline = WindowTimeline()
+            let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline)
+            let directory = temporaryURL()
+            let (manager, job) = try start(server, directory: directory)
+            try await waitUntil { await server.held == 100 }
+            await server.releaseHeld()
+            try await waitUntil { await server.held == 192 }
+            await server.releaseFault(fault)
+            try await waitUntil("one failed GET returned") { await server.open == 191 }
+            if fault == .descriptors {
+                try await waitUntil("EMFILE cancelled the other GETs") { timeline.cancelled }
+            }
+            await server.releaseAll()
+            try await waitUntil { manager.activeID == nil }
+            let failedIndex = await server.failedIndex, attempts = await server.attempts
+            let index = try XCTUnwrap(failedIndex)
+            let target = FolderLocal(root: directory, job: job).payload.appendingPathComponent("file-\(index)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+            XCTAssertEqual(manager.items.first?.state, .failed)
+            XCTAssertEqual(attempts[index], 1)
+            if fault == .descriptors {
+                XCTAssertEqual(attempts.count, 292)
+                try await reopenStopped(job, in: directory, child: false, state: .failed)
+            } else {
+                XCTAssertEqual(manager.items.first?.failed, 1)
+                XCTAssertEqual(manager.items.first?.completedFiles, 511)
+            }
+        }
+    }
+
     func testCancellationDrainsTheSelectedWindowWithoutAdmittingTheNextFile() async throws {
         for (delay, slots) in [(2, 32), (40, 64), (150, 100)] {
             let server = WindowServer(count: 128, bytes: 1024)
@@ -441,17 +718,56 @@ final class FolderTransferWindowTests: XCTestCase {
     }
 }
 
+/// The server advances one READ round trip when it releases a held wave.
+/// A small positive tick also gives each payload a distinct arrival time.
+private final class WindowTimeline: Sendable {
+    private let instant = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+    private let drains = OSAllocatedUnfairLock(initialState: (walk: false, refused: 0, cancelled: false))
+    var waitingForWalk: Bool { drains.withLock { $0.walk } }
+    var deferred: Int { drains.withLock { $0.refused } }
+    var cancelled: Bool { drains.withLock { $0.cancelled } }
+    func cancel() { drains.withLock { $0.cancelled = true } }
+    func advance() { instant.withLock { $0 += .milliseconds(150) } }
+    var sampling: FolderTransferWorker.Sampling {
+        .init(clock: { [instant] in
+            instant.withLock { now in
+                now += .microseconds(10)
+                return now
+            }
+        }, capacity: { 192 }, draining: { [drains] event in
+            drains.withLock { state in
+                switch event {
+                case .directories: state.walk = true
+                case .refused(let count): state.refused = count
+                }
+            }
+        })
+    }
+}
+
 /// Hold each accepted file until the test releases it. The worker owns real
 /// local files, reservations, journal commits and progress on both paths.
 private actor WindowServer: FolderTransferService, FolderTransferTimingReporting {
+    enum Fault: Sendable { case changedSize, descriptors }
+    private var nextFault: Fault?
+    private(set) var failedIndex: Int?
     nonisolated let folderTiming = FolderTransferTiming()
+    nonisolated let timeline: WindowTimeline?
     private let count: Int
     private let bytes: Int
     private let handles: Int
     private let errors: Bool
+    private let child: Bool
+    private let failListing: Bool
     private var holding = true
     private var waiting: [CheckedContinuation<Void, Never>] = []
-    private var open = 0, originals = 0
+    private var rootClose, childOpen: CheckedContinuation<Void, Never>?
+    private var active = Set<Int>(), draining = Set<Int>()
+    private(set) var peak = 0
+    private(set) var rootOpens = 0
+    private(set) var childOpens: [Int] = []
+    var rootClosing: Bool { rootClose != nil }
+    var open: Int { active.count }
     private(set) var attempts: [Int: Int] = [:]
     private(set) var refusals = 0
     private(set) var overlappedRetry = false
@@ -459,11 +775,15 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     private(set) var published: Set<UUID> = []
     var held: Int { waiting.count }
 
-    init(count: Int, bytes: Int, handles: Int = 100, errors: Bool = false) {
+    init(count: Int, bytes: Int, handles: Int = 100, errors: Bool = false,
+         timeline: WindowTimeline? = nil, child: Bool = false, failListing: Bool = false) {
         self.count = count
         self.bytes = bytes
         self.handles = handles
         self.errors = errors
+        self.timeline = timeline
+        self.child = child
+        self.failListing = failListing
     }
 
     private func hold() async throws {
@@ -471,16 +791,34 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         try Task.checkCancellation()
     }
     func releaseOne() { waiting.removeLast().resume() }
-    func releaseHeld() {
-        while let next = waiting.popLast() { next.resume() }
+    func releaseFault(_ fault: Fault) {
+        nextFault = fault
+        timeline?.advance()
+        releaseOne()
     }
+    func releaseHeld(_ count: Int? = nil) {
+        timeline?.advance()
+        for _ in 0..<(count ?? waiting.count) { releaseOne() }
+    }
+    func releaseRoot() { rootClose?.resume(); rootClose = nil }
+    func releaseChild() { childOpen?.resume(); childOpen = nil }
     func releaseAll() {
         holding = false
         releaseHeld()
+        releaseRoot()
+        releaseChild()
     }
     func prepare(_ job: FolderTransfer) async throws { XCTAssertEqual(job.remotePath, "/srv/Bundle") }
     func list(_ path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        if child && path == "/srv/Bundle/child" {
+            childOpens.append(open)
+            guard open < handles else { throw RemoteFileError.operationFailed("Shared handle limit") }
+            if holding { await withCheckedContinuation { childOpen = $0 } }
+            try Task.checkCancellation()
+            return
+        }
         XCTAssertEqual(path, "/srv/Bundle")
+        rootOpens += 1
         folderTiming.record(lookup: .milliseconds(150), followUp: .milliseconds(170))
         let entries = (0..<count).map { index in
             RemoteEntry(name: "file-\(index)", path: path + "/file-\(index)", kind: .file, size: UInt64(bytes))
@@ -492,6 +830,14 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         } else {
             try await receive(Array(entries.prefix(98)))
             if count > 98 { try await receive(Array(entries.dropFirst(98))) }
+        }
+        if failListing { throw RemoteFileError.permissionDenied }
+        if child {
+            try await receive([RemoteEntry(name: "child", path: path + "/child", kind: .directory)])
+            // The server has freed this handle. Delay the CLOSE reply so the
+            // next directory can race a full wave of already accepted GETs.
+            if holding { await withCheckedContinuation { rootClose = $0 } }
+            try Task.checkCancellation()
         }
     }
     func create(_ path: String) async throws { XCTAssertEqual(path, "/srv/Bundle") }
@@ -517,6 +863,8 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     func finish() async {
         XCTAssertEqual(open, 0)
         XCTAssertTrue(waiting.isEmpty)
+        XCTAssertNil(rootClose)
+        XCTAssertNil(childOpen)
     }
 
     private func begin(_ path: String) throws -> Int {
@@ -536,26 +884,41 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         XCTAssertNil(resume)
         XCTAssertEqual(limit, bytes)
         XCTAssertEqual(size, UInt64(bytes))
-        let original = attempts[index] == 1
-        if !original && originals > 0 { overlappedRetry = true }
-        if open >= handles || (errors && index == 0) {
+        if attempts[index] != 1 && !draining.isEmpty { overlappedRetry = true }
+        if open + (childOpen == nil ? 0 : 1) >= handles || (errors && index == 0) {
+            if refusals == 0 { draining = active }
             refusals += 1
             throw try refusal()
         }
         if errors && index == 2 { throw RemoteFileError.permissionDenied }
-        open += 1
-        if original { originals += 1 }
+        XCTAssertTrue(active.insert(index).inserted)
+        peak = max(peak, open)
         defer {
-            open -= 1
-            if original { originals -= 1 }
+            active.remove(index)
+            draining.remove(index)
         }
         await progress(.init(totalBytes: size))
         if errors && index == 1 { throw try refusal() }
-        try await hold()
-        try Data(repeating: UInt8(index), count: bytes).write(to: url, options: .protectedUnlessOpen)
+        try await withTaskCancellationHandler {
+            try await hold()
+        } onCancel: { [timeline] in timeline?.cancel() }
+        let fault = nextFault
+        if let fault {
+            nextFault = nil
+            failedIndex = index
+            if fault == .descriptors { throw POSIXError(.EMFILE) }
+        }
+        try Self.payload(index, count: bytes).write(to: url, options: .protectedUnlessOpen)
         if bytes > 0 { await progress(.init(receivedBytes: UInt64(bytes), totalBytes: size)) }
         await progress(.init(receivedBytes: UInt64(bytes), totalBytes: size, isComplete: true))
-        return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file, size: size, modifiedAt: date)
+        let finalSize = fault == .changedSize ? UInt64(bytes + 1) : size
+        return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file, size: finalSize, modifiedAt: date)
+    }
+
+    static func payload(_ index: Int, count: Int) -> Data {
+        var result = Data(repeating: UInt8(truncatingIfNeeded: index), count: count)
+        if index > 255, count > 1 { result[1] ^= UInt8(truncatingIfNeeded: index >> 8) }
+        return result
     }
 
     func put(_ path: String, from url: URL, id: UUID, version: TransferSourceVersion, resume: Bool,

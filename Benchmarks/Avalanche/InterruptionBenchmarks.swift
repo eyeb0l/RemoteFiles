@@ -143,7 +143,7 @@ final class InterruptionBenchmarks: XCTestCase {
                 let entries = review.entries.map(ReviewEntry.init).sorted { $0.id.uuidString < $1.id.uuidString }
                 let json = String(decoding: try JSONEncoder().encode(entries), as: UTF8.self)
                 Self.report("REVIEW \(review.jobID) \(review.maximumReadBytes) \(json)")
-                let maximum = expected.reduce(UInt64(0)) { $0 + $1.size * ($1.canAcceptFinal ? 2 : 1) }
+                let maximum = expected.reduce(UInt64(0)) { $0 + ($1.size + 1) * ($1.canAcceptFinal ? 2 : 1) }
                 try require(review.jobID == retry && entries == expected && review.maximumReadBytes == maximum,
                             "Upload review differs from ledger")
                 try manager.recover(review, profile: fixture.profile, trusted: fixture.trusted, service: fixture.service)

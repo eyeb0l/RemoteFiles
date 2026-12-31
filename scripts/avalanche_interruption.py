@@ -373,7 +373,7 @@ def check_upload_retry(record, expected, destination, previous, members, publish
     matched = before["matchedBeforeRetry"] if authorised else []
     if authorised:
         proof = dict(event="REVIEW", id=before["job"]["id"], entries=intents,
-                     maximumReadBytes=sum(entry["size"] * (2 if entry["canAcceptFinal"] else 1) for entry in intents))
+                     maximumReadBytes=sum((entry["size"] + 1) * (2 if entry["canAcceptFinal"] else 1) for entry in intents))
         check(retry.get("review") == proof, "public review differs from durable publication intents")
         missing = before["missingBeforeRetry"]
         uploaded = final["uploadedAfterReview"] = []

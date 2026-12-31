@@ -8,6 +8,8 @@ enum FolderPublicationResult: Equatable, Sendable {
 }
 
 extension FolderSFTPService {
+    static let maximumReviewMembers = 160
+
     /// Only for the previously journalled attempts the person agreed to check.
     /// A write intent permits checking a private prefix only. A publication
     /// intent permits checking both complete names, regardless of their writer.
@@ -108,7 +110,7 @@ extension FolderSFTPService {
     /// directory. Neither the number of passes nor retained names scale with its width.
     private static func plan(_ members: [FolderMember], root: UUID,
                              directories: [Data: UUID]) throws -> [UUID: Branch] {
-        guard members.count <= 160 else { throw FolderTransferFailure.invalid }
+        guard members.count <= maximumReviewMembers else { throw FolderTransferFailure.invalid }
         var branches = [root: Branch()]
         var names = Set<Data>(), ids = Set<UUID>()
         var remaining = UInt64(DownloadManager.maximumStoredBytes)
@@ -149,28 +151,8 @@ extension FolderSFTPService {
 
     private static func markerName(_ id: UUID) -> String { UploadRequest.partialName(for: id) + ".folder" }
 
-    private actor Selection {
-        let wanted: Set<Data>
-        var found: [Data: RemoteEntry] = [:]
-
-        init(_ wanted: Set<Data>) { self.wanted = wanted }
-
-        func accept(_ page: [RemoteEntry]) throws {
-            try Task.checkCancellation()
-            for entry in page {
-                let key = Data(entry.name.utf8)
-                guard wanted.contains(key) else { continue }
-                guard found.updateValue(entry, forKey: key) == nil else { throw Mismatch.changed }
-            }
-        }
-    }
-
     private func select(_ names: Set<Data>, in path: String, root: String) async throws -> [Data: RemoteEntry] {
-        let selection = Selection(names)
-        try await host.enumerateForTransfer(profile: job.profile, path: path, canonicalRoot: root) {
-            try await selection.accept($0)
-        }
-        return await selection.found
+        try await host.selectForUploadRecovery(profile: job.profile, path: path, canonicalRoot: root, names: names)
     }
 
     private struct Pair: Equatable, Sendable {

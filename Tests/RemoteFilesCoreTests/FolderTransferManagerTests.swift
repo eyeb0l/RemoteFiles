@@ -1,6 +1,8 @@
 @testable import Citadel
 import Crypto
 import Foundation
+import NIOCore
+import NIOPosix
 import NIOSSH
 import SQLite3
 import XCTest
@@ -20,6 +22,7 @@ private func listed(_ path: String, kind: RemoteEntry.Kind = .file, size: UInt64
 private actor FolderServer: FolderTransferService {
     enum Call: Hashable, Sendable {
         case prepare, list(String), delivered(String, Int), details(String)
+        case writesQueued(String)
         case create(String), establish(String), established(String), confirm(String), release(String), released(String)
         case get(String), partial(String), received(String), put(String), published(String), checking(String), finish
         case fallback(String), beforeName(String), wrote(String)
@@ -61,7 +64,8 @@ private actor FolderServer: FolderTransferService {
     private var refusals: Set<Call>
     private var lostReplies = Set<String>()
     private var lateConflicts = Set<String>()
-    enum Interruption {
+    enum Interruption: Equatable {
+        case pipelinedWrite(refused: Bool, beforeDrain: Bool)
         case openDenied, deniedThenCancelled, writeDeniedThenCancelled, lostOpen, refusedFinal, refusedThenCancelled, fallback
         case closeDenied
     }
@@ -285,6 +289,9 @@ private actor FolderServer: FolderTransferService {
             case .writeDeniedThenCancelled:
                 try await attempt.dataFailed(refusal)
                 throw CancellationError()
+            case .pipelinedWrite(let refused, let beforeDrain):
+                try await interruptWrites(key, data: data, attempt: attempt, refused: refused, beforeDrain: beforeDrain)
+                throw FolderTransferFailure.invalid
             case .refusedFinal, .refusedThenCancelled, .fallback:
                 try await attempt.beforePublication()
                 attempt.requestingPublication()
@@ -306,6 +313,45 @@ private actor FolderServer: FolderTransferService {
         await record(.published(key))
         return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file,
                            size: UInt64(data.count), modifiedAt: version.modifiedAt)
+    }
+
+    private(set) var pendingWrite: (attempt: FolderUploadAttempt, firstClosed: LockedTestFlag)?
+
+    /// The second status arrives before Pause closes the channel and fails
+    /// the first request. Neither exit path ever awaits the second future.
+    private func interruptWrites(_ key: String, data: Data, attempt: FolderUploadAttempt,
+                                 refused: Bool, beforeDrain: Bool) async throws {
+        let loop = MultiThreadedEventLoopGroup.singleton.next()
+        let first = loop.makePromise(of: Void.self), second = loop.makePromise(of: Void.self)
+        let closed = LockedTestFlag(), answered = LockedTestFlag()
+        let close: @Sendable () -> Void = {
+            if closed.setOnce() { first.fail(SFTPError.connectionClosed) }
+        }
+        pendingWrite = (attempt, closed)
+        defer {
+            pendingWrite = nil
+            close()
+            if !answered.isSet { second.fail(SFTPError.connectionClosed) }
+        }
+        try await TransferIdleDeadline.run(idle: .seconds(15), clock: ContinuousClock(), close: close) { [self] activity in
+            let writer = PipelinedWriter(sendWrite: { _, offset in (offset == 0 ? first : second).futureResult },
+                                         offset: 0, total: UInt64(data.count), activity: activity,
+                                         reportInterval: .zero, progress: { _ in })
+            try await writer.send(attempt: attempt) { sink in
+                try await sink(Data(data.prefix(1)))
+                try await sink(Data(data.dropFirst()))
+                _ = answered.setOnce()
+                second.fail(SFTPMessage.Status(requestId: 2, errorCode: refused ? .permissionDenied : .connectionLost,
+                                               message: "private server diagnostic", languageTag: ""))
+                try await loop.submit { () }.get()
+                XCTAssertEqual(attempt.receivedRefusal, refused)
+                await self.record(.writesQueued(key))
+                // The staged source checks cancellation after its last sink.
+                // Otherwise finish() sees the first request's channel error.
+                if beforeDrain { try Task.checkCancellation() }
+            }
+        }
+        XCTFail("A failed WRITE cannot finish the transfer")
     }
 
     func reconcile(_ members: [FolderMember], in locations: FolderLocal,
@@ -1105,7 +1151,7 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(review.jobID, item.id)
         XCTAssertEqual(review.entries.map(\.path), ["lost"])
         XCTAssertEqual(review.entries.first?.temporaryPath, UploadRequest.partialName(for: try XCTUnwrap(writes.first?.id)))
-        XCTAssertEqual(review.maximumReadBytes, 6)
+        XCTAssertEqual(review.maximumReadBytes, 8)
         try start(refused, in: restored, service: server, review: review)
         let accepted = try await drained(restored, item.id)
         XCTAssertEqual(accepted.state, .completed, accepted.message ?? "")
@@ -1211,6 +1257,92 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(remaining.entries.map(\.canAcceptFinal), [false])
     }
 
+    func testFailedCompletionCommitPreservesReviewAndTheStorageErrorIncludingOnPause() async throws {
+        for pause in [true, false] {
+            let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+            let locations = FolderLocal(root: directory, job: item)
+            let server = FolderServer(locations, holding: [.published("saved")])
+            try Data([1, 2]).write(to: source.appendingPathComponent("saved"))
+            let queue = try manager(directory)
+            try start(item, source: source, in: queue, service: server)
+            try await waitFor(.published("saved"), on: server, in: queue)
+
+            // A reader that outlives the drain blocks COMMIT but allows
+            // rollback. The last durable row is still a publication intent.
+            var reader: OpaquePointer?
+            defer { if let reader { sqlite3_close(reader) } }
+            let database = locations.ledger.appendingPathComponent("members.sqlite")
+            XCTAssertEqual(sqlite3_open_v2(database.path, &reader, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+            let query = "PRAGMA query_only=ON; BEGIN; SELECT * FROM members"
+            XCTAssertEqual(sqlite3_exec(reader, query, nil, nil, nil), SQLITE_OK)
+            if pause { queue.pause(item.id) }
+            await server.unblock(.published("saved"))
+            let stopped = try await drained(queue, item.id)
+            XCTAssertEqual(sqlite3_close(reader), SQLITE_OK)
+            reader = nil
+
+            XCTAssertEqual(stopped.state, pause ? .paused : .failed)
+            XCTAssertEqual(stopped.message, FolderLedger.Failure.database(SQLITE_BUSY).errorDescription)
+            XCTAssertEqual(stopped.completedFiles, 0)
+            XCTAssertEqual(stopped.bytes, 0)
+            XCTAssertEqual(stopped.awaitingConfirmation, 1)
+            XCTAssertTrue(stopped.canRetry)
+            XCTAssertTrue(stopped.discoveryComplete)
+            XCTAssertEqual(try member("saved", in: locations).state, .publishing)
+            let reopened = try manager(directory)
+            XCTAssertEqual(reopened.items.first, stopped)
+            let review = try await reopened.reviewUpload(item.id)
+            XCTAssertEqual(review.entries.map(\.path), ["saved"])
+            XCTAssertEqual(review.entries.map(\.canAcceptFinal), [true])
+            XCTAssertEqual(review.entries.count, reopened.items.first?.awaitingConfirmation)
+        }
+    }
+
+    func testReviewRollbackRetainsTheSaveErrorAfterAConflictAndDuringPause() async throws {
+        for pause in [false, true] {
+            let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+            let locations = FolderLocal(root: directory, job: item)
+            let queue = try manager(directory), server = FolderServer(locations)
+            try Data([1, 2]).write(to: source.appendingPathComponent("lost"))
+            await server.loseReply(for: "lost")
+            try start(item, source: source, in: queue, service: server)
+            let stopped = try await drained(queue, item.id)
+            let review = try await queue.reviewUpload(item.id)
+            XCTAssertEqual(review.entries.map(\.path), ["lost"])
+            await server.setRemote(Data([3, 4]), at: "lost")
+            await server.hold(.checking("lost"))
+            await server.hold(.finish)
+            try start(stopped, in: queue, service: server, review: review)
+            try await waitFor(.checking("lost"), on: server, in: queue)
+
+            // The conflict is observed but its journal change cannot commit.
+            // Release the reader before the final snapshot and close succeed.
+            var reader: OpaquePointer?
+            defer { if let reader { sqlite3_close(reader) } }
+            let db = locations.ledger.appendingPathComponent("members.sqlite")
+            XCTAssertEqual(sqlite3_open_v2(db.path, &reader, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+            let query = "PRAGMA query_only=ON; BEGIN; SELECT * FROM members"
+            XCTAssertEqual(sqlite3_exec(reader, query, nil, nil, nil), SQLITE_OK)
+            await server.unblock(.checking("lost"))
+            try await waitFor(.finish, on: server, in: queue)
+            XCTAssertEqual(sqlite3_close(reader), SQLITE_OK)
+            reader = nil
+            if pause { queue.pause(item.id) }
+            await server.unblock(.finish)
+            let result = try await drained(queue, item.id)
+            XCTAssertEqual(result.state, pause ? .paused : .failed)
+            XCTAssertEqual(result.message, FolderLedger.Failure.database(SQLITE_BUSY).errorDescription)
+            XCTAssertEqual(result.failed, stopped.failed)
+            XCTAssertEqual(result.completedFiles, 0)
+            XCTAssertEqual(result.awaitingConfirmation, 1)
+            XCTAssertEqual(try member("lost", in: locations).state, .publishing)
+            let reopened = try manager(directory)
+            XCTAssertEqual(reopened.items.first, result)
+            let pending = try await reopened.reviewUpload(item.id)
+            XCTAssertEqual(pending.entries.map(\.path), ["lost"])
+        }
+    }
+
     func testAConflictCannotMaskTheFailureToSaveItsCorrection() async throws {
         let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
         let locations = FolderLocal(root: directory, job: item)
@@ -1232,6 +1364,7 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(sqlite3_close(reader), SQLITE_OK)
         reader = nil
         XCTAssertEqual(try member("taken", in: locations).state, .publishing)
+        XCTAssertEqual(stopped.awaitingConfirmation, 1)
         let reopened = try manager(directory)
         let review = try await reopened.reviewUpload(item.id)
         XCTAssertEqual(review.entries.map(\.path), ["taken"])
@@ -1253,6 +1386,187 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertNotNil(refused.problem)
         let reopened = try manager(directory)
         XCTAssertEqual(reopened.items.first?.failed, 1)
+    }
+
+    func testPauseRetainsAnOutOfOrderWriteRefusalBehindAClosedRequest() async throws {
+        try await checkInterruptedWrites(beforeDrain: false)
+    }
+
+    func testPauseRetainsAWriteRefusalWhenTheSourceStopsBeforeDrain() async throws {
+        try await checkInterruptedWrites(beforeDrain: true)
+    }
+
+    private func checkInterruptedWrites(beforeDrain: Bool) async throws {
+        for refused in [true, false] {
+            let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+            let locations = FolderLocal(root: directory, job: item)
+            let queued = FolderServer.Call.writesQueued("sent")
+            let queue = try manager(directory), server = FolderServer(locations, holding: [queued])
+            let cancelled = expectation(description: "Pause reached the source with both writes submitted")
+            await server.observeCancellation(queued, using: cancelled)
+            try Data([1, 2]).write(to: source.appendingPathComponent("sent"))
+            await server.interruptOnce("sent", at: .pipelinedWrite(refused: refused, beforeDrain: beforeDrain))
+            try start(item, source: source, in: queue, service: server)
+            try await waitFor(queued, on: server, in: queue)
+            queue.pause(item.id)
+            await fulfillment(of: [cancelled], timeout: 5)
+            await server.unblock(queued)
+            let stopped = try await drained(queue, item.id)
+            let restored = try manager(directory)
+            let reopened = try XCTUnwrap(restored.items.first)
+            for snapshot in [stopped, reopened] {
+                XCTAssertEqual(snapshot.state, .paused)
+                XCTAssertEqual(snapshot.failed, refused ? 1 : 0)
+                XCTAssertEqual(snapshot.awaitingConfirmation, 1)
+                XCTAssertEqual(snapshot.completedFiles, 0)
+                XCTAssertEqual(snapshot.bytes, 0)
+            }
+            let saved = try member("sent", in: locations)
+            XCTAssertEqual(saved.state, .writing)
+            XCTAssertEqual(saved.problem != nil, refused)
+            XCTAssertFalse(saved.problem?.contains("private server diagnostic") == true)
+            let review = try await restored.reviewUpload(item.id)
+            XCTAssertEqual(review.entries.map(\.canAcceptFinal), [false])
+            XCTAssertEqual(review.maximumReadBytes, 3)
+        }
+    }
+
+    func testWriteRefusalReachesTheJournalWhileTheFirstReplyIsStillHeld() async throws {
+        for refused in [true, false] {
+            let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+            let locations = FolderLocal(root: directory, job: item)
+            let queue = try manager(directory), server = FolderServer(locations)
+            try Data([1, 2]).write(to: source.appendingPathComponent("sent"))
+            await server.interruptOnce("sent", at: .pipelinedWrite(refused: refused, beforeDrain: false))
+            try start(item, source: source, in: queue, service: server)
+            // No source gate or stop request. The sender can enter finish(),
+            // but WRITE 1 cannot complete until the channel is closed.
+            try await waitUntil("the second WRITE status", within: .seconds(10)) {
+                if queue.activeID == nil { return true }
+                return await server.calls.contains(.writesQueued("sent"))
+            }
+            let pending = await server.pendingWrite
+            let held = try XCTUnwrap(pending)
+            // Observe only a save already started by the reply callback.
+            let save = held.attempt.writeRefusalSave
+            XCTAssertEqual(save != nil, refused)
+            try await save?.value
+            XCTAssertEqual(held.attempt.outcome, .temporary)
+            XCTAssertFalse(held.firstClosed.isSet)
+
+            // One file, no pending journal activity. Reopen a copy without
+            // disturbing the live connection or triggering graceful drain.
+            let snapshot = temporaryURL()
+            try files.copyItem(at: locations.ledger, to: snapshot)
+            let store = try FolderLedger(directory: snapshot, create: false)
+            let row = try XCTUnwrap(store.member(path: "sent"))
+            let totals = try store.totals()
+            try store.close()
+            XCTAssertEqual(row.state, .writing)
+            XCTAssertEqual(row.problem, refused ? RemoteUploadError.refused.localizedDescription : nil)
+            XCTAssertEqual(totals.failed, refused ? 1 : 0)
+            XCTAssertEqual(totals.publishing, 1)
+            XCTAssertEqual(totals.completedFiles, 0)
+            XCTAssertEqual(totals.completedBytes, 0)
+            XCTAssertFalse(held.firstClosed.isSet)
+            XCTAssertEqual(queue.activeID, item.id)
+            queue.pause(item.id)
+            let stopped = try await drained(queue, item.id)
+            XCTAssertEqual(stopped.state, .paused)
+            XCTAssertEqual(stopped.failed, totals.failed)
+        }
+    }
+
+    func testWriterKeepsTheAwaitedStatusAndRecordsMultipleRefusalsOnlyOnce() async throws {
+        let loop = MultiThreadedEventLoopGroup.singleton.next()
+        let events = LockedList<FolderMember.State>()
+        let attempt = FolderUploadAttempt(requiresExclusivePublication: false, rejected: { phase in
+            XCTAssertFalse(loop.inEventLoop)
+            events.add(phase)
+        }, checkpoint: { _ in })
+        try await attempt.beforeCreation()
+        attempt.requestingCreation()
+        let denied = SFTPMessage.Status(requestId: 1, errorCode: .permissionDenied, message: "denied", languageTag: "")
+        let later = SFTPMessage.Status(requestId: 2, errorCode: .failure, message: "failed", languageTag: "")
+        let first = loop.makePromise(of: Void.self)
+        let writer = PipelinedWriter(sendWrite: { _, offset in
+            if offset == 0 { return first.futureResult }
+            return loop.makeFailedFuture(SFTPError.errorStatus(later))
+        }, offset: 0, total: 2, activity: .ignored, reportInterval: .zero, progress: { _ in })
+        do {
+            try await writer.send(attempt: attempt) { sink in
+                defer { first.fail(denied) }
+                try await sink(Data([1]))
+                try await sink(Data([2]))
+                // The later request's refusal must be saved first without
+                // changing the status thrown in the writer's request order.
+                try await loop.submit { () }.get()
+                let save = try XCTUnwrap(attempt.writeRefusalSave)
+                try await save.value
+                XCTAssertEqual(events.values, [.writing])
+            }
+            XCTFail("Neither WRITE was accepted")
+        } catch let status as SFTPMessage.Status {
+            XCTAssertEqual(status.requestId, 1)
+            XCTAssertEqual(status.errorCode, .permissionDenied)
+        }
+        XCTAssertEqual(events.values, [.writing])
+        let save = try XCTUnwrap(attempt.endWriteObservations())
+        try await save.value
+        XCTAssertEqual(events.values, [.writing])
+        XCTAssertTrue(attempt.receivedRefusal)
+        XCTAssertEqual(attempt.outcome, .temporary)
+    }
+
+    func testWriterDoesNotWaitForAnUnansweredWriteAndCanRecordItsDenialDuringClose() async throws {
+        try await checkLateWriteRefusal(afterClose: false)
+    }
+
+    func testWriterCannotStartAJournalUpdateAfterCleanupHasEnded() async throws {
+        try await checkLateWriteRefusal(afterClose: true)
+    }
+
+    private func checkLateWriteRefusal(afterClose: Bool) async throws {
+        let loop = MultiThreadedEventLoopGroup.singleton.next(), events = LockedList<FolderMember.State>()
+        let attempt = FolderUploadAttempt(requiresExclusivePublication: false, rejected: { phase in
+            XCTAssertFalse(loop.inEventLoop)
+            events.add(phase)
+        }, checkpoint: { _ in })
+        try await attempt.beforeCreation()
+        attempt.requestingCreation()
+        let reply = loop.makePromise(of: Void.self)
+        let writer = PipelinedWriter(sendWrite: { _, _ in reply.futureResult }, offset: 0, total: 1, activity: .ignored,
+                                     reportInterval: .zero, progress: { _ in })
+        let finished = LockedTestFlag()
+        let send = Task {
+            defer { _ = finished.setOnce() }
+            try await writer.send(attempt: attempt) { sink in
+                try await sink(Data([1]))
+                throw CancellationError()
+            }
+        }
+        do {
+            try await waitUntil("the aborted source to return without a WRITE reply", within: .seconds(5)) { finished.isSet }
+        } catch {
+            reply.fail(SFTPError.connectionClosed)
+            send.cancel()
+            throw error
+        }
+        XCTAssertFalse(attempt.receivedRefusal)
+        XCTAssertTrue(events.values.isEmpty)
+        if afterClose { XCTAssertNil(attempt.endWriteObservations()) }
+        let denied = SFTPMessage.Status(requestId: 1, errorCode: .permissionDenied, message: "denied", languageTag: "")
+        reply.fail(SFTPError.errorStatus(denied))
+        try await loop.submit { () }.get()
+        XCTAssertEqual(attempt.receivedRefusal, !afterClose)
+        do {
+            try await send.value
+            XCTFail("A source cancellation must propagate")
+        } catch is CancellationError {}
+        let save = attempt.endWriteObservations()
+        XCTAssertEqual(save != nil, !afterClose)
+        try await save?.value
+        XCTAssertEqual(events.values, afterClose ? [] : [.writing])
     }
 
     func testPendingFallbackRetainsTheNegativeReceiptWithoutReportingAFailedFile() async throws {
@@ -1357,7 +1671,7 @@ final class FolderTransferManagerTests: XCTestCase {
             XCTAssertEqual(try member("sent", in: locations).state, .writing)
             let restored = try manager(directory)
             let review = try await restored.reviewUpload(item.id)
-            XCTAssertEqual(review.maximumReadBytes, 3)
+            XCTAssertEqual(review.maximumReadBytes, 4)
             XCTAssertEqual(review.entries.map(\.canAcceptFinal), [false])
             // Deliberately make the service return .identical. The worker
             // itself must enforce the narrower permission from the ledger.
@@ -1398,7 +1712,7 @@ final class FolderTransferManagerTests: XCTestCase {
         try start(item, source: source, in: queue, service: server)
         let stopped = try await drained(queue, item.id)
         let review = try await queue.reviewUpload(item.id)
-        XCTAssertEqual(review.maximumReadBytes, 0)
+        XCTAssertEqual(review.maximumReadBytes, 2)
         queue.removeScene(scene)
         queue.setForeground(true, sceneID: scene)
         XCTAssertThrowsError(try start(stopped, in: queue, service: server, review: review))

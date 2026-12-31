@@ -33,6 +33,7 @@ final class TransferBenchmarks: XCTestCase {
 
     struct Setup {
         let request: Request
+        let putArm: FolderPutOccupancy.Arm?
         let source: URL
         let output: URL
         let work: URL
@@ -55,6 +56,7 @@ final class TransferBenchmarks: XCTestCase {
             output = tree.appendingPathComponent("output")
             work = base.appendingPathComponent("client")
             request = try JSONDecoder().decode(Request.self, from: Data(contentsOf: base.appendingPathComponent("request.json")))
+            putArm = try request.putOccupancyArm(env["REMOTEFILES_AVALANCHE_PUT_OCCUPANCY"])
             if request.omitListedSizes == true && (request.mode != "folderget" || !request.observe) {
                 throw Failure("Omitting listed sizes requires a counted folder download")
             }
@@ -188,6 +190,9 @@ final class TransferBenchmarks: XCTestCase {
         let verify = ContinuousClock.now
         try check()
         var times = time.snapshot()
+        if let arm = setup.putArm {
+            try request.validatePutOccupancy(arm: arm, settings: settings, metrics: times, outstanding: requests?.maximumOutstanding)
+        }
         times["stateCheckMS"] = (ContinuousClock.now - verify) / .milliseconds(1)
         if request.observe { times["requestCaptureMS"] = captureMS }
         times["sourceConnections"] = Double(transport.connections - original.connections)

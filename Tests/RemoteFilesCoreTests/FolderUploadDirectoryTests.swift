@@ -1,4 +1,6 @@
 import Foundation
+import NIOCore
+import NIOPosix
 import NIOSSH
 import XCTest
 @testable import RemoteFilesCore
@@ -36,11 +38,81 @@ final class FolderUploadDirectoryTests: XCTestCase {
         return result
     }
 
+    func testSerialServiceBudgetCoversWideLevelsAndThreeRequestRetirement() {
+        let deadline = Duration.seconds(15)
+        for milliseconds in [40, 100, 200, 400, 500, 1000] {
+            let cost = Duration.milliseconds(milliseconds)
+            var window = FolderUploadDirectoryWindow(.init(lookup: cost, followUp: cost))
+            // One independent request chain cannot establish parallelism.
+            for _ in 0..<64 { XCTAssertFalse(window.needsTrial(ready: 1)) }
+            XCTAssertLessThanOrEqual(window.creations, 8)
+            XCTAssertLessThanOrEqual(window.markers, 16)
+            // Serial service of every request from the first siblings. Each
+            // directory uses two management calls with two requests each.
+            if window.needsTrial(ready: 64) {
+                window.finishTrial(elapsed: cost * (4 * window.creations))
+            }
+            XCTAssertLessThanOrEqual(window.creations, 8)
+            XCTAssertLessThanOrEqual(window.markers, 16)
+            XCTAssertLessThan(cost * (2 * window.creations), deadline)
+            XCTAssertLessThan(cost * (3 * window.markers), deadline)
+            XCTAssertFalse(window.needsTrial(ready: 64))
+            if milliseconds >= 100 { XCTAssertGreaterThan(cost * (3 * 64), deadline) }
+            if milliseconds >= 200 { XCTAssertGreaterThan(cost * (2 * 64), deadline) }
+        }
+    }
+
+    func testFullTrialIsRequiredAndItsAwardStillRespectsTheSerialCeiling() {
+        for (milliseconds, cap) in [(10, 32), (40, 64), (100, 32), (200, 16)] {
+            let cost = Duration.milliseconds(milliseconds)
+            var window = FolderUploadDirectoryWindow(.init(lookup: cost, followUp: cost))
+            XCTAssertTrue(window.needsTrial(ready: 8))
+            var slow = window
+            slow.finishTrial(elapsed: cost * 6 + .milliseconds(1))
+            XCTAssertEqual(slow.creations, 8)
+            XCTAssertEqual(slow.markers, 16)
+            var failed = window
+            failed.backOff()
+            failed.finishTrial(elapsed: cost * 4)
+            XCTAssertEqual(failed.creations, 8)
+            window.finishTrial(elapsed: cost * 4)
+            XCTAssertEqual(window.creations, cap)
+            XCTAssertEqual(window.markers, cap)
+            XCTAssertLessThanOrEqual(cost * (3 * cap), .seconds(10))
+            window.backOff()
+            XCTAssertEqual(window.creations, 8)
+            XCTAssertEqual(window.markers, 16)
+            XCTAssertFalse(window.needsTrial(ready: 64))
+        }
+    }
+
+    func testSerialServerRetiresSixtyFourSiblingsWithoutWidening() async throws {
+        let paths = (0..<64).map { "empty-\($0)" }
+        let releases = Set((paths + [""]).map(Call.release))
+        let server = UploadDirectoryServer(delay: (200, 200), serial: true, holding: releases)
+        let (manager, _, _) = try start(paths, on: server)
+        try await waitUntil("the ordinary retirement window") { await server.held >= 16 }
+        let held = await server.held, markers = await server.markers
+        XCTAssertEqual(held, 16)
+        XCTAssertEqual(markers.count, 65)
+        XCTAssertLessThan(Duration.milliseconds(200) * (3 * held), .seconds(15))
+        await server.unblock()
+        let result = try await drained(manager)
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let remaining = await server.markers
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
     func testOnlyConsistentRootDelaysWidenCreationAndCancellationKeepsEveryAcknowledgement() async throws {
-        for (lookup, followUp, width) in [(2, 2, 8), (40, 55, 8), (10, 11, 32), (40, 42, 64)] {
-            let paths = (0..<(width + 3)).map { "sibling-\($0)" }
-            let server = UploadDirectoryServer(delay: (lookup, followUp), holding: Set(paths.map(Call.established)))
+        for (lookup, followUp, serial, width) in [(2, 2, false, 8), (40, 55, false, 8), (10, 11, false, 32),
+                                                  (40, 42, false, 64), (40, 40, true, 8), (200, 200, true, 8)] {
+            let paths = (0..<max(64, width + 11)).map { "sibling-\($0)" }
+            let server = UploadDirectoryServer(delay: (lookup, followUp), serial: serial, holding: Set(paths.map(Call.established)))
             let (manager, job, locations) = try start(paths, on: server)
+            try await waitUntil("the initial eight siblings") { await server.held >= 8 }
+            let initial = await server.held
+            XCTAssertEqual(initial, 8)
+            await server.unblockCurrent()
             try await waitUntil("the expected \(width) marker acknowledgements") { await server.held >= width }
             let held = await server.held
             XCTAssertEqual(held, width)
@@ -51,7 +123,7 @@ final class FolderUploadDirectoryTests: XCTestCase {
             let stopped = try await drained(manager)
             XCTAssertEqual(stopped.state, .cancelled)
             let markers = await server.markers
-            XCTAssertEqual(markers.count, width + 1, "Only the root and the issued cohort")
+            XCTAssertEqual(markers.count, 1 + 8 + width, "Only the root, initial siblings and issued cohort")
             let store = try FolderLedger(directory: locations.ledger, create: false)
             defer { try? store.close() }
             XCTAssertEqual(try store.totals().completedDirectories, markers.count)
@@ -168,11 +240,115 @@ final class FolderUploadDirectoryTests: XCTestCase {
         XCTAssertEqual(calls.count, releases.count)
         XCTAssertTrue(remaining.isEmpty)
     }
+
+    private func retrySealing(refuseRoot: Bool) async throws
+        -> (FolderTransferManager, UploadDirectoryServer, FolderTransfer, Set<Call>) {
+        let paths = (0..<16).map { "empty-\($0)" }
+        let releases = Set((paths + [""]).map(Call.release))
+        let server = UploadDirectoryServer(holding: releases)
+        let (manager, job, _) = try start(paths, on: server)
+        try await waitUntil("the initial sealing checkpoint") { await server.held == 16 }
+        manager.pause(job.id)
+        await server.unblock()
+        let saved = try await drained(manager)
+        XCTAssertEqual(saved.state, .paused)
+        XCTAssertTrue(saved.sealing)
+        let markers = await server.markers
+        XCTAssertEqual(markers.count, 17)
+        await server.restart(holding: releases, refusing: refuseRoot ? [.release("")] : [], detached: true)
+        try manager.start(saved, source: nil, service: server)
+        try await waitUntil("sixteen submitted RMDIRs with a seventeenth waiting") { await server.held == 16 }
+        return (manager, server, saved, releases)
+    }
+
+    private func assertBusy(_ manager: FolderTransferManager, _ server: UploadDirectoryServer, _ saved: FolderTransfer) {
+        XCTAssertEqual(manager.activeID, saved.id)
+        XCTAssertThrowsError(try manager.remove(saved.id)) { error in
+            guard case FolderTransferFailure.busy = error else { return XCTFail("Unexpected removal error: \(error)") }
+        }
+        XCTAssertThrowsError(try manager.start(saved, source: nil, service: server)) { error in
+            guard case FolderTransferFailure.busy = error else { return XCTFail("Unexpected retry error: \(error)") }
+        }
+    }
+
+    func testEarlyRetirementRefusalDrainsSubmittedPeersWithoutCancellingOrRefilling() async throws {
+        let (manager, server, saved, releases) = try await retrySealing(refuseRoot: true)
+        await server.reply(.release(""))
+        try await waitUntil("the worker observed the refusal while siblings are pending") { await server.draining }
+        let waiting = await server.held
+        XCTAssertEqual(waiting, 15)
+        assertBusy(manager, server, saved)
+        await server.unblock()
+        let failed = try await drained(manager)
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertEqual(failed.message, RemoteFileError.permissionDenied.localizedDescription)
+        XCTAssertTrue(failed.sealing)
+        let calls = await server.calls, remaining = await server.markers, closes = await server.closeRequests
+        XCTAssertEqual(calls.count, 16)
+        XCTAssertEqual(remaining.count, 2, "Only the refused and unadmitted marker remain")
+        XCTAssertNotNil(remaining[""])
+        XCTAssertTrue(closes.isEmpty, "An ordinary refusal must not cancel its peers")
+
+        await server.restart()
+        try manager.start(failed, source: nil, service: server)
+        let done = try await drained(manager)
+        XCTAssertEqual(done.state, .completed)
+        let retry = await server.calls, left = await server.markers
+        XCTAssertEqual(Set(retry), releases)
+        XCTAssertEqual(retry.count, releases.count)
+        XCTAssertTrue(left.isEmpty)
+    }
+
+    func testStoppingDetachedRetirementsKeepsOwnershipUntilTheLastReply() async throws {
+        let (manager, server, saved, releases) = try await retrySealing(refuseRoot: false)
+        manager.pause(saved.id)
+        try await waitUntil("each detached caller requested teardown") { await server.closeRequests.count == 16 }
+        assertBusy(manager, server, saved)
+        await server.unblock(except: .release(""))
+        try await waitUntil("all but one late RMDIR reply") { await server.markers.count == 2 }
+        assertBusy(manager, server, saved)
+        await server.unblock()
+        let stopped = try await drained(manager)
+        XCTAssertEqual(stopped.state, .paused)
+        XCTAssertTrue(stopped.sealing)
+        let calls = await server.calls, left = await server.markers
+        XCTAssertEqual(calls.count, 16)
+        XCTAssertEqual(left.count, 1)
+
+        await server.restart()
+        try manager.start(stopped, source: nil, service: server)
+        let done = try await drained(manager)
+        XCTAssertEqual(done.state, .completed)
+        let retry = await server.calls, remaining = await server.markers
+        XCTAssertEqual(Set(retry), releases)
+        XCTAssertEqual(retry.count, releases.count)
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testDeadlineDuringMarkerChecksDisarmsLateSubmission() async throws {
+        var detached: FolderMarkerRemoval?
+        do {
+            try await FolderMarkerRemoval.withDrain(close: { XCTFail("No RMDIR has been submitted") }) { removal in
+                detached = removal
+                throw RemoteFileError.timedOut
+            }
+            XCTFail("Expected the original timeout")
+        } catch RemoteFileError.timedOut {}
+        let late = try XCTUnwrap(detached)
+        do {
+            try await late.submit {
+                XCTFail("A detached check must not submit a late mutation")
+                return MultiThreadedEventLoopGroup.singleton.next().makeSucceededFuture(())
+            }
+            XCTFail("Expected cancelled admission")
+        } catch is CancellationError {}
+    }
 }
 
 /// Real capture, journal and foreground owner. Hold selected replies on a
 /// directory-only server so ordering assertions do not depend on a timer.
-private actor UploadDirectoryServer: FolderTransferService, FolderTransferTimingReporting {
+private actor UploadDirectoryServer: FolderTransferService, FolderTransferTimingReporting, FolderUploadDirectoryClock,
+                                     FolderMarkerDrainObserver {
     enum Call: Hashable, Sendable {
         case create(String), established(String), confirm(String), release(String)
         var isCreation: Bool {
@@ -183,28 +359,60 @@ private actor UploadDirectoryServer: FolderTransferService, FolderTransferTiming
 
     nonisolated let folderTiming = FolderTransferTiming()
     private let delay: (Int, Int)?
+    private let serial: Bool
+    private let origin = ContinuousClock.now
+    private var initialMarkers: Int?
     private var holding: Set<Call>
     private var refusing: Set<Call>
     private var waiting: [Call: CheckedContinuation<Void, Never>] = [:]
     private var directories: Set<String> = []
+    private var detached = false
+    private(set) var draining = false
+    private(set) var closeRequests: Set<String> = []
     private(set) var calls: [Call] = []
     private(set) var markers: [String: UUID] = [:]
     var held: Int { waiting.count }
 
-    init(delay: (Int, Int)? = nil, holding: Set<Call> = [], refusing: Set<Call> = []) {
+    init(delay: (Int, Int)? = nil, serial: Bool = false, holding: Set<Call> = [], refusing: Set<Call> = []) {
         self.delay = delay
+        self.serial = serial
         self.holding = holding
         self.refusing = refusing
     }
 
-    func restart(holding: Set<Call> = [], refusing: Set<Call> = []) {
+    func directoryNow() async -> ContinuousClock.Instant {
+        guard let initialMarkers, let delay else {
+            self.initialMarkers = markers.count
+            return origin
+        }
+        let chains = serial ? markers.count - initialMarkers : 1
+        return origin + .milliseconds(chains * 2 * (delay.0 + delay.1))
+    }
+
+    func restart(holding: Set<Call> = [], refusing: Set<Call> = [], detached: Bool = false) {
         XCTAssertTrue(waiting.isEmpty)
         self.holding = holding
         self.refusing = refusing
+        self.detached = detached
+        draining = false
+        closeRequests.removeAll()
         calls.removeAll()
     }
 
+    func drainingMarkerReleases() { draining = true }
+
+    func reply(_ call: Call) {
+        let gate = waiting.removeValue(forKey: call)
+        XCTAssertNotNil(gate)
+        gate?.resume()
+    }
+
     func replaceRoot() { XCTAssertNotNil(markers.removeValue(forKey: "")) }
+
+    func unblockCurrent() {
+        for gate in waiting.values { gate.resume() }
+        waiting.removeAll()
+    }
 
     func unblock(except kept: Call? = nil) {
         holding = holding.filter { $0 == kept }
@@ -258,8 +466,36 @@ private actor UploadDirectoryServer: FolderTransferService, FolderTransferTiming
 
     func release(_ path: String, id: UUID) async throws {
         let key = try relative(path)
-        try await reach(.release(key))
-        try Task.checkCancellation()
+        guard detached else {
+            try await reach(.release(key))
+            try Task.checkCancellation()
+            removeMarker(key, id: id)
+            return
+        }
+        // The real management deadline can return on cancellation while the
+        // event loop still owns the request. Keep its reply independently held.
+        try await FolderMarkerRemoval.withDrain(close: { await self.requestClose(key) }) { removal in
+            try await SFTPRemoteFileService.detachedDeadline(seconds: 15, onTimeout: {}) { [self] in
+                try await removal.submit {
+                    let reply = MultiThreadedEventLoopGroup.singleton.next().makePromise(of: Void.self)
+                    Task { await self.replyToRemoval(key, id: id, reply: reply) }
+                    return reply.futureResult
+                }
+            }
+        }
+    }
+
+    private func requestClose(_ key: String) { closeRequests.insert(key) }
+
+    private func replyToRemoval(_ key: String, id: UUID, reply: EventLoopPromise<Void>) async {
+        do {
+            try await reach(.release(key))
+            removeMarker(key, id: id)
+            reply.succeed(())
+        } catch { reply.fail(error) }
+    }
+
+    private func removeMarker(_ key: String, id: UUID) {
         guard let marker = markers[key] else { return }
         XCTAssertEqual(marker, id)
         markers[key] = nil

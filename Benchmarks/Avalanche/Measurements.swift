@@ -93,6 +93,9 @@ final class Timeline: @unchecked Sendable {
     func mark(_ label: String, at instant: ContinuousClock.Instant = .now) {
         lock.withLock { events[label] = (instant - origin) / .milliseconds(1) }
     }
+    func recordPutOccupancy(_ values: [String: Double]) {
+        lock.withLock { events.merge(values) { _, new in new } }
+    }
     func published(active: Int) { lock.withLock { peak = max(peak, active); updates += 1 } }
     func completed() {
         lock.withLock {
