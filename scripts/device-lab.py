@@ -11,6 +11,15 @@ starting HUMAN: need a person). Then, typically:
   scripts/device-lab.py test --suite ui --look default --look dark --look large-text
   scripts/device-lab.py server stop
 
+Queue screen (opt-in, one cold sample per invocation; no server by default):
+  scripts/device-lab.py --device iPad doctor          # add --require-direct before a guest run
+  scripts/device-lab.py --device iPad build --scheme RemoteFilesCoreCI --configuration Release --no-provisioning-updates
+  scripts/device-lab.py --device iPad test --queue-screen download
+  scripts/device-lab.py --device iPad test --queue-screen upload
+For a dedicated simulator omit doctor and use --simulator UDID in the build and test commands.
+Only --queue-guest ROOT TAILNET_IP:PORT uses SFTP, through an already assigned disposable
+rfbench guest. This command never starts, publishes or modifies a server. See QueueScreenTests.swift.
+
 Everything durable lives outside /private/tmp (wiped on reboot) and outside worktrees:
   ~/Library/Developer/RemoteFilesDeviceLab            fixture, snapshot, DerivedData, saved settings
   ~/Library/Logs/RemoteFilesDeviceLab/<run>            evidence: logs, xcresults, screenshots, summary
@@ -26,6 +35,7 @@ import errno
 import fcntl
 import glob
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -1319,10 +1329,12 @@ def add_lab_idle_timer(source):
 
 
 def build(args):
+    from local_build import sync_resolved_pins
+
     device = resolve_device(args.device) if args.device else None
     identity = source_identity()
     bundle = LAB_BUNDLE  # never the owner's: a lab build installs beside RemoteFiles, not over it
-    build_home = HOME / "build"
+    build_home = HOME / ("build-simulator" if args.simulator else "build")
     source, derived = build_home / "source", build_home / "DerivedData"
     out = evidence_dir("build")
     with exclusive("build", wait=args.wait_lock):
@@ -1338,13 +1350,25 @@ def build(args):
         for suite in suites:
             shutil.copy2(suite, source / "Tests/RemoteFilesCoreTests")
         run([modern_python(), "-B", "scripts/generate-project.py"], cwd=source)
+        pins = sync_resolved_pins(source)
+        if not pins:
+            raise LabError("The lab snapshot is missing Package.resolved.")
+        resolved = hashlib.sha256((source / "Package.resolved").read_bytes()).hexdigest()
+        print(f"PACKAGE_RESOLVED_SHA256={resolved}", flush=True)
+        print(f"PACKAGES_SHA256={pins}", flush=True)
         stamp = int(time.time())
         changed = lab_rewrites(source, bundle, stamp)
         changed.extend(add_lab_idle_timer(source))
         destination = f"id={device['udid']}" if device else "generic/platform=iOS"
+        if args.simulator:
+            destination = "platform=iOS Simulator,id=" + args.simulator
         command = ["xcodebuild", "build-for-testing", "-project", "RemoteFiles.xcodeproj", "-scheme", args.scheme,
                    "-configuration", args.configuration, "-destination", destination, "-derivedDataPath", str(derived),
-                   "-allowProvisioningUpdates", "-onlyUsePackageVersionsFromResolvedFile", "COMPILER_INDEX_STORE_ENABLE=NO"]
+                   "-onlyUsePackageVersionsFromResolvedFile", "COMPILER_INDEX_STORE_ENABLE=NO"]
+        if args.simulator:
+            command.append("CODE_SIGN_IDENTITY=-")
+        elif not args.no_provisioning_updates:
+            command.append("-allowProvisioningUpdates")
         if getattr(args, "jobs", None):
             command.extend(["-jobs", str(args.jobs)])
         if args.configuration == "Release":
@@ -1360,11 +1384,13 @@ def build(args):
             raise LabError(("build timed out" if timed_out else f"build failed (exit {code})") + "\n" + "\n".join(errors[:15]) +
                            f"\nFull log: {out / 'build.log'}")
         products = derived / "Build/Products"
-        xctestruns = sorted(glob.glob(str(products / f"{args.scheme}_*iphoneos*.xctestrun")), key=os.path.getmtime)
-        apps = [p for p in glob.glob(str(products / f"{args.configuration}-iphoneos/*.app")) if not p.endswith("-Runner.app")]
+        sdk = "iphonesimulator" if args.simulator else "iphoneos"
+        xctestruns = sorted(glob.glob(str(products / f"{args.scheme}_*{sdk}*.xctestrun")), key=os.path.getmtime)
+        apps = [p for p in glob.glob(str(products / f"{args.configuration}-{sdk}/*.app")) if not p.endswith("-Runner.app")]
         manifest = {"stamp": stamp, "bundle": bundle, "scheme": args.scheme, "configuration": args.configuration, **identity,
                     "suites": [Path(s).name for s in suites], "rewritten": changed, "xctestrun": xctestruns[-1] if xctestruns else None,
-                    "apps": apps, "built": datetime.datetime.now().isoformat(timespec="seconds"),
+                    "apps": apps, "sdk": sdk, "packages_sha256": pins, "package_resolved_sha256": resolved,
+                    "built": datetime.datetime.now().isoformat(timespec="seconds"),
                     "seconds": round(time.monotonic() - started), "log": str(out / "build.log")}
         (build_home / "manifest.json").write_text(json.dumps(manifest, indent=2))
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
@@ -1372,8 +1398,8 @@ def build(args):
     return 0
 
 
-def current_manifest(allow_stale):
-    manifest = read_json(HOME / "build/manifest.json")
+def current_manifest(allow_stale, simulator=False):
+    manifest = read_json(HOME / ("build-simulator" if simulator else "build") / "manifest.json")
     if not manifest:
         raise LabError("No lab build yet: `scripts/device-lab.py build`.")
     identity = source_identity()
@@ -1401,9 +1427,9 @@ def installed_app(device, bundle):
     return apps[0] if apps else None
 
 
-def lab_manifest(allow_stale):
+def lab_manifest(allow_stale, simulator=False):
     """The last build, refused unless it is the lab app: nothing the lab installs may replace the owner's."""
-    manifest, fresh = current_manifest(allow_stale)
+    manifest, fresh = current_manifest(allow_stale, simulator)
     if manifest.get("bundle") != LAB_BUNDLE:
         raise LabError(f"The last build is {manifest.get('bundle')}, not the lab app; rebuild.")
     return manifest, fresh
@@ -1752,6 +1778,79 @@ class Hooks:
             self.cut = None
 
 
+QUEUE_SCREEN = "REMOTEFILES_QUEUE_SCREEN"
+GUEST_PARENT = Path("/private/tmp")
+
+
+def queue_guest_environment(root, endpoint):
+    """Read only a qemu_sftp_fixture guest's disposable data key and pinned host key.
+    The owner supplies a private endpoint reaching that guest. Never open a listener here."""
+    host, _, port = endpoint.partition(":")
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        address = None
+    if (not address or address not in ipaddress.ip_network("100.64.0.0/10")
+            or not re.fullmatch("[0-9]{4,5}", port) or not 1024 <= int(port) <= 65535):
+        raise LabError("Expected an assigned guest endpoint on the tailnet with an unprivileged port.")
+    if host != tailnet_address():
+        raise LabError("The assigned guest endpoint must be on this Mac's direct tailnet route to the device.")
+    if (str(Path(root)) != root or Path(root).parent != GUEST_PARENT
+            or not re.fullmatch(r"remotefiles-openssh\.[a-zA-Z0-9_-]+", Path(root).name)):
+        raise LabError("Expected a disposable guest root.")
+    try:
+        directory = os.open(root, NO_FOLLOW_FOLDER)
+        try:
+            info = os.fstat(directory)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise LabError("Expected a private guest directory owned by the caller.")
+
+            def read(name):
+                with fixture_file(directory, name) as handle:
+                    info = os.fstat(handle.fileno())
+                    if (info.st_uid != os.geteuid() or info.st_nlink != 1
+                            or info.st_mode & (0o077 if name == "plain" else 0o022) or info.st_size > 4096):
+                        raise LabError("Unsafe guest key file.")
+                    return handle.read(4097).decode("ascii").strip()
+
+            public, pin = read("plain.pub"), read("host.pub")
+            if not all(re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+ disposable", key) for key in (public, pin)):
+                raise LabError("Expected the disposable guest's Ed25519 keys.")
+            client = read("plain")
+            if not client.startswith("-----BEGIN OPENSSH PRIVATE KEY-----\n") or not client.endswith("\n-----END OPENSSH PRIVATE KEY-----"):
+                raise LabError("Expected the disposable guest's OpenSSH key.")
+        finally:
+            os.close(directory)
+    except (OSError, UnicodeError) as error:
+        raise LabError("Cannot read the disposable guest's keys safely.") from error
+    return {QUEUE_SCREEN + "_HOST": host, QUEUE_SCREEN + "_PORT": port, QUEUE_SCREEN + "_ROOT": root + "/files/avalanche",
+            QUEUE_SCREEN + "_PIN": pin, QUEUE_SCREEN + "_KEY": client + "\n"}
+
+
+def queue_screen_result(text, args):
+    """A passed XCTest without a matching measurement is not evidence for this arm."""
+    lines = re.findall(r"^DEVICE_QUEUE_SCREEN (.*)$", text, re.M)
+    expected = {"direction": args.queue_screen, "transport": "sftp" if args.queue_guest else "component",
+                "platform": "simulator" if args.simulator else "device", "verifiedFiles": 100, "bytesPerFile": 8192}
+    try:
+        result = json.loads(lines[0]) if len(lines) == 1 else None
+    except ValueError:
+        return None
+    if not isinstance(result, dict) or any(result.get(key) != value for key, value in expected.items()):
+        return None
+    for key in ("frames", "activeFrames", "visibleFrames", "scrollFrames"):
+        if type(result.get(key)) is not int or result[key] <= 0:
+            return None
+    for key in ("elapsedMS", "maxGapMS", "p95GapMS", "medianGapMS", "idleMedianMS", "enqueueMS"):
+        if type(result.get(key)) not in (int, float) or not 0 < result[key] < float("inf"):
+            return None
+    if not (result["scrollFrames"] <= result["visibleFrames"] <= result["activeFrames"] <= result["frames"]
+            and result["medianGapMS"] <= result["p95GapMS"] <= result["maxGapMS"]
+            and result["enqueueMS"] <= result["elapsedMS"]):
+        return None
+    return result
+
+
 @contextlib.contextmanager
 def configured_xctestrun(xctestrun, environment, label):
     """A copy of the xctestrun with the run's settings in every target's environment. Xcode 27.2 no longer hands
@@ -1767,6 +1866,10 @@ def configured_xctestrun(xctestrun, environment, label):
             targets += configuration.get("TestTargets", [])
     else:
         targets = [value for key, value in plan.items() if not key.startswith("__") and isinstance(value, dict)]
+    if QUEUE_SCREEN in environment:
+        if (len(targets) != 1 or targets[0].get("BlueprintName") != "RemoteFilesTests" or targets[0].get("IsUITestBundle")
+                or targets[0].get("TestHostBundleIdentifier") != LAB_BUNDLE + "TestHost"):
+            raise LabError("Queue measurements require the separate lab test host alone.")
     # The UI runner is not the foreground app. Never forward fixture keys or arbitrary --env values.
     idle_settings = {key: environment[key] for key in IDLE_TIMER_KEYS if key in environment}
     for target in targets:
@@ -1787,6 +1890,14 @@ def configured_xctestrun(xctestrun, environment, label):
 
 def selection(args):
     """The tests to run, and what they need: (targets, channel, transfers, fixture)."""
+    if getattr(args, "queue_screen", None):
+        if args.only or args.suite or args.look or args.env or args.allow_stale:
+            raise LabError("--queue-screen needs a fresh build and runs alone, without --look or --env.")
+        if not (args.device or args.simulator) or (args.simulator and args.queue_guest):
+            raise LabError("Specify --device for queue measurements, or --simulator UDID for the local component only.")
+        return ["RemoteFilesTests/QueueScreenTests/test" + args.queue_screen.capitalize() + "s"], False, False, bool(args.queue_guest)
+    if getattr(args, "queue_guest", None):
+        raise LabError("--queue-guest needs --queue-screen.")
     targets = [t for suite in args.suite for t in SUITES[suite]] + args.only
     if not targets:
         raise LabError("Choose --suite and/or --only TARGET/Class[/testMethod].")
@@ -1821,10 +1932,14 @@ def test(args):
         # Unwind stream's process group and the device cleanup on cancellation.
         raise SystemExit(128 + number)
 
-    device = resolve_device(args.device)
-    if getattr(args, "require_direct", False):
-        assert_direct_tailnet(device)
     targets, channel, transfers, fixture = selection(args)
+    device = {"name": "iOS Simulator", "udid": args.simulator} if args.simulator else resolve_device(args.device)
+    if args.require_direct and not args.queue_guest:
+        assert_direct_tailnet(device)
+    if args.queue_screen:
+        # Never launch later on a newly unlocked or newly available device.
+        args.wait = args.wait_lock = 0
+        args.no_crash_reports = True
     with contextlib.ExitStack() as locks:
         # The build's products stay as they are for the whole run.
         locks.enter_context(exclusive("build", wait=args.wait_lock, shared=True))
@@ -1837,22 +1952,31 @@ def test(args):
 
 
 def run_tests(args, device, targets, channel, transfers, fixture, locks):
-    manifest, fresh = lab_manifest(args.allow_stale)
+    manifest, fresh = lab_manifest(False, simulator=True) if args.simulator else lab_manifest(args.allow_stale)
     xctestrun = manifest.get("xctestrun")
     if not xctestrun or not Path(xctestrun).exists():
         raise LabError("The lab build has no xctestrun; rebuild.")
     state = running_fixture() if channel or transfers else None
     faulted = ([state["port"], state["one_channel_port"]] if channel else []) + ([state["port"]] if transfers and not channel else [])
-    environment = {"REMOTEFILES_DEVICE_LAB": "1"}
+    environment = {} if args.simulator else {"REMOTEFILES_DEVICE_LAB": "1", "REMOTEFILES_LAB_TIMEOUT": str(args.timeout_minutes * 60)}
+    if args.queue_screen:
+        if (not fresh or not re.fullmatch("[0-9a-f]{64}", manifest.get("packages_sha256") or "")
+                or not re.fullmatch("[0-9a-f]{64}", manifest.get("package_resolved_sha256") or "")
+                or manifest["scheme"] != "RemoteFilesCoreCI" or manifest["configuration"] != "Release"
+                or manifest.get("sdk") != ("iphonesimulator" if args.simulator else "iphoneos")):
+            raise LabError("Rebuild for this platform with --scheme RemoteFilesCoreCI --configuration Release.")
+        if not args.simulator and not matching_profiles(device["udid"], LAB_BUNDLE + "TestHost"):
+            raise LabError("HUMAN: refresh the development profile for the lab test host in Xcode.")
+        environment[QUEUE_SCREEN] = "sftp" if args.queue_guest else "component"
     if channel:
         environment.update(suite_environment(state))
     for item in args.env:
         key, _, value = item.partition("=")
         environment[key] = value
-    environment["REMOTEFILES_LAB_TIMEOUT"] = str(args.timeout_minutes * 60)
     evidence = evidence_dir("test-" + "-".join(args.suite or ["only"]))
     looks = args.look or [None]
-    summary = {"device": {k: device[k] for k in ("name", "model", "os", "build", "udid")}, "build": manifest, "fresh_build": fresh,
+    summary = {"device": device if args.simulator else {k: device[k] for k in ("name", "model", "os", "build", "udid")},
+               "build": manifest, "fresh_build": fresh,
                "targets": targets, "looks": looks, "runs": [], "evidence": str(evidence),
                "started": datetime.datetime.now().isoformat(timespec="seconds")}
     started = datetime.datetime.now()
@@ -1877,7 +2001,11 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
     # Keep a fallback under the device lock in case a signal interrupts entry to finally itself.
     locks.callback(release_idle_timer)
     try:
-        device = wait_ready(device, args.wait)
+        if not args.simulator:
+            device = wait_ready(device, args.wait)
+        if args.queue_guest:
+            assert_direct_tailnet(device)
+            environment.update(queue_guest_environment(*args.queue_guest))
         for look in looks:
             label = look or "as-is"
             applied = None
@@ -1896,22 +2024,23 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                 print("Shaping: " + proxy(f"{transfer_port} shape 0ms 0ms 0% {TRANSFER_RATE}"), flush=True)
             result_bundle = evidence / f"{label}.xcresult"
             with configured_xctestrun(xctestrun, environment, label) as plan:
-                command = ["xcodebuild", "test-without-building", "-xctestrun", str(plan), "-destination", f"id={device['udid']}",
+                destination = ("platform=iOS Simulator," if args.simulator else "") + f"id={device['udid']}"
+                command = ["xcodebuild", "test-without-building", "-xctestrun", str(plan), "-destination", destination,
                            "-resultBundlePath", str(result_bundle), "-parallel-testing-enabled", "NO",
                            "-collect-test-diagnostics", "never", "-test-timeouts-enabled", "YES",
                            "-default-test-execution-time-allowance", str(args.test_allowance),
                            "-maximum-test-execution-time-allowance", str(args.test_allowance * 2)]
                 command += [f"-only-testing:{t}" for t in targets]
-                hooks = Hooks(fixture, transfer_port)
+                hooks = Hooks(fixture and not args.queue_screen, transfer_port)
                 print(f"Running {', '.join(targets)} on {device['name']}" + (f" with look {label}" if look else "") +
                       f"; log: {evidence / (label + '.log')}", flush=True)
                 begun = time.monotonic()
                 try:
                     for attempt in (1, 2):
-                        release_pending = True
+                        release_pending = not args.simulator
                         code, timed_out = stream(command, evidence / f"{label}.log", args.timeout_minutes * 60, on_line=hooks)
                         text = (evidence / f"{label}.log").read_text(errors="replace")
-                        if AUTOMATION_PROMPT not in text or attempt == 2:
+                        if args.queue_screen or AUTOMATION_PROMPT not in text or attempt == 2:
                             break
                         # iOS asks for the passcode before XCTest may drive a device's UI, and gives up after a
                         # minute. It asks again on the next run, so the person gets a second chance.
@@ -1929,6 +2058,17 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                    "skipped": sorted(n for n, r in results.items() if r["status"] == "skipped"),
                    "missing": missing, "hooks": hooks.handled, "xcresult": str(result_bundle),
                    "markers": sorted(set(re.findall(r"^(DEVICE_[A-Z_]+ .*)$", text, re.M)))[:40]}
+            if args.queue_screen:
+                run["markers"] = []  # Keep only validated measurements in the summary.
+                run["queue_screen"] = queue_screen_result(text, args)
+                if not run["queue_screen"]:
+                    problems.append("Expected one verified foreground queue sample for this platform and transport.")
+                if args.queue_guest:
+                    try:
+                        assert_direct_tailnet(device)
+                    except LabError as error:
+                        problems.append(str(error))
+                        run["queue_screen"] = None
             if transfers:
                 proxy(f"{transfer_port} clear")
                 run["transfers"] = verify_transfers(expected_transfers(results))
@@ -1937,6 +2077,7 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                 for problem in run["transfers"]["problems"]:
                     print("  transfer problem: " + problem)
             run["status"] = ("passed" if code == 0 and not missing and not failed and not timed_out
+                             and (not args.queue_screen or run["queue_screen"])
                              and not (run.get("transfers") or {}).get("problems") else "failed")
             summary["runs"].append(run)
             print(f"{label}: {run['status']} - {run['passed']} passed, {len(failed)} failed, {len(run['skipped'])} skipped"
@@ -1981,7 +2122,9 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--device", help="name, UDID, 'iPhone' or 'iPad' (default: the only reachable one; or REMOTEFILES_LAB_DEVICE)")
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument("--device", help="name, UDID, 'iPhone' or 'iPad' (default: the only reachable one; or REMOTEFILES_LAB_DEVICE)")
+    destination.add_argument("--simulator", help="dedicated simulator UDID, only for Release queue screen builds and local samples")
     commands = parser.add_subparsers(dest="command", required=True)
 
     sub = commands.add_parser("doctor", help="what is ready, what isn't, and who must fix it")
@@ -2017,6 +2160,7 @@ def main(argv=None):
     sub.add_argument("--configuration", default="Debug", choices=["Debug", "Release"],
                      help="Release is built with testability, as the performance measurements are")
     sub.add_argument("--jobs", type=int, default=2, help="max parallel compile jobs passed to xcodebuild -jobs (default 2)")
+    sub.add_argument("--no-provisioning-updates", action="store_true", help="use existing signing assets only")
     sub.add_argument("--timeout-minutes", type=int, default=90)
     sub.add_argument("--wait-lock", type=int, default=3600)
     sub.set_defaults(func=build)
@@ -2028,6 +2172,9 @@ def main(argv=None):
     sub.set_defaults(func=install)
 
     sub = commands.add_parser("test", help="run device suites from the last lab build and keep the evidence")
+    sub.add_argument("--queue-screen", choices=["download", "upload"], help="measure a foreground queue on the separate Release test host")
+    sub.add_argument("--queue-guest", nargs=2, metavar=("ROOT", "TAILNET_IP:PORT"),
+                     help="use the assigned disposable SFTP guest instead of the immediate local component")
     sub.add_argument("--suite", action="append", default=[], choices=sorted(SUITES))
     sub.add_argument("--only", action="append", default=[], help="TARGET/Class[/testMethod] (repeatable)")
     sub.add_argument("--look", action="append", choices=sorted(LOOKS), help="run once per appearance (repeatable); settings are restored")
@@ -2100,10 +2247,17 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
+        if args.simulator is not None:
+            if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", args.simulator):
+                raise LabError("Specify a dedicated simulator UDID.")
+            args.simulator = args.simulator.upper()
+            if not ((args.command == "build" and args.scheme == "RemoteFilesCoreCI" and args.configuration == "Release") or
+                    (args.command == "test" and args.queue_screen and not args.queue_guest and not args.require_direct)):
+                raise LabError("--simulator supports only a RemoteFilesCoreCI Release build or a local --queue-screen test.")
         if args.command in ("app", "test"):
             for item in args.env:
                 key = item.partition("=")[0]
-                if key in IDLE_TIMER_KEYS:
+                if key in IDLE_TIMER_KEYS or key.startswith(QUEUE_SCREEN):
                     raise LabError(f"{key} is reserved for device lab tests.")
         return args.func(args)
     except LabError as error:
