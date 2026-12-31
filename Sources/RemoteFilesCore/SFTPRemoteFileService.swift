@@ -5,6 +5,7 @@ import Logging
 import NIOCore
 import NIOPosix
 import NIOSSH
+import os
 
 /// SFTP adapter for one server at a time (`MultiHostFileService` keeps one of these for each server).
 /// Everything but uploads (`uploadFile`, `removePartialUpload`) and the changes in `SFTPFileManagement.swift`
@@ -2264,7 +2265,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         guard version.size <= request.limit, version.size < UInt64(Int.max) else { throw RemoteUploadError.tooLarge(request.limit) }
         if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot(size: version.size) }
         if let original = request.retryingCopy, original != version { throw RemoteUploadError.sourceChanged }
-        let sharingHandles = within != nil && request.overlapLimit != nil && batch?.overlappingTransfers == true
+        let sharingHandles = (within != nil || request.confirmedPartialBytes == 0)
+            && request.overlapLimit != nil && batch?.overlappingTransfers == true
             && request.resumeVersion == nil && request.conflict == .fail
         let usesServerCopyData = usesServerCopyData && !session.serverCopyDataUnavailable
         let reportInterval = progressInterval, atomicReplace = replacesWithPosixRename, hardLinks = publishesWithHardLinks
@@ -2278,7 +2280,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 do { return try await Self.readRange(of: within.path, root: within.canonicalRoot, offset: offset, count: count, sftp: sftp) }
                 catch { throw Self.sourceFailure(error) }
             }
-            let sendSource: @Sendable (UInt64, CheckedFile?, @escaping @Sendable (Data) async throws -> Void) async throws -> Void = { offset, reader, sink in
+            let streamSource: @Sendable (UInt64, CheckedFile?, @escaping @Sendable (Data) async throws -> Void) async throws -> Void = { offset, reader, sink in
                 guard let within else {
                     guard let remote = source as? RemoteFileTransferSource, remote.batch?.overlappingTransfers == true else {
                         return try await source.send(from: offset, expecting: version, to: sink)
@@ -2324,8 +2326,33 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             if request.conflict == .fail, occupied { throw RemoteUploadError.destinationExists(request.name) }
             try Task.checkCancellation()
 
-            // Neither an initial copy nor a refused pair owns an existing name.
+            // Neither a fresh transfer nor a refused OPEN owns an existing name.
             if sharingHandles || request.retryingCopy != nil, partial != nil || partialIsLink { throw RemoteUploadError.refused }
+            // On separate hosts a source OPEN refusal must not strand an empty
+            // destination where REMOVE is denied. Finish the checked read first.
+            // The group already budgets all these bytes, including short reads.
+            let prepared: Data?
+            if within == nil, source is RemoteFileTransferSource, version.size > 0, sharingHandles || request.retryingCopy != nil {
+                guard version.size <= TransferManager.smallFileBytes else { throw RemoteUploadError.sourceChanged }
+                let bytes = OSAllocatedUnfairLock(initialState: Data())
+                try await CopyHandleAdmission.$preparing.withValue(sharingHandles ? request.name : nil) {
+                    try await streamSource(0, nil) { chunk in
+                        try Task.checkCancellation()
+                        try bytes.withLock { data in
+                            guard chunk.count <= Int(version.size) - data.count else { throw RemoteUploadError.sourceChanged }
+                            if data.isEmpty { data = chunk } else { data.append(chunk) }
+                        }
+                        activity.receivedBytes(chunk.count)
+                    }
+                }
+                let data = bytes.withLock { $0 }
+                guard data.count == Int(version.size) else { throw RemoteUploadError.sourceChanged }
+                prepared = data
+            } else { prepared = nil }
+            let sendSource: @Sendable (UInt64, CheckedFile?, @escaping @Sendable (Data) async throws -> Void) async throws -> Void = { offset, reader, sink in
+                if let prepared { return try await sink(prepared) }
+                try await streamSource(offset, reader, sink)
+            }
             var start: UInt64 = 0
             var opened: SFTPFile?
             if let resume = request.resumeVersion, resume == version, version.allowsResume, let partial,
@@ -2368,6 +2395,9 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             }
             do {
                 await started(version, start)
+                if sharingHandles, source is LocalFileTransferSource {
+                    await CopyHandleAdmission.observer?(request.name, .destinationOpened)
+                }
                 try Task.checkCancellation()
                 await progress(.init(receivedBytes: start, totalBytes: version.size))
                 var serverCopy = false
@@ -3033,6 +3063,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         do { file = try await sftp.openFile(filePath: canonical, flags: .read) }
         catch let status as SFTPMessage.Status where status.errorCode == .failure {
             guard let retryOnRefusal else { throw status }
+            if let name = CopyHandleAdmission.preparing { await CopyHandleAdmission.observer?(name, .sourceRefused) }
             throw CopyOpenRefused(version: retryOnRefusal, failure: sourceFailure(status))
         }
         return try await checkOpenFile(file, path: canonical, root: root, sftp: sftp)
@@ -3182,9 +3213,16 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                                                consume: @escaping @Sendable (Data) async throws -> Void) async throws -> Int {
         let file: SFTPFile, attributes: SFTPFileAttributes
         if let reader { (file, attributes) = reader }
-        else { (file, attributes) = try await openCanonicalFile(path, root: root, sftp: sftp) }
+        else {
+            (file, attributes) = try await openCanonicalFile(path, root: root, sftp: sftp,
+                                                              retryOnRefusal: CopyHandleAdmission.preparing == nil ? nil : version)
+        }
         do {
             guard transferVersion(attributes) == version else { throw RemoteUploadError.sourceChanged }
+            if let name = CopyHandleAdmission.preparing {
+                await CopyHandleAdmission.observer?(name, .sourceOpened)
+                try Task.checkCancellation()
+            }
             let end: Int
             do {
                 end = try await BoundedPreviewReader.stream(initialSize: version.size, limit: Int(version.size), startOffset: Int(offset),
@@ -3528,7 +3566,7 @@ struct TransferNeedsOwnSlot: Error {
     let size: UInt64
 }
 
-/// Only a fresh same-server copy before any destination has been opened.
+/// Only a definite refusal of OPEN before any destination has been opened.
 struct CopyOpenRefused: Error {
     let version: TransferSourceVersion
     let failure: Error
@@ -3820,9 +3858,11 @@ enum TransferChannelAdmission {
     @TaskLocal static var observer: (@Sendable (SnapshotTransferBatch) -> Void)?
 }
 
-/// Test barriers after the server replies and before releasing either handle.
+/// Only the source read before destination creation may report a retryable refusal.
 enum CopyHandleAdmission {
-    case sourceOpened, destinationRefused
+    @TaskLocal static var preparing: String?
+    // Test barriers after the server replies and before releasing either handle.
+    case sourceOpened, sourceRefused, destinationOpened, destinationRefused
     @TaskLocal static var observer: (@Sendable (_ name: String, _ event: CopyHandleAdmission) async -> Void)?
 }
 

@@ -1487,6 +1487,138 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         try await checkHandleRefusals(port: port, copyData: false, action: .replacePart)
     }
 
+    @MainActor func testTwoReadersOnAnotherHostDoNotStrandACopyWhereRemoveIsDenied() async throws {
+        try await checkLimitedOpens(.copy)
+    }
+
+    @MainActor func testLocalUploadsRecoverFromARefusedExclusiveOpenOnATwoHandleServer() async throws {
+        try await checkLimitedOpens(.upload)
+    }
+
+    @MainActor func testTruncatedAndRewrittenCrossProfileSourcesFailBeforeCreatingADestination() async throws {
+        try await checkLimitedOpens(.changeSources)
+    }
+
+    private enum LimitedOpens { case copy, upload, changeSources }
+
+    @MainActor private func checkLimitedOpens(_ action: LimitedOpens) async throws {
+        let local = action == .upload
+        let limited = try await twoHandleServer(denying: local ? "remove" : "")
+        let fixture = try OpenSSHFixture(port: limited), stores = try OpenSSHStores(fixture: fixture)
+        let key = try await stores.identity.generate(name: "Two handles")
+        try fixture.authorize(key.publicKey)
+        try await stores.trustFixtureHost()
+        let source = try await stores.profile(identity: key)
+        var target = source
+        if !local {
+            target.port = try await startLimitedSSHD(sessions: 4, options: ["Subsystem=sftp /usr/libexec/sftp-server -P remove"]).port
+            target.id = UUID()
+            target.name = "Rename only"
+            try await stores.trustFixtureHost(port: target.port)
+            var library = AppMetadata()
+            library.identities = [key]; library.connections = [source, target]
+            try await stores.metadata.save(library)
+        }
+        let pool = MultiHostFileService { stores.service() }
+        addTeardownBlock { await pool.disconnect() }
+        let writer = pool.host(target)
+        await writer.setPublishesWithHardLinks(false)
+        let root = try uploadFolder(in: fixture), folder = try uploadFolder(in: fixture)
+        let probe = UploadRequest.partialName(for: UUID())
+        try Data().write(to: URL(fileURLWithPath: root + "/" + probe))
+        do {
+            try await writer.removePartialUpload(profile: target, directory: root, partialName: probe, restoring: nil)
+            XCTFail("The destination allowed REMOVE")
+        } catch RemoteFileError.permissionDenied {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/" + probe))
+
+        let manager = try TransferManager(directory: temporaryURL())
+        let names = ["first", "second", "third"], data = [Self.pattern(65_536), Self.pattern(2_037), Self.pattern(513)]
+        let modified = Date(timeIntervalSince1970: 1_790_000_000)
+        let opened = LockedList<String>(), refused = LockedList<String>(), proceed = ListingGate()
+        var completed = [String](), failures = [Error]()
+        func enqueue(_ index: Int) async throws {
+            let name = names[index], file = try stage(data[index], modified: modified)
+            if local {
+                try await manager.enqueueUpload(consuming: file, named: name, to: target, directory: folder, service: pool,
+                                                onFailure: { error, _ in failures.append(error) },
+                                                onCompletion: { completed.append($0.filename) })
+            } else {
+                let path = root + "/" + name
+                try FileManager.default.moveItem(at: file, to: URL(fileURLWithPath: path))
+                let entry = RemoteEntry(name: name, path: path, kind: .file, size: UInt64(data[index].count))
+                try manager.enqueueCopy(of: entry, from: source, to: target, directory: folder, service: pool,
+                                        onFailure: { error, _ in failures.append(error) },
+                                        onCompletion: { completed.append($0.filename) })
+            }
+        }
+        do {
+            try await CopyHandleAdmission.$observer.withValue({ name, event in
+                switch event {
+                case .sourceOpened where !local, .destinationOpened where local:
+                    opened.add(name)
+                    await proceed.wait()
+                case .sourceRefused where !local, .destinationRefused where local:
+                    refused.add(name)
+                default: XCTFail("Unexpected admission event for \(name)")
+                }
+            }) {
+                try await enqueue(0)
+                try await enqueue(1)
+                try await waitUntil { opened.values.count == 2 }
+                XCTAssertEqual(opened.values.sorted(), Array(names.prefix(2)))
+                if action == .changeSources {
+                    // Change the actual open files after the initial FSTAT.
+                    let first = try FileHandle(forWritingTo: URL(fileURLWithPath: root + "/" + names[0]))
+                    try first.truncate(atOffset: 7)
+                    try first.close()
+                    let path = root + "/" + names[1]
+                    let second = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+                    try second.write(contentsOf: Data([data[1][0] ^ 1]))
+                    try second.close()
+                    try FileManager.default.setAttributes([.modificationDate: modified.addingTimeInterval(60)], ofItemAtPath: path)
+                } else {
+                    try await enqueue(2)
+                    try await waitUntil { refused.values.count == 1 && manager.items[2].state == .queued }
+                    XCTAssertEqual(refused.values, [names[2]])
+                    XCTAssertNil(manager.items[2].partialVersion)
+                    XCTAssertEqual(manager.items[2].sentBytes, 0)
+                }
+                let parts = local ? manager.items.prefix(2).map { UploadRequest.partialName(for: $0.id) } : []
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), parts.sorted())
+                await proceed.open()
+                try await waitUntil { manager.activeID == nil }
+            }
+            if action == .changeSources {
+                XCTAssertEqual(manager.items.map(\.state), [.failed, .failed])
+                XCTAssertEqual(failures.compactMap { $0 as? RemoteUploadError }, [.sourceChanged, .sourceChanged])
+                XCTAssertTrue(manager.items.allSatisfy { $0.sentBytes == 0 && $0.partialVersion == nil })
+                XCTAssertTrue(refused.values.isEmpty)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [])
+                try await enqueue(2)
+                try await waitUntil { manager.activeID == nil }
+            }
+        } catch {
+            await proceed.open()
+            await manager.interrupt(reason: "Test cleanup")
+            throw error
+        }
+        let copied = action == .changeSources ? [2] : [0, 1, 2]
+        XCTAssertEqual(failures.count, 3 - copied.count)
+        XCTAssertEqual(completed.sorted(), copied.map { names[$0] })
+        XCTAssertEqual(manager.arrivals(on: target.id, in: folder), copied.count)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), completed.sorted())
+        for index in copied {
+            XCTAssertEqual(manager.items[index].state, .completed)
+            XCTAssertEqual(manager.items[index].sentBytes, UInt64(data[index].count))
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + names[index])), data[index])
+            if !local { XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: root + "/" + names[index])), data[index]) }
+        }
+        let written = await writer.metrics()
+        XCTAssertEqual(written.linkedPublishes, 0)
+        XCTAssertEqual(written.bytesSent, copied.reduce(0) { $0 + data[$1].count })
+    }
+
     /// Three standard descriptors plus two files per SFTP subsystem. The SSH
     /// channel count is deliberately high enough for the metadata channel too.
     private func twoHandleServer(denying requests: String = "") async throws -> Int {
@@ -1544,6 +1676,8 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 case .destinationRefused:
                     refused.add(name)
                     await (name == names[0] ? closeFirst : closeSecond).wait()
+                case .sourceRefused, .destinationOpened:
+                    XCTFail("Unexpected cross-profile or local admission for \(name)")
                 }
             }) {
                 let id = try enqueue(0)

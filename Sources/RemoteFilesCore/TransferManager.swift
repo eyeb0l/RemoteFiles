@@ -202,7 +202,7 @@ public final class TransferManager {
     /// A single unknown or oversized source runs alone under its normal hard limit.
     static var filesAtOnce = 16
     static var bytesAtOnce: UInt64 = 320 * 1024
-    private static let smallFileBytes: UInt64 = 64 * 1024
+    nonisolated static let smallFileBytes: UInt64 = 64 * 1024
 
     @MainActor private final class Attempt {
         var task: Task<Void, Never>?
@@ -947,11 +947,11 @@ public final class TransferManager {
                 items[index].state = .queued
                 requeued = true
             } else if let refusal = error as? CopyOpenRefused, group.overlapping, group.attempts.count > 1,
-                      item.sourceProfile == item.destination, !Task.isCancelled, let index = index(item.id),
+                      !Task.isCancelled, let index = index(item.id),
                       !attempt.opened, items[index].state == .transferring,
                       items[index].sentBytes == 0, items[index].partialVersion == nil {
-                // A refused read/write pair owns no destination. Its reader has
-                // already closed, so peers can release their slots independently.
+                // A refused OPEN owns no destination. Any reader has already
+                // closed, so peers can release their slots independently.
                 contexts[item.id]?.fresh = false
                 contexts[item.id]?.retryingCopy = refusal.version
                 items[index].state = .queued
