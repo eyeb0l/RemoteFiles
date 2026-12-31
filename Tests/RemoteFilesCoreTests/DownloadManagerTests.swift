@@ -1344,21 +1344,97 @@ final class OverlappedDownloadTests: XCTestCase {
         try await checkFreshBurstRecovers(selection)
     }
 
+    private func selectionWithSlowTail() async throws -> PacedSelection {
+        let selection = try await widenedSelection()
+        try await selection.advance(.start, 16..<32, at: 1_000_000)
+        // All 48 READs overlap. Each of these 32 takes precisely 150 ms, but the
+        // 4 ms delivery gaps can carry only 16.384 Mbit/s. All data precedes any CLOSE.
+        try await selection.stagger(.start, 32..<64, from: 1_010_000, spacing: 4_000)
+        try await selection.stagger(.payload, 16..<32, from: 1_150_000)
+        try await selection.stagger(.payload, 32..<64, from: 1_160_000, spacing: 4_000)
+        return selection
+    }
+
     func testSelectionRejectsSlowerDeliveryRegardlessOfWhichSixteenCloseFirst() async throws {
         for slowFirst in [false, true] {
-            let selection = try await widenedSelection()
-            try await selection.advance(.start, 16..<32, at: 1_000_000)
-            // All 48 READs overlap. Each of these 32 takes precisely 150 ms, but the
-            // 4 ms delivery gaps can carry only 16.384 Mbit/s. All data precedes any CLOSE.
-            try await selection.stagger(.start, 32..<64, from: 1_010_000, spacing: 4_000)
-            try await selection.stagger(.payload, 16..<32, from: 1_150_000)
-            try await selection.stagger(.payload, 32..<64, from: 1_160_000, spacing: 4_000)
+            let selection = try await selectionWithSlowTail()
             let first = slowFirst ? 48..<64 : 16..<32
             let remaining = slowFirst ? 16..<48 : 32..<64
             try await selection.advance(.close, first, at: slowFirst ? 1_434_000 : 1_306_000)
             await selection.checkNoExtraStarts(remaining: remaining)
             try await selection.advance(.close, remaining, at: 1_450_000)
             try await checkFreshBurstRecovers(selection)
+        }
+    }
+
+    func testSelectionRecoversAfterAllThreeSlowCohortsDrainWithoutAGrant() async throws {
+        let selection = try await selectionWithSlowTail()
+        // Pin the membership of each sixteen. They span 60, 38 and 66.8 ms,
+        // so no CLOSE earns a refill that could have settled the slow replies.
+        try await selection.advance(.close, 48..<64, at: 1_434_000)
+        await selection.checkNoExtraStarts(remaining: 16..<48)
+        try await selection.advance(.close, 16..<24, at: 1_450_000)
+        try await selection.advance(.close, 32..<40, at: 1_451_000)
+        XCTAssertEqual(selection.manager.activeIDs, Set(selection.ids[24..<32]).union(selection.ids[40..<48]))
+        try await selection.advance(.close, 24..<32, at: 1_452_000)
+        try await selection.advance(.close, 40..<48, at: 1_453_000)
+        try await checkFreshBurstRecovers(selection)
+    }
+
+    func testSelectionRetiresFailedDeliveryByReadOverlapEvenWhenCloseIsLate() async throws {
+        for (overlap, lateClose) in [(false, false), (false, true), (true, false), (true, true)] {
+            let selection = try await widenedSelection(initialCount: 80)
+            let ids = selection.ids, manager = selection.manager
+            try await selection.stagger(.start, 16..<32, from: 1_000_000, spacing: 4_000)
+            try await selection.stagger(.payload, 16..<24, from: 1_150_000, spacing: 4_000)
+            // Start before the last eight replies or exactly at the final reply.
+            // Only the former shares a measured interval with the slow cohort.
+            let start = overlap ? 1_181_900 : 1_210_000
+            if overlap { try await selection.advance(.start, 32..<48, at: start) }
+            try await selection.stagger(.payload, 24..<32, from: 1_182_000, spacing: 4_000)
+            if !overlap { try await selection.advance(.start, 32..<48, at: start) }
+            if !lateClose { try await selection.advance(.close, 16..<32, at: 1_300_000) }
+            try await selection.stagger(.payload, 32..<48, from: start + 150_000)
+            if lateClose { try await selection.advance(.close, 16..<32, at: 1_410_000) }
+            await selection.checkNoExtraStarts(remaining: 32..<64)
+            try await selection.advance(.close, 32..<48, at: start + 306_000)
+            XCTAssertEqual(manager.activeIDs, Set(ids[48..<(overlap ? 64 : 80)]), "Overlap \(overlap), late CLOSE \(lateClose)")
+            await selection.service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: 8_192)
+        }
+    }
+
+    func testSelectionChecksSlowRepliesStillAwaitingCloseBeforeTheFirstGrantAfterReset() async throws {
+        for (count, uneven) in [(8, false), (9, false), (15, false), (16, false), (8, true)] {
+            let selection = try await widenedSelection(initialCount: 80)
+            let ids = selection.ids, manager = selection.manager
+            // A 190 ms READ resets the seed. Its CLOSE still blocks any refill.
+            try await selection.advance(.start, 16..<17, at: 310_000)
+            try await selection.advance(.payload, 16..<17, at: 500_000)
+            let slow = 17..<(17 + count), fast = slow.upperBound..<(slow.upperBound + 16)
+            // Every slow READ takes 150 ms and finishes before any fast READ starts.
+            // Eight responses time only 56 KiB. Nine time 64 KiB in 32 ms.
+            try await selection.stagger(.start, slow, from: 1_000_000, spacing: 4_000)
+            try await selection.stagger(.payload, slow, from: 1_150_000, spacing: 4_000)
+            if uneven {
+                // The qualifying sixteen still get their whole sample. Their
+                // first eight gaps take 7.2 ms, but all fifteen take only 8.6 ms.
+                let split = fast.lowerBound + 9
+                try await selection.advance(.start, fast, at: 1_220_000)
+                try await selection.stagger(.payload, fast.lowerBound..<split, from: 1_370_000, spacing: 900)
+                try await selection.stagger(.payload, split..<fast.upperBound, from: 1_377_400, spacing: 200)
+                try await selection.advance(.close, fast, at: 1_526_000)
+            } else {
+                try await selection.fastBurst(fast, at: 1_220_000)
+            }
+            XCTAssertEqual(manager.activeIDs, Set(ids[16..<fast.lowerBound]).union(ids[fast.upperBound..<64]))
+            try await selection.advance(.close, 16..<17, at: 1_530_000)
+            let end = count == 8 ? 80 : 64
+            XCTAssertEqual(manager.activeIDs, Set(ids[slow]).union(ids[fast.upperBound..<end]), "\(count) slow replies, uneven \(uneven)")
+            await selection.service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: 8_192)
         }
     }
 
