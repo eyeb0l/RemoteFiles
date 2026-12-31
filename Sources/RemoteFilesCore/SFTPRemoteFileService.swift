@@ -2210,10 +2210,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
                     guard writer.offset == version.size else { throw RemoteUploadError.sourceChanged }
                 }
                 try Task.checkCancellation()
-                // The source's modification time goes with its bytes, as a copy made by hand would keep it.
-                var times = SFTPFileAttributes()
-                if let modified = version.modifiedAt { times.accessModificationTime = .init(accessTime: modified, modificationTime: modified) }
-                let timed = version.modifiedAt == nil ? nil : file.sendSetAttributes(to: times)
+                let timed = Self.uploadTimes(for: version.modifiedAt).map { file.sendSetAttributes(to: $0) }
                 let closed = file.sendClose()
                 // Asked with the close, once every byte is there, and judged before the file takes its name: the
                 // folder is still where it was. Asked as the bytes began, it would say only where it was then.
@@ -2259,6 +2256,14 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
         else if within != nil { measurements.bytesReceived += Int(clamping: result.sent) }
         if result.linked { measurements.linkedPublishes += 1 }
         return result.entry
+    }
+
+    /// SFTP v3 timestamps are unsigned 32-bit Unix seconds. Omit only the
+    /// best-effort FSETSTAT when the source date cannot be sent. Its actual
+    /// value still identifies the source for validation and resume.
+    nonisolated static func uploadTimes(for modified: Date?) -> SFTPFileAttributes? {
+        guard let modified, UInt32(exactly: modified.timeIntervalSince1970.rounded(.down)) != nil else { return nil }
+        return SFTPFileAttributes(accessModificationTime: .init(accessTime: modified, modificationTime: modified))
     }
 
     /// Returns false only when the server refuses the very first request as unsupported or denied

@@ -81,6 +81,68 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: none.path)), Data())
     }
 
+    func testUploadKeepsTheSourceVersionButSendsOnlyRepresentableSFTPTimes() async throws {
+        let server = try await connected(name: "SFTP timestamp limits")
+        let service = server.service, folder = server.folder
+        let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+        let marker = Date(timeIntervalSince1970: 1_500_000_123)
+        let cases: [(TimeInterval, Bool)] = [(-1, false), (0, true), (4_294_967_295, true), (4_294_967_296, false)]
+        var names = Set<String>()
+        do {
+            for (seconds, representable) in cases {
+                let date = Date(timeIntervalSince1970: seconds)
+                let times = SFTPRemoteFileService.uploadTimes(for: date)
+                if representable {
+                    XCTAssertEqual(times?.accessModificationTime?.accessTime, date)
+                    XCTAssertEqual(times?.accessModificationTime?.modificationTime, date)
+                } else {
+                    XCTAssertNil(times, "Skip the request entirely")
+                }
+                for bytes in [Data(), Self.pattern(1_024)] {
+                    let local = try stage(bytes, modified: date)
+                    let version = TransferSourceVersion(size: UInt64(bytes.count), modifiedAt: date)
+                    XCTAssertEqual(try LocalFileTransferSource.version(of: local), version)
+                    let name = "date-\(Int64(seconds))-\(bytes.count)", partial = UploadRequest.partialName(for: UUID())
+                    names.insert(name)
+                    let versions = LockedList<TransferSourceVersion>(), marked = LockedTestFlag(), completed = LockedCount()
+                    let before = await service.metrics()
+                    let entry = try await service.uploadFile(profile: server.profile,
+                        request: .init(directory: folder, name: name, conflict: .fail, partialName: partial, limit: version.size),
+                        source: LocalFileTransferSource(url: local), batch: batch,
+                        started: { versions.add($0); XCTAssertEqual($1, 0) },
+                        progress: { progress in
+                            if progress.isComplete { completed.increment(); return }
+                            guard progress.receivedBytes == version.size, marked.setOnce() else { return }
+                            // After the last WRITE, before FSETSTAT and CLOSE. No
+                            // dependence on the server's current time or precision.
+                            do { try FileManager.default.setAttributes([.modificationDate: marker], ofItemAtPath: folder + "/" + partial) }
+                            catch { XCTFail("Could not mark the uploaded file — \(error)") }
+                        })
+                    let after = await service.metrics()
+                    XCTAssertTrue(marked.isSet)
+                    XCTAssertEqual(versions.values, [version])
+                    XCTAssertEqual(try LocalFileTransferSource.version(of: local), version)
+                    let original = try FileManager.default.attributesOfItem(atPath: local.path)[.modificationDate] as? Date
+                    XCTAssertEqual(original, date)
+                    XCTAssertEqual(entry.modifiedAt, date)
+                    XCTAssertEqual(entry.path, folder + "/" + name)
+                    XCTAssertEqual(entry.size, version.size)
+                    XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes)
+                    let actual = try FileManager.default.attributesOfItem(atPath: entry.path)[.modificationDate] as? Date
+                    XCTAssertEqual(actual, representable ? date : marker)
+                    XCTAssertEqual(after.fileOperations - before.fileOperations, 1)
+                    XCTAssertEqual(after.bytesSent - before.bytesSent, bytes.count)
+                    XCTAssertEqual(completed.value, 1)
+                }
+            }
+        } catch {
+            await service.endSnapshotBatch(batch)
+            throw error
+        }
+        await service.endSnapshotBatch(batch)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder)), names)
+    }
+
     func testATakenNameIsRefusedBeforeSendingAndKeptBesideOrReplacedOnlyWhenAsked() async throws {
         let server = try await connected(name: "Upload conflicts")
         let existing = Data("already here\n".utf8), replacement = Self.pattern(200_000)
