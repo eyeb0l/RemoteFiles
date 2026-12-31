@@ -50,7 +50,9 @@ Only `download` and `upload` are accepted for guest measurements. Local copies r
 
 The driver validates the local reference against the workload plan. It stages downloads once per case and keeps upload inputs on the Mac. Each arm gets a new guest output directory. After the frame filter drains and returns to zero impairment, a separate SFTP session enumerates the complete active tree and reads every file afresh. Download verification also checks the actual saved queue contents. Upload verification requires the expected guest output and an empty local output directory. Every sample rechecks the original local source. Guest readback is outside `wallMS`, included in `verifyMS` and reported separately as `guestVerifyMS`. Staging and verification can warm filesystem caches. Cold and warm refer to client connections only.
 
-The launcher checks the driver, helpers, arm receipt, executable and pins around each sample. Success rows are held until the guest and frame filter exit cleanly. Discard failed or interrupted runs. Retired trees and outputs remain on the disposable 8 GiB overlay until shutdown, so use small campaigns and allow time for serial readback. Each invocation boots its own guest.
+The launcher checks the driver, helpers, arm receipt, executable and pins around each sample. Guest output requires a new path on a filesystem supporting hard links. Success rows are held until the guest and frame filter exit cleanly, then published together from a sibling temporary file without overwriting an existing file. The first row carries a `guestPlan`. The summary requires all planned cases, arm labels and repetitions in the same file. It rejects incomplete or older guest files without that plan. Local OpenSSH runs retain their usual append behaviour.
+
+Discard failed or interrupted runs. Retired trees and outputs remain on the disposable 8 GiB overlay until shutdown, so use small campaigns and allow time for serial readback. Each invocation boots its own guest.
 
 ## Interpreting observations
 

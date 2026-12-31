@@ -515,26 +515,40 @@ def sample(args, root, case, arm, expected, vm=None):
 
 
 @contextlib.contextmanager
+def publish_guest(output_path):
+    """Publish one complete file, atomically and without replacing existing evidence."""
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_path.parent,
+                                     prefix=".avalanche-pending-") as stream:
+        yield stream
+        stream.flush()
+        os.fsync(stream.fileno())
+        # The sibling is on the same filesystem. link() also rejects a destination
+        # created by another process since the initial fresh-path check.
+        os.link(stream.name, output_path)
+
+
+@contextlib.contextmanager
 def campaign_output(output_path, campaign, guest):
     """Only publish successful guest samples after QEMU and the filter exit cleanly."""
-    with output_path.open("a", encoding="utf-8") as stream:
-        if not guest:
+    if not guest:
+        with output_path.open("a", encoding="utf-8") as stream:
             yield stream
-            return
+        return
 
-        def cancel(signum, _frame):
-            raise SystemExit(128 + signum)
+    def cancel(signum, _frame):
+        raise SystemExit(128 + signum)
 
-        # The fleet queue may terminate the process group. Unwind the guest's
-        # private disks and key directory even when the driver receives SIGTERM.
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as pending:
-            previous = signal.signal(signal.SIGTERM, cancel)
-            try:
-                yield pending
-            except BaseException as error:
-                # Preserve diagnostics and any completed arms, but keep an
-                # interrupted campaign out of the verified summary.
-                pending.seek(0)
+    # The fleet queue may terminate the process group. Unwind the guest's
+    # private disks and key directory even when the driver receives SIGTERM.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=output_path.parent) as pending:
+        previous = signal.signal(signal.SIGTERM, cancel)
+        try:
+            yield pending
+        except BaseException as error:
+            # Preserve diagnostics and any completed arms, but keep an
+            # interrupted campaign out of the verified summary.
+            pending.seek(0)
+            with publish_guest(output_path) as stream:
                 recorded = False
                 for row in map(json.loads, pending):
                     if "unsupported" not in row:
@@ -544,12 +558,13 @@ def campaign_output(output_path, campaign, guest):
                     print(json.dumps(row, sort_keys=True, allow_nan=False), file=stream)
                 if not recorded:
                     print(json.dumps(dict(campaign=campaign, verified=False, error=str(error))), file=stream)
-                raise
-            else:
-                pending.seek(0)
+            raise
+        else:
+            pending.seek(0)
+            with publish_guest(output_path) as stream:
                 shutil.copyfileobj(pending, stream)
-            finally:
-                signal.signal(signal.SIGTERM, previous)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def prepare_tree(root):
@@ -579,6 +594,10 @@ def run(args):
     if use_guest:
         for case in cases:
             guest_upload(case)  # Validate the full menu before starting a guest.
+            if reason := case.unsupported():
+                raise ValueError(f"Unsupported guest workload {describe(case)}: {reason}")
+        if os.path.lexists(args.output):
+            raise FileExistsError("Guest campaigns require a fresh --output path")
     # Carry the outer process's receipt through the fixture launcher, which
     # re-enters this driver in a new interpreter before the first sample.
     receipts = {label: arm[1] for label, arm in built.items()}
@@ -658,6 +677,9 @@ def run(args):
                         with checked_launch(arm, runner, guest=use_guest):
                             record.update(sample(args, root, case, arm, expected, vm))
                         if vm is not None:
+                            if case == cases[0] and iteration == 0 and position == 1:
+                                record["guestPlan"] = dict(cases=list(map(describe, cases)), labels=list(built),
+                                                           runs=args.runs)
                             # A small sample can get zero drops even with a positive
                             # target. Keep it, but never pool it with observed loss.
                             record["link"] = dict(link, lossObserved=record["guestPackets"]["observedLossPercent"] > 0)

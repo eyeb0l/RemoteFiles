@@ -239,6 +239,12 @@ class GuestDriverTests(unittest.TestCase):
             self.campaign()
         self.module.guest.assert_not_called()
 
+    def test_unsupported_case_cannot_leave_an_incomplete_guest_menu(self):
+        self.args.case.append("download:101:3:wide:40:cold")
+        with self.assertRaisesRegex(ValueError, "Unsupported guest workload"):
+            self.campaign()
+        self.module.guest.assert_not_called()
+
     def test_guest_helper_changes_are_checked_before_and_after_each_launch(self):
         arm = bench.arms(self.args.arm, None)["raw"]
         runner = bench.runner_digest(guest=True)
@@ -343,7 +349,7 @@ class GuestDriverTests(unittest.TestCase):
         @contextmanager
         def fail():
             yield self.vm
-            self.assertEqual(self.args.output.read_text(), "")
+            self.assertFalse(self.args.output.exists())
             raise RuntimeError("filter failed")
 
         self.module.guest.return_value = fail()
@@ -354,3 +360,47 @@ class GuestDriverTests(unittest.TestCase):
         self.assertIn("filter failed", row["error"])
         with self.assertRaisesRegex(ValueError, "Unverified"):
             list(results.summarise([self.args.output]))
+
+    def test_failed_final_copy_does_not_publish_the_first_verified_arm(self):
+        self.args.arm.append("candidate=" + str(self.parent))
+
+        def interrupt(source, destination):
+            row = source.readline()
+            self.assertTrue(json.loads(row)["verified"])
+            self.assertTrue(source.readline())
+            destination.write(row)
+            destination.flush()
+            self.assertFalse(self.args.output.exists())
+            raise SystemExit(143)
+
+        with patch.object(bench.shutil, "copyfileobj", side_effect=interrupt), self.assertRaises(SystemExit) as failure:
+            self.campaign()
+        self.assertEqual(failure.exception.code, 143)
+        self.assertFalse(self.args.output.exists())
+        self.assertEqual(list(self.parent.glob(".avalanche-pending-*")), [])
+
+    def test_refuse_existing_output_before_boot_and_never_clobber_racing_writer(self):
+        self.args.output.write_text("previous")
+        with self.assertRaisesRegex(FileExistsError, "fresh"):
+            self.campaign()
+        self.module.guest.assert_not_called()
+        self.assertEqual(self.args.output.read_text(), "previous")
+        self.args.output.unlink()
+        with self.assertRaises(FileExistsError), bench.publish_guest(self.args.output) as pending:
+            pending.write("new")
+            self.args.output.write_text("competing writer")
+        self.assertEqual(self.args.output.read_text(), "competing writer")
+
+    def test_summary_requires_every_planned_arm_case_and_repetition(self):
+        self.args.arm.append("candidate=" + str(self.parent))
+        self.args.case.append("upload:1:3:wide:40:cold")
+        self.args.runs = 2
+        rows = self.campaign()
+        self.assertEqual(len(rows), 8)
+        self.assertEqual([group["n"] for group in results.summarise([self.args.output])], [2] * 4)
+        duplicate = dict(rows[0], started="different", position=2)
+        del duplicate["guestPlan"]
+        for partial in (rows[:1], rows[1:], rows[:-1], rows[:4], [rows[0], duplicate, *rows[2:]]):
+            self.args.output.write_text("".join(json.dumps(row) + "\n" for row in partial))
+            with self.subTest(size=len(partial)), self.assertRaisesRegex(ValueError, "Incomplete guest campaign"):
+                list(results.summarise([self.args.output]))

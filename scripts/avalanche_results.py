@@ -59,11 +59,28 @@ def complete_network(row):
             and not close.get("failed") and not close.get("eof"))
 
 
+def validate_guest_campaign(rows):
+    """A guest file is a whole campaign. A verified prefix cannot stand in for a pair."""
+    plan = rows[0].get("guestPlan")
+    if not isinstance(plan, dict):
+        raise ValueError("Incomplete guest campaign or missing plan")
+    cases, labels, runs = plan.get("cases"), plan.get("labels"), plan.get("runs")
+    if (not isinstance(cases, list) or not isinstance(labels, list) or type(runs) is not int or runs < 1
+            or len(cases) * len(labels) * runs != len(rows) or any("guestPlan" in row for row in rows[1:])
+            or any(not isinstance(name, str) for name in cases + labels)):
+        raise ValueError("Incomplete guest campaign or missing plan")
+    expected = set(itertools.product(cases, labels, range(1, runs + 1)))
+    observed = {(row["case"], row["label"], row["run"]) for row in rows}
+    if len(expected) != len(rows) or observed != expected:
+        raise ValueError("Incomplete guest campaign membership")
+
+
 def summarise(paths):
     """Separate different binaries, computers, fixtures, profiles and observer settings."""
     grouped = defaultdict(list)
     seen = set()
     for path in paths:
+        guest_campaigns = defaultdict(list)
         with path.open(encoding="utf-8") as source:
             for number, line in enumerate(source, 1):
                 sample = json.loads(line)
@@ -76,6 +93,8 @@ def summarise(paths):
                     raise ValueError(f"Unknown benchmark schema in {path}, line {number}")
                 if sample["schema"] == 3:
                     validate_browse(sample, sample["link"]["browse"])
+                if sample["link"].get("transport") == "qemuGuestTCP":
+                    guest_campaigns[sample["campaign"]].append(sample)
                 key = {name: sample[name] for name in ("schema", "campaign", "case", "label", "link", "environment",
                                                        "manifestSHA256", "build", "runnerSHA256", "settings")}
                 if sample["case"].startswith("copy:"):
@@ -86,6 +105,8 @@ def summarise(paths):
                     raise ValueError(f"Duplicate record in {path}, line {number}")
                 seen.add(stamp)
                 grouped[identity].append(sample)
+        for rows in guest_campaigns.values():
+            validate_guest_campaign(rows)
     for identity, rows in sorted(grouped.items()):
         result = json.loads(identity)
         result["n"] = len(rows)
