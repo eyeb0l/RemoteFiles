@@ -2992,7 +2992,7 @@ private actor StaggeredSearchListings: RemoteFileService {
 /// answering would, while the TCP connection itself stays open. `resumeReplies()` delivers the held
 /// bytes in order, as the same server answering again, and `dropConnections()` closes the relayed
 /// connections, as the server process ending would.
-private final class ReplyStallingProxy: @unchecked Sendable {
+final class ReplyStallingProxy: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: Channel?
     private var stalled = false, stallsAfterNext = false

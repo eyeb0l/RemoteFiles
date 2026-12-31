@@ -136,8 +136,9 @@ public final class TransferManager {
         let write: SnapshotTransferBatch
         let read: SnapshotTransferBatch?
         init(_ item: ManagedTransfer, overlapping: Bool) {
-            write = SnapshotTransferBatch(overlappingTransfers: overlapping)
-            read = item.isCopy && item.sourceProfile != item.destination ? SnapshotTransferBatch(overlappingTransfers: overlapping) : nil
+            write = SnapshotTransferBatch(overlappingTransfers: overlapping, waitForChannelClose: true)
+            read = item.isCopy && item.sourceProfile != item.destination
+                ? SnapshotTransferBatch(overlappingTransfers: overlapping, waitForChannelClose: true) : nil
         }
     }
 
@@ -453,8 +454,13 @@ public final class TransferManager {
     private func finish(_ group: Group) async {
         if let channels = group.channels, let batched = group.service as? any BatchedTransferring {
             // In particular, return the only SFTP slot before a foreground partial removal.
-            if let read = channels.read { await batched.endSnapshotBatch(read) }
-            await batched.endSnapshotBatch(channels.write)
+            if let read = channels.read {
+                // The two directions belong to different hosts. Return both slots
+                // together so an inter-server copy pays just one closing round trip.
+                async let reader: Void = batched.endSnapshotBatch(read)
+                await batched.endSnapshotBatch(channels.write)
+                await reader
+            } else { await batched.endSnapshotBatch(channels.write) }
         }
         await group.closing?.value
         await cleanUpAndClose(group)

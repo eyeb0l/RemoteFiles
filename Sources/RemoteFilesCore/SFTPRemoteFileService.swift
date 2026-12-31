@@ -698,11 +698,21 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination,
                            limit: limit, progress: progress, canonicalPaths: true, batch: batch, overlapped: overlapped).entry
     }
-    /// Closes the batch's channel without waiting for the server: nothing on it is still running.
-    func endSnapshotBatch(_ batch: SnapshotTransferBatch) {
+    /// A managed upload can immediately need the same SSH slot for a different kind
+    /// of transfer or a cleanup. Wait for this channel alone, never an unrelated user.
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) async {
         measurements.lastBatchPeakFiles = batch.peakFiles; measurements.lastBatchPeakBytes = batch.peakBytes
+        let closing = batch.waitForChannelClose ? batch.control.closeFuture : nil
+        let session = batch.session
         batch.ended = true
         batch.retire()
+        if let closing, let session {
+            let slot = OpenChannels()
+            slot.add(closing)
+            // A peer can withhold CLOSE forever. Do not keep using that socket or
+            // replay a write. The next operation will have to open a fresh session.
+            if !(await slot.closed(within: dedicatedCloseGrace)) { session.control.close() }
+        }
     }
     /// Reads a preview keeps in flight. A foreground read has nothing to wait behind on its channel, and
     /// knowing the size means none of them is wasted, so a preview of 2 MiB takes one round trip.
@@ -3042,8 +3052,10 @@ actor UploadPublicationGate {
 final class SnapshotTransferBatch: @unchecked Sendable {
     let publication: UploadPublicationGate?
     var overlappingTransfers: Bool { publication != nil }
-    init(overlappingTransfers: Bool = false) {
+    fileprivate let waitForChannelClose: Bool
+    init(overlappingTransfers: Bool = false, waitForChannelClose: Bool = false) {
         publication = overlappingTransfers ? UploadPublicationGate() : nil
+        self.waitForChannelClose = waitForChannelClose
     }
     // Actor-isolated to SFTPRemoteFileService.
     fileprivate var session: LiveSession?
@@ -3093,7 +3105,7 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     }
     private static func close(_ control: SFTPChannelControl, opening: Task<SFTPClient, Error>?) {
         control.close()
-        guard let opening else { return }
+        guard !control.hasClient, let opening else { return }
         Task { if let client = try? await opening.value { control.install(client) } }
     }
 }
@@ -3391,6 +3403,7 @@ private final class SFTPChannelControl: @unchecked Sendable {
     private var closing: LockedFlag?
     private var cancelled = false
     var hasInactiveClient: Bool { lock.withLock { client?.isActive == false } }
+    var closeFuture: EventLoopFuture<Void>? { lock.withLock { client?.closeFuture } }
     var hasClient: Bool { lock.lock(); defer { lock.unlock() }; return client != nil }
     var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
     /// `closing` is set synchronously on close, before the asynchronous channel close begins.

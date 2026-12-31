@@ -316,6 +316,58 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: logURL, encoding: .utf8).contains("no more sessions"), "The fixture must actually refuse a second channel")
     }
 
+    @MainActor func testManagedUploadsWaitForTheOnlySlotBeforeChangingModeOrRemovingAPartial() async throws {
+        let (port, _) = try await startLimitedSSHD(sessions: 1)
+        for cancel in [false, true] {
+            let proxy = try await ReplyStallingProxy.start(target: port)
+            addTeardownBlock { await proxy.stop() }
+            defer { proxy.resumeReplies() }
+            let server = try await connected(name: "Managed upload handoff", port: proxy.port)
+            let manager = try TransferManager(directory: temporaryURL())
+            manager.setForeground(false)
+            let existing = Data("original".utf8)
+            try existing.write(to: URL(fileURLWithPath: server.folder + "/taken.txt"))
+            let names = ["first", "large", "taken.txt", "last"]
+            let bytes = [Self.pattern(8), Self.pattern(65_537), Self.pattern(300), Data()]
+            for i in names.indices {
+                try await manager.enqueueUpload(consuming: stage(bytes[i], modified: .now), named: names[i],
+                                                to: server.profile, directory: server.folder,
+                                                conflict: i == 2 ? .keepBoth : .fail, service: server.service)
+            }
+            let first = manager.items[0].id
+            var held = false
+            manager.didChange = { [weak manager] in
+                guard !held, let manager, let row = manager.items.first,
+                      cancel ? row.partialVersion != nil : row.state == .completed else { return }
+                held = true
+                // The first channel has no work left except closure. Withhold the
+                // server's reply until the queue has had a chance to start another.
+                proxy.stallReplies()
+                if cancel { manager.cancel(first) }
+            }
+            manager.setForeground(true)
+            try await proxy.waitForHeldReplies()
+            XCTAssertTrue(held)
+            XCTAssertEqual(manager.activeIDs, [first])
+            XCTAssertTrue(manager.items.dropFirst().allSatisfy { $0.state == .queued })
+            let blocked = await server.service.metrics()
+            XCTAssertEqual(blocked.sftpChannels, 1, "No new OPEN before the only slot is released")
+            proxy.resumeReplies()
+            try await waitUntil { manager.activeID == nil }
+            XCTAssertEqual(manager.items.map(\.state), [cancel ? .cancelled : .completed, .completed, .completed, .completed],
+                           manager.items.compactMap(\.message).joined(separator: ", "))
+            XCTAssertEqual(manager.items[2].filename, "taken 2.txt")
+            var expected = ["taken.txt": existing, "large": bytes[1], "taken 2.txt": bytes[2], "last": bytes[3]]
+            if !cancel { expected["first"] = bytes[0] }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: server.folder).sorted(), expected.keys.sorted())
+            for (name, contents) in expected {
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: server.folder + "/" + name)), contents)
+            }
+            let after = await server.service.metrics()
+            XCTAssertEqual(after.connections, 1)
+        }
+    }
+
     /// The next group's descriptions must be able to borrow the only slot back. Exercise
     /// server-side copying, same-channel streaming and separate source/destination sessions.
     @MainActor func testManagedCopyGroupsReturnTheOnlyChannelForTheNextDescriptions() async throws {
@@ -1031,6 +1083,39 @@ private struct HeldUploadRead: TransferSource {
 }
 
 extension SFTPUploadIntegrationTests {
+    func testManagedUploadCloseWithNoReplyRetiresItsSocketWithinTheGraceWindow() async throws {
+        let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
+        addTeardownBlock { await proxy.stop() }
+        defer { proxy.resumeReplies() }
+        let server = try await connected(name: "Missing channel close", port: proxy.port)
+        await server.service.setTransferTimings(idle: .seconds(5), closeGrace: .milliseconds(250))
+        let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+        let data = Self.pattern(300)
+        let entry = try await server.service.uploadFile(profile: server.profile,
+            request: .init(directory: server.folder, name: "first", conflict: .fail,
+                           partialName: UploadRequest.partialName(for: UUID()), limit: 1_024),
+            source: LocalFileTransferSource(url: try stage(data, modified: .now)), batch: batch,
+            started: { _, _ in }, progress: { _ in })
+        proxy.stallReplies()
+        let drained = LockedTestFlag()
+        let closing = Task {
+            await server.service.endSnapshotBatch(batch)
+            _ = drained.setOnce()
+        }
+        try await proxy.waitForHeldReplies()
+        try await waitUntil("A withheld channel close must not hold the queue", within: .seconds(3)) {
+            drained.isSet && !proxy.hasConnectedClient
+        }
+        await closing.value
+        proxy.resumeReplies()
+        let listing = try await server.service.listDirectory(profile: server.profile, path: server.folder)
+        XCTAssertEqual(listing.entries.map(\.name), ["first"])
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), data)
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 2, "A stalled close must not leave a reusable socket")
+        XCTAssertEqual(metrics.bytesSent, data.count, "No write is replayed")
+    }
+
     func testATricklingPeerCannotKeepASilentUploadAlive() async throws {
         let server = try await connected(name: "Independent transfer deadlines")
         let service = server.service, profile = server.profile, folder = server.folder
