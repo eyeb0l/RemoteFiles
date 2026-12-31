@@ -204,7 +204,7 @@ public final class TransferManager {
         let onCompletion: ((ManagedTransfer) -> Void)?
         // Retries, including those without a recorded partial, always run by themselves.
         var fresh = false
-        var retryingCopy: TransferSourceVersion?
+        var retryingCopy: CopyOpenRefused.Source?
     }
     /// The complete group must fit both bounds. Empty files still take a handle and a slot.
     /// A single unknown or oversized source runs alone under its normal hard limit.
@@ -983,7 +983,7 @@ public final class TransferManager {
                 // A refused OPEN owns no destination. Any reader has already
                 // closed, so peers can release their slots independently.
                 contexts[item.id]?.fresh = false
-                contexts[item.id]?.retryingCopy = refusal.version
+                contexts[item.id]?.retryingCopy = refusal.source
                 items[index].state = .queued
                 requeued = true
             } else if group.attempts.count > 1, error is CancellationError, !Task.isCancelled {

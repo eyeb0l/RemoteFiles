@@ -1646,7 +1646,7 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
         let pool = MultiHostFileService { stores.service() }
         addTeardownBlock { await pool.disconnect() }
-        let writer = pool.host(target)
+        var writer = pool.host(target)
         await writer.setPublishesWithHardLinks(false)
         let root = try uploadFolder(in: fixture), folder = try uploadFolder(in: fixture)
         let probe = UploadRequest.partialName(for: UUID())
@@ -1720,6 +1720,14 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 XCTAssertTrue(manager.items.allSatisfy { $0.sentBytes == 0 && $0.partialVersion == nil })
                 XCTAssertTrue(refused.values.isEmpty)
                 XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [])
+                // With no queued work the first drain closed both sessions and
+                // retired the pool's host actors. The control gets a new writer.
+                let rejected = await writer.metrics()
+                XCTAssertEqual(rejected.bytesSent, 0)
+                let replacement = pool.host(target)
+                XCTAssertFalse(replacement === writer)
+                writer = replacement
+                await writer.setPublishesWithHardLinks(false)
                 try await enqueue(2)
                 try await waitUntil { manager.activeID == nil }
             }
@@ -1742,6 +1750,146 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         let written = await writer.metrics()
         XCTAssertEqual(written.linkedPublishes, 0)
         XCTAssertEqual(written.bytesSent, copied.reduce(0) { $0 + data[$1].count })
+    }
+
+    @MainActor func testRefusedCrossProfileWriterChecksStagedBytesAndFolderAgainWhenAlone() async throws {
+        let port = try await twoHandleServer(denying: "remove")
+        let (fixture, writer, target) = try await connectedToOpenSSH(name: "Two writers", port: port)
+        await writer.setPublishesWithHardLinks(false)
+        let source = ConnectionProfile(name: "Scripted source", host: "source.example", username: "fixture", identityID: UUID())
+        let folder = try uploadFolder(in: fixture), elsewhere = try uploadFolder(in: fixture), moved = folder + "-moved"
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: moved) }
+        let manager = try TransferManager(directory: temporaryURL())
+        let bytes = Self.pattern(32_769), service = StagedCopies(writer: writer, bytes: bytes)
+        let peers = ["first", "second"], waiting = ["undated", "same-time", "unchanged", "redirect"]
+        let refused = LockedList<String>()
+        var completed = [String](), failures = [String: RemoteUploadError]()
+        func enqueue(_ name: String) throws {
+            let entry = RemoteEntry(name: name, path: "/source/" + name, kind: .file, size: UInt64(bytes.count))
+            try manager.enqueueCopy(of: entry, from: source, to: target, directory: folder, service: service,
+                onFailure: { error, _ in failures[name] = error as? RemoteUploadError },
+                onCompletion: { completed.append($0.filename) })
+        }
+        do {
+            for name in peers { try enqueue(name) }
+            // Two acknowledged exclusive OPENs, neither yet allowed to WRITE.
+            try await waitUntil { service.starts.values.count == peers.count }
+            XCTAssertEqual(service.starts.values.sorted(), peers)
+            try CopyHandleAdmission.$observer.withValue({ name, event in
+                guard case .destinationRefused = event else { return XCTFail("Unexpected admission for \(name)") }
+                refused.add(name)
+            }) {
+                for name in waiting { try enqueue(name) }
+            }
+            XCTAssertEqual(manager.activeIDs.count, peers.count + waiting.count)
+            try await waitUntil {
+                refused.values.count == waiting.count && manager.items.dropFirst(2).allSatisfy { $0.state == .queued }
+            }
+            XCTAssertEqual(refused.values.sorted(), waiting.sorted())
+            XCTAssertEqual(service.groupReads.values.sorted(), (peers + waiting).sorted())
+            XCTAssertTrue(manager.items.dropFirst(2).allSatisfy { $0.partialVersion == nil && $0.sentBytes == 0 })
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(),
+                           manager.items.prefix(2).map(\.partialName).sorted())
+            // Replace the last byte of two queued sources. One has no mtime.
+            // The other retains its original whole-second timestamp.
+            XCTAssertTrue(service.rewritten.setOnce())
+            await service.write.open()
+            try await waitUntil { service.soloReads.values.last == "redirect" }
+            XCTAssertEqual(service.soloReads.values, waiting)
+            try FileManager.default.moveItem(atPath: folder, toPath: moved)
+            try FileManager.default.createSymbolicLink(atPath: folder, withDestinationPath: elsewhere)
+            await service.finishRead.open()
+            try await waitUntil { manager.activeID == nil }
+        } catch {
+            await service.write.open()
+            await service.finishRead.open()
+            await manager.interrupt(reason: "Test cleanup")
+            throw error
+        }
+        let sent = peers + ["unchanged"], metrics = await writer.metrics()
+        XCTAssertEqual(manager.items.map(\.state), [.completed, .completed, .failed, .failed, .completed, .failed],
+                       manager.items.compactMap(\.message).joined(separator: ", "))
+        XCTAssertEqual(failures, ["undated": .sourceChanged, "same-time": .sourceChanged, "redirect": .destinationMoved])
+        XCTAssertEqual(service.starts.values.sorted(), sent.sorted())
+        XCTAssertEqual(service.soloReads.values, waiting)
+        XCTAssertEqual(completed.sorted(), sent.sorted())
+        XCTAssertEqual(manager.arrivals(on: target.id, in: folder), sent.count)
+        XCTAssertEqual(metrics.bytesSent, sent.count * bytes.count)
+        XCTAssertEqual(metrics.linkedPublishes, 0)
+        XCTAssertTrue(manager.items.allSatisfy { $0.partialVersion == nil })
+        for item in manager.items {
+            XCTAssertEqual(item.sentBytes, sent.contains(item.filename) ? UInt64(bytes.count) : 0)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: moved).sorted(), sent.sorted())
+        for name in sent {
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: moved + "/" + name)), service.original(name))
+        }
+    }
+
+    /// A source that can omit mtime or keep it across a rewrite. All destination
+    /// operations, including the refused exclusive OPENs, run against OpenSSH.
+    private final class StagedCopies: OverlappedRemoteFileUploading {
+        let supportsMultipleTransferHosts = true
+        let writer: SFTPRemoteFileService
+        let bytes: Data
+        let starts = LockedList<String>(), groupReads = LockedList<String>(), soloReads = LockedList<String>()
+        let rewritten = LockedTestFlag(), write = ListingGate(), finishRead = ListingGate()
+
+        init(writer: SFTPRemoteFileService, bytes: Data) { self.writer = writer; self.bytes = bytes }
+
+        func original(_ name: String) -> Data {
+            var data = bytes
+            data.replaceSubrange(0..<name.utf8.count, with: name.utf8)
+            return data
+        }
+        func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
+            .init(size: UInt64(bytes.count), modifiedAt: path == "/source/same-time" ? Date(timeIntervalSince1970: 1_790_000_000) : nil)
+        }
+        func streamFile(profile: ConnectionProfile, path: String, canonicalRoot: String, from offset: UInt64,
+                        expecting version: TransferSourceVersion, batch: SnapshotTransferBatch?,
+                        consume: @escaping @Sendable (Data) async throws -> Void) async throws {
+            let name = RemotePath.name(of: path), sharing = try XCTUnwrap(batch).overlappingTransfers
+            XCTAssertEqual(offset, 0)
+            XCTAssertEqual(version.modifiedAt != nil, name == "same-time")
+            var data = original(name)
+            if rewritten.isSet, name == "undated" || name == "same-time" { data[data.count - 1] ^= 1 }
+            if sharing {
+                try await consume(data)
+                groupReads.add(name)
+            } else {
+                // Different chunk boundaries must still match identical bytes.
+                try await consume(Data(data.prefix(17)))
+                soloReads.add(name)
+                if name == "redirect" { await finishRead.wait() }
+                try await consume(Data(data.dropFirst(17)))
+            }
+        }
+        func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch?,
+                        started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+            let sharing = try XCTUnwrap(batch).overlappingTransfers
+            return try await writer.uploadFile(profile: profile, request: request, source: source, batch: batch,
+                started: { [starts, write] version, offset in
+                    await started(version, offset)
+                    starts.add(request.name)
+                    if sharing { await write.wait() }
+                }, progress: progress)
+        }
+        func endSnapshotBatch(_ batch: SnapshotTransferBatch) async { await writer.endSnapshotBatch(batch) }
+        func readFileRange(profile: ConnectionProfile, path: String, canonicalRoot: String, offset: UInt64, count: Int) async throws -> Data {
+            XCTFail("A refused OPEN has no partial to resume"); throw RemoteFileError.unsupportedFile
+        }
+        func streamFile(profile: ConnectionProfile, path: String, canonicalRoot: String, from offset: UInt64,
+                        expecting version: TransferSourceVersion, consume: @escaping @Sendable (Data) async throws -> Void) async throws {
+            XCTFail("Missing source batch"); throw RemoteFileError.unsupportedFile
+        }
+        func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                        started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+            XCTFail("Missing destination batch"); throw RemoteFileError.unsupportedFile
+        }
+        func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
+            XCTFail("A refused OPEN owns no partial")
+        }
     }
 
     /// Three standard descriptors plus two files per SFTP subsystem. The SSH
@@ -2576,6 +2724,68 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(listing.entries.map(\.name), ["keep.txt"])
     }
 
+    @MainActor func testRedirectDuringCrossProfileReadLeavesBothDestinationsUntouched() async throws {
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
+        let key = try await stores.identity.generate(name: "Redirect during copy")
+        try fixture.authorize(key.publicKey)
+        try await stores.trustFixtureHost()
+        let source = try await stores.profile(identity: key)
+        var target = source
+        target.id = UUID()
+        target.name = "Redirected destination"
+        var library = AppMetadata()
+        library.identities = [key]; library.connections = [source, target]
+        try await stores.metadata.save(library)
+        let pool = MultiHostFileService { stores.service() }
+        addTeardownBlock { await pool.disconnect() }
+        let reader = pool.host(source), writer = pool.host(target)
+        let root = try uploadFolder(in: fixture), folder = try uploadFolder(in: fixture)
+        let moved = folder + "-moved", elsewhere = try uploadFolder(in: fixture)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: moved) }
+        let bytes = Self.pattern(65_536), name = "copy.bin", path = root + "/" + name
+        try bytes.write(to: URL(fileURLWithPath: path))
+        let entry = RemoteEntry(name: name, path: path, kind: .file, size: UInt64(bytes.count))
+        let manager = try TransferManager(directory: temporaryURL())
+        let opened = LockedTestFlag(), proceed = ListingGate()
+        var started = false, failures = [Error]()
+        manager.didChange = { [weak manager] in
+            if manager?.items.first?.partialVersion != nil { started = true }
+        }
+        do {
+            _ = try CopyHandleAdmission.$observer.withValue({ file, event in
+                guard case .sourceOpened = event else { return XCTFail("Unexpected admission for \(file)") }
+                XCTAssertEqual(file, name)
+                XCTAssertTrue(opened.setOnce())
+                await proceed.wait()
+            }) {
+                try manager.enqueueCopy(of: entry, from: source, to: target, directory: folder, service: pool,
+                                        onFailure: { error, _ in failures.append(error) })
+            }
+            try await waitUntil { opened.isSet }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [])
+            try FileManager.default.moveItem(atPath: folder, toPath: moved)
+            try FileManager.default.createSymbolicLink(atPath: folder, withDestinationPath: elsewhere)
+            await proceed.open()
+            try await waitUntil { manager.activeID == nil }
+        } catch {
+            await proceed.open()
+            await manager.interrupt(reason: "Test cleanup")
+            throw error
+        }
+        let read = await reader.metrics(), written = await writer.metrics()
+        XCTAssertEqual(read.bytesReceived, bytes.count)
+        XCTAssertEqual(written.bytesSent, 0)
+        XCTAssertFalse(started)
+        XCTAssertEqual(failures.compactMap { $0 as? RemoteUploadError }, [.destinationMoved])
+        XCTAssertEqual(manager.items.map(\.state), [.failed])
+        XCTAssertNil(manager.items[0].partialVersion)
+        XCTAssertEqual(manager.items[0].sentBytes, 0)
+        XCTAssertEqual(manager.arrivals(on: target.id, in: folder), 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: moved), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere), [])
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), bytes)
+    }
+
     func testACopyBetweenTwoConnectionsStreamsExactBytesWhileBothStayConnected() async throws {
         let fixture = try OpenSSHFixture()
         let stores = try OpenSSHStores(fixture: fixture)
@@ -3057,7 +3267,7 @@ extension SFTPUploadIntegrationTests {
             @Sendable func copy(_ name: String) async throws -> RemoteEntry {
                 var request = UploadRequest(directory: folder, name: name, conflict: .fail,
                     partialName: UploadRequest.partialName(for: UUID()), limit: version.size)
-                request.retryingCopy = version
+                request.retryingCopy = .init(version: version, stagedDigest: nil)
                 return try await service.uploadFile(profile: profile, request: request, source: source, batch: batch,
                     started: { _, _ in
                         starts.add(name)

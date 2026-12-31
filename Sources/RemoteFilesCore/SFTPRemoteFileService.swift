@@ -2264,7 +2264,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         }
         guard version.size <= request.limit, version.size < UInt64(Int.max) else { throw RemoteUploadError.tooLarge(request.limit) }
         if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot(size: version.size) }
-        if let original = request.retryingCopy, original != version { throw RemoteUploadError.sourceChanged }
+        if let original = request.retryingCopy, original.version != version { throw RemoteUploadError.sourceChanged }
         let sharingHandles = (within != nil || request.confirmedPartialBytes == 0)
             && request.overlapLimit != nil && batch?.overlappingTransfers == true
             && request.resumeVersion == nil && request.conflict == .fail
@@ -2349,6 +2349,9 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 guard data.count == Int(version.size) else { throw RemoteUploadError.sourceChanged }
                 prepared = data
             } else { prepared = nil }
+            if let digest = request.retryingCopy?.stagedDigest {
+                guard let prepared, SHA256.hash(data: prepared) == digest else { throw RemoteUploadError.sourceChanged }
+            }
             let sendSource: @Sendable (UInt64, CheckedFile?, @escaping @Sendable (Data) async throws -> Void) async throws -> Void = { offset, reader, sink in
                 if let prepared { return try await sink(prepared) }
                 try await streamSource(offset, reader, sink)
@@ -2384,13 +2387,20 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                     }
                     try await Self.removeIgnoringMissing(partialPath, sftp: sftp)
                 }
+                // Staging may have waited for another host since preflight. Exclusive
+                // creation protects the leaf, but still follows a redirected parent.
+                if prepared != nil {
+                    guard try await sftp.getRealPath(atPath: directory).utf8.elementsEqual(directory.utf8) else {
+                        throw RemoteUploadError.destinationMoved
+                    }
+                }
                 // Exclusive, so the server makes a new file and never follows a name planted since.
                 try Task.checkCancellation()
                 do { file = try await sftp.openFile(filePath: partialPath, flags: [.write, .create, .forceCreate]) }
                 catch let status as SFTPMessage.Status where status.errorCode == .failure {
                     guard sharingHandles else { throw RemoteUploadError.refused }
                     await CopyHandleAdmission.observer?(request.name, .destinationRefused)
-                    throw CopyOpenRefused(version: version, failure: RemoteUploadError.refused)
+                    throw CopyOpenRefused(version: version, failure: RemoteUploadError.refused, prepared: prepared)
                 }
             }
             do {
@@ -3603,8 +3613,19 @@ struct TransferNeedsOwnSlot: Error {
 
 /// Only a definite refusal of OPEN before any destination has been opened.
 struct CopyOpenRefused: Error {
-    let version: TransferSourceVersion
+    struct Source: Sendable {
+        let version: TransferSourceVersion
+        let stagedDigest: SHA256.Digest?
+    }
+    let source: Source
     let failure: Error
+
+    init(version: TransferSourceVersion, failure: Error, prepared: Data? = nil) {
+        // An absent or coarse timestamp cannot distinguish same-length rewrites.
+        // Hash only on refusal, without retaining the payload while queued.
+        source = Source(version: version, stagedDigest: prepared.map { SHA256.hash(data: $0) })
+        self.failure = failure
+    }
 }
 
 /// One per bounded writer batch. Hard links can proceed together, but a server that

@@ -63,8 +63,8 @@ public struct UploadRequest: Sendable {
     /// A small file may have grown since it was selected. A cooperating transport checks this
     /// separate allowance before touching the destination, so it can safely run alone instead.
     var overlapLimit: UInt64?
-    /// A refused OPEN may run alone once, still sending the original version.
-    var retryingCopy: TransferSourceVersion?
+    /// A refused OPEN may run alone once, matching the version and any bytes already read.
+    var retryingCopy: CopyOpenRefused.Source?
     /// The queue's persisted lower bound, including zero for a fresh job. A managed retry
     /// must leave a private name it cannot verify alone. Direct callers manage their own names.
     var confirmedPartialBytes: UInt64?
