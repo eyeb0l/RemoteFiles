@@ -1278,15 +1278,15 @@ final class OverlappedDownloadTests: XCTestCase {
             }
         }
 
-        func payloads(_ rows: Range<Int>, from first: Int, spacing: Int = 400) async throws {
+        func stagger(_ gate: SharedChannelFixture.Gate, _ rows: Range<Int>, from first: Int, spacing: Int = 400) async throws {
             for (index, row) in rows.enumerated() {
-                try await advance(.payload, row..<(row + 1), at: first + spacing * index)
+                try await advance(gate, row..<(row + 1), at: first + spacing * index)
             }
         }
 
         func fastBurst(_ rows: Range<Int>, at start: Int) async throws {
             try await advance(.start, rows, at: start)
-            try await payloads(rows, from: start + 150_000)
+            try await stagger(.payload, rows, from: start + 150_000)
             try await advance(.close, rows, at: start + 306_000)
         }
 
@@ -1313,6 +1313,10 @@ final class OverlappedDownloadTests: XCTestCase {
                                        origin: origin, clock: clock)
         try await selection.fastBurst(0..<16, at: 0)
         XCTAssertEqual(manager.activeIDs, Set(ids[16..<64]))
+        let widened = Array(selection.paths[16..<64])
+        try await waitUntil("all forty-eight starts in the widened set", every: .milliseconds(1)) {
+            await service.waiting(widened, at: .start)
+        }
         return selection
     }
 
@@ -1330,12 +1334,80 @@ final class OverlappedDownloadTests: XCTestCase {
         let selection = try await widenedSelection()
         // The first grant has expired before these 48 READs start together.
         try await selection.advance(.start, 16..<64, at: 1_000_000)
-        try await selection.payloads(16..<32, from: 1_150_000)
+        try await selection.stagger(.payload, 16..<32, from: 1_150_000)
         try await selection.advance(.close, 16..<32, at: 1_306_000)
         await selection.checkNoExtraStarts(remaining: 32..<64)
         try await selection.advance(.payload, 32..<64, at: 1_350_000)
         try await selection.advance(.close, 32..<64, at: 1_500_000)
         try await checkFreshBurstRecovers(selection)
+    }
+
+    func testSelectionRejectsSlowerDeliveryRegardlessOfWhichSixteenCloseFirst() async throws {
+        for slowFirst in [false, true] {
+            let selection = try await widenedSelection()
+            try await selection.advance(.start, 16..<32, at: 1_000_000)
+            // All 48 READs overlap. Each of these 32 takes precisely 150 ms, but the
+            // 4 ms delivery gaps can carry only 16.384 Mbit/s. All data precedes any CLOSE.
+            try await selection.stagger(.start, 32..<64, from: 1_010_000, spacing: 4_000)
+            try await selection.stagger(.payload, 16..<32, from: 1_150_000)
+            try await selection.stagger(.payload, 32..<64, from: 1_160_000, spacing: 4_000)
+            let first = slowFirst ? 48..<64 : 16..<32
+            let remaining = slowFirst ? 16..<48 : 32..<64
+            try await selection.advance(.close, first, at: slowFirst ? 1_434_000 : 1_306_000)
+            await selection.checkNoExtraStarts(remaining: remaining)
+            try await selection.advance(.close, remaining, at: 1_450_000)
+            try await checkFreshBurstRecovers(selection)
+        }
+    }
+
+    func testSelectionChecksNewArrivalsAgainstALiveGrantBeforeTheirOwnCloses() async throws {
+        for spacing in [400, 4_000] {
+            let selection = try await widenedSelection()
+            let manager = selection.manager, ids = selection.ids
+            try await selection.advance(.start, 16..<34, at: 1_000_000)
+            try await selection.stagger(.payload, 16..<34, from: 1_150_000)
+            // A disjoint set of reads starts after those payloads but before their CLOSEs.
+            // Neither the gap between the two bursts nor a later grant should erase its timing.
+            try await selection.stagger(.start, 34..<43, from: 1_160_000, spacing: spacing)
+            try await selection.advance(.close, 16..<31, at: 1_305_000)
+            await selection.checkNoExtraStarts(remaining: 31..<64)
+            try await selection.advance(.close, 31..<32, at: 1_306_000)
+            XCTAssertEqual(manager.activeIDs, Set(ids[32..<80]), "Sixteen fast closes can refill the full window")
+
+            try await selection.stagger(.payload, 34..<42, from: 1_310_000, spacing: spacing)
+            try await selection.advance(.close, 32..<33, at: 1_310_100 + 7 * spacing)
+            XCTAssertEqual(manager.activeIDs, Set(ids[33..<81]), "Only seven gaps and 56 KiB of timed payload")
+            try await selection.advance(.payload, 42..<43, at: 1_310_000 + 8 * spacing)
+            // Eight gaps give 64 KiB over 3.2 ms or 32 ms. Both spans are under a quarter
+            // of the 150 ms latency, so only the payload rate distinguishes the two.
+            // An unrelated timely READ before the next admission cannot undo a veto.
+            try await selection.advance(.start, 43..<44, at: 1_343_000)
+            try await selection.advance(.payload, 43..<44, at: 1_493_000)
+            try await selection.advance(.close, 33..<34, at: 1_493_100)
+            let end = spacing == 400 ? 82 : 81
+            XCTAssertEqual(manager.activeIDs, Set(ids[34..<end]))
+            XCTAssertEqual(state(ids[81], manager), spacing == 400 ? .downloading : .queued)
+            await selection.service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: 8_192)
+        }
+    }
+
+    func testEmptyArrivalsCanVetoOnSpreadWithoutInferringAPayloadRate() {
+        let start = ContinuousClock.now, ids = (0..<32).map { _ in UUID() }
+        for spacing in [100, 400] {
+            var pacing = SmallDownloadPacing()
+            for (index, id) in ids.enumerated() {
+                pacing.observe(.init(totalBytes: 0), id: id, listed: 0, at: start + .microseconds(index * spacing))
+            }
+            for (index, id) in ids.enumerated() {
+                pacing.observe(.init(totalBytes: 0, isComplete: true), id: id, listed: 0,
+                               at: start + .microseconds(200_000 + index * spacing))
+            }
+            for id in ids.prefix(16) { pacing.completed(id, bytes: 0) }
+            // The first sixteen span 1.5 or 6 ms, but all 32 span 3.1 or 12.4 ms.
+            XCTAssertEqual(pacing.claimRefill(at: start + .milliseconds(215)), spacing == 100 ? .empty : nil)
+        }
     }
 
     func testOnlyRecentFastSingleReadBurstsAllowAWiderRefill() {
