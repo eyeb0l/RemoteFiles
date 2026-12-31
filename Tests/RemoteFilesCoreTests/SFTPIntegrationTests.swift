@@ -1030,6 +1030,41 @@ final class SFTPIntegrationTests: XCTestCase {
         } catch RemoteFileError.tooLarge { }
     }
 
+    func testOverlappedEmptyFileProbesBeforeCompletingWithoutAWriteAllowance() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Empty overlap")
+        let source = URL(fileURLWithPath: fixture.files + "/" + UUID().uuidString)
+        try Data().write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let partial = temporaryURL(), batch = SnapshotTransferBatch()
+        func fetch(_ progress: @escaping DownloadProgressHandler) async throws {
+            _ = try await service.downloadOverlappedFile(profile: profile, path: source.path, root: fixture.files,
+                canonical: true, destination: partial, limit: 0, batch: batch, started: { _, _ in }, progress: progress)
+        }
+        let empty = LockedList<DownloadProgress>()
+        try await fetch { empty.add($0) }
+        XCTAssertEqual(empty.values, [.init(totalBytes: 0), .init(totalBytes: 0, isComplete: true)])
+        XCTAssertEqual(try Data(contentsOf: partial), Data())
+
+        let reports = LockedList<DownloadProgress>()
+        do {
+            try await fetch { update in
+                reports.add(update)
+                guard !update.isComplete else { return }
+                do {
+                    // FSTAT saw zero. Grow the same open object before the only READ.
+                    let writer = try FileHandle(forWritingTo: source)
+                    defer { try? writer.close() }
+                    try writer.write(contentsOf: Data([1]))
+                } catch { XCTFail("Could not grow the server fixture: \(error)") }
+            }
+            XCTFail("Even a single new byte must trigger the queue's solo retry")
+        } catch RemoteFileError.tooLarge(let limit) { XCTAssertEqual(limit, 0) }
+        await service.endSnapshotBatch(batch)
+        XCTAssertEqual(reports.values, [.init(totalBytes: 0)])
+        XCTAssertEqual(try Data(contentsOf: partial), Data())
+        XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+    }
+
     func testResourceStreamUsesSessionAndKeepsToItsRootAndByteCap() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Resource test")
         let temp = temporaryURL()

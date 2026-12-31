@@ -666,12 +666,32 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     static let transferReadWindowLimit = 64
     /// Bytes just before a resume offset that must still match the server's copy.
     static let resumeOverlapBytes = 64 * 1024
+
+    /// SFTP v3 has no distinct "out of handles" status. Preserve only a generic refusal of the
+    /// read-only OPEN itself so the managed queue can back off after trying a wider window.
+    /// Never infer this from the mapped message, which several quite different errors share.
+    struct ReadOpenRefusal: Error {
+        let reported: Error
+        init?(_ error: Error) {
+            let status: SFTPMessage.Status
+            switch error {
+            case let value as SFTPMessage.Status: status = value
+            case SFTPError.errorStatus(let value): status = value
+            default: return nil
+            }
+            guard status.errorCode == .failure, !Task.isCancelled else { return nil }
+            reported = SFTPRemoteFileService.mapped(status)
+        }
+    }
+
     private func download(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
                           limit: Int, progress: @escaping DownloadProgressHandler, canonicalPaths: Bool,
                           managed: Bool = false, resumeVersion: RemoteFileVersion? = nil,
                           started: @escaping ManagedDownloadStartHandler = { _, _ in },
                           batch: SnapshotTransferBatch? = nil, overlapped: Bool = false) async throws -> (entry: RemoteEntry, hostKeys: ServerHostKeys?) {
-        guard limit > 0, limit < Int.max else { throw RemoteFileError.tooLarge(limit) }
+        // An extra slot for an empty managed file has no write allowance. The bounded
+        // reader still probes for EOF, so even one byte of growth gets a solo retry.
+        guard limit >= (managed && overlapped ? 0 : 1), limit < Int.max else { throw RemoteFileError.tooLarge(limit) }
         // Every byte below goes through this one connection, so its keys are the ones they came through.
         let session = try await session(for: profile)
         let reportInterval = progressInterval, windowFloor = transferWindowFloor
@@ -694,7 +714,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 }
             }
             guard RemoteResourcePath.contains(canonical, in: root) else { throw RemoteResourceError.outsideDocument }
-            let file = try await sftp.openFile(filePath: canonical, flags: .read)
+            let file: SFTPFile
+            do {
+                file = try await sftp.openFile(filePath: canonical, flags: .read)
+            } catch {
+                if managed, overlapped, let refusal = ReadOpenRefusal(error) { throw refusal }
+                throw error
+            }
             do {
                 // This post-OPEN stability check catches durable path replacement before
                 // publication. Atomic confinement still requires a server-side jail or helper.

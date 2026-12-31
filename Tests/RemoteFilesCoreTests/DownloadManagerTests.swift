@@ -2,6 +2,7 @@ import XCTest
 import CryptoKit
 import NIOSSH
 import os
+@testable import Citadel
 @testable import RemoteFilesCore
 #if os(iOS)
 import UIKit
@@ -1241,6 +1242,788 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertTrue(manager.activeIDs.isEmpty)
     }
 
+    func testOnlyRecentFastSingleReadBurstsAllowAWiderRefill() {
+        let start = ContinuousClock.now
+        func burst(bytes: UInt64 = 8_192, latency: Int = 150, spacingUS: Int = 500) -> SmallDownloadPacing {
+            var pacing = SmallDownloadPacing()
+            let ids = (0..<16).map { _ in UUID() }
+            for (index, id) in ids.enumerated() {
+                pacing.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: start)
+                let arrival = start + .milliseconds(latency) + .microseconds(spacingUS * index)
+                pacing.observe(.init(receivedBytes: bytes, totalBytes: bytes), id: id, listed: bytes, at: arrival)
+            }
+            // Data is not a completion. Even fifteen successful closes and saves are insufficient.
+            for id in ids.dropFirst().reversed() { pacing.completed(id, bytes: bytes) }
+            XCTAssertNil(pacing.refill(at: start + .milliseconds(200)))
+            pacing.completed(ids[0], bytes: bytes)
+            return pacing
+        }
+        let now = start + .milliseconds(300)
+        let fast = burst()
+        XCTAssertEqual(fast.refill(at: now), .small)
+        XCTAssertNil(fast.refill(at: start + .seconds(1)))
+        XCTAssertEqual(burst(bytes: 1_024, spacingUS: 20).refill(at: now), .tiny)
+        XCTAssertNil(burst(latency: 2, spacingUS: 10).refill(at: start + .milliseconds(5)))
+        XCTAssertNil(burst(spacingUS: 0).refill(at: now), "No measurable spread")
+        XCTAssertNil(burst(spacingUS: 900).refill(at: now), "Insufficient rate even with little RTT variation")
+        for spacing in [3_277, 16_384] { // 20 and 4 Mbit/s with 8 KiB files.
+            XCTAssertNil(burst(spacingUS: spacing).refill(at: start + .milliseconds(450)))
+        }
+        for progress in [DownloadProgress(totalBytes: nil), .init(receivedBytes: 512, totalBytes: 8_192),
+                         .init(receivedBytes: 8_193, totalBytes: 8_193)] {
+            var changed = fast
+            let id = UUID()
+            changed.observe(.init(totalBytes: 8_192), id: id, listed: 8_192, at: now)
+            changed.observe(progress, id: id, listed: 8_192, at: now)
+            XCTAssertNil(changed.refill(at: now))
+        }
+        var missing = fast
+        missing.completed(UUID(), bytes: 8_192)
+        XCTAssertNil(missing.refill(at: now))
+    }
+
+    func testTinyRefillsRequireConsistentLatencyAndCannotLendTheirCredit() {
+        let start = ContinuousClock.now
+        func burst(_ bytes: UInt64, elapsedMS: Int, spacingUS: Int = 400, reportsEmptyClose: Bool = true) -> SmallDownloadPacing {
+            var pacing = SmallDownloadPacing()
+            let ids = (0..<16).map { _ in UUID() }
+            for id in ids { pacing.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: start) }
+            for (index, id) in ids.enumerated() {
+                let arrival = start + .milliseconds(elapsedMS) + .microseconds(index * spacingUS)
+                if bytes > 0 || reportsEmptyClose {
+                    pacing.observe(.init(receivedBytes: bytes, totalBytes: bytes, isComplete: bytes == 0),
+                                   id: id, listed: bytes, at: arrival)
+                }
+                pacing.completed(id, bytes: bytes)
+            }
+            return pacing
+        }
+        let now = start + .milliseconds(90)
+        let empty = burst(0, elapsedMS: 80), tiny = burst(1024, elapsedMS: 40, spacingUS: 100)
+        XCTAssertEqual(empty.refill(at: now), .empty)
+        XCTAssertEqual(tiny.refill(at: now), .tiny)
+        // The fifteen gaps must carry at least 8 KiB, fast enough for 32 KiB in 8 ms.
+        XCTAssertEqual(burst(1024, elapsedMS: 40, spacingUS: 250).refill(at: now), .tiny)
+        XCTAssertNil(burst(1024, elapsedMS: 40, spacingUS: 251).refill(at: now))
+        XCTAssertNil(burst(1024, elapsedMS: 40, spacingUS: 410).refill(at: now), "About 20 Mbit/s")
+        XCTAssertNil(burst(1024, elapsedMS: 40, spacingUS: 500).refill(at: now), "16.384 Mbit/s")
+        XCTAssertNil(burst(64, elapsedMS: 40, spacingUS: 500).refill(at: now), "1.024 Mbit/s")
+        XCTAssertNil(burst(64, elapsedMS: 40, spacingUS: 10).refill(at: now), "Fast but too little payload")
+        XCTAssertNil(burst(512, elapsedMS: 40, spacingUS: 100).refill(at: now), "The first arrival does not count")
+        XCTAssertEqual(burst(0, elapsedMS: 80, spacingUS: 500).refill(at: now), .empty)
+        XCTAssertEqual(SmallDownloadPacing.Window.empty.maximumBytes, 0)
+        XCTAssertNil(burst(0, elapsedMS: 80, reportsEmptyClose: false).refill(at: now))
+        XCTAssertNil(burst(0, elapsedMS: 40).refill(at: now), "Empty completion took two round trips")
+        XCTAssertNil(burst(1024, elapsedMS: 20, spacingUS: 100).refill(at: now))
+        for size in [UInt64(0), 1024] {
+            XCTAssertNil(burst(size, elapsedMS: 150, spacingUS: 600).refill(at: start + .milliseconds(170)))
+            XCTAssertNil(burst(size, elapsedMS: 150, spacingUS: 0).refill(at: start + .milliseconds(170)))
+        }
+        let changes: [(SmallDownloadPacing, UInt64)] = [(empty, 1), (tiny, 0), (tiny, 1025)]
+        for (source, next) in changes {
+            var changed = source
+            changed.opened(UUID(), version: RemoteFileVersion(size: next, modifiedAt: .now), offset: 0, listed: next)
+            XCTAssertNil(changed.refill(at: now))
+        }
+        var slowed = tiny
+        let id = UUID(), late = now + .milliseconds(60)
+        XCTAssertEqual(tiny.refill(at: late), .tiny, "The earlier credit would still be live")
+        slowed.observe(.init(totalBytes: 1024), id: id, listed: 1024, at: now)
+        slowed.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: id, listed: 1024, at: late)
+        XCTAssertNil(slowed.refill(at: late), "A new inconsistent reading stops refills immediately")
+    }
+
+    func testTwoKiBRefillNeedsLongConsistentReadsAndEnoughPayloadForItsOwnLimit() {
+        let start = ContinuousClock.now, now = start + .milliseconds(200)
+        func burst(latency: Int = 150, spacing: Int = 100, bytes: UInt64 = 64,
+                   last: UInt64 = 64, pending: Int? = nil) -> SmallDownloadPacing {
+            var pacing = SmallDownloadPacing()
+            let ids = (0..<16).map { _ in UUID() }
+            if let pending {
+                let peer = UUID()
+                pacing.observe(.init(totalBytes: 64), id: peer, listed: 64, at: start)
+                pacing.observe(.init(receivedBytes: 64, totalBytes: 64), id: peer, listed: 64,
+                               at: start + .milliseconds(pending))
+            }
+            for (index, id) in ids.enumerated() {
+                let size = index == 0 ? 64 : index == 15 ? last : bytes
+                pacing.observe(.init(totalBytes: size), id: id, listed: size, at: start)
+                pacing.observe(.init(receivedBytes: size, totalBytes: size), id: id, listed: size,
+                               at: start + .microseconds(1_000 * latency + index * spacing))
+                pacing.completed(id, bytes: size)
+            }
+            return pacing
+        }
+        XCTAssertEqual(SmallDownloadPacing.Window.upTo64Bytes.maximumBytes, 2048)
+        XCTAssertEqual(burst(spacing: 250).refill(at: now), .upTo64Bytes)
+        XCTAssertNil(burst(spacing: 251).refill(at: now))
+        XCTAssertNil(burst(spacing: 500).refill(at: now), "A 1.024 Mbit/s burst still fails at high RTT")
+        XCTAssertNil(burst(latency: 99).refill(at: now))
+        XCTAssertEqual(burst(latency: 100).refill(at: now), .upTo64Bytes)
+        XCTAssertEqual(burst(bytes: 34, last: 36).refill(at: now), .upTo64Bytes, "14 × 34 + 36 after the first arrival")
+        XCTAssertNil(burst(bytes: 34, last: 35).refill(at: now), "511 bytes cannot justify a 2 KiB window")
+        XCTAssertNil(burst(last: 65).refill(at: now), "The cohort cannot include a larger file")
+        XCTAssertNil(burst(latency: 100, pending: 99).refill(at: now), "Check peers still awaiting CLOSE")
+        var live = burst(latency: 100)
+        let peer = UUID()
+        live.observe(.init(totalBytes: 64), id: peer, listed: 64, at: now)
+        live.observe(.init(receivedBytes: 64, totalBytes: 64), id: peer, listed: 64, at: now + .milliseconds(99))
+        XCTAssertNil(live.refill(at: now + .milliseconds(99)), "Apply the same lower bound to a live grant")
+    }
+
+    func testSlowTinyReadBeforePeerClosesPreventsRenewingExpiredCredit() {
+        let start = ContinuousClock.now, bytes: UInt64 = 1024
+        let payload = DownloadProgress(receivedBytes: bytes, totalBytes: bytes)
+        var pacing = SmallDownloadPacing()
+        func burst(at time: ContinuousClock.Instant, alongside pending: [UUID] = []) -> [UUID] {
+            let closing = (0..<16).map { _ in UUID() }
+            for id in closing + pending {
+                pacing.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: time)
+            }
+            for (index, id) in closing.enumerated() {
+                pacing.observe(payload, id: id, listed: bytes, at: time + .microseconds(40_000 + 100 * index))
+            }
+            return closing
+        }
+        for id in burst(at: start) { pacing.completed(id, bytes: bytes) }
+        XCTAssertEqual(pacing.refill(at: start + .milliseconds(82)), .tiny)
+        let next = start + .seconds(1)
+        XCTAssertNil(pacing.refill(at: next))
+        let pending = (0..<16).map { _ in UUID() }
+        let closing = burst(at: next, alongside: pending)
+        var consistent = pacing
+        consistent.observe(payload, id: pending[0], listed: bytes, at: next + .milliseconds(42))
+        pacing.observe(payload, id: pending[0], listed: bytes, at: next + .milliseconds(60))
+        for id in closing {
+            consistent.completed(id, bytes: bytes)
+            pacing.completed(id, bytes: bytes)
+        }
+        let refill = next + .milliseconds(82)
+        XCTAssertEqual(consistent.refill(at: refill), .tiny, "A peer awaiting CLOSE can agree with the burst")
+        XCTAssertNil(pacing.refill(at: refill), "The slow READ is already known even though its CLOSE is pending")
+        for id in pending.dropFirst() { pacing.observe(payload, id: id, listed: bytes, at: refill) }
+        for id in pending { pacing.completed(id, bytes: bytes) }
+        XCTAssertNil(pacing.refill(at: refill), "Finishing the conflicting reads cannot revive that burst")
+        for id in burst(at: next + .milliseconds(100)) { pacing.completed(id, bytes: bytes) }
+        XCTAssertEqual(pacing.refill(at: next + .milliseconds(182)), .tiny, "A fresh consistent burst qualifies")
+    }
+
+    func testOlderReadsAndLateClosesCannotRestoreCreditAfterASizeMismatch() {
+        let start = ContinuousClock.now, bytes: UInt64 = 8_192
+        for changedSize in [nil, UInt64(96 * 1024)] as [UInt64?] {
+            var pacing = SmallDownloadPacing()
+            let closing = (0..<16).map { _ in UUID() }, reading = (0..<16).map { _ in UUID() }
+            func deliver(_ ids: [UUID], at time: ContinuousClock.Instant) {
+                for (index, id) in ids.enumerated() {
+                    pacing.observe(.init(receivedBytes: bytes, totalBytes: bytes), id: id, listed: bytes,
+                                   at: time + .microseconds(400 * index))
+                }
+            }
+            for id in closing + reading { pacing.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: start) }
+            deliver(closing, at: start + .milliseconds(150))
+            let changed = UUID()
+            // Finish fifteen peers. The last CLOSE arrives while the new file is saving its
+            // version, before the initial progress callback reveals the size without an mtime.
+            for date in [Date(timeIntervalSince1970: 123), nil] {
+                var duringSave = pacing
+                for id in closing.dropFirst() { duringSave.completed(id, bytes: bytes) }
+                let version = RemoteFileVersion(size: changedSize, modifiedAt: date)
+                duringSave.opened(changed, version: version, offset: 0, listed: bytes)
+                duringSave.completed(closing[0], bytes: bytes)
+                XCTAssertNil(duringSave.refill(at: start + .milliseconds(300)), "No refill during the save")
+                duringSave.observe(.init(totalBytes: changedSize), id: changed, listed: bytes, at: start + .milliseconds(301))
+                duringSave.completed(changed, bytes: changedSize ?? bytes)
+                XCTAssertNil(duringSave.refill(at: start + .milliseconds(302)), "The old sample expired at OPEN")
+            }
+            pacing.observe(.init(totalBytes: changedSize), id: changed, listed: bytes, at: start + .milliseconds(157))
+            for id in closing.reversed() { pacing.completed(id, bytes: bytes) }
+            XCTAssertNil(pacing.refill(at: start + .milliseconds(300)))
+            var afterClose = pacing
+            afterClose.completed(changed, bytes: changedSize ?? bytes)
+            XCTAssertNil(afterClose.refill(at: start + .milliseconds(300)), "The earlier arrivals are obsolete")
+            deliver(reading, at: start + .milliseconds(310))
+            for id in reading { pacing.completed(id, bytes: bytes) }
+            XCTAssertNil(pacing.refill(at: start + .milliseconds(460)))
+            var afterRead = pacing
+            afterRead.completed(changed, bytes: changedSize ?? bytes)
+            XCTAssertNil(afterRead.refill(at: start + .milliseconds(460)), "The earlier starts are obsolete too")
+            // Even genuinely new evidence cannot widen alongside the known mismatched file.
+            let fresh = (0..<16).map { _ in UUID() }
+            for id in fresh { pacing.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: start + .milliseconds(500)) }
+            deliver(fresh, at: start + .milliseconds(650))
+            for id in fresh { pacing.completed(id, bytes: bytes) }
+            XCTAssertNil(pacing.refill(at: start + .milliseconds(800)))
+            pacing.completed(changed, bytes: changedSize ?? bytes)
+            XCTAssertEqual(pacing.refill(at: start + .milliseconds(810)), .small)
+        }
+    }
+
+    private func readStatus(_ code: SFTPStatusCode) -> SFTPMessage.Status {
+        .init(requestId: 1, errorCode: code, message: "server diagnostic", languageTag: "")
+    }
+    func testOnlyGenericReadOpenRefusalCarriesTheBackoffSignal() throws {
+        let failure = readStatus(.failure)
+        for error in [failure as Error, SFTPError.errorStatus(failure)] {
+            let refusal = try XCTUnwrap(SFTPRemoteFileService.ReadOpenRefusal(error))
+            guard case RemoteFileError.operationFailed(let message) = refusal.reported else { return XCTFail("Lost the mapped error") }
+            XCTAssertFalse(message.contains("server diagnostic"))
+            XCTAssertTrue(SFTPRemoteFileService.mapped(refusal) is SFTPRemoteFileService.ReadOpenRefusal)
+        }
+        let codes: [SFTPStatusCode] = [.permissionDenied, .noSuchFile, .unsupportedOperation, .badMessage,
+                                      .noConnection, .connectionLost, .eof, .unknown(42)]
+        for code in codes {
+            XCTAssertNil(SFTPRemoteFileService.ReadOpenRefusal(readStatus(code)))
+            XCTAssertNil(SFTPRemoteFileService.ReadOpenRefusal(SFTPError.errorStatus(readStatus(code))))
+        }
+        XCTAssertNil(SFTPRemoteFileService.ReadOpenRefusal(SFTPRemoteFileService.mapped(failure)))
+    }
+
+    /// Deliver the first sixteen at a fixed delay plus 100 µs per tiny payload or 400 µs otherwise.
+    /// The injected clock advances only after each completion, independent of disk speed and task ordering.
+    private func afterFastReads(_ count: Int, bytes: Int = 8_192, grown: Int? = nil, adaptive: Bool = true, latencyMS: Int = 150)
+        async throws -> (SharedChannelFixture, DownloadManager, URL, [UUID], OSAllocatedUnfairLock<ContinuousClock.Instant>) {
+        let (service, manager, directory) = try await queue(count, bytes: bytes)
+        let start = ContinuousClock.now, clock = OSAllocatedUnfairLock(initialState: start)
+        manager.pacingClock = { clock.withLock { $0 } }
+        manager.adaptsSmallDownloads = adaptive
+        if let grown { await service.put(path(grown), Data(repeating: UInt8(grown + 1), count: bytes + 1)) }
+        await service.reportReadProgress()
+        await service.holdAll()
+        let ids = try (0..<count).map { try add($0, size: UInt64(bytes), to: manager) }
+        XCTAssertEqual(manager.activeIDs, Set(ids.prefix(16)))
+        try await waitUntil { await service.writing == 16 }
+        let spacingUS = (1...1024).contains(bytes) ? 100 : 400
+        for index in 0..<16 {
+            clock.withLock { $0 = start + .microseconds(latencyMS * 1000 + spacingUS * index) }
+            await service.release(path(index))
+            try await waitUntil { !manager.isActive(ids[index]) }
+            if index < 15 { XCTAssertEqual(manager.activeIDs.count, 16) }
+        }
+        return (service, manager, directory, ids, clock)
+    }
+
+    func testTinyAndEmptyRefillsStopAtThirtyTwoAndExpireWithoutStoppingPeers() async throws {
+        for (size, latency) in [(0, 200), (64, 150), (1024, 40)] {
+            let (service, manager, _, ids, clock) = try await afterFastReads(49, bytes: size, latencyMS: latency)
+            XCTAssertEqual(manager.activeIDs, Set(ids[16..<48]))
+            try await waitUntil { await service.writing == 48 }
+            let starts = await service.starts
+            XCTAssertEqual(starts.filter { $0.limit == size }.count, 16, "Every extra slot has an exact write allowance")
+            XCTAssertEqual(starts.filter { $0.limit > size }.count, 32, "Ordinary slots retain their growth allowance")
+            clock.withLock { $0 += .seconds(1) }
+            await service.release(path(16))
+            try await waitUntil { !manager.isActive(ids[16]) }
+            XCTAssertEqual(manager.activeIDs, Set(ids[17..<48]))
+            await service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: size)
+        }
+    }
+
+    func testExtraEmptyDownloadsWaitWhenFreeSpaceHasFallenBelowTheReserve() async throws {
+        let (service, manager, _, ids, clock) = try await afterFastReads(49, bytes: 0, latencyMS: 200)
+        XCTAssertEqual(manager.activeIDs, Set(ids[16..<48]))
+        try await waitUntil { await service.writing == 48 }
+        let available = manager.availableDeviceBytes
+        manager.availableDeviceBytes = { _ in Int64(DownloadManager.reservedDeviceBytes - 1) }
+        let start = clock.withLock { $0 }
+        // Release the ordinary reservations. After the last one, all remaining
+        // workers and the next file would have a zero-byte allowance.
+        for index in 16..<32 {
+            clock.withLock { $0 = start + .microseconds(200_000 + 400 * (index - 16)) }
+            await service.release(path(index))
+            try await waitUntil { !manager.isActive(ids[index]) }
+        }
+        XCTAssertEqual(manager.activeIDs, Set(ids[32..<48]))
+        XCTAssertEqual(state(ids[48], manager), .queued)
+        let starts = await service.starts
+        XCTAssertEqual(starts.count, 48)
+        manager.availableDeviceBytes = available
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 0)
+    }
+
+    func testTinyRefillsCannotPassAFileFromAnotherClass() async throws {
+        for (size, next) in [(0, 1), (64, 0), (64, 65), (64, 1024), (1024, 64), (1024, 1025)] {
+            let (service, manager, _, ids, _) = try await afterFastReads(32, bytes: size)
+            await service.put(path(32), Data(repeating: 33, count: next))
+            await service.put(path(33), Data(repeating: 34, count: size))
+            let barrier = try add(32, size: UInt64(next), to: manager)
+            let behind = try add(33, size: UInt64(size), to: manager)
+            XCTAssertEqual(manager.activeIDs, Set(ids[16...]))
+            XCTAssertEqual(state(barrier, manager), .queued)
+            XCTAssertEqual(state(behind, manager), .queued)
+            await service.releaseAll()
+            try await idle(manager)
+            XCTAssertTrue(manager.items.allSatisfy { $0.state == .completed })
+        }
+    }
+
+    func testTwoKiBRefillStopsAtUnknownLengthAndRetriesGrowthAlone() async throws {
+        let (service, manager, _, ids, _) = try await afterFastReads(32, bytes: 64)
+        let grown = Data(repeating: 33, count: 65)
+        await service.put(path(32), grown)
+        await service.put(path(33), Data([34]))
+        await service.put(path(34), Data(repeating: 35, count: 64))
+        let larger = try add(32, size: 64, to: manager)
+        let unknown = try add(33, size: nil, to: manager)
+        let last = try add(34, size: 64, to: manager)
+        XCTAssertTrue(manager.isActive(larger))
+        XCTAssertEqual(state(unknown, manager), .queued)
+        XCTAssertEqual(state(last, manager), .queued)
+        try await waitUntil { !manager.isActive(larger) }
+        XCTAssertEqual(manager.activeIDs, Set(ids[16...]))
+        XCTAssertEqual(state(larger, manager), .queued)
+        await service.releaseAll()
+        try await idle(manager)
+        let attempts = await service.starts
+        let retries = attempts.filter { $0.path == path(32) }
+        XCTAssertEqual(retries.map(\.overlapped), [true, false])
+        XCTAssertEqual(retries.first?.limit, 64)
+        XCTAssertEqual(retries.last?.alongside, 0)
+        let solo = try XCTUnwrap(attempts.first { $0.path == path(33) })
+        XCTAssertFalse(solo.overlapped)
+        XCTAssertEqual(solo.alongside, 0)
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(larger)), grown)
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(unknown)), Data([34]))
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(last)), Data(repeating: 35, count: 64))
+    }
+
+    func testAnExtraEmptyFileThatGrewRetriesAloneFromZero() async throws {
+        let (service, manager, _, _, _) = try await afterFastReads(32, bytes: 0)
+        let target = path(32)
+        await service.put(target, Data([33]))
+        let id = try add(32, size: 0, to: manager)
+        try await waitUntil { !manager.isActive(id) }
+        XCTAssertEqual(state(id, manager), .queued)
+        await service.releaseAll()
+        try await idle(manager)
+        let attempts = await service.starts.filter { $0.path == target }
+        XCTAssertEqual(attempts.map(\.overlapped), [true, false])
+        XCTAssertEqual(attempts.first?.limit, 0)
+        XCTAssertEqual(attempts.last?.alongside, 0)
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data([33]))
+    }
+
+    /// The ordinary sixteen are already holding OPEN handles. Enqueue the rest synchronously so
+    /// every additional OPEN above that limit gets the same generic refusal as a full v3 server.
+    private func atHandleLimit(_ count: Int, bytes: Int = 8_192, blockCleanupOf index: Int? = nil) async throws
+        -> (SharedChannelFixture, DownloadManager, [UUID], OSAllocatedUnfairLock<ContinuousClock.Instant>) {
+        let (service, manager, _, first, clock) = try await afterFastReads(32, bytes: bytes)
+        try await waitUntil { await service.writing == 32 }
+        let refusal = try XCTUnwrap(SFTPRemoteFileService.ReadOpenRefusal(readStatus(.failure)))
+        await service.limitHandles(to: 16, refusal: refusal)
+        for index in 32..<count { await service.put(path(index), Data(repeating: UInt8(index + 1), count: bytes)) }
+        let ids = try first + (32..<count).map { try add($0, size: UInt64(bytes), to: manager) }
+        if let index {
+            let blocked = ids[index].uuidString
+            manager.removeItem = { url in
+                if url.lastPathComponent == blocked { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }
+        }
+        let end = min(count, bytes <= 1024 ? 48 : 64)
+        XCTAssertEqual(manager.activeIDs, Set(ids[16..<end]))
+        try await waitUntil { manager.activeIDs == Set(ids[16..<32]) }
+        let refused = await service.refusedOpens
+        XCTAssertEqual(refused.sorted(), (32..<end).map(path).sorted())
+        XCTAssertTrue(manager.items[32...].allSatisfy { $0.state == .queued && $0.receivedBytes == 0 && $0.partialVersion == nil })
+        return (service, manager, ids, clock)
+    }
+
+    func testTinyEmptyOpensAlsoBackOffAtTheServersHandleLimit() async throws {
+        let (service, manager, ids, _) = try await atHandleLimit(51, bytes: 0)
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 0)
+        let attempts = await service.starts, ends = await service.activeAtBatchEnd
+        XCTAssertEqual(ends, [0, 0])
+        XCTAssertEqual(attempts.count, 51 + 16)
+        XCTAssertEqual(attempts.filter { $0.limit == 0 }.count, 16, "Only the first attempt used extra slots")
+        XCTAssertTrue(attempts.dropFirst(48).allSatisfy { $0.limit > 0 && $0.alongside < 16 })
+    }
+
+    func testTwoKiBRefillRetriesOnlyRefusedOpensAtOrdinaryWidth() async throws {
+        let (service, manager, ids, _) = try await atHandleLimit(51, bytes: 64)
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 64)
+        let attempts = await service.starts
+        let byPath = Dictionary(grouping: attempts, by: \.path)
+        for index in 0..<51 {
+            let file = try XCTUnwrap(byPath[path(index)])
+            XCTAssertEqual(file.count, (32..<48).contains(index) ? 2 : 1)
+            let accepted = try XCTUnwrap(file.last)
+            XCTAssertGreaterThan(accepted.limit, 64)
+            XCTAssertLessThan(accepted.alongside, 16)
+        }
+        XCTAssertEqual(attempts.filter { $0.limit == 64 }.count, 16)
+    }
+
+    func testHandleRefusalsDrainThenRetryOnceAtTheOriginalWidth() async throws {
+        let (service, manager, ids, clock) = try await atHandleLimit(100)
+        for index in 16..<31 { await service.release(path(index)) }
+        try await waitUntil { manager.activeIDs == [ids[31]] }
+        let attemptsBeforeDrain = await service.starts.count, batchesBeforeDrain = await service.batches
+        XCTAssertEqual(attemptsBeforeDrain, 64)
+        XCTAssertEqual(batchesBeforeDrain, 1)
+        await service.release(path(31))
+        try await waitUntil { await service.writing == 48 }
+        XCTAssertEqual(manager.activeIDs, Set(ids[32..<48]))
+        let initialEnd = await service.activeAtBatchEnd, initialCloses = await service.closes
+        XCTAssertEqual(initialEnd, [0])
+        XCTAssertEqual(initialCloses, 1)
+        // Prove another fast cohort. The downgraded queue must not test the handle limit again.
+        let start = clock.withLock { $0 }
+        for index in 32..<48 {
+            clock.withLock { $0 = start + .microseconds(150_000 + 400 * (index - 32)) }
+            await service.release(path(index))
+            try await waitUntil { !manager.isActive(ids[index]) }
+        }
+        XCTAssertEqual(manager.activeIDs, Set(ids[48..<64]))
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 8_192)
+        let attempts = await service.starts, ends = await service.activeAtBatchEnd, peak = await service.mostActive
+        XCTAssertEqual(ends, [0, 0])
+        XCTAssertEqual(peak, 16)
+        XCTAssertEqual(attempts.count, 132)
+        for index in 0..<100 {
+            XCTAssertEqual(attempts.filter { $0.path == path(index) }.count, (32..<64).contains(index) ? 2 : 1)
+        }
+    }
+
+    func testHandledOpenRefusalsLeaveOnlyAcceptedFilesInTheDrainedGroup() async throws {
+        for denied in [false, true] {
+            let (service, manager, ids, _) = try await atHandleLimit(35)
+            var firstGroup: [ManagedDownload]?
+            #if os(iOS)
+            var succeeded: Bool?
+            #endif
+            manager.didChange = { [weak manager] in
+                guard let manager, manager.activeID == nil, firstGroup == nil else { return }
+                firstGroup = manager.group(startedBy: ids[0])
+                #if os(iOS)
+                succeeded = manager.transferSucceeded(ids[0])
+                #endif
+            }
+            if denied { await service.drop(path(20), with: RemoteFileError.permissionDenied) }
+            await service.releaseAll()
+            try await idle(manager)
+            let group = try XCTUnwrap(firstGroup)
+            XCTAssertEqual(group.map(\.id), Array(ids.prefix(32)))
+            XCTAssertEqual(group.filter { $0.state == .failed }.map(\.id), denied ? [ids[20]] : [])
+            #if os(iOS)
+            XCTAssertEqual(succeeded, !denied, "The system asks about the old group before the next one starts")
+            #endif
+            XCTAssertEqual(ids[32...].map { state($0, manager) }, [.completed, .completed, .completed])
+        }
+    }
+
+    func testCancellingTheLastRunningFileExcludesOpenRetriesFromTheLiveGroup() async throws {
+        let (service, manager, ids, _) = try await atHandleLimit(35)
+        for index in 16..<31 { await service.release(path(index)) }
+        try await waitUntil { manager.activeIDs == [ids[31]] }
+        var liveGroup: [ManagedDownload]?
+        manager.didChange = { [weak manager] in
+            guard let manager, manager.activeID == ids[0] else { return }
+            liveGroup = manager.group(startedBy: ids[0])
+            #if os(iOS)
+            XCTAssertNil(manager.runningTransfer(ids[0]))
+            XCTAssertTrue(manager.transferSucceeded(ids[0]))
+            #endif
+        }
+        // The coordinator decides synchronously, before the cancelled worker can drain.
+        manager.cancel(ids[31])
+        manager.didChange = nil
+        XCTAssertEqual(liveGroup?.map(\.id), Array(ids.prefix(32)))
+        XCTAssertEqual(liveGroup?.last?.state, .cancelled)
+        XCTAssertEqual(ids[32...].map { state($0, manager) }, [.queued, .queued, .queued])
+        await service.releaseAll()
+        try await idle(manager)
+        XCTAssertEqual(ids[32...].map { state($0, manager) }, [.completed, .completed, .completed])
+    }
+
+    func testInterruptDuringOpenBackoffStillCountsInTheDrainedGroup() async throws {
+        let (service, manager, ids, _) = try await atHandleLimit(35)
+        await service.holdBatchEnd()
+        await service.releaseAll()
+        try await waitUntil { await service.activeAtBatchEnd == [0] }
+        let interrupted = manager.interruptNow(reason: "Disconnected")
+        XCTAssertEqual(manager.group(startedBy: ids[0]).filter { $0.state == .interrupted }.map(\.id), Array(ids[32...]))
+        await service.releaseBatchEnd()
+        await interrupted.value
+        try await idle(manager)
+        let group = manager.group(startedBy: ids[0])
+        XCTAssertEqual(group.filter { $0.state == .interrupted }.map(\.id), Array(ids[32...]))
+        #if os(iOS)
+        XCTAssertFalse(manager.transferSucceeded(ids[0]))
+        #endif
+    }
+
+    func testFailedCleanupOfARefusedOpenCountsInBothLiveAndDrainedGroups() async throws {
+        let (service, manager, ids, _) = try await atHandleLimit(35, blockCleanupOf: 33)
+        let expected = Array(ids.prefix(32)) + [ids[33]]
+        XCTAssertNotNil(manager.items[33].message)
+        XCTAssertEqual(manager.group(startedBy: ids[0]).map(\.id), expected)
+        await service.releaseAll()
+        try await idle(manager)
+        XCTAssertEqual(manager.group(startedBy: ids[0]).map(\.id), expected)
+        #if os(iOS)
+        XCTAssertFalse(manager.transferSucceeded(ids[0]))
+        #endif
+        manager.removeItem = { try FileManager.default.removeItem(at: $0) }
+        try manager.remove(ids[33])
+        try await idle(manager)
+        XCTAssertEqual(state(ids[32], manager), .completed)
+        XCTAssertEqual(state(ids[34], manager), .completed)
+    }
+
+    func testPauseCancelAndBackgroundWinWhileTheRefusedBatchCloses() async throws {
+        let (service, manager, ids, _) = try await atHandleLimit(35)
+        await service.holdBatchEnd()
+        await service.releaseAll()
+        try await waitUntil { await service.activeAtBatchEnd == [0] }
+        manager.cancel(ids[32])
+        manager.pause(ids[33])
+        manager.setForeground(false)
+        await service.releaseBatchEnd()
+        try await idle(manager)
+        XCTAssertEqual(ids[32...].map { state($0, manager) }, [.cancelled, .paused, .queued])
+        let attempts = await service.starts.count
+        XCTAssertEqual(attempts, 35)
+        manager.setForeground(true)
+        try await idle(manager)
+        XCTAssertEqual(ids[32...].map { state($0, manager) }, [.cancelled, .paused, .completed])
+        let retried = await service.starts.dropFirst(35).map(\.path)
+        XCTAssertEqual(retried, [path(34)])
+    }
+
+    func testPersistentOpenFailureAndSpecificOrPostStartErrorsAreReportedOnce() async throws {
+        // The file assigned the last ordinary slot can lose the OPEN race to an extra slot.
+        let (service, manager, _, _, _) = try await afterFastReads(31)
+        let refusal = try XCTUnwrap(SFTPRemoteFileService.ReadOpenRefusal(readStatus(.failure)))
+        let errors: [Error] = [refusal, RemoteFileError.permissionDenied, RemoteFileError.notFound,
+                               RemoteFileError.authenticationFailed, RemoteFileError.securityFailure("changed"),
+                               RemoteFileError.operationFailed("unrelated failure"), refusal]
+        for (offset, error) in errors.enumerated() {
+            let index = 31 + offset
+            await service.put(path(index), Data(repeating: 7, count: 8_192))
+            if offset == errors.count - 1 {
+                // A misbehaving transport must not be able to signal an OPEN refusal after starting.
+                await service.fail(path(index), after: 1, with: error)
+            } else { await service.refuseOpen(path(index), with: error) }
+        }
+        var failures: [Int: [String]] = [:]
+        let ids = try errors.indices.map { offset in
+            try add(31 + offset, size: 8_192, to: manager) { error, profile in
+                XCTAssertEqual(profile, self.profile)
+                XCTAssertTrue(error is RemoteFileError)
+                failures[offset, default: []].append(error.localizedDescription)
+            }
+        }
+        try await waitUntil { ids.allSatisfy { !manager.isActive($0) } }
+        XCTAssertEqual(state(ids[0], manager), .queued)
+        XCTAssertTrue(ids.dropFirst().allSatisfy { state($0, manager) == .failed })
+        XCTAssertNil(failures[0])
+        await service.releaseAll()
+        try await idle(manager)
+        let starts = await service.starts
+        for (offset, error) in errors.enumerated() {
+            let expected = (error as? SFTPRemoteFileService.ReadOpenRefusal)?.reported ?? error
+            XCTAssertEqual(state(ids[offset], manager), .failed)
+            XCTAssertEqual(failures[offset], [expected.localizedDescription])
+            XCTAssertEqual(starts.filter { $0.path == path(31 + offset) }.count, offset == 0 ? 2 : 1)
+        }
+    }
+
+    func testWaitingOnTheMainActorBeforeAReadCannotQualifyABusyLoopbackLink() async throws {
+        let (service, manager, _) = try await queue(40, bytes: 8_192)
+        let start = ContinuousClock.now, clock = OSAllocatedUnfairLock(initialState: start)
+        manager.pacingClock = { clock.withLock { $0 } }
+        await service.reportReadProgress()
+        await service.holdAll()
+        var ids = try (0..<15).map { try add($0, size: 8_192, to: manager) }
+        try await waitUntil { await service.writing == 15 }
+        // The last zero report sits in the main-actor callback for 40 ms before READ can start.
+        let reporting = OSAllocatedUnfairLock(initialState: false)
+        manager.pacingClock = { reporting.withLock { $0 = true }; return clock.withLock { $0 } }
+        manager.didChange = {
+            if reporting.withLock({ $0 }) { clock.withLock { $0 = start + .milliseconds(40) } }
+        }
+        ids.append(try add(15, size: 8_192, to: manager))
+        try await waitUntil { await service.writing == 16 }
+        manager.didChange = nil
+        XCTAssertEqual(clock.withLock { $0 }, start + .milliseconds(40))
+        ids += try (16..<40).map { try add($0, size: 8_192, to: manager) }
+        for index in 0..<16 {
+            clock.withLock { $0 = start + .microseconds(42_000 + 400 * index) }
+            await service.release(path(index))
+            try await waitUntil { !manager.isActive(ids[index]) }
+        }
+        XCTAssertEqual(manager.activeIDs, Set(ids[16..<32]))
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 8_192)
+    }
+
+    func testGrowthAtTheEOFProbeDiscardsExtraSlotBytesBeforeTheSoloRetry() async throws {
+        let (service, manager, _, _, _) = try await afterFastReads(32)
+        let target = path(32), original = Data(repeating: 33, count: 8_192)
+        await service.put(target, original)
+        await service.fail(target, after: original.count, with: RemoteFileError.tooLarge(original.count))
+        let id = try add(32, size: UInt64(original.count), to: manager)
+        try await waitUntil { !manager.isActive(id) }
+        XCTAssertEqual(state(id, manager), .queued)
+        XCTAssertEqual(manager.items.last?.receivedBytes, 0)
+        XCTAssertNil(manager.items.last?.partialVersion)
+        let grown = original + Data([34])
+        await service.put(target, grown)
+        await service.releaseAll()
+        try await idle(manager)
+        let attempts = await service.starts.filter { $0.path == target }
+        XCTAssertEqual(attempts.map(\.overlapped), [true, false])
+        XCTAssertEqual(attempts.last?.offset, 0)
+        XCTAssertEqual(attempts.last?.alongside, 0)
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), grown)
+    }
+
+    func testDropDuringAWideRefillKeepsPartialFilesForSerialResume() async throws {
+        let (service, manager, _, first, _) = try await afterFastReads(32)
+        try await waitUntil { await service.writing == 32 }
+        await service.holdAll(after: 1_024)
+        for index in 32..<64 { await service.put(path(index), Data(repeating: UInt8(index + 1), count: 8_192)) }
+        let ids = try first + (32..<64).map { try add($0, size: 8_192, to: manager) }
+        try await waitUntil { manager.items[32...].allSatisfy { $0.receivedBytes == 1_024 } }
+        XCTAssertEqual(manager.activeIDs, Set(ids[16...]))
+        manager.setForeground(false)
+        await service.drop()
+        try await idle(manager)
+        XCTAssertEqual(manager.items.filter { $0.state == .failed }.map(\.id), [ids[16]])
+        XCTAssertTrue(manager.items[32...].allSatisfy { $0.state == .queued && $0.receivedBytes == 1_024 && $0.partialVersion != nil })
+        await service.stopHolding()
+        manager.setForeground(true)
+        try await idle(manager)
+        let resumed = await service.starts.filter { $0.offset > 0 }
+        XCTAssertEqual(resumed.map(\.path), (32..<64).map(path))
+        XCTAssertTrue(resumed.allSatisfy { !$0.overlapped && $0.alongside == 0 && $0.offset == 1_024 })
+        try manager.retry(ids[16], profile: profile)
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 8_192)
+    }
+
+    func testRetryRejectsAByteDistinctAccountBeforeItCanUseTheNewTransport() async throws {
+        let (service, manager, _) = try await queue(1)
+        let other = SharedChannelFixture()
+        var original = profile, edited = profile
+        original.username = "caf\u{e9}"
+        edited.username = "cafe\u{301}"
+        XCTAssertEqual(original, edited)
+        manager.setForeground(false)
+        let id = try add(0, to: manager, profile: original)
+        manager.pause(id)
+        XCTAssertThrowsError(try manager.retry(id, profile: edited, service: other))
+        XCTAssertEqual(state(id, manager), .paused)
+        try manager.retry(id, profile: original, service: service)
+        manager.setForeground(true)
+        try await idle(manager)
+        let otherStarts = await other.starts.count
+        XCTAssertEqual(otherStarts, 0)
+        try checkBytes([id], manager)
+    }
+
+    func testFastReadsWidenOnlyThisLaneAndExpiredCreditStopsRefillsWithoutStoppingPeers() async throws {
+        let (service, manager, _, ids, clock) = try await afterFastReads(66)
+        XCTAssertEqual(manager.activeIDs, Set(ids[16..<64]))
+        XCTAssertEqual(manager.activeID, ids[0])
+        try await waitUntil { await service.writing == 64 }
+        let starts = await service.starts
+        XCTAssertEqual(starts.filter { $0.limit == 8_192 }.count, 32, "Only the extra slots lose the growth allowance")
+        XCTAssertEqual(starts.filter { $0.limit == 128 * 1024 }.count, 32)
+        clock.withLock { $0 += .seconds(1) }
+        await service.release(path(16))
+        try await waitUntil { !manager.isActive(ids[16]) }
+        XCTAssertEqual(manager.activeIDs, Set(ids[17..<64]))
+        await service.holdCancelled(true)
+        manager.cancel(ids[32])
+        await service.release(path(17))
+        try await waitUntil { !manager.isActive(ids[17]) }
+        XCTAssertTrue(manager.isActive(ids[32]), "Cancellation owns the slot until its worker drains")
+        XCTAssertEqual(manager.activeIDs, Set(ids[18..<64]))
+        XCTAssertEqual(state(ids[64], manager), .queued)
+        await service.holdCancelled(false)
+        await service.releaseAll()
+        try await idle(manager)
+        XCTAssertEqual(state(ids[32], manager), .cancelled)
+        let batches = await service.batches
+        XCTAssertEqual(batches, 2)
+        try manager.retry(ids[32], profile: profile)
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 8_192)
+    }
+
+    func testWiderRefillStillBoundsListedBytesAndRetriesGrowthAlone() async throws {
+        let bytes = 12 * 1024
+        let (service, manager, _, ids, _) = try await afterFastReads(50, bytes: bytes, grown: 32)
+        try await waitUntil { await service.starts.count == 48 && self.state(ids[32], manager) == .queued }
+        XCTAssertEqual(manager.group(startedBy: ids[0]).map(\.id), Array(ids.prefix(48)))
+        XCTAssertEqual(state(ids[48], manager), .queued, "32 × 12 KiB consumes the entire wider window")
+        await service.releaseAll()
+        try await idle(manager)
+        let attempts = await service.starts.filter { $0.path == self.path(32) }
+        XCTAssertEqual(attempts.map(\.overlapped), [true, false])
+        XCTAssertEqual(attempts.first?.limit, bytes)
+        XCTAssertEqual(attempts.last?.alongside, 0)
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(ids[32])), Data(repeating: 33, count: bytes + 1))
+        XCTAssertTrue(manager.items.allSatisfy { $0.state == .completed })
+    }
+
+    func testExtraSlotsStillReserveSpaceAndCannotPassALargerFile() async throws {
+        let (service, manager, _, ids, _) = try await afterFastReads(32)
+        let bytes = 8_192, larger = 12 * 1024 + 1
+        for index in 32...35 {
+            await service.put(path(index), Data(repeating: UInt8(index + 1), count: index == 34 ? larger : bytes))
+        }
+        let active = 16 * OfflineFolderDownload.overlapLimit(size: UInt64(bytes), fileLimit: .max)
+        var free = DownloadManager.reservedDeviceBytes + active + bytes - 1
+        manager.availableDeviceBytes = { _ in Int64(free) }
+        let first = try add(32, size: UInt64(bytes), to: manager)
+        XCTAssertEqual(manager.activeIDs, Set(ids[16...]), "One byte short of the extra reservation")
+        free += 1
+        let second = try add(33, size: UInt64(bytes), to: manager)
+        XCTAssertTrue(manager.isActive(first))
+        XCTAssertEqual(state(second, manager), .queued)
+        free += 1_024 * 1_024
+        let barrier = try add(34, size: UInt64(larger), to: manager)
+        let last = try add(35, size: UInt64(bytes), to: manager)
+        XCTAssertTrue(manager.isActive(second))
+        XCTAssertEqual(state(barrier, manager), .queued)
+        XCTAssertEqual(state(last, manager), .queued)
+        await service.releaseAll()
+        try await idle(manager)
+        XCTAssertTrue(manager.items.allSatisfy { $0.state == .completed })
+    }
+
+    func testInterruptPublishesTheWholeWiderLaneAndAnExplicitFixedWindowStaysFixed() async throws {
+        for adaptive in [false, true] {
+            let (service, manager, directory, ids, _) = try await afterFastReads(66, adaptive: adaptive)
+            let end = adaptive ? 64 : 32
+            XCTAssertEqual(manager.activeIDs, Set(ids[16..<end]))
+            try await waitUntil { await service.writing == end }
+            let draining = manager.interruptNow(reason: "Stopped")
+            let copy = temporaryURL()
+            try FileManager.default.copyItem(at: directory, to: copy)
+            let saved = try DownloadManager(directory: copy)
+            XCTAssertEqual(saved.items.map(\.state), Array(repeating: .completed, count: 16) + Array(repeating: .interrupted, count: 50))
+            XCTAssertTrue(saved.items.dropFirst(16).allSatisfy { $0.message == "Stopped" })
+            await draining.value
+            try await idle(manager)
+            let started = await service.starts.count
+            XCTAssertEqual(started, end)
+        }
+    }
+
     func testSmallFilesShareOneChannelSixteenAtATimeAndKeepTheirOrder() async throws {
         let (service, manager, directory) = try await queue(40)
         await service.holdAll()
@@ -1261,6 +2044,43 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertEqual(most, 16); XCTAssertEqual(batches, 1); XCTAssertEqual(closes, 1)
         XCTAssertEqual(order.prefix(16).sorted(), (0..<16).map(path).sorted())
         XCTAssertEqual(try DownloadManager(directory: directory).items.map(\.state), manager.items.map(\.state))
+    }
+
+    /// Two windows can use different transports for the same profile. Even on one transport, Swift string
+    /// equality can hide a change to the bytes sent to the server for an account name.
+    func testSmallFilesNeverOverlapAcrossRoutesOrInitiatingTransports() async throws {
+        let (first, manager, _) = try await queue(7)
+        let second = SharedChannelFixture()
+        for index in 4...5 { await second.put(path(index), Data(repeating: UInt8(index + 1), count: 1_000)) }
+        await second.holdAll()
+        var composed = profile
+        composed.username = "caf\u{e9}"
+        var decomposed = composed
+        decomposed.username = "cafe\u{301}"
+        XCTAssertEqual(composed, decomposed)
+        XCTAssertNotEqual(OfflinePin.routeKey(composed), OfflinePin.routeKey(decomposed))
+
+        let ids = try (0..<7).map { index in
+            try manager.enqueue(profile: index < 2 ? composed : decomposed,
+                                entry: .init(name: name(index), path: path(index), kind: .file, size: 1_000),
+                                service: (4...5).contains(index) ? second : first)
+        }
+        XCTAssertEqual(manager.activeIDs, Set(ids.prefix(2)))
+        try await waitUntil { self.state(ids[4], manager) != .queued }
+        XCTAssertEqual(manager.activeIDs, Set(ids[4...5]))
+        XCTAssertEqual(state(ids[6], manager), .queued, "A later file on the first transport must not overtake the second")
+        await second.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager)
+        let starts = await first.starts.map(\.path), otherStarts = await second.starts.map(\.path)
+        XCTAssertEqual(starts.count, 5)
+        XCTAssertEqual(starts.prefix(2).sorted(), [path(0), path(1)])
+        XCTAssertEqual(starts.dropFirst(2).prefix(2).sorted(), [path(2), path(3)])
+        XCTAssertEqual(starts.last, path(6))
+        XCTAssertEqual(otherStarts.sorted(), [path(4), path(5)])
+        let batches = await first.batches, otherBatches = await second.batches
+        XCTAssertEqual(batches, 3, "Changing account, then returning from another transport, each needs a new batch")
+        XCTAssertEqual(otherBatches, 1)
     }
 
     /// Large files, files of unknown size and files continuing from kept bytes run alone, and nothing overtakes them.
@@ -1402,6 +2222,39 @@ final class OverlappedDownloadTests: XCTestCase {
         try await idle(manager)
         XCTAssertEqual(manager.items.map(\.state), [.completed, .completed, .failed])
         XCTAssertEqual(manager.items[2].message, DownloadManagerError.storageFull.localizedDescription)
+    }
+
+    /// The first file frees its reservation, but its completed bytes leave the next file one byte short.
+    /// Only after a second completion may the queue fill one of the two places.
+    func testRefillingAFullWindowCountsBytesJustStored() async throws {
+        let bytes = 8 * 1024, width = 16
+        let share = OfflineFolderDownload.overlapLimit(size: UInt64(bytes), fileLimit: .max)
+        let budget = width * share + bytes - 1
+        for device in [false, true] {
+            let (service, manager, _) = try await queue(width + 2, bytes: bytes, limit: device ? DownloadManager.maximumStoredBytes : budget)
+            if device {
+                var free = DownloadManager.reservedDeviceBytes + budget
+                let protect = manager.protectCompletedFile
+                manager.availableDeviceBytes = { _ in Int64(free) }
+                manager.protectCompletedFile = { url in try protect(url); free -= bytes }
+            }
+            await service.holdAll()
+            let ids = try (0..<(width + 2)).map { try add($0, size: UInt64(bytes), to: manager) }
+            XCTAssertEqual(manager.activeIDs, Set(ids.prefix(width)))
+            try await waitUntil { await service.writing >= width }
+            await service.release(path(0))
+            try await waitUntil { !manager.isActive(ids[0]) }
+            XCTAssertEqual(state(ids[0], manager), .completed)
+            XCTAssertEqual(manager.activeIDs, Set(ids[1..<width]))
+            XCTAssertEqual(state(ids[width], manager), .queued)
+            await service.release(path(1))
+            try await waitUntil { await service.active.contains(self.path(width)) }
+            XCTAssertEqual(manager.activeIDs, Set(ids[2...width]))
+            XCTAssertEqual(state(ids[width + 1], manager), .queued)
+            await service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: bytes)
+        }
     }
 
     /// A file that grew since it was listed can't take more than its share beside others. It runs again, alone.
@@ -2084,6 +2937,7 @@ final class OverlappedDownloadTests: XCTestCase {
                     defer { DownloadManager.filesAtOnce = 16 }
                     let local = temporaryURL(), transport = service()
                     let manager = try DownloadManager(service: transport, directory: local)
+                    manager.adaptsSmallDownloads = false
                     let started = ContinuousClock.now
                     let ids = try listed.map { try manager.enqueue(profile: profile, entry: $0) }
                     while manager.hasPendingDownloads { try await Task.sleep(for: .milliseconds(2)) }
@@ -2188,11 +3042,19 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     private var seen: [ObjectIdentifier: SnapshotTransferBatch] = [:]
     var batches: Int { seen.count }
     private var holding: Int?
+    private var reportsReadProgress = false
+    func reportReadProgress() { reportsReadProgress = true }
     private var released: Set<String> = []
     private var dropped: Set<String> = []
     private var dropError: Error = RemoteFileError.connectionEnded
     private var failures: [String: (bytes: Int, error: Error)] = [:]
     private var refusal: Error?
+    private var handleLimit: (count: Int, refusal: Error)?
+    private var openFailures: [String: Error] = [:]
+    private(set) var refusedOpens: [String] = []
+    private(set) var activeAtBatchEnd: [Int] = []
+    private var blockBatchEnd = false
+    private var endWaiter: CheckedContinuation<Void, Never>?
     private var dropsAll = false, holdsCancelled = false
     private let modified = Date(timeIntervalSince1970: 1_700_000_000)
 
@@ -2213,10 +3075,17 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     func releaseAll() { holding = nil; released.formUnion(active) }
     func fail(_ path: String, after bytes: Int, with error: Error) { failures[path] = (bytes, error) }
     func refuseConnections(_ error: Error) { refusal = error }
+    func limitHandles(to count: Int, refusal: Error) { handleLimit = (count, refusal) }
+    func refuseOpen(_ path: String, with error: Error) { openFailures[path] = error }
     func dropEveryConnection() { dropsAll = true; holding = 0 }
     func drop(_ path: String? = nil, with error: Error = RemoteFileError.connectionEnded) { dropError = error; dropped.formUnion(path.map { [$0] } ?? active) }
     func forgetStarts() { starts = [] }
-    func endSnapshotBatch(_ batch: SnapshotTransferBatch) {}
+    func holdBatchEnd() { blockBatchEnd = true }
+    func releaseBatchEnd() { blockBatchEnd = false; endWaiter?.resume(); endWaiter = nil }
+    func endSnapshotBatch(_ batch: SnapshotTransferBatch) async {
+        activeAtBatchEnd.append(active.count)
+        if blockBatchEnd { await withCheckedContinuation { endWaiter = $0 } }
+    }
     func closeSessionPreservingUnlockedIdentities() { closes += 1 }
     func disconnect() { disconnects += 1 }
 
@@ -2243,12 +3112,18 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         if resume == version, let local = try? Data(contentsOf: destination), data.prefix(local.count) == local { offset = local.count }
         starts.append(.init(path: path, limit: limit, overlapped: overlapped, alongside: active.count, offset: offset))
         if let refusal { throw refusal }
+        if let error = openFailures[path] { throw error }
+        if let handleLimit, active.count >= handleLimit.count {
+            refusedOpens.append(path)
+            throw handleLimit.refusal
+        }
         active.insert(path); mostActive = max(mostActive, active.count)
         defer { active.remove(path); released.remove(path); dropped.remove(path) }
         guard data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
         if offset == 0 { try Data().write(to: destination) }
         opened += 1; whenOpened?(opened)
         await started(version, UInt64(offset))
+        if reportsReadProgress { await progress(.init(receivedBytes: UInt64(offset), totalBytes: UInt64(data.count))) }
         whenStarted?(path); writing += 1
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
@@ -2272,6 +3147,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         }
         if dropped.contains(path) { throw dropError }
         try handle.write(contentsOf: data.suffix(from: offset))
+        if reportsReadProgress, !data.isEmpty { await progress(.init(receivedBytes: UInt64(data.count), totalBytes: UInt64(data.count))) }
         await progress(.init(receivedBytes: UInt64(data.count), totalBytes: UInt64(data.count), isComplete: true))
         return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: UInt64(data.count))
     }
