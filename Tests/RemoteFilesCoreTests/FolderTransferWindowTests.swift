@@ -50,10 +50,13 @@ final class FolderTransferWindowTests: XCTestCase {
             mixed.finish(UUID(), size: size + 1, resume: false)
             XCTAssertTrue(mixed.admit(size: size, resume: false, active: 32, reserved: 32 * size))
         }
-        var medium = window(40, 43)
-        XCTAssertTrue(medium.admit(size: 4096, resume: false, active: 63, reserved: 63 * 4096))
-        XCTAssertFalse(medium.admit(size: 4097, resume: false, active: 63, reserved: 63 * 4096))
-        XCTAssertFalse(medium.admit(size: 0, resume: false, active: 64, reserved: 64 * 4096))
+        // Only a window that follows its own delay takes 8 KiB files at 40 ms.
+        for (restoring, size) in [(false, UInt64(8192)), (true, 4096)] {
+            var medium = window(40, 43, restoring: restoring)
+            XCTAssertTrue(medium.admit(size: size, resume: false, active: 63, reserved: 63 * size))
+            XCTAssertFalse(medium.admit(size: size + 1, resume: false, active: 63, reserved: 63 * size))
+            XCTAssertFalse(medium.admit(size: 0, resume: false, active: 64, reserved: 64 * size))
+        }
         var fixed = FolderFileWindow(fixed: (128, 1024))
         fixed.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(150)), direction: .download)
         XCTAssertTrue(fixed.admit(size: 1, resume: false, active: 127, reserved: 1023))
@@ -287,6 +290,16 @@ final class FolderTransferWindowTests: XCTestCase {
         for near in [(2, 150), (150, 5), (9, 10)] {
             XCTAssertFalse(window(near.0, near.1).adaptive, "\(near) is not a distant server")
         }
+    }
+
+    func testEightKibibyteFilesFillTheByteBudgetAtFortyMilliseconds() {
+        var window = candidate(trip: 40)
+        let run = RollingServer(trip: { _ in 0.04 }, rate: { _ in 20_000 }, size: { _ in 8192 }).run(&window, files: 5_000)
+        XCTAssertEqual(run.finished, 5_000)
+        // Each file also reserves the byte of its EOF probe.
+        XCTAssertEqual(run.widths.map(\.busiest).max(), (1 << 20) / 8193)
+        // Five round trips each, 32 at a time, would take 31 s.
+        XCTAssertLessThan(run.seconds, 12)
     }
 
     func testLateRepliesDoNotNarrowTheRestOfALargeDownload() {
