@@ -52,6 +52,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     var activeTransferChannelCount: Int { active?.transferChannels.count ?? 0 }
     var foregroundChannelUserCount: Int { active?.sftp[.foreground]?.users ?? 0 }
     var waitingForForegroundUsers: Bool { active?.foregroundLoan?.drained != nil }
+    var retiredForegroundWaiters: Int { active?.retiredForeground?.replacements?.waiters.count ?? 0 }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -156,6 +157,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         _ = await session.helperChannels.closed(within: dedicatedCloseGrace)
     }
 
+    /// A shared OPEN must let each caller wait under its own deadline and cancellation.
+    private struct OccupiedMetadata: Error {
+        let channel: SharedSFTPChannel
+        let refusal: Error
+    }
+
     /// OpenSSH frees a session's slot only once that session's process has exited, a moment after its channel
     /// closed. Where this connection expects room (`expected`), a refusal while one of its own channels is still
     /// closing, or soon after one closed, is asked again, briefly, rather than taken for the server's limit.
@@ -166,8 +173,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         var delay = Duration.milliseconds(25)
         while true {
             do { return try await open() } catch {
-                guard expected, Self.isChannelRefusal(error), session.client.isConnected,
-                      started.duration(to: .now) < dedicatedCloseGrace, session.mayStillHoldASlot(within: Self.slotReleaseAllowance, replacingShared: replacingShared) else { throw error }
+                guard expected, Self.isChannelRefusal(error), session.client.isConnected else { throw error }
+                if replacingShared, let held = session.retiredForeground,
+                   held.users > 0, held.client.isActive, !held.closing.isSet {
+                    throw OccupiedMetadata(channel: held, refusal: error)
+                }
+                guard started.duration(to: .now) < dedicatedCloseGrace,
+                      session.mayStillHoldASlot(within: Self.slotReleaseAllowance, replacingShared: replacingShared) else { throw error }
                 try await Task.sleep(for: delay)
                 delay = min(delay * 2, .milliseconds(400))
             }
@@ -1907,6 +1919,24 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             shared = try await opening.value
         } catch {
             if session.openingSFTP[role] == opening { session.openingSFTP[role] = nil }
+            if let held = error as? OccupiedMetadata {
+                guard !madeRoom else { throw held.refusal }
+                // Only the former channel's users block CLOSE. Waiting on all
+                // foreground grants here would include our own. Stay inside
+                // sharedDeadline and retry only this refused OPEN, once.
+                if held.channel.users > 0 {
+                    let queue = held.channel.replacements ?? PendingTransferChannel()
+                    held.channel.replacements = queue
+                    let id = UUID(), waiter = queue.join(id)
+                    defer { queue.waiters[id] = nil }
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { waiter.install($0) }
+                    } onCancel: { waiter.resolve(.failure(CancellationError())) }
+                }
+                try Task.checkCancellation()
+                guard session.isOpen else { throw RemoteFileError.connectionEnded }
+                return try await acquireSFTP(for: session, role: role, madeRoom: true)
+            }
             // A server allowing few channels may refuse a second one. A walk then shares the first.
             if role == .walk, Self.isChannelRefusal(error) {
                 session.walkUsesForeground = true
@@ -1939,6 +1969,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         shared.users -= 1
         if !reusable { retire(shared, from: session) } else if shared.retired, shared.users == 0 { shared.close() }
         if shared.users == 0 {
+            if session.retiredForeground === shared { session.retiredForeground = nil }
+            shared.replacements?.finish()
             let waiters = shared.idleWaiters; shared.idleWaiters = []
             waiters.forEach { $0.resume() }
         }
@@ -1947,7 +1979,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     private func retire(_ shared: SharedSFTPChannel, from session: LiveSession) {
         shared.retired = true
-        if session.sftp[shared.role] === shared { session.sftp[shared.role] = nil }
+        if session.sftp[shared.role] === shared {
+            session.sftp[shared.role] = nil
+            if shared.role == .foreground, shared.users > 0 { session.retiredForeground = shared }
+        }
         if shared.users == 0 { shared.close() }
     }
 
@@ -3422,6 +3457,8 @@ private final class LiveSession: @unchecked Sendable {
     }
     // Actor-isolated to SFTPRemoteFileService; closing the SSH socket also closes these channels.
     var sftp: [SFTPChannelRole: SharedSFTPChannel] = [:]
+    /// A failed description can retire metadata while a peer still holds its channel.
+    weak var retiredForeground: SharedSFTPChannel?
     var openingSFTP: [SFTPChannelRole: Task<SharedSFTPChannel, Error>] = [:]
     var walkUsesForeground = false
     var walkReclamation: Task<Void, Never>?
@@ -3485,6 +3522,7 @@ private final class SharedSFTPChannel: @unchecked Sendable {
     let closing = LockedFlag()
     var users = 0
     var retired = false
+    var replacements: PendingTransferChannel?
     var idleWaiters: [CheckedContinuation<Void, Never>] = []
     private let closeLock = NSLock()
     private var closeTask: Task<Void, Never>?

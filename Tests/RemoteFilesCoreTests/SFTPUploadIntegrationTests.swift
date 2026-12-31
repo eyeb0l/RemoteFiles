@@ -937,6 +937,84 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
     }
 
+    @MainActor func testAPausedDescriptionKeepsItsRetiredSlotUntilTheReplyDrains() async throws {
+        for slots in [1, 2] {
+            let (port, log) = try await startLimitedSSHD(sessions: slots)
+            let (fixture, service, profile) = try await connectedToOpenSSH(name: "Retired description", port: port)
+            let root = try uploadFolder(in: fixture), first = try uploadFolder(in: fixture), next = try uploadFolder(in: fixture)
+            let manager = try TransferManager(directory: temporaryURL())
+            let grace = Duration.milliseconds(500)
+            await service.setTransferTimings(idle: .seconds(15), closeGrace: grace)
+            let missing = LockedTestFlag(), held = LockedTestFlag(), fail = ListingGate(), drain = ListingGate()
+            let data = ["paused": Self.pattern(377), "valid": Self.pattern(449), "next": Self.pattern(529)]
+            var completed = [String]()
+            func enqueue(_ name: String, in folder: String) throws -> UUID {
+                let path = root + "/" + name
+                if let bytes = data[name] { try bytes.write(to: URL(fileURLWithPath: path)) }
+                return try manager.enqueueCopy(of: .init(name: name, path: path, kind: .file, size: UInt64(data[name]?.count ?? 1)),
+                    from: profile, to: profile, directory: folder, service: service,
+                    onCompletion: { completed.append($0.filename) })
+            }
+            do {
+                _ = try ForegroundAdmission.$observer.withValue({ acquired in
+                    if acquired, missing.setOnce() { await fail.wait() }
+                }) { try enqueue("missing", in: first) }
+                try await waitUntil { missing.isSet }
+                let paused = try ForegroundAdmission.$observer.withValue({ acquired in
+                    if acquired, held.setOnce() { await drain.wait() }
+                }) { try enqueue("paused", in: first) }
+                try await waitUntil { held.isSet }
+                let users = await service.foregroundChannelUserCount
+                XCTAssertEqual(users, 2)
+                if slots == 2 { _ = try enqueue("valid", in: first) }
+                let last = try enqueue("next", in: next)
+                if slots == 2 { try await waitUntil { completed == ["valid"] } }
+                await fail.open()
+                try await waitUntil { manager.items.first?.state == .failed }
+                manager.pause(paused)
+                try await waitUntil { manager.activeID == last }
+                try await waitUntil(within: .seconds(5)) { await service.retiredForegroundWaiters == 1 }
+                // A second caller can leave the same wait immediately. Its
+                // cancellation must not cost the next group its reservation.
+                let probe = Task {
+                    try await service.transferVersion(profile: profile, path: root + "/next", canonicalRoot: root)
+                }
+                defer { probe.cancel() }
+                try await waitUntil(within: .seconds(5)) { await service.retiredForegroundWaiters == 2 }
+                probe.cancel()
+                do { _ = try await probe.value; XCTFail("A cancelled probe completed") } catch is CancellationError {}
+                try await waitUntil(within: .seconds(2)) { await service.retiredForegroundWaiters == 1 }
+                try await Task.sleep(for: grace + .milliseconds(350))
+                let waiting = await service.retiredForegroundWaiters
+                XCTAssertEqual(waiting, 1)
+                XCTAssertEqual(manager.activeID, last)
+                XCTAssertEqual(manager.items.last?.state, .transferring)
+                await drain.open()
+                try await waitUntil(within: .seconds(10)) { manager.activeID == nil }
+            } catch {
+                await fail.open(); await drain.open()
+                await manager.interrupt(reason: "Test cleanup")
+                throw error
+            }
+            XCTAssertEqual(manager.items.map(\.state), slots == 1 ? [.failed, .paused, .completed] :
+                            [.failed, .paused, .completed, .completed], manager.items.compactMap(\.message).joined(separator: ", "))
+            XCTAssertEqual(completed, slots == 1 ? ["next"] : ["valid", "next"])
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: first), slots == 1 ? [] : ["valid"])
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: next), ["next"])
+            for name in completed {
+                let folder = name == "next" ? next : first
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + name)), data[name])
+            }
+            for (name, bytes) in data where name != "valid" || slots == 2 {
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: root + "/" + name)), bytes)
+            }
+            let metrics = await service.metrics()
+            XCTAssertEqual(metrics.connections, 1)
+            XCTAssertEqual(metrics.serverSideCopies, slots)
+            XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
+        }
+    }
+
     func testCopyReaderWaitsForGrantedAndRetiredDescriptionsOnTheOnlySlot() async throws {
         try await checkReaderAdmission([.granted, .retired])
     }
