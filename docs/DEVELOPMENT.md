@@ -76,14 +76,21 @@ trusted worktrees of the same clone, use the shared incremental build:
 
 ```sh
 python3 -B scripts/local_build.py swift --filter RemotePathBoundaryTests
-python3 -B scripts/local_build.py xcode --only RemoteFilesTests
+python3 -B scripts/local_build.py --wait 600 --fail-on-unexpected-skip xcode --configuration Release --only RemoteFilesTests/FolderBrowsingTests --only RemoteFilesTests/FolderListingTests
 python3 -B scripts/local_build.py xcode --only RemoteFilesUITests/RemoteFilesUITests/testAdaptiveWorkspaceKeepsLibraryFolderAndReaderOnIPad --simulator IPAD_UDID
+python3 -B scripts/merge_check.py --base origin/main --forbid-project-diff BRANCH_A BRANCH_B
 ```
 
 The Xcode command builds for testing unless you supply a dedicated simulator
-UDID. Choose a bundle, class or method in RemoteFilesTests, RemoteFilesUITests
-or RemoteFilesAccessibilityUITests. For tests that need OpenSSH, prefix the
-command with `scripts/test-openssh.sh` and reserve the ports as below.
+UDID. Choose one or more bundles, classes or methods within a single scheme
+(`RemoteFilesTests`, `RemoteFilesUITests`, or `RemoteFilesAccessibilityUITests`).
+`local_build.py` syncs `Package.resolved` into the Xcode workspace and prints
+`PACKAGES_SHA256=...` so paired benchmark arms can confirm identical resolved
+packages; pass `--cache-dir` to place the shared cache on another volume,
+`--wait SECONDS` to queue on a busy cache instead of failing immediately, and
+`--fail-on-unexpected-skip` to mirror CI's rejection of unexpected `XCTSkip`s.
+For tests that need OpenSSH, prefix the command with `scripts/test-openssh.sh`
+and reserve the ports as below.
 
 The first run builds from scratch. Subsequent runs copy changed build inputs
 (including local edits and new test files), remove deleted ones and let SwiftPM

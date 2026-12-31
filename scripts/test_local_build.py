@@ -1,8 +1,13 @@
 import argparse
 import fcntl
+import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 
 import local_build as build
@@ -51,10 +56,43 @@ class LocalBuildTests(unittest.TestCase):
                     build.run(None, cache)
                 self.assertFalse((cache / "source").exists())
 
+    def test_wait_acquires_lock_once_holder_releases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / "lock"
+            holder = lock_path.open("a")
+            fcntl.flock(holder, fcntl.LOCK_EX)
+
+            def release_soon():
+                time.sleep(0.3)
+                fcntl.flock(holder, fcntl.LOCK_UN)
+                holder.close()
+
+            t = threading.Thread(target=release_soon)
+            t.start()
+            try:
+                with lock_path.open("a") as waiter:
+                    build.acquire_lock(waiter, wait_seconds=5.0)
+                    fcntl.flock(waiter, fcntl.LOCK_UN)
+            finally:
+                t.join()
+
+    def test_sync_resolved_pins_copies_to_xcode_workspace_and_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            src = Path(directory)
+            payload = {"pins": [{"identity": "swift-nio", "state": {"version": "2.103.0"}}], "version": 2}
+            (src / "Package.resolved").write_text(json.dumps(payload))
+            digest = build.sync_resolved_pins(src)
+            self.assertEqual(len(digest), 64)
+            xcode_resolved = src / build.XCODE_RESOLVED
+            self.assertTrue(xcode_resolved.is_file())
+            self.assertEqual(json.loads(xcode_resolved.read_text()), payload)
+
     def test_commands_always_rebuild_and_preserve_selection(self):
         cache = Path("/path with spaces")
         swift = build.command(argparse.Namespace(action="swift", filter="One|Two"), cache)
         self.assertEqual(swift, ["swift", "test", "-j", "2", "--force-resolved-versions", "--filter", "One|Two"])
+        swift_rel = build.command(argparse.Namespace(action="swift", filter="One", configuration="Release"), cache)
+        self.assertEqual(swift_rel, ["swift", "test", "-j", "2", "--force-resolved-versions", "-c", "release", "--filter", "One"])
         for bundle, scheme in build.SCHEMES.items():
             args = argparse.Namespace(action="xcode", only=bundle + "/Example/testOne", simulator=None)
             compile_only = build.command(args, cache)
@@ -69,6 +107,42 @@ class LocalBuildTests(unittest.TestCase):
                 self.assertIn("-onlyUsePackageVersionsFromResolvedFile", command)
                 self.assertIn(str(cache / "DerivedData"), command)
                 self.assertEqual(command[command.index("-scheme") + 1], scheme)
+
+    def test_xcode_supports_multiple_selections_and_release_testability(self):
+        cache = Path("/tmp/cache")
+        args = argparse.Namespace(
+            action="xcode",
+            only=["RemoteFilesTests/A", "RemoteFilesTests/B"],
+            simulator=None,
+            configuration="Release",
+        )
+        cmd = build.command(args, cache)
+        self.assertIn("-configuration", cmd)
+        self.assertEqual(cmd[cmd.index("-configuration") + 1], "Release")
+        self.assertIn("ENABLE_TESTABILITY=YES", cmd)
+        self.assertIn("-only-testing:RemoteFilesTests/A", cmd)
+        self.assertIn("-only-testing:RemoteFilesTests/B", cmd)
+
+        mixed = argparse.Namespace(
+            action="xcode",
+            only=["RemoteFilesTests/A", "RemoteFilesUITests/B"],
+            simulator=None,
+        )
+        with self.assertRaises(ValueError):
+            build.command(mixed, cache)
+
+    def test_fail_on_unexpected_skip_fails_even_when_producer_exits_zero(self):
+        with self.assertRaises(SystemExit) as ctx:
+            build.run_checking_skips(
+                [sys.executable, "-c", "print(\"Test Case '-[X testBench]' skipped (0.001 seconds).\")"]
+            )
+        self.assertEqual(ctx.exception.code, 1)
+
+        with self.assertRaises(SystemExit) as ctx_ok:
+            build.run_checking_skips(
+                [sys.executable, "-c", "print(\"Test Case '-[X testPass]' passed (0.001 seconds).\")"]
+            )
+        self.assertEqual(ctx_ok.exception.code, 0)
 
 
 if __name__ == "__main__":
