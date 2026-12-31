@@ -8,7 +8,9 @@ stalls nor jitter drop or reorder bytes, or model TCP loss, congestion control o
 --stats-json writes cumulative snapshots atomically at readiness, on SIGUSR1 (wait for sequence
 to increase), and on SIGTERM/SIGINT (wait for exit). Use one path per proxy. Bytes count writes
 drained to each destination across all connections, including SSH framing and encryption, excluding
-TCP/IP overhead and retransmissions. They are not acknowledgements. Check active and errors before
+TCP/IP overhead and retransmissions. They are not acknowledgements. A connection stays active
+through pipe and writer cleanup. Errors count failed connections once. The termination snapshot
+precedes cancellation so interrupted streams remain visible. Check active and errors before
 treating a snapshot as a complete transfer. No contents or endpoint addresses are recorded.
 """
 import argparse
@@ -123,6 +125,8 @@ class Proxy:
                           client_to_server_bytes=0, server_to_client_bytes=0,
                           client_to_server_stalls=0, server_to_client_stalls=0)
         self.links = {direction: Bandwidth(args.mbit) for direction in DIRECTIONS}
+        self.handlers = {}  # handler task -> still forwarding, safe to cancel
+        self.stopping = False
 
     def snapshot(self):
         self.stats["sequence"] += 1
@@ -138,13 +142,22 @@ class Proxy:
             raise
 
     async def handle(self, client_reader, client_writer):
+        if self.stopping:  # accepted just before the listener closed
+            client_writer.close()
+            return
+        # The client protocol can release its task while the response pipe
+        # still awaits data. The event loop alone only holds weak references.
+        handler = asyncio.current_task()
+        self.handlers[handler] = True
         self.stats["connections"] += 1
         number = self.stats["connections"]
         self.stats["active"] += 1
-        server_writer = None
+        writers = [client_writer]
         tasks = []
+        failed = False
         try:
             server_reader, server_writer = await asyncio.open_connection("127.0.0.1", self.args.target)
+            writers.append(server_writer)
             for direction, reader, writer in zip(DIRECTIONS, (client_reader, server_reader), (server_writer, client_writer)):
                 link = self.links[direction] if self.args.shared_bandwidth else Bandwidth(self.args.mbit)
                 pipe = Pipe(self.args, number, direction, link, self.stats)
@@ -152,14 +165,35 @@ class Proxy:
             await asyncio.gather(*tasks)
         except OSError:
             self.stats["errors"] += 1
+            failed = True
         finally:
-            # A failed writer can strand a producer on a full queue or the opposite reader on EOF.
-            for task in tasks:
-                task.cancel()
-            client_writer.close()
-            if server_writer is not None:
-                server_writer.close()
-            self.stats["active"] -= 1
+            self.handlers[handler] = False
+            try:
+                # A failed writer can strand a producer on a full queue or the opposite reader on EOF.
+                for task in tasks:
+                    task.cancel()
+                for writer in writers:
+                    writer.close()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                for writer in writers:
+                    try:
+                        await writer.wait_closed()
+                    except OSError:
+                        # A reset can surface at both drain and close. Count it once per connection.
+                        if not failed and not self.stopping:
+                            self.stats["errors"] += 1
+                            failed = True
+            finally:
+                del self.handlers[handler]
+                self.stats["active"] -= 1
+
+    async def shutdown(self):
+        self.stopping = True
+        # Join an ongoing close without interrupting its wait_closed or child cleanup.
+        for handler, forwarding in self.handlers.items():
+            if forwarding:
+                handler.cancel()
+        await asyncio.gather(*self.handlers, return_exceptions=True)
 
 
 async def serve(args):
@@ -182,7 +216,8 @@ async def serve(args):
             ready += f" modelled-stall={args.stall_ms}ms/{args.stall_every_bytes}B"
         print(ready, flush=True)
         if not args.stats_json:
-            return await server.serve_forever()
+            # start_server is already accepting. Cancel handlers before waiting for clients to close.
+            return await asyncio.Future()
         while True:
             event = await signals.get()
             proxy.snapshot()  # include active streams, before cancelling them on shutdown
@@ -190,6 +225,8 @@ async def serve(args):
                 return
     finally:
         server.close()
+        await proxy.shutdown()
+        await server.wait_closed()
 
 
 if __name__ == "__main__":
