@@ -27,6 +27,22 @@ class WorkloadTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 bench.Case.parse(value)
 
+    def test_equivalent_workloads_do_not_restart_rotation(self):
+        with tempfile.TemporaryDirectory() as parent, patch.object(bench, "arms", return_value={}), \
+                patch.object(bench.subprocess, "run") as launch:
+            menu = Path(parent) / "cases"
+            args = SimpleNamespace(case=["selection:100:8192:wide:10:cold"], case_file=[menu],
+                                   window=None, arm=[], port=22222, inside=False)
+            for alias in ("0100:8192:wide:10", "100:8192:wide:010", "100:08192:wide:10"):
+                with self.subTest(alias=alias):
+                    menu.write_text(f"selection:{alias}:cold\n")
+                    with self.assertRaisesRegex(ValueError, "distinct workloads"):
+                        bench.run(args)
+                    launch.assert_not_called()
+            menu.write_text("selection:100:8192:wide:100:cold\n")
+            bench.run(args)
+            launch.assert_called_once()
+
     def test_product_guards(self):
         for value in ("selection:101:1:wide", "download:100:1:tree", "upload:501:0:wide",
                       "walk:1:1:extreme", "walk:1000:0:project", "walk:10000:0:tree",

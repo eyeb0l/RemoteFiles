@@ -52,7 +52,7 @@ class Case:
                 not 0 <= rtt <= 10_000 or state not in ("cold", "warm") or
                 size != "mixed" and not (size.isascii() and size.isdecimal() and int(size) <= 1 << 30)):
             raise ValueError("Invalid workload " + text)
-        return cls(mode, count, size, shape, rtt, state == "warm")
+        return cls(mode, count, size if size == "mixed" else str(int(size)), shape, rtt, state == "warm")
 
     def unsupported(self):
         if self.count > LIMITS[self.mode]:
@@ -471,9 +471,9 @@ def run(args):
     specs = list(args.case or [])
     for filename in args.case_file or []:
         specs.extend(line.strip() for line in filename.read_text().splitlines() if line.strip())
-    if not specs or len(set(specs)) != len(specs):
-        raise ValueError("Provide a nonempty set of distinct workloads with --case or --case-file")
     cases = [Case.parse(text) for text in specs]
+    if not cases or len(set(cases)) != len(cases):
+        raise ValueError("Provide a nonempty set of distinct workloads with --case or --case-file")
     if args.window and any(c.mode not in ("download", "selection", "walk", "pipeget", "pipeput") for c in cases):
         raise ValueError("Window overrides require a supported scheduler")
     if args.window and any(c.mode == "walk" for c in cases) and any(":" in value for value in args.window):
