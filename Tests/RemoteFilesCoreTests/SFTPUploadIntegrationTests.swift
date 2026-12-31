@@ -1015,6 +1015,142 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor func testTwoHandlesAreEnoughForOverlappingSameServerCopies() async throws {
+        let port = try await twoHandleServer()
+        for copyData in [true, false] {
+            try await checkHandleRefusals(port: port, copyData: copyData, action: .finish)
+        }
+    }
+
+    @MainActor func testCancellingARefusedCopyBeforeOrAfterClosePreservesItsPeers() async throws {
+        let port = try await twoHandleServer()
+        try await checkHandleRefusals(port: port, copyData: true, action: .cancelOpen)
+        try await checkHandleRefusals(port: port, copyData: false, action: .cancelQueued)
+    }
+
+    @MainActor func testReadmittingARefusedCopyRechecksItsVersionAndFinalName() async throws {
+        let port = try await twoHandleServer()
+        try await checkHandleRefusals(port: port, copyData: true, action: .changeFiles)
+    }
+
+    /// Three standard descriptors plus two files per SFTP subsystem. The SSH
+    /// channel count is deliberately high enough for the metadata channel too.
+    private func twoHandleServer() async throws -> Int {
+        let program = "/usr/libexec/sftp-server"
+        guard FileManager.default.isExecutableFile(atPath: program) else { throw XCTSkip("No sftp-server to start with a limit") }
+        let wrapper = try OpenSSHFixture().directory + "/copy-handles-\(UUID().uuidString).sh"
+        try Data("#!/bin/sh\nulimit -n 5 || exit 1\nexec \(program)\n".utf8).write(to: URL(fileURLWithPath: wrapper))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: wrapper) }
+        return try await startLimitedSSHD(sessions: 4, options: ["Subsystem=sftp \(wrapper)"]).port
+    }
+
+    private enum HandleAction { case finish, cancelOpen, cancelQueued, changeFiles }
+
+    @MainActor private func checkHandleRefusals(port: Int, copyData: Bool, action: HandleAction) async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Two handles", port: port)
+        await service.setUsesServerCopyData(copyData)
+        let root = try uploadFolder(in: fixture), folder = try uploadFolder(in: fixture)
+        let manager = try TransferManager(directory: temporaryURL())
+        let names = ["first", "second", "third"]
+        var data = [Self.pattern(1_031), Self.pattern(2_045), Self.pattern(513)]
+        let occupant = Data("A file created while waiting".utf8)
+        let opened = LockedList<String>(), refused = LockedList<String>()
+        let read = ListingGate(), closeFirst = ListingGate(), closeSecond = ListingGate()
+        var completed = [String](), failures = [Error]()
+        func enqueue(_ index: Int) throws -> UUID {
+            let name = names[index], path = root + "/" + name
+            try data[index].write(to: URL(fileURLWithPath: path))
+            let entry = RemoteEntry(name: name, path: path, kind: .file, size: UInt64(data[index].count))
+            return try manager.enqueueCopy(of: entry, from: profile, to: profile, directory: folder, service: service,
+                                           onFailure: { error, _ in failures.append(error) },
+                                           onCompletion: { completed.append($0.filename) })
+        }
+        do {
+            let first = try CopyHandleAdmission.$observer.withValue({ name, event in
+                switch event {
+                case .destinationOpened:
+                    opened.add(name)
+                    await read.wait()
+                case .sourceRefused:
+                    refused.add(name)
+                    await (name == names[0] ? closeFirst : closeSecond).wait()
+                }
+            }) {
+                let id = try enqueue(0)
+                _ = try enqueue(1)
+                return id
+            }
+            // Hold both exclusive OPEN replies before permitting either source
+            // OPEN. A third member now gets a definite refusal of its destination.
+            try await waitUntil { opened.values.count == 2 }
+            XCTAssertEqual(opened.values.sorted(), Array(names.prefix(2)))
+            let third = try enqueue(2)
+            XCTAssertTrue(manager.isActive(third))
+            try await waitUntil { manager.items[2].state == .queued }
+            XCTAssertNil(manager.items[2].partialVersion)
+            await read.open()
+            try await waitUntil { refused.values.count == 2 }
+            XCTAssertEqual(refused.values.sorted(), Array(names.prefix(2)))
+            let parts = manager.items.prefix(2).map { UploadRequest.partialName(for: $0.id) }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), parts.sorted())
+            for part in parts { XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + part)), Data()) }
+            XCTAssertTrue(manager.items.allSatisfy { $0.sentBytes == 0 })
+            if action == .cancelOpen { manager.cancel(first) }
+            await closeFirst.open()
+            if action != .cancelOpen {
+                try await waitUntil { manager.items[0].state == .queued }
+                XCTAssertNotNil(manager.items[0].partialVersion)
+                if action == .cancelQueued { manager.cancel(first) }
+                if action == .changeFiles {
+                    data[0].append(0xA5)
+                    try data[0].write(to: URL(fileURLWithPath: root + "/" + names[0]))
+                    try occupant.write(to: URL(fileURLWithPath: folder + "/" + names[2]))
+                }
+            }
+            await closeSecond.open()
+            try await waitUntil { manager.activeID == nil }
+        } catch {
+            await read.open(); await closeFirst.open(); await closeSecond.open()
+            await manager.interrupt(reason: "Test cleanup")
+            throw error
+        }
+        let copied: [Int]
+        switch action {
+        case .finish:
+            copied = [0, 1, 2]
+            XCTAssertEqual(manager.items.map(\.state), [.completed, .completed, .completed])
+        case .cancelOpen, .cancelQueued:
+            copied = [1, 2]
+            XCTAssertEqual(manager.items.map(\.state), [.cancelled, .completed, .completed])
+        case .changeFiles:
+            copied = [1]
+            XCTAssertEqual(manager.items.map(\.state), [.failed, .completed, .failed])
+            XCTAssertEqual(failures.compactMap { $0 as? RemoteUploadError }, [.sourceChanged, .destinationExists(names[2])])
+            XCTAssertTrue(manager.items[2].nameTaken)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + names[2])), occupant)
+        }
+        XCTAssertEqual(failures.count, action == .changeFiles ? 2 : 0)
+        XCTAssertEqual(completed, copied.map { names[$0] })
+        XCTAssertEqual(manager.arrivals(on: profile.id, in: folder), copied.count)
+        XCTAssertTrue(manager.items.allSatisfy { $0.partialVersion == nil })
+        let expected = completed + (action == .changeFiles ? [names[2]] : [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), expected.sorted())
+        for index in names.indices {
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: root + "/" + names[index])), data[index])
+            XCTAssertEqual(manager.items[index].sentBytes, copied.contains(index) ? UInt64(data[index].count) : 0)
+            if copied.contains(index) {
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + names[index])), data[index])
+            }
+        }
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.serverSideCopies, copyData ? copied.count : 0)
+        let streamed = copyData ? 0 : copied.reduce(0) { $0 + data[$1].count }
+        XCTAssertEqual(metrics.bytesSent, streamed)
+        XCTAssertEqual(metrics.bytesReceived, streamed)
+    }
+
     func testCopyReaderWaitsForGrantedAndRetiredDescriptionsOnTheOnlySlot() async throws {
         try await checkReaderAdmission([.granted, .retired])
     }

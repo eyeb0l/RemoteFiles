@@ -1930,6 +1930,33 @@ extension TransferManagerTests {
         XCTAssertTrue(manager.items.allSatisfy { $0.state == .completed })
     }
 
+    func testCopyHandleRecoveryCannotReplayConfirmedBytesOrAnUncertainEmptyPublication() async throws {
+        let manager = try TransferManager(directory: temporaryURL())
+        let version = TransferSourceVersion(size: 8, modifiedAt: Date(timeIntervalSince1970: 1_790_000_000))
+        let service = OverlappingUploadFixture(sizes: ["/data/empty": 0], failures: [
+            // Even a misreported OPEN refusal cannot override the byte already confirmed.
+            "written": CopyOpenRefused(version: version, openedDestination: true, failure: RemoteFileError.connectionEnded),
+            "empty": RemoteFileError.timedOut
+        ])
+        for name in ["written", "empty"] {
+            try manager.enqueueCopy(of: .init(name: name, path: "/data/" + name, kind: .file, size: name == "empty" ? 0 : 8),
+                                    from: profile, to: profile, directory: "/srv", service: service)
+        }
+        try await waitUntil { await service.waiting.count == 2 }
+        XCTAssertEqual(manager.items.map(\.sentBytes), [1, 0])
+        XCTAssertEqual(manager.items[0].partialVersion, version)
+        await service.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let calls = await service.calls
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls.allSatisfy { $0.writer.overlappingTransfers && $0.sameConnection })
+        XCTAssertEqual(manager.items.map(\.state), [.failed, .failed])
+        XCTAssertEqual(manager.items.map(\.message), [RemoteFileError.connectionEnded.localizedDescription,
+                                                     RemoteFileError.timedOut.localizedDescription])
+        XCTAssertEqual(manager.items.map(\.sentBytes), [1, 0])
+        XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), 0)
+    }
+
     func testGrowingSmallCopyRunsAloneAndOnlyBeforeItOpenedAPartial() async throws {
         let manager = try TransferManager(directory: temporaryURL())
         let service = OverlappingUploadFixture(sizes: ["/data/grown": 123_456])

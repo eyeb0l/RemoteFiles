@@ -63,6 +63,8 @@ public struct UploadRequest: Sendable {
     /// A small file may have grown since it was selected. A cooperating transport checks this
     /// separate allowance before touching the destination, so it can safely run alone instead.
     var overlapLimit: UInt64?
+    /// A refused handle pair may run alone once, still copying the original version.
+    var retryingCopy: TransferSourceVersion?
     public init(directory: String, name: String, conflict: UploadConflictPolicy, partialName: String,
                 resumeVersion: TransferSourceVersion? = nil, limit: UInt64) {
         self.directory = directory; self.name = name; self.conflict = conflict
