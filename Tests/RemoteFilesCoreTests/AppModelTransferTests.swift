@@ -128,6 +128,8 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     private var heldProgress: DownloadProgressHandler?
     private var failsNextDownload = false
     func failNextDownload() { failsNextDownload = true }
+    private var nextUploadError: RemoteUploadError?
+    func failNextUpload(_ error: RemoteUploadError) { nextUploadError = error }
     func reportBytes() async { await heldProgress?(.init(receivedBytes: 3, totalBytes: 10)) }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int,
                       progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
@@ -150,6 +152,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         uploads.append((profile, request))
         let version = try await source.describe()
         await started(version, 0)
+        if let error = nextUploadError { nextUploadError = nil; throw error }
         if held.contains(request.name) {
             heldProgress = progress
             defer { heldProgress = nil }
@@ -236,6 +239,177 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertTrue(TransferStatusButton.isShown(model, whenListed: true))
         transfers.removeAll()
         XCTAssertFalse(TransferStatusButton.isShown(model, whenListed: true))
+    }
+
+    func testDownloadRowEqualityTracksProgressKeptBytesHostAndControls() async throws {
+        let model = try await makeModel(HostService()), manager = try XCTUnwrap(model.downloads)
+        let exporter = DownloadExporter(), originalID = UUID()
+        func item(_ profile: ConnectionProfile, name: String = "café", size: UInt64? = 10, id: UUID? = nil) -> ManagedDownload {
+            .init(id: id ?? originalID, profile: profile, path: "/srv/" + name, canonicalRoot: nil, filename: name,
+                  expectedBytes: size, state: .downloading, receivedBytes: 3, message: nil)
+        }
+        func row(_ item: ManagedDownload, active: Bool = true, canRetry: Bool = true) -> DownloadRow {
+            DownloadRow(item: item, isActive: active, canRetry: canRetry, model: model, manager: manager, exporter: exporter)
+        }
+        let original = item(first), displayed = row(original)
+        XCTAssertEqual(displayed, row(item(first)))
+        XCTAssertNotEqual(displayed, row(item(first, id: UUID())))
+        XCTAssertNotEqual(displayed, row(item(first, size: nil)))
+        XCTAssertNotEqual(displayed, row(item(first, name: "cafe\u{301}")))
+        var renamed = first
+        renamed.name = "Renamed"
+        XCTAssertNotEqual(displayed, row(item(renamed)))
+        var changed = original
+        changed.receivedBytes += 1
+        XCTAssertNotEqual(displayed, row(changed))
+        changed = original
+        changed.state = .pendingFinalization
+        XCTAssertNotEqual(displayed, row(changed))
+        changed.state = .paused
+        let paused = row(changed, active: false)
+        XCTAssertNotEqual(paused, row(changed, active: true))
+        XCTAssertNotEqual(paused, row(changed, active: false, canRetry: false))
+        changed.partialVersion = .init(size: 10, modifiedAt: .distantPast)
+        XCTAssertNotEqual(paused, row(changed, active: false))
+        let kept = row(changed, active: false)
+        changed.message = "Read stopped"
+        XCTAssertNotEqual(kept, row(changed, active: false))
+    }
+
+    func testTransferRowEqualityTracksProgressCopyRouteConflictAndPublishedName() async throws {
+        let model = try await makeModel(HostService()), queue = try XCTUnwrap(model.transfers)
+        let originalID = UUID()
+        func item(_ destination: ConnectionProfile, source: ManagedTransfer.Source = .local, id: UUID? = nil) -> ManagedTransfer {
+            .init(id: id ?? originalID, destination: destination, directory: "/data", filename: "café", source: source,
+                  expectedBytes: nil, conflict: .fail, state: .transferring, sentBytes: 3, message: nil,
+                  partialVersion: nil, nameTaken: false)
+        }
+        func row(_ item: ManagedTransfer, active: Bool = true, canRetry: Bool = true) -> TransferRow {
+            TransferRow(item: item, isActive: active, canRetry: canRetry, model: model, queue: queue)
+        }
+        let original = item(second), displayed = row(original)
+        XCTAssertEqual(displayed, row(item(second)))
+        XCTAssertNotEqual(displayed, row(item(second, id: UUID())))
+        XCTAssertNotEqual(displayed, row(item(first)))
+        let copy = item(second, source: .remote(profile: first, path: "/srv/café", canonicalRoot: "/srv"))
+        XCTAssertNotEqual(displayed, row(copy))
+        XCTAssertNotEqual(row(copy), row(item(second, source: .remote(profile: second, path: "/srv/café", canonicalRoot: "/srv"))))
+        var changed = original
+        changed.expectedBytes = 10
+        XCTAssertNotEqual(displayed, row(changed))
+        let known = row(changed)
+        changed.sentBytes += 1
+        XCTAssertNotEqual(known, row(changed))
+        changed.state = .failed
+        let failed = row(changed, active: false)
+        XCTAssertNotEqual(failed, row(changed, active: true))
+        XCTAssertNotEqual(failed, row(changed, active: false, canRetry: false))
+        changed.partialVersion = .init(size: 10, modifiedAt: .distantPast)
+        XCTAssertNotEqual(failed, row(changed, active: false))
+        let kept = row(changed, active: false)
+        changed.nameTaken = true
+        XCTAssertNotEqual(kept, row(changed, active: false))
+        let taken = row(changed, active: false)
+        changed.message = "Name taken"
+        XCTAssertNotEqual(taken, row(changed, active: false))
+        changed = original
+        changed.state = .completed
+        XCTAssertNotEqual(displayed, row(changed))
+        let completed = row(changed, active: false)
+        changed.filename = "café 2"
+        XCTAssertNotEqual(completed, row(changed, active: false))
+        changed.filename = "cafe\u{301}"
+        XCTAssertNotEqual(completed, row(changed, active: false))
+    }
+
+    func testDownloadRowRetryRechecksTheWindowAndItsSavedHost() async throws {
+        let service = HostService(), model = try await makeModel(service)
+        let manager = try XCTUnwrap(model.downloads)
+        await service.failNextDownload()
+        model.enqueueDownloads(profile: first, entries: [.init(name: "in", path: "/srv/in", kind: .file, size: 10)])
+        try await waitUntil { manager.activeID == nil }
+        let item = try XCTUnwrap(manager.items.first)
+        XCTAssertEqual(item.state, .failed)
+        let row = DownloadRow(item: item, isActive: false, canRetry: true, model: model, manager: manager, exporter: DownloadExporter())
+        model.isForeground = false
+        row.retry()
+        XCTAssertEqual(manager.items.first?.state, .failed)
+        model.isForeground = true
+        var edited = first
+        edited.host = "changed.invalid"
+        model.metadata.connections = [edited, second]
+        row.retry()
+        XCTAssertEqual(model.errorMessage, DownloadManagerError.unavailable.localizedDescription)
+        XCTAssertEqual(manager.items.first?.state, .failed)
+        model.metadata.connections = [first, second]
+        row.retry()
+        XCTAssertTrue(manager.isActive(item.id))
+        row.remove()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.first?.state, .completed, "Remove from the old failed row cannot cancel the running retry")
+    }
+
+    func testAnOldTransferMenuCannotReplaceAfterTheConflictHasGone() async throws {
+        let service = HostService(), model = try await makeModel(service)
+        let queue = try XCTUnwrap(model.transfers)
+        await service.failNextUpload(.destinationExists("out"))
+        await model.enqueueUploads([try file("out")], to: first, directory: "/srv")
+        try await waitUntil { queue.activeID == nil }
+        let conflict = try XCTUnwrap(queue.items.first)
+        XCTAssertTrue(conflict.nameTaken)
+        let menu = TransferRow(item: conflict, isActive: false, canRetry: true, model: model, queue: queue)
+        await service.failNextUpload(.refused)
+        menu.retry(.keepBoth)
+        try await waitUntil { queue.activeID == nil }
+        let failed = try XCTUnwrap(queue.items.first)
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertEqual(failed.id, conflict.id)
+        XCTAssertFalse(failed.nameTaken)
+        menu.retry(.replace)
+        XCTAssertEqual(queue.items, [failed])
+        TransferRow(item: failed, isActive: false, canRetry: true, model: model, queue: queue).retry(nil)
+        try await waitUntil { queue.activeID == nil }
+        XCTAssertEqual(queue.items.first?.state, .completed)
+        let requests = await service.uploads
+        XCTAssertEqual(requests.map { $0.request.conflict }, [.fail, .keepBoth, .keepBoth])
+    }
+
+    func testActivityRowsStayWithTheirWindowQueueAndExportPicker() async throws {
+        let directory = temporaryURL()
+        let model = try await makeModel(HostService(), directory: directory)
+        let other = try await makeModel(HostService(), directory: directory)
+        let manager = try XCTUnwrap(model.downloads), queue = try XCTUnwrap(model.transfers)
+        XCTAssertTrue(manager === other.downloads && queue === other.transfers)
+        model.enqueueDownloads(profile: first, entries: [.init(name: "in", path: "/srv/in", kind: .file, size: 10)])
+        await model.enqueueUploads([try file("out")], to: first, directory: "/srv")
+        try await waitUntil { manager.activeID == nil && queue.activeID == nil }
+        let download = try XCTUnwrap(manager.items.first), transfer = try XCTUnwrap(queue.items.first)
+        let exporter = DownloadExporter()
+        func down(_ window: AppModel, _ manager: DownloadManager, _ exporter: DownloadExporter) -> DownloadRow {
+            DownloadRow(item: download, isActive: false, canRetry: true, model: window, manager: manager, exporter: exporter)
+        }
+        func up(_ window: AppModel, _ queue: TransferManager) -> TransferRow {
+            TransferRow(item: transfer, isActive: false, canRetry: true, model: window, queue: queue)
+        }
+        let oldDownload = down(model, manager, exporter), oldUpload = up(model, queue)
+        XCTAssertNotEqual(oldDownload, down(other, manager, exporter))
+        XCTAssertNotEqual(oldDownload, down(model, manager, DownloadExporter()))
+        XCTAssertNotEqual(oldUpload, up(other, queue))
+        oldDownload.save()
+        XCTAssertEqual(exporter.file?.url, try manager.completedURL(download.id))
+        exporter.file = nil
+        await model.setDemo(true)
+        XCTAssertNotEqual(oldDownload, down(model, try XCTUnwrap(model.downloads), exporter))
+        XCTAssertNotEqual(oldUpload, up(model, try XCTUnwrap(model.transfers)))
+        oldDownload.save()
+        oldDownload.remove()
+        oldUpload.remove()
+        XCTAssertNil(exporter.file)
+        XCTAssertEqual(manager.items.map(\.id), [download.id])
+        XCTAssertEqual(queue.items.map(\.id), [transfer.id])
+        down(other, manager, exporter).remove()
+        up(other, queue).remove()
+        XCTAssertTrue(manager.items.isEmpty && queue.items.isEmpty)
     }
 
     func testRemovingAnIndexInAnotherWindowClearsSavedContentsWithoutALiveWalk() async throws {
