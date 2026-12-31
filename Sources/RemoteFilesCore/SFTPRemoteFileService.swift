@@ -703,9 +703,18 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// of transfer or a cleanup. Wait for this channel alone, never an unrelated user.
     func endSnapshotBatch(_ batch: SnapshotTransferBatch) async {
         measurements.lastBatchPeakFiles = batch.peakFiles; measurements.lastBatchPeakBytes = batch.peakBytes
-        let closing = batch.waitForChannelClose ? batch.control.closeFuture : nil
         let session = batch.session
         batch.ended = true
+        if batch.waitForChannelClose, batch.overlappingTransfers, let session,
+           !batch.control.hasClient, let opening = batch.opening {
+            // The last waiter can leave before anyone installs the client. Claim
+            // its reply here so the next group still waits for this slot's CLOSE.
+            let settled = LockedFlag()
+            settled.closeIfStalled(after: dedicatedCloseGrace) { session.control.close() }
+            _ = try? await batchClient(opening, id: batch.openingID, batch: batch)
+            settled.set()
+        }
+        let closing = batch.waitForChannelClose ? batch.control.closeFuture : nil
         batch.retire()
         if let closing, let session {
             let slot = OpenChannels()
@@ -1507,11 +1516,21 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
         }
         let close: @Sendable () -> Void = {
-            guard let sharer, batch.stop(sharer) else { closeNow(); return }
+            guard let sharer else { closeNow(); return }
+            let peer = batch.stop(sharer)
+            if independent, let opened, waiting?.resolve(.failure(CancellationError())) == true {
+                // This file has issued no requests. A copy still describing its
+                // source may need the very same open, even on a one-slot server.
+                if !peer {
+                    Task {
+                        try? await Task.sleep(for: grace)
+                        await self.closeUnclaimedOpen(batch, id: openingID, opened: opened, session: session)
+                    }
+                }
+                return
+            }
+            guard peer else { closeNow(); return }
             if independent {
-                // A peer still owns the channel open. Until it finishes, this waiter
-                // has issued no file requests and has nothing of its own to drain.
-                if waiting?.resolve(.failure(CancellationError())) == true { return }
                 // Give just this operation time to drain its replies and close its own handles.
                 // A missing reply can't be abandoned on a live channel indefinitely.
                 drained.closeIfStalled(after: grace) { control.close(); session.control.close() }
@@ -1541,6 +1560,15 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             retireBrokenSocket(error, session: session)
             throw Self.mapped(error)
         }
+    }
+
+    /// Check on the service actor so admission of a new waiter cannot race
+    /// the decision to retire an unanswered open. A peer has its own deadline.
+    private func closeUnclaimedOpen(_ batch: SnapshotTransferBatch, id: UUID, opened: LockedFlag, session: LiveSession) {
+        guard !opened.isSet else { return }
+        if batch.openingID == id, let pending = batch.pendingOpen,
+           pending.waiters.values.contains(where: { !$0.isResolved }) { return }
+        session.control.close()
     }
 
     private func batchClient(_ opening: Task<SFTPClient, Error>, id: UUID, batch: SnapshotTransferBatch) async throws -> SFTPClient {

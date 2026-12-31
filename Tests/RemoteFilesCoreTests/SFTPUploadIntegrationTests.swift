@@ -316,6 +316,85 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: logURL, encoding: .utf8).contains("no more sessions"), "The fixture must actually refuse a second channel")
     }
 
+    func testALateCopyAdoptsACancelledPeersPendingOpenOnAOneSlotDestination() async throws {
+        let (port, log) = try await startLimitedSSHD(sessions: 1)
+        let source = try await connected(name: "Late copy source")
+        let bytes = Self.pattern(4_096), path = source.folder + "/source"
+        try bytes.write(to: URL(fileURLWithPath: path))
+        let local = LocalFileTransferSource(url: try stage(bytes, modified: .now))
+        for afterGrace in [false, true] {
+            let proxy = try await ReplyStallingProxy.start(target: port)
+            addTeardownBlock { await proxy.stop() }
+            defer { proxy.resumeReplies() }
+            let destination = try await connected(name: "Late copy destination", port: proxy.port)
+            let writer = destination.service, profile = destination.profile, folder = destination.folder
+            let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let reads = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            // Authenticate without opening a browsing channel or recently closing a slot.
+            var warm = UploadRequest(directory: folder, name: "warm", conflict: .fail,
+                                     partialName: UploadRequest.partialName(for: UUID()), limit: 4_096)
+            warm.overlapLimit = 0
+            do {
+                _ = try await writer.uploadFile(profile: profile, request: warm, source: local, batch: batch,
+                    started: { _, _ in XCTFail("Unexpected warm-up OPEN") }, progress: { _ in })
+                XCTFail("The warm-up should stop after authentication")
+            } catch is TransferNeedsOwnSlot {}
+            let before = await writer.metrics()
+            XCTAssertEqual(before.connections, 1)
+            XCTAssertEqual(before.sftpChannels, 0)
+            await writer.setTransferTimings(idle: .seconds(5), closeGrace: .seconds(1))
+            let described = LockedTestFlag(), release = LockedTestFlag(), opened = LockedList<String>()
+            var remote = RemoteFileTransferSource(service: source.service, profile: source.profile, path: path, canonicalRoot: source.folder)
+            remote.batch = reads
+            let late = HeldCopyDescription(base: remote, described: described, release: release)
+            func copy(_ name: String, from input: any TransferSource) -> Task<RemoteEntry, Error> {
+                Task {
+                    try await writer.uploadFile(profile: profile,
+                        request: .init(directory: folder, name: name, conflict: .fail,
+                                       partialName: UploadRequest.partialName(for: UUID()), limit: 4_096),
+                        source: input, batch: batch, started: { _, _ in opened.add(name) }, progress: { _ in })
+                }
+            }
+            proxy.stallReplies()
+            let peer = copy("late", from: late), stopped = copy("stopped", from: remote)
+            do {
+                try await proxy.waitForHeldReplies()
+                try await waitUntil { described.isSet }
+                try await waitUntil { await writer.channelOpenWaiterCount(in: batch) == 1 }
+                stopped.cancel()
+                do { _ = try await stopped.value; XCTFail("The stopped copy completed") } catch is CancellationError {}
+                let departed = await writer.channelOpenWaiterCount(in: batch)
+                XCTAssertEqual(departed, 0)
+                _ = release.setOnce()
+                try await waitUntil(within: .seconds(2)) { await writer.channelOpenWaiterCount(in: batch) == 1 }
+                if afterGrace { try await Task.sleep(for: .milliseconds(1_150)) }
+                XCTAssertTrue(proxy.hasConnectedClient)
+                let pending = await writer.metrics()
+                XCTAssertEqual(pending.sftpChannels, 1, "The original open must still own the only slot")
+                proxy.resumeReplies()
+                let result = try await peer.value
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: result.path)), bytes)
+            } catch {
+                proxy.resumeReplies()
+                _ = release.setOnce()
+                stopped.cancel(); peer.cancel()
+                _ = await stopped.result; _ = await peer.result
+                await source.service.endSnapshotBatch(reads)
+                await writer.endSnapshotBatch(batch)
+                throw error
+            }
+            await source.service.endSnapshotBatch(reads)
+            await writer.endSnapshotBatch(batch)
+            let after = await writer.metrics()
+            XCTAssertEqual(after.connections, 1)
+            XCTAssertEqual(after.sftpChannels, 1)
+            XCTAssertEqual(after.bytesSent, bytes.count)
+            XCTAssertEqual(opened.values, ["late"])
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["late"])
+        }
+        XCTAssertFalse(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
+    }
+
     @MainActor func testManagedUploadsWaitForTheOnlySlotBeforeChangingModeOrRemovingAPartial() async throws {
         let (port, _) = try await startLimitedSSHD(sessions: 1)
         for cancel in [false, true] {
@@ -1058,6 +1137,24 @@ extension SFTPUploadIntegrationTests {
         await writer.endSnapshotBatch(writes)
         try await writer.removePartialUpload(profile: target, directory: folder, partialName: UploadRequest.partialName(for: ids[1]), restoring: nil)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), ["again", "target-0", "target-2"])
+    }
+}
+
+private struct HeldCopyDescription: TransferSource {
+    let base: RemoteFileTransferSource
+    let described: LockedTestFlag
+    let release: LockedTestFlag
+
+    func describe() async throws -> TransferSourceVersion {
+        let version = try await base.describe()
+        _ = described.setOnce()
+        while !release.isSet { try await Task.sleep(for: .milliseconds(5)) }
+        return version
+    }
+    func read(at offset: UInt64, count: Int) async throws -> Data { try await base.read(at: offset, count: count) }
+    func send(from offset: UInt64, expecting version: TransferSourceVersion,
+              to sink: @escaping @Sendable (Data) async throws -> Void) async throws {
+        try await base.send(from: offset, expecting: version, to: sink)
     }
 }
 
