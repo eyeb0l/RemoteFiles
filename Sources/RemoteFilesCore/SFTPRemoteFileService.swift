@@ -2302,16 +2302,14 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             var start: UInt64 = 0
             var opened: SFTPFile?
             if let resume = request.resumeVersion, resume == version, version.allowsResume, let partial,
-               let length = partial.size, length > 0, length <= version.size {
+               let length = partial.size, length > 0, length <= version.size, length >= (request.confirmedPartialBytes ?? 0) {
                 let candidate = try await sftp.openFile(filePath: partialPath, flags: [.read, .write])
                 do {
-                    // This open follows a link, and the name was looked at a round trip ago. It is looked at again
-                    // now, before anything is written: a link put there since is not continued through, and is
-                    // removed below. One swapped in and out for an instant is not caught; SFTP can't refuse to
-                    // follow a link as it opens a name.
+                    // OPEN follows links. Recheck the name without following it before
+                    // writing. SFTP v3 cannot detect a swap reversed in the meantime.
                     let current = PendingOccupant(of: partialPath, sftp: sftp)
                     let matches = try await Self.partialMatches(candidate, length: length, readSource: readSource, activity: activity)
-                    if try await current.partialFile().file != nil, matches {
+                    if try await current.partialFile().file?.size == length, matches {
                         opened = candidate; start = length
                     } else { try await candidate.close() }
                 } catch {
@@ -2322,7 +2320,16 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             let file: SFTPFile
             if let opened { file = opened } else {
                 try Task.checkCancellation()
-                if partial != nil || partialIsLink { try await Self.removeIgnoringMissing(partialPath, sftp: sftp) }
+                if partial != nil || partialIsLink {
+                    // A managed retry can restart only its own unchanged empty file.
+                    // An unverified nonempty occupant must survive even a later Retry.
+                    if let confirmed = request.confirmedPartialBytes {
+                        guard confirmed == 0, request.resumeVersion == version, partial?.size == 0 else {
+                            throw RemoteUploadError.refused
+                        }
+                    }
+                    try await Self.removeIgnoringMissing(partialPath, sftp: sftp)
+                }
                 // Exclusive, so the server makes a new file and never follows a name planted since.
                 try Task.checkCancellation()
                 do { file = try await sftp.openFile(filePath: partialPath, flags: [.write, .create, .forceCreate]) }
@@ -2695,7 +2702,10 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
         try await perform(session: session) { sftp in
             let requested = try Self.validated(directory)
             guard try await sftp.getRealPath(atPath: requested).utf8.elementsEqual(requested.utf8) else { throw RemoteUploadError.destinationMoved }
-            try await Self.removeIgnoringMissing(RemotePath.appending(partialName, to: requested), sftp: sftp)
+            let path = RemotePath.appending(partialName, to: requested)
+            let current = try await PendingOccupant(of: path, sftp: sftp).partialFile()
+            guard !current.isLink else { throw RemoteUploadError.refused }
+            if current.file != nil { try await Self.removeIgnoringMissing(path, sftp: sftp) }
             guard let name else { return }
             // The latest one moved aside is what had the name last.
             for backup in Self.backupPaths(for: partialName, in: requested).reversed()

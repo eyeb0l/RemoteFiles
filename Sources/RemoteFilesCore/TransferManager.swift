@@ -778,6 +778,7 @@ public final class TransferManager {
         var request = UploadRequest(directory: item.directory, name: item.filename, conflict: item.conflict,
                                     partialName: UploadRequest.partialName(for: item.id), resumeVersion: item.partialVersion,
                                     limit: item.isCopy ? Self.maximumCopyBytes : Self.maximumUploadBytes)
+        request.confirmedPartialBytes = item.sentBytes
         if group.overlapping { request.overlapLimit = item.expectedBytes }
         else { request.retryingCopy = contexts[item.id]?.retryingCopy }
         let started: UploadStartHandler = { [weak self] version, offset in
@@ -875,7 +876,9 @@ public final class TransferManager {
         if let index = index(item.id), attempt.opened || items[index].partialVersion != nil,
            attempt.removeWhenFinished || items[index].state == .cancelled ||
            (items[index].state != .paused && !Self.allowsResume(after: error)) {
-            if let epoch = attempt.cleanupEpoch {
+            // A saved version lets the transport check an earlier partial. Only a
+            // confirmed start says this attempt actually owns the file it found.
+            if attempt.opened, let epoch = attempt.cleanupEpoch {
                 discardRemotePartial(items[index], service: context.service, epoch: epoch)
             }
             items[index].partialVersion = nil; items[index].sentBytes = 0

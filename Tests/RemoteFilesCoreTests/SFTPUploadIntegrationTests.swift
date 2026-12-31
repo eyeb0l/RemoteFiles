@@ -274,6 +274,116 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(after.bytesSent, before.bytesSent)
     }
 
+    @MainActor func testManagedRetryChecksTheSavedPrefixAndLeavesReplacementsAloneEvenOnAnotherRetry() async throws {
+        enum Partial { case matching, different, shorter, link }
+        let server = try await connected(name: "Saved partial"), bytes = Self.pattern(4_123)
+        let prefix = Data(bytes.prefix(317)), target = URL(fileURLWithPath: server.folder + "/target")
+        try prefix.write(to: target)
+        for kind in [Partial.matching, .different, .shorter, .link] {
+            let directory = temporaryURL(), name = "report-\(kind)"
+            let seed = OverlappingUploadFixture(failures: [name: RemoteFileError.connectionEnded])
+            await seed.releaseAll()
+            let first = try TransferManager(directory: directory)
+            let id = try await first.enqueueUpload(consuming: stage(bytes, modified: .now), named: name,
+                                                   to: server.profile, directory: server.folder, service: seed)
+            try await waitUntil { first.activeID == nil }
+            XCTAssertEqual(first.items[0].state, .failed)
+            XCTAssertEqual(first.items[0].sentBytes, 1)
+            XCTAssertNotNil(first.items[0].partialVersion)
+            let part = URL(fileURLWithPath: server.folder + "/" + UploadRequest.partialName(for: id))
+            let final = URL(fileURLWithPath: server.folder + "/" + name)
+            var occupant = prefix
+            switch kind {
+            case .matching: break // More bytes reached the server than the saved progress shows.
+            case .different: occupant[0] ^= 0xff
+            case .shorter: occupant = Data()
+            case .link: try FileManager.default.createSymbolicLink(at: part, withDestinationURL: target)
+            }
+            if kind != .link { try occupant.write(to: part) }
+            let manager = try TransferManager(directory: directory), before = await server.service.metrics()
+            var failures = [RemoteUploadError](), completed = 0
+            for _ in 0..<(kind == .matching ? 1 : 2) {
+                try manager.retry(id, profiles: [server.profile], service: server.service, onFailure: { error, _ in
+                    if let refusal = error as? RemoteUploadError { failures.append(refusal) }
+                }, onCompletion: { _ in completed += 1 })
+                try await waitUntil { manager.activeID == nil }
+                XCTAssertNil(manager.items[0].partialVersion)
+                if kind == .matching {
+                    XCTAssertEqual(manager.items[0].state, .completed)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
+                    XCTAssertEqual(try Data(contentsOf: final), bytes)
+                } else {
+                    XCTAssertEqual(manager.items[0].state, .failed)
+                    XCTAssertEqual(manager.items[0].sentBytes, 0)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: final.path))
+                    XCTAssertEqual(try Data(contentsOf: part), occupant)
+                    if kind == .link {
+                        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: part.path), target.path)
+                    }
+                }
+            }
+            let after = await server.service.metrics()
+            XCTAssertEqual(after.bytesSent - before.bytesSent, kind == .matching ? bytes.count - prefix.count : 0)
+            XCTAssertEqual(failures, kind == .matching ? [] : [.refused, .refused])
+            XCTAssertEqual(completed, kind == .matching ? 1 : 0)
+            XCTAssertEqual(try Data(contentsOf: target), prefix)
+        }
+    }
+
+    @MainActor func testConfirmedEmptyCopyCanBeCancelledOrRetriedButDoesNotAuthoriseRemovingNewBytes() async throws {
+        enum Action { case cancel, retry, replace }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Empty copy")
+        let root = try uploadFolder(in: fixture), bytes = Self.pattern(4_097)
+        for action in [Action.cancel, .retry, .replace] {
+            let folder = try uploadFolder(in: fixture), name = "copy-\(action)"
+            let original = URL(fileURLWithPath: root + "/" + name)
+            try bytes.write(to: original)
+            let manager = try TransferManager(directory: temporaryURL())
+            manager.setForeground(false)
+            let entry = RemoteEntry(name: name, path: original.path, kind: .file, size: UInt64(bytes.count))
+            let id = try manager.enqueueCopy(of: entry, from: profile, to: profile, directory: folder, service: service)
+            let part = URL(fileURLWithPath: folder + "/" + UploadRequest.partialName(for: id))
+            var stopped = false
+            manager.didChange = { [weak manager] in
+                guard let manager, let row = manager.items.first, row.state == .transferring,
+                      row.partialVersion != nil, row.sentBytes == 0 else { return }
+                stopped = true
+                XCTAssertEqual(try? Data(contentsOf: part), Data())
+                if action == .cancel { manager.cancel(id) } else { manager.pause(id) }
+            }
+            manager.setForeground(true)
+            try await waitUntil { manager.activeID == nil }
+            manager.didChange = nil
+            XCTAssertTrue(stopped)
+            if action == .cancel {
+                XCTAssertEqual(manager.items[0].state, .cancelled)
+                XCTAssertNil(manager.items[0].partialVersion)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [])
+                continue
+            }
+            XCTAssertEqual(manager.items[0].state, .paused)
+            XCTAssertNotNil(manager.items[0].partialVersion)
+            XCTAssertEqual(try Data(contentsOf: part), Data())
+            let replacement = Data("another writer".utf8)
+            if action == .replace {
+                try replacement.write(to: part, options: .atomic)
+                try (bytes + Data([1])).write(to: original)
+            }
+            try manager.retry(id, profiles: [profile], service: service)
+            try await waitUntil { manager.activeID == nil }
+            XCTAssertNil(manager.items[0].partialVersion)
+            if action == .retry {
+                XCTAssertEqual(manager.items[0].state, .completed)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [name])
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + name)), bytes)
+            } else {
+                XCTAssertEqual(manager.items[0].state, .failed)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [part.lastPathComponent])
+                XCTAssertEqual(try Data(contentsOf: part), replacement)
+            }
+        }
+    }
+
     /// A queue's uploads share one SFTP channel. A file that is refused closes only its own handle, so the
     /// files after it still go over the same channel.
     func testAQueueOfUploadsSharesOneChannelAndARefusedFileLeavesItUsable() async throws {

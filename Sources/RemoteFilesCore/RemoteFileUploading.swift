@@ -65,6 +65,9 @@ public struct UploadRequest: Sendable {
     var overlapLimit: UInt64?
     /// A refused handle pair may run alone once, still copying the original version.
     var retryingCopy: TransferSourceVersion?
+    /// The queue's persisted lower bound, including zero for a fresh job. A managed retry
+    /// must leave a private name it cannot verify alone. Direct callers manage their own names.
+    var confirmedPartialBytes: UInt64?
     public init(directory: String, name: String, conflict: UploadConflictPolicy, partialName: String,
                 resumeVersion: TransferSourceVersion? = nil, limit: UInt64) {
         self.directory = directory; self.name = name; self.conflict = conflict

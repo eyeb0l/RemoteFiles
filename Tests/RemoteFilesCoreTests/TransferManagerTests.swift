@@ -407,6 +407,34 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(removed, [])
     }
 
+    func testASavedVersionDoesNotAuthoriseCleanupWhenRetryFailsBeforeStart() async throws {
+        for refusal in [RemoteUploadError.refused, .sourceChanged] {
+            let directory = temporaryURL(), name = "report.bin"
+            let service = UploadFixture(failures: [name: [RemoteFileError.connectionEnded]])
+            let first = try TransferManager(directory: directory)
+            let id = try await first.enqueueUpload(consuming: file(name), named: name, to: profile, directory: "/srv", service: service)
+            try await waitUntil { first.activeID == nil }
+            let version = try XCTUnwrap(first.items[0].partialVersion)
+            XCTAssertGreaterThan(first.items[0].sentBytes, 0)
+            let manager = try TransferManager(directory: directory)
+            await service.refuseBeforeStart(refusal)
+            var failures = [RemoteUploadError]()
+            try manager.retry(id, profiles: [profile], service: service, onFailure: { error, _ in
+                if let refusal = error as? RemoteUploadError { failures.append(refusal) }
+            }, onCompletion: { _ in XCTFail("An unverified retry completed") })
+            try await waitUntil { manager.activeID == nil }
+            let requests = await service.requests
+            XCTAssertEqual(requests.map(\.request.confirmedPartialBytes), [0, first.items[0].sentBytes])
+            XCTAssertEqual(requests.last?.request.resumeVersion, version)
+            XCTAssertEqual(failures, [refusal])
+            XCTAssertEqual(manager.items[0].state, .failed)
+            XCTAssertNil(manager.items[0].partialVersion)
+            XCTAssertEqual(manager.items[0].sentBytes, 0)
+            let removed = await service.removedPartials
+            XCTAssertEqual(removed, [])
+        }
+    }
+
     func testCancellingAndRefusalsRemoveThePartialCopyFromTheServer() async throws {
         let directory = temporaryURL()
         let service = UploadFixture(held: ["held.bin"], failures: ["denied.bin": [RemoteFileError.permissionDenied]])
@@ -1505,6 +1533,8 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
         if liveHosts.insert(profile.id).inserted { authentications.append(profile.id) }
     }
     private var held: Set<String>
+    private var preflightFailure: RemoteUploadError?
+    func refuseBeforeStart(_ error: RemoteUploadError) { preflightFailure = error }
     /// Errors to throw, in turn, once the transfer has started.
     private var failures: [String: [Error]]
     /// The name a file is given when it isn't the one asked for.
@@ -1538,6 +1568,7 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         use(profile)
         requests.append(.init(profile: profile, request: request))
+        if let preflightFailure { throw preflightFailure }
         let version = try await source.describe()
         await started(version, 0)
         if isHeld(request.name) {
