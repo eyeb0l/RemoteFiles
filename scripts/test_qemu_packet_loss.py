@@ -14,16 +14,17 @@ import time
 import unittest
 
 import qemu_packet_loss as loss
+import qemu_sftp_fixture as guest
 
 
 BASE = ["--host-port", "23001", "--guest-port", "22401", "--loss-percent", "25", "--seed", "19"]
 
 
-def frame(to_guest=True, port=22401, ip="10.0.2.15", options=b"", payload=b"synthetic"):
+def frame(to_guest=True, port=22401, ip="10.0.2.15", options=b"", payload=b"synthetic", sequence=1):
     """Ethernet/IPv4/TCP, no checksums needed by this filter."""
     guest, client = (socket.inet_aton(ip), port), (socket.inet_aton("10.0.2.2"), 47000)
     (source, sport), (destination, dport) = (client, guest) if to_guest else (guest, client)
-    tcp = struct.pack("!HHIIBBHHH", sport, dport, 1, 1, 0x50, 0x10, 4096, 0, 0) + payload
+    tcp = struct.pack("!HHIIBBHHH", sport, dport, sequence, 1, 0x50, 0x10, 4096, 0, 0) + payload
     ip = struct.pack("!BBHHHBBH4s4s", 0x45 + len(options) // 4, 0, 20 + len(options) + len(tcp),
                      0, 0x4000, 64, 6, 0, source, destination)
     return b"\x00" * 12 + b"\x08\x00" + ip + options + tcp
@@ -73,13 +74,15 @@ class FramingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SocketTests(unittest.TestCase):
-    def start(self, percent, rtt=0):
-        self.process = subprocess.Popen([sys.executable, "-B", loss.__file__, *BASE,
+    def start(self, percent, rtt=0, controlled=False):
+        options = ["--host-port", "23001", "--sftp-only-guest", "--control-stdin"] if controlled else BASE
+        port = 22 if controlled else 22401
+        self.process = subprocess.Popen([sys.executable, "-B", loss.__file__, *options,
                                          "--loss-percent", str(percent), "--rtt-ms", str(rtt)],
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self.addCleanup(self.stop)
         args = self.event("ready")["qemu_args"]
-        self.assertEqual(args[:4], ["-netdev", "user,id=n0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:23001-10.0.2.15:22401",
+        self.assertEqual(args[:4], ["-netdev", f"user,id=n0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:23001-10.0.2.15:{port}",
                                     "-device", "virtio-net-pci,netdev=n0"])
         self.paths = {}
         for kind, spec in zip(args[4::2], args[5::2]):
@@ -156,7 +159,8 @@ class SocketTests(unittest.TestCase):
         for direction in ("to_guest", "from_guest"):
             self.assertEqual(live[direction], final[direction])
             self.assertEqual(final[direction], dict(matched_frames=2, matched_bytes=2 * len(frame()),
-                                                    dropped_frames=2, dropped_bytes=2 * len(frame()), queued_frames=0))
+                                                    dropped_frames=2, dropped_bytes=2 * len(frame()), queued_frames=0,
+                                                    dropped_data_frames=2, repeated_data_ranges=0))
 
     def test_zero_loss_control_preserves_all_frames_and_delays_the_fixture(self):
         self.start(0, rtt=40)
@@ -167,7 +171,8 @@ class SocketTests(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - started, 0.017)
         report = self.finish()
         self.assertEqual(report["to_guest"], dict(matched_frames=15, matched_bytes=len(data) - 4 * 15,
-                                                  dropped_frames=0, dropped_bytes=0, queued_frames=0))
+                                                  dropped_frames=0, dropped_bytes=0, queued_frames=0,
+                                                  dropped_data_frames=0, repeated_data_ranges=0))
         self.assertEqual(report["from_guest"]["matched_frames"], 0)
 
     def test_seeded_loss_has_independent_reproducible_positions_in_each_direction(self):
@@ -176,13 +181,44 @@ class SocketTests(unittest.TestCase):
         # Seed 19, one independent draw per eligible frame, numbered from 1.
         drops = {"tx": {4, 5, 8, 12, 16, 24, 27, 28, 30}, "rx": {3, 4, 12, 16, 18, 23, 24, 25, 32}}
         for queue, positions in drops.items():
-            frames = [packet(frame(queue == "tx", payload=bytes([n]))) for n in range(1, 33)]
+            frames = [packet(frame(queue == "tx", payload=bytes([n]), sequence=n)) for n in range(1, 33)]
             expected = b"".join(data for index, data in enumerate(frames, 1) if index not in positions)
             self.exchange(queue, b"".join(frames), expected)
         report = self.finish()
         for direction in ("to_guest", "from_guest"):
             self.assertEqual(report[direction]["matched_frames"], 32)
             self.assertEqual(report[direction]["dropped_frames"], 9)
+            self.assertEqual(report[direction]["repeated_data_ranges"], 0)
+
+    def test_guest_profile_switch_brackets_data_range_repeats_and_resets_the_seed(self):
+        self.start(0, controlled=True)
+        self.connect()
+        self.process.stdin.write(b'{"loss_percent":100,"rtt_ms":0,"seed":false}\n')
+        self.event("invalid")
+        ack = packet(frame(port=22, payload=b""))
+        data = packet(frame(port=22, payload=b"repeated"))
+        for _ in range(2):
+            previous = guest.configure(self.process, 0, 25, 19)
+            self.assertEqual(previous["loss_percent"], 0)
+            # Seed 19 drops the fourth (data) and fifth (ACK) of these six frames.
+            self.exchange("tx", ack * 3 + data + ack + data, ack * 3 + data)
+            sample = guest.configure(self.process, 0, 0, 0)
+            self.assertEqual(sample["to_guest"]["dropped_frames"], 2)
+            self.assertEqual(sample["to_guest"]["dropped_data_frames"], 1)
+            self.assertEqual(sample["to_guest"]["repeated_data_ranges"], 1)
+        self.exchange("tx", data, data)
+        self.assertEqual(self.finish()["to_guest"]["matched_frames"], 1)
+
+    def test_pending_frame_prevents_profile_switch_and_is_delivered_once(self):
+        self.start(0, rtt=400, controlled=True)
+        self.connect()
+        data, unrelated = packet(frame(port=22)), packet(frame())
+        self.exchange("tx", data + unrelated, unrelated)
+        self.process.stdin.write(b'{"loss_percent":100,"rtt_ms":0,"seed":1}\n')
+        self.assertEqual(self.event("busy")["rtt_ms"], 400)
+        self.exchange("tx", b"", data)
+        final = self.finish()["to_guest"]
+        self.assertEqual((final["matched_frames"], final["queued_frames"], final["dropped_frames"]), (1, 0, 0))
 
     def test_can_cancel_before_guest_attachment(self):
         self.start(1)

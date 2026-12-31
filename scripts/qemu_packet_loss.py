@@ -15,15 +15,23 @@ Matched bytes include the Ethernet header as supplied by QEMU, before drops. Che
 in both directions, dropped_frames and queued_frames before claiming an impairment. Use the same
 filter at 0 percent loss for controls. No payloads are recorded. The helper runs no guest
 commands and never changes host traffic control.
+
+Only qemu_sftp_fixture.py uses --sftp-only-guest (stock guest port 22, no management login)
+and --control-stdin. The latter accepts one atomic JSON line containing loss_percent, rtt_ms,
+and seed per request, with a configured or busy response. Switching after a quiet interval
+resets the counters and random streams and returns the previous profile's observations.
 """
 import argparse
 import asyncio
 from contextlib import ExitStack
 import json
 import math
+import os
 import random
 import signal
+import sys
 import tempfile
+import time
 
 
 GUEST = "10.0.2.15"
@@ -34,13 +42,18 @@ MAX_FRAME = 65536 + 4096  # NET_BUFSIZE in QEMU's include/net/net.h
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host-port", type=int, required=True)
-    parser.add_argument("--guest-port", type=int, required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--guest-port", type=int)
+    target.add_argument("--sftp-only-guest", action="store_true", help="disposable SFTP-only guest on port 22")
+    parser.add_argument("--control-stdin", action="store_true", help="local profile control over an inherited pipe")
     parser.add_argument("--loss-percent", type=float, required=True)
     parser.add_argument("--rtt-ms", type=float, default=0)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
-    if not all(1024 <= port <= 65535 for port in (args.host_port, args.guest_port)):
+    if not 1024 <= args.host_port <= 65535 or not args.sftp_only_guest and not 1024 <= args.guest_port <= 65535:
         parser.error("use dedicated fixture ports from 1024 to 65535")
+    if args.sftp_only_guest:
+        args.guest_port = 22
     if not 0 <= args.loss_percent <= 100:
         parser.error("--loss-percent must be between 0 and 100")
     if args.rtt_ms < 0 or not math.isfinite(args.rtt_ms):
@@ -81,16 +94,36 @@ class Direction:
         self.args = args
         # QEMU net/filter-mirror.c: TX is sent by the user-mode backend to its peer (the guest NIC).
         self.to_guest = queue == "tx"
-        self.rng = random.Random(f"{args.seed}:{queue}")
-        self.stats = dict(matched_frames=0, matched_bytes=0, dropped_frames=0, dropped_bytes=0, queued_frames=0)
+        self.queue = queue
+        self.reset()
+
+    def reset(self):
+        self.rng = random.Random(f"{self.args.seed}:{self.queue}")
+        self.stats = dict(matched_frames=0, matched_bytes=0, dropped_frames=0, dropped_bytes=0, queued_frames=0,
+                          dropped_data_frames=0, repeated_data_ranges=0)
+        self.missing = set()
+        self.last_frame = 0.0
 
     def drop(self, frame):
+        self.last_frame = time.monotonic()
         self.stats["matched_frames"] += 1
         self.stats["matched_bytes"] += len(frame)
+        # Count a conservative subset of retransmissions: a later, forwarded segment with the
+        # same endpoints, sequence number and nonempty data length. Never retain the payload.
+        tcp = 14 + (frame[14] & 15) * 4
+        length = 14 + int.from_bytes(frame[16:18], "big") - tcp - (frame[tcp + 12] >> 4) * 4
+        identity = (frame[26:34], frame[tcp:tcp + 8], length)
         if self.rng.random() * 100 >= self.args.loss_percent:
+            if identity in self.missing:
+                self.missing.remove(identity)
+                self.stats["repeated_data_ranges"] += 1
             return False
         self.stats["dropped_frames"] += 1
         self.stats["dropped_bytes"] += len(frame)
+        if length:
+            self.stats["dropped_data_frames"] += 1
+            if len(self.missing) < 4096:
+                self.missing.add(identity)
         return True
 
     async def relay(self, reader, writer):
@@ -141,9 +174,39 @@ async def serve(args):
     loop = asyncio.get_running_loop()
     directions = {queue: Direction(args, queue) for queue in ("tx", "rx")}
 
+    def snapshot():
+        return dict(seed=args.seed, loss_percent=args.loss_percent, rtt_ms=args.rtt_ms,
+                    to_guest=directions["tx"].stats, from_guest=directions["rx"].stats)
+
     def report(event, **extra):
-        print(json.dumps(dict(event=event, seed=args.seed, loss_percent=args.loss_percent, rtt_ms=args.rtt_ms,
-                              to_guest=directions["tx"].stats, from_guest=directions["rx"].stats, **extra)), flush=True)
+        print(json.dumps(dict(event=event, **snapshot(), **extra)), flush=True)
+
+    def configure():
+        # The fixture writes a single line smaller than PIPE_BUF, then waits for our response.
+        line = os.read(sys.stdin.fileno(), 512)
+        if not line:
+            owner.cancel()
+            return
+        try:
+            data = json.loads(line)
+            if not isinstance(data, dict) or set(data) != {"loss_percent", "rtt_ms", "seed"}:
+                raise ValueError()
+            loss, rtt, seed = data["loss_percent"], data["rtt_ms"], data["seed"]
+            if (type(seed) is not int or type(loss) not in (float, int) or type(rtt) not in (float, int)
+                    or not 0 <= loss <= 100 or not 0 <= rtt <= 10000):
+                raise ValueError()
+        except ValueError:
+            report("invalid")
+            return
+        now = time.monotonic()
+        if any(d.stats["queued_frames"] or now - d.last_frame < 0.25 + args.rtt_ms / 1000 for d in directions.values()):
+            report("busy")
+            return
+        previous = snapshot()
+        args.loss_percent, args.rtt_ms, args.seed = loss, rtt, seed
+        for direction in directions.values():
+            direction.reset()
+        report("configured", previous=previous)
 
     # A fresh 0700 directory keeps the frame sockets private and their names short on macOS.
     with tempfile.TemporaryDirectory(prefix="rf-packets-", dir="/tmp") as directory, ExitStack() as resources:
@@ -169,9 +232,13 @@ async def serve(args):
             qemu.extend(("-object", f"filter-redirector,id=rf-{queue},netdev=n0,queue={queue},"
                                     f"outdev=rf-{queue}-out,indev=rf-{queue}-in"))
 
+        owner = asyncio.current_task()
+        if args.control_stdin:
+            loop.add_reader(sys.stdin.fileno(), configure)
+            resources.callback(loop.remove_reader, sys.stdin.fileno())
         loop.add_signal_handler(signal.SIGUSR1, report, "snapshot")
         for event in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(event, asyncio.current_task().cancel)
+            loop.add_signal_handler(event, owner.cancel)
         report("ready", qemu_args=qemu)
         try:
             await asyncio.gather(*peers.values())

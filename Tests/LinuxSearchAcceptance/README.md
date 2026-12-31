@@ -93,6 +93,9 @@ LINUX_SEARCH_MAX_SESSIONS=2 LINUX_SEARCH_PORT=22349 ... \
 
 ### A disposable guest on a Mac
 
+For synthetic transfers with seeded guest-side packet loss, use the separate
+[SFTP-only fixture](QEMU_PACKET_LOSS.md). That fixture disables management logins.
+
 Without a Linux host, a QEMU guest on Apple silicon works and needs no shared daemon. Verify the
 image against Ubuntu's `SHA256SUMS`, give it a NoCloud seed that authorizes a management key, and
 forward only to loopback:
