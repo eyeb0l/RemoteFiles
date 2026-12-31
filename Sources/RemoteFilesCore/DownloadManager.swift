@@ -162,7 +162,7 @@ struct SmallDownloadPacing {
     }
 
     mutating func claimRefill(at now: ContinuousClock.Instant) -> Window? {
-        guard let credit, let sampling = grantedWindow(at: now), checkDelivery(in: sampling) else { return nil }
+        guard let credit, let sampling = grantedWindow(at: now) else { return nil }
         // A silent peer can already be outside the same tolerance as a late reply.
         // Empty files report only after both the EOF probe and CLOSE.
         let longest = credit.latency + credit.latency / 4
@@ -171,7 +171,10 @@ struct SmallDownloadPacing {
             reset()
             return nil
         }
-        return reads.values.contains(where: \.blocksWidening) ? nil : sampling
+        // The evidence can still change while an inconsistent peer drains.
+        // Settle it only if this admission is otherwise possible.
+        guard !reads.values.contains(where: \.blocksWidening), checkDelivery(in: sampling) else { return nil }
+        return sampling
     }
     private mutating func sample(_ window: Window) {
         if let sampling, sampling != window { reset() }
