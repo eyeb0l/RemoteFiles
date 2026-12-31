@@ -663,6 +663,109 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor func testFailedDescriptionLeavesTheOnlySourceSlotReturnableAcrossCopyGroups() async throws {
+        let (port, _) = try await startLimitedSSHD(sessions: 1)
+        let from = try await ReplyStallingProxy.start(target: port)
+        addTeardownBlock { await from.stop() }
+        let to = try await ReplyStallingProxy.start(target: port)
+        addTeardownBlock { await to.stop() }
+        let fixture = try OpenSSHFixture(port: from.port), stores = try OpenSSHStores(fixture: fixture)
+        let key = try await stores.identity.generate(name: "Missing copy source")
+        try fixture.authorize(key.publicKey)
+        try await stores.trustFixtureHost()
+        try await stores.trustFixtureHost(port: to.port)
+        let source = try await stores.profile(identity: key)
+        var other = source
+        other.id = UUID(); other.port = to.port
+        var library = AppMetadata()
+        library.identities = [key]; library.connections = [source, other]
+        try await stores.metadata.save(library)
+        let root = try uploadFolder(in: fixture)
+        let names = ["first", "missing", "next", "last"]
+        let bytes = names.indices.map { Self.pattern(173 + $0) }
+        for index in [0, 2, 3] {
+            try bytes[index].write(to: URL(fileURLWithPath: root + "/" + names[index]))
+        }
+
+        for (sameHost, duringOpen) in [(false, false), (false, true), (true, true)] {
+            let pool = MultiHostFileService { stores.service() }
+            addTeardownBlock { await pool.disconnect() }
+            let target = sameHost ? source : other
+            let reader = pool.host(source), writer = pool.host(target)
+            let missing = root + "/missing"
+            try bytes[1].write(to: URL(fileURLWithPath: missing))
+            _ = try await reader.transferVersion(profile: source, path: missing, canonicalRoot: root)
+            try FileManager.default.removeItem(atPath: missing)
+            let first = try uploadFolder(in: fixture)
+            // Three groups share a route and can hand off both batches.
+            let folders = [first, first, try uploadFolder(in: fixture), try uploadFolder(in: fixture)]
+            let manager = try TransferManager(directory: temporaryURL())
+            manager.setForeground(false)
+            var completed = [String]()
+            func enqueue(_ index: Int) throws -> UUID {
+                let name = names[index]
+                let entry = RemoteEntry(name: name, path: root + "/" + name, kind: .file, size: UInt64(bytes[index].count))
+                return try manager.enqueueCopy(of: entry, from: source, to: target, directory: folders[index],
+                    service: pool, onCompletion: { completed.append($0.filename) })
+            }
+            let refused = LockedTestFlag(), retry = ListingGate()
+            do {
+                let a = try enqueue(0)
+                if duringOpen {
+                    // The metadata slot is still occupied as the first reader
+                    // asks for its channel. Retire it before handling refusal.
+                    TransferChannelRefusal.$observer.withValue({ _ in
+                        if refused.setOnce() { await retry.wait() }
+                    }) { manager.setForeground(true) }
+                    try await waitUntil { refused.isSet }
+                }
+                let b = try enqueue(1)
+                _ = try enqueue(2)
+                _ = try enqueue(3)
+                if !duringOpen {
+                    // Hold both descriptions on the same channel. Keep the
+                    // successful copy at the destination until its peer fails.
+                    from.stallReplies()
+                    to.stallReplies()
+                    manager.setForeground(true)
+                    try await from.waitForHeldReplies()
+                    try await waitUntil { await reader.foregroundChannelUserCount == 2 }
+                    from.resumeReplies()
+                    try await to.waitForHeldReplies()
+                }
+                try await waitUntil { manager.items[1].state == .failed }
+                XCTAssertEqual(manager.activeIDs, [a, b])
+                XCTAssertEqual(manager.items.map(\.state), [.transferring, .failed, .queued, .queued])
+                await retry.open()
+                to.resumeReplies()
+                try await waitUntil("All three compatible groups must drain", within: .seconds(20)) { manager.activeID == nil }
+            } catch {
+                from.resumeReplies(); to.resumeReplies()
+                await retry.open()
+                await manager.interrupt(reason: "Test cleanup")
+                throw error
+            }
+            XCTAssertEqual(manager.items.map(\.state), [.completed, .failed, .completed, .completed],
+                           manager.items.compactMap(\.message).joined(separator: ", "))
+            XCTAssertEqual(completed, ["first", "next", "last"])
+            let read = await reader.metrics(), written = await writer.metrics()
+            XCTAssertEqual(read.connections, 1)
+            XCTAssertEqual(written.connections, 1)
+            XCTAssertGreaterThanOrEqual(read.foregroundLoans, 3)
+            if sameHost { XCTAssertEqual(written.serverSideCopies, 3) }
+            else {
+                XCTAssertEqual(written.sftpChannels, 1, "Changing folders must not discard the healthy writer")
+                XCTAssertEqual(written.bytesSent, bytes[0].count + bytes[2].count + bytes[3].count)
+            }
+            for index in [0, 2, 3] {
+                let name = names[index]
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folders[index]), [name])
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folders[index] + "/" + name)), bytes[index])
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: root + "/" + name)), bytes[index])
+            }
+        }
+    }
+
     /// The next group's descriptions must be able to borrow the only slot back. Exercise
     /// server-side copying, same-channel streaming and separate source/destination sessions.
     @MainActor func testManagedCopyGroupsReturnTheOnlyChannelForTheNextDescriptions() async throws {

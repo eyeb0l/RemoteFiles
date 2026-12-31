@@ -49,6 +49,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     func channelOpenWaiterCount(in batch: SnapshotTransferBatch) -> Int { batch.pendingOpen?.waiters.count ?? 0 }
     var foregroundLoanWaiterCount: Int { active?.foregroundLoan?.waiters.count ?? 0 }
     var activeTransferChannelCount: Int { active?.transferChannels.count ?? 0 }
+    var foregroundChannelUserCount: Int { active?.sftp[.foreground]?.users ?? 0 }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -1451,7 +1452,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// others: the operation sees its cancellation once its requests are answered and closes its own handle. The
     /// channel closes at once if every file on it is stopping, or once a grace period passes with nothing arriving
     /// for any of them. Their idle deadlines are shared too (`OverlappedRemoteFileDownloading`).
-    private func performOnBatchChannel<T: Sendable>(session: LiveSession, batch: SnapshotTransferBatch, sharing: Bool = false,
+    private func performOnBatchChannel<T: Sendable>(session: LiveSession, batch: SnapshotTransferBatch, sharing: Bool = false, copySource: Bool = false,
                                                     operation: @escaping @Sendable (SFTPClient, TransferActivity) async throws -> T) async throws -> T {
         // A wake-up can race another foreground loan or stop. Recheck on the
         // service actor after every suspension, then select and join without one.
@@ -1496,7 +1497,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     pending?.finish()
                     if batch.openingID == openingID { batch.pendingOpen = nil }
                 }
-                let channel = try await self.openTransferSFTP(for: session, purpose: .transfer)
+                let channel: TransferChannel
+                if copySource && batch.overlappingTransfers {
+                    channel = try await self.openCopyReader(for: session)
+                } else {
+                    channel = try await self.openTransferSFTP(for: session, purpose: .transfer)
+                }
                 if batch.openingID == openingID {
                     // Nobody may be left to claim the open. An idle loan must
                     // still have a client to close and a slot to hand back.
@@ -1645,6 +1651,35 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private func returnLoanIfIdle(_ batch: SnapshotTransferBatch) {
         guard batch.users == 0, let loan = batch.loan, !loan.waiters.isEmpty else { return }
         retireBatchChannel(batch)
+    }
+
+    /// A failed peer's description can retire the metadata channel before
+    /// this copy reads. Its reader may then get the only slot without ever
+    /// being refused. Make it returnable for the next group's descriptions.
+    private func openCopyReader(for session: LiveSession) async throws -> TransferChannel {
+        func reserve() -> ForegroundLoan? {
+            guard session.foregroundLoan == nil, session.sftp[.foreground] == nil else { return nil }
+            let loan = ForegroundLoan()
+            session.foregroundLoan = loan
+            return loan
+        }
+        // Queue new descriptions during OPEN. Keep the ordinary opening path
+        // so a still-closing metadata channel can finish releasing its slot.
+        // An already opening foreground channel still gets the usual chance
+        // to lend its slot if the transfer is refused.
+        let reserved = session.openingSFTP[.foreground] == nil ? reserve() : nil
+        let channel: TransferChannel
+        do { channel = try await openTransferSFTP(for: session, purpose: .transfer) }
+        catch {
+            if let reserved { endLoan(reserved, in: session) }
+            throw error
+        }
+        // The metadata channel may also have retired while OPEN was in flight.
+        // Only an actual refusal establishes a lasting one-slot limit.
+        guard channel.loan == nil, let loan = reserved ?? reserve() else { return channel }
+        channel.sftp.closeFuture.whenComplete { _ in Task { await self.endLoan(loan, in: session) } }
+        measurements.foregroundLoans += 1
+        return TransferChannel(sftp: channel.sftp, loan: loan)
     }
 
     private struct TransferChannel { let sftp: SFTPClient; let loan: ForegroundLoan? }
@@ -2212,7 +2247,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
         let result: (entry: RemoteEntry, sent: UInt64, linked: Bool, serverCopy: Bool)
         do {
             if let batch {
-                result = try await performOnBatchChannel(session: session, batch: batch, operation: operation)
+                result = try await performOnBatchChannel(session: session, batch: batch, copySource: within != nil, operation: operation)
             } else {
                 result = try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
             }
@@ -2761,7 +2796,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             try await Self.streamOpen(path, root: canonicalRoot, offset: offset, version: version, windowFloor: windowFloor,
                                       windowLimit: windowLimit, sftp: sftp, activity: activity, consume: consume)
         }
-        if let batch { return try await performOnBatchChannel(session: session, batch: batch, operation: operation) }
+        if let batch { return try await performOnBatchChannel(session: session, batch: batch, copySource: true, operation: operation) }
         return try await performOnDedicatedChannel(session: session, budget: .idle(managedTransferIdle), operation: operation)
     }
 
