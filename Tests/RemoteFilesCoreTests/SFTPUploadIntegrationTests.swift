@@ -361,7 +361,7 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 let attributes = try FileManager.default.attributesOfItem(atPath: hidden.path)
                 XCTAssertEqual((attributes[.size] as? NSNumber)?.uint64Value, length)
             }
-            let staged = try FileManager.default.contentsOfDirectory(atPath: directory).filter { UUID(uuidString: $0) != nil }
+            let staged = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { UUID(uuidString: $0) != nil }
             XCTAssertEqual(staged, ingress == .local && !remove ? [id.uuidString] : [], "\(scenario)")
         }
     }
