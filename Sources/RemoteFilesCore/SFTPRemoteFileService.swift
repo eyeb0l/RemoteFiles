@@ -1646,6 +1646,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             // the slot first: wait for the helper's channels to close, or take the walk's back (it shares browsing's
             // from then on), and try once more.
             if role == .foreground, !madeRoom, Self.isChannelRefusal(error), session.client.isConnected {
+                if let observe = BrowsingChannelRefusal.observer { await observe(session.helperChannels) }
                 if session.helperChannels.count > 0 {
                     await awaitHelperChannels(session)
                     return try await acquireSFTP(for: session, role: .foreground, madeRoom: true)
@@ -2985,6 +2986,11 @@ private final class ForegroundLoan: @unchecked Sendable {
 /// browsing channel has closed, as a loaded host may. Nil outside tests.
 enum TransferChannelRefusal {
     @TaskLocal static var observer: (@Sendable (_ browsing: OpenChannels) async -> Void)?
+}
+
+/// The same for browsing's own channel, with the search helper's channels that are open or closing.
+enum BrowsingChannelRefusal {
+    @TaskLocal static var observer: (@Sendable (_ helpers: OpenChannels) async -> Void)?
 }
 
 /// Channels that the server may still count against its session limit: open, or closing but not yet closed.

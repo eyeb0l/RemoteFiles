@@ -294,6 +294,46 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually exercise channel refusal")
     }
 
+    /// A search whose helper can't run falls back to SFTP while the helper's channel is closing. The refusal of
+    /// browsing's channel must be asked again even when that close arrives before the refusal is handled. sshd
+    /// holds the close until the observer has seen the refusal.
+    func testOneChannelSearchRefusedAfterItsHelperClosedAsksAgain() async throws {
+        let (server, leave) = try await oneChannelServerHoldingSessions()
+        let (service, profile) = (server.service, server.profile)
+        let tree = try Self.offlineTree(in: server.fixture, folders: 4, files: 24)
+        let refusedAfterClose = LockedCount()
+        let found = try await BrowsingChannelRefusal.$observer.withValue({ helpers in
+            _ = FileManager.default.createFile(atPath: leave.path, contents: nil)
+            if await helpers.closed(within: .seconds(60)) { refusedAfterClose.increment() }
+        }) {
+            try await RemoteFolderSearch.names(matching: "file-23", below: tree, profile: profile, service: service, includeHidden: false)
+                .reduce(into: [String]()) { $0 += $1.matches.map(\.name) }
+        }
+        XCTAssertEqual(found.count, 4)
+        XCTAssertEqual(refusedAfterClose.value, 1, "Browsing must be refused once, while the helper's channel is closing")
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually exercise channel refusal")
+    }
+
+    /// A one-channel server whose sessions stay after their SFTP server has exited, until the file `leave` exists.
+    /// They give up after a minute or so, in case the test never makes it.
+    private func oneChannelServerHoldingSessions() async throws -> (server: LimitedServer, leave: URL) {
+        let folder = try temporaryFolder()
+        let script = folder.appendingPathComponent("sftp"), leave = folder.appendingPathComponent("leave")
+        try """
+            #!/bin/sh
+            /usr/libexec/sftp-server
+            exec </dev/null >/dev/null 2>&1
+            for _ in $(seq 1200); do [ -e '\(leave.path)' ] && exit; sleep 0.05; done
+
+            """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let server = try await limitedServer(sessions: 1, options: ["ForceCommand=" + script.path])
+        addTeardownBlock { _ = FileManager.default.createFile(atPath: leave.path, contents: nil) }
+        return (server, leave)
+    }
+
     private static func waitForLoan(_ service: SFTPRemoteFileService) async throws {
         // Often, because the tests act while a short transfer still has the channel.
         try await waitUntil("No transfer borrowed browsing's channel", every: .milliseconds(1)) { await service.metrics().foregroundLoans > 0 }
