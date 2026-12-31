@@ -252,6 +252,42 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(phone.files, 256, "A fast link cannot override the device ceiling")
     }
 
+    #if os(macOS)
+    /// The soft limit after a download grew as far as this process lets it.
+    private func limitAfterGrowing(from soft: rlim_t) -> (files: Int, limit: rlim_t) {
+        var original = rlimit()
+        XCTAssertEqual(getrlimit(RLIMIT_NOFILE, &original), 0)
+        defer { XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &original), 0) }
+        var limits = original
+        limits.rlim_cur = soft
+        XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &limits), 0)
+        let activity = FolderFileWindow.Activity()
+        activity.enter()
+        var window = FolderFileWindow(activity: activity, capacity: { FolderFileWindow.spareFiles() })
+        window.discovered(files: 10_000)
+        window.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(153)), direction: .download)
+        XCTAssertEqual(getrlimit(RLIMIT_NOFILE, &limits), 0)
+        XCTAssertEqual(limits.rlim_cur, soft, "A window that has not grown leaves the limit alone")
+        let start = ContinuousClock.now
+        for i in 0..<4 { burst(&window, at: start + .seconds(i)) }
+        XCTAssertEqual(getrlimit(RLIMIT_NOFILE, &limits), 0)
+        XCTAssertEqual(limits.rlim_max, original.rlim_max)
+        return (window.files, limits.rlim_cur)
+    }
+
+    func testGrowthRaisesTheOpenFileLimitAnAppStartsWith() {
+        let grown = limitAfterGrowing(from: 256)
+        XCTAssertEqual(grown.limit, 1024)
+        XCTAssertGreaterThan(grown.files, 100)
+    }
+
+    func testGrowthNeverLowersTheOpenFileLimit() {
+        let grown = limitAfterGrowing(from: 2048)
+        XCTAssertEqual(grown.limit, 2048)
+        XCTAssertGreaterThan(grown.files, 100)
+    }
+    #endif
+
     func testOneUnexpectedRefusalFreezesWideAdmissionAndRequiresNewOverlapDuringDrain() {
         var window = candidate()
         let start = ContinuousClock.now

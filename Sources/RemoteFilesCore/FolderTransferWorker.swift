@@ -317,6 +317,10 @@ extension FolderFileWindow {
     private static func localCapacity() -> Int {
         let process = ProcessInfo.processInfo
         guard !process.isLowPowerModeEnabled, process.thermalState == .nominal else { return 0 }
+        return spareFiles()
+    }
+
+    static func spareFiles() -> Int {
         var limits = rlimit()
         guard getrlimit(RLIMIT_NOFILE, &limits) == 0 else { return 0 }
         var limit = min(Int(clamping: limits.rlim_cur), sysconf(Int32(_SC_OPEN_MAX)))
