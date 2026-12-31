@@ -1076,9 +1076,10 @@ final class SFTPUploadIntegrationTests: XCTestCase {
     }
 
     func testCancellingTheOnlyQueuedReaderPreservesALiveDescriptionOnTheSameLogin() async throws {
-        enum Withdrawal { case beforeRefusal, waiting, retired }
+        enum Withdrawal: CaseIterable { case beforeRefusal, waiting, retired, retiredDuringRefusal }
         let (port, _) = try await startLimitedSSHD(sessions: 1)
-        for point in [Withdrawal.beforeRefusal, .waiting, .retired] {
+        for point in Withdrawal.allCases {
+            let holdRefusal = point == .beforeRefusal || point == .retiredDuringRefusal
             let proxy = try await ReplyStallingProxy.start(target: port)
             addTeardownBlock { await proxy.stop() }
             let source = try await connected(name: "Occupied source", port: proxy.port)
@@ -1114,8 +1115,17 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             let waits = LockedList<Bool>()
             let stopped = TransferQueueing.$observer.withValue({ waits.add($0) }) {
                 TransferChannelRefusal.$observer.withValue({ _ in
-                    if point == .beforeRefusal, refused.setOnce() { await handleRefusal.wait() }
+                    if holdRefusal, refused.setOnce() { await handleRefusal.wait() }
                 }) { copy(0) }
+            }
+            func retireDescription() async throws {
+                do {
+                    _ = try await reader.transferVersion(profile: source.profile, path: source.folder + "/missing",
+                                                         canonicalRoot: source.folder)
+                    XCTFail("The missing source was described")
+                } catch RemoteFileError.notFound {}
+                let cached = await reader.foregroundChannelUserCount
+                XCTAssertEqual(cached, 0)
             }
             var jobs = [stopped]
             do {
@@ -1125,16 +1135,11 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 }) { copy(1) }
                 jobs.append(peer)
                 try await waitUntil { acquired.isSet }
-                if point == .retired {
-                    do {
-                        _ = try await reader.transferVersion(profile: source.profile, path: source.folder + "/missing",
-                                                             canonicalRoot: source.folder)
-                        XCTFail("The missing source was described")
-                    } catch RemoteFileError.notFound {}
-                }
+                if point == .retired { try await retireDescription() }
                 await stream.open()
-                if point == .beforeRefusal {
+                if holdRefusal {
                     try await waitUntil(within: .seconds(5)) { refused.isSet }
+                    if point == .retiredDuringRefusal { try await retireDescription() }
                 } else {
                     try await waitUntil(within: .seconds(5)) { await reader.waitingForForegroundUsers }
                     try await waitUntil(within: .seconds(5)) { waits.values == [true] }
@@ -1146,9 +1151,16 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 try await waitUntil(within: .seconds(5)) { proxy.heldReplyBytes > 0 }
                 stopped.cancel()
                 try await waitUntil(within: .seconds(2)) { await reader.channelOpenWaiterCount(in: reads) == 0 }
+                if point == .retiredDuringRefusal {
+                    // Start the unclaimed-open grace first. The held peer
+                    // cannot issue its channel CLOSE until we release it.
+                    try await Task.sleep(for: .milliseconds(200))
+                    let pending = await reader.hasPendingChannelOpen(in: reads)
+                    XCTAssertTrue(pending)
+                }
                 await handleRefusal.open()
                 do { _ = try await stopped.value; XCTFail("The stopped reader completed") } catch is CancellationError {}
-                XCTAssertEqual(waits.values, point == .beforeRefusal ? [] : [true, false])
+                XCTAssertEqual(waits.values, holdRefusal ? [] : [true, false])
                 try await waitUntil(within: .seconds(2)) { await !reader.hasPendingChannelOpen(in: reads) }
                 try await Task.sleep(for: grace + .milliseconds(150))
                 let waiting = await reader.waitingForForegroundUsers

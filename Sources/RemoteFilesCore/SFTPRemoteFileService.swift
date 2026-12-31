@@ -1758,7 +1758,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     // closed: the server counts it until its session process has exited. On a loaded host the close
                     // can arrive before this refusal is handled, so having closed already is no sign of room.
                     settled = true
-                    _ = await session.sharedChannels.closed(within: dedicatedCloseGrace)
+                    // A retired description can still own the channel. In that
+                    // case go straight back to the cancellable reservation
+                    // above instead of timing a CLOSE that cannot start yet.
+                    if !copySource || session.foregroundUsers == 0 {
+                        _ = await session.sharedChannels.closed(within: dedicatedCloseGrace)
+                    }
                 } else if !reclaimed, await reclaimWalk(for: session) {
                     reclaimed = true
                 } else if let lent = try await lendForeground(session, pending: pending) {
