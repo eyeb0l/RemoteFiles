@@ -191,7 +191,7 @@ public final class SFTPClient: Sendable {
         let window = max(1, concurrentReads)
         var inFlight = CircularBuffer<EventLoopFuture<SFTPResponse>>()
         var names = [SFTPMessage.Name]()
-        var returned: Set<String>?
+        var returned = Set<Data>()
         var closing: EventLoopFuture<SFTPResponse>?
         var failure: Error?
         var entryCount = 0
@@ -232,7 +232,13 @@ public final class SFTPClient: Sendable {
         fill()
         while let next = inFlight.popFirst() {
             do {
-                let response = try await next.get()
+                let response: SFTPResponse
+                do { response = try await next.get() }
+                catch is SFTPMessage.Status where closing != nil {
+                    // Only the surplus READDIR may be rejected after EOF. A status thrown by the
+                    // caller while handling a late batch must still fail the listing.
+                    continue
+                }
                 guard failure == nil else { continue }
                 switch response {
                 case .name(let name) where closing == nil:
@@ -247,9 +253,12 @@ public final class SFTPClient: Sendable {
                 case .name(let name):
                     // Only a server that reorders one handle's requests, or rewinds after EOF, answers names
                     // after EOF. Keep those not already returned, so no entry is lost or repeated.
-                    var seen = returned ?? Set(names.flatMap { $0.components.map(\.filename) } + deliveredFilenames)
-                    let fresh = name.components.filter { seen.insert($0.filename).inserted }
-                    returned = seen
+                    // SFTP names are byte strings. Swift String equality folds distinct spellings.
+                    if returned.isEmpty {
+                        for batch in names { returned.formUnion(batch.components.lazy.map { Data($0.filename.utf8) }) }
+                        returned.formUnion(deliveredFilenames.lazy.map { Data($0.utf8) })
+                    }
+                    let fresh = name.components.filter { returned.insert(Data($0.filename.utf8)).inserted }
                     if !fresh.isEmpty { try await append(.init(requestId: name.requestId, components: fresh)) }
                 case .status(let status) where status.errorCode == .eof && closing == nil:
                     closing = self.sendRequestFuture(.closeFile(.init(requestId: self.allocateRequestId(), handle: handle.handle)))
@@ -258,8 +267,6 @@ public final class SFTPClient: Sendable {
                 default:
                     throw SFTPError.invalidResponse
                 }
-            } catch is SFTPMessage.Status where closing != nil {
-                // A server may reject READDIR on an exhausted or closed handle; the listing is already complete.
             } catch {
                 failure = failure ?? error
             }

@@ -74,6 +74,64 @@ final class SFTPDirectoryReadTests: XCTestCase {
         }
     }
 
+    private func openWalk(_ directory: FakeDirectory) async throws -> (SFTPClient, FakeRecorder) {
+        let server = try await FakeSFTPServer.start(directory)
+        addTeardownBlock { try? await server.stop() }
+        let client = try await server.connect()
+        addTeardownBlock { try? await client.close() }
+        return (try await client.openSFTP(logger: FakeSFTPServer.quietLogger), server.recorder)
+    }
+
+    func testLateNamesKeepDistinctUTF8SpellingsButSuppressExactRewinds() async throws {
+        let names = ["\u{e9}", "e\u{301}", "\u{fffd}", "\u{feff}b"]
+        // The second request gets EOF. All other names and two exact rewinds arrive after it.
+        let directory = FakeDirectory(entries: names + Array(names.prefix(2)), batch: 1, failingReaddir: 1, failureCode: 1)
+        for streaming in [false, true] {
+            let (sftp, recorder) = try await openWalk(directory)
+            let delivered = LockedList<String>()
+            let receive: @Sendable ([SFTPPathComponent]) async throws -> Void = { delivered.add($0[0].filename) }
+            let groups = try await sftp.listDirectory(atPath: "/fake", resolvingPath: false, concurrentReads: 8,
+                                                      onBatch: streaming ? receive : nil)
+            let listed = streaming ? delivered.values : groups.flatMap { $0.components.map(\.filename) }
+            XCTAssertEqual(listed.map { Data($0.utf8) }, names.map { Data($0.utf8) })
+            XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, 1)
+        }
+    }
+
+    func testMalformedFilenameCannotMasqueradeAsARewindOfAValidReplacementCharacter() async throws {
+        for late in [false, true] {
+            for streaming in [false, true] {
+                let directory = FakeDirectory(entries: ["valid", "bad"], batch: 1,
+                    rawFilenames: [0: [0xef, 0xbf, 0xbd], 1: [0xff]], failingReaddir: late ? 1 : nil, failureCode: 1)
+                let (sftp, recorder) = try await openWalk(directory)
+                let delivered = LockedList<String>()
+                let receive: @Sendable ([SFTPPathComponent]) async throws -> Void = { delivered.add($0[0].filename) }
+                do {
+                    _ = try await sftp.listDirectory(atPath: "/fake", resolvingPath: false, concurrentReads: 8,
+                                                     onBatch: streaming ? receive : nil)
+                    XCTFail("A non-UTF-8 name must fail the listing")
+                } catch SFTPError.invalidPayload(type: .name) {}
+                XCTAssertEqual(delivered.values, streaming ? ["\u{fffd}"] : [])
+                XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, 1)
+                // A framed but unrepresentable name must not break other requests on this channel.
+                do { _ = try await sftp.sendAttributes(at: "/fake/peer").get(); XCTFail("The fake refuses STAT") }
+                catch let status as SFTPMessage.Status { XCTAssertEqual(status.errorCode, .failure) }
+                XCTAssertEqual(recorder.requests.last, "stat")
+            }
+        }
+    }
+
+    func testStatusThrownByALateBatchHandlerIsNotASurplusReadRejection() async throws {
+        let (sftp, recorder) = try await openWalk(FakeDirectory(entries: ["late"], failingReaddir: 0, failureCode: 1))
+        do {
+            _ = try await sftp.listDirectory(atPath: "/fake", resolvingPath: false, concurrentReads: 8, onBatch: { _ in
+                _ = try await sftp.sendAttributes(at: "/fake/late").get()
+            })
+            XCTFail("A failed STAT in a batch handler must fail the listing, even after EOF")
+        } catch let error as SFTPMessage.Status { XCTAssertEqual(error.errorCode, .failure) }
+        XCTAssertEqual(recorder.requests.filter { $0 == "close" || $0 == "stat" }, ["close", "stat"])
+    }
+
     func testReadErrorFailsListingAfterDrainingAndClosing() async throws {
         let recorder = try await list(FakeDirectory(entries: thousand, batch: 50, holdMilliseconds: 10, failingReaddir: 4, failureCode: 3),
                                       concurrentReads: 8) { _ in XCTFail("A failed READDIR must fail the listing") } failure: { error in
@@ -371,6 +429,8 @@ final class SFTPDirectoryReadTests: XCTestCase {
 private struct FakeDirectory: Sendable {
     var entries: [String]
     var batch = 100
+    /// A one-entry NAME with these literal wire bytes at the given cursor, bypassing String encoding.
+    var rawFilenames: [Int: [UInt8]] = [:]
     /// Zero answers each READDIR on arrival; otherwise requests are held this long, then answered together.
     var holdMilliseconds: Int64 = 0
     var reverseHeld = false
@@ -641,6 +701,14 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
             }
             if let empty = directory.emptyReaddirFrom, index >= empty {
                 return send(context) { $0.writeInteger(UInt8(104)); $0.writeInteger(id); $0.writeInteger(UInt32(0)) }
+            }
+            if let filename = directory.rawFilenames[cursor] {
+                cursor += 1
+                return send(context) {
+                    $0.writeInteger(UInt8(104)); $0.writeInteger(id); $0.writeInteger(UInt32(1))
+                    $0.writeInteger(UInt32(filename.count)); $0.writeBytes(filename); $0.writeFakeString("file")
+                    $0.writeInteger(UInt32(4)); $0.writeInteger(UInt32(0o100644))
+                }
             }
             if cursor >= directory.entries.count {
                 if exhausted, directory.rewindAfterEOF {
