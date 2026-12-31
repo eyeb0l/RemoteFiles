@@ -39,6 +39,18 @@ struct FolderFileWindow {
         }
     }
 
+    // The research caller must opt in before discovery. Neither a fixed
+    // window nor a restored job has a tiny-file controller to enable.
+    mutating func enableGapRenewal() {
+        guard !configured else { return }
+        tiny?.gapRenewal = true
+    }
+
+    private mutating func disableGapRenewal() {
+        if tiny?.usedGap == true { stopExpanding() }
+        else { tiny?.gapRenewal = false }
+    }
+
     mutating func configure(_ sample: FolderTransferTiming.Sample?, direction: FolderTransfer.Direction) {
         guard !configured else { return }
         configured = true
@@ -64,6 +76,9 @@ struct FolderFileWindow {
         guard tiny != nil else { return }
         guard members.allSatisfy({ $0.kind != .file || ($0.state == .pending && (1...1024).contains($0.size ?? 0)) })
         else { stopExpanding(); return }
+        if tiny?.gapRenewal == true, members.contains(where: { $0.kind == .file && $0.size != 1024 }) {
+            disableGapRenewal()
+        }
         tiny?.listed = files
     }
 
@@ -72,6 +87,7 @@ struct FolderFileWindow {
         guard peakDuringDrain == nil else { return false }
         if tiny != nil {
             if resume || !(1...1024).contains(size) { stopExpanding() }
+            else if size != 1024, tiny?.gapRenewal == true { disableGapRenewal() }
             if let until = tiny?.until {
                 let current = now ?? clock()
                 if overdue(at: current) {
@@ -176,12 +192,13 @@ struct FolderFileWindow {
         guard completed, !resume, case .confirmed(let payload)? = report, payload.bytes == size,
               now >= payload.arrived, now <= payload.arrived + latency * 3 else { stopExpanding(); return }
         if let until = tiny?.until, now > until { stopExpanding(); return }
+        let retaining = tiny?.renewalGroup == payload.group
         guard let offered = tiny?.published(payload, reports: reports.values, at: now)
         else { return }
         guard offered >= 192, activity.alone else { stopExpanding(); return }
         // Never spend the same evidence twice. Step up only after a new,
         // larger cohort has demonstrated real overlap on this connection.
-        let next = Self.downloadSteps.first { $0 > files } ?? files
+        let next = retaining ? files : (Self.downloadSteps.first { $0 > files } ?? files)
         limitExpansion(to: min(offered, next, capacity()))
         tiny?.until = now + latency * 8
     }
@@ -245,6 +262,8 @@ extension FolderFileWindow {
         var listed = 0
         var untilCapacityCheck = 0
         var until: ContinuousClock.Instant?
+        var gapRenewal = false, usedGap = false
+        var renewalGroup: Int?
         private var since: ContinuousClock.Instant?
         private var opening = 0
         private var starts = 0
@@ -286,6 +305,77 @@ extension FolderFileWindow {
             }
         }
 
+        // Worker timestamps bracket the READ and local write. They are
+        // deliberately conservative compared with wire timestamps. Keep
+        // the charge for late delivery, even when issue times are staggered.
+        private struct PairedRate {
+            let span, correction, worst48KiB: Duration
+            let cuts: Int
+
+            init?(_ sample: [Payload], latency: Duration) {
+                guard (128...256).contains(sample.count), sample.allSatisfy({ $0.bytes == 1024 }) else { return nil }
+                let reads = sample.sorted { $0.opened < $1.opened }
+                let delays = reads.map { $0.arrived - $0.opened }
+                guard let low = delays.min(), let high = delays.max(),
+                      low >= latency - latency / 8, high <= latency + latency / 8,
+                      high - low <= latency / 12 else { return nil }
+
+                // Across each candidate cut, use the entire right and left
+                // sets. One out-of-order reply can fill an apparent pause.
+                var earliest = reads.map(\.arrived)
+                for i in reads.indices.dropFirst().reversed() { earliest[i - 1] = min(earliest[i - 1], earliest[i]) }
+                var latest = reads[0].arrived
+                var saved = [Duration.zero]
+                var interior = Duration.zero
+                var first = 0, dense = 0, gaps = 0
+                for i in reads.indices.dropFirst() {
+                    let common = min(reads[i].opened - reads[i - 1].opened, earliest[i] - latest)
+                    var credit = saved[i - 1]
+                    if common >= latency / 16 {
+                        // Local windows can straddle a pause at either end.
+                        // Only an interior pause can reduce the whole group's
+                        // charge, even if another cut has ample support.
+                        let allowance = common - latency / 32
+                        credit += allowance
+                        if i >= 16, reads.count - i >= 16 { interior += allowance }
+                        if i - first >= 49 { dense += i - first }
+                        first = i
+                        gaps += 1
+                    }
+                    saved.append(credit)
+                    latest = max(latest, reads[i].arrived)
+                }
+                if reads.count - first >= 49 { dense += reads.count - first }
+                guard interior > .zero, dense * 2 >= reads.count else { return nil }
+
+                // The first response supplies no rate. A fast part must
+                // never subsidise 48 KiB of paced delivery anywhere else.
+                // This scan is bounded by 256 starts and runs only on a
+                // full, otherwise rejected group at the 256 tier.
+                func charged(_ i: Int, _ j: Int, _ low: ContinuousClock.Instant,
+                             _ high: ContinuousClock.Instant) -> Duration {
+                    max(reads[j].opened - reads[i].opened, high - low, high - reads[i].opened - latency)
+                }
+                var worst = Duration.zero
+                for i in 0..<(reads.count - 48) {
+                    let j = i + 48
+                    var low = reads[i].arrived, high = low
+                    for k in (i + 1)...j {
+                        low = min(low, reads[k].arrived)
+                        high = max(high, reads[k].arrived)
+                    }
+                    guard high > low else { return nil }
+                    worst = max(worst, charged(i, j, low, high) - (saved[j] - saved[i]))
+                }
+                let last = reads.count - 1
+                let total = charged(0, last, earliest[0], latest)
+                span = total
+                correction = min(total / 2, interior)
+                worst48KiB = worst
+                cuts = gaps
+            }
+        }
+
         private struct Group {
             let total, required: Int
             let since: ContinuousClock.Instant?
@@ -293,8 +383,10 @@ extension FolderFileWindow {
             var fresh: Burst?
             var publications = 0
             var offer: Int?
+            var paired: [Payload]?
 
             mutating func received(_ read: Payload, latency: Duration) -> Int? {
+                paired?.append(read)
                 if observed == nil { observed = Burst(read) } else { observed?.add(read) }
                 // Earlier OPENs can veto the rate but cannot earn new credit.
                 if since.map({ read.opened >= $0 }) ?? true {
@@ -322,9 +414,34 @@ extension FolderFileWindow {
                 starts = 0
                 let required = max(64, files / 2)
                 guard count >= required else { return nil }
+                // Only one group ever owns a sample, including while an
+                // earlier group waits for its last payload or publication.
+                let pair = gapRenewal && files == 256 && (128...256).contains(count) && groups.isEmpty
                 groups[read.group] = Group(total: count, required: required, since: since)
+                if pair { groups[read.group]?.paired = [] }
             }
-            guard let measured = groups[read.group]?.received(read, latency: latency), listed >= 512 else { return nil }
+            guard var measured = groups[read.group]?.received(read, latency: latency), listed >= 512 else { return nil }
+            if let sample = groups[read.group]?.paired {
+                groups[read.group]?.paired = nil
+                if measured == 0, gapRenewal, files == 256, groups.count == 1, pendingCeiling >= files,
+                   let since, let until, groups[read.group]?.since == since, groups[read.group]?.fresh?.count == sample.count,
+                   let rate = PairedRate(sample, latency: latency),
+                   rate.worst48KiB <= .microseconds(31_250), rate.span - rate.correction <= latency,
+                   rate.span - rate.correction <= .seconds(Double(sample.count - 1) / 1536) {
+                    // A slow metadata gate can serve fast READs. This group
+                    // alone must publish faster than the five-turn 100-slot
+                    // envelope since the last award. Never extend the lease
+                    // on evidence of payloads alone, even by one tick.
+                    let bound = since + latency * (5 * (sample.count - 1)) / FolderFileWindow.distantFiles
+                    if read.arrived + latency <= min(until, bound) {
+                        self.until = min(until, bound)
+                        renewalGroup = read.group
+                        usedGap = true
+                        measured = files
+                        groups[read.group]?.offer = files
+                    }
+                }
+            }
             // An older fast group still waiting for publication cannot undo
             // a lower measured ceiling when its last CLOSE finally arrives.
             pendingCeiling = min(pendingCeiling, measured)
@@ -338,8 +455,13 @@ extension FolderFileWindow {
             group.publications += 1
             guard group.publications == group.total else { groups[read.group] = group; return nil }
             groups.removeValue(forKey: read.group)
+            // No other, faster group may renew a provisional allowance.
+            if let renewalGroup, renewalGroup != read.group { return nil }
             guard listed >= 512, group.since == since, let offer = group.offer, let sample = group.observed else { return nil }
-            for case .opened(let start, _, _) in reports where start < sample.first.arrived { return nil }
+            for case .opened(let start, _, _) in reports where start < sample.first.arrived {
+                return renewalGroup == nil ? nil : 0
+            }
+            renewalGroup = nil
             since = now
             defer { pendingCeiling = .max }
             return min(offer, pendingCeiling)
@@ -486,6 +608,10 @@ actor FolderTransferWorker {
             admission = FolderFileWindow(fixed: window)
             stats.width = window.files
             stats.credit = window.bytes
+        } else if service is FolderSFTPService, job.direction == .download, !job.prepared, !omittingListedSizes {
+            // Opt-in untraced benchmark binary for comparison with the
+            // traced arm. The app and fixed-window controls stay unchanged.
+            admission.enableGapRenewal()
         }
         #endif
     }

@@ -106,10 +106,12 @@ final class FolderTransferWindowTests: XCTestCase {
 
     private func candidate(total: Int = 10_000, listed: UInt64? = 1024, restoring: Bool = false,
                            direction: FolderTransfer.Direction = .download,
+                           gapRenewal: Bool = false,
                            capacity: @escaping @Sendable () -> Int = { 512 }) -> FolderFileWindow {
         let activity = FolderFileWindow.Activity()
         activity.enter()
         var result = FolderFileWindow(restoring: restoring, activity: activity, capacity: capacity)
+        if gapRenewal { result.enableGapRenewal() }
         result.discovered([FolderMember(path: "first", kind: .file, size: listed)], files: total)
         result.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(153)), direction: direction)
         return result
@@ -505,6 +507,241 @@ final class FolderTransferWindowTests: XCTestCase {
         report(pending, closed, at: 550)
         report(next, closed, at: 650)
         XCTAssertEqual(window.files, 100, "An earlier OPEN can veto a renewal even though it cannot earn one")
+    }
+
+    // The second grant is exactly at `grant`. The unmodified eight-turn
+    // expiry is 1,200 ms later. The 128-member service bound is 952.5 ms.
+    private func earned256(at grant: ContinuousClock.Instant, enabled: Bool = true,
+                           capacity: @escaping @Sendable () -> Int = { 512 }) -> FolderFileWindow {
+        var window = candidate(gapRenewal: enabled, capacity: capacity)
+        burst(&window, at: grant - .microseconds(819_200))
+        burst(&window, at: grant - .microseconds(319_200))
+        XCTAssertEqual(window.files, 256)
+        return window
+    }
+
+    private var split128: [Int] { (0..<128).map { $0 < 64 ? $0 * 100 : 125_000 + ($0 - 64) * 100 } }
+
+    @discardableResult
+    private func pairedReads(_ window: inout FolderFileWindow, at base: ContinuousClock.Instant,
+                             starts: [Int], replies: [Int]? = nil, active: Int = 0) -> [UUID] {
+        let ids = starts.map { _ in UUID() }
+        let arrivals = replies ?? starts.map { $0 + 150_000 }
+        XCTAssertEqual(starts.count, arrivals.count)
+        XCTAssertLessThan(starts.max() ?? .max, arrivals.min() ?? .min)
+        for i in starts.indices {
+            let now = base + .microseconds(starts[i])
+            XCTAssertTrue(window.admit(size: 1024, resume: false, active: active + i,
+                                       reserved: UInt64(active + i) * 1024, at: now))
+            window.observe(.init(totalBytes: 1024), id: ids[i], size: 1024, at: now)
+        }
+        for i in arrivals.indices.sorted(by: { arrivals[$0] < arrivals[$1] }) {
+            window.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: ids[i], size: 1024,
+                           at: base + .microseconds(arrivals[i]))
+        }
+        return ids
+    }
+
+    private func publish(_ ids: [UUID], in window: inout FolderFileWindow, at now: ContinuousClock.Instant) {
+        for id in ids {
+            window.observe(.init(receivedBytes: 1024, totalBytes: 1024, isComplete: true), id: id, size: 1024, at: now)
+            window.finish(id, size: 1024, resume: false, completed: true, at: now)
+        }
+    }
+
+    func testMatchedPausesRetainOnlyAnEarned256AfterEveryPublication() {
+        let grant = ContinuousClock.now
+        let starts = (0..<192).map { $0 < 100 ? $0 * 100 : 135_000 + ($0 - 100) * 100 }
+        for enabled in [false, true] {
+            for reverse in [false, true] {
+                var window = earned256(at: grant, enabled: enabled)
+                let replies = starts.indices.map { starts[reverse ? $0 ^ 1 : $0] + 150_000 }
+                let ids = pairedReads(&window, at: grant + .milliseconds(400), starts: starts, replies: replies)
+                XCTAssertEqual(window.files, enabled ? 256 : 100)
+                let order = reverse ? Array(ids.reversed()) : ids
+                publish(Array(order.dropLast()), in: &window, at: grant + .milliseconds(850))
+                var held = window
+                XCTAssertFalse(held.admit(size: 1024, resume: false, active: 100, reserved: 100 * 1024,
+                                          at: grant + .milliseconds(1201)), "No grant before the last CLOSE")
+                publish(Array(order.suffix(1)), in: &window, at: grant + .milliseconds(900))
+                XCTAssertEqual(window.admit(size: 1024, resume: false, active: 100, reserved: 100 * 1024,
+                                            at: grant + .milliseconds(1201)), enabled)
+                XCTAssertEqual(window.files, enabled ? 256 : 100, "A corrected rate cannot earn 384")
+                XCTAssertEqual(window.bytes, 1 << 20)
+            }
+        }
+        var lower = candidate(gapRenewal: true)
+        burst(&lower, at: grant)
+        pairedReads(&lower, at: grant + .milliseconds(500), starts: starts)
+        XCTAssertEqual(lower.files, 100, "The same group at 192 still vetoes the next refill")
+    }
+
+    func testAThreePartIssuePatternCanRenewTwiceButCannotReopenAnExpiredWindow() {
+        let grant = ContinuousClock.now
+        var window = earned256(at: grant)
+        // Three early starts followed by 16 more, then 133 almost
+        // simultaneous starts. All 152 replies are needed for the proof.
+        let starts = (0..<152).map { i -> Int in
+            if i < 3 { return i * 7 }
+            if i < 19 { return 53_300 + (i - 3) * 230 }
+            return 136_000 + (i - 19) * 4
+        }
+        let replies = starts.indices.map { i -> Int in
+            if i < 3 { return 150_000 + 2_000 * i }
+            if i < 19 { return 200_000 + (i - 3) * 500 }
+            return 286_000 + (i - 19) * 45
+        }
+        for i in 0..<2 {
+            let base = grant + .milliseconds(850 * i)
+            let ids = pairedReads(&window, at: base + .milliseconds(350), starts: starts, replies: replies)
+            publish(ids, in: &window, at: base + .milliseconds(850))
+            XCTAssertEqual(window.files, 256)
+        }
+        XCTAssertFalse(window.admit(size: 1024, resume: false, active: 100, reserved: 100 * 1024,
+                                    at: grant + .milliseconds(2901)))
+        XCTAssertEqual(window.files, 100)
+        burst(&window, at: grant + .seconds(4))
+        XCTAssertEqual(window.files, 100)
+    }
+
+    func testAnEarlierOpenCannotHelpAnOtherwiseIdenticalGapGroupRenew() {
+        let grant = ContinuousClock.now
+        var window = candidate(gapRenewal: true)
+        burst(&window, at: grant - .milliseconds(850))
+        let earlier = pairedReads(&window, at: grant - .milliseconds(350), starts: (0..<192).map { $0 * 100 })
+        publish(Array(earlier.dropLast()), in: &window, at: grant - .milliseconds(5))
+        let ids = split128.map { _ in UUID() }
+        for i in ids.indices {
+            let opened = grant + .microseconds(split128[i] - 1)
+            if i == 1 {
+                publish(Array(earlier.suffix(1)), in: &window, at: grant)
+                XCTAssertEqual(window.files, 256)
+            }
+            let active = max(1, i)
+            XCTAssertTrue(window.admit(size: 1024, resume: false, active: active, reserved: UInt64(active) * 1024,
+                                       at: opened))
+            window.observe(.init(totalBytes: 1024), id: ids[i], size: 1024, at: opened)
+        }
+        for i in ids.indices {
+            window.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: ids[i], size: 1024,
+                           at: grant + .microseconds(149_999 + split128[i]))
+        }
+        XCTAssertEqual(window.files, 100, "The first OPEN belongs to the preceding award")
+    }
+
+    func testPausesCannotSubsidiseAnIndependentlySlowPrefixTailOrSingleton() {
+        let grant = ContinuousClock.now
+        let uniform = (0..<192).map { $0 * 750 }
+        let prefix = (0..<192).map { $0 < 100 ? $0 * 750 : 135_000 + ($0 - 100) * 100 }
+        let tail = (0..<192).map { $0 < 92 ? $0 * 100 : 70_000 + ($0 - 92) * 750 }
+        let singleton = (0..<127).map { $0 * 100 } + [145_000]
+        // An interior 13.7 ms pause cannot unlock a rebate for a lone
+        // response after another 118.8 ms with no issues.
+        let sparseTail = (0..<127).map { i -> Int in i < 64 ? i * 100 : 20_000 + (i - 64) * 100 } + [145_000]
+        let sparseHead = sparseTail.reversed().map { 145_000 - $0 }
+        let fragments = (0..<128).map { ($0 / 32) * 35_000 + ($0 % 32) * 100 }
+        for starts in [uniform, prefix, tail, singleton, sparseTail, sparseHead, fragments] {
+            for reverse in [false, true] {
+                var window = earned256(at: grant)
+                let ids = pairedReads(&window, at: grant + .milliseconds(400), starts: starts)
+                XCTAssertEqual(window.files, 100, "The last payload must withdraw slots before any CLOSE")
+                XCTAssertFalse(window.admit(size: 1024, resume: false, active: ids.count,
+                                            reserved: UInt64(ids.count) * 1024, at: grant + .milliseconds(700)))
+                publish(reverse ? Array(ids.reversed()) : ids, in: &window, at: grant + .milliseconds(900))
+                XCTAssertEqual(window.files, 100)
+            }
+        }
+    }
+
+    func testResponsePauseAndQueueGrowthCannotBeWrittenOffAsIssuance() {
+        let grant = ContinuousClock.now
+        var responseOnly = earned256(at: grant)
+        let dense = (0..<128).map { $0 * 350 }
+        let pause = dense.indices.map { $0 < 64 ? 120_000 + $0 * 100 : 210_000 + ($0 - 64) * 100 }
+        pairedReads(&responseOnly, at: grant + .milliseconds(400), starts: dense, replies: pause)
+        XCTAssertEqual(responseOnly.files, 100)
+        for delay in [12_500, 12_501, 75_001] {
+            var window = earned256(at: grant)
+            var arrivals = split128.map { $0 + 150_000 }
+            arrivals[5] += delay
+            pairedReads(&window, at: grant + .milliseconds(400), starts: split128, replies: arrivals)
+            XCTAssertEqual(window.files, delay == 12_500 ? 256 : (delay == 12_501 ? 100 : 32))
+        }
+        // The independent review's 224→226 ms change must never make
+        // the remaining slow 255 peers a source of positive evidence.
+        for delay in [224_000, 226_000] {
+            var window = earned256(at: grant)
+            let starts = (0..<256).map { $0 * 580 }
+            var arrivals = starts.map { $0 + 150_000 }
+            arrivals[0] = delay
+            arrivals[255] += 50_000
+            let ids = pairedReads(&window, at: grant + .milliseconds(400), starts: starts, replies: arrivals)
+            XCTAssertEqual(window.files, delay == 224_000 ? 100 : 32)
+            publish(ids, in: &window, at: grant + .milliseconds(900))
+            XCTAssertFalse(window.trackingTinyReads)
+        }
+    }
+
+    func testFastReadsBehindASlowMetadataOrPublicationGateCannotRenew() {
+        let grant = ContinuousClock.now
+        var gated = earned256(at: grant)
+        for i in 0..<4 { burst(&gated, at: grant + .milliseconds(450 + 390 * i), count: 43) }
+        XCTAssertEqual(gated.files, 100)
+        var late = earned256(at: grant)
+        pairedReads(&late, at: grant + .milliseconds(560), starts: split128)
+        XCTAssertEqual(late.files, 100, "One more RTT cannot fit even if the remaining CLOSEs are prompt")
+        for extra in [0, 1] {
+            var window = earned256(at: grant)
+            let ids = pairedReads(&window, at: grant + .milliseconds(400), starts: split128)
+            XCTAssertEqual(window.files, 256)
+            publish(ids, in: &window, at: grant + .microseconds(952_500 + extra))
+            XCTAssertEqual(window.files, extra == 0 ? 256 : 100)
+        }
+    }
+
+    func testFasterPublicationsCannotSubstituteForTheRetainedGroupOrMaskASlowOne() {
+        let grant = ContinuousClock.now
+        for slow in [false, true] {
+            var window = earned256(at: grant)
+            let first = pairedReads(&window, at: grant + .milliseconds(325), starts: split128)
+            let other = (0..<128).map { $0 * (slow ? 750 : 100) }
+            let second = pairedReads(&window, at: grant + .milliseconds(610), starts: other, active: 128)
+            XCTAssertEqual(window.files, slow ? 100 : 256)
+            publish(Array(first.dropLast()), in: &window, at: grant + .milliseconds(880))
+            publish(second, in: &window, at: grant + .milliseconds(930))
+            var held = window
+            XCTAssertFalse(held.admit(size: 1024, resume: false, active: 100, reserved: 100 * 1024,
+                                      at: grant + .milliseconds(953)), "The other group must not extend the proof")
+            publish(Array(first.suffix(1)), in: &window, at: grant + .milliseconds(945))
+            XCTAssertEqual(window.files, slow ? 100 : 256)
+        }
+    }
+
+    func testProvisionalGapCannotOverruleChangedCapacityCompetitorFailureOrMixedListing() {
+        let grant = ContinuousClock.now
+        let available = OSAllocatedUnfairLock(initialState: 512)
+        var window = earned256(at: grant) { available.withLock { $0 } }
+        let ids = pairedReads(&window, at: grant + .milliseconds(400), starts: split128)
+        XCTAssertEqual(window.files, 256)
+        var mixed = window, peer = window, failed = window, refused = window
+        mixed.discovered([FolderMember(path: "later", kind: .file, size: 512)], files: 10_001)
+        XCTAssertEqual(mixed.files, 100)
+        peer.activity.enter()
+        XCTAssertFalse(peer.admit(size: 1024, resume: false, active: 128, reserved: 128 * 1024,
+                                  at: grant + .milliseconds(700)))
+        peer.activity.leave()
+        XCTAssertEqual(peer.files, 100)
+        failed.finish(ids[0], size: 1024, resume: false, completed: false, at: grant + .milliseconds(700))
+        XCTAssertEqual(failed.files, 100)
+        XCTAssertTrue(refused.deferRead(UUID(), retried: false))
+        XCTAssertFalse(refused.admit(size: 1024, resume: false, active: 0, reserved: 0, at: grant + .milliseconds(700)))
+        available.withLock { $0 = 192 }
+        XCTAssertTrue(window.admit(size: 1024, resume: false, active: 128, reserved: 128 * 1024,
+                                   at: grant + .milliseconds(700)))
+        XCTAssertEqual(window.files, 192)
+        available.withLock { $0 = 512 }
+        publish(ids, in: &window, at: grant + .milliseconds(900))
+        XCTAssertEqual(window.files, 192, "Renewal must not repromote even when capacity recovers")
     }
 
     private func start(_ server: WindowServer, direction: FolderTransfer.Direction = .download,
