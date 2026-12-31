@@ -1012,6 +1012,13 @@ public final class DownloadManager {
                 try Task.checkCancellation()
             }
         } catch {
+            // Cancellation or the idle deadline can replace a size rejection while CLOSE
+            // drains. A tight slot interrupted before publication cannot safely share a retry.
+            let interrupted = if case RemoteFileError.timedOut = error { true } else { Task.isCancelled }
+            if interrupted, lane.widened.contains(item.id), !lane.opened.contains(item.id),
+               limit < fileLimit, item.expectedBytes == UInt64(limit) {
+                outgrown.insert(item.id)
+            }
             // Describe a moved or redirected selection in terms of the chosen file. The original
             // error still reaches onFailure, which escalates connection security failures.
             let reported = (error as? SFTPRemoteFileService.ReadOpenRefusal)?.reported ?? error
