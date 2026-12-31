@@ -2587,6 +2587,118 @@ final class OverlappedDownloadTests: XCTestCase {
         }
     }
 
+    func testBufferedGrowthProbeBeforePayloadLossRetriesTheExtraSlotAlone() async throws {
+        let (service, manager, directory, first, _) = try await afterFastReads(32)
+        let issued = ListingGate(), disconnect = ListingGate(), probeReceived = LockedFlag()
+        addTeardownBlock {
+            await issued.open(); await disconnect.open()
+            await service.releaseBatchEnd(); await service.releaseAll()
+        }
+        let target = path(32), original = Data(repeating: 33, count: 8_192)
+        let grown = original + Data(repeating: 34, count: 128 * 1024 - original.count)
+        let next = Data(repeating: 35, count: 96 * 1024)
+        await service.put(target, original)
+        await service.put(path(33), next)
+        await service.onNextRead(target) { limit, batch in
+            do {
+                _ = try await BoundedPreviewReader.stream(initialSize: UInt64(original.count), limit: limit, window: 2,
+                                                           failure: batch.downloadCheckFailed, observe: { _, inFlight in
+                    // The reader has taken the probe from the group. Offset zero is still outstanding.
+                    XCTAssertEqual(inFlight, 2)
+                    probeReceived.set()
+                }, readChunk: { offset, amount in
+                    if offset == 0 {
+                        XCTAssertEqual(Int(amount), original.count)
+                        await issued.open()
+                        await disconnect.wait()
+                        throw SFTPError.connectionClosed
+                    }
+                    XCTAssertEqual(offset, UInt64(original.count))
+                    XCTAssertEqual(amount, 1)
+                    await issued.wait()
+                    return ByteBuffer(repeating: 34, count: 1)
+                }) { _ in XCTFail("The probe must wait for the missing payload") }
+                XCTFail("The missing payload must fail the read")
+            } catch {
+                XCTAssertFalse(Task.isCancelled)
+                XCTAssertTrue(batch.downloadCheckFailed.isSet)
+                let mapped = SFTPRemoteFileService.mapped(error)
+                XCTAssertEqual(mapped.localizedDescription, RemoteFileError.connectionEnded.localizedDescription)
+                throw mapped
+            }
+        }
+        let id = try add(32, size: UInt64(original.count), to: manager) { error, _ in XCTFail("Unexpected failure: \(error)") }
+        let follower = try add(33, size: UInt64(next.count), to: manager)
+        try await waitUntil { probeReceived.isSet }
+        XCTAssertEqual(manager.items[32].partialVersion?.size, 8_192)
+        XCTAssertEqual(manager.items[32].receivedBytes, 0)
+        manager.pause(first[16])
+        for row in 17..<32 { await service.release(path(row)) }
+        try await waitUntil { manager.activeIDs == [id] }
+        await service.holdBatchEnd()
+        await disconnect.open()
+        try await waitUntil { await service.activeAtBatchEnd == [0] }
+        XCTAssertEqual(state(first[16], manager), .paused)
+        XCTAssertEqual(state(id, manager), .queued)
+        XCTAssertNil(manager.items[32].partialVersion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(id.uuidString).path))
+        XCTAssertEqual(manager.group(startedBy: first[0]).map(\.id), first + [id], "A lost READ stays in the failed group")
+
+        await service.put(target, grown)
+        await service.releaseBatchEnd()
+        try await waitUntil { manager.items[32].partialVersion?.size == UInt64(grown.count) }
+        XCTAssertEqual(manager.activeIDs, [id])
+        XCTAssertEqual(state(follower, manager), .queued)
+        let attempts = await service.starts.filter { $0.path == target }
+        XCTAssertEqual(attempts.map(\.overlapped), [true, false])
+        XCTAssertEqual(attempts.first?.limit, original.count)
+        XCTAssertEqual(attempts.last?.offset, 0)
+        await service.release(target)
+        try await waitUntil { manager.activeIDs == [follower] }
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), grown)
+        await service.releaseAll()
+        try await idle(manager)
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(follower)), next)
+    }
+
+    func testFailedExtraSlotsStillEndOneFilePerLostConnection() async throws {
+        let (service, manager, _, first, _) = try await afterFastReads(32)
+        addTeardownBlock { await service.releaseAll() }
+        for row in 32..<36 { await service.put(path(row), Data(repeating: UInt8(row + 1), count: 8_192)) }
+        var failures: [Int] = []
+        let extras = try (32..<34).map { row in
+            try add(row, size: 8_192, to: manager) { error, _ in
+                XCTAssertEqual(error.localizedDescription, RemoteFileError.connectionEnded.localizedDescription)
+                failures.append(row)
+            }
+        }
+        try await waitUntil { await service.writing == 34 }
+        manager.setForeground(false)
+        for row in 16..<32 { await service.release(path(row)) }
+        try await waitUntil { manager.activeIDs == Set(extras) }
+        await service.drop()
+        try await idle(manager)
+        XCTAssertEqual(failures, [32])
+        XCTAssertEqual(manager.items[32...].map(\.state), [.failed, .queued])
+        XCTAssertEqual(manager.group(startedBy: first[0]).map(\.id), first + extras)
+
+        let followers = try (34..<36).map { try add($0, size: 8_192, to: manager) }
+        manager.setForeground(true)
+        XCTAssertEqual(manager.activeIDs, [extras[1]])
+        let running = manager.activeIDs.count
+        try await waitUntil { await service.active.count == running }
+        manager.setForeground(false)
+        await service.drop()
+        try await idle(manager)
+        XCTAssertEqual(failures, [32, 33])
+        XCTAssertEqual(manager.items[32...].map(\.state), [.failed, .failed, .queued, .queued])
+        manager.setForeground(true)
+        XCTAssertEqual(manager.activeIDs, Set(followers))
+        await service.releaseAll()
+        try await idle(manager)
+        XCTAssertEqual(manager.items[32...].map(\.state), [.failed, .failed, .completed, .completed])
+    }
+
     func testSuccessfulExtraSlotCloseStillCompletesAfterPause() async throws {
         let selection = try await widenedSelection(initialCount: 64)
         let manager = selection.manager, id = selection.ids[32]
@@ -3937,6 +4049,8 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     func reportReadProgress() { reportsReadProgress = true }
     private var metadata: (@Sendable (String, SnapshotTransferBatch) async throws -> Void)?
     func checkMetadata(_ check: @escaping @Sendable (String, SnapshotTransferBatch) async throws -> Void) { metadata = check }
+    private var nextRead: [String: @Sendable (Int, SnapshotTransferBatch) async throws -> Void] = [:]
+    func onNextRead(_ path: String, _ read: @escaping @Sendable (Int, SnapshotTransferBatch) async throws -> Void) { nextRead[path] = read }
     enum Gate: Equatable, Sendable { case start, payload, close }
     private var gated = false
     private var gates: [String: (Gate, CheckedContinuation<Void, Never>)] = [:]
@@ -4056,6 +4170,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         if reportsReadProgress { await progress(.init(receivedBytes: UInt64(offset), totalBytes: UInt64(data.count))) }
         whenStarted?(path); writing += 1
         if gated { await wait(.payload, on: path) }
+        if let batch, let read = nextRead.removeValue(forKey: path) { try await read(limit, batch) }
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
         try handle.seekToEnd()
