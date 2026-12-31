@@ -1666,6 +1666,16 @@ actor OverlappingUploadFixture: OverlappedRemoteFileUploading, FakeFileService, 
     private var unblocked = false
     private var holdsRemovals = false
     func holdRemovals(_ value: Bool) { holdsRemovals = value }
+    private(set) var published = [String]()
+    private var heldPublication: String?
+    private var publicationReply: CheckedContinuation<Void, Never>?
+    func holdReplyAfterPublishing(_ name: String) { heldPublication = name }
+    func returnPublication() {
+        heldPublication = nil
+        let reply = publicationReply
+        publicationReply = nil
+        reply?.resume()
+    }
     private var failures: [String: Error]
     private let sizes: [String: UInt64]
     private var previous = [String: DownloadProgressHandler]()
@@ -1707,6 +1717,9 @@ actor OverlappingUploadFixture: OverlappedRemoteFileUploading, FakeFileService, 
         try Task.checkCancellation()
         if let error = failures.removeValue(forKey: request.name) { throw error }
         await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
+        published.append(request.name)
+        // Publication has committed. Cancelling this task cannot undo the result.
+        if heldPublication == request.name { await withCheckedContinuation { publicationReply = $0 } }
         return .init(name: request.name, path: RemotePath.appending(request.name, to: request.directory),
                      kind: .file, size: version.size, modifiedAt: version.modifiedAt)
     }
@@ -1983,6 +1996,78 @@ extension TransferManagerTests {
         XCTAssertEqual(last?.request.resumeVersion, saved.items[1].partialVersion)
         XCTAssertEqual(last?.request.conflict, .keepBoth)
         XCTAssertEqual(last?.writer.overlappingTransfers, false)
+    }
+
+    func testLatePublicationKeepsTheGroupUntilItsReplyAcrossPauseCancelAndScopedInterrupt() async throws {
+        enum Stop: CaseIterable { case pause, cancel, interrupt }
+        for stop in Stop.allCases {
+            let directory = temporaryURL(), manager = try TransferManager(directory: directory)
+            let service = OverlappingUploadFixture(failures: ["fails": RemoteFileError.timedOut])
+            await service.holdReplyAfterPublishing("late")
+            addTeardownBlock { await service.returnPublication(); await service.releaseAll() }
+            manager.setForeground(false)
+            var ids = [UUID](), completed = [String]()
+            for name in ["late", "fails", "peer", "next"] {
+                let id = try await manager.enqueueUpload(consuming: file(name), named: name, to: profile,
+                    directory: "/srv", conflict: name == "next" ? .keepBoth : .fail, service: service,
+                    onCompletion: { completed.append($0.filename) })
+                ids.append(id)
+            }
+            manager.setForeground(true)
+            try await waitUntil { await service.waiting.count == 3 }
+            await service.release([ids[0]])
+            try await waitUntil { await service.published == ["late"] }
+            let late = manager.items[0]
+            XCTAssertEqual(late.sentBytes, 8)
+            XCTAssertNotNil(late.partialVersion)
+            let stopping: Task<Void, Never>?
+            switch stop {
+            case .pause:
+                manager.pause(late.id)
+                stopping = nil
+            case .cancel:
+                manager.cancel(late.id)
+                stopping = nil
+            case .interrupt:
+                stopping = Task { await manager.interrupt(reason: "Edited") { $0.id == late.id } }
+                try await waitUntil { manager.items[0].state == .interrupted }
+            }
+            await service.release([ids[1], ids[2]])
+            try await waitUntil { manager.items[1].state == .failed && manager.items[2].state == .completed }
+            XCTAssertEqual(manager.activeIDs, Set(ids.prefix(3)))
+            XCTAssertEqual(manager.items[3].state, .queued)
+            XCTAssertEqual(completed, ["peer"])
+            XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), 1)
+            let ended = await service.ended, removedBeforeReply = await service.removed
+            XCTAssertTrue(ended.isEmpty)
+            XCTAssertTrue(removedBeforeReply.isEmpty)
+
+            await service.returnPublication()
+            await stopping?.value
+            try await waitUntil { manager.activeIDs == [ids[3]] && manager.items[3].sentBytes == 1 }
+            let expected: ManagedTransferState = switch stop {
+            case .pause: .completed
+            case .cancel: .cancelled
+            case .interrupt: .interrupted
+            }
+            XCTAssertEqual(manager.items.map(\.state), [expected, .failed, .completed, .transferring])
+            XCTAssertEqual(completed, stop == .pause ? ["peer", "late"] : ["peer"])
+            XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), completed.count)
+            XCTAssertNil(manager.items[2].partialVersion)
+            XCTAssertEqual(manager.items[0].partialVersion, stop == .interrupt ? late.partialVersion : nil)
+            XCTAssertEqual(manager.items[0].sentBytes, stop == .cancel ? 0 : 8)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: Self.stagedFile(late, in: directory).path), stop != .pause)
+            let removed = await service.removed
+            XCTAssertEqual(removed, stop == .cancel ? [UploadRequest.partialName(for: late.id)] : [])
+            await service.releaseAll()
+            try await waitUntil { manager.activeID == nil }
+            let mutations = await service.published, calls = await service.calls
+            XCTAssertEqual(mutations, ["late", "peer", "next"])
+            XCTAssertEqual(calls.count, 4)
+            XCTAssertEqual(completed, stop == .pause ? ["peer", "late", "next"] : ["peer", "next"])
+            XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), completed.count)
+            XCTAssertEqual(try TransferManager(directory: directory).items, manager.items)
+        }
     }
 
     func testColdRetryOfOneMixedGroupMemberChecksBothRoutesAndLeavesEveryPeerAlone() async throws {
