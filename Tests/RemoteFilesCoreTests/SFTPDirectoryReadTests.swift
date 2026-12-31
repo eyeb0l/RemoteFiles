@@ -1039,8 +1039,8 @@ private final class FakeSFTPServer: @unchecked Sendable {
     var port: Int { listener.localAddress?.port ?? 0 }
 
     /// The fake's socket closing at the end of a test is expected, not worth an error line.
-    static var quietLogger: Logger {
-        var logger = Logger(label: "RemoteFilesTests.FakeSFTP")
+    static var quietLogger: Logging.Logger {
+        var logger = Logging.Logger(label: "RemoteFilesTests.FakeSFTP")
         logger.logLevel = .critical
         return logger
     }
