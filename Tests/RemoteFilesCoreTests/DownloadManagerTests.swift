@@ -1402,7 +1402,12 @@ final class OverlappedDownloadTests: XCTestCase {
                                at: origin + .microseconds(time))
             }
             start(0..<16, at: 0)
-            for row in 0..<16 { receive(row, at: 150_000 + 400 * row) }
+            // Even when the earliest callback runs last, judge all sixteen together.
+            // The first eight gaps take 7.2 ms, but the full fifteen take only 8.6 ms.
+            for row in (0..<16).reversed() {
+                let offset = min(row, 8) * 900 + max(0, row - 8) * 200
+                receive(row, at: 150_000 + offset)
+            }
             let early = 16..<(16 + earlyCount)
             start(early, at: 160_000)
             start(21..<25, at: 300_000)
