@@ -58,8 +58,10 @@ final class SearchQueryOptionsTests: XCTestCase {
         // These have always matched. A later system may accept others.
         XCTAssertTrue(accepted.isSuperset(of: "ßſ\u{37E}ẞ\u{1FEF}\u{212A}ﬀﬁﬂﬃﬄﬅﬆ".unicodeScalars))
         // Asking about more than it accepts would only cost time, so a few are enough.
-        for scalar in "éčžșя保한’—\u{301}\u{AD}\u{200D}\u{0}\u{7F}👩".unicodeScalars where !accepted.contains(scalar) {
-            XCTAssertFalse(ASCIIEquivalents.caseInsensitive.contains(scalar.value), "U+\(String(scalar.value, radix: 16))")
+        var questions = 100
+        for scalar in "éčžșя保한’—\u{301}\u{AD}\u{200D}\u{0}\u{7F}👩".unicodeScalars
+        where !accepted.contains(scalar) && SearchQueryOptions().range(in: "a\(scalar)b", query: "ab") == nil {
+            XCTAssertEqual(ASCIIEquivalents.caseInsensitive.contains(scalar.value, questions: &questions), false, "U+\(String(scalar.value, radix: 16))")
         }
     }
 
@@ -70,10 +72,22 @@ final class SearchQueryOptionsTests: XCTestCase {
             for (text, query) in [("un café noir", "cafe"), ("cafe\u{301}s", "cafes"), ("ｚｅｂｒａ", "zebra"), ("a zébra", "zebra")] {
                 XCTAssertNotNil(text.range(of: query, options: later.options), text)
                 XCTAssertFalse(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty, equivalents: later)).excludes(text), text)
-                XCTAssertTrue(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty)).excludes(text), text)
+                let matches = text.range(of: query, options: base) != nil
+                XCTAssertEqual(try XCTUnwrap(ASCIIRejection(query, sensitive: base.isEmpty)).excludes(text), !matches, text)
             }
             XCTAssertTrue(try XCTUnwrap(ASCIIRejection("zebra", sensitive: base.isEmpty, equivalents: later)).excludes("un café noir"))
         }
+    }
+
+    func testRejectionLeavesTextWithManyNewCharactersToTheFullSearch() throws {
+        let filter = try XCTUnwrap(ASCIIRejection("zebra", sensitive: false, equivalents: ASCIIEquivalents(.caseInsensitive)))
+        let text = String(String.UnicodeScalarView((0x4E00..<0x5000).compactMap { Unicode.Scalar($0 as UInt32) }))
+        let limit = 32 + text.utf8.count / 512
+        // Each search learns a few more, so the last of them passes over the text.
+        let searches = (text.unicodeScalars.count + limit - 1) / limit
+        for _ in 1..<searches { XCTAssertFalse(filter.excludes(text)) }
+        XCTAssertTrue(filter.excludes(text))
+        XCTAssertFalse(filter.excludes(text + "zebra"))
     }
 
     func testRejectionPassesOverAccentedTextHoweverMuchThereIs() throws {

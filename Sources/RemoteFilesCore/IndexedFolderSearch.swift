@@ -129,6 +129,9 @@ struct ASCIIRejection {
         return text.withUTF8 { buffer in
             let mask: UInt8 = sensitive ? 0 : 32
             var start = 0, uncertain = false, checked = 0
+            // Asking about a character takes as long as searching some 200 bytes. Leave text with many
+            // new ones to the full search, and learn the rest from later documents.
+            var questions = 32 + buffer.count / 512
             for i in 0...buffer.count {
                 let b = i == buffer.count ? 32 : buffer[i]
                 if b == 32 || b == 10 || b == 13 || b == 9 {
@@ -143,7 +146,10 @@ struct ASCIIRejection {
                     start = i + 1
                 } else if !(33...126).contains(b) {
                     // The other bytes of a character follow its first.
-                    if !uncertain, b & 0xC0 != 0x80 { uncertain = equivalents.contains(Self.scalar(in: buffer, at: i)) }
+                    if !uncertain, b & 0xC0 != 0x80 {
+                        guard let answer = equivalents.contains(Self.scalar(in: buffer, at: i), questions: &questions) else { return false }
+                        uncertain = answer
+                    }
                 } else if b | mask == bytes[0], buffer.count - i >= bytes.count {
                     var j = 1
                     while j < bytes.count, buffer[i + j] | mask == bytes[j] { j += 1 }
@@ -166,7 +172,8 @@ struct ASCIIRejection {
 
 /// The characters that the system's search accepts for ASCII text, such as "ß" for "ss", or passes over inside a word.
 /// They belong to the system and can change with it, so ask its search about each character the first time one is seen,
-/// and keep the answer until the app quits.
+/// and keep the answer until the app quits. This can't find a character that only matches next to certain others,
+/// or one that matches several ASCII characters its Unicode mappings don't spell.
 final class ASCIIEquivalents: Sendable {
     static let caseSensitive = ASCIIEquivalents([]), caseInsensitive = ASCIIEquivalents(.caseInsensitive)
 
@@ -187,11 +194,13 @@ final class ASCIIEquivalents: Sendable {
     }
     deinit { answers.deinitialize(count: Self.words); answers.deallocate() }
 
-    func contains(_ value: UInt32) -> Bool {
+    /// Nil if the character is new and there are no questions left.
+    func contains(_ value: UInt32, questions: inout Int) -> Bool? {
         let word = Int(value / 32), shift = UInt64(value % 32) * 2
         let known = answers[word].load(ordering: .relaxed) >> shift & 3
         if known != 0 { return known == 3 }
-        guard let scalar = Unicode.Scalar(value) else { return true }
+        guard questions > 0, let scalar = Unicode.Scalar(value) else { return nil }
+        questions -= 1
         let answer = ask(about: scalar)
         answers[word].bitwiseOr((answer ? 3 : 1) << shift, ordering: .relaxed)
         return answer
