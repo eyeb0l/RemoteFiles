@@ -182,7 +182,7 @@ struct SmallDownloadPacing {
             // requests, the EOF probe and CLOSE. Keep that evidence exclusive to empty files.
             let elapsed = start.duration(to: now)
             let sample = Sample(bytes: listed, arrival: now, latency: listed == 0 ? elapsed / 2 : elapsed)
-            if window != .small, let credit, now <= credit.until, !sample.agrees(with: credit.latency, in: window) {
+            if let credit, now <= credit.until, !sample.agrees(with: credit.latency, in: window) {
                 reset(inconsistent: id)
                 return
             }
@@ -215,17 +215,17 @@ struct SmallDownloadPacing {
             // This only buys more handles in the same class. A slow spread, even on a
             // very long round trip, keeps the ordinary sixteen. Never enlarge the byte budget.
             guard span <= .milliseconds(8) else { return }
-            // A peer can report a conflicting READ before these files finish closing.
-            // Treat it just as we would if its READ arrived immediately after this grant.
-            let conflicts = reads.compactMap { id, read -> UUID? in
-                guard case .arrived(let sample) = read, !sample.agrees(with: shortest, in: sampling) else { return nil }
-                return id
-            }
-            if !conflicts.isEmpty {
-                reset()
-                for id in conflicts { reads[id] = .inconsistent }
-                return
-            }
+        }
+        // A peer can report a conflicting READ before these files finish closing.
+        // Treat it just as we would if its READ arrived immediately after this grant.
+        let conflicts = reads.compactMap { id, read -> UUID? in
+            guard case .arrived(let sample) = read, !sample.agrees(with: shortest, in: sampling) else { return nil }
+            return id
+        }
+        if !conflicts.isEmpty {
+            reset()
+            for id in conflicts { reads[id] = .inconsistent }
+            return
         }
         // Allow for the acknowledged close and local finalisation. A stall or idle lane must prove itself again.
         credit = (last + min(.seconds(1), shortest * 2 + .milliseconds(50)), shortest)

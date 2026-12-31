@@ -1265,6 +1265,7 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertEqual(burst(bytes: 1_024, spacingUS: 20).refill(at: now), .tiny)
         XCTAssertNil(burst(latency: 2, spacingUS: 10).refill(at: start + .milliseconds(5)))
         XCTAssertNil(burst(spacingUS: 0).refill(at: now), "No measurable spread")
+        XCTAssertEqual(burst(spacingUS: 800).refill(at: now), .small, "A 12 ms spread still carries 384 KiB in 40 ms")
         XCTAssertNil(burst(spacingUS: 900).refill(at: now), "Insufficient rate even with little RTT variation")
         for spacing in [3_277, 16_384] { // 20 and 4 Mbit/s with 8 KiB files.
             XCTAssertNil(burst(spacingUS: spacing).refill(at: start + .milliseconds(450)))
@@ -1406,6 +1407,49 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertNil(pacing.refill(at: refill), "Finishing the conflicting reads cannot revive that burst")
         for id in burst(at: next + .milliseconds(100)) { pacing.completed(id, bytes: bytes) }
         XCTAssertEqual(pacing.refill(at: next + .milliseconds(182)), .tiny, "A fresh consistent burst qualifies")
+    }
+
+    func testEightKiBReadsAwaitingCloseCanPreventRenewingTheWideWindow() {
+        let start = ContinuousClock.now, bytes: UInt64 = 8_192
+        let payload = DownloadProgress(receivedBytes: bytes, totalBytes: bytes)
+        var pacing = SmallDownloadPacing()
+        func burst(at time: ContinuousClock.Instant, alongside peers: [UUID] = []) -> [UUID] {
+            let closing = (0..<16).map { _ in UUID() }
+            for id in closing + peers {
+                pacing.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: time)
+            }
+            for (index, id) in closing.enumerated() {
+                pacing.observe(payload, id: id, listed: bytes, at: time + .microseconds(150_000 + 400 * index))
+            }
+            return closing
+        }
+        for id in burst(at: start) { pacing.completed(id, bytes: bytes) }
+        XCTAssertEqual(pacing.refill(at: start + .milliseconds(306)), .small)
+        let next = start + .seconds(1)
+        XCTAssertNil(pacing.refill(at: next))
+        let peers = (0..<32).map { _ in UUID() }
+        let closing = burst(at: next, alongside: peers)
+        var consistent = pacing, oneSlow = pacing
+        consistent.observe(payload, id: peers[0], listed: bytes, at: next + .milliseconds(160))
+        oneSlow.observe(payload, id: peers[0], listed: bytes, at: next + .milliseconds(220))
+        // The first sixteen arrive in 6 ms. The next 32 slow to 16.384 Mbit/s before the first CLOSEs.
+        for (index, id) in peers.enumerated() {
+            pacing.observe(payload, id: id, listed: bytes, at: next + .milliseconds(160 + 4 * index))
+        }
+        for id in closing {
+            consistent.completed(id, bytes: bytes)
+            oneSlow.completed(id, bytes: bytes)
+            pacing.completed(id, bytes: bytes)
+        }
+        let refill = next + .milliseconds(306)
+        XCTAssertEqual(consistent.refill(at: refill), .small)
+        XCTAssertNil(oneSlow.refill(at: refill), "One conflicting READ is enough, even before its CLOSE")
+        XCTAssertNil(pacing.refill(at: refill), "Do not refill from 32 back to 48 on the earlier fast burst")
+        for id in peers { pacing.completed(id, bytes: bytes) }
+        XCTAssertNil(pacing.refill(at: next + .milliseconds(440)))
+        let fresh = next + .milliseconds(500)
+        for id in burst(at: fresh) { pacing.completed(id, bytes: bytes) }
+        XCTAssertEqual(pacing.refill(at: fresh + .milliseconds(306)), .small)
     }
 
     func testOlderReadsAndLateClosesCannotRestoreCreditAfterASizeMismatch() {
@@ -1961,6 +2005,25 @@ final class OverlappedDownloadTests: XCTestCase {
         try manager.retry(ids[32], profile: profile)
         try await idle(manager)
         try checkBytes(ids, manager, bytes: 8_192)
+    }
+
+    func testEightKiBReadAfterWideningStopsNewAdmissionsOnlyWhenItsLatencyDisagrees() async throws {
+        for latency in [160, 220] {
+            let (service, manager, _, ids, clock) = try await afterFastReads(65)
+            try await waitUntil { await service.writing == 64 }
+            XCTAssertEqual(manager.activeIDs, Set(ids[16..<64]))
+            // File 63 began at the instant the first sixteen qualified. Both replies arrive
+            // before that grant expires, but only 160 ms agrees with the original 150 ms.
+            clock.withLock { $0 += .milliseconds(latency) }
+            await service.release(path(63))
+            try await waitUntil { !manager.isActive(ids[63]) }
+            let peers = Set(ids[16..<63])
+            XCTAssertEqual(manager.activeIDs, latency == 160 ? peers.union([ids[64]]) : peers)
+            XCTAssertEqual(state(ids[64], manager), latency == 160 ? .downloading : .queued)
+            await service.releaseAll()
+            try await idle(manager)
+            try checkBytes(ids, manager, bytes: 8_192)
+        }
     }
 
     func testWiderRefillStillBoundsListedBytesAndRetriesGrowthAlone() async throws {
