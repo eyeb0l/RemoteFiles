@@ -28,9 +28,7 @@ struct DownloadsView: View {
                             .equatable()
                     }
                 } footer: {
-                    Text(model.backgroundDownloads.status)
-                    .font(.footnote).foregroundStyle(.secondary)
-                    .padding(.top, 8)
+                    ActivityStatusFooter(coordinator: model.backgroundDownloads)
                 }
             } else if let error = model.downloadError { Text(error).foregroundStyle(.red) }
         }

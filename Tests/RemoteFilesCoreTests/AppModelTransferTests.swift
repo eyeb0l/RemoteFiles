@@ -248,6 +248,33 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertFalse(TransferStatusButton.isShown(model, whenListed: true))
     }
 
+    func testActivityFooterObservesBackgroundStatusOnlyInItsOwnBody() {
+        let queue = WatchedQueue(), system = ShortTime()
+        let coordinator = system.coordinator()
+        let parentChanged = OSAllocatedUnfairLock(initialState: false)
+        let footer = withObservationTracking {
+            ActivityStatusFooter(coordinator: coordinator)
+        } onChange: { parentChanged.withLock { $0 = true } }
+        func observeFooter() -> OSAllocatedUnfairLock<Bool> {
+            let changed = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking { _ = footer.body } onChange: { changed.withLock { $0 = true } }
+            return changed
+        }
+
+        let started = observeFooter()
+        queue.start(completed: 0, remaining: 10)
+        coordinator.update(queue)
+        XCTAssertTrue(started.withLock { $0 })
+        let finished = observeFooter()
+        queue.progress(completed: 3)
+        coordinator.update(queue)
+        XCTAssertFalse(finished.withLock { $0 })
+        queue.end(succeeded: true)
+        coordinator.update(queue)
+        XCTAssertTrue(finished.withLock { $0 })
+        XCTAssertFalse(parentChanged.withLock { $0 })
+    }
+
     func testDownloadRowEqualityTracksProgressKeptBytesHostAndControls() async throws {
         let model = try await makeModel(HostService()), manager = try XCTUnwrap(model.downloads)
         let exporter = DownloadExporter(), originalID = UUID()
