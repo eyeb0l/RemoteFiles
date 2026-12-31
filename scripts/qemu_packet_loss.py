@@ -164,6 +164,11 @@ class Direction:
         loop = asyncio.get_running_loop()
         pending = asyncio.Queue(maxsize=8192)
 
+        async def send_measured(packet):
+            writer.write(packet)
+            await writer.drain()
+            self.stats["queued_frames"] -= 1
+
         async def receive():
             while True:
                 try:
@@ -182,7 +187,12 @@ class Direction:
                     if self.drop(frame):
                         continue
                     self.stats["queued_frames"] += 1
-                    await pending.put((loop.time() + self.args.rtt_ms / 2000, header + frame))
+                    if self.args.rtt_ms:
+                        await pending.put((loop.time() + self.args.rtt_ms / 2000, header + frame))
+                    else:
+                        # At zero RTT a later bypassed frame must not overtake
+                        # an eligible frame waiting for the forwarding task.
+                        await send_measured(header + frame)
                 else:
                     writer.write(header + frame)
                     await writer.drain()
@@ -197,9 +207,7 @@ class Direction:
                 wait = due - loop.time()
                 if wait > 0:
                     await asyncio.sleep(wait)
-                writer.write(packet)
-                await writer.drain()
-                self.stats["queued_frames"] -= 1
+                await send_measured(packet)
 
         await together(receive(), forward())
 
