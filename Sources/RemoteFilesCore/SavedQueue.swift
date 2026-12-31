@@ -72,31 +72,43 @@ struct SavedQueueFiles<Item: Codable & Sendable>: Sendable {
     /// Returns what went wrong, or nil once the list is saved.
     func write(_ queue: SavedQueue<Item>, encode: (SavedQueue<Item>) throws -> Data = { try JSONEncoder().encode($0) },
                using writeList: (Data, URL) throws -> Void) -> String? {
+        writeSnapshot(queue, encode: encode, using: writeList).error
+    }
+
+    /// A protected fallback still needs a later primary save, but already survives a relaunch.
+    func writeSnapshot(_ queue: SavedQueue<Item>, encode: (SavedQueue<Item>) throws -> Data,
+                       using writeList: (Data, URL) throws -> Void) -> (error: String?, stored: Bool) {
         #if REMOTEFILES_SFTP_BENCHMARK
         var sample = QueuePersistenceMetrics.begin(Item.self, rows: queue.items.count)
         defer { sample?.finish() }
         #endif
         let bytes: Data
-        do { bytes = try encode(queue) } catch { return error.localizedDescription }
+        do { bytes = try encode(queue) } catch { return (error.localizedDescription, false) }
         #if REMOTEFILES_SFTP_BENCHMARK
         sample?.encoded(bytes.count)
         #endif
         do {
             try writeList(bytes, list)
             try? FileManager.default.removeItem(at: unsaved)
-            return nil
+            return (nil, true)
         } catch {
             // The list can't be rewritten while the device is locked, and a transfer can finish then. This file may be
             // created while locked and is as closed once written. The next launch opens it if its count is the higher;
             // the next save removes it, and if that removal fails its count is by then the lower.
             // If this write fails too, as on a full disk, the change is in memory only until a save succeeds.
-            #if REMOTEFILES_SFTP_BENCHMARK
-            let saved: Void? = try? bytes.write(to: unsaved, options: [.atomic, .protectedUnlessOpen])
-            sample?.fallback = saved != nil
-            #else
-            try? bytes.write(to: unsaved, options: [.atomic, .protectedUnlessOpen])
-            #endif
-            return error.localizedDescription
+            let primaryError = error.localizedDescription
+            do {
+                try bytes.write(to: unsaved, options: [.atomic, .protectedUnlessOpen])
+                #if REMOTEFILES_SFTP_BENCHMARK
+                sample?.fallback = true
+                #endif
+                return (primaryError, true)
+            } catch {
+                #if REMOTEFILES_SFTP_BENCHMARK
+                sample?.fallback = false
+                #endif
+                return (primaryError, false)
+            }
         }
     }
 }
