@@ -14,6 +14,158 @@ final class DownloadManagerTests: XCTestCase {
     private func entry(_ name: String = "archive.zip", size: UInt64? = nil) -> RemoteEntry {
         .init(name: name, path: "/safe/" + name, kind: .file, size: size)
     }
+    func testSelectionSavesOneOrderedListWithIndividualRejectionsAndExactRoots() async throws {
+        let directory = temporaryURL()
+        let manager = try DownloadManager(service: SharedChannelFixture(), directory: directory, fileLimit: 10)
+        manager.setForeground(false)
+        let list = directory.appendingPathComponent(DownloadManager.listName)
+        func saved() throws -> SavedQueue<ManagedDownload> {
+            try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: Data(contentsOf: list))
+        }
+        let revision = try saved().revision
+        var changes = 0
+        manager.didChange = { changes += 1 }
+        let composed = "caf\u{e9}", decomposed = "cafe\u{301}"
+        let indexed = RemoteEntry(name: decomposed, path: "/\(decomposed)/docs/\(decomposed)", kind: .file,
+                                  size: 10, canonicalRoot: "/\(decomposed)")
+        let results = manager.enqueueSelection(profile: profile, entries: [
+            entry(composed), entry("bad/name"), entry("huge", size: 11), indexed,
+            .init(name: "link", path: "/safe/link", kind: .symlink)
+        ])
+        XCTAssertEqual(results.count, 5)
+        let ids = try [results[0].get(), results[3].get()]
+        XCTAssertThrowsError(try results[1].get()) { error in
+            guard case OriginalFileExportError.invalidFilename = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertThrowsError(try results[2].get()) { error in
+            guard case OriginalFileExportError.tooLarge(10) = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertThrowsError(try results[4].get()) { error in
+            guard case OriginalFileExportError.notRegularFile = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertTrue(manager.enqueueSelection(profile: profile, entries: []).isEmpty)
+        XCTAssertThrowsError(try manager.enqueueSelection(profile: profile, entries: [entry("..")])[0].get())
+        let snapshot = try saved()
+        XCTAssertEqual(snapshot.revision, revision + 1)
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(snapshot.items.map(\.id), ids)
+        XCTAssertEqual(snapshot.items.map(\.state), [.queued, .queued])
+        let restored = try DownloadManager(directory: directory)
+        XCTAssertEqual(restored.items.map(\.id), ids)
+        XCTAssertEqual(restored.items.map(\.state), [.interrupted, .interrupted])
+        XCTAssertEqual(restored.items.map { RemotePathKey($0.filename) }, [RemotePathKey(composed), RemotePathKey(decomposed)])
+        XCTAssertEqual(restored.items.map { $0.canonicalRoot.map(RemotePathKey.init) },
+                       [RemotePathKey("/safe"), RemotePathKey("/\(decomposed)")])
+        XCTAssertEqual(restored.items.last.map { RemotePathKey($0.path) }, RemotePathKey(indexed.path))
+    }
+
+    func testSelectionUsesExactlyTheRemainingSlotsCountingHistory() async throws {
+        let manager = try DownloadManager(service: SharedChannelFixture(), directory: temporaryURL())
+        manager.setForeground(false)
+        let count = DownloadManager.maximumItems - 1
+        let first = manager.enqueueSelection(profile: profile, entries: (0..<count).map { entry("\($0).bin") })
+        manager.cancel(try first[0].get())
+        var changes = 0
+        manager.didChange = { changes += 1 }
+        let results = manager.enqueueSelection(profile: profile, entries: [entry(".."), entry("last"), entry("extra")])
+        XCTAssertThrowsError(try results[0].get())
+        XCTAssertEqual(try results[1].get(), manager.items.last?.id)
+        XCTAssertThrowsError(try results[2].get()) { error in
+            guard case DownloadManagerError.queueFull = error else { return XCTFail("\(error)") }
+        }
+        XCTAssertEqual(manager.items.count, DownloadManager.maximumItems)
+        XCTAssertEqual(manager.items.first?.state, .cancelled)
+        XCTAssertEqual(manager.items.last?.filename, "last")
+        XCTAssertEqual(changes, 1)
+    }
+
+    func testSelectionChargesEveryReservationAndRechecksDeviceSpaceOnRefill() async throws {
+        let share = OfflineFolderDownload.overlapLimit(size: 1_000, fileLimit: .max)
+        for device in [false, true] {
+            let service = SharedChannelFixture(), directory = temporaryURL()
+            let files = (0..<3).map { entry("\($0).bin", size: 1_000) }
+            for file in files { await service.put(file.path, Data(repeating: 9, count: 1_000)) }
+            let manager = try DownloadManager(service: service, directory: directory,
+                                              totalLimit: device ? DownloadManager.maximumStoredBytes : 2 * share)
+            var room = device ? 2 * share : 4 * share, reads = 0, changes = 0
+            manager.availableDeviceBytes = { _ in reads += 1; return Int64(DownloadManager.reservedDeviceBytes + room) }
+            manager.didChange = { changes += 1 }
+            let ids = try manager.enqueueSelection(profile: profile, entries: files).map { try $0.get() }
+            XCTAssertEqual(manager.activeIDs, Set(ids.prefix(2)))
+            XCTAssertEqual(reads, 1)
+            XCTAssertEqual(changes, 1)
+            let bytes = try Data(contentsOf: directory.appendingPathComponent(DownloadManager.listName))
+            let saved = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: bytes)
+            XCTAssertEqual(saved.items.map(\.state), [.downloading, .downloading, .queued])
+            XCTAssertEqual(saved.items.map(\.id), ids)
+            if device { room = 999 }
+            try await waitUntil { manager.activeID == nil }
+            XCTAssertGreaterThan(reads, 1)
+            XCTAssertEqual(manager.items.map(\.state), [.completed, .completed, device ? .failed : .completed])
+            if device { XCTAssertEqual(manager.items.last?.message, DownloadManagerError.deviceStorageFull.localizedDescription) }
+        }
+    }
+
+    func testSelectionSavesRefusalsAndStartTogetherAndKeepsPendingBytesAcrossInterruption() async throws {
+        let service = SharedChannelFixture(), directory = temporaryURL()
+        await service.put("/safe/fits", Data([1, 2]))
+        let manager = try DownloadManager(service: service, directory: directory, totalLimit: 4)
+        manager.protectedDataAvailable = { false }
+        var changes = 0, reads = 0
+        manager.didChange = { changes += 1 }
+        manager.availableDeviceBytes = { _ in reads += 1; return Int64(DownloadManager.reservedDeviceBytes + 2) }
+        let files = [entry("quota", size: 5), entry("device", size: 3), entry("fits", size: 2)]
+        let ids = try manager.enqueueSelection(profile: profile, entries: files).map { try $0.get() }
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(manager.items.map(\.state), [.failed, .failed, .downloading])
+        XCTAssertEqual(manager.items[0].message, DownloadManagerError.storageFull.localizedDescription)
+        XCTAssertEqual(manager.items[1].message, DownloadManagerError.deviceStorageFull.localizedDescription)
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.last?.state, .pendingFinalization)
+        manager.writeList = { _, _ in throw CocoaError(.fileWriteNoPermission) }
+        let next = try manager.enqueueSelection(profile: profile, entries: [entry("over", size: 3), entry("later", size: 1)])
+            .map { try $0.get() }
+        XCTAssertEqual(manager.items[3].message, DownloadManagerError.storageFull.localizedDescription)
+        let draining = manager.interruptNow(reason: "Stopped before suspension")
+        let bytes = try Data(contentsOf: directory.appendingPathComponent(DownloadManager.unsavedListName))
+        let saved = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: bytes)
+        XCTAssertEqual(saved.items.map(\.id), ids + next)
+        XCTAssertEqual(saved.items.map(\.state), [.failed, .failed, .pendingFinalization, .failed, .interrupted])
+        await draining.value
+        let restored = try DownloadManager(directory: directory, totalLimit: 4)
+        XCTAssertEqual(restored.items.map(\.state), saved.items.map(\.state))
+        XCTAssertEqual(restored.items.last?.message, "Stopped before suspension")
+        restored.setForeground(true)
+        XCTAssertEqual(try Data(contentsOf: restored.completedURL(ids[2])), Data([1, 2]))
+        XCTAssertNil(restored.activeID)
+    }
+
+    func testSelectionRechecksCapacityAfterEvictingAPartial() async throws {
+        let service = ResumableDownloadFixture(content: Data(repeating: 4, count: 10))
+        await service.failNext(after: 6)
+        let directory = temporaryURL()
+        let manager = try DownloadManager(service: service, directory: directory, fileLimit: 10, totalLimit: 12)
+        manager.availableDeviceBytes = { _ in Int64(DownloadManager.reservedDeviceBytes + 10) }
+        let partial = try manager.enqueue(profile: profile, entry: entry("partial", size: 10))
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.first?.receivedBytes, 6)
+        let folder = directory.appendingPathComponent(partial.uuidString)
+        var reads = 0
+        manager.availableDeviceBytes = { _ in
+            reads += 1
+            let available = FileManager.default.fileExists(atPath: folder.path) ? 4 : 10
+            return Int64(DownloadManager.reservedDeviceBytes + available)
+        }
+        let results = manager.enqueueSelection(profile: profile, entries: [entry("refused", size: 6), entry("fits", size: 10)])
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(manager.items[1].message, DownloadManagerError.deviceStorageFull.localizedDescription)
+        XCTAssertNil(manager.items[0].partialVersion)
+        XCTAssertEqual(manager.activeID, try results[1].get())
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.last?.state, .completed)
+    }
+
     func testPausePreservesBytesAcrossRelaunchAndResumeWaitsForForeground() async throws {
         let directory = temporaryURL()
         let content = Data("abcdef".utf8), service = ResumableDownloadFixture(content: content)

@@ -626,6 +626,29 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         await transfers.interrupt(reason: "Reviewed policies recorded before sending")
     }
 
+    func testSelectedDownloadsShareOneSaveAndReportOnlyRejectedFiles() async throws {
+        let model = try await makeModel(HostService())
+        let downloads = try XCTUnwrap(model.downloads)
+        downloads.availableDeviceBytes = { _ in Int64(DownloadManager.reservedDeviceBytes + 1_024) }
+        let write = downloads.writeList
+        var saves = 0
+        downloads.writeList = { bytes, url in saves += 1; try write(bytes, url) }
+        model.enqueueDownloads(profile: first, entries: [
+            .init(name: "one", path: "/srv/one", kind: .file, size: 1),
+            .init(name: "folder", path: "/srv/folder", kind: .directory),
+            .init(name: "huge", path: "/srv/huge", kind: .file, size: .max),
+            .init(name: "two", path: "/srv/sub/two", kind: .file, size: 1, canonicalRoot: "/srv")
+        ])
+        XCTAssertEqual(saves, 1)
+        XCTAssertEqual(downloads.items.map(\.filename), ["one", "two"])
+        XCTAssertEqual(downloads.items.map(\.canonicalRoot), ["/srv", "/srv"])
+        XCTAssertEqual(model.downloadSlots, DownloadManager.maximumItems - 2)
+        XCTAssertEqual(model.errorMessage, "1 couldn’t be queued.\nhuge — "
+                       + OriginalFileExportError.tooLarge(DownloadManager.maximumFileBytes).localizedDescription)
+        await downloads.interrupt(reason: "Stopped for the test.")
+        XCTAssertEqual(downloads.items.map(\.state), [.interrupted, .interrupted])
+    }
+
     /// Files copied together are saved together, and one that is refused holds back none of the others.
     func testFilesCopiedTogetherAreSavedOnceAndARefusedOneLeavesTheRestQueued() async throws {
         let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))

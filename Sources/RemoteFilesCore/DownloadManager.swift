@@ -234,6 +234,29 @@ public final class DownloadManager {
     @discardableResult public func enqueue(profile: ConnectionProfile, entry: RemoteEntry,
                         service: (any RemoteFileService)? = nil,
                         onFailure: ((Error, ConnectionProfile) -> Void)? = nil) throws -> UUID {
+        let id = try append(profile: profile, entry: entry, service: service, onFailure: onFailure)
+        if !startNext() { publish() }
+        return id
+    }
+
+    /// Admit a selection in order. Each regular file keeps its own canonical boundary and result.
+    /// Save every accepted row and the initial running set together, before any worker can start.
+    public func enqueueSelection(profile: ConnectionProfile, entries: [RemoteEntry],
+                                 service: (any RemoteFileService)? = nil,
+                                 onFailure: ((Error, ConnectionProfile) -> Void)? = nil) -> [Result<UUID, Error>] {
+        let before = items.count
+        let results = entries.map { entry in
+            Result<UUID, Error> {
+                guard entry.kind == .file else { throw OriginalFileExportError.notRegularFile }
+                return try append(profile: profile, entry: entry.selectedForTransfer, service: service, onFailure: onFailure)
+            }
+        }
+        if items.count > before, !startNext() { publish() }
+        return results
+    }
+
+    private func append(profile: ConnectionProfile, entry: RemoteEntry, service: (any RemoteFileService)?,
+                        onFailure: ((Error, ConnectionProfile) -> Void)?) throws -> UUID {
         guard entry.kind == .file || entry.kind == .symlink else { throw OriginalFileExportError.notRegularFile }
         let filename = entry.exportFilename ?? entry.name
         guard RemotePath.isSafeLocalFilename(filename) else { throw OriginalFileExportError.invalidFilename }
@@ -246,7 +269,6 @@ public final class DownloadManager {
                            state: .queued, receivedBytes: 0, message: nil))
         contexts[id] = .init(service: transport, onFailure: onFailure)
         stopped = false
-        if !startNext() { publish() }
         return id
     }
 
@@ -467,37 +489,52 @@ public final class DownloadManager {
     /// more. (One that has grown since can ask for the rest of its share, under 128 KiB.) And the most they may all
     /// still write must fit in the storage budget and on the device. A file that doesn't fit waits, and runs alone if
     /// need be, where kept bytes can give way to it.
-    private func fits(_ item: ManagedDownload, share: Int, in lane: Lane?) -> Bool {
+    private func fits(_ item: ManagedDownload, share: Int, in lane: Lane?, deviceBudget: inout Int?) -> Bool {
         let active = lane.map { lane in items.filter { lane.reserved[$0.id] != nil } } ?? []
         let asked = active.reduce(item.expectedBytes ?? 0) { $0 + ($1.expectedBytes ?? 0) }
         guard active.count < Self.filesAtOnce, asked <= UInt64(Self.bytesAtOnce) else { return false }
         let reserved = lane?.reserved.values.reduce(0, +) ?? 0
         let stored = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes } + partialBytes(excluding: nil)
         guard stored + UInt64(reserved + share) <= UInt64(totalLimit) else { return false }
-        return availableDeviceBytes(directory).map { Int(clamping: $0) - Self.reservedDeviceBytes >= reserved + share } ?? true
+        return deviceRoom(&deviceBudget) >= reserved + share
+    }
+    /// A fill never yields, and charges each active file's entire reservation, including any bytes it may
+    /// already have written. Only reuse a known reading, and never across a fill or a partial's removal.
+    private func deviceRoom(_ budget: inout Int?) -> Int {
+        if let budget { return budget }
+        guard let free = availableDeviceBytes(directory) else { return totalLimit }
+        let room = max(Self.reservedDeviceBytes, Int(clamping: free)) - Self.reservedDeviceBytes
+        budget = room
+        return room
     }
     /// Starts whatever may start now, in the queue's order, and saves the list once. Returns false if nothing changed.
     /// A lane's batch is handed directly to the next only after matching its transport, profile and route.
     @discardableResult private func startNext(after drained: Lane? = nil) -> Bool {
-        var began = false
+        var changed = false, deviceBudget: Int?
         while isForeground, !stopped, cleanupBlockedIDs.isEmpty, let item = items.first(where: { $0.state == .queued }) {
             if let lane, lane !== drained {
                 guard lane.overlapped, lane.takesMore, lane.serves(item, by: contexts[item.id]?.service),
-                      let share = share(of: item), fits(item, share: share, in: lane) else { break }
+                      let share = share(of: item), fits(item, share: share, in: lane, deviceBudget: &deviceBudget) else { break }
                 begin(item, limit: share, deviceCapped: false, in: lane)
-            } else if let share = share(of: item), fits(item, share: share, in: nil), let service = contexts[item.id]?.service {
+            } else if let share = share(of: item), fits(item, share: share, in: nil, deviceBudget: &deviceBudget),
+                      let service = contexts[item.id]?.service {
                 let next = Lane(leader: item, service: service, batch: drained?.batch ?? SnapshotTransferBatch(), overlapped: true)
                 lane = next; activeID = item.id
                 begin(item, limit: share, deviceCapped: false, in: next)
             } else {
-                return startAlone(item, after: drained) || began
+                guard startAlone(item, after: drained, deviceBudget: &deviceBudget) else { break }
+                changed = true
+                // After a refusal we can try the next file in this same save, except during handoff:
+                // the old session must close before another route is considered.
+                if drained != nil || lane != nil { break }
+                continue
             }
-            began = true
+            changed = true
         }
-        if began { publish() }
-        return began
+        if changed { publish() }
+        return changed
     }
-    private func startAlone(_ item: ManagedDownload, after drained: Lane?) -> Bool {
+    private func startAlone(_ item: ManagedDownload, after drained: Lane?, deviceBudget: inout Int?) -> Bool {
         guard let index = index(item.id) else { return false }
         let retained = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes }
         func available() -> Int {
@@ -508,32 +545,30 @@ public final class DownloadManager {
         let needed = item.expectedBytes ?? UInt64(fileLimit)
         for other in items.indices where items[other].id != item.id && holdsPartialBytes(items[other]) {
             guard UInt64(min(fileLimit, available())) < needed else { break }
-            do { try discardPartialBytes(at: other) } catch { cleanupBlockedIDs.insert(items[other].id); publish(); return true }
+            do { try discardPartialBytes(at: other) } catch { cleanupBlockedIDs.insert(items[other].id); return true }
+            deviceBudget = nil
         }
         let storageLimit = min(fileLimit, available())
         // Bytes this job already keeps on disk are reused or truncated, never added to.
         let kept = Int(clamping: partialLength(item) ?? 0)
-        let deviceLimit = availableDeviceBytes(directory).map { kept + max(0, Int(clamping: $0) - Self.reservedDeviceBytes) } ?? Int.max
+        let deviceLimit = kept + min(fileLimit, deviceRoom(&deviceBudget))
         let limit = min(storageLimit, deviceLimit)
         guard limit > 0, item.expectedBytes.map({ $0 <= UInt64(limit) }) ?? true else {
             let budgetExceeded = storageLimit <= 0 || item.expectedBytes.map({ $0 > UInt64(storageLimit) }) ?? false
             let error: DownloadManagerError = budgetExceeded ? .storageFull : .deviceStorageFull
             items[index].state = .failed; items[index].message = error.localizedDescription
             contexts.removeValue(forKey: item.id)
-            publish()
-            if drained == nil { startNext() }
             return true
         }
         guard let service = contexts[item.id]?.service else { return false }
         let managed = service as? any ManagedRemoteFileDownloading
         // A job without a resumable transport, or whose kept bytes vanished, starts from zero.
         if item.partialVersion != nil, managed == nil || partialLength(item) == nil {
-            do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id); publish(); return true }
+            do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id); return true }
         }
         let next = Lane(leader: item, service: service, batch: managed.map { _ in drained?.batch ?? SnapshotTransferBatch() }, overlapped: false)
         lane = next; activeID = item.id
         begin(items[index], limit: limit, deviceCapped: deviceLimit < storageLimit, in: next)
-        publish()
         return true
     }
     /// Gives `item` its place in `lane`. The caller saves the list.
