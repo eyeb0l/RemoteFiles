@@ -440,8 +440,11 @@ public final class TransferManager {
         return used
     }
     private func canHandOff(_ group: Group) -> Bool {
+        // Re-admitting the leader alone must first publish the old group's outcome.
+        // The coordinator would otherwise see the same active ID in both runs.
         guard group.closing == nil, cleanups.isEmpty, isForeground, !stopped,
-              let next = items.first(where: { $0.state == .queued }), let context = contexts[next.id] else { return false }
+              let next = items.first(where: { $0.state == .queued }), next.id != group.leader.id,
+              let context = contexts[next.id] else { return false }
         return group.serves(next, context: context) && group.overlapping == canOverlap(next, context: context)
     }
 
@@ -763,11 +766,12 @@ public final class TransferManager {
             } else { try Task.checkCancellation() }
         } catch {
             group.accepting = false
-            if error is TransferNeedsOwnSlot, group.overlapping, !attempt.opened, !Task.isCancelled,
+            if let grown = error as? TransferNeedsOwnSlot, group.overlapping, !attempt.opened, !Task.isCancelled,
                let index = index(item.id), items[index].state == .transferring {
                 // The transport checked the current size before opening or modifying the partial.
                 // Run alone once, with the real hard limit. Never replay a possibly issued write.
                 contexts[item.id]?.fresh = false
+                items[index].expectedBytes = grown.size
                 items[index].state = .queued
                 requeued = true
             } else if group.attempts.count > 1, error is CancellationError, !Task.isCancelled {

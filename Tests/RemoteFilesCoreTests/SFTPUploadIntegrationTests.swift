@@ -1142,7 +1142,9 @@ extension SFTPUploadIntegrationTests {
                 started: { _, _ in XCTFail("Opened before obtaining the full reservation") },
                 progress: { _ in XCTFail("Reported bytes without a reservation") })
             XCTFail("The file grew beyond its reservation")
-        } catch is TransferNeedsOwnSlot {}
+        } catch let grown as TransferNeedsOwnSlot {
+            XCTAssertEqual(grown.size, 4_096)
+        }
         request.limit -= 1
         do {
             _ = try await server.service.uploadFile(profile: server.profile, request: request, source: source, batch: batch,

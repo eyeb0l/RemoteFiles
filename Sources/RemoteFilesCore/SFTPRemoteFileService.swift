@@ -1979,7 +1979,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             session = try await self.session(for: profile)
         }
         guard version.size <= request.limit, version.size < UInt64(Int.max) else { throw RemoteUploadError.tooLarge(request.limit) }
-        if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot() }
+        if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot(size: version.size) }
         let usesServerCopyData = usesServerCopyData && !session.serverCopyDataUnavailable
         let reportInterval = progressInterval, atomicReplace = replacesWithPosixRename, hardLinks = publishesWithHardLinks
         let windowFloor = transferWindowFloor, windowLimit = transferWindowLimit
@@ -2998,7 +2998,9 @@ protocol OverlappedRemoteFileUploading: AnyObject, BatchedTransferring {
 }
 
 /// Only before a partial has been opened or changed. It is safe to try the file by itself.
-struct TransferNeedsOwnSlot: Error {}
+struct TransferNeedsOwnSlot: Error {
+    let size: UInt64
+}
 
 /// One per bounded writer batch. Hard links can proceed together, but a server that
 /// refuses them may implement RENAME by replacing an existing file. No peer may publish

@@ -98,6 +98,8 @@ final class BackgroundDownloadCoordinator {
     private var backgroundTask: BGContinuedProcessingTask?
     private weak var queue: (any BackgroundTransferQueue)?
     private var shortTime: UIBackgroundTaskIdentifier?
+    // A row can run again under the same UUID, and iOS can recycle the short-time identifier.
+    private var shortTimeGeneration: UInt64 = 0
     private var slowWatch: Task<Void, Never>?
     var canContinue: Bool { backgroundTask != nil || shortTime != nil }
     /// Only a granted continued processing task survives when no real window remains open in the
@@ -139,7 +141,12 @@ final class BackgroundDownloadCoordinator {
             guard queue.isForeground, let id = queue.activeID, let running = queue.runningTransfer(id) else { return }
             transferID = id
             // Even an immediate request is asynchronous. Cover a lock before its launch handler runs.
-            let held = beginShortTime("RemoteFiles " + wording.one) { [weak self] in self?.shortTimeExpired(for: id) }
+            shortTimeGeneration &+= 1
+            let generation = shortTimeGeneration
+            let held = beginShortTime("RemoteFiles " + wording.one) { [weak self] in
+                guard self?.shortTimeGeneration == generation else { return }
+                self?.shortTimeExpired(for: id)
+            }
             if held != .invalid {
                 shortTime = held
                 status = "This \(wording.one) has a short time to finish in the background."

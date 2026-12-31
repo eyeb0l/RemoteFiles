@@ -56,7 +56,7 @@ extension AppModel {
     private(set) var log: [String] = []
     /// Run as the short time is given back, before the call returns.
     var onEnd: (() -> Void)?
-    private var expired: (@MainActor () -> Void)?
+    private(set) var expired: (@MainActor () -> Void)?
     func expire() { expired?() }
 
     /// How many times the coordinator has begun to wait for its next look.
@@ -1341,6 +1341,40 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertTrue(queue.transferSucceeded(ids[0]))
         XCTAssertEqual(model.copySlots, TransferManager.maximumItems)
         XCTAssertEqual(system.log, ["taken", "given back"])
+    }
+
+    func testOutgrownCopyLeaderGetsFreshBackgroundCoverageAfterItsPeerFails() async throws {
+        let queue = try TransferManager(directory: temporaryURL())
+        let size = BackgroundDownloadCoordinator.shortBytes
+        let service = OverlappingUploadFixture(sizes: ["/data/leader": size], failures: ["peer": RemoteFileError.timedOut])
+        let system = ShortTime(), coordinator = system.coordinator()
+        queue.didChange = { [weak queue] in if let queue { coordinator.update(queue) } }
+        let leader = try queue.enqueueCopy(of: .init(name: "leader", path: "/data/leader", kind: .file, size: 0),
+                                           from: second, to: first, directory: "/srv", service: service)
+        let peer = try queue.enqueueCopy(of: .init(name: "peer", path: "/data/peer", kind: .file, size: 8),
+                                         from: second, to: first, directory: "/srv", service: service)
+        try await waitUntil { queue.items[0].state == .queued && queue.items[1].sentBytes == 1 }
+        XCTAssertEqual(queue.items[0].expectedBytes, size)
+        XCTAssertEqual(system.log, ["taken"])
+        XCTAssertTrue(system.asked.isEmpty)
+        let staleExpiry = try XCTUnwrap(system.expired)
+        var outcomes: [Bool] = []
+        system.onEnd = { outcomes.append(queue.transferSucceeded(leader)) }
+        await service.release([peer])
+        try await waitUntil { queue.activeIDs == [leader] && queue.items[0].sentBytes == 1 }
+        XCTAssertEqual(queue.items[1].state, .failed)
+        XCTAssertEqual(system.log, ["taken", "given back", "taken"])
+        XCTAssertEqual(outcomes, [false])
+        XCTAssertEqual(system.asked, [leader], "The solo request uses the measured size before its first byte")
+        XCTAssertEqual(queue.runningTransfer(leader)?.total, size)
+        staleExpiry()
+        XCTAssertEqual(queue.items[0].state, .transferring, "An expired request for the previous run cannot stop this one")
+        XCTAssertTrue(coordinator.canContinue)
+        await service.releaseAll()
+        try await waitUntil { queue.activeID == nil }
+        XCTAssertEqual(outcomes, [false, true])
+        XCTAssertEqual(queue.items.map(\.state), [.completed, .failed])
+        XCTAssertEqual(system.log, ["taken", "given back", "taken", "given back"])
     }
 
     func testUploadGroupExpiryAfterPausingLeaderSavesEveryOtherMemberFirst() async throws {

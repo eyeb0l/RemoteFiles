@@ -1560,7 +1560,7 @@ actor OverlappingUploadFixture: OverlappedRemoteFileUploading, FakeFileService, 
         peak = max(peak, live)
         defer { live -= 1 }
         let version = try await source.describe()
-        if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot() }
+        if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot(size: version.size) }
         let confirmed = min(version.size, 1)
         await started(version, request.resumeVersion == nil ? 0 : confirmed)
         await progress(.init(receivedBytes: confirmed, totalBytes: version.size))
@@ -1741,6 +1741,7 @@ extension TransferManagerTests {
         XCTAssertEqual(manager.activeIDs, [grown, peer])
         try await waitUntil { manager.items.first?.state == .queued && manager.items.last?.sentBytes == 1 }
         XCTAssertNil(manager.items[0].partialVersion)
+        XCTAssertEqual(manager.items[0].expectedBytes, 123_456, "Re-admission must use the size seen before OPEN")
         await service.release([peer])
         try await waitUntil { manager.activeIDs == [grown] && manager.items[0].sentBytes == 1 }
         XCTAssertEqual(manager.items[0].expectedBytes, 123_456)
