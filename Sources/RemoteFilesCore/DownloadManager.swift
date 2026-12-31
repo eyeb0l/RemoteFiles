@@ -1012,10 +1012,10 @@ public final class DownloadManager {
                 try Task.checkCancellation()
             }
         } catch {
-            // Cancellation or the idle deadline can replace a size rejection while CLOSE
-            // drains. A tight slot interrupted before publication cannot safely share a retry.
+            // Cancellation or the idle deadline can mask growth detected by FSTAT or
+            // the EOF probe while CLOSE drains. Retry an interrupted tight slot alone.
             let interrupted = if case RemoteFileError.timedOut = error { true } else { Task.isCancelled }
-            if interrupted, lane.widened.contains(item.id), !lane.opened.contains(item.id),
+            if interrupted, lane.widened.contains(item.id),
                limit < fileLimit, item.expectedBytes == UInt64(limit) {
                 outgrown.insert(item.id)
             }
