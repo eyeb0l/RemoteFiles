@@ -603,11 +603,15 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(metrics.foregroundLoans, 3)
     }
 
-    func testLateCopyJoinsALiveWriterOrWaitsForItsOnlySlotWhenTheFirstCopyStops() async throws {
+    private func oneSlotWithSlowExit() async throws -> (port: Int, logURL: URL) {
         let slowExit = try temporaryFolder().appendingPathComponent("sftp")
         try "#!/bin/sh\n/usr/libexec/sftp-server\nexec </dev/null >/dev/null 2>&1\nsleep 1\n".write(to: slowExit, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowExit.path)
-        let (port, _) = try await startLimitedSSHD(sessions: 1, options: ["ForceCommand=" + slowExit.path])
+        return try await startLimitedSSHD(sessions: 1, options: ["ForceCommand=" + slowExit.path])
+    }
+
+    func testLateCopyJoinsALiveWriterOrWaitsForItsOnlySlotWhenTheFirstCopyStops() async throws {
+        let (port, _) = try await oneSlotWithSlowExit()
         let source = try await connected(name: "Late reader")
         let bytes = Self.pattern(4_096), path = source.folder + "/source"
         try bytes.write(to: URL(fileURLWithPath: path))
@@ -859,6 +863,60 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: root + "/" + name)), bytes[index])
             }
         }
+    }
+
+    @MainActor func testAChannelRetiredDuringAnOrdinaryLoanStillOwnsTheOnlySlotUntilClose() async throws {
+        let (port, log) = try await oneSlotWithSlowExit()
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Loan during failure", port: port)
+        let root = try uploadFolder(in: fixture), first = try uploadFolder(in: fixture), next = try uploadFolder(in: fixture)
+        let manager = try TransferManager(directory: temporaryURL())
+        let held = LockedTestFlag(), release = ListingGate(), refused = LockedCount()
+        let data = ["valid": Self.pattern(521), "next": Self.pattern(827)]
+        var completed = [String]()
+        func enqueue(_ name: String, in folder: String) throws -> UUID {
+            let path = root + "/" + name
+            if let bytes = data[name] { try bytes.write(to: URL(fileURLWithPath: path)) }
+            return try manager.enqueueCopy(of: .init(name: name, path: path, kind: .file, size: UInt64(data[name]?.count ?? 1)),
+                from: profile, to: profile, directory: folder, service: service,
+                onCompletion: { completed.append($0.filename) })
+        }
+        do {
+            let missing = try ForegroundAdmission.$observer.withValue({ acquired in
+                if acquired, held.setOnce() { await release.wait() }
+            }) { try enqueue("missing", in: first) }
+            try await waitUntil { held.isSet }
+            let valid = try TransferChannelRefusal.$observer.withValue({ _ in refused.increment() }) {
+                try enqueue("valid", in: first)
+            }
+            _ = try enqueue("next", in: next)
+            try await waitUntil(within: .seconds(5)) { await service.waitingForForegroundUsers }
+            // Only now let the missing file's description fail on the
+            // cached channel. The loan is already waiting for its release.
+            let users = await service.foregroundChannelUserCount
+            XCTAssertEqual(users, 1)
+            XCTAssertEqual(refused.value, 1)
+            XCTAssertEqual(manager.activeIDs, [missing, valid])
+            await release.open()
+            try await waitUntil(within: .seconds(20)) { manager.activeID == nil }
+        } catch {
+            await release.open()
+            await manager.interrupt(reason: "Test cleanup")
+            throw error
+        }
+        XCTAssertEqual(manager.items.map(\.state), [.failed, .completed, .completed],
+                       manager.items.compactMap(\.message).joined(separator: ", "))
+        XCTAssertEqual(completed, ["valid", "next"])
+        for (name, folder) in [("valid", first), ("next", next)] {
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [name])
+            let bytes = try XCTUnwrap(data[name])
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + name)), bytes)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: root + "/" + name)), bytes)
+        }
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.serverSideCopies, 2)
+        XCTAssertEqual(metrics.foregroundLoans, 2)
+        XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
     }
 
     func testCopyReaderWaitsForGrantedAndRetiredDescriptionsOnTheOnlySlot() async throws {

@@ -1815,9 +1815,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             // A reservation is the initial attempt, already counted by the batch.
             if !reserving { measurements.sftpChannels += 1 }
             let client = session.client
-            // Failed metadata can have retired the shared channel just before
-            // this reservation. It still occupies the slot until SSH CLOSE.
-            let sftp = try await retryingRefusal(session, expected: true, replacingShared: reserving) {
+            // A description can retire its channel before a reservation or
+            // while a normal loan is waiting for it. Either can still occupy
+            // the slot until SSH CLOSE. Retry only refused channel opens.
+            let sftp = try await retryingRefusal(session, expected: true, replacingShared: true) {
                 try await client.openSFTP(logger: Self.sftpLogger())
             }
             session.transferChannels.add(sftp.closeFuture)
