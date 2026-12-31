@@ -226,6 +226,12 @@ struct SmallDownloadPacing {
         default: reset(inconsistent: id)
         }
     }
+    /// Grouping starts only helps a lane whose round trips could earn a wider window. Without an accepted
+    /// sample, including after a reset, this file cannot count towards one either.
+    func couldEarnWidening(_ id: UUID, in window: Window) -> Bool {
+        guard case .arrived(let sample)? = reads[id] else { return false }
+        return sample.latency >= window.minimumLatency
+    }
     /// Arrival evidence can only veto a refill. Retain it across CLOSEs so the fastest
     /// sixteen finishes cannot hide a slower tail. Timestamps precede the main-actor hop.
     private mutating func recordArrival(_ sample: Sample, in window: Window) {
@@ -443,6 +449,7 @@ public final class DownloadManager {
         var pacing = SmallDownloadPacing()
         /// A final progress report follows CLOSE, but the worker still owns its reservation.
         /// Only a validated return can join FinishingTurns or contribute a completed sample.
+        /// Files on short round trips are left out, so their refills never wait for the group.
         var acknowledgedCloses: [UUID: SmallDownloadPacing.Window] = [:]
         var refillAfterYield: UUID?
         var takesMore = true
@@ -1283,7 +1290,7 @@ public final class DownloadManager {
             // listed size alone still leaves the EOF probe and CLOSE outstanding.
             if progress.isComplete, progress.totalBytes == listed, progress.receivedBytes == listed,
                items[index].partialVersion?.size == listed, items[index].receivedBytes == listed,
-               let window = SmallDownloadPacing.Window(listed) {
+               let window = SmallDownloadPacing.Window(listed), lane.pacing.couldEarnWidening(id, in: window) {
                 lane.acknowledgedCloses[id] = window
             }
         }
