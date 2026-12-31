@@ -74,6 +74,17 @@ private actor FolderServer: FolderTransferService {
     private var directories: Set<String> = []
     private(set) var markers: [String: UUID] = [:]
     private(set) var calls: [Call] = []
+    private(set) var sizeReplies = 0
+    private var sizeOverrides: [String: Result<TransferSourceVersion, RemoteFileError>] = [:]
+    func answerSize(_ path: String, with result: Result<TransferSourceVersion, RemoteFileError>) {
+        sizeOverrides[path] = result
+    }
+    var sizeRequests: [String] {
+        calls.compactMap {
+            guard case .details(let name) = $0 else { return nil }
+            return name
+        }
+    }
     private(set) var reads: [Read] = []
     private(set) var writes: [Write] = []
     private(set) var uploaded: [String: Data] = [:]
@@ -191,7 +202,9 @@ private actor FolderServer: FolderTransferService {
 
     func details(_ path: String) async throws -> TransferSourceVersion {
         let key = try relative(path)
+        defer { sizeReplies += 1 }
         try await check(.details(key))
+        if let override = sizeOverrides[key] { return try override.get() }
         guard let data = files[key] else { throw RemoteFileError.notFound }
         return TransferSourceVersion(size: UInt64(data.count), modifiedAt: memberDate)
     }
@@ -1746,6 +1759,154 @@ final class FolderTransferManagerTests: XCTestCase {
         }
     }
 
+    func testMissingSizesWaitForOneSuccessThenAtMost32RepliesInAnyOrder() async throws {
+        let directory = temporaryURL(), item = try job(), queue = try manager(directory)
+        let names = (0..<35).map { "unknown-\($0)" }
+        var entries = names.map { listed($0, date: nil) }
+        entries.insert(listed("known", size: 1), at: 3)
+        var contents = ["known": Data([77])]
+        for (index, name) in names.enumerated() { contents[name] = Data(repeating: UInt8(index), count: index) }
+        let server = FolderServer(FolderLocal(root: directory, job: item), pages: ["": [entries]], files: contents,
+                                  holding: Set(names.map { FolderServer.Call.details($0) }))
+        try start(item, in: queue, service: server)
+        try await waitFor(.details(names[0]), on: server, in: queue)
+        let first = await server.sizeRequests
+        XCTAssertEqual(first, [names[0]])
+        await server.unblock(.details(names[0]))
+        for name in names[1...32] { try await waitFor(.details(name), on: server, in: queue) }
+        // Keep the first probe in this wave blocked until every later one has returned.
+        for name in names[2...32].reversed() { await server.unblock(.details(name)) }
+        try await waitUntil("31 out-of-order replies") { await server.sizeReplies >= 32 }
+        let issued = await server.sizeRequests, reads = await server.reads
+        XCTAssertEqual(issued.sorted(), names.prefix(33).sorted())
+        XCTAssertTrue(reads.isEmpty)
+        await server.unblock(.details(names[1]))
+        for name in names.suffix(2) { try await waitFor(.details(name), on: server, in: queue) }
+        let beforeLastReplies = await server.reads
+        XCTAssertTrue(beforeLastReplies.isEmpty, "No GET before the whole page is charged")
+        await server.releaseAll()
+        let completed = try await drained(queue, item.id)
+        XCTAssertEqual(completed.state, .completed, completed.message ?? "")
+        let requests = await server.sizeRequests, finished = await server.reads
+        XCTAssertEqual(requests.sorted(), names.sorted(), "Exactly one check per omitted size")
+        XCTAssertEqual(finished.map(\.path).sorted(), contents.keys.sorted())
+        let root = try queue.completedURL(item.id)
+        for read in finished {
+            let bytes = try XCTUnwrap(contents[read.path])
+            XCTAssertEqual(read.size, UInt64(bytes.count))
+            XCTAssertEqual(read.limit, bytes.count)
+            XCTAssertEqual(read.date, memberDate)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(read.path)), bytes)
+        }
+    }
+
+    func testFailedSizeChecksStayWithTheirRowsAndRequireAnotherSoloSuccess() async throws {
+        let directory = temporaryURL(), item = try job(), queue = try manager(directory)
+        let locations = FolderLocal(root: directory, job: item)
+        let stale = memberDate.addingTimeInterval(-1)
+        let wave = ["ok", "gone", "stale", "huge", "unsupported", "changed"] + (0..<26).map { "sibling-\($0)" }
+        let names = ["refused", "solo"] + wave + ["again", "last", "end"]
+        let entries = names.map { listed($0, date: $0 == "stale" ? stale : memberDate) }
+        let contents = Dictionary(uniqueKeysWithValues: names.filter { $0 != "gone" }.map { ($0, Data([1])) })
+        let server = FolderServer(locations, pages: ["": [entries]], files: contents,
+                                  holding: [.details("solo"), .details("again")], refusing: [.details("refused")],
+                                  changedDuringRead: ["changed"])
+        await server.answerSize("huge", with: .success(.init(size: .max, modifiedAt: memberDate)))
+        await server.answerSize("unsupported", with: .failure(.unsupportedFile))
+        try start(item, in: queue, service: server)
+        try await waitFor(.details("solo"), on: server, in: queue)
+        let first = await server.sizeRequests
+        XCTAssertEqual(first, ["refused", "solo"])
+        await server.unblock(.details("solo"))
+        try await waitFor(.details("again"), on: server, in: queue)
+        let second = await server.sizeRequests
+        XCTAssertEqual(second.sorted(), names.dropLast(2).sorted())
+        await server.releaseAll()
+        let result = try await drained(queue, item.id)
+        XCTAssertEqual(result.state, .failed)
+        XCTAssertEqual(result.failed, 6)
+        XCTAssertEqual(result.completedFiles, names.count - 6)
+        let checked = await server.sizeRequests, reads = await server.reads
+        XCTAssertEqual(checked.sorted(), names.sorted())
+        let rejected = Set(["refused", "gone", "stale", "huge", "unsupported"])
+        XCTAssertEqual(reads.map(\.path).sorted(), names.filter { !rejected.contains($0) }.sorted())
+        for name in rejected {
+            let saved = try member(name, in: locations)
+            XCTAssertEqual(saved.state, .failed)
+            XCTAssertNil(saved.size)
+        }
+        XCTAssertEqual(try member("stale", in: locations).modifiedAt, stale)
+        let changed = try member("changed", in: locations)
+        XCTAssertEqual(changed.state, .failed)
+        XCTAssertNil(changed.versionSize)
+        XCTAssertFalse(files.fileExists(atPath: locations.partial(changed).path))
+        XCTAssertThrowsError(try queue.completedURL(item.id))
+    }
+
+    func testFatalSizeReplyCancelsTheOtherChecksAndEarlierFilesBeforeDrain() async throws {
+        let directory = temporaryURL(), item = try job(), queue = try manager(directory)
+        let locations = FolderLocal(root: directory, job: item)
+        let names = ["solo", "peer", "fatal"] + (0..<30).map { "other-\($0)" } + ["later"]
+        let contents = Dictionary(uniqueKeysWithValues: (names + ["held"]).map { ($0, Data([1])) })
+        let server = FolderServer(locations, pages: ["": [[listed("held", size: 1)], names.map { listed($0) }]],
+                                  files: contents, holding: [.delivered("", 0), .get("held"), .details("peer"), .details("fatal")])
+        await server.answerSize("fatal", with: .failure(.timedOut))
+        let peer = expectation(description: "Cancel the blocked size check")
+        let file = expectation(description: "Cancel the earlier page's GET")
+        await server.observeCancellation(.details("peer"), using: peer)
+        await server.observeCancellation(.get("held"), using: file)
+        try start(item, in: queue, service: server)
+        try await waitFor(.delivered("", 0), on: server, in: queue)
+        try await waitFor(.get("held"), on: server, in: queue)
+        await server.unblock(.delivered("", 0))
+        try await waitFor(.details("peer"), on: server, in: queue)
+        try await waitFor(.details("fatal"), on: server, in: queue)
+        await server.unblock(.details("fatal"))
+        await fulfillment(of: [peer, file], timeout: 5)
+        XCTAssertEqual(queue.activeID, item.id)
+        await server.releaseAll()
+        let result = try await drained(queue, item.id)
+        XCTAssertEqual(result.state, .failed)
+        XCTAssertEqual(result.message, RemoteFileError.timedOut.localizedDescription)
+        let checked = await server.sizeRequests, reads = await server.reads
+        XCTAssertFalse(checked.contains("later"))
+        XCTAssertEqual(reads.map(\.path), ["held"])
+        XCTAssertEqual(try member("peer", in: locations).state, .pending)
+        XCTAssertThrowsError(try queue.completedURL(item.id))
+    }
+
+    func testPausedSizeWaveDiscardsUncommittedVersionsAndRechecksOnRestart() async throws {
+        let directory = temporaryURL(), item = try job(), queue = try manager(directory)
+        let locations = FolderLocal(root: directory, job: item)
+        let names = ["first", "second", "third"]
+        let pages = ["": [names.map { listed($0, date: nil) }]]
+        let server = FolderServer(locations, pages: pages, files: ["first": Data([1])],
+                                  holding: [.details("second"), .details("third")])
+        let cancelled = expectation(description: "Cancel both outstanding size probes")
+        cancelled.expectedFulfillmentCount = 2
+        for name in names.dropFirst() { await server.observeCancellation(.details(name), using: cancelled) }
+        try start(item, in: queue, service: server)
+        for name in names.dropFirst() { try await waitFor(.details(name), on: server, in: queue) }
+        queue.pause(item.id)
+        await fulfillment(of: [cancelled], timeout: 5)
+        XCTAssertEqual(queue.activeID, item.id)
+        await server.releaseAll()
+        let paused = try await drained(queue, item.id)
+        XCTAssertEqual(paused.state, .paused)
+        XCTAssertNil(try member("first", in: locations).size)
+        let reads = await server.reads
+        XCTAssertTrue(reads.isEmpty)
+        let restored = try manager(directory)
+        let retry = FolderServer(locations, pages: pages, files: ["first": Data([3, 4]), "second": Data([5]), "third": Data()])
+        try start(paused, in: restored, service: retry)
+        let final = try await drained(restored, item.id)
+        XCTAssertEqual(final.state, .completed, final.message ?? "")
+        XCTAssertEqual(final.bytes, 3)
+        let checked = await retry.sizeRequests
+        XCTAssertEqual(checked.sorted(), names.sorted())
+        XCTAssertEqual(try Data(contentsOf: restored.completedURL(item.id).appendingPathComponent("first")), Data([3, 4]))
+    }
+
     func testRefusedSizeLookupCannotFallBackToAnUnboundedRead() async throws {
         let directory = temporaryURL(), item = try job()
         let server = FolderServer(FolderLocal(root: directory, job: item), pages: ["": [[listed("unknown")]]],
@@ -1781,6 +1942,14 @@ final class FolderTransferManagerTests: XCTestCase {
     }
 
     func testLaterListingPageConsumesQuotaWhileAnEarlierSizeProbeIsSuspended() async throws {
+        try await checkQuotaAfterListing(firstPage: ["first"], blocked: ["first"])
+    }
+
+    func testLaterListingPageConsumesQuotaWhileTwoSizeProbesAreSuspended() async throws {
+        try await checkQuotaAfterListing(firstPage: ["solo", "left", "right"], blocked: ["left", "right"])
+    }
+
+    private func checkQuotaAfterListing(firstPage: [String], blocked: [String]) async throws {
         let directory = try temporaryFolder(), item = try job()
         var previous = try job()
         previous.state = .paused
@@ -1790,16 +1959,18 @@ final class FolderTransferManagerTests: XCTestCase {
         previous.reservation = previous.totalBytes
         try save([previous], in: directory)
         let locations = FolderLocal(root: directory, job: item)
-        let server = FolderServer(locations, pages: ["": [[listed("first")], [listed("later", size: 2)]]],
-                                  files: ["first": Data([1, 2, 3]), "later": Data([4, 5])],
-                                  holding: [.delivered("", 0), .details("first"), .delivered("", 1)])
+        let gates = Set(blocked.map { FolderServer.Call.details($0) })
+        let server = FolderServer(locations, pages: ["": [firstPage.map { listed($0) }, [listed("later", size: 2)]]],
+                                  files: ["first": Data([1, 2, 3]), "later": Data([4, 5]),
+                                          "solo": Data([1]), "left": Data([2]), "right": Data([3])],
+                                  holding: gates.union([.delivered("", 0), .delivered("", 1)]))
         let queue = try manager(directory)
         try start(item, in: queue, service: server)
         try await waitFor(.delivered("", 0), on: server, in: queue)
-        try await waitFor(.details("first"), on: server, in: queue)
+        for gate in gates { try await waitFor(gate, on: server, in: queue) }
         await server.unblock(.delivered("", 0))
         try await waitFor(.delivered("", 1), on: server, in: queue)
-        await server.unblock(.details("first"))
+        for gate in gates { await server.unblock(gate) }
         await server.unblock(.delivered("", 1))
         let failed = try await drained(queue, item.id)
         XCTAssertEqual(failed.state, .failed)

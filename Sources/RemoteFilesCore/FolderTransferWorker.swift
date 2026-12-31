@@ -359,6 +359,7 @@ actor FolderTransferWorker {
     /// the file can still finish normally.
     private var retryingPublication: Set<UUID> = []
     private var refused: [File] = []
+    private var canOverlapSizeChecks = false
     private var began = false
     private var admission: FolderFileWindow
     #if REMOTEFILES_SFTP_BENCHMARK
@@ -1108,6 +1109,42 @@ extension FolderTransferWorker {
         }
     }
 
+    private typealias SizeCheck = Result<TransferSourceVersion, Error>
+
+    /// No more than 32 independent names from the current journal page. Each
+    /// needs two REALPATHs and a STAT. Finish the wave before refilling, so a
+    /// slow reply cannot build a backlog of out-of-order results or requests.
+    private func checkSizes(_ rows: ArraySlice<FolderLedger.Row>) async throws -> [Int: SizeCheck] {
+        let missing = rows.indices.lazy.filter { rows[$0].member.size == nil }.prefix(32)
+        guard missing.count > 1 else { return [:] }
+        return try await withThrowingTaskGroup(of: (Int, SizeCheck).self) { group in
+            for index in missing {
+                try Task.checkCancellation()
+                let path = absolute(rows[index].member)
+                group.addTask { [service] in
+                    try Task.checkCancellation()
+                    do { return (index, .success(try await service.details(path))) }
+                    catch {
+                        if Self.stopsJob(error) { throw error }
+                        return (index, .failure(error))
+                    }
+                }
+            }
+            var results: [Int: SizeCheck] = [:]
+            do {
+                while let (index, result) = try await group.next() {
+                    results[index] = result
+                }
+            } catch {
+                // Cancel the walk and any active files before joining a
+                // sibling probe that may itself need time to drain.
+                fatal = fatal ?? error
+                throw error
+            }
+            return results
+        }
+    }
+
     private func stage(_ page: [FolderLedger.Row]) async throws -> [File] {
         var staged: [File] = []
         let downloading = job.direction == .download
@@ -1121,8 +1158,9 @@ extension FolderTransferWorker {
         var additional: UInt64 = 0
         var confirmed: [Data: Bool] = [:]
         var changed: [FolderMember] = []
-        for row in page {
-            var member = row.member
+        var checks: [Int: SizeCheck] = [:]
+        for index in page.indices {
+            var member = page[index].member
             try Task.checkCancellation()
             if let fatal { throw fatal }
             if !downloading {
@@ -1136,7 +1174,20 @@ extension FolderTransferWorker {
                 // those names, before issuing any GET or charging this page.
                 // A guessed per-page allowance cannot cover later pages safely.
                 do {
-                    let details = try await service.details(absolute(member))
+                    // Start alone, including after a failed wave. A single
+                    // verified reply earns overlap on this worker only.
+                    if checks.isEmpty, canOverlapSizeChecks {
+                        checks = try await checkSizes(page[index...])
+                        try Task.checkCancellation()
+                    }
+                    let single = checks.isEmpty
+                    let details: TransferSourceVersion
+                    if single {
+                        details = try await service.details(absolute(member))
+                    } else {
+                        guard let result = checks.removeValue(forKey: index) else { throw FolderLedger.Failure.invalidLedger }
+                        details = try result.get()
+                    }
                     try Task.checkCancellation()
                     guard member.modifiedAt == nil || member.modifiedAt == details.modifiedAt
                     else { throw RemoteResourceError.changed }
@@ -1144,8 +1195,10 @@ extension FolderTransferWorker {
                     member.size = details.size
                     member.modifiedAt = details.modifiedAt
                     additional += details.size
+                    if single { canOverlapSizeChecks = true }
                 } catch {
                     if Self.stopsJob(error) { throw error }
+                    canOverlapSizeChecks = false
                     member.state = .failed
                     member.problem = note(error, for: member)
                     changed.append(member)

@@ -3277,14 +3277,28 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
     }
 
     private func describeSource(session: LiveSession, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
-        try await perform(session: session) { sftp in
-            let rootPath = sftp.sendRealPath(atPath: try Self.validated(canonicalRoot))
-            let targetPath = sftp.sendRealPath(atPath: try Self.validated(path))
+        let folder = folderKeys != nil
+        return try await perform(session: session) { sftp in
+            let rootName = try Self.validated(canonicalRoot), targetName = try Self.validated(path)
+            let rootPath = sftp.sendRealPath(atPath: rootName)
+            let targetPath = sftp.sendRealPath(atPath: targetName)
             let describing = sftp.sendAttributes(at: path)
-            let root = try await rootPath.get()
-            let target = try await targetPath.get()
-            guard root.utf8.elementsEqual(canonicalRoot.utf8), target.utf8.elementsEqual(path.utf8),
-                  RemoteResourcePath.contains(target, in: root) else { throw RemoteDocumentLinkError.outsideConnection }
+            let target: String
+            do {
+                let root = try await rootPath.get()
+                target = try await targetPath.get()
+                guard root.utf8.elementsEqual(canonicalRoot.utf8), target.utf8.elementsEqual(path.utf8),
+                      RemoteResourcePath.contains(target, in: root) else { throw RemoteDocumentLinkError.outsideConnection }
+            } catch {
+                // A folder can keep going after a missing member. Don't give
+                // its probe slot back with either request still outstanding.
+                // The existing shared deadline covers these replies too.
+                if folder {
+                    _ = try? await targetPath.get()
+                    _ = try? await describing.get()
+                }
+                throw error
+            }
             let attributes = try await describing.get()
             guard Self.entry(name: "", path: target, attributes: attributes).kind == .file, attributes.size != nil else {
                 throw RemoteFileError.unsupportedFile

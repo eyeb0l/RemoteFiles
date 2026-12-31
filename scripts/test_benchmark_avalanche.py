@@ -54,6 +54,15 @@ class WorkloadTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(bench.Case.parse(value + ":0:cold").unsupported())
 
+    def test_hidden_sizes_require_counted_folder_downloads_before_launch(self):
+        with patch.object(bench.subprocess, "run") as launch:
+            for mode, no_counters in [("folderput", False), ("pipeget", False), ("folderget", True)]:
+                args = SimpleNamespace(arm=[], window=None, case_file=None, inside=False, port=22222,
+                                       case=[f"{mode}:2:1:wide:0:cold"], no_counters=no_counters, omit_listed_sizes=True)
+                with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "counted folderget"):
+                    bench.run(args)
+            launch.assert_not_called()
+
     def test_space_estimate_and_mixed_payload(self):
         with tempfile.TemporaryDirectory() as parent:
             f = Path(parent) / "source"
@@ -188,6 +197,24 @@ class EvidenceTests(unittest.TestCase):
     @staticmethod
     def operation(count=1, failed=0, eof=0):
         return dict(count=count, failed=failed, eof=eof, outstanding=0, latencyHistogram=[count])
+
+    def test_hidden_sizes_require_a_matching_binary_and_independent_stat_receipts(self):
+        case = bench.Case.parse("folderget:2:1:wide:150:cold")
+        data = {"settings": {}, "requests": {"operations": {}}}
+        bench.validate_listed_sizes(case, data, omitted=False, browse=False)
+        with self.assertRaisesRegex(ValueError, "Binary disagrees"):
+            bench.validate_listed_sizes(case, data, omitted=True, browse=False)
+        data["settings"]["labOmitListedSizes"] = 1
+        with self.assertRaisesRegex(ValueError, "Binary disagrees"):
+            bench.validate_listed_sizes(case, data, omitted=False, browse=False)
+        for ops in ({}, {"STAT": self.operation()}, {"STAT": self.operation(2, failed=1)}, {"STAT": self.operation(3)}):
+            data["requests"]["operations"] = ops
+            with self.subTest(ops=ops), self.assertRaisesRegex(ValueError, "successful STAT"):
+                bench.validate_listed_sizes(case, data, omitted=True, browse=False)
+        data["requests"]["operations"] = {"STAT": self.operation(2)}
+        bench.validate_listed_sizes(case, data, omitted=True, browse=False)
+        data["requests"]["operations"] = {"STAT": self.operation(3)}
+        bench.validate_listed_sizes(case, data, omitted=True, browse=True)
 
     def test_copy_requires_publication_and_a_nonempty_copy_data_or_stream_path(self):
         case = bench.Case.parse("copy:1:1024:wide:0:cold")

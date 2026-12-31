@@ -22,6 +22,65 @@ final class FolderTransferIntegrationTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"),
                       "The server must actually have refused a second channel")
     }
+
+    func testRestoredMissingSizesShareTheOnlySlotWithDownloadsAcrossPages() async throws {
+        let (port, log) = try await startLimitedSSHD(sessions: 1)
+        let server = try await server(port: port), store = try temporaryFolder()
+        let remote = server.root.appendingPathComponent("reports", isDirectory: true)
+        try FileManager.default.createDirectory(at: remote, withIntermediateDirectories: false)
+        let members = (0..<132).map { FolderMember(path: "report-\($0)", kind: .file) }
+        for (index, member) in members.enumerated() {
+            try Data(repeating: UInt8(index), count: index).write(to: remote.appendingPathComponent(member.path))
+        }
+        let expected = try Tree(remote)
+        // Model a stop after a complete listing without SIZE. A second page
+        // needs the metadata slot back after the first 128 rows are staged.
+        let job = FolderTransfer(profile: server.profile, name: "reports", remotePath: remote.path, direction: .download,
+                                 state: .paused, files: members.count, discoveryComplete: true, prepared: true, trusted: server.keys)
+        let local = FolderLocal(root: store, job: job)
+        try local.create()
+        let ledger = try FolderLedger(directory: local.ledger, create: true)
+        var root = FolderMember(path: "", kind: .directory)
+        try ledger.apply(inserting: [root])
+        root.versionSize = try local.stageDirectory(root)
+        root.state = .started
+        try ledger.apply(replacing: [root])
+        try local.publishDirectory(root, parent: local.downloadParent(of: root, in: ledger))
+        try ledger.discover(members, in: root, pass: UUID(), finishing: true)
+        try ledger.close()
+        try JSONEncoder().encode(SavedQueue(revision: 1, items: [job]))
+            .write(to: store.appendingPathComponent("folders.json"), options: [.atomic, .protected])
+
+        // A regular file becomes an alias while stopped. Reject the early
+        // REALPATH, drain its STAT and continue on the same private login.
+        let changed = members[7], alias = remote.appendingPathComponent(changed.path)
+        let bytes = try Data(contentsOf: alias)
+        try FileManager.default.removeItem(at: alias)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: remote.appendingPathComponent(members[6].path))
+        let manager = try foregroundManager(reopening: store)
+        let transport = FolderSFTPService(job, server.service)
+        try manager.start(job, source: nil, service: transport)
+        let first = try await drained(manager, job.id, expecting: .failed)
+        XCTAssertEqual(first.completedFiles, members.count - 1)
+        XCTAssertEqual(first.failed, 1)
+        XCTAssertThrowsError(try manager.completedURL(job.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: local.file(changed).path))
+        let saved = try FolderLedger(directory: local.ledger, create: false)
+        let rejected = try XCTUnwrap(saved.member(path: changed.path))
+        try saved.close()
+        XCTAssertEqual(rejected.state, .failed)
+        XCTAssertNil(rejected.size, "The alias must fail the size check before GET")
+        let metrics = await transport.host.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertGreaterThanOrEqual(metrics.foregroundLoans, 2)
+        XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
+
+        try FileManager.default.removeItem(at: alias)
+        try bytes.write(to: alias)
+        try server.retry(job.id, using: manager)
+        let row = try await drained(manager, job.id, expecting: .completed)
+        try expected.check(manager.completedURL(job.id), row: row)
+    }
     #endif
 
     private func roundTrip(on server: Server) async throws {
