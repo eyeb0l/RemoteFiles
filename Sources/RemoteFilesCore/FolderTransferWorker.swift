@@ -51,12 +51,16 @@ struct FolderFileWindow {
         let spread = max(sample.lookup, sample.followUp) - shortest
         // Require delay on both the short lookup and its dependent operation.
         // An isolated slow listing or lookup cannot qualify.
-        guard shortest >= .milliseconds(30), shortest <= .seconds(1),
-              spread <= min(.milliseconds(40), shortest / 4) else { return }
+        let steady = shortest >= .milliseconds(30) && spread <= min(.milliseconds(40), shortest / 4)
+        // The first page also carries the server's work on the folder. A window
+        // that times its own READs can start narrow and earn the rest. Under
+        // 10 ms, half a round trip of queue is too small to tell from jitter.
+        let earns = direction == .download && adaptive && shortest >= .milliseconds(10)
+        guard shortest <= .seconds(1), steady || earns else { return }
         latency = shortest
         queueing?.base = shortest
         let distant = shortest >= .milliseconds(100)
-        files = distant ? Self.distantFiles : 64
+        if steady { files = distant ? Self.distantFiles : 64 }
         // Extra slots require a whole cohort of small, fresh files. At most
         // 800 KiB GET or 100 KiB PUT, with no increase to the ordinary 1 MiB.
         smallLimit = direction == .upload ? 1024 : (distant ? 8192 : 4096)
