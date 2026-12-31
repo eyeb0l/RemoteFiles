@@ -65,6 +65,7 @@ enum TransferIdleDeadline {
     /// Structured children keep the caller occupied until the channel operation drains.
     /// Only positive byte receipts reset the deadline; status/progress UI updates do not.
     static func run<C: Clock, T: Sendable>(idle: Duration, clock: C,
+        timeoutFailure: LockedFlag? = nil,
         close: @escaping @Sendable () -> Void,
         operation: @escaping @Sendable (TransferActivity) async throws -> T) async throws -> T where C.Duration == Duration {
         precondition(idle > .zero)
