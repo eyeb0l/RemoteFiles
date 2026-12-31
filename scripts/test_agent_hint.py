@@ -56,12 +56,18 @@ class AgentHintTests(unittest.TestCase):
                 ("xcodebuild -destination 'generic/platform=iOS Simulator' -only-testing:RemoteFilesUITests build-for-testing",
                  "without launching"),
                 ("for i in 1 2 3; do grep -q done output && break; sleep 5; done", "wait_for_log.py"),
-                ("while ! grep -Fq done output; do sleep 10; done", "wait_for_log.py")]:
+                ("while ! grep -Fq done output; do sleep 10; done", "wait_for_log.py"),
+                ("swift build -c release", "--force-resolved-versions"),
+                ("xcodebuild -project RemoteFiles.xcodeproj -derivedDataPath DD build", "-onlyUsePackageVersionsFromResolvedFile"),
+                ("find ~/Developer -name '*.md'", "git ls-files")]:
             with self.subTest(command=command):
                 self.assertIn(expected, hint(command))
 
     def test_custom_checks_and_non_commands_are_quiet(self):
         for command in ["swift test", "swift test -c release --filter One", "swift test --filter Case --skip-build",
+                        "swift build -j 2 --force-resolved-versions",
+                        "xcodebuild -project RemoteFiles.xcodeproj -derivedDataPath DD -onlyUsePackageVersionsFromResolvedFile build",
+                        "rg pattern Sources/",
                         "swift test --filter One --filter Two", "swift test --scratch-path=custom --filter Case",
                         TEST.replace("iOS Simulator", "iOS"), TEST.replace(" test ", " test-without-building "),
                         TEST + " -configuration Release", TEST + " -only-testing:RemoteFilesTests/Other",

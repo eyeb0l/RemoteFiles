@@ -1151,6 +1151,68 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
                     raise RuntimeError("hooks.finish failed")
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["Lab.xctestrun"])
 
+    def test_provisioning_profile_matching_and_require_direct(self):
+        self.assertTrue(lab.application_id_matches(f"{lab.TEAM}.*", "dev.iris.RemoteFilesLab"))
+        self.assertTrue(lab.application_id_matches(f"{lab.TEAM}.dev.iris.*", "dev.iris.RemoteFilesLab"))
+        self.assertTrue(lab.application_id_matches(f"{lab.TEAM}.dev.iris.RemoteFilesLab", "dev.iris.RemoteFilesLab"))
+        self.assertFalse(lab.application_id_matches(f"{lab.TEAM}.dev.other.*", "dev.iris.RemoteFilesLab"))
+        self.assertFalse(lab.application_id_matches("OTHERTEAM1.*", "dev.iris.RemoteFilesLab"))
+
+        now = lab.datetime.datetime(2026, 12, 31, tzinfo=lab.datetime.timezone.utc)
+        valid_plist = {
+            "Name": "iOS Team Provisioning Profile: *",
+            "UUID": "valid-uuid",
+            "TeamIdentifier": [lab.TEAM],
+            "ExpirationDate": lab.datetime.datetime(2027, 11, 17, tzinfo=lab.datetime.timezone.utc),
+            "Entitlements": {"application-identifier": f"{lab.TEAM}.*"},
+            "ProvisionedDevices": ["UDID-IPAD"],
+        }
+        other_team_plist = {
+            **valid_plist,
+            "UUID": "other-team-uuid",
+            "TeamIdentifier": ["OTHERTEAM1"],
+            "Entitlements": {"application-identifier": "OTHERTEAM1.*"},
+        }
+        expired_plist = {**valid_plist, "UUID": "old-uuid",
+                         "ExpirationDate": lab.datetime.datetime(2026, 1, 1, tzinfo=lab.datetime.timezone.utc)}
+        iphone_only = {**valid_plist, "UUID": "phone-uuid", "ProvisionedDevices": ["UDID-IPHONE"]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            pdir = Path(directory)
+            (pdir / "valid.mobileprovision").write_bytes(b"v")
+            (pdir / "other-team.mobileprovision").write_bytes(b"o")
+            (pdir / "expired.mobileprovision").write_bytes(b"e")
+            (pdir / "phone.mobileprovision").write_bytes(b"p")
+            mapping = {
+                str((pdir / "valid.mobileprovision").resolve()): valid_plist,
+                str((pdir / "other-team.mobileprovision").resolve()): other_team_plist,
+                str((pdir / "expired.mobileprovision").resolve()): expired_plist,
+                str((pdir / "phone.mobileprovision").resolve()): iphone_only,
+            }
+            with patch.object(lab, "decode_profile", side_effect=lambda p: mapping.get(str(p.resolve()))):
+                ipad_matches = lab.matching_profiles("UDID-IPAD", directories=[pdir], now=now)
+                self.assertEqual([m["uuid"] for m in ipad_matches], ["valid-uuid"])
+                missing = lab.matching_profiles("UDID-OTHER", directories=[pdir], now=now)
+                self.assertEqual(missing, [])
+            with patch.object(lab, "decode_profile", side_effect=lambda p: other_team_plist if p.name == "other-team.mobileprovision" else None):
+                self.assertEqual(lab.matching_profiles("UDID-IPAD", directories=[pdir], now=now), [])
+
+        device = {"name": "Iris iPad", "model": "iPad", "type": "iPad", "os": "27.3", "build": "1",
+                  "udid": "UDID-IPAD", "transport": "wifi"}
+        relayed_tailnet = {"Peer": {"p1": {"OS": "iOS", "HostName": "localhost", "DNSName": "iris-ipad.ts.net.",
+                                           "Online": True, "CurAddr": "", "Relay": "lhr", "TailscaleIPs": ["100.64.0.2"]}}}
+        with patch.object(lab, "matching_profiles", return_value=[]), \
+                patch.object(lab, "readiness", return_value=[("locked", True)]):
+            checks = lab.device_checks(device, relayed_tailnet, require_direct=True)
+            by_name = {c["check"]: c for c in checks}
+            self.assertEqual(by_name["profile"]["status"], "fail")
+            self.assertIn("HUMAN:", by_name["profile"]["fix"])
+            self.assertEqual(by_name["tailnet"]["status"], "fail")
+
+        with patch.object(lab, "tailscale_status", return_value=relayed_tailnet):
+            with self.assertRaisesRegex(lab.LabError, "--require-direct"):
+                lab.assert_direct_tailnet(device)
+
 
 if __name__ == "__main__":
     unittest.main()

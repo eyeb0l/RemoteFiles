@@ -313,6 +313,88 @@ def check(name, status, detail, fix=None):
     return {"check": name, "status": status, "detail": detail, "fix": fix}
 
 
+def local_snapshot_count():
+    result = run(["tmutil", "listlocalsnapshots", "/"], check=False, timeout=5)
+    if result.returncode != 0:
+        return 0
+    return sum(1 for line in (result.stdout or "").splitlines() if "com.apple.TimeMachine." in line)
+
+
+def profile_directories():
+    return (
+        Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles",
+        Path.home() / "Library/MobileDevice/Provisioning Profiles",
+    )
+
+
+def decode_profile(path):
+    """Return the parsed plist dict for a .mobileprovision file, or None if unreadable."""
+    result = run(["security", "cms", "-D", "-i", str(path)], check=False, timeout=10)
+    raw = (result.stdout or "").encode("utf-8", errors="ignore")
+    if result.returncode == 0 and raw:
+        try:
+            return plistlib.loads(raw)
+        except Exception:
+            return None
+    return None
+
+
+def application_id_matches(app_id, bundle_id, team=TEAM):
+    if not app_id or "." not in app_id:
+        return False
+    prefix, pattern = app_id.split(".", 1)
+    if team and prefix != team:
+        return False
+    if pattern == "*":
+        return True
+    if pattern.endswith(".*"):
+        return bundle_id.startswith(pattern[:-1])
+    return pattern == bundle_id
+
+
+def matching_profiles(device_udid, bundle_id=LAB_BUNDLE, team=TEAM, directories=None, now=None):
+    """Find non-expired installed provisioning profiles covering device_udid, bundle_id, and team."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    found = []
+    seen = set()
+    for directory in (profile_directories() if directories is None else directories):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.mobileprovision")):
+            resolved = str(path.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            plist = decode_profile(path)
+            if not isinstance(plist, dict):
+                continue
+            expiry = plist.get("ExpirationDate")
+            if isinstance(expiry, datetime.datetime):
+                exp_utc = expiry if expiry.tzinfo else expiry.replace(tzinfo=datetime.timezone.utc)
+                if exp_utc <= now:
+                    continue
+            else:
+                continue
+            teams = plist.get("TeamIdentifier") or []
+            if team and team not in teams:
+                continue
+            entitlements = plist.get("Entitlements") or {}
+            app_id = entitlements.get("application-identifier") or ""
+            if not application_id_matches(app_id, bundle_id, team=team):
+                continue
+            devices = plist.get("ProvisionedDevices") or []
+            if not (plist.get("ProvisionsAllDevices") or device_udid in devices):
+                continue
+            found.append({
+                "path": str(path),
+                "name": plist.get("Name") or path.stem,
+                "uuid": plist.get("UUID") or path.stem,
+                "expires": exp_utc.date().isoformat(),
+                "app_id": app_id,
+            })
+    return found
+
+
 def host_checks():
     checks = []
     load = os.getloadavg()[0]
@@ -320,7 +402,12 @@ def host_checks():
     checks.append(check("host", "warn" if load > 2 * cores else "ok", f"{socket.gethostname()}, load {load:.1f} on {cores} cores",
                         "Builds and device runs crawl at this load; wait or move simulator work to the MacBook Air." if load > 2 * cores else None))
     free = shutil.disk_usage(Path.home()).free / 2**30
-    checks.append(check("disk", "fail" if free < 5 else "warn" if free < 15 else "ok", f"{free:.0f} GiB free on the home volume",
+    snap_note = ""
+    if free < 15:
+        snaps = local_snapshot_count()
+        if snaps:
+            snap_note = f" ({snaps} Time Machine local snapshot(s) may pin deleted blocks until macOS thins them)"
+    checks.append(check("disk", "fail" if free < 5 else "warn" if free < 15 else "ok", f"{free:.0f} GiB free on the home volume{snap_note}",
                         "Free space: macOS purges model caches and builds fail below a few GiB." if free < 15 else None))
     try:
         checks.append(check("xcode", "ok", run(["xcodebuild", "-version"]).stdout.split("\n")[0]))
@@ -368,9 +455,20 @@ def tailnet_peer(status, device):
     return None
 
 
-def device_checks(device, tailnet):
+def device_checks(device, tailnet, require_direct=False):
     checks = [check("device", "ok", f"{device['name']}: {device['model']}, iOS {device['os']} ({device['build']}), {device['udid']}, "
                                     f"{device['transport'] or 'no transport'}")]
+    profiles = matching_profiles(device["udid"])
+    if profiles:
+        best = sorted(profiles, key=lambda item: item["expires"])[-1]
+        checks.append(check("profile", "ok", f"{best['name']} covers {device['udid']} for {LAB_BUNDLE} (expires {best['expires']})"))
+    else:
+        checks.append(check(
+            "profile", "fail",
+            f"no valid provisioning profile covers {device['udid']} for {LAB_BUNDLE}",
+            "HUMAN: sign in to Xcode > Settings > Accounts on this Mac and refresh provisioning profiles; "
+            "do not copy or delete profiles manually because Xcode can evict older duplicate profiles.",
+        ))
     problems = readiness(device)
     for text, human in problems:
         checks.append(check("ready", "fail", text))
@@ -391,7 +489,7 @@ def device_checks(device, tailnet):
     peer = tailnet_peer(tailnet, device)
     if tailnet is not None:
         if peer is None:
-            checks.append(check("tailnet", "warn", f"no Tailscale peer found for {device['name']}",
+            checks.append(check("tailnet", "fail" if require_direct else "warn", f"no Tailscale peer found for {device['name']}",
                                 "Set REMOTEFILES_LAB_PEER to its tailnet host name, or HUMAN: sign the device in to Tailscale."))
         else:
             relayed = peer.get("Online") and not peer.get("CurAddr")
@@ -399,9 +497,12 @@ def device_checks(device, tailnet):
             fix = ("HUMAN: open Tailscale on the device and connect it." if not peer.get("Online") else
                    "Traffic goes through a DERP relay until a direct path forms: fine for faults and UI, but do not record "
                    "throughput from it. Sending a little traffic (`server start`, then a suite) usually upgrades the route." if relayed else None)
-            checks.append(check("tailnet", "ok" if peer.get("Online") and not relayed else "warn",
+            bad_status = "fail" if require_direct else "warn"
+            checks.append(check("tailnet", "ok" if peer.get("Online") and not relayed else bad_status,
                                 f"{(peer.get('DNSName') or peer.get('HostName')).split('.')[0]} {', '.join(peer.get('TailscaleIPs', [])[:1])} "
                                 f"{'online' if peer.get('Online') else 'offline'}, {route}", fix))
+    elif require_direct:
+        checks.append(check("tailnet", "fail", "direct Tailscale route required but Tailscale is unavailable"))
     return checks
 
 
@@ -426,7 +527,7 @@ def doctor(args):
         checks.append(check("device", "fail", "no paired iPhone or iPad", "HUMAN: cable the device to this Mac once, trust it, enable "
                                                                           "Developer Mode, then tick 'Connect via network' in Xcode."))
     for device in devices:
-        checks.extend(device_checks(device, tailnet))
+        checks.extend(device_checks(device, tailnet, require_direct=getattr(args, "require_direct", False)))
     state = read_json(HOME / "server/state.json")
     alive = state and fixture_alive(state)
     if alive:
@@ -1244,6 +1345,8 @@ def build(args):
         command = ["xcodebuild", "build-for-testing", "-project", "RemoteFiles.xcodeproj", "-scheme", args.scheme,
                    "-configuration", args.configuration, "-destination", destination, "-derivedDataPath", str(derived),
                    "-allowProvisioningUpdates", "-onlyUsePackageVersionsFromResolvedFile", "COMPILER_INDEX_STORE_ENABLE=NO"]
+        if getattr(args, "jobs", None):
+            command.extend(["-jobs", str(args.jobs)])
         if args.configuration == "Release":
             # Hosted tests import the app's modules with @testable; this is the "Release with testability" of the
             # performance measurements in docs/PERFORMANCE.md and docs/READER_PERFORMANCE.md.
@@ -1704,12 +1807,23 @@ def selection(args):
     return targets, channel, transfers, fixture
 
 
+def assert_direct_tailnet(device):
+    status = tailscale_status()
+    peer = tailnet_peer(status, device)
+    if not peer or not peer.get("Online") or not peer.get("CurAddr"):
+        route = (f"relay {peer.get('Relay')}" if peer and peer.get("Relay") else "offline or unavailable")
+        raise LabError(f"--require-direct: {device['name']} Tailscale route is not direct ({route}). "
+                       "Do not record throughput until a direct route is established.")
+
+
 def test(args):
     def terminate(number, frame):
         # Unwind stream's process group and the device cleanup on cancellation.
         raise SystemExit(128 + number)
 
     device = resolve_device(args.device)
+    if getattr(args, "require_direct", False):
+        assert_direct_tailnet(device)
     targets, channel, transfers, fixture = selection(args)
     with contextlib.ExitStack() as locks:
         # The build's products stay as they are for the whole run.
@@ -1872,6 +1986,8 @@ def main(argv=None):
 
     sub = commands.add_parser("doctor", help="what is ready, what isn't, and who must fix it")
     sub.add_argument("--json", action="store_true")
+    sub.add_argument("--require-direct", action="store_true",
+                     help="fail if the device's Tailscale route is relayed or offline")
     sub.set_defaults(func=doctor)
 
     sub = commands.add_parser("wait", help="wait until the device is reachable and unlocked")
@@ -1900,6 +2016,7 @@ def main(argv=None):
     sub.add_argument("--scheme", default="RemoteFiles", choices=["RemoteFiles", "RemoteFilesCoreCI", "RemoteFilesAccessibility"])
     sub.add_argument("--configuration", default="Debug", choices=["Debug", "Release"],
                      help="Release is built with testability, as the performance measurements are")
+    sub.add_argument("--jobs", type=int, default=2, help="max parallel compile jobs passed to xcodebuild -jobs (default 2)")
     sub.add_argument("--timeout-minutes", type=int, default=90)
     sub.add_argument("--wait-lock", type=int, default=3600)
     sub.set_defaults(func=build)
@@ -1920,6 +2037,8 @@ def main(argv=None):
     sub.add_argument("--wait-lock", type=int, default=1800)
     sub.add_argument("--timeout-minutes", type=int, default=90)
     sub.add_argument("--test-allowance", type=int, default=600, help="seconds per test before XCTest stops it")
+    sub.add_argument("--require-direct", action="store_true",
+                     help="refuse to run if the device's Tailscale route is relayed or offline")
     sub.add_argument("--no-crash-reports", action="store_true")
     sub.set_defaults(func=test)
 
