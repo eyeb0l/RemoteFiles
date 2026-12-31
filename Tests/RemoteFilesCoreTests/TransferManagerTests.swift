@@ -174,7 +174,19 @@ final class TransferManagerTests: XCTestCase {
             await service.finishClose()
             if interruptRemoval {
                 try await waitUntil { await service.removedPartials.count == 1 }
-                await manager.interrupt(reason: "Forgot the cleanup host") { $0.destination.id == self.other.id }
+                await service.holdClose()
+                var returned = false
+                let second = Task {
+                    await manager.interrupt(reason: "Forgot the cleanup host") { $0.destination.id == self.other.id }
+                    returned = true
+                }
+                try await waitUntil { await service.closing }
+                let duringClose = await service.liveHosts
+                XCTAssertEqual(duringClose, [other.id])
+                XCTAssertFalse(returned, "The second interruption must wait for the new host's own close")
+                await service.finishClose()
+                await second.value
+                XCTAssertTrue(returned)
                 let remaining = await service.liveHosts
                 XCTAssertTrue(remaining.isEmpty, "The second interruption must join its own cleanup session")
             }
@@ -1463,6 +1475,7 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
         self.held = held; self.failures = failures; self.published = published; self.remoteFiles = remoteFiles
         self.holdsClose = holdsClose; self.confirmsBeforeHolding = confirmsBeforeHolding
     }
+    func holdClose() { holdsClose = true }
     func finishClose() { holdsClose = false }
     func release(_ name: String) { held.remove(name) }
     private func isHeld(_ name: String) -> Bool { held.contains(name) }
@@ -1529,9 +1542,9 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
     }
 
     func closeSessionPreservingUnlockedIdentities() async {
-        liveHosts.removeAll()
         closing = true
         while holdsClose { try? await Task.sleep(for: .milliseconds(5)) }
+        liveHosts.removeAll()
         closing = false
         sessionCloses += 1
     }
