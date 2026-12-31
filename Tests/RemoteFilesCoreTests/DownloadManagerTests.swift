@@ -1303,8 +1303,9 @@ final class OverlappedDownloadTests: XCTestCase {
 
     /// Only the first `closed` files have reported a successful CLOSE,
     /// and even those are still inside the transport, before the manager can validate their files.
-    private func closingSelection(payloads: Int = 16, closed: Int = 16, bytes: Int = 8_192, adaptive: Bool = true, nextBytes: Int? = nil)
-        async throws -> (PacedSelection, URL) {
+    /// Each CLOSE follows its payload by another round trip and 6 ms.
+    private func closingSelection(payloads: Int = 16, closed: Int = 16, bytes: Int = 8_192, adaptive: Bool = true, nextBytes: Int? = nil,
+                                  roundTripMS: Int = 150) async throws -> (PacedSelection, URL) {
         let (service, manager, directory) = try await queue(17, bytes: bytes)
         if let nextBytes { await service.put(path(16), Data(repeating: 17, count: nextBytes)) }
         let origin = ContinuousClock.now, clock = OSAllocatedUnfairLock(initialState: origin)
@@ -1319,8 +1320,8 @@ final class OverlappedDownloadTests: XCTestCase {
         let selection = PacedSelection(service: service, manager: manager, ids: ids, paths: entries.map(\.path),
                                        origin: origin, clock: clock)
         try await selection.advance(.start, 0..<16, at: 0)
-        try await selection.advance(.payload, 0..<payloads, at: 150_000)
-        clock.withLock { $0 = origin + .milliseconds(306) }
+        try await selection.advance(.payload, 0..<payloads, at: roundTripMS * 1_000)
+        clock.withLock { $0 = origin + .milliseconds(2 * roundTripMS + 6) }
         let acknowledged = Array(selection.paths.prefix(closed))
         await service.advance(acknowledged)
         try await waitUntil("acknowledged CLOSEs", every: .milliseconds(1)) {
@@ -1337,30 +1338,50 @@ final class OverlappedDownloadTests: XCTestCase {
         ] {
             let (selection, _) = try await closingSelection(payloads: payloads, closed: closed, bytes: bytes,
                                                             adaptive: adaptive, nextBytes: nextBytes)
-            let manager = selection.manager, service = selection.service
-            let write = manager.writeList
-            var first: SavedQueue<ManagedDownload>?
-            manager.writeList = { data, url in
-                if first == nil { first = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: data) }
-                try write(data, url)
-            }
-            await service.advance([path(0)])
-            // No other worker can return. A deferred refill must still run after the existing yield.
-            try await waitUntil("refilling beside delayed returns", every: .milliseconds(1)) {
-                await service.waiting([self.path(16)], at: .start)
-            }
-            manager.writeList = write
-            let saved = try XCTUnwrap(first)
-            XCTAssertEqual(saved.items.map(\.id), selection.ids)
-            XCTAssertEqual(saved.items[0].state, .completed)
-            XCTAssertTrue(saved.items[1..<16].allSatisfy { $0.state == .downloading })
-            XCTAssertEqual(saved.items[16].state, deferRefill ? .queued : .downloading)
-            XCTAssertEqual(manager.activeIDs, Set(selection.ids[1...]))
-            await service.releaseAll()
-            try await idle(manager)
-            try checkBytes(Array(selection.ids.prefix(16)), manager, bytes: bytes)
-            XCTAssertEqual(try Data(contentsOf: manager.completedURL(selection.ids[16])), Data(repeating: 17, count: nextBytes))
+            try await checkFirstRefill(of: selection, bytes: bytes, nextBytes: nextBytes, deferred: deferRefill)
         }
+    }
+
+    func testShortRoundTripsRefillInTheFirstCompletionSave() async throws {
+        // An empty file is timed as half of its EOF probe and CLOSE together, here 8 ms.
+        for (bytes, roundTripMS) in [(8_192, 5), (8_192, 29), (1_000, 29), (64, 99), (0, 5)] {
+            let (selection, _) = try await closingSelection(bytes: bytes, roundTripMS: roundTripMS)
+            try await checkFirstRefill(of: selection, bytes: bytes, nextBytes: bytes, deferred: false)
+        }
+    }
+
+    func testRoundTripsLongEnoughToWidenCanDeferTheFirstRefill() async throws {
+        for (bytes, roundTripMS) in [(8_192, 30), (1_000, 30), (64, 100), (0, 30)] {
+            let (selection, _) = try await closingSelection(bytes: bytes, roundTripMS: roundTripMS)
+            try await checkFirstRefill(of: selection, bytes: bytes, nextBytes: bytes, deferred: true)
+        }
+    }
+
+    /// Let only the first closed file return, and check whether its completion was saved before or with the refill.
+    private func checkFirstRefill(of selection: PacedSelection, bytes: Int, nextBytes: Int, deferred: Bool) async throws {
+        let manager = selection.manager, service = selection.service
+        let write = manager.writeList
+        var first: SavedQueue<ManagedDownload>?
+        manager.writeList = { data, url in
+            if first == nil { first = try JSONDecoder().decode(SavedQueue<ManagedDownload>.self, from: data) }
+            try write(data, url)
+        }
+        await service.advance([path(0)])
+        // No other worker can return. A deferred refill must still run after the existing yield.
+        try await waitUntil("refilling beside delayed returns", every: .milliseconds(1)) {
+            await service.waiting([self.path(16)], at: .start)
+        }
+        manager.writeList = write
+        let saved = try XCTUnwrap(first)
+        XCTAssertEqual(saved.items.map(\.id), selection.ids)
+        XCTAssertEqual(saved.items[0].state, .completed)
+        XCTAssertTrue(saved.items[1..<16].allSatisfy { $0.state == .downloading })
+        XCTAssertEqual(saved.items[16].state, deferred ? .queued : .downloading)
+        XCTAssertEqual(manager.activeIDs, Set(selection.ids[1...]))
+        await service.releaseAll()
+        try await idle(manager)
+        try checkBytes(Array(selection.ids.prefix(16)), manager, bytes: bytes)
+        XCTAssertEqual(try Data(contentsOf: manager.completedURL(selection.ids[16])), Data(repeating: 17, count: nextBytes))
     }
 
     func testDeferredRefillRechecksDeviceRoomAfterTheCompletionSave() async throws {
