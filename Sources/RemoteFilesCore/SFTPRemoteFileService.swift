@@ -1883,10 +1883,15 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         if let pending = session.openingSFTP[role] {
             opening = pending
         } else {
-            // Browsing expects room whenever no other open channel of this connection's could hold the slot.
+            // A copy can keep its file channel between groups while a failed
+            // description retires the other slot. Allow the usual bounded
+            // replacement retry for that closing or recently closed channel.
             let client = session.client
-            let expected = role == .foreground && session.transferChannels.count == 0 && session.helperChannels.count == 0
+            let replacingMetadata = session.sharedChannels.count > 0
+                || session.sharedChannels.lastClosed.map { $0.duration(to: .now) < Self.slotReleaseAllowance } == true
+            let expected = role == .foreground && session.helperChannels.count == 0
                 && session.sftp[.walk] == nil && session.openingSFTP[.walk] == nil
+                && (session.transferChannels.count == 0 || replacingMetadata)
             opening = Task {
                 let sftp = try await self.retryingRefusal(session, expected: expected, replacingShared: true) {
                     try await client.openSFTP(logger: Self.sftpLogger())

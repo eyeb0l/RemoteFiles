@@ -603,15 +603,15 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(metrics.foregroundLoans, 3)
     }
 
-    private func oneSlotWithSlowExit() async throws -> (port: Int, logURL: URL) {
+    private func serverWithSlowExit(sessions: Int) async throws -> (port: Int, logURL: URL) {
         let slowExit = try temporaryFolder().appendingPathComponent("sftp")
         try "#!/bin/sh\n/usr/libexec/sftp-server\nexec </dev/null >/dev/null 2>&1\nsleep 1\n".write(to: slowExit, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowExit.path)
-        return try await startLimitedSSHD(sessions: 1, options: ["ForceCommand=" + slowExit.path])
+        return try await startLimitedSSHD(sessions: sessions, options: ["ForceCommand=" + slowExit.path])
     }
 
     func testLateCopyJoinsALiveWriterOrWaitsForItsOnlySlotWhenTheFirstCopyStops() async throws {
-        let (port, _) = try await oneSlotWithSlowExit()
+        let (port, _) = try await serverWithSlowExit(sessions: 1)
         let source = try await connected(name: "Late reader")
         let bytes = Self.pattern(4_096), path = source.folder + "/source"
         try bytes.write(to: URL(fileURLWithPath: path))
@@ -866,7 +866,15 @@ final class SFTPUploadIntegrationTests: XCTestCase {
     }
 
     @MainActor func testAChannelRetiredDuringAnOrdinaryLoanStillOwnsTheOnlySlotUntilClose() async throws {
-        let (port, log) = try await oneSlotWithSlowExit()
+        try await checkRetiredDescription(sessions: 1)
+    }
+
+    @MainActor func testTheNextGroupCanReplaceRetiredMetadataBesideAnIdleCopyChannel() async throws {
+        try await checkRetiredDescription(sessions: 2)
+    }
+
+    @MainActor private func checkRetiredDescription(sessions: Int) async throws {
+        let (port, log) = try await serverWithSlowExit(sessions: sessions)
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Loan during failure", port: port)
         let root = try uploadFolder(in: fixture), first = try uploadFolder(in: fixture), next = try uploadFolder(in: fixture)
         let manager = try TransferManager(directory: temporaryURL())
@@ -889,12 +897,21 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 try enqueue("valid", in: first)
             }
             _ = try enqueue("next", in: next)
-            try await waitUntil(within: .seconds(5)) { await service.waitingForForegroundUsers }
-            // Only now let the missing file's description fail on the
-            // cached channel. The loan is already waiting for its release.
+            if sessions == 1 {
+                // The loan is already waiting for the cached channel.
+                try await waitUntil(within: .seconds(5)) { await service.waitingForForegroundUsers }
+                XCTAssertEqual(refused.value, 1)
+            } else {
+                // The second slot is now the idle copy channel. The next
+                // group needs the first slot back to describe its source.
+                try await waitUntil(within: .seconds(10)) { completed == ["valid"] }
+                XCTAssertEqual(manager.items.map(\.state), [.transferring, .completed, .queued])
+                let channels = await service.activeTransferChannelCount
+                XCTAssertEqual(channels, 1)
+                XCTAssertEqual(refused.value, 0)
+            }
             let users = await service.foregroundChannelUserCount
             XCTAssertEqual(users, 1)
-            XCTAssertEqual(refused.value, 1)
             XCTAssertEqual(manager.activeIDs, [missing, valid])
             await release.open()
             try await waitUntil(within: .seconds(20)) { manager.activeID == nil }
@@ -915,7 +932,8 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         let metrics = await service.metrics()
         XCTAssertEqual(metrics.connections, 1)
         XCTAssertEqual(metrics.serverSideCopies, 2)
-        XCTAssertEqual(metrics.foregroundLoans, 2)
+        XCTAssertEqual(metrics.foregroundLoans, sessions == 1 ? 2 : 0)
+        if sessions == 2 { XCTAssertEqual(metrics.sftpChannels, 3, "Only the metadata channel is replaced") }
         XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
     }
 
