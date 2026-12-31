@@ -1360,6 +1360,65 @@ final class OverlappedDownloadTests: XCTestCase {
         }
     }
 
+    func testSelectionStillCountsOverlappingReadsWhenLaterRequestsOvertakeThem() async throws {
+        for overtakers in [0, 1, 4] {
+            let selection = try await widenedSelection()
+            try await selection.advance(.start, 16..<32, at: 1_000_000)
+            try await selection.stagger(.payload, 16..<32, from: 1_150_000)
+            // All nine READs are outstanding together at 300 ms. The first eight
+            // return at 310...312.8 ms and the last at 450 ms (64 KiB in 140 ms).
+            try await selection.stagger(.start, 32..<40, from: 1_160_000)
+            try await selection.advance(.start, 40..<41, at: 1_300_000)
+            try await selection.stagger(.payload, 32..<40, from: 1_310_000)
+            let later = 41..<(41 + max(1, overtakers))
+            try await selection.stagger(.start, later, from: 1_314_000)
+            if overtakers > 0 {
+                try await selection.stagger(.payload, later, from: 1_439_000)
+            }
+            try await selection.advance(.payload, 40..<41, at: 1_450_000)
+            try await selection.advance(.close, 16..<32, at: 1_456_000)
+            await selection.checkNoExtraStarts(remaining: 32..<64)
+            if overtakers == 0 {
+                try await selection.advance(.payload, later, at: 1_464_000)
+            }
+            await selection.service.releaseAll()
+            try await idle(selection.manager)
+            try checkBytes(selection.ids, selection.manager, bytes: 8_192)
+        }
+    }
+
+    func testDelayedCallbacksRecheckOnlyReadsThatWereInFlightTogether() {
+        let origin = ContinuousClock.now, bytes: UInt64 = 8_192
+        let ids = (0..<29).map { _ in UUID() }
+        for earlyCount in [4, 5] {
+            var pacing = SmallDownloadPacing()
+            func start(_ rows: Range<Int>, at time: Int) {
+                for row in rows {
+                    pacing.observe(.init(totalBytes: bytes), id: ids[row], listed: bytes, at: origin + .microseconds(time))
+                }
+            }
+            func receive(_ row: Int, at time: Int) {
+                pacing.observe(.init(receivedBytes: bytes, totalBytes: bytes), id: ids[row], listed: bytes,
+                               at: origin + .microseconds(time))
+            }
+            start(0..<16, at: 0)
+            for row in 0..<16 { receive(row, at: 150_000 + 400 * row) }
+            let early = 16..<(16 + earlyCount)
+            start(early, at: 160_000)
+            start(21..<25, at: 300_000)
+            for id in ids.prefix(16) { pacing.completed(id, bytes: bytes) }
+            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(306)), .small)
+            for row in early { receive(row, at: 310_000 + 400 * (row - 16)) }
+            // These four later READs never overlapped the early ones. Their callbacks
+            // reach the actor before four older, timestamped payloads in reverse order.
+            start(25..<29, at: 314_000)
+            for row in 25..<29 { receive(row, at: 464_000 + 400 * (row - 25)) }
+            for row in (21..<25).reversed() { receive(row, at: 450_000 + 400 * (row - 21)) }
+            // Only the five-plus-four group has eight gaps (64 KiB of timed bytes).
+            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(466)), earlyCount == 5 ? nil : .small)
+        }
+    }
+
     func testSelectionChecksNewArrivalsAgainstALiveGrantBeforeTheirOwnCloses() async throws {
         for spacing in [400, 4_000] {
             let selection = try await widenedSelection()
