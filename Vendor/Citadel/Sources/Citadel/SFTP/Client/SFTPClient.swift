@@ -219,6 +219,7 @@ public final class SFTPClient: Sendable {
             if let onBatch {
                 deliveredFilenames.append(contentsOf: name.components.lazy.map(\.filename))
                 try await onBatch(name.components)
+                try Task.checkCancellation()
             } else {
                 names.append(name)
             }
@@ -235,11 +236,12 @@ public final class SFTPClient: Sendable {
                 let response: SFTPResponse
                 do { response = try await next.get() }
                 catch is SFTPMessage.Status where closing != nil {
-                    // Only the surplus READDIR may be rejected after EOF. A status thrown by the
-                    // caller while handling a late batch must still fail the listing.
+                    // A server may reject a surplus READDIR on the exhausted handle. A status thrown
+                    // by the caller while handling a late batch must still fail the listing.
                     continue
                 }
                 guard failure == nil else { continue }
+                try Task.checkCancellation()
                 switch response {
                 case .name(let name) where closing == nil:
                     // RemoteFiles: a server with nothing left to list answers EOF (SFTP v3, section 6.7). A
@@ -282,10 +284,10 @@ public final class SFTPClient: Sendable {
         if let deferringClose {
             // The listing is complete. The caller retires the channel if this fails.
             deferringClose(close.flatMapThrowing { try Self.requireOK($0) })
-            return names
+        } else {
+            try Self.requireOK(try await close.get())
         }
-        try Self.requireOK(try await close.get())
-
+        try Task.checkCancellation()
         return names
     }
     

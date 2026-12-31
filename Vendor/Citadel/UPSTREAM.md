@@ -112,8 +112,9 @@ every issued request is awaited. SFTP v3 does not promise that a server handles 
 order (OpenSSH's sftp-server does), so correctness does not depend on it: each `readdir` takes a distinct
 batch of the server's directory stream, names that arrive after an earlier request's EOF are kept unless
 their exact UTF-8 bytes were already returned (so a rewind cannot repeat entries). Only a surplus
-`readdir` status after EOF is ignored. A batch handler's error still fails the listing.
-After EOF no `readdir` is sent and `SSH_FXP_CLOSE` goes out at once behind
+`readdir` status after EOF is ignored. A batch handler's error still fails the listing, and cancellation
+is checked while consuming replies, when the handler returns and before reporting success, independently
+of refilling the window. After EOF no `readdir` is sent and `SSH_FXP_CLOSE` goes out at once behind
 those still in flight, so draining them costs no extra round trip; its status must still be `ok`. An error
 before EOF, task cancellation, or a reply other than names or EOF (upstream silently ended the listing on
 one) stops new requests, drains those in flight, closes the handle and fails the listing.

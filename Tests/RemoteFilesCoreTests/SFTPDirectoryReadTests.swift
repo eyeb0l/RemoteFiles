@@ -121,15 +121,39 @@ final class SFTPDirectoryReadTests: XCTestCase {
         }
     }
 
-    func testStatusThrownByALateBatchHandlerIsNotASurplusReadRejection() async throws {
-        let (sftp, recorder) = try await openWalk(FakeDirectory(entries: ["late"], failingReaddir: 0, failureCode: 1))
-        do {
-            _ = try await sftp.listDirectory(atPath: "/fake", resolvingPath: false, concurrentReads: 8, onBatch: { _ in
-                _ = try await sftp.sendAttributes(at: "/fake/late").get()
-            })
-            XCTFail("A failed STAT in a batch handler must fail the listing, even after EOF")
-        } catch let error as SFTPMessage.Status { XCTAssertEqual(error.errorCode, .failure) }
-        XCTAssertEqual(recorder.requests.filter { $0 == "close" || $0 == "stat" }, ["close", "stat"])
+    func testCancellationBetweenRefillsStopsCallbacksAndDrainsBeforeThrowing() async throws {
+        // Cancel before the half-window refill, both on the last name and with another queued.
+        for count in [2, 3] {
+            let names = Array(thousand.prefix(count))
+            let (sftp, recorder) = try await openWalk(FakeDirectory(entries: names, batch: 1))
+            let seen = LockedList<String>()
+            let listing = Task {
+                try await sftp.listDirectory(atPath: "/fake", resolvingPath: false, concurrentReads: 8,
+                                             onBatch: { batch in
+                    seen.add(batch[0].filename)
+                    if seen.values.count == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+                })
+            }
+            do { _ = try await listing.value; XCTFail("Cancellation must outlive the final NAME") }
+            catch is CancellationError {}
+            XCTAssertEqual(seen.values, Array(names.prefix(2)))
+            XCTAssertEqual(recorder.requests, ["opendir"] + Array(repeating: "readdir", count: 8) + ["close"])
+        }
+    }
+
+    func testStatusThrownByBatchHandlerIsNotASurplusReadRejection() async throws {
+        for late in [false, true] {
+            let directory = FakeDirectory(entries: ["file"], failingReaddir: late ? 0 : nil, failureCode: 1)
+            let (sftp, recorder) = try await openWalk(directory)
+            do {
+                _ = try await sftp.listDirectory(atPath: "/fake", resolvingPath: false, concurrentReads: 8, onBatch: { _ in
+                    _ = try await sftp.sendAttributes(at: "/fake/file").get()
+                })
+                XCTFail("A failed STAT in a batch handler must fail the listing, even after EOF")
+            } catch let error as SFTPMessage.Status { XCTAssertEqual(error.errorCode, .failure) }
+            XCTAssertEqual(recorder.requests.filter { $0 == "close" || $0 == "stat" },
+                           late ? ["close", "stat"] : ["stat", "close"])
+        }
     }
 
     func testReadErrorFailsListingAfterDrainingAndClosing() async throws {
