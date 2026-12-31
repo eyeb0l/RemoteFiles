@@ -741,7 +741,8 @@ public final class TransferManager {
                 items[index].state = .completed; items[index].message = nil
                 items[index].sentBytes = entry.size ?? items[index].sentBytes
                 items[index].partialVersion = nil; items[index].nameTaken = false
-                if !entry.name.utf8.elementsEqual(item.filename.utf8), UploadRequest.isValidName(entry.name) {
+                // Keep the requested spelling if the server returns a canonically equivalent name.
+                if entry.name != item.filename, UploadRequest.isValidName(entry.name) {
                     items[index].filename = entry.name
                 }
                 if !item.isCopy { removeLocalFiles(item.id) }
