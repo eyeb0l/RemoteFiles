@@ -416,6 +416,19 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
+    func testAnUploadOnAnUnevenRouteKeepsItsWidth() {
+        for marker in [153, 450] {
+            let activity = FolderFileWindow.Activity()
+            activity.enter()
+            var window = FolderFileWindow(activity: activity, capacity: { 512 })
+            window.discovered(files: 5000)
+            window.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(marker)), direction: .upload)
+            let run = RollingServer(upload: true, jitter: { _ in 0.03 }).run(&window, files: 5000)
+            // Thirty-two at a time, eight round trips each, would take 188 s.
+            XCTAssertLessThan(run.seconds, 85, "\(marker) ms marker")
+        }
+    }
+
     func testAnUnevenRouteStillShowsItsQueue() {
         for (trip, jitter, rate) in [(40, 10, 300.0), (40, 10, 100), (150, 30, 300), (150, 30, 60)] {
             let limit = 1.5 * min(0.04, Double(trip) / 2000)
