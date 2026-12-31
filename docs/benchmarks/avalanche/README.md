@@ -124,3 +124,14 @@ The two strict controls deliberately lacked permission to reconcile uncertain up
 ## Interpreting the CSV files
 
 Each row identifies the series, acquisition order, repetition, label, workload, shaping and load. Revision, executable and expected-manifest identifiers are abbreviated. Fields ending in MS are milliseconds. Disk MB is decimal. Peak MiB is binary. CPU, energy and disk counts describe the client process, excluding the verifier. The relay counts encrypted TCP stream bytes during the interval. Requests include expected EOF and missing-name replies. Outstanding counts include other SFTP work captured in the same process. Browser samples are included only where requested. A blank field means that the metric was unavailable or inapplicable. A shutdown error occurs after the measured interval and is retained as a qualification even if verification succeeded.
+
+## Reporting saved runs
+
+From the repository root, use Python 3.9 or newer with one complete schema 3 Release campaign per JSONL file. Counters must be enabled and package pins must match `Package.resolved`. Choose public, lower-case filename stems and arm labels because both appear in the output.
+
+```sh
+python3 -B scripts/avalanche_report.py csv comparison.jsonl > samples.csv
+python3 -B scripts/avalanche_report.py summary comparison.jsonl --pair old new --runs 5 > comparison.md
+```
+
+`csv` accepts multiple files and keeps campaigns separate. `summary` reports every arm in one file. With `--pair`, use exact arm labels. Each run contributes a change (new − old) for each metric and a wall-time speed-up (old ÷ new) before the report calculates medians and ranges. Use `--runs` to catch a missing final round. The reader also accepts folder and wide-window results recorded by an extended harness.

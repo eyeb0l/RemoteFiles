@@ -1,0 +1,339 @@
+"""Run with python3 -B -m unittest discover -s scripts -p test_avalanche_report.py."""
+from contextlib import redirect_stderr, redirect_stdout
+import csv
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import avalanche_report as report
+import benchmark_avalanche as bench
+
+
+PINS = bench.sha256(bench.ROOT / "Package.resolved")
+HEADER = """series order run arm case mbit jitterMS browse load1 revision executable manifest wallMS verifiedMS
+stateCheckMS verifyMS firstMS enqueuedMS preparedMS discoveredMS filesPerSecond payloadBytes payloadMbit
+clientBytes serverBytes requests meanOutstanding maxOutstanding filesActive peakReadAllowance queueSaves
+queueSaveMS journalCommits journalChanges parentSaves mainMS cpuMS peakMiB diskWriteMB energyJ
+peakMainLatenessMS ticksLate16ms browserSamples browserP95MS browserTailMS shutdownErrors""".split()
+
+
+def fixture(label="base", run=1, position=1, wall=100, spec="selection:2:64:wide:0:cold"):
+    case = bench.Case.parse(spec)
+    payload = case.payload()
+    digest = "a" if label == "base" else "b"
+    operations = {name: dict(count=2, failed=0, eof=0, outstanding=0, totalLatencyUS=2000,
+                             latencyHistogram=[0, 2]) for name in ("OPEN", "READ", "CLOSE")}
+    empty = dict(saves=0, writes=0, totalNS=0, inFlight=0, encodingFailures=0, writeFailures=0,
+                 fallbackWrites=0, fallbackFailures=0)
+    return dict(
+        label=label, position=position, run=run, case=spec, schema=3, verified=True, campaign="private-campaign",
+        started=f"private-{spec}-{run}-{position}", load=[10, 5, 1], runnerSHA256="1" * 64, manifestSHA256="2" * 64,
+        environment=dict(machine="private-machine", os="private-os", sshd="private-server", xcode="private-xcode"),
+        build=dict(schema=3, dirty=False, revision=digest * 40, binarySHA256=digest * 64, pinsSHA256=PINS,
+                   sourceDeltaSHA256=hashlib.sha256().hexdigest(), flags=bench.FLAGS, swift="private-compiler"),
+        link=dict(browse=False, idleBrowser=False, counters=True, mbit=0, jitterMS=0, seed=0, stallMS=0, stallEveryBytes=0),
+        settings=dict(width=2, credit=256, adaptive=0),
+        network=dict(complete=True, errors=0, warmupErrors=0, teardownErrors=0, activeAtExit=0,
+                     client_to_server_bytes=300, server_to_client_bytes=payload + 272),
+        times=dict(firstMS=10, lastMS=wall - 1, wallMS=wall, stateCheckMS=2, requestCaptureMS=wall,
+                   enqueuedMS=5, preparedMS=1, discoveredMS=2, lastBatchPeakFiles=2, lastBatchPeakReadBytes=130),
+        payloadBytes=payload, filesPerSecond=case.count * 1000 / wall, payloadMbit=payload * .008 / wall,
+        overheadBytes=572, verifiedMS=wall + 5, verifyMS=3, sourceCheckMS=8,
+        requests=dict(total=6, outstanding=0, maximumOutstanding=2, operations=operations, latencyBucketUpperBoundsUS=[50]),
+        requestsPerFile=6 / case.count, meanOutstanding=6 / wall, requestScope="transfer",
+        persistence=dict(downloads=dict(empty, writes=1, saves=1, totalNS=1234567), transfers=empty),
+        resources=dict(cpuMS=40, mainThreadCPUMS=20, processPeakFootprintBytes=11 << 20, diskWriteBytes=2500000,
+                       maxMainDelayMS=24, mainTicksOver16msLate=1, processEnergyJ=.5),
+        browseStarts=0, browseCompletions=0, browseMS=[], metadata="/private/home/account",
+    )
+
+
+def folder_fixture(mode, shape, width=32):
+    # Build the raw receipt independently of the runner's enabled modes.
+    row = fixture(f"trial@{width}:1048576", spec="selection:2:1024:wide:150:cold")
+    row.update(case=f"{mode}:2:1024:{shape}:150:cold", settings=dict(width=width, credit=1048576),
+               folder=dict(peakFiles=1, journalCommits=2, journalChanges=5, parentSaves=3, parentBytes=100))
+    row["persistence"]["downloads"] = row["persistence"]["transfers"].copy()
+    row["times"].update(lastBatchPeakFiles=1, lastBatchPeakReadBytes=1025)
+    if mode == "folderput":
+        net = row["network"]
+        net["client_to_server_bytes"], net["server_to_client_bytes"] = (
+            net["server_to_client_bytes"], net["client_to_server_bytes"])
+        operations = row["requests"]["operations"]
+        operations["WRITE"] = operations.pop("READ")
+    return row
+
+
+def paired():
+    # Median of paired changes is zero, while subtracting arm medians gives -100.
+    walls = {"base": [100, 400, 300], "trial": [200, 100, 300]}
+    rows = []
+    for run, order in enumerate((("base", "trial"), ("trial", "base"), ("base", "trial")), 1):
+        for position, arm in enumerate(order, 1):
+            row = fixture(arm, run, position, walls[arm][run - 1])
+            if arm == "trial":
+                row["settings"].update(width=4, credit=512, adaptive=1)
+                row["resources"].update(cpuMS=60, processPeakFootprintBytes=12 << 20)
+            rows.append(row)
+    return rows
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+
+    def write(self, rows, name="public"):
+        path = self.root / (name + ".jsonl")
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        return path
+
+    def test_csv_contract_and_no_private_fields(self):
+        row = fixture()
+        row["network"]["teardownErrors"] = 2
+        path = self.write([row])
+        raw = report.extract([path], PINS)
+        self.assertNotIn("\r", raw)
+        header, data = list(csv.reader(io.StringIO(raw)))
+        self.assertEqual(header, HEADER)
+        self.assertEqual(data, list(map(str, [
+            "public", 1, 1, "base", row["case"], 0, 0, 0, 10.0, "a" * 12, "a" * 16, "2" * 16,
+            100.0, 105.0, 2.0, 3.0, 10.0, 5.0, 1.0, 2.0, 20.0, 128, .0102, 300, 400, 6, .06, 2,
+            2, 130, 1, 1.2346, "", "", "", 20.0, 40.0, 11.0, 2.5, .5, 24.0, 1, 0, "", "", 2,
+        ])))
+        markdown = report.summary(path, PINS)
+        for output in (raw, markdown):
+            self.assertNotIn("private", output)
+            self.assertNotIn(str(self.root), output)
+        self.assertIn("| Teardown errors | 2 |", markdown)
+        self.assertIn("| Verified ms | 105.000 |", markdown)
+        self.assertIn("Warm primes SSH", markdown)
+        self.assertIn("Cold omits", markdown)
+        self.assertIn("source recheck is separate", markdown)
+        self.assertNotIn("speed-up", markdown)
+
+    def test_pair_by_run_not_file_order_or_ratio_of_medians(self):
+        rows = paired()
+        rows[0]["network"]["teardownErrors"] = 2
+        rows[1]["load"][0] = 10.00001
+        path = self.write([rows[i] for i in (5, 1, 2, 0, 4, 3)])
+        text = report.summary(path, PINS, ("base", "trial"), runs=3)
+        self.assertIn("| Wall ms | 300.000 [100.000, 400.000] | 200.000 [100.000, 300.000] | "
+                      "0.000 [-300.000, 100.000] |", text)
+        self.assertIn("speed-up (×) 1.000 [0.500, 4.000]", text)
+        self.assertIn("AB/BA 2/1", text)
+        self.assertIn("Wins/ties/losses 1/1/1", text)
+        self.assertIn("| Load > 10 | 0 | 1 |", text)
+        self.assertIn("| Teardown errors | 2 | 0 |", text)
+        self.assertIn("2 / 256 / 0 | 4 / 512 / 1", text)
+        self.assertIn("20.000 [20.000, 20.000]", text)
+        self.assertIn("| Peak MiB | 11.000 [11.000, 11.000] | 12.000 [12.000, 12.000] | 1.000", text)
+        self.assertEqual([int(r["run"]) for r in csv.DictReader(report.extract([path], PINS).splitlines())],
+                         [3, 1, 2, 1, 3, 2])
+
+    def test_multiple_cases_keep_arms_and_settings_separate(self):
+        rows = []
+        for width, state in ((2, "cold"), (3, "warm")):
+            for i, arm in enumerate(("one", "two", "three"), 1):
+                row = fixture(arm, position=i, spec=f"selection:2:mixed:wide:10:{state}")
+                row["settings"]["width"] = width
+                rows.append(row)
+        path = self.write(rows)
+        text = report.summary(path, PINS, ("one", "three"))
+        self.assertEqual(text.count("n = 1 per arm"), 2)
+        self.assertEqual(text.count("| Metric | `one` | `two` | `three` | Paired delta |"), 2)
+        for pair in (("one", "one"), ("one", "Three"), ("one", "typo")):
+            with self.subTest(pair=pair), self.assertRaises(report.Invalid):
+                report.summary(path, PINS, pair)
+
+    def test_browse_percentile_excludes_tail_and_does_not_pool_missing_runs(self):
+        rows = [fixture(run=i) for i in (1, 2)]
+        for row in rows:
+            row["link"]["browse"] = True
+            row["requestScope"] = "with-browser"
+            row.pop("overheadBytes")
+            row.update(browseStarts=1, browseElapsedAtCutoffMS=20, trailingBrowseMS=120, browseNoCompletions=True)
+        rows[0].update(browseMS=list(range(20, 0, -1)), browseStarts=21, browseCompletions=20, browseNoCompletions=False)
+        rows[1]["resources"].pop("processPeakFootprintBytes")
+        path = self.write(rows)
+        a, b = csv.DictReader(io.StringIO(report.extract([path], PINS)))
+        self.assertEqual((a["browserP95MS"], a["browserTailMS"], b["browserP95MS"], b["peakMiB"]),
+                         ("19.0", "120.0", "", ""))
+        text = report.summary(path, PINS)
+        self.assertIn("| Listing p95 ms | unavailable (1/2 recorded) |", text)
+        self.assertIn("| Peak MiB | unavailable (1/2 recorded) |", text)
+
+    def test_folder_window_and_journal(self):
+        row = folder_fixture("folderget", "wide", width=192)
+        data, = csv.DictReader(io.StringIO(report.extract([self.write([row])], PINS)))
+        self.assertEqual((data["arm"], data["case"]), ("trial@192:1048576", "folderget:2:1024:wide:150:cold"))
+        self.assertEqual([data[k] for k in ("filesActive", "journalCommits", "journalChanges", "parentSaves")],
+                         ["1", "2", "5", "3"])
+        row["folder"]["peakFiles"] = 3
+        with self.assertRaises(report.Invalid):
+            report.extract([self.write([row])], PINS)
+
+    def test_folder_checks_preserve_mode_and_require_bytes_in_the_right_direction(self):
+        enabled = bench.LIMITS.copy()
+        for mode in ("folderget", "folderput"):
+            for shape in ("tree", "project", "deep", "extreme"):
+                with self.subTest(mode=mode, shape=shape):
+                    row = folder_fixture(mode, shape)
+                    path = self.write([row])
+                    self.assertIn(f"## `{row['case']}`", report.summary(path, PINS))
+                    data, = csv.DictReader(io.StringIO(report.extract([path], PINS)))
+                    self.assertEqual(data["case"], row["case"])
+                    # Preserve the total and overhead so only the direction check can fail.
+                    net = row["network"]
+                    net["client_to_server_bytes"], net["server_to_client_bytes"] = (
+                        net["server_to_client_bytes"], net["client_to_server_bytes"])
+                    with self.assertRaises(report.Invalid):
+                        report.extract([self.write([row])], PINS)
+                    if mode not in enabled:
+                        with self.assertRaises(ValueError):
+                            bench.Case.parse(row["case"])
+        self.assertEqual(bench.LIMITS, enabled)
+
+    def test_folder_admission_limits_and_spelling_do_not_relax_pipeline_checks(self):
+        for mode in ("folderget", "folderput"):
+            for fields in ("50000:0:tree:0:warm", "64:1073741824:extreme:0:cold", "10:mixed:project:10:warm"):
+                spec = f"{mode}:{fields}"
+                case, _ = report.report_case(spec)
+                self.assertEqual(bench.describe(case), spec)
+            for fields in ("50001:0:wide:0:cold", "65:1073741824:tree:0:warm", "2:64:bogus:150:cold",
+                           "02:64:tree:0:cold", "2:064:tree:0:cold", "2:64:tree:00:cold"):
+                with self.subTest(mode=mode, fields=fields), self.assertRaises(ValueError):
+                    report.report_case(f"{mode}:{fields}")
+        for mode in ("pipeget", "pipeput", "foldergets", "folder"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                report.report_case(f"{mode}:2:1024:tree:0:cold")
+
+    def test_computed_copy_path_must_match_the_record(self):
+        row = fixture(spec="copy:2:64:wide:0:warm")
+        row["settings"].pop("adaptive")
+        row.pop("overheadBytes")
+        row["copy"] = dict(fileOperations=2, serverSideCopies=2, bytesSent=0, bytesReceived=0)
+        row["copyPath"] = "copy-data"
+        q = row["persistence"]
+        q["downloads"], q["transfers"] = q["transfers"], q["downloads"]
+        op = row["requests"]["operations"]["OPEN"]
+        handles = dict(op, count=4, latencyHistogram=[0, 4], totalLatencyUS=4000)
+        row["requests"].update(total=12, operations={"OPEN": handles, "CLOSE": handles, "HARDLINK": op, "COPY-DATA": op})
+        row.update(requestsPerFile=6, meanOutstanding=.12)
+        self.assertIn("Copy path `copy-data`", report.summary(self.write([row]), PINS))
+        row["copyPath"] = "streamed"
+        with self.assertRaisesRegex(report.Invalid, "copy path"):
+            report.summary(self.write([row]), PINS)
+
+    def test_invalid_or_unverified_rows_fail_closed(self):
+        changes = [
+            ("schema", 2), ("verified", 1), ("verified", False), ("unsupported", "skipped"), ("error", "failure"),
+            ("build.schema", 2), ("build.pinsSHA256", "c" * 64), ("build.revision", "/private/path"),
+            ("build.flags", ["-c", "debug"]), ("build.dirty", True), ("build.sourceDeltaSHA256", "0" * 64),
+            ("build.binarySHA256", "bad"), ("manifestSHA256", "x" * 64), ("campaign", ""),
+            ("case", "selection:02:64:wide:0:cold"), ("case", "selection:2:064:wide:0:cold"),
+            ("case", "selection:2:64:wide:00:cold"), ("case", "selection:2:64:wide:0:Cold"),
+            ("case", "selection:2:64:tree:0:cold"), ("case", "selection:2:mixed:wide:0:cold"),
+            ("label", "base@02"), ("label", "base@3"), ("label", "base@2:512"), ("label", "=formula"),
+            ("label", "base\nsecret"), ("run", True), ("position", 0), ("settings.width", 0),
+            ("load", [float("nan"), 1, 1]), ("link.counters", False), ("link.mbit", "10"),
+            ("link.stallMS", 10), ("requestScope", "with-browser"), ("payloadBytes", 127),
+            ("filesPerSecond", 2), ("payloadMbit", 512), ("requestsPerFile", 5), ("meanOutstanding", 9),
+            ("verifiedMS", 113), ("sourceCheckMS", -1), ("times.firstMS", 0), ("times.lastMS", 102),
+            ("times.stateCheckMS", -1), ("times.requestCaptureMS", 0), ("times.discoveredMS", "/private/path"),
+            ("resources.cpuMS", float("inf")), ("resources.mainThreadCPUMS", True), ("resources.diskWriteBytes", -3),
+            ("network.complete", False), ("network.activeAtExit", 1), ("network.errors", 1),
+            ("network.warmupErrors", 1), ("network.teardownErrors", -1), ("network.server_to_client_bytes", 127),
+            ("network.client_to_server_bytes", "=formula"), ("overheadBytes", 573), ("requests.total", 7),
+            ("requests.outstanding", 1), ("requests.maximumOutstanding", 7),
+            ("requests.operations.READ.latencyHistogram", [1, 0]), ("requests.operations.READ.latencyHistogram", [2]),
+            ("requests.operations.CLOSE.failed", 1), ("requests.operations.CLOSE.eof", 1),
+            ("persistence.downloads.inFlight", 1), ("persistence.downloads.writes", 0),
+            ("persistence.transfers.fallbackFailures", 1), ("browseStarts", 1), ("browseMS", [1]),
+        ]
+        for key, value in changes:
+            with self.subTest(key=key, value=value), self.assertRaises(report.Invalid):
+                row = fixture()
+                target = row
+                *parts, name = key.split(".")
+                for part in parts:
+                    target = target[part]
+                target[name] = value
+                report.extract([self.write([row])], PINS)
+
+    def test_missing_critical_fields_and_ambiguous_json(self):
+        for key in ("verified", "requests", "network", "environment", "link", "settings", "build", "sourceCheckMS"):
+            with self.subTest(key=key), self.assertRaises(report.Invalid):
+                row = fixture()
+                row.pop(key)
+                report.extract([self.write([row])], PINS)
+        row = fixture()
+        row["network"].pop("teardownErrors")
+        with self.assertRaises(report.Invalid):
+            report.extract([self.write([row])], PINS)
+        path = self.write([])
+        for raw in ("", "\n", "[1]", "{", '{"verified":false,' + json.dumps(fixture())[1:]):
+            path.write_text(raw)
+            with self.subTest(raw=raw[:15]), self.assertRaises(report.Invalid):
+                report.extract([path], PINS)
+
+    def test_reject_mixed_campaigns_settings_builds_or_manifests(self):
+        for key, value in [
+            ("campaign", "another"), ("runnerSHA256", "3" * 64), ("environment", dict(fixture()["environment"], os="other")),
+            ("manifestSHA256", "2" * 63 + "3"), ("link", dict(fixture()["link"], seed=3)),
+            ("settings", dict(fixture()["settings"], width=3)), ("label", "misspelt"),
+            ("build", dict(fixture()["build"], binarySHA256="d" * 64)),
+            ("build", dict(fixture()["build"], swift="other")),
+        ]:
+            with self.subTest(key=key), self.assertRaises(report.Invalid):
+                rows = paired()
+                rows[-2][key] = value
+                report.summary(self.write(rows), PINS, ("base", "trial"))
+
+    def test_detect_missing_and_duplicated_samples_and_order(self):
+        rows = paired()
+        duplicate = dict(rows[0], started="different-start")
+        for bad in (rows[:-1], rows[2:], rows[:2] + rows[4:], rows + [duplicate],
+                    rows[:1] + [dict(rows[1], started=rows[0]["started"])] + rows[2:],
+                    [dict(rows[0], position=2)] + rows[1:],
+                    rows[:2] + [dict(rows[2], position=2), dict(rows[3], position=1)] + rows[4:]):
+            with self.subTest(length=len(bad)), self.assertRaises(report.Invalid):
+                report.extract([self.write(bad)], PINS)
+        with self.assertRaises(report.Invalid):
+            report.extract([self.write(rows[:-2])], PINS, runs=3)
+
+    def test_independent_historical_fixtures_are_never_paired(self):
+        first = self.write([fixture()])
+        second = self.write([dict(fixture(), campaign="second", manifestSHA256="3" * 64)], "historical")
+        data = list(csv.DictReader(io.StringIO(report.extract([first, second], PINS))))
+        self.assertEqual([r["manifest"] for r in data], ["2" * 16, "3" * 16])
+        self.assertEqual([r["series"] for r in data], ["public", "historical"])
+        with self.assertRaises(report.Invalid):
+            report.extract([first, self.write([fixture()], "split")], PINS)
+        with self.assertRaises(report.Invalid):
+            report.extract([first, first], PINS)
+        with self.assertRaises(report.Invalid):
+            report.extract([self.write([fixture()], "-bad")], PINS)
+
+    def test_cli_does_not_emit_partial_output_or_raw_errors(self):
+        good = self.write([fixture()])
+        bad = self.write([dict(fixture(), verified=False, error="/private/home/account")], "broken")
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as failure:
+                report.main(["csv", str(good), str(bad)])
+        self.assertEqual(failure.exception.code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("broken, line 1", err.getvalue())
+        self.assertNotIn("private", err.getvalue())
+        self.assertNotIn(str(self.root), err.getvalue())
+        with redirect_stdout(io.StringIO()) as out:
+            report.main(["summary", str(self.write(paired())), "--runs", "3", "--pair", "base", "trial"])
+        self.assertIn("6 verified samples", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
