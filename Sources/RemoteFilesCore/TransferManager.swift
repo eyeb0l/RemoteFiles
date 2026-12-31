@@ -439,16 +439,15 @@ public final class TransferManager {
         }
         return used
     }
+    private func canHandOff(_ group: Group) -> Bool {
+        guard group.closing == nil, cleanups.isEmpty, isForeground, !stopped,
+              let next = items.first(where: { $0.state == .queued }), let context = contexts[next.id] else { return false }
+        return group.serves(next, context: context) && group.overlapping == canOverlap(next, context: context)
+    }
+
     /// Keep the group installed across every await. In particular, an arrival while a
     /// channel or connection is closing must never start on that connection.
     private func finish(_ group: Group) async {
-        if group.closing == nil, cleanups.isEmpty, isForeground, !stopped,
-           let next = items.first(where: { $0.state == .queued }), let context = contexts[next.id],
-           group.serves(next, context: context), group.overlapping == canOverlap(next, context: context) {
-            // No suspension between deciding to reuse the channels and starting the next group.
-            advance(after: group, reusing: group.channels)
-            return
-        }
         if let channels = group.channels, let batched = group.service as? any BatchedTransferring {
             // In particular, return the only SFTP slot before a foreground partial removal.
             if let read = channels.read { await batched.endSnapshotBatch(read) }
@@ -456,7 +455,7 @@ public final class TransferManager {
         }
         await group.closing?.value
         await cleanUpAndClose(group)
-        advance(after: group, reusing: nil)
+        advance(after: group, reusing: nil, alreadySaved: true)
     }
 
     private func cleanUpAndClose(_ group: Group?) async {
@@ -503,13 +502,16 @@ public final class TransferManager {
         return closing
     }
 
-    private func advance(after group: Group, reusing channels: Channels?) {
+    private func advance(after group: Group, reusing channels: Channels?, alreadySaved: Bool = false) {
         lastGroup = (group.leader.id, items.filter { isActive($0.id) })
-        for (id, attempt) in group.attempts where attempt.removeWhenFinished { removeRecord(id) }
+        var changed = false
+        for (id, attempt) in group.attempts where attempt.removeWhenFinished { removeRecord(id); changed = true }
         self.group = nil
         activeIDs.removeAll()
         activeID = nil
-        if !startNext(reusing: channels) { publish() }
+        if !startNext(reusing: channels) {
+            if changed || !alreadySaved { publish() } else { didChange?() }
+        }
     }
 
     /// Queued work starts only while foregrounded, where trust and unlock prompts can be shown.
@@ -741,7 +743,7 @@ public final class TransferManager {
     }
 
     private func run(_ item: ManagedTransfer, context: JobContext, attempt: Attempt, in group: Group) async {
-        var requeued = false
+        var requeued = false, discardStage = false
         do {
             let entry = try await send(item, attempt: attempt, in: group)
             group.accepting = false
@@ -755,7 +757,7 @@ public final class TransferManager {
                 if entry.name != item.filename, UploadRequest.isValidName(entry.name) {
                     items[index].filename = entry.name
                 }
-                if !item.isCopy { removeLocalFiles(item.id) }
+                discardStage = !item.isCopy
                 arrivals[item.destination.id.uuidString + "|" + item.directory, default: 0] += 1
                 context.onCompletion?(items[index])
             } else { try Task.checkCancellation() }
@@ -778,12 +780,17 @@ public final class TransferManager {
         }
         if !requeued { contexts.removeValue(forKey: item.id) }
         attempt.returned = true
-        if group.attempts.values.allSatisfy(\.returned) {
-            updateStatus()
-            await finish(group)
+        let last = group.attempts.values.allSatisfy(\.returned)
+        let handOff = last && canHandOff(group)
+        // Commit the result before deleting the staged file or awaiting a peer's
+        // cleanup. A synchronous handoff still saves it together with the next start.
+        if handOff {
+            advance(after: group, reusing: group.channels)
         } else {
             publish()
         }
+        if discardStage { removeLocalFiles(item.id) }
+        if last && !handOff { await finish(group) }
     }
 
     private func failed(_ item: ManagedTransfer, error: Error, attempt: Attempt, context: JobContext) {

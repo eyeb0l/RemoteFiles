@@ -1529,6 +1529,8 @@ actor OverlappingUploadFixture: OverlappedRemoteFileUploading, FakeFileService, 
     private var live = 0
     private var released = Set<String>()
     private var unblocked = false
+    private var holdsRemovals = false
+    func holdRemovals(_ value: Bool) { holdsRemovals = value }
     private var failures: [String: Error]
     private let sizes: [String: UInt64]
     private var previous = [String: DownloadProgressHandler]()
@@ -1597,6 +1599,7 @@ actor OverlappingUploadFixture: OverlappedRemoteFileUploading, FakeFileService, 
     func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
         XCTAssertEqual(live, 0, "Cleanup overlapped an outstanding worker")
         removed.append(partialName)
+        while holdsRemovals { try await Task.sleep(for: .milliseconds(5)) }
     }
     func closeSessionPreservingUnlockedIdentities() async { closes += 1 }
     func disconnect() async { disconnects += 1 }
@@ -1756,6 +1759,58 @@ extension TransferManagerTests {
         XCTAssertEqual(manager.items.map(\.sentBytes), [123_456, 8])
         let ended = await service.ended
         XCTAssertEqual(ended.count, 4, "Both ends of each batch were retired once")
+    }
+
+    func testPublicationIsDurableWhileACancelledPeersRemovalIsStillPending() async throws {
+        struct Locked: Error {}
+        for copy in [false, true] {
+            for locked in [false, true] {
+                let directory = temporaryURL(), service = OverlappingUploadFixture()
+                let manager = try TransferManager(directory: directory)
+                manager.progressSaveInterval = .seconds(3_600)
+                await service.holdRemovals(true)
+                let ids: [UUID]
+                if copy {
+                    ids = try ["a", "b"].map { name in
+                        try manager.enqueueCopy(of: .init(name: name, path: "/data/" + name, kind: .file, size: 8),
+                                                from: other, to: profile, directory: "/srv", service: service)
+                    }
+                } else {
+                    ids = try await heldUploads([8, 8], manager: manager, service: service)
+                }
+                try await waitUntil { await service.waiting.count == 2 }
+                manager.cancel(ids[0])
+                try await waitUntil { manager.items[0].partialVersion == nil }
+                let staged = Self.stagedFile(manager.items[1], in: directory)
+                let write = manager.writeList, existedAtSave = LockedList<Bool>()
+                manager.writeList = { bytes, url in
+                    existedAtSave.add(FileManager.default.fileExists(atPath: staged.path))
+                    if locked { throw Locked() }
+                    try write(bytes, url)
+                }
+                await service.release([ids[1]])
+                try await waitUntil { await service.removed.count == 1 }
+                XCTAssertEqual(manager.activeIDs, Set(ids))
+                XCTAssertEqual(existedAtSave.values, [!copy], "The staged upload lives through its terminal save")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+                let killed = temporaryURL()
+                try FileManager.default.copyItem(at: directory, to: killed)
+                await service.holdRemovals(false)
+                try await waitUntil { manager.activeID == nil }
+                let primary = try XCTUnwrap(Self.readList(killed.appendingPathComponent(TransferManager.listName)))
+                XCTAssertEqual(primary.items[1].state, locked ? .transferring : .completed)
+                let fallback = try Self.readList(killed.appendingPathComponent(TransferManager.unsavedListName))
+                XCTAssertEqual(fallback != nil, locked)
+                if locked {
+                    XCTAssertGreaterThan(try XCTUnwrap(fallback).revision, primary.revision)
+                    XCTAssertEqual(fallback?.items[1].state, .completed)
+                }
+                let reopened = try TransferManager(directory: killed)
+                XCTAssertEqual(reopened.items.map(\.state), [.cancelled, .completed])
+                XCTAssertNil(reopened.items[1].partialVersion)
+                XCTAssertEqual(reopened.items[1].sentBytes, 8)
+            }
+        }
     }
 
     func testOneFailureDoesNotCancelOrReplayOtherWritesAndOnlyIrrecoverableBytesAreRemoved() async throws {
