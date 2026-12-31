@@ -646,6 +646,68 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         }
     }
 
+    @MainActor func testCancelledReplaceChecksItsClosedHandleAndParentAfterTheBackupProbes() async throws {
+        enum Change { case none, tooLong, matchingButUnissued, permissions, directory }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Stopped writer")
+        let data = Data("original".utf8)
+        for change in [Change.none, .tooLong, .matchingButUnissued, .permissions, .directory] {
+            let folder = try uploadFolder(in: fixture), manager = try TransferManager(directory: temporaryURL())
+            manager.setForeground(false)
+            let id = try await manager.enqueueUpload(consuming: stage(data, modified: .now), named: "report",
+                                                     to: profile, directory: folder, conflict: .replace, service: service)
+            let part = URL(fileURLWithPath: folder + "/" + UploadRequest.partialName(for: id))
+            let checked = LockedTestFlag(), proceed = ListingGate()
+            manager.didChange = { [weak manager] in
+                guard let manager, let row = manager.items.first, row.state == .transferring,
+                      row.partialVersion != nil, row.sentBytes == 0 else { return }
+                manager.cancel(id)
+            }
+            UploadCleanupProbe.$observer.withValue({ event in
+                guard case .checkedBackups = event else { return }
+                _ = checked.setOnce()
+                await proceed.wait()
+            }) { manager.setForeground(true) }
+            do {
+                try await waitUntil { checked.isSet || manager.activeID == nil }
+                XCTAssertTrue(checked.isSet)
+                manager.didChange = nil
+                XCTAssertEqual(try Data(contentsOf: part), Data())
+                var occupant = Data()
+                switch change {
+                case .none: break
+                case .tooLong, .matchingButUnissued:
+                    occupant = change == .tooLong ? Data(repeating: 7, count: 1_024) : Data(data.prefix(3))
+                    try occupant.write(to: part, options: .atomic)
+                case .permissions:
+                    let attrs = try FileManager.default.attributesOfItem(atPath: part.path)
+                    let mode = try XCTUnwrap(attrs[.posixPermissions] as? NSNumber).intValue
+                    try FileManager.default.setAttributes([.posixPermissions: mode ^ 0o040], ofItemAtPath: part.path)
+                case .directory:
+                    let moved = try uploadFolder(in: fixture) + "/moved"
+                    try FileManager.default.moveItem(atPath: folder, toPath: moved)
+                    try FileManager.default.createSymbolicLink(atPath: folder, withDestinationPath: moved)
+                }
+                await proceed.open()
+                try await waitUntil { manager.activeID == nil }
+                XCTAssertEqual(manager.items[0].state, .cancelled)
+                XCTAssertNotEqual(manager.items[0].partialName, part.lastPathComponent)
+                if change == .none { XCTAssertFalse(FileManager.default.fileExists(atPath: part.path)) }
+                else { XCTAssertEqual(try Data(contentsOf: part), occupant) }
+                if change == .matchingButUnissued {
+                    try manager.retry(id, profiles: [profile], service: service)
+                    try await waitUntil { manager.activeID == nil }
+                    XCTAssertEqual(manager.items[0].state, .completed)
+                    XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/report")), data)
+                    XCTAssertEqual(try Data(contentsOf: part), occupant)
+                }
+            } catch {
+                await proceed.open()
+                await manager.interrupt(reason: "Test cleanup")
+                throw error
+            }
+        }
+    }
+
     @MainActor func testConfirmedEmptyCopyCanBeCancelledOrRetriedButDoesNotAuthoriseRemovingNewBytes() async throws {
         enum Action { case cancel, retry, replace }
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Empty copy")

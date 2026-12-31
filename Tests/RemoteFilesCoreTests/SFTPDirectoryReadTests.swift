@@ -563,6 +563,50 @@ final class SFTPDirectoryReadTests: XCTestCase {
         }
     }
 
+    func testActiveCleanupRequiresAClosedWriterAndBoundsTheWholePartialBySubmittedBytes() async throws {
+        let server = try await FakeSFTPServer.start(FakeDirectory(entries: [], cleanupChange: .atimeOnly))
+        addTeardownBlock { try? await server.stop() }
+        let client = try await server.connect()
+        addTeardownBlock { try? await client.close() }
+        let sftp = try await client.openSFTP(logger: FakeSFTPServer.quietLogger)
+        let profile = ConnectionProfile(name: "Cleanup", host: "localhost", username: "test", identityID: UUID())
+        let modified = Date(timeIntervalSince1970: 1_790_000_000)
+        let version = TransferSourceVersion(size: 8, modifiedAt: modified)
+        // The scripted server reports a regular 4-byte file, with contents "test".
+        // A reply can lag a write, but the file can never contain unissued bytes.
+        let cases: [(start: UInt64, confirmed: UInt64, submitted: UInt64?, source: String, remove: Bool)] = [
+            (0, 1, 4, "testmore", true), (2, 2, 6, "testmore", true),
+            (0, 0, 0, "testmore", false), (0, 1, 3, "testmore", false),
+            (0, 5, 6, "testmore", false), (5, 1, 6, "testmore", false),
+            (0, 0, 9, "testmore", false), (0, 1, nil, "testmore", false),
+            (0, 4, 4, "Testmore", false)
+        ]
+        for item in cases {
+            let directory = try temporaryFolder(), stage = directory.appendingPathComponent("source")
+            try Data(item.source.utf8).write(to: stage)
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: stage.path)
+            let lease = try XCTUnwrap(StagedUploadLease(file: stage, in: directory))
+            let path = "/fake/" + UploadRequest.partialName(for: UUID())
+            let active = UploadHandleState()
+            if let submitted = item.submitted {
+                let file = try await sftp.openFile(filePath: path, flags: .write)
+                await active.closeAfterFailure(file, version: version, start: item.start, submitted: submitted)
+                XCTAssertEqual(active.closed?.submitted, submitted)
+            }
+            let check = SavedUploadCheck(source: .local(lease), version: version, confirmed: item.confirmed, active: active)
+            let initial = try await sftp.sendLinkAttributes(at: path).get()
+            let before = server.recorder.requests.count
+            do {
+                try await SFTPRemoteFileService.removeVerifiedPartial(initial, path: path, directory: "/fake", profile: profile,
+                                                                      check: check, reader: nil, sftp: sftp)
+                XCTAssertTrue(item.remove)
+            } catch RemoteUploadError.refused { XCTAssertFalse(item.remove) }
+            let events = server.recorder.requests.dropFirst(before)
+            XCTAssertEqual(events.contains("remove"), item.remove, "\(item)")
+            if !item.remove && item.source == "testmore" { XCTAssertFalse(events.contains("read"), "\(item)") }
+        }
+    }
+
     func testOpenFileAttributesUseHandleBasedFstat() async throws {
         let server = try await FakeSFTPServer.start(FakeDirectory(entries: [], fileSize: 42))
         addTeardownBlock { try? await server.stop() }

@@ -86,6 +86,8 @@ struct SavedUploadCheck: Sendable {
     let source: Source
     let version: TransferSourceVersion
     let confirmed: UInt64
+    /// A just-failed writer must also prove what it closed and could have written.
+    var active: UploadHandleState?
 }
 
 /// Keep the exact staged inode available to queued cleanup even when Remove
@@ -213,6 +215,7 @@ public final class TransferManager {
     nonisolated static let smallFileBytes: UInt64 = 64 * 1024
 
     @MainActor private final class Attempt {
+        let handle = UploadHandleState()
         var task: Task<Void, Never>?
         var returned = false
         var opened = false
@@ -455,7 +458,7 @@ public final class TransferManager {
         items[index].state = .cancelled; items[index].message = nil
         if let attempt = group?.attempts[id], !attempt.returned {
             group?.accepting = false
-            attempt.task?.cancel()
+            if !attempt.handle.stopDuringStart() { attempt.task?.cancel() }
         } else {
             // A retry waiting in the queue gives up the bytes it kept on the server, as a cancelled transfer does.
             let context = contexts.removeValue(forKey: id)
@@ -523,14 +526,15 @@ public final class TransferManager {
     /// beside a transfer on the same connection.
     /// Only noted here. The caller starts the worker once it has finished changing the list, so that a
     /// removal of several transfers can't start one of them part-way through.
-    private func discardSavedPartial(_ item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64? = nil) {
-        guard service is any ManagedUploadCleaning, item.partialVersion != nil || item.mayHaveBackup else { return }
+    private func discardSavedPartial(_ item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64? = nil,
+                                     active: UploadHandleState? = nil) {
+        guard service is any ManagedUploadCleaning else { return }
         let action: UploadCleanup
-        if let version = item.partialVersion {
-            if let check = savedCheck(for: item, version: version) { action = .verify(check) }
-            else if item.mayHaveBackup { action = .restoreOnly }
-            else { return }
-        } else { action = .restoreOnly }
+        if let version = active?.closed?.version ?? item.partialVersion, var check = savedCheck(for: item, version: version) {
+            check.active = active
+            action = .verify(check)
+        } else if item.mayHaveBackup { action = .restoreOnly }
+        else { return }
         cleanups.append((item, service, epoch ?? cleanupEpoch, action))
     }
 
@@ -929,6 +933,7 @@ public final class TransferManager {
                                     partialName: item.partialName, resumeVersion: item.partialVersion,
                                     limit: item.isCopy ? Self.maximumCopyBytes : Self.maximumUploadBytes)
         request.backupID = item.id
+        request.managedHandle = attempt.handle
         request.confirmedPartialBytes = item.sentBytes
         if group.overlapping { request.overlapLimit = item.expectedBytes }
         else { request.retryingCopy = contexts[item.id]?.retryingCopy }
@@ -1028,11 +1033,13 @@ public final class TransferManager {
         if let index = index(item.id), attempt.opened || items[index].partialVersion != nil || items[index].mayHaveBackup,
            attempt.removeWhenFinished || items[index].state == .cancelled ||
            (items[index].state != .paused && !Self.allowsResume(after: error)) {
-            // A saved version lets the transport check an earlier partial. Only a
-            // confirmed start says this attempt actually owns the file it found.
+            // OPEN establishes which attempt to check. It does not keep an
+            // unrelated replacement from taking that name once the file closes.
             if !attempt.opened, items[index].mayHaveBackup { items[index].pendingRestoration = true }
             if let epoch = attempt.cleanupEpoch {
-                if attempt.opened {
+                if attempt.opened, context.service is any ManagedUploadCleaning {
+                    discardSavedPartial(items[index], service: context.service, epoch: epoch, active: attempt.handle)
+                } else if attempt.opened {
                     cleanups.append((items[index], context.service, epoch, .removePartial))
                 } else if attempt.removeWhenFinished || items[index].state == .cancelled {
                     discardSavedPartial(items[index], service: context.service, epoch: epoch)

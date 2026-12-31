@@ -2403,8 +2403,10 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                     throw CopyOpenRefused(version: version, failure: RemoteUploadError.refused, prepared: prepared)
                 }
             }
+            var submitted = start
             do {
-                await started(version, start)
+                if let handle = request.managedHandle { try await handle.notifyStart(version, offset: start, to: started) }
+                else { await started(version, start) }
                 if sharingHandles, source is LocalFileTransferSource {
                     await CopyHandleAdmission.observer?(request.name, .destinationOpened)
                 }
@@ -2413,12 +2415,14 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 var serverCopy = false
                 if let within, usesServerCopyData, start < version.size, sftp.supportsExtension("copy-data", version: "1") {
                     serverCopy = try await Self.copyOnServer(within, to: file, from: start, version: version, sftp: sftp,
-                                                             activity: activity, interval: reportInterval, reader: reader, progress: progress)
+                                                             activity: activity, interval: reportInterval, reader: reader,
+                                                             submitted: &submitted, progress: progress)
                     if !serverCopy { copyDataRejected.set() }
                 }
                 if !serverCopy, start < version.size {
                     let writer = PipelinedWriter(file: file, offset: start, total: version.size, activity: activity,
                                                  reportInterval: reportInterval, progress: progress)
+                    defer { submitted = writer.offset }
                     do { try await sendSource(start, reader) { try await writer.write($0) } }
                     catch RemoteFileError.tooLarge { throw RemoteUploadError.sourceChanged } // The source grew.
                     try await writer.finish()
@@ -2446,7 +2450,9 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
                 return outcome
             } catch {
-                try? await file.close()
+                if let handle = request.managedHandle {
+                    await handle.closeAfterFailure(file, version: version, start: start, submitted: submitted)
+                } else { try? await file.close() }
                 if let status = error as? SFTPMessage.Status, status.errorCode == .failure { throw RemoteUploadError.refused }
                 throw error
             }
@@ -2519,7 +2525,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     private nonisolated static func copyOnServer(_ source: RemoteFileTransferSource, to destination: SFTPFile,
                                                  from start: UInt64, version: TransferSourceVersion, sftp: SFTPClient,
                                                  activity: TransferActivity, interval: Duration, reader: CheckedFile?,
-                                                 progress: @escaping DownloadProgressHandler) async throws -> Bool {
+                                                 submitted: inout UInt64, progress: @escaping DownloadProgressHandler) async throws -> Bool {
         let file: SFTPFile, attributes: SFTPFileAttributes
         if let reader { (file, attributes) = reader } else {
             do { (file, attributes) = try await openCanonicalFile(source.path, root: source.canonicalRoot, sftp: sftp) }
@@ -2533,10 +2539,12 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 try Task.checkCancellation()
                 let length = min(version.size - offset, 8 * 1024 * 1024)
                 do {
+                    submitted = offset + length
                     try await sftp.copyData(from: file, readOffset: offset, length: length, to: destination, writeOffset: offset)
                 } catch let status as SFTPMessage.Status where offset == start && (
                     status.errorCode == .unsupportedOperation || status.errorCode == .permissionDenied || status.errorCode == .badMessage
                 ) {
+                    submitted = start
                     if reader == nil { try? await file.close() }
                     return false
                 } catch let status as SFTPMessage.Status where status.errorCode == .eof {
@@ -2848,9 +2856,15 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 let backupName = backupID.map(UploadRequest.partialName(for:)) ?? partialName
                 try await Self.restoreBackup(for: backupName, as: name, in: requested, hardLinks: hardLinks,
                                              sftp: sftp, onRestored: onRestored)
+                await UploadCleanupProbe.observer?(.checkedBackups)
             }
             if case .restoreOnly = action { return }
             try Task.checkCancellation()
+            if name != nil {
+                guard try await sftp.getRealPath(atPath: requested).utf8.elementsEqual(requested.utf8) else {
+                    throw RemoteUploadError.destinationMoved
+                }
+            }
             let path = RemotePath.appending(partialName, to: requested)
             let current = try await PendingOccupant(of: path, sftp: sftp).partialFile()
             guard !current.isLink else { throw RemoteUploadError.refused }
@@ -2883,6 +2897,11 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         guard let length = partial.size, length >= check.confirmed, length <= check.version.size,
               length <= SavedUploadCheck.limit, partial.accessModificationTime != nil, partial.uidgid != nil,
               entry(name: "", path: path, attributes: partial).kind == .file else { throw RemoteUploadError.refused }
+        if let active = check.active {
+            guard let closed = active.closed, closed.version == check.version,
+                  closed.start <= length, length <= closed.submitted, closed.submitted <= check.version.size,
+                  sameUploadEntry(closed.attributes, partial) else { throw RemoteUploadError.refused }
+        }
         let count = Int(length), version = transferVersion(partial)
         let bytes: Data
         switch check.source {
@@ -3914,9 +3933,54 @@ enum TransferChannelAdmission {
     @TaskLocal static var observer: (@Sendable (SnapshotTransferBatch) -> Void)?
 }
 
+/// The queue and the writer share this for one attempt only. The failure
+/// snapshot comes from the original handle, before anybody reopens the path.
+final class UploadHandleState: Sendable {
+    struct Closed: Sendable {
+        let version: TransferSourceVersion
+        let start: UInt64
+        let submitted: UInt64
+        let attributes: SFTPFileAttributes
+    }
+    private enum Phase: Sendable { case idle, notifying, stopped, closed(Closed) }
+    private let phase = OSAllocatedUnfairLock(initialState: Phase.idle)
+
+    var closed: Closed? {
+        phase.withLock { if case .closed(let item) = $0 { return item } else { return nil } }
+    }
+
+    /// Cancelling the last user normally retires the channel. During the
+    /// synchronous start notification, let this worker stop before WRITE
+    /// and collect its own handle attributes while the channel is still open.
+    func stopDuringStart() -> Bool {
+        phase.withLock {
+            guard case .notifying = $0 else { return false }
+            $0 = .stopped
+            return true
+        }
+    }
+    func notifyStart(_ version: TransferSourceVersion, offset: UInt64, to started: UploadStartHandler) async throws {
+        phase.withLock { $0 = .notifying }
+        await started(version, offset)
+        try phase.withLock { state in
+            if case .stopped = state { throw CancellationError() }
+            state = .idle
+        }
+    }
+
+    func closeAfterFailure(_ file: SFTPFile, version: TransferSourceVersion, start: UInt64, submitted: UInt64) async {
+        guard file.isActive else { return }
+        let observed = file.sendReadAttributes(), closing = file.sendClose()
+        let attributes = try? await observed.get()
+        let acknowledged: Void? = try? await closing.get()
+        guard let attributes, acknowledged != nil else { return }
+        phase.withLock { $0 = .closed(Closed(version: version, start: start, submitted: submitted, attributes: attributes)) }
+    }
+}
+
 /// Tests can stop between restoration and a subsequent destructive request.
 enum UploadCleanupProbe: Sendable {
-    case linkedBackup
+    case linkedBackup, checkedBackups
     @TaskLocal static var observer: (@Sendable (UploadCleanupProbe) async -> Void)?
 }
 

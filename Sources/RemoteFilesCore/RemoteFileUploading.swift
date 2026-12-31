@@ -70,6 +70,8 @@ public struct UploadRequest: Sendable {
     var confirmedPartialBytes: UInt64?
     /// An interrupted Replace keeps the same backup namespace across restarts.
     var backupID: UUID?
+    /// Evidence owned by this attempt only. The queue never persists a live handle.
+    var managedHandle: UploadHandleState?
     public init(directory: String, name: String, conflict: UploadConflictPolicy, partialName: String,
                 resumeVersion: TransferSourceVersion? = nil, limit: UInt64) {
         self.directory = directory; self.name = name; self.conflict = conflict
