@@ -105,13 +105,13 @@ final class FolderTransferWindowTests: XCTestCase {
     }
 
     private func candidate(total: Int = 10_000, listed: UInt64? = 1024, restoring: Bool = false,
-                           direction: FolderTransfer.Direction = .download,
+                           direction: FolderTransfer.Direction = .download, trip: Int = 150,
                            capacity: @escaping @Sendable () -> Int = { 512 }) -> FolderFileWindow {
         let activity = FolderFileWindow.Activity()
         activity.enter()
         var result = FolderFileWindow(restoring: restoring, activity: activity, capacity: capacity)
         result.discovered([FolderMember(path: "first", kind: .file, size: listed)], files: total)
-        result.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(153)), direction: direction)
+        result.configure(.init(lookup: .milliseconds(trip), followUp: .milliseconds(trip + 3)), direction: direction)
         return result
     }
 
@@ -505,6 +505,104 @@ final class FolderTransferWindowTests: XCTestCase {
         report(pending, closed, at: 550)
         report(next, closed, at: 650)
         XCTAssertEqual(window.files, 100, "An earlier OPEN can veto a renewal even though it cannot earn one")
+    }
+
+    func testLateRepliesDoNotNarrowTheRestOfALargeDownload() {
+        for late in [100, 1] {
+            var window = candidate(total: 10_000)
+            // One reply 60 ms late, or one in a hundred 200 ms late.
+            let run = RollingServer(extra: { late == 1 ? ($0 == 30 ? 0.06 : 0) : ($0 % late == 30 ? 0.2 : 0) })
+                .run(&window, files: 10_000)
+            XCTAssertEqual(window.files, 512)
+            XCTAssertLessThan(run.seconds, 25, "A hundred files at a time would need 75 s")
+        }
+    }
+
+    func testJitterDoesNotStopGrowth() {
+        var window = candidate(total: 10_000)
+        let run = RollingServer(extra: { Double($0 * 7919 % 20) / 1000 }).run(&window, files: 10_000)
+        XCTAssertEqual(window.files, 512)
+        XCTAssertLessThan(run.seconds, 25)
+    }
+
+    func testOneSilentReadDoesNotHoldTheOthersBack() {
+        var window = candidate(total: 5000)
+        let run = RollingServer(extra: { $0 == 40 ? nil : 0 }).run(&window, files: 5000)
+        XCTAssertEqual(run.finished, 4999)
+        XCTAssertEqual(window.files, 512)
+        XCTAssertGreaterThanOrEqual(run.widths.map(\.files).min() ?? 0, 100)
+    }
+
+    func testAnOverloadIsCutOnceAndItsQueueStaysBounded() {
+        // The server slows from 5,000 to 300 files a second. Five round
+        // trips of 150 ms then keep 225 files busy with nothing waiting.
+        var window = candidate(total: 20_000)
+        let run = RollingServer(rate: { $0 < 5 ? 5000 : 300 }).run(&window, files: 20_000)
+        let after = run.widths.filter { (5..<10).contains($0.at) }.map(\.files)
+        XCTAssertEqual(after.count, 1, "One cut for one overload")
+        XCTAssertTrue((225...300).contains(after.first ?? 0), "\(after)")
+        XCTAssertLessThan(run.seconds, 85)
+        let settled = run.waits.filter { $0.at > 15 }.map(\.seconds)
+        XCTAssertLessThan(settled.reduce(0, +) / Double(settled.count), 0.04, "Other people wait behind this queue too")
+        XCTAssertLessThanOrEqual(window.files, 300, "Its own queue never becomes the base round trip")
+    }
+
+    func testAWidthIsNotRaisedUntilItHasBeenUsed() {
+        // Every larger file empties the window to 32 before it can start.
+        var window = candidate(total: 10_000)
+        let run = RollingServer(size: { $0 % 300 == 299 ? 9216 : 1024 }).run(&window, files: 10_000)
+        XCTAssertFalse(run.widths.isEmpty)
+        for step in run.widths { XCTAssertLessThanOrEqual(step.files, 2 * step.busiest) }
+    }
+
+    func testALongerRouteIsMeasuredAgain() {
+        for trip in [0.13, 0.16, 0.25] {
+            var window = candidate(total: 20_000, trip: 100)
+            let run = RollingServer(trip: { $0 < 5 ? 0.1 : trip }).run(&window, files: 20_000)
+            XCTAssertEqual(window.files, 512, "\(trip)")
+            XCTAssertLessThan(run.seconds, 60, "\(trip)")
+        }
+    }
+
+    func testLosingCapacityCutsTheWindowAtTheNextDecision() {
+        for slots in [0, 192] {
+            let available = OSAllocatedUnfairLock(initialState: 512)
+            var window = candidate(total: 10_000) { available.withLock { $0 } }
+            let run = RollingServer(rate: { now in
+                if now > 6 { available.withLock { $0 = slots } }
+                return 5000
+            }).run(&window, files: 10_000)
+            XCTAssertEqual(run.widths.last { $0.at < 6 }?.files, 512)
+            XCTAssertEqual(run.widths.filter { $0.at > 8 }.map(\.files).max() ?? window.files, max(100, slots))
+            XCTAssertEqual(window.files, max(100, slots))
+        }
+    }
+
+    func testLargeFilesAheadOfSmallOnesAreNotAStall() {
+        // Sixteen 64 KiB files fill the link for a second.
+        var window = candidate(total: 400)
+        let run = RollingServer(rate: { _ in 200 }, size: { $0 < 16 ? 65_536 : 1024 }).run(&window, files: 400)
+        XCTAssertEqual(run.finished, 400)
+        XCTAssertTrue(run.widths.isEmpty, "The window should never move")
+        XCTAssertEqual(window.files, 100)
+    }
+
+    func testASmallFolderReturnsToItsStartingWidth() {
+        var window = candidate(total: 511)
+        let run = RollingServer(extra: { $0 < 100 ? 0.5 : 0 }).run(&window, files: 511)
+        XCTAssertLessThan(run.widths.map(\.files).min() ?? 100, 100)
+        XCTAssertEqual(window.files, 100)
+    }
+
+    func testAFailedFileLeavesTheWindowAlone() {
+        var window = candidate()
+        burst(&window, at: .now)
+        let earned = window.files
+        XCTAssertGreaterThan(earned, 100)
+        let failed = UUID()
+        window.observe(.init(totalBytes: 1024), id: failed, size: 1024, at: .now + .seconds(2))
+        window.finish(failed, size: 1024, resume: false)
+        XCTAssertEqual(window.files, earned)
     }
 
     private func start(_ server: WindowServer, direction: FolderTransfer.Direction = .download,
@@ -1006,6 +1104,45 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
+    func testAFailedCheckHoldsWideRefillsOnlyUntilItsFileSettles() async throws {
+        let timeline = WindowTimeline()
+        let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline)
+        let (manager, _) = try start(server)
+        try await waitUntil("first wave") { await server.held == 100 }
+        await server.releaseFault(.failedCheck)
+        try await waitUntil("a failed check with a reply outstanding") { server.downloadCheckFailed }
+        await server.releaseHeld()
+        try await waitUntil("ordinary refills beside the failed file") { await server.held == 31 }
+        let during = await server.attempts
+        XCTAssertEqual(during.count, 100 + 31)
+        await server.releaseCheck()
+        try await waitUntil("the earned window once that file has settled") { await server.held == 192 }
+        await server.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.first?.failed, 1)
+        XCTAssertEqual(manager.items.first?.completedFiles, 511)
+    }
+
+    func testAnUnreadableSubfolderDoesNotStopGrowth() async throws {
+        let timeline = WindowTimeline()
+        let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline, child: true, denyChild: true)
+        let (manager, _) = try start(server)
+        try await waitUntil("root CLOSE reply held") {
+            let held = await server.held, closing = await server.rootClosing
+            return closing && held == 100
+        }
+        await server.releaseRoot()
+        try await waitUntil("the denied OPENDIR") { await server.childOpens == [100] }
+        await server.releaseHeld()
+        try await waitUntil("wider work after the denial") { await server.held == 192 }
+        await server.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let refusals = await server.refusals
+        XCTAssertEqual(refusals, 0)
+        XCTAssertEqual(manager.items.first?.failed, 1)
+        XCTAssertEqual(manager.items.first?.completedFiles, 512)
+    }
+
     func testCancellationDrainsTheSelectedWindowWithoutAdmittingTheNextFile() async throws {
         for (delay, slots) in [(2, 32), (40, 64), (150, 100)] {
             let server = WindowServer(count: 128, bytes: 1024)
@@ -1061,6 +1198,76 @@ final class FolderTransferWindowTests: XCTestCase {
             XCTAssertEqual(published.count, successful)
             XCTAssertEqual(remaining, errors ? established : nil)
         }
+    }
+}
+
+/// Each finished file admits the next. Every file takes five round trips
+/// through one FIFO server and its READ is the fourth. No sleeps.
+private struct RollingServer {
+    var trip: (Double) -> Double = { _ in 0.15 }
+    /// Files a second. A file costs the same in each of its round trips.
+    var rate: (Double) -> Double = { _ in 5000 }
+    /// Seconds added to one file's READ. Nil never answers it.
+    var extra: (Int) -> Double? = { _ in 0 }
+    var size: (Int) -> UInt64 = { _ in 1024 }
+
+    struct Run {
+        var seconds = 0.0
+        var finished = 0
+        /// Each new width, with the most files active until then.
+        var widths: [(at: Double, files: Int, busiest: Int)] = []
+        /// What a request from someone else would have waited.
+        var waits: [(at: Double, seconds: Double)] = []
+    }
+
+    func run(_ window: inout FolderFileWindow, files: Int) -> Run {
+        let start = ContinuousClock.now
+        let ids = (0..<files).map { _ in UUID() }
+        var result = Run(), replies: [(at: Double, file: Int, trip: Int)] = []
+        var next = 0, active = 0, reserved: UInt64 = 0, busiest = 0, idle = 0.0, now = 0.0, width = window.files
+        func instant() -> ContinuousClock.Instant { start + .microseconds(Int64(now * 1_000_000)) }
+        func send(_ file: Int, _ leg: Int) {
+            let arrival = now + trip(now) / 2
+            result.waits.append((now, max(0, idle - arrival)))
+            // READ replies carry the file, so a larger one holds the link.
+            idle = max(idle, arrival) + (leg == 3 ? Double(size(file)) / 1024 : 1) / rate(now) / 5
+            guard let extra = leg == 3 ? extra(file) : 0 else { return }
+            let reply = (at: idle + trip(now) / 2 + extra, file: file, trip: leg)
+            replies.insert(reply, at: (replies.lastIndex { $0.at <= reply.at } ?? -1) + 1)
+        }
+        func refill() {
+            while next < files, window.admit(size: size(next), resume: false, active: active, reserved: reserved, at: instant()) {
+                active += 1
+                reserved += size(next)
+                send(next, 0)
+                next += 1
+            }
+            busiest = max(busiest, active)
+        }
+        refill()
+        while !replies.isEmpty {
+            let reply = replies.removeFirst(), id = ids[reply.file], bytes = size(reply.file)
+            now = reply.at
+            switch reply.trip {
+            case 2: window.observe(.init(totalBytes: bytes), id: id, size: bytes, at: instant())
+            case 3: window.observe(.init(receivedBytes: bytes, totalBytes: bytes), id: id, size: bytes, at: instant())
+            case 4:
+                window.observe(.init(receivedBytes: bytes, totalBytes: bytes, isComplete: true), id: id, size: bytes, at: instant())
+                window.finish(id, size: bytes, resume: false, completed: true, at: instant())
+                active -= 1
+                reserved -= bytes
+                result.finished += 1
+                refill()
+            default: break
+            }
+            if reply.trip < 4 { send(reply.file, reply.trip + 1) }
+            if window.files != width {
+                width = window.files
+                result.widths.append((now, width, busiest))
+            }
+        }
+        result.seconds = now
+        return result
     }
 }
 
@@ -1184,7 +1391,7 @@ private final class WindowTimeline: Sendable {
 /// Hold each accepted file until the test releases it. The worker owns real
 /// local files, reservations, journal commits and progress on both paths.
 private actor WindowServer: FolderTransferService, FolderTransferTimingReporting, FolderUploadDirectoryClock {
-    enum Fault: Sendable { case changedSize, descriptors }
+    enum Fault: Sendable { case changedSize, descriptors, failedCheck }
     private var nextFault: Fault?
     private(set) var failedIndex: Int?
     nonisolated let folderTiming = FolderTransferTiming()
@@ -1213,15 +1420,20 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     private var pendingWalks: [CheckedContinuation<Void, Never>] = []
     private var reservation: UInt64 = 0
     var held: Int { waiting.count }
+    private let checkFailed = OSAllocatedUnfairLock(initialState: false)
+    nonisolated var downloadCheckFailed: Bool { checkFailed.withLock { $0 } }
+    private var checkDrain: CheckedContinuation<Void, Never>?
+    private let denyChild: Bool
 
-    init(count: Int, bytes: Int, handles: Int = 100, errors: Bool = false,
-         timeline: WindowTimeline? = nil, child: Bool = false, failListing: Bool = false, sizeQueue: SizeProbeQueue? = nil) {
+    init(count: Int, bytes: Int, handles: Int = 100, errors: Bool = false, timeline: WindowTimeline? = nil,
+         child: Bool = false, denyChild: Bool = false, failListing: Bool = false, sizeQueue: SizeProbeQueue? = nil) {
         self.count = count
         self.bytes = bytes
         self.handles = handles
         self.errors = errors
         self.timeline = timeline
         self.child = child
+        self.denyChild = denyChild
         self.failListing = failListing
         self.sizeQueue = sizeQueue
     }
@@ -1233,9 +1445,11 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     func releaseOne() { waiting.removeLast().resume() }
     func releaseFault(_ fault: Fault) {
         nextFault = fault
-        timeline?.advance()
+        // The failed check comes from a request before its READ.
+        if fault != .failedCheck { timeline?.advance() }
         releaseOne()
     }
+    func releaseCheck() { checkDrain?.resume(); checkDrain = nil }
     func releaseHeld(_ count: Int? = nil) {
         timeline?.advance()
         for _ in 0..<(count ?? waiting.count) { releaseOne() }
@@ -1247,6 +1461,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         releaseHeld()
         releaseRoot()
         releaseChild()
+        releaseCheck()
     }
     func prepare(_ job: FolderTransfer) async throws { XCTAssertEqual(job.remotePath, "/srv/Bundle") }
     func list(_ path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
@@ -1261,6 +1476,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         if child && path == "/srv/Bundle/child" {
             childOpens.append(open)
             guard open < handles else { throw RemoteFileError.operationFailed("Shared handle limit") }
+            if denyChild { throw RemoteFileError.permissionDenied }
             if holding { await withCheckedContinuation { childOpen = $0 } }
             try Task.checkCancellation()
             return
@@ -1382,6 +1598,12 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
             nextFault = nil
             failedIndex = index
             if fault == .descriptors { throw POSIXError(.EMFILE) }
+            if fault == .failedCheck {
+                checkFailed.withLock { $0 = true }
+                if holding { await withCheckedContinuation { checkDrain = $0 } }
+                checkFailed.withLock { $0 = false }
+                throw RemoteResourceError.changed
+            }
         }
         try Self.payload(index, count: bytes).write(to: url, options: .protectedUnlessOpen)
         if bytes > 0 { await progress(.init(receivedBytes: UInt64(bytes), totalBytes: size)) }
