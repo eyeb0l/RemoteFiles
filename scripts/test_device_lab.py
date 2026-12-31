@@ -357,6 +357,7 @@ class DeviceTests(unittest.TestCase):
         unreachable = dict(device, tunnel="unavailable")
         self.assertIn("not reachable", lab.readiness(unreachable)[0][0])
 
+    @patch.dict(os.environ, REMOTEFILES_LAB_PEER="", REMOTEFILES_LAB_PEER_UDID="")
     def test_tailnet_peer_matches_the_magicdns_name_ios_reports(self):
         status = {"Peer": {"a": {"HostName": "localhost", "DNSName": "test-iphone.example.ts.net.", "OS": "iOS"},
                            "b": {"HostName": "test-ipad", "DNSName": "test-ipad.example.ts.net.", "OS": "iOS"}}}
@@ -766,7 +767,11 @@ class QueueScreenTests(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        self.device = lab.physical_devices(LISTING)[0]
+        self.device = dict(lab.physical_devices(LISTING)[0], type="iPad", name="Test iPad")
+        self.peer = {"OS": "iOS", "HostName": "localhost", "DNSName": "test-ipad.example.ts.net.", "ID": "node-1",
+                     "Online": True, "CurAddr": "192.0.2.1:5555"}
+        self.route = {"Peer": {"a": self.peer}}
+        stack.enter_context(patch.dict(os.environ, REMOTEFILES_LAB_PEER="test-ipad", REMOTEFILES_LAB_PEER_UDID=self.device["udid"]))
         stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         for name in ("HOME", "LOGS", "GUEST_PARENT"):
@@ -777,7 +782,7 @@ class QueueScreenTests(unittest.TestCase):
         stack.enter_context(patch.object(lab, "resolve_device", return_value=self.device))
         stack.enter_context(patch.object(lab, "wait_ready", return_value=self.device))
         stack.enter_context(patch.object(lab, "devicectl"))
-        stack.enter_context(patch.object(lab, "assert_direct_tailnet"))
+        stack.enter_context(patch.object(lab, "tailscale_status", return_value=self.route))
         stack.enter_context(patch.object(lab, "tailnet_address", return_value="100.64.0.1"))
         stack.enter_context(patch.object(lab, "matching_profiles", return_value=[{}]))
 
@@ -854,7 +859,7 @@ class QueueScreenTests(unittest.TestCase):
         lab.stream.side_effect = self.run_sample
         self.assertEqual(lab.main(["--simulator", self.simulator, "test", "--queue-screen", "download"]), 0)
         self.assertIn("platform=iOS Simulator,id=" + self.simulator, lab.stream.call_args[0][0])
-        for mock in (lab.resolve_device, lab.wait_ready, lab.devicectl, lab.matching_profiles, lab.assert_direct_tailnet):
+        for mock in (lab.resolve_device, lab.wait_ready, lab.devicectl, lab.matching_profiles, lab.tailscale_status):
             mock.assert_not_called()
         self.assertEqual(self.environment, {lab.QUEUE_SCREEN: "component"})
         summary = json.loads(next(self.home.glob("*/summary.json")).read_bytes())
@@ -872,7 +877,7 @@ class QueueScreenTests(unittest.TestCase):
                                        "--queue-guest", root, "100.64.0.1:2048"]), 0)
         lab.wait_ready.assert_called_once_with(self.device, 0)
         lab.matching_profiles.assert_called_once_with(self.device["udid"], lab.LAB_BUNDLE + "TestHost")
-        self.assertEqual(lab.assert_direct_tailnet.call_count, 2)
+        self.assertEqual(lab.tailscale_status.call_count, 2)
         self.assertEqual(self.environment[lab.QUEUE_SCREEN], "sftp")
         self.assertIn("TEST ONLY", self.environment[lab.QUEUE_SCREEN + "_KEY"])
         self.assertFalse(any(k.startswith("DEVICE_") for k in self.environment))
@@ -890,16 +895,75 @@ class QueueScreenTests(unittest.TestCase):
             lab.matching_profiles.return_value = []
             self.assertNotEqual(lab.main(args), 0)
             lab.matching_profiles.return_value = [{}]
-            lab.assert_direct_tailnet.side_effect = lab.LabError("relay")
+            relay = {"Peer": {"a": dict(self.peer, CurAddr="", Relay="lhr")}}
+            lab.tailscale_status.return_value = relay
             self.assertNotEqual(lab.main(args), 0)
             lab.stream.assert_not_called()
             lab.stream.side_effect = self.run_sample
-            lab.assert_direct_tailnet.side_effect = [None, lab.LabError("relay")]
+            lab.tailscale_status.side_effect = [self.route, relay]
             self.assertNotEqual(lab.main(args), 0)
             lab.stream.assert_called_once()
             samples = [run for p in self.home.glob("*/summary.json") for run in json.loads(p.read_bytes())["runs"]]
             self.assertEqual([run["status"] for run in samples], ["failed"])
             self.assertIsNone(samples[0]["queue_screen"])
+
+    def test_direct_requires_a_unique_mapping_to_the_selected_udid(self):
+        def doctor_route():
+            with patch.object(lab, "matching_profiles", return_value=[]), patch.object(lab, "readiness", return_value=[("locked", True)]):
+                checks = lab.device_checks(self.device, self.route, require_direct=True)
+                return next(c["status"] for c in checks if c["check"] == "tailnet")
+
+        self.assertEqual(doctor_route(), "ok")
+        for udid, name in (("", "test-ipad"), ("other", "test-ipad"), (self.device["udid"], ""),
+                           (self.device["udid"], "localhost")):
+            with patch.dict(os.environ, REMOTEFILES_LAB_PEER_UDID=udid, REMOTEFILES_LAB_PEER=name):
+                self.assertEqual(doctor_route(), "fail")
+                with self.assertRaisesRegex(lab.LabError, "no unique mapped peer"):
+                    lab.assert_direct_tailnet(self.device)
+        for invalid in (dict(self.peer, ID=None), dict(self.peer, OS="macOS")):
+            lab.tailscale_status.return_value = {"Peer": {"a": invalid}}
+            with self.assertRaisesRegex(lab.LabError, "no unique mapped peer"):
+                lab.assert_direct_tailnet(self.device)
+        other = dict(self.peer, ID="node-2", DNSName="test-ipad.other.ts.net.")
+        lab.tailscale_status.return_value = {"Peer": {"a": self.peer, "b": other}}
+        with self.assertRaisesRegex(lab.LabError, "no unique mapped peer"):
+            lab.assert_direct_tailnet(self.device)
+        with patch.dict(os.environ, REMOTEFILES_LAB_PEER="TEST-IPAD.EXAMPLE.TS.NET"):
+            self.assertEqual(lab.assert_direct_tailnet(self.device), "node-1")
+        for invalid in (dict(self.peer, Online=False), dict(self.peer, CurAddr=" "), dict(self.peer, Online="false")):
+            lab.tailscale_status.return_value = {"Peer": {"a": invalid}}
+            with self.assertRaisesRegex(lab.LabError, "not direct"):
+                lab.assert_direct_tailnet(self.device)
+
+    def test_guest_rejects_a_different_direct_ipad_in_both_orders_and_a_replaced_peer(self):
+        self.manifest(simulator=False)
+        self.record = dict(self.sample, transport="sftp", platform="device")
+        other = dict(self.peer, ID="node-2", DNSName="other-ipad.example.ts.net.")
+        relay = dict(self.peer, CurAddr="", Relay="lhr")
+        with tempfile.TemporaryDirectory(prefix="remotefiles-openssh.", dir=self.home) as root:
+            self.keys(Path(root))
+            args = ["--device", "iPad", "test", "--queue-screen", "download", "--queue-guest", root, "100.64.0.1:2048"]
+            for peers in ({"b": other, "a": relay}, {"a": relay, "b": other}):
+                lab.tailscale_status.return_value = {"Peer": peers}
+                self.assertNotEqual(lab.main(args), 0)
+                with patch.dict(os.environ, REMOTEFILES_LAB_PEER="", REMOTEFILES_LAB_PEER_UDID=""):
+                    self.assertNotEqual(lab.main(args), 0)
+            lab.stream.assert_not_called()
+            lab.stream.side_effect = self.run_sample
+            lab.tailscale_status.side_effect = [self.route, {"Peer": {"b": dict(self.peer, ID="new-node")}}]
+            self.assertNotEqual(lab.main(args), 0)
+            lab.stream.assert_called_once()
+            runs = [r for p in self.home.glob("*/summary.json") for r in json.loads(p.read_bytes())["runs"]]
+            self.assertEqual([(r["status"], r["queue_screen"]) for r in runs], [("failed", None)])
+
+    def test_occupied_queue_locks_are_never_waited_out(self):
+        self.manifest(simulator=False)
+        args = ["--device", "iPad", "test", "--queue-screen", "download", "--queue-guest", "unused", "100.64.0.1:2048"]
+        for name in ("build", "fixture", "device-" + self.device["udid"]):
+            with lab.exclusive(name), patch.object(lab.time, "sleep", side_effect=AssertionError("unattended retry")):
+                self.assertNotEqual(lab.main(args), 0)
+        lab.wait_ready.assert_not_called()
+        lab.stream.assert_not_called()
 
     @staticmethod
     def keys(root):

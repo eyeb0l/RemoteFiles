@@ -19,6 +19,8 @@ Queue screen (opt-in, one cold sample per invocation; no server by default):
 For a dedicated simulator omit doctor and use --simulator UDID in the build and test commands.
 Only --queue-guest ROOT TAILNET_IP:PORT uses SFTP, through an already assigned disposable
 rfbench guest. This command never starts, publishes or modifies a server. See QueueScreenTests.swift.
+For --queue-guest and --require-direct, set REMOTEFILES_LAB_PEER_UDID to the selected
+device's UDID and REMOTEFILES_LAB_PEER to its unique iOS peer name (prefer full MagicDNS).
 
 Everything durable lives outside /private/tmp (wiped on reboot) and outside worktrees:
   ~/Library/Developer/RemoteFilesDeviceLab            fixture, snapshot, DerivedData, saved settings
@@ -264,14 +266,14 @@ def evidence_dir(label):
 
 
 @contextlib.contextmanager
-def exclusive(name, wait=0, shared=False):
+def exclusive(name, wait=0, shared=False, *, immediate=False):
     """One lab user per device, build or fixture at a time, across agents and worktrees. Shared holders (tests and
     installs reading the build's products) exclude only an exclusive one (a build writing them)."""
     path = HOME / "locks" / f"{name}.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+")
     begun = time.monotonic()
-    deadline = begun + max(wait, 3)  # `doctor` probes locks for an instant; that is not another run
+    deadline = begun if immediate else begun + max(wait, 3)  # usually allow a moment for doctor to probe
     while True:
         try:
             fcntl.flock(handle, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
@@ -452,17 +454,38 @@ def tailscale_status():
         return None
 
 
-def tailnet_peer(status, device):
+DIRECT_PEER_HELP = ("Set REMOTEFILES_LAB_PEER_UDID to the selected device's UDID and "
+                    "REMOTEFILES_LAB_PEER to its unique iOS peer name (prefer full MagicDNS).")
+
+
+def tailnet_peer(status, device, *, require_mapping=False):
+    """Only advisory doctor output may infer a device from its type."""
     if not status:
         return None
     kind = device["type"].lower()
-    named = os.environ.get("REMOTEFILES_LAB_PEER", "").lower()
+    named = os.environ.get("REMOTEFILES_LAB_PEER", "").strip().lower().rstrip(".")
+    udid = os.environ.get("REMOTEFILES_LAB_PEER_UDID", "").strip()
+    if (require_mapping and not (named and udid)) or (udid and udid.lower() != device["udid"].lower()):
+        return None
+    matches = []
     for peer in (status.get("Peer") or {}).values():
+        if peer.get("OS") != "iOS":
+            continue
         # iOS reports HostName "localhost"; the MagicDNS name carries the device's name.
-        names = {(peer.get("HostName") or "").lower(), (peer.get("DNSName") or "").split(".")[0].lower()}
-        if (named and named in names) or (not named and peer.get("OS") == "iOS" and any(kind in name for name in names)):
-            return peer
-    return None
+        dns = (peer.get("DNSName") or "").lower().rstrip(".")
+        names = {(peer.get("HostName") or "").lower(), dns, dns.split(".")[0]} - {"", "localhost"}
+        if (named and named in names) or (not named and any(kind in name for name in names)):
+            matches.append(peer)
+    if len(matches) != 1:
+        return None
+    peer = matches[0]
+    if require_mapping and not (isinstance(peer.get("ID"), str) and peer["ID"].strip()):
+        return None
+    return peer
+
+
+def direct_route(peer):
+    return peer.get("Online") is True and isinstance(peer.get("CurAddr"), str) and bool(peer["CurAddr"].strip())
 
 
 def device_checks(device, tailnet, require_direct=False):
@@ -496,19 +519,19 @@ def device_checks(device, tailnet, require_direct=False):
                                     (f"; last lab build is {manifest.get('stamp')}" if stale else ""), "Run `install`." if stale else None))
         except LabError as error:
             checks.append(check("lab app", "warn", str(error)))
-    peer = tailnet_peer(tailnet, device)
+    peer = tailnet_peer(tailnet, device, require_mapping=require_direct)
     if tailnet is not None:
         if peer is None:
-            checks.append(check("tailnet", "fail" if require_direct else "warn", f"no Tailscale peer found for {device['name']}",
-                                "Set REMOTEFILES_LAB_PEER to its tailnet host name, or HUMAN: sign the device in to Tailscale."))
+            checks.append(check("tailnet", "fail" if require_direct else "warn", f"no unique Tailscale peer for {device['name']}",
+                                DIRECT_PEER_HELP))
         else:
-            relayed = peer.get("Online") and not peer.get("CurAddr")
+            relayed = peer.get("Online") and not direct_route(peer)
             route = peer.get("CurAddr") or (f"relay {peer.get('Relay')}" if peer.get("Relay") else "no route yet")
             fix = ("HUMAN: open Tailscale on the device and connect it." if not peer.get("Online") else
                    "Traffic goes through a DERP relay until a direct path forms: fine for faults and UI, but do not record "
                    "throughput from it. Sending a little traffic (`server start`, then a suite) usually upgrades the route." if relayed else None)
             bad_status = "fail" if require_direct else "warn"
-            checks.append(check("tailnet", "ok" if peer.get("Online") and not relayed else bad_status,
+            checks.append(check("tailnet", "ok" if direct_route(peer) else bad_status,
                                 f"{(peer.get('DNSName') or peer.get('HostName')).split('.')[0]} {', '.join(peer.get('TailscaleIPs', [])[:1])} "
                                 f"{'online' if peer.get('Online') else 'offline'}, {route}", fix))
     elif require_direct:
@@ -1931,13 +1954,17 @@ def selection(args):
     return targets, channel, transfers, fixture
 
 
-def assert_direct_tailnet(device):
-    status = tailscale_status()
-    peer = tailnet_peer(status, device)
-    if not peer or not peer.get("Online") or not peer.get("CurAddr"):
-        route = (f"relay {peer.get('Relay')}" if peer and peer.get("Relay") else "offline or unavailable")
+def assert_direct_tailnet(device, expected_id=None):
+    peer = tailnet_peer(tailscale_status(), device, require_mapping=True)
+    if not peer:
+        raise LabError(f"--require-direct: no unique mapped peer for {device['name']}. {DIRECT_PEER_HELP}")
+    if expected_id is not None and peer["ID"] != expected_id:
+        raise LabError("--require-direct: the mapped Tailscale peer changed during this sample.")
+    if not direct_route(peer):
+        route = (f"relay {peer.get('Relay')}" if peer.get("Relay") else "offline or unavailable")
         raise LabError(f"--require-direct: {device['name']} Tailscale route is not direct ({route}). "
                        "Do not record throughput until a direct route is established.")
+    return peer["ID"]
 
 
 def test(args):
@@ -1955,10 +1982,11 @@ def test(args):
         args.no_crash_reports = True
     with contextlib.ExitStack() as locks:
         # The build's products stay as they are for the whole run.
-        locks.enter_context(exclusive("build", wait=args.wait_lock, shared=True))
+        immediate = bool(args.queue_screen)
+        locks.enter_context(exclusive("build", wait=args.wait_lock, shared=True, immediate=immediate))
         if fixture:
-            locks.enter_context(exclusive("fixture", wait=args.wait_lock))
-        locks.enter_context(exclusive(f"device-{device['udid']}", wait=args.wait_lock))
+            locks.enter_context(exclusive("fixture", wait=args.wait_lock, immediate=immediate))
+        locks.enter_context(exclusive(f"device-{device['udid']}", wait=args.wait_lock, immediate=immediate))
         previous = signal.signal(signal.SIGTERM, terminate)
         locks.callback(signal.signal, signal.SIGTERM, previous)
         return run_tests(args, device, targets, channel, transfers, fixture, locks)
@@ -2017,7 +2045,7 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
         if not args.simulator:
             device = wait_ready(device, args.wait)
         if args.queue_guest:
-            assert_direct_tailnet(device)
+            peer_id = assert_direct_tailnet(device)
             environment.update(queue_guest_environment(*args.queue_guest))
         for look in looks:
             label = look or "as-is"
@@ -2078,7 +2106,7 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                     problems.append("Expected one verified foreground queue sample for this platform and transport.")
                 if args.queue_guest:
                     try:
-                        assert_direct_tailnet(device)
+                        assert_direct_tailnet(device, expected_id=peer_id)
                     except LabError as error:
                         problems.append(str(error))
                         run["queue_screen"] = None
