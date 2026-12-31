@@ -758,6 +758,10 @@ public final class TransferManager {
                 contexts[item.id]?.fresh = false
                 items[index].state = .queued
                 requeued = true
+            } else if group.attempts.count > 1, error is CancellationError, !Task.isCancelled {
+                // Losing a shared connection can cancel a peer's request. Nobody stopped
+                // this file. Keep its confirmed bytes for Retry, without replaying a write.
+                failed(item, error: RemoteFileError.connectionEnded, attempt: attempt, context: context)
             } else {
                 failed(item, error: error, attempt: attempt, context: context)
             }

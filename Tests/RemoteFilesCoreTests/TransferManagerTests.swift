@@ -1715,25 +1715,28 @@ extension TransferManagerTests {
         let directory = temporaryURL()
         let service = OverlappingUploadFixture(failures: [
             "file-0": RemoteFileError.timedOut, "file-1": RemoteUploadError.destinationExists("file-1"),
-            "file-2": RemoteFileError.permissionDenied, "file-3": RemoteUploadError.sourceChanged
+            "file-2": RemoteFileError.permissionDenied, "file-3": RemoteUploadError.sourceChanged,
+            "file-4": CancellationError() // A request lost with a peer's connection, without a user stop.
         ])
         let manager = try TransferManager(directory: directory)
-        let ids = try await heldUploads([8, 8, 8, 8, 8], manager: manager, service: service)
-        try await waitUntil { await service.waiting.count == 5 }
+        let ids = try await heldUploads([8, 8, 8, 8, 8, 8], manager: manager, service: service)
+        try await waitUntil { await service.waiting.count == 6 }
         let saved = try XCTUnwrap(Self.readList(directory.appendingPathComponent(TransferManager.listName)))
         XCTAssertTrue(saved.items.allSatisfy { $0.partialVersion?.size == 8 && $0.state == .transferring })
-        await service.release(Array(ids.prefix(4)))
-        try await waitUntil { manager.problemTransferIDs == Set(ids.prefix(4)) }
+        await service.release(Array(ids.prefix(5)))
+        try await waitUntil { manager.problemTransferIDs == Set(ids.prefix(5)) }
+        XCTAssertEqual(manager.items[4].state, .failed)
+        XCTAssertEqual(manager.items[4].message, RemoteFileError.connectionEnded.localizedDescription)
         XCTAssertEqual(manager.items.last?.state, .transferring)
         let whileBusy = await service.removed
         XCTAssertTrue(whileBusy.isEmpty)
         await service.releaseAll()
         try await waitUntil { manager.activeID == nil }
         let calls = await service.calls, removed = await service.removed
-        XCTAssertEqual(calls.count, 5)
+        XCTAssertEqual(calls.count, 6)
         XCTAssertEqual(removed.sorted(), ids[2...3].map { UploadRequest.partialName(for: $0) }.sorted())
-        XCTAssertEqual(manager.items.map(\.keepsPartialBytes), [true, true, false, false, false])
-        XCTAssertEqual(manager.items.map(\.nameTaken), [false, true, false, false, false])
+        XCTAssertEqual(manager.items.map(\.keepsPartialBytes), [true, true, false, false, true, false])
+        XCTAssertEqual(manager.items.map(\.nameTaken), [false, true, false, false, false, false])
         XCTAssertEqual(manager.items.last?.state, .completed)
         XCTAssertEqual(manager.arrivals(on: profile.id, in: "/srv"), 1)
         try manager.retry(ids[1], profiles: [profile], conflict: .keepBoth, service: service)
