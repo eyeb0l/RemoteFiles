@@ -476,6 +476,41 @@ final class TransferManagerTests: XCTestCase {
         }
     }
 
+    func testAbandonedRetriesKeepTheirStageAndBackupButAlwaysWriteToANewName() async throws {
+        enum Stop { case cancelBeforeStart, missingSource, failedWrite }
+        for stop in [Stop.cancelBeforeStart, .missingSource, .failedWrite] {
+            var saved = row("report", .paused, partial: true)
+            saved.conflict = .replace
+            let (manager, directory) = try openQueue(of: [saved])
+            let service = UploadFixture(failures: ["report": [RemoteUploadError.refused]])
+            if stop != .failedWrite { await service.refuseBeforeStart(.sourceUnavailable) }
+            try manager.retry(saved.id, profiles: [profile], service: service)
+            if stop == .cancelBeforeStart {
+                // Same actor turn. The scheduled worker cannot have called started.
+                XCTAssertTrue(manager.isActive(saved.id))
+                manager.cancel(saved.id)
+            }
+            try await waitUntil { manager.activeID == nil }
+            let stopped = manager.items[0]
+            XCTAssertEqual(stopped.state, stop == .cancelBeforeStart ? .cancelled : .failed)
+            XCTAssertEqual(stopped.id, saved.id)
+            XCTAssertNotEqual(stopped.partialName, saved.partialName)
+            XCTAssertNil(stopped.partialVersion)
+            XCTAssertEqual(stopped.sentBytes, 0)
+            XCTAssertTrue(stopped.mayHaveBackup)
+            XCTAssertEqual(try Data(contentsOf: Self.stagedFile(stopped, in: directory)), Self.contents(saved))
+            let reopened = try TransferManager(directory: directory), retry = UploadFixture()
+            try reopened.retry(saved.id, profiles: [profile], service: retry)
+            try await waitUntil { reopened.activeID == nil }
+            let requests = await retry.requests
+            let request = try XCTUnwrap(requests.first?.request)
+            XCTAssertEqual(request.partialName, stopped.partialName)
+            XCTAssertEqual(request.backupID, saved.id)
+            XCTAssertNil(request.resumeVersion)
+            XCTAssertEqual(reopened.items[0].state, .completed)
+        }
+    }
+
     func testCancellingAndRefusalsRemoveThePartialCopyFromTheServer() async throws {
         let directory = temporaryURL()
         let service = UploadFixture(held: ["held.bin"], failures: ["denied.bin": [RemoteFileError.permissionDenied]])
@@ -1814,11 +1849,13 @@ actor OverlappingUploadFixture: OverlappedRemoteFileUploading, FakeFileService, 
     }
     private var failures: [String: Error]
     private let sizes: [String: UInt64]
+    private let confirmedBytes: UInt64
     private var previous = [String: DownloadProgressHandler]()
 
-    init(sizes: [String: UInt64] = [:], failures: [String: Error] = [:]) {
+    init(sizes: [String: UInt64] = [:], failures: [String: Error] = [:], confirmedBytes: UInt64 = 1) {
         self.sizes = sizes
         self.failures = failures
+        self.confirmedBytes = confirmedBytes
     }
     func release(_ ids: [UUID]) { released.formUnion(ids.map { UploadRequest.partialName(for: $0) }) }
     func releaseAll() { unblocked = true }
@@ -1842,7 +1879,7 @@ actor OverlappingUploadFixture: OverlappedRemoteFileUploading, FakeFileService, 
         defer { live -= 1 }
         let version = try await source.describe()
         if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot(size: version.size) }
-        let confirmed = min(version.size, 1)
+        let confirmed = min(version.size, confirmedBytes)
         await started(version, request.resumeVersion == nil ? 0 : confirmed)
         await progress(.init(receivedBytes: confirmed, totalBytes: version.size))
         let partial = request.partialName

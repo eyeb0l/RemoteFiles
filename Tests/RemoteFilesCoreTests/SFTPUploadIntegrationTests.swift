@@ -296,7 +296,7 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             (.local, true, .matching), (.local, true, .changed), (.local, true, .gone),
             (.sameHost, false, .matching), (.sameHost, true, .changed), (.sameHost, true, .gone),
             (.separate, true, .matching), (.separate, false, .changed), (.separate, true, .missingSource),
-            (.separate, false, .overLimit)
+            (.separate, false, .overLimit), (.local, false, .overLimit)
         ]
         for (i, scenario) in cases.enumerated() {
             let (ingress, remove, part) = scenario
@@ -304,27 +304,30 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             let destination = ingress == .sameHost ? source : target
             let original = URL(fileURLWithPath: root + "/" + name)
             let length = part == .overLimit ? SavedUploadCheck.limit + 1 : UInt64(bytes.count)
-            let seed = OverlappingUploadFixture(sizes: [original.path: length], failures: [name: RemoteFileError.connectionEnded])
+            let confirmed: UInt64 = part == .overLimit && ingress == .local ? length : 1
+            let seed = OverlappingUploadFixture(sizes: [original.path: length], failures: [name: RemoteFileError.connectionEnded],
+                                               confirmedBytes: confirmed)
             await seed.releaseAll()
             let manager = try TransferManager(directory: directory)
             let id: UUID
+            try bytes.write(to: original)
+            if part == .overLimit {
+                let handle = try FileHandle(forWritingTo: original)
+                try handle.truncate(atOffset: length)
+                try handle.close()
+            }
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: original.path)
             if ingress == .local {
-                id = try await manager.enqueueUpload(consuming: stage(bytes, modified: modified), named: name,
-                                                     to: destination, directory: folder, service: seed)
+                let file = temporaryURL()
+                try FileManager.default.copyItem(at: original, to: file)
+                id = try await manager.enqueueUpload(consuming: file, named: name, to: destination, directory: folder, service: seed)
             } else {
-                try bytes.write(to: original)
-                if part == .overLimit {
-                    let handle = try FileHandle(forWritingTo: original)
-                    try handle.truncate(atOffset: length)
-                    try handle.close()
-                }
-                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: original.path)
                 let entry = RemoteEntry(name: name, path: original.path, kind: .file, size: length)
                 id = try manager.enqueueCopy(of: entry, from: source, to: destination, directory: folder, service: seed)
             }
             try await waitUntil { manager.activeID == nil }
             XCTAssertEqual(manager.items[0].state, .failed)
-            XCTAssertEqual(manager.items[0].sentBytes, 1)
+            XCTAssertEqual(manager.items[0].sentBytes, confirmed)
             XCTAssertEqual(manager.items[0].partialVersion, TransferSourceVersion(size: length, modifiedAt: modified))
             let hidden = URL(fileURLWithPath: folder + "/" + UploadRequest.partialName(for: id))
             var occupant = prefix
@@ -363,6 +366,19 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             }
             let staged = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { UUID(uuidString: $0) != nil }
             XCTAssertEqual(staged, ingress == .local && !remove ? [id.uuidString] : [], "\(scenario)")
+            if part == .overLimit {
+                let reopened = try TransferManager(directory: directory)
+                let fresh = reopened.items[0].partialName
+                XCTAssertNotEqual(fresh, hidden.lastPathComponent)
+                XCTAssertEqual(fresh, manager.items[0].partialName)
+                try reopened.retry(id, profiles: [source, target], service: pool)
+                try await waitUntil { reopened.activeID == nil }
+                XCTAssertEqual(reopened.items[0].state, .completed)
+                let expected = try Data(contentsOf: original)
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + name)), expected)
+                XCTAssertEqual(try Data(contentsOf: hidden), expected)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: folder + "/" + fresh))
+            }
         }
     }
 

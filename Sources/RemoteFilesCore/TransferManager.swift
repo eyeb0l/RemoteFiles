@@ -38,6 +38,14 @@ public struct ManagedTransfer: Identifiable, Codable, Equatable, Sendable {
     /// any backup of the original name remain tied to the stable transfer id.
     var partialID: UUID?
     var partialName: String { UploadRequest.partialName(for: partialID ?? id) }
+    /// Cleanup uses the earlier row snapshot. Its file may still be present
+    /// when this row is retried, even after a successful cancellation.
+    mutating func abandonPartial() {
+        if mayHaveBackup { pendingRestoration = true }
+        partialID = UUID()
+        partialVersion = nil
+        sentBytes = 0
+    }
     /// Failed because the name is taken: the bytes are already on the server, waiting for a decision.
     public var nameTaken: Bool
 
@@ -414,13 +422,11 @@ public final class TransferManager {
             throw RemoteUploadError.sourceUnavailable
         }
         if items[index].isCopy, !(service is any RemoteFileStreaming) { throw TransferManagerError.unavailable }
-        if items[index].partialVersion?.allowsResume == false {
-            // Without a source timestamp the old file cannot be verified. Do
-            // not open it, remove it or let it block a fresh exclusive OPEN.
-            if items[index].mayHaveBackup { items[index].pendingRestoration = true }
-            items[index].partialID = UUID()
-            items[index].partialVersion = nil
-            items[index].sentBytes = 0
+        if items[index].partialVersion?.allowsResume == false ||
+            (items[index].partialVersion == nil && items[index].sentBytes > 0) {
+            // A missing stage on launch can leave saved progress without a
+            // version. It is no more resumable than an undated source.
+            items[index].abandonPartial()
         }
         if let conflict { items[index].conflict = conflict }
         contexts[id] = .init(service: service, onFailure: onFailure, onCompletion: onCompletion)
@@ -450,7 +456,7 @@ public final class TransferManager {
             // A retry waiting in the queue gives up the bytes it kept on the server, as a cancelled transfer does.
             let context = contexts.removeValue(forKey: id)
             if let service = context?.service { discardSavedPartial(items[index], service: service) }
-            items[index].partialVersion = nil; items[index].sentBytes = 0
+            if items[index].partialVersion != nil { items[index].abandonPartial() }
         }
         publishAndStartNext()
     }
@@ -1010,7 +1016,14 @@ public final class TransferManager {
                     cleanups.append((items[index], context.service, epoch, .restoreOnly))
                 }
             }
-            items[index].partialVersion = nil; items[index].sentBytes = 0
+            // A refused preflight on an occupied private name stays refused.
+            // A stopped attempt or lost source instead abandons the old name.
+            let refused = (error as? RemoteUploadError) == .refused && items[index].state != .cancelled
+            if attempt.opened || (items[index].partialVersion != nil && !refused) {
+                items[index].abandonPartial()
+            } else {
+                items[index].partialVersion = nil; items[index].sentBytes = 0
+            }
         }
     }
 
