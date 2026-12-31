@@ -6,6 +6,33 @@ Each time is a median with the minimum and maximum in parentheses. **n is the nu
 
 Elapsed time starts before the selected operation's preparation. It ends when the worker and its required saves have drained. The verifier separately checks saved state and compares the entire destination manifest, including names, directories and file SHA-256s. Verified time includes those checks. In a cold run the timed operation opens its own connection. In a warm run setup already established that connection. The two have separate results throughout.
 
+## Combined queues with four pairs per workload
+
+[All 80 verified samples](ordinary.csv). Four interleaved pairs per workload, in AB, BA, AB, BA order. The driver ran on the Mac mini. Each run used a fresh process, a flat directory and an uncapped stream relay with no jitter, competing browser or simulated loss. The two profiles in the last row connect to the same isolated OpenSSH server. The transfer still reads from one profile and writes to the other.
+
+For downloads, compare the protected checkpoint queue at `75d6826f` with the combined queue at `ef136774`. The files were already selected. For sends and copies, compare the instrumented original at `178ed101` with the same combined candidate. Both comparisons use the same runner digest beginning `2ac7e6b42cc2e817`. The candidate combines the saved-queue, checkpoint, listing, download and upload branches with identical benchmark counters. Gains belong to this combination. Later changes to refusal handling, symbolic links and response timing require separate checks.
+
+| Workload | Baseline s | Candidate s | Saved s | Factor | First completion s | Including verification s | CPU s | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Selected downloads · 100 × 8 KiB, 150 ms cold | 6.770 (6.730–6.850) | 3.655 (3.625–3.666) | +3.115 | 1.85× | 1.982 → 1.964 | 6.809 → 3.681 | 1.00 → 0.58 | 11.6 → 12.5 |
+| Selected downloads · 100 × 8 KiB, 150 ms warm | 6.119 (6.115–6.149) | 3.044 (3.010–3.082) | +3.075 | 2.01× | 1.324 → 1.343 | 6.155 → 3.076 | 0.95 → 0.57 | 11.5 → 12.6 |
+| Selected downloads · 100 × 1 KiB, 0 ms cold | 0.272 (0.252–0.277) | 0.270 (0.252–0.274) | +0.001 | 1.01× | 0.081 → 0.082 | 0.295 → 0.294 | 0.30 → 0.30 | 10.1 → 10.1 |
+| Selected downloads · 100 × empty, 100 ms warm | 4.205 (4.195–4.220) | 2.653 (2.617–2.679) | +1.553 | 1.59× | 0.941 → 0.910 | 4.242 → 2.683 | 0.77 → 0.49 | 10.2 → 10.7 |
+| Selected downloads · 100 × 64 KiB, 10 ms warm | 2.494 (2.438–2.554) | 2.510 (2.419–2.532) | -0.016 | 0.99× | 0.173 → 0.162 | 2.524 → 2.537 | 0.95 → 0.94 | 10.7 → 10.4 |
+| Uploads · 100 × 1 KiB, 40 ms cold | 27.773 (27.726–27.818) | 2.536 (2.505–2.551) | +25.237 | 10.95× | 0.699 → 0.716 | 27.811 → 2.565 | 2.60 → 0.56 | 9.7 → 10.7 |
+| Uploads · 100 × 1 KiB, 0 ms cold | 0.522 (0.495–0.688) | 0.320 (0.309–0.333) | +0.202 | 1.63× | 0.146 → 0.143 | 0.538 → 0.337 | 0.32 → 0.31 | 9.6 → 10.4 |
+| Uploads · 100 × empty, 10 ms warm | 7.168 (6.866–7.266) | 0.708 (0.699–0.721) | +6.460 | 10.12× | 0.213 → 0.214 | 7.193 → 0.729 | 1.12 → 0.31 | 9.8 → 10.4 |
+| Same profile · 20 × 8 KiB, 40 ms warm | 10.919 (10.884–10.956) | 1.383 (1.359–1.423) | +9.536 | 7.89× | 0.766 → 0.791 | 10.937 → 1.391 | 0.80 → 0.14 | 8.3 → 9.0 |
+| Two profiles · 20 × 8 KiB, 40 ms warm | 10.216 (10.209–10.270) | 1.481 (1.443–1.482) | +8.735 | 6.90× | 0.858 → 0.904 | 10.226 → 1.490 | 0.89 → 0.22 | 8.6 → 10.5 |
+
+The cold 150 ms download still issued nine numbered requests per file. The median peak rose from 48 to 144 outstanding requests. For cold 40 ms upload the two arms issued twelve requests per file, with peaks of 5 and 80. First completion barely changed. Most of the gain came after the first file. The 64 KiB download medians differ by 16 ms in the slower direction with overlapping ranges. The loopback download change is also too small to support a claim.
+
+The proxy reported nine shutdown errors on the original send and copy arm across eight samples after the timed stream snapshot. All 80 samples had zero setup and timed network errors, a drained request table and verified output. All shutdown counts remain in the CSV. CPU and memory describe the client process. The queue's first completion can follow the actual file close because it includes publication. Independent verification covers persisted state and complete hashed output. No screen rendering is measured here.
+
+### Foreground control
+
+[Activity rows](../../AVALANCHE_AIR_ACTIVITY_V2.md) and [the separate footer](../../AVALANCHE_AIR_FOOTER_V2.md) use the stock iPad simulator on the M3 Air with an immediate test service. The combined changes drained sooner in 12 of 12 pairs against #324. Median paired changes were −523 ms for downloads and −355 ms for uploads. Estimated missed refresh share rose by 1.37 and 1.00 percentage points. The footer alone showed an order-sensitive result. Hold both changes pending a consistent responsiveness improvement. These measurements describe callbacks, so they cannot establish a rendered frame rate or physical iPad performance.
+
 ## Saved queues
 
 These use the application's queue managers. The original selection path handles at most 100 downloads and the upload queue at most 500 entries. The new 10,000-file folder workload has no historical single-action time on that path. The larger widths labelled forced here are controls. They are independent of the shipping limits.

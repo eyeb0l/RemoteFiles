@@ -73,14 +73,17 @@ These are measurements of separate changes. Multiplying the factors would double
 |---|---|---:|---:|---:|---|
 | 1 · [#324](https://github.com/eyeb0l/RemoteFiles/pull/324) | Save a selection of 100 downloads | 88.9 → 8.1 ms | 80.8 ms | 10.96× | High for admission, low risk. Simulator display gaps inconclusive. |
 | 2 · [#326](https://github.com/eyeb0l/RemoteFiles/pull/326) | 100 × 64 KiB downloads, warm 10 ms | 2.507 → 2.473 s | 0.034 s | 1.01× | Six pairs. Valuable for fewer saves and disk writes. Keep lifecycle and relaunch tests. |
-| 3 · Parallel uploads, v8 | 100 × 1 KiB uploads, cold 40 ms | 27.730 → 2.509 s | 25.220 s | 11.05× | Three pairs, high impact. Review cancellation, shared channels, conflicts and late replies before adoption. |
-| 3 · Parallel copies, v8 | 20 × 8 KiB across profiles, warm 40 ms | 10.294 → 1.420 s | 8.874 s | 7.25× | Three pairs on one test server. Requires two-profile and single-slot regression coverage. |
-| 4 · Paced reads, v6 | 100 × 8 KiB selected downloads, cold 150 ms | 6.797 → 3.734 s | 3.064 s | 1.82× | Three pairs. Retest the slower-link guards, cancellation and growth retries after changes. |
+| 3 · Parallel uploads | 100 × 1 KiB uploads, cold 40 ms | 27.773 → 2.536 s | 25.237 s | 10.95× | Four pairs. Test cancellation, late replies, limited servers and conflicts after each revision. |
+| 3 · Same-profile copies | 20 × 8 KiB, warm 40 ms | 10.919 → 1.383 s | 9.536 s | 7.89× | Four pairs. Same server. Keep the single-channel fallback tests. |
+| 3 · Two-profile copies | 20 × 8 KiB, warm 40 ms | 10.216 → 1.481 s | 8.735 s | 6.90× | Four pairs on one physical test server. |
+| 4 · Paced reads | 100 × 8 KiB selected downloads, cold 150 ms | 6.770 → 3.655 s | 3.115 s | 1.85× | Four pairs. Warm 6.119 → 3.044 s. No clear loopback gain. Test late replies and growth retries. |
 | 5 · Folder journal locality | 50,000 × 1 KiB folder download, cold loopback | 37.382 → 32.123 s | 5.259 s | 1.16× | Two pairs, low timing confidence. Keep rebuild, low-space and interrupted-commit tests. |
 | 6 · Early folder channel | 100 × 8 KiB folder download, cold 150 ms, fixed 100 | 3.001 → 2.587 s | 0.415 s | 1.16× | Three pairs. Check recovery when the server permits only one channel. |
 | Research only · Fixed window | 10,000 × 1 KiB folder download, cold 150 ms, 100 → 512 | 80.022 → 18.198 s | 61.824 s | 4.40× | Three pairs. Requires real device and descriptor-limit evidence before adoption. Peak memory climbed from 20 to 38 MiB. |
 
 Each row uses the stated implementation revision in the linked data. These measurements precede subsequent correctness work. The report distinguishes original controls, isolated research branches, release candidates and the first standalone folder workload. The folder-specific modes require the folder engine and its corresponding harness extension.
+
+**Review order.** [#325](https://github.com/eyeb0l/RemoteFiles/pull/325) documents the experiments. [#328](https://github.com/eyeb0l/RemoteFiles/pull/328) adds an opt-in foreground measurement and device readiness checks. Neither changes production scheduling. Keep the activity-row and footer experiments separate. Their [simulator measurements](AVALANCHE_AIR_FOOTER_V2.md) show a shorter drain with more estimated missed refreshes. [#329](https://github.com/eyeb0l/RemoteFiles/pull/329) adds the bounded folder journal and [#330](https://github.com/eyeb0l/RemoteFiles/pull/330) adds its integrity-checked capture. These are prerequisites for recovery. Neither enables folder transfer by itself. The locality experiment above measures an additional change.
 
 ### First pass
 
