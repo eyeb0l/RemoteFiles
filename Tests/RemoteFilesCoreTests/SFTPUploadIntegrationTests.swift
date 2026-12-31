@@ -2558,6 +2558,91 @@ extension SFTPUploadIntegrationTests {
         }
     }
 
+    func testCancellingASerialCopyBeforeItsWorkerStartsClosesTheSocketOnlyForAnUnansweredOpen() async throws {
+        enum Opening: CaseIterable, Sendable { case reused, delayed, unanswered }
+        for opening in Opening.allCases {
+            let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
+            addTeardownBlock { await proxy.stop() }
+            defer { proxy.resumeReplies() }
+            let server = try await connected(name: "Serial copy admission", port: proxy.port)
+            let service = server.service, profile = server.profile, folder = server.folder
+            let batch = SnapshotTransferBatch(waitForChannelClose: true)
+            let bytes = Self.pattern(513), path = folder + "/source"
+            try bytes.write(to: URL(fileURLWithPath: path))
+            var remote = RemoteFileTransferSource(service: service, profile: profile, path: path, canonicalRoot: folder)
+            remote.sameConnection = true
+            let source = remote, version = try await source.describe()
+            let grace = Duration.seconds(1), starts = LockedList<String>()
+            await service.setTransferTimings(idle: .seconds(15), closeGrace: grace)
+            let before = await service.metrics()
+            @Sendable func copy(_ name: String) async throws -> RemoteEntry {
+                var request = UploadRequest(directory: folder, name: name, conflict: .fail,
+                    partialName: UploadRequest.partialName(for: UUID()), limit: version.size)
+                request.retryingCopy = version
+                return try await service.uploadFile(profile: profile, request: request, source: source, batch: batch,
+                    started: { _, _ in
+                        starts.add(name)
+                        // Keep a real handle live on the replacement past the old grace.
+                        if name == "next" { try? await Task.sleep(for: grace + .milliseconds(250)) }
+                    }, progress: { _ in })
+            }
+            if opening == .reused { _ = try await copy("first") }
+            let selected = LockedCount(), done = LockedTestFlag(), started = ContinuousClock.now
+            let stopped = Task {
+                defer { _ = done.setOnce() }
+                return try await TransferChannelAdmission.$observer.withValue({ chosen in
+                    XCTAssertTrue(chosen === batch)
+                    selected.increment()
+                    // The service has selected the OPEN, but cannot run the
+                    // deadline worker before this synchronous cancellation.
+                    if opening != .reused { proxy.stallReplies() }
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }) { try await copy("stopped") }
+            }
+            do {
+                if opening != .reused {
+                    try await waitUntil(within: .seconds(4)) { proxy.heldReplyBytes > 0 }
+                    if opening == .delayed {
+                        XCTAssertFalse(done.isSet, "The serial file still owns the pending OPEN")
+                        proxy.resumeReplies()
+                    }
+                }
+                try await waitUntil(within: .seconds(4)) { done.isSet }
+                do { _ = try await stopped.value; XCTFail("A cancelled copy completed") }
+                catch is CancellationError {}
+                XCTAssertEqual(selected.value, 1)
+                let cancelled = await service.metrics()
+                XCTAssertEqual(cancelled.sftpChannels, before.sftpChannels + 1)
+                if opening == .unanswered {
+                    try await waitUntil(within: .seconds(4)) { !proxy.hasConnectedClient }
+                    XCTAssertGreaterThanOrEqual(ContinuousClock.now - started, grace)
+                } else {
+                    _ = try await copy("next")
+                    let after = await service.metrics()
+                    XCTAssertEqual(after.connections, 1)
+                    XCTAssertEqual(after.sftpChannels, cancelled.sftpChannels + 1)
+                }
+            } catch {
+                proxy.resumeReplies()
+                stopped.cancel()
+                _ = await stopped.result
+                await service.endSnapshotBatch(batch)
+                throw error
+            }
+            await service.endSnapshotBatch(batch)
+            let expected: [String] = switch opening {
+            case .reused: ["first", "next"]
+            case .delayed: ["next"]
+            case .unanswered: []
+            }
+            XCTAssertEqual(starts.values, expected)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), expected + ["source"])
+            for name in expected + ["source"] {
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + name)), bytes)
+            }
+        }
+    }
+
     func testLastWaiterOnAnUnansweredUploadChannelOpenDrainsOnCancelOrIdleDeadline() async throws {
         for cancel in [true, false] {
             let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)

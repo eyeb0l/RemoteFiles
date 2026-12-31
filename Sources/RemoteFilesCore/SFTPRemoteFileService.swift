@@ -1565,7 +1565,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         // Even a serial PUT can hand its channel to the next group after a failed probe.
         let replies = independent || settleReplies ? TransferReplies(socket: session.control, grace: grace) : nil
         let sharer = sharing || independent ? UUID() : nil
-        if independent { TransferChannelAdmission.observer?(batch) }
+        if independent || copySource { TransferChannelAdmission.observer?(batch) }
         let waiting = sharer.flatMap { pending?.join($0) }
         if let sharer { batch.share(sharer) }
         // Set here too, for a file cancelled before its operation began.
@@ -1632,6 +1632,14 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 return try await operation(client, credit)
             }
         } catch {
+            // The deadline can throw before its worker joins the serial OPEN.
+            // Keep the socket fallback armed until that task settles, then
+            // retire only the channel this file selected.
+            if sharer == nil, !drained.isSet {
+                _ = await opening.result
+                drained.set()
+                if batch.openingID == openingID { retireBatchChannel(batch) }
+            }
             retireBrokenSocket(error, session: session)
             throw Self.mapped(error)
         }
