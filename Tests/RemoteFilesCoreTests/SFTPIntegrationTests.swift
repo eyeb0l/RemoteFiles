@@ -1030,6 +1030,41 @@ final class SFTPIntegrationTests: XCTestCase {
         } catch RemoteFileError.tooLarge { }
     }
 
+    func testOverlappedEmptyFileProbesBeforeCompletingWithoutAWriteAllowance() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Empty overlap")
+        let source = URL(fileURLWithPath: fixture.files + "/" + UUID().uuidString)
+        try Data().write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let partial = temporaryURL(), batch = SnapshotTransferBatch()
+        func fetch(_ progress: @escaping DownloadProgressHandler) async throws {
+            _ = try await service.downloadOverlappedFile(profile: profile, path: source.path, root: fixture.files,
+                canonical: true, destination: partial, limit: 0, batch: batch, started: { _, _ in }, progress: progress)
+        }
+        let empty = LockedList<DownloadProgress>()
+        try await fetch { empty.add($0) }
+        XCTAssertEqual(empty.values, [.init(totalBytes: 0), .init(totalBytes: 0, isComplete: true)])
+        XCTAssertEqual(try Data(contentsOf: partial), Data())
+
+        let reports = LockedList<DownloadProgress>()
+        do {
+            try await fetch { update in
+                reports.add(update)
+                guard !update.isComplete else { return }
+                do {
+                    // FSTAT saw zero. Grow the same open object before the only READ.
+                    let writer = try FileHandle(forWritingTo: source)
+                    defer { try? writer.close() }
+                    try writer.write(contentsOf: Data([1]))
+                } catch { XCTFail("Could not grow the server fixture: \(error)") }
+            }
+            XCTFail("Even a single new byte must trigger the queue's solo retry")
+        } catch RemoteFileError.tooLarge(let limit) { XCTAssertEqual(limit, 0) }
+        await service.endSnapshotBatch(batch)
+        XCTAssertEqual(reports.values, [.init(totalBytes: 0)])
+        XCTAssertEqual(try Data(contentsOf: partial), Data())
+        XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+    }
+
     func testResourceStreamUsesSessionAndKeepsToItsRootAndByteCap() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Resource test")
         let temp = temporaryURL()
@@ -3570,6 +3605,121 @@ private final class ChangingNetwork: @unchecked Sendable {
 }
 
 final class BoundedPreviewReaderTests: XCTestCase {
+    func testCancelledChildSkipsAnUnsentProbeButJoinsIssuedReads() async throws {
+        enum Stop: Sendable { case denied, paused, eof }
+        let cases: [(Stop, Bool)] = [(.denied, false), (.paused, false), (.eof, false), (.denied, true), (.eof, true)]
+        for (stop, lateData) in cases {
+            let probe: UInt64 = lateData ? 2 : 1
+            let delayed = ListingGate(), issued = ListingGate(), release = ListingGate()
+            let first = LockedFlag(), joining = LockedFlag(), returned = LockedFlag()
+            let failure = LockedFlag(), sentProbe = LockedFlag(), settled = LockedFlag()
+            let reader = Task {
+                defer { returned.set() }
+                return try await BoundedPreviewReader.stream(initialSize: probe, limit: Int(probe), chunkSize: 1, window: 3,
+                                                             failure: failure, beforeRead: { offset in
+                    guard offset == probe else { return }
+                    // Hold just the probe before its first chance to issue a READ.
+                    await withTaskCancellationHandler {
+                        await delayed.open()
+                        await release.wait()
+                    } onCancel: { joining.set() }
+                }, readChunk: { offset, _ in
+                    if offset == probe { sentProbe.set(); return ByteBuffer() }
+                    if offset == 1 {
+                        await issued.open()
+                        await release.wait()
+                        settled.set()
+                        return ByteBuffer(repeating: 1, count: 1)
+                    }
+                    await delayed.wait()
+                    if lateData { await issued.wait() }
+                    first.set()
+                    switch stop {
+                    case .denied: throw RemoteFileError.permissionDenied
+                    case .paused: await release.wait(); throw CancellationError()
+                    case .eof: return ByteBuffer()
+                    }
+                }) { _ in XCTFail("No bytes follow the first rejection or EOF") }
+            }
+            addTeardownBlock { reader.cancel(); await delayed.open(); await issued.open(); await release.open() }
+            if stop == .paused {
+                try await waitUntil("the first READ to start") { first.isSet || returned.isSet }
+                reader.cancel()
+            }
+            try await waitUntil("cancellation before the probe is issued") { joining.isSet || returned.isSet }
+            XCTAssertTrue(first.isSet)
+            XCTAssertTrue(joining.isSet)
+            XCTAssertFalse(returned.isSet)
+            XCTAssertEqual(failure.isSet, stop == .denied)
+            await release.open()
+            do {
+                let result = try await reader.value
+                XCTAssertEqual(stop, .eof)
+                XCTAssertEqual(result.bytes, 0)
+                XCTAssertEqual(result.requests, lateData ? 2 : 1)
+            } catch RemoteFileError.permissionDenied where stop == .denied {}
+            catch is CancellationError where stop == .paused {}
+            XCTAssertFalse(sentProbe.isSet)
+            XCTAssertEqual(settled.isSet, lateData)
+            XCTAssertEqual(failure.isSet, stop == .denied)
+        }
+    }
+
+    func testOnlyRejectedReadsVetoRefillsWhileTheOtherReplyDrains() async throws {
+        enum First: CaseIterable, Sendable { case denied, changedProbe, oversized, writeFailed, eof, cancelled }
+        for first in First.allCases {
+            let started = ListingGate(), release = ListingGate()
+            let failure = LockedFlag(), joining = LockedFlag(), returned = LockedFlag()
+            let reader = Task {
+                defer { returned.set() }
+                return try await BoundedPreviewReader.stream(initialSize: 1, limit: 1, window: 2, failure: failure,
+                                                             readChunk: { offset, amount in
+                    // Both the byte and EOF probe are outstanding. Hold one reply
+                    // even after cancellation, as a real SFTP request can be.
+                    if offset == (first == .changedProbe ? 0 : 1) {
+                        return try await withTaskCancellationHandler {
+                            await started.open()
+                            await release.wait()
+                            throw RemoteFileError.notFound
+                        } onCancel: { joining.set() }
+                    }
+                    await started.wait()
+                    switch first {
+                    case .denied: throw RemoteFileError.permissionDenied
+                    case .changedProbe: throw RemoteResourceError.changed
+                    case .oversized: return ByteBuffer(repeating: 1, count: Int(amount) + 1)
+                    case .writeFailed: return ByteBuffer(repeating: 1, count: 1)
+                    case .eof: return ByteBuffer()
+                    case .cancelled: throw CancellationError()
+                    }
+                }) { _ in
+                    XCTAssertEqual(first, .writeFailed)
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+            }
+            addTeardownBlock { reader.cancel(); await release.open() }
+            // Cancellation of the sibling independently proves the group made
+            // its decision. Only now can we distinguish a late or spurious veto.
+            try await waitUntil("the reader to cancel its other request") { joining.isSet || returned.isSet }
+            XCTAssertTrue(joining.isSet)
+            XCTAssertFalse(returned.isSet)
+            let rejected = first != .eof && first != .cancelled
+            XCTAssertEqual(failure.isSet, rejected)
+            await release.open()
+            do {
+                let result = try await reader.value
+                XCTAssertEqual(first, .eof)
+                XCTAssertEqual(result.bytes, 0)
+                XCTAssertEqual(result.requests, 2)
+            } catch RemoteFileError.permissionDenied where first == .denied {}
+            catch RemoteResourceError.changed where first == .changedProbe {}
+            catch RemoteFileError.tooLarge(1) where first == .oversized {}
+            catch let error as CocoaError where first == .writeFailed { XCTAssertEqual(error.code, .fileWriteOutOfSpace) }
+            catch is CancellationError where first == .cancelled {}
+            XCTAssertEqual(failure.isSet, rejected)
+        }
+    }
+
     func testGrowthBeyondInitialStatIsRejectedWhileReceiving() async throws {
         // The two reads start together, in either order, so the file answers each by its offset.
         let file = PipelinedPreviewFile(Array("123456789".utf8))

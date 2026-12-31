@@ -511,13 +511,14 @@ final class AppModel {
     }
     func enqueueDownloads(profile: ConnectionProfile, entries: [RemoteEntry]) {
         guard isForeground, !isDisconnecting, disconnectWork == nil, let downloads else { return }
+        let files = entries.filter { $0.kind == .file }
+        let results = downloads.enqueueSelection(profile: profile, entries: files,
+            service: demo ? demoDownloadTransport : downloadTransport, onFailure: queueFailureHandler())
         var failures = [String]()
-        for entry in entries where entry.kind == .file {
-            do {
-                try downloads.enqueue(profile: profile, entry: entry.selectedForTransfer,
-                                      service: demo ? demoDownloadTransport : downloadTransport,
-                                      onFailure: queueFailureHandler())
-            } catch { failures.append("\(RemotePath.displayName(entry.name)) — \(error.localizedDescription)") }
+        for (entry, result) in zip(files, results) {
+            if case .failure(let error) = result {
+                failures.append("\(RemotePath.displayName(entry.name)) — \(error.localizedDescription)")
+            }
         }
         if !failures.isEmpty { errorMessage = "\(failures.count) couldn’t be queued.\n" + failures.prefix(3).joined(separator: "\n") }
     }

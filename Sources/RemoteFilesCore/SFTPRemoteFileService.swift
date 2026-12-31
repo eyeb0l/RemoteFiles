@@ -666,12 +666,67 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     static let transferReadWindowLimit = 64
     /// Bytes just before a resume offset that must still match the server's copy.
     static let resumeOverlapBytes = 64 * 1024
+
+    /// A failed download still owns its slot and idle deadline until every request it sent has
+    /// settled. Drain later replies on failure without letting them replace the first error.
+    struct DownloadPathRequests: Sendable {
+        let root: EventLoopFuture<String>
+        let target: EventLoopFuture<String>
+        let failure: LockedFlag?
+
+        func resolved() async throws -> (String, String) {
+            let resolvedRoot: String
+            do { resolvedRoot = try await root.get() }
+            catch {
+                failure?.set()
+                _ = try? await target.get()
+                throw error
+            }
+            return (resolvedRoot, try await target.get())
+        }
+
+        func checkedAttributes(_ attributes: EventLoopFuture<SFTPFileAttributes>, root: String,
+                               path: String) async throws -> SFTPFileAttributes {
+            do {
+                let (currentRoot, currentTarget) = try await resolved()
+                guard currentRoot.utf8.elementsEqual(root.utf8),
+                      currentTarget.utf8.elementsEqual(path.utf8) else { throw RemoteResourceError.outsideDocument }
+            } catch {
+                failure?.set()
+                _ = try? await attributes.get()
+                throw error
+            }
+            // A rejected FSTAT still leaves the opened handle to close.
+            do { return try await attributes.get() }
+            catch { failure?.set(); throw error }
+        }
+    }
+
+    /// SFTP v3 has no distinct "out of handles" status. Preserve only a generic refusal of the
+    /// read-only OPEN itself so the managed queue can back off after trying a wider window.
+    /// Never infer this from the mapped message, which several quite different errors share.
+    struct ReadOpenRefusal: Error {
+        let reported: Error
+        init?(_ error: Error) {
+            let status: SFTPMessage.Status
+            switch error {
+            case let value as SFTPMessage.Status: status = value
+            case SFTPError.errorStatus(let value): status = value
+            default: return nil
+            }
+            guard status.errorCode == .failure, !Task.isCancelled else { return nil }
+            reported = SFTPRemoteFileService.mapped(status)
+        }
+    }
+
     private func download(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
                           limit: Int, progress: @escaping DownloadProgressHandler, canonicalPaths: Bool,
                           managed: Bool = false, resumeVersion: RemoteFileVersion? = nil,
                           started: @escaping ManagedDownloadStartHandler = { _, _ in },
                           batch: SnapshotTransferBatch? = nil, overlapped: Bool = false) async throws -> (entry: RemoteEntry, hostKeys: ServerHostKeys?) {
-        guard limit > 0, limit < Int.max else { throw RemoteFileError.tooLarge(limit) }
+        // An extra slot for an empty managed file has no write allowance. The bounded
+        // reader still probes for EOF, so even one byte of growth gets a solo retry.
+        guard limit >= (managed && overlapped ? 0 : 1), limit < Int.max else { throw RemoteFileError.tooLarge(limit) }
         // Every byte below goes through this one connection, so its keys are the ones they came through.
         let session = try await session(for: profile)
         let reportInterval = progressInterval, windowFloor = transferWindowFloor
@@ -684,30 +739,32 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (RemoteEntry, Int, WindowSample) = { sftp, activity in
             batch?.fileStarted()
             defer { batch?.fileEnded() }
-            let rootPath = sftp.sendRealPath(atPath: try Self.validated(allowedRoot))
-            let targetPath = sftp.sendRealPath(atPath: try Self.validated(path))
-            let root = try await rootPath.get()
-            let canonical = try await targetPath.get()
+            // Validate both arguments before either request can escape.
+            let rootPath = try Self.validated(allowedRoot), targetPath = try Self.validated(path)
+            let paths = DownloadPathRequests(root: sftp.sendRealPath(atPath: rootPath),
+                                             target: sftp.sendRealPath(atPath: targetPath), failure: batch?.downloadCheckFailed)
+            let (root, canonical) = try await paths.resolved()
+            try Task.checkCancellation()
             if canonicalPaths {
                 guard root.utf8.elementsEqual(allowedRoot.utf8), canonical.utf8.elementsEqual(path.utf8) else {
                     throw RemoteDocumentLinkError.outsideConnection
                 }
             }
             guard RemoteResourcePath.contains(canonical, in: root) else { throw RemoteResourceError.outsideDocument }
-            let file = try await sftp.openFile(filePath: canonical, flags: .read)
+            let file: SFTPFile
+            do {
+                file = try await sftp.openFile(filePath: canonical, flags: .read)
+            } catch {
+                if managed, overlapped, let refusal = ReadOpenRefusal(error) { throw refusal }
+                throw error
+            }
             do {
                 // This post-OPEN stability check catches durable path replacement before
                 // publication. Atomic confinement still requires a server-side jail or helper.
-                let rootCheck = sftp.sendRealPath(atPath: root)
-                let targetCheck = sftp.sendRealPath(atPath: canonical)
-                let handleAttributes = file.sendReadAttributes()
-                let currentRoot = try await rootCheck.get()
-                let currentTarget = try await targetCheck.get()
-                guard currentRoot.utf8.elementsEqual(root.utf8),
-                      currentTarget.utf8.elementsEqual(canonical.utf8) else {
-                    throw RemoteResourceError.outsideDocument
-                }
-                let attributes = try await handleAttributes.get()
+                let checks = DownloadPathRequests(root: sftp.sendRealPath(atPath: root),
+                                                  target: sftp.sendRealPath(atPath: canonical), failure: batch?.downloadCheckFailed)
+                let attributes = try await checks.checkedAttributes(file.sendReadAttributes(), root: root, path: canonical)
+                try Task.checkCancellation()
                 let entry = Self.entry(name: RemotePath.name(of: canonical), path: canonical, attributes: attributes)
                 guard entry.kind == .file else { throw RemoteFileError.unsupportedFile }
                 if let size = attributes.size, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
@@ -739,6 +796,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 var window = WindowSample()
                 window.settled = try await BoundedPreviewReader.stream(initialSize: attributes.size, limit: limit, startOffset: start,
                                                                        window: windowStart, windowLimit: windowLimit, windowFloor: windowFloor,
+                                                                       failure: batch?.downloadCheckFailed,
                                                                        observe: { window.add(window: $0, inFlight: $1) }, readChunk: { offset, amount in
                     batch?.requested(Int(amount))
                     defer { batch?.answered(Int(amount)) }
@@ -761,6 +819,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 await progress(.init(receivedBytes: UInt64(count), totalBytes: UInt64(count), isComplete: true))
                 return (entry, count - start, window)
             } catch {
+                // Local validation and READ failures can also leave a CLOSE
+                // outstanding. Never spend a peer's success on another refill.
+                if file.isActive { batch?.downloadCheckFailed.set() }
                 try? await file.close()
                 throw error
             }
@@ -1443,7 +1504,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
         }
         do {
-            return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(), close: close) { activity in
+            // A peer can finish and refill the queue while the timed-out GET still awaits its replies.
+            return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(),
+                timeoutFailure: sharing ? batch.downloadCheckFailed : nil, close: close) { activity in
                 defer { drained.set() }
                 if let sharer { batch.share(sharer, received: activity.receivedBytes) }
                 let sftp = try await self.batchClient(opening, id: openingID, batch: batch)
@@ -2824,6 +2887,9 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     fileprivate var users = 0
     /// The read window the download queue's last file settled at on `session`, for its next file to start at.
     var settledWindow: Int?
+    /// Veto further speculative downloads as soon as a check fails. Its owner
+    /// still holds the slot, byte reservation and deadline through reply drain.
+    let downloadCheckFailed = LockedFlag()
     private let lock = NSLock()
     private var files = 0, bytes = 0, mostFiles = 0, mostBytes = 0
     deinit { Self.close(control, opening: opening) }
@@ -3270,7 +3336,8 @@ enum BoundedPreviewReader {
     /// range went out with a whole window in flight, if the connection had been judged by then. The final window
     /// says nothing: the end of a file always shrinks it, because fewer reads are left to ask for.
     static func stream(initialSize: UInt64?, limit: Int, startOffset: Int = 0, chunkSize: Int = 64 * 1024, window: Int = 8, windowLimit: Int? = nil,
-                       windowFloor: Int? = nil,
+                       windowFloor: Int? = nil, failure: LockedFlag? = nil,
+                       beforeRead: (@Sendable (UInt64) async -> Void)? = nil,
                        observe: (_ window: Int, _ inFlight: Int) -> Void = { _, _ in },
                        readChunk: @escaping @Sendable (UInt64, UInt32) async throws -> ByteBuffer,
                        consume: (ByteBuffer) async throws -> Void) async throws -> (bytes: Int, requests: Int, settledWindow: Int?) {
@@ -3278,6 +3345,7 @@ enum BoundedPreviewReader {
         guard startOffset >= 0, startOffset <= limit else { throw RemoteFileError.tooLarge(limit) }
         if let size = initialSize, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
         struct Request { let offset: Int; let amount: Int; let fillsShortRead: Int? }
+        struct UnsentRead: Error {}
         let clock = ContinuousClock()
         var pacing = TransferPacing(window: max(1, window), limit: windowLimit ?? max(1, window), chunkSize: max(1, chunkSize), floor: windowFloor)
         var settledWindow: Int?
@@ -3302,7 +3370,19 @@ enum BoundedPreviewReader {
                 let request = issued[id]!
                 inFlight += 1; sent += 1
                 sentAt[id] = clock.now
-                group.addTask { (id, try await readChunk(UInt64(request.offset), UInt32(request.amount))) }
+                group.addTask {
+                    let offset = UInt64(request.offset)
+                    await beforeRead?(offset)
+                    // The group may have stopped before this child first ran.
+                    guard !Task.isCancelled else { throw UnsentRead() }
+                    return (id, try await readChunk(offset, UInt32(request.amount)))
+                }
+            }
+            // Signal a rejection here, before the group joins the other reads.
+            // A child can still fail harmlessly after the reader has accepted EOF.
+            func rejected(_ error: Error) -> Error {
+                if !Task.isCancelled, !(error is CancellationError) { failure?.set() }
+                return error
             }
             while true {
                 try Task.checkCancellation()
@@ -3315,14 +3395,18 @@ enum BoundedPreviewReader {
                     nextOffset += amount
                     if pacing.isJudged, inFlight >= pacing.window { settledWindow = pacing.window }
                 }
+                let reply: (Int, ByteBuffer)?
+                do { reply = try await group.next() }
+                catch is UnsentRead { throw CancellationError() }
+                catch { throw rejected(error) }
                 // Every byte through the probe was requested and accepted: only growth gets here.
-                guard let (id, buffer) = try await group.next() else { throw RemoteFileError.tooLarge(limit) }
+                guard let (id, buffer) = reply else { throw RemoteFileError.tooLarge(limit) }
                 observe(pacing.window, inFlight)
                 inFlight -= 1
                 let request = issued[id]!
                 // Refused on arrival, not when its turn comes: replies wait here for the ones before them, and a
                 // server answering each read with far more than was asked could otherwise fill memory meanwhile.
-                guard buffer.readableBytes <= request.amount else { throw RemoteFileError.tooLarge(limit) }
+                guard buffer.readableBytes <= request.amount else { throw rejected(RemoteFileError.tooLarge(limit)) }
                 received[id] = buffer
                 if let started = sentAt.removeValue(forKey: id) {
                     let now = clock.now
@@ -3350,11 +3434,19 @@ enum BoundedPreviewReader {
                     order.removeFirst()
                     issued[head] = nil
                     if buffer.readableBytes == 0 {
-                        group.cancelAll()
+                        if inFlight > 0 {
+                            group.cancelAll()
+                            // EOF is final. Join issued reads without using their late data
+                            // or errors, and exclude only requests that never went out.
+                            while let result = await group.nextResult() {
+                                if case .failure(let error) = result, error is UnsentRead { sent -= 1 }
+                            }
+                        }
                         return (consumed, sent, settledWindow)
                     }
-                    guard buffer.readableBytes <= limit - consumed else { throw RemoteFileError.tooLarge(limit) }
-                    try await consume(buffer)
+                    guard buffer.readableBytes <= limit - consumed else { throw rejected(RemoteFileError.tooLarge(limit)) }
+                    do { try await consume(buffer) }
+                    catch { throw rejected(error) }
                     consumed += buffer.readableBytes
                 }
             }
