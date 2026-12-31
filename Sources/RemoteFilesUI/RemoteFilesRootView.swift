@@ -267,8 +267,9 @@ struct AppNavigation: View {
                         case .settings: SettingsView(model: model)
                         case .quickOpen: QuickOpenView(model: model)
                         case .offlineDocument, .offlineFiles: EmptyView()
-                        case .downloads: TransferActivityView(model: model, downloads: true)
-                        case .transfers: TransferActivityView(model: model, downloads: false)
+                        case .downloads: TransferActivityView(model: model, selection: .downloads)
+                        case .transfers: TransferActivityView(model: model, selection: .transfers)
+                        case .folderTransfers: TransferActivityView(model: model, selection: .folders)
                         case .copy, .move: EmptyView()
                         case .trust(let endpoint, let key): TrustView(model: model, endpoint: endpoint, key: key)
                         case .changed(let endpoint, let previous, let current): ChangedHostView(model: model, endpoint: endpoint, previous: previous, current: current)
@@ -568,6 +569,9 @@ struct HomeView: View {
             Task { await model.removeFavourite(location) }
         }
     }
+    private func hasDownloads(_ profile: ConnectionProfile) -> Bool {
+        !model.downloads(from: profile).isEmpty || !model.folderDownloads(from: profile).isEmpty
+    }
     @ViewBuilder private func connectionActions(_ profile: ConnectionProfile, confirmDelete: Bool) -> some View {
         if !model.demo {
             Button("Edit Connection", systemImage: "pencil") { model.sheet = .connection(profile.id) }
@@ -576,8 +580,8 @@ struct HomeView: View {
                 Button("Delete Connection", systemImage: "trash") { connectionToDelete = profile }.tint(.red)
             } else {
                 Button("Delete Connection", systemImage: "trash", role: .destructive) {
-                    if model.downloads(from: profile).isEmpty { Task { await model.removeConnection(profile) } }
-                    else { connectionToDelete = profile }
+                    if hasDownloads(profile) { connectionToDelete = profile }
+                    else { Task { await model.removeConnection(profile) } }
                 }
             }
         }
@@ -696,8 +700,7 @@ struct HomeView: View {
         .navigationTitle("RemoteFiles")
         .confirmationDialog("Delete “\(connectionToDelete?.name ?? "")”?", item: $connectionToDelete,
                             titleVisibility: .visible) { profile in
-            let count = model.downloads(from: profile).count
-            if count > 0 {
+            if hasDownloads(profile) {
                 Button("Delete Connection and Its Downloads", role: .destructive) {
                     Task { await model.removeConnection(profile, removingDownloads: true) }
                 }
@@ -708,7 +711,10 @@ struct HomeView: View {
             Button("Cancel", role: .cancel) {}
         } message: { profile in
             let count = model.downloads(from: profile).count
-            if count > 0 {
+            let folders = model.folderDownloads(from: profile).count
+            if folders > 0 {
+                Text("Downloads for this connection include \(folders) \(folders == 1 ? "folder" : "folders") and \(count) individual \(count == 1 ? "file" : "files"). Keeping them lets you save completed copies to Files. Uploads are removed from this device. Files on the server are unchanged.")
+            } else if count > 0 {
                 Text("\(count) \(count == 1 ? "file" : "files") downloaded from it \(count == 1 ? "is" : "are") on this device.")
             } else {
                 Text("This removes the saved connection, its reading history, search indexes and unsaved drafts. Files on the server are unchanged.")

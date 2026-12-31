@@ -39,6 +39,17 @@ public struct ManagedDownload: Identifiable, Codable, Sendable {
     }
 }
 
+extension SavedQueueEncoder where Item == ManagedDownload {
+    func encodeDownloads(_ queue: SavedQueue<ManagedDownload>) throws -> Data {
+        // A manager never reuses a UUID or replaces its profile, paths, name or listed size.
+        // Compare every mutable field, including the exact spelling of a new message.
+        try encode(queue) { old, new in
+            old.state == new.state && old.receivedBytes == new.receivedBytes && old.partialVersion == new.partialVersion
+                && old.message.map(RemotePathKey.init) == new.message.map(RemotePathKey.init)
+        }
+    }
+}
+
 public enum DownloadManagerError: LocalizedError {
     case queueFull, storageFull, deviceStorageFull, unavailable
     public var errorDescription: String? {
@@ -73,6 +84,154 @@ public enum DownloadManagerError: LocalizedError {
     }
 }
 
+/// Only a burst of successful, single-read files on this lane can earn a wider refill.
+/// Empty files can show round-trip delay but cannot establish a payload rate.
+struct SmallDownloadPacing {
+    static let initialFiles = 16, initialBytes = 192 * 1024
+    enum Window: Equatable {
+        case empty, upTo64Bytes, tiny, small
+        init?(_ size: UInt64?) {
+            guard let size, size <= 12 * 1024 else { return nil }
+            switch size {
+            case 0: self = .empty
+            case 1...64: self = .upTo64Bytes
+            case 65...1024: self = .tiny
+            default: self = .small
+            }
+        }
+        // For the shortest files protocol overhead dominates payload. Spend the extra
+        // handles only on long round trips and never lend this evidence to larger files.
+        var minimumLatency: Duration { self == .upTo64Bytes ? .milliseconds(100) : .milliseconds(30) }
+        var maximumFiles: Int { self == .small ? 48 : 32 }
+        var maximumBytes: UInt64 {
+            switch self {
+            case .empty: return 0
+            case .upTo64Bytes: return 2 * 1024
+            case .tiny: return 32 * 1024
+            case .small: return 384 * 1024
+            }
+        }
+        /// Minimum observed payload and the time allowed to deliver a whole window at that rate.
+        var rateCheck: (minimumBytes: UInt64, windowTime: Duration)? {
+            switch self {
+            case .empty: return nil
+            case .upTo64Bytes: return (512, .milliseconds(8))
+            case .tiny: return (8 * 1024, .milliseconds(8))
+            case .small: return (64 * 1024, .milliseconds(40))
+            }
+        }
+    }
+
+    private struct Sample {
+        let bytes: UInt64
+        let arrival: ContinuousClock.Instant
+        let latency: Duration
+        func agrees(with reference: Duration, in window: Window) -> Bool {
+            latency >= window.minimumLatency && latency <= reference + reference / 4 && reference <= latency + latency / 4
+        }
+    }
+    private enum Read {
+        case started(ContinuousClock.Instant, UInt64), arrived(Sample), stale, inconsistent
+        var blocksWidening: Bool {
+            if case .inconsistent = self { return true }
+            return false
+        }
+    }
+    private var reads: [UUID: Read] = [:]
+    private var burst: [Sample] = []
+    private var sampling: Window?
+    private var credit: (until: ContinuousClock.Instant, latency: Duration)?
+
+    func refill(at now: ContinuousClock.Instant) -> Window? {
+        guard let credit, now <= credit.until, !reads.values.contains(where: \.blocksWidening) else { return nil }
+        return sampling
+    }
+    private mutating func sample(_ window: Window) {
+        if let sampling, sampling != window { reset() }
+        sampling = window
+    }
+    private mutating func reset(inconsistent id: UUID? = nil) {
+        if let id, reads[id]?.blocksWidening == true { return }
+        sampling = nil; credit = nil
+        burst.removeAll(keepingCapacity: true)
+        // Replies and CLOSEs for older reads can still arrive. They must neither restore the old
+        // evidence nor discard a new burst. A file with a mismatched size blocks widening until it ends.
+        reads = reads.mapValues { $0.blocksWidening ? .inconsistent : .stale }
+        if let id { reads[id] = .inconsistent }
+    }
+    mutating func opened(_ id: UUID, version: RemoteFileVersion?, offset: UInt64, listed: UInt64?) {
+        // A peer can finish during the version checkpoint, before this file reports any progress.
+        // Without an mtime even a known, changed FSTAT size produces a nil version.
+        guard offset == 0, let version, version.size == listed, let window = Window(listed) else { reset(inconsistent: id); return }
+        sample(window)
+    }
+    mutating func observe(_ progress: DownloadProgress, id: UUID, listed: UInt64?, at now: ContinuousClock.Instant) {
+        guard let listed, let window = Window(listed), progress.totalBytes == listed,
+              progress.receivedBytes == listed || (progress.receivedBytes == 0 && !progress.isComplete) else {
+            reset(inconsistent: id)
+            return
+        }
+        if progress.isComplete, listed > 0 { return }
+        switch reads[id] {
+        case .stale?, .inconsistent?: break
+        case nil where progress.receivedBytes == 0 && !progress.isComplete:
+            sample(window)
+            reads[id] = .started(now, listed)
+        case .started(let start, let expected)? where expected == listed && progress.receivedBytes == listed && (listed > 0 || progress.isComplete):
+            // Empty files have no positive progress. Their final report follows two dependent
+            // requests, the EOF probe and CLOSE. Keep that evidence exclusive to empty files.
+            let elapsed = start.duration(to: now)
+            let sample = Sample(bytes: listed, arrival: now, latency: listed == 0 ? elapsed / 2 : elapsed)
+            if let credit, now <= credit.until, !sample.agrees(with: credit.latency, in: window) {
+                reset(inconsistent: id)
+                return
+            }
+            reads[id] = .arrived(sample)
+        default: reset(inconsistent: id)
+        }
+    }
+    mutating func completed(_ id: UUID, bytes: UInt64) {
+        switch reads.removeValue(forKey: id) {
+        case .stale?, .inconsistent?: return
+        case .arrived(let sample)? where sample.bytes == bytes: burst.append(sample)
+        default: reset(); return
+        }
+        guard burst.count == Self.initialFiles else { return }
+        defer { burst.removeAll(keepingCapacity: true) }
+        credit = nil
+        guard let sampling, let first = burst.min(by: { $0.arrival < $1.arrival }),
+              let last = burst.map(\.arrival).max(), let shortest = burst.map(\.latency).min(),
+              shortest >= sampling.minimumLatency, burst.allSatisfy({ $0.latency <= shortest + shortest / 4 }) else { return }
+        let span = first.arrival.duration(to: last)
+        guard span > .zero, span <= shortest / 4 else { return }
+        if let check = sampling.rateCheck {
+            // Even a slow link can deliver a few tiny packets close together. Require enough
+            // payload to estimate the rate, excluding the first arrival that starts the clock.
+            let delivered = burst.reduce(UInt64(0)) { $0 + $1.bytes } - first.bytes
+            guard delivered >= check.minimumBytes,
+                  Double(delivered) * (check.windowTime / span) >= Double(sampling.maximumBytes) else { return }
+        }
+        if sampling != .small {
+            // This only buys more handles in the same class. A slow spread, even on a
+            // very long round trip, keeps the ordinary sixteen. Never enlarge the byte budget.
+            guard span <= .milliseconds(8) else { return }
+        }
+        // A peer can report a conflicting READ before these files finish closing.
+        // Treat it just as we would if its READ arrived immediately after this grant.
+        let conflicts = reads.compactMap { id, read -> UUID? in
+            guard case .arrived(let sample) = read, !sample.agrees(with: shortest, in: sampling) else { return nil }
+            return id
+        }
+        if !conflicts.isEmpty {
+            reset()
+            for id in conflicts { reads[id] = .inconsistent }
+            return
+        }
+        // Allow for the acknowledged close and local finalisation. A stall or idle lane must prove itself again.
+        credit = (last + min(.seconds(1), shortest * 2 + .milliseconds(50)), shortest)
+    }
+}
+
 /// A bounded, persistent queue of original bytes. One lane runs at a time: a single file, or several small ones side
 /// by side on one connection. Cancellation keeps a file's place occupied until the transport actually drains.
 @MainActor @Observable
@@ -101,12 +260,17 @@ public final class DownloadManager {
     /// Every file being transferred, or still draining after it was stopped.
     public private(set) var activeIDs: Set<UUID> = []
     public func isActive(_ id: UUID) -> Bool { activeIDs.contains(id) }
-    /// Small files downloaded side by side, on a transport that can (`OverlappedRemoteFileDownloading`): how many, and
-    /// the most their listed sizes may come to together, so also the largest that counts as small. With more between
-    /// them, folders opened on the same slow link meanwhile wait noticeably longer; see docs/PERFORMANCE.md. Tests and
-    /// measurements change them.
-    static var filesAtOnce = 16
-    static var bytesAtOnce = 192 * 1024
+    /// Starting limits, also the fixed limits on slow links where larger windows hold up browsing
+    /// (docs/PERFORMANCE.md). Tests and measurements can pin a different window or disable adaptation.
+    static var filesAtOnce = SmallDownloadPacing.initialFiles
+    static var bytesAtOnce = SmallDownloadPacing.initialBytes
+    @ObservationIgnored var adaptsSmallDownloads = true
+    @ObservationIgnored var pacingClock: @Sendable () -> ContinuousClock.Instant = { .now }
+    @ObservationIgnored private var keepInitialWindowUntilIdle = false
+    private var canAdapt: Bool {
+        adaptsSmallDownloads && !keepInitialWindowUntilIdle && Self.filesAtOnce == SmallDownloadPacing.initialFiles
+            && Self.bytesAtOnce == SmallDownloadPacing.initialBytes
+    }
     public var didChange: (() -> Void)?
     /// App windows coordinate locking across the library when a shared queue stops.
     @ObservationIgnored package var hasForegroundWindow: () -> Bool = { false }
@@ -125,10 +289,17 @@ public final class DownloadManager {
         /// Each file until its run has returned, and what it may still write to storage, until it has stopped writing.
         var runs: [UUID: Task<Void, Never>] = [:]
         var reserved: [UUID: Int] = [:]
+        var pacing = SmallDownloadPacing()
         var takesMore = true
-        /// Whether a file was opened, so the connection was up; and whether one of them has ended for good without
+        /// OPENs can race. Any of the participants in a wider window could be the one refused by the server.
+        var widened: Set<UUID> = []
+        /// Files handed back for fewer simultaneous OPENs or a solo retry with more room.
+        /// A dropped connection has its own failure accounting in `lost`.
+        var deferredRetries: Set<UUID> = []
+        /// Which files opened, so the connection was up; and whether one of them has ended for good without
         /// completing. `lost` has those that went back to the queue as the connection dropped, and why (`settleLoss`).
-        var opened = false, endedOne = false
+        var opened: Set<UUID> = []
+        var endedOne = false
         var lost: [UUID: Error] = [:]
         let finishing = FinishingTurns()
         init(leader: ManagedDownload, service: any RemoteFileService, batch: SnapshotTransferBatch?, overlapped: Bool) {
@@ -140,13 +311,31 @@ public final class DownloadManager {
         }
     }
     private var lane: Lane? {
-        didSet { if let oldValue, oldValue !== lane { lastGroup = (oldValue.leader.id, Set(oldValue.members)) } }
+        didSet {
+            if let oldValue, oldValue !== lane {
+                lastGroup = (oldValue.leader.id, groupMembers(of: oldValue))
+            }
+        }
     }
     private var lastGroup: (leader: UUID, members: Set<UUID>)?
+    // iOS can ask how a group ended as soon as the last running row stops, even before
+    // the lane drains. Only clean, still-queued deferrals belong to the next group.
+    private func groupMembers(of lane: Lane) -> Set<UUID> {
+        var members = Set(lane.members)
+        if !lane.deferredRetries.isEmpty {
+            for item in items where lane.deferredRetries.contains(item.id) && item.state == .queued && !cleanupBlockedIDs.contains(item.id) {
+                members.remove(item.id)
+            }
+        }
+        return members
+    }
     /// The files that ran in the lane `id` began, in the list's order: those under way now, and those before them.
     /// Known until the lane after it ends.
     public func group(startedBy id: UUID) -> [ManagedDownload] {
-        let members = lane?.leader.id == id ? Set(lane?.members ?? []) : lastGroup?.leader == id ? lastGroup?.members ?? [] : [id]
+        let members: Set<UUID>
+        if let lane, lane.leader.id == id { members = groupMembers(of: lane) }
+        else if let lastGroup, lastGroup.leader == id { members = lastGroup.members }
+        else { members = [id] }
         return items.filter { members.contains($0.id) }
     }
     /// Files that outgrew the share they had beside others: they run alone, with all the storage there is.
@@ -234,6 +423,29 @@ public final class DownloadManager {
     @discardableResult public func enqueue(profile: ConnectionProfile, entry: RemoteEntry,
                         service: (any RemoteFileService)? = nil,
                         onFailure: ((Error, ConnectionProfile) -> Void)? = nil) throws -> UUID {
+        let id = try append(profile: profile, entry: entry, service: service, onFailure: onFailure)
+        if !startNext() { publish() }
+        return id
+    }
+
+    /// Admit a selection in order. Each regular file keeps its own canonical boundary and result.
+    /// Save every accepted row and the initial running set together, before any worker can start.
+    public func enqueueSelection(profile: ConnectionProfile, entries: [RemoteEntry],
+                                 service: (any RemoteFileService)? = nil,
+                                 onFailure: ((Error, ConnectionProfile) -> Void)? = nil) -> [Result<UUID, Error>] {
+        let before = items.count
+        let results = entries.map { entry in
+            Result<UUID, Error> {
+                guard entry.kind == .file else { throw OriginalFileExportError.notRegularFile }
+                return try append(profile: profile, entry: entry.selectedForTransfer, service: service, onFailure: onFailure)
+            }
+        }
+        if items.count > before, !startNext() { publish() }
+        return results
+    }
+
+    private func append(profile: ConnectionProfile, entry: RemoteEntry, service: (any RemoteFileService)?,
+                        onFailure: ((Error, ConnectionProfile) -> Void)?) throws -> UUID {
         guard entry.kind == .file || entry.kind == .symlink else { throw OriginalFileExportError.notRegularFile }
         let filename = entry.exportFilename ?? entry.name
         guard RemotePath.isSafeLocalFilename(filename) else { throw OriginalFileExportError.invalidFilename }
@@ -246,7 +458,6 @@ public final class DownloadManager {
                            state: .queued, receivedBytes: 0, message: nil))
         contexts[id] = .init(service: transport, onFailure: onFailure)
         stopped = false
-        if !startNext() { publish() }
         return id
     }
 
@@ -255,7 +466,8 @@ public final class DownloadManager {
     public func retry(_ id: UUID, profile: ConnectionProfile, service: (any RemoteFileService)? = nil,
                       onFailure: ((Error, ConnectionProfile) -> Void)? = nil) throws {
         guard let index = index(id), !isActive(id), !items[index].retainsDownloadedBytes, !items[index].isPending else { return }
-        guard items[index].profile == profile else { throw DownloadManagerError.unavailable }
+        guard items[index].profile == profile, OfflinePin.routeKey(items[index].profile) == OfflinePin.routeKey(profile)
+        else { throw DownloadManagerError.unavailable }
         guard let transport = service ?? self.service else { throw DownloadManagerError.unavailable }
         // Kept bytes stay for the transport to verify against the server before continuing.
         if items[index].keepsPartialBytes, let length = partialLength(items[index]) {
@@ -460,44 +672,76 @@ public final class DownloadManager {
     private func share(of item: ManagedDownload) -> Int? {
         guard let size = item.expectedBytes, size <= UInt64(Self.bytesAtOnce), item.partialVersion == nil,
               !outgrown.contains(item.id), contexts[item.id]?.service is any OverlappedRemoteFileDownloading else { return nil }
+        // Extra slots must not multiply the ordinary allowance for growth. Probe past the listed size
+        // as usual. If the file has grown, the existing outgrown path will give it a turn alone.
+        if canAdapt, let lane, lane.reserved.count >= Self.filesAtOnce, SmallDownloadPacing.Window(size) != nil {
+            return min(fileLimit, Int(size))
+        }
         return OfflineFolderDownload.overlapLimit(size: size, fileLimit: fileLimit)
     }
-    /// Whether `item` may start beside the active files. By their listed sizes, together they ask for no more than one
-    /// file of the largest size here does alone, so that folders opened on the same link meanwhile don't wait behind
-    /// more. (One that has grown since can ask for the rest of its share, under 128 KiB.) And the most they may all
+    /// Only widen a refill if the whole active set is small and this lane recently delivered a fast burst.
+    /// A smaller window only blocks new admissions. Either way the most the active files and this one may
     /// still write must fit in the storage budget and on the device. A file that doesn't fit waits, and runs alone if
     /// need be, where kept bytes can give way to it.
-    private func fits(_ item: ManagedDownload, share: Int, in lane: Lane?) -> Bool {
+    private func fits(_ item: ManagedDownload, share: Int, in lane: Lane?, deviceBudget: inout Int?) -> Bool {
         let active = lane.map { lane in items.filter { lane.reserved[$0.id] != nil } } ?? []
         let asked = active.reduce(item.expectedBytes ?? 0) { $0 + ($1.expectedBytes ?? 0) }
-        guard active.count < Self.filesAtOnce, asked <= UInt64(Self.bytesAtOnce) else { return false }
+        if active.count >= Self.filesAtOnce || asked > UInt64(Self.bytesAtOnce) {
+            guard canAdapt, let window = lane?.pacing.refill(at: pacingClock()),
+                  active.count < window.maximumFiles, asked <= window.maximumBytes,
+                  SmallDownloadPacing.Window(item.expectedBytes) == window,
+                  active.allSatisfy({ SmallDownloadPacing.Window($0.expectedBytes) == window }) else { return false }
+        }
         let reserved = lane?.reserved.values.reduce(0, +) ?? 0
         let stored = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes } + partialBytes(excluding: nil)
         guard stored + UInt64(reserved + share) <= UInt64(totalLimit) else { return false }
-        return availableDeviceBytes(directory).map { Int(clamping: $0) - Self.reservedDeviceBytes >= reserved + share } ?? true
+        return deviceRoom(&deviceBudget) >= reserved + share
+    }
+    /// A fill never yields, and charges each active file's entire reservation, including any bytes it may
+    /// already have written. Only reuse a known reading, and never across a fill or a partial's removal.
+    private func deviceRoom(_ budget: inout Int?) -> Int {
+        if let budget { return budget }
+        guard let free = availableDeviceBytes(directory) else { return totalLimit }
+        // A widened empty file may have a zero payload allowance. It still
+        // needs a name and metadata, so zero spare bytes must not also stand
+        // for a device which is already below the reserve.
+        let room = max(0, Int(clamping: free)) - Self.reservedDeviceBytes
+        budget = room
+        return room
     }
     /// Starts whatever may start now, in the queue's order, and saves the list once. Returns false if nothing changed.
     /// A lane's batch is handed directly to the next only after matching its transport, profile and route.
     @discardableResult private func startNext(after drained: Lane? = nil) -> Bool {
-        var began = false
+        guard fill(after: drained) else { return false }
+        publish()
+        return true
+    }
+    /// The caller saves the new running set synchronously, before any of its workers can run.
+    private func fill(after drained: Lane?) -> Bool {
+        var changed = false, deviceBudget: Int?
         while isForeground, !stopped, cleanupBlockedIDs.isEmpty, let item = items.first(where: { $0.state == .queued }) {
             if let lane, lane !== drained {
                 guard lane.overlapped, lane.takesMore, lane.serves(item, by: contexts[item.id]?.service),
-                      let share = share(of: item), fits(item, share: share, in: lane) else { break }
+                      let share = share(of: item), fits(item, share: share, in: lane, deviceBudget: &deviceBudget) else { break }
                 begin(item, limit: share, deviceCapped: false, in: lane)
-            } else if let share = share(of: item), fits(item, share: share, in: nil), let service = contexts[item.id]?.service {
+            } else if let share = share(of: item), fits(item, share: share, in: nil, deviceBudget: &deviceBudget),
+                      let service = contexts[item.id]?.service {
                 let next = Lane(leader: item, service: service, batch: drained?.batch ?? SnapshotTransferBatch(), overlapped: true)
                 lane = next; activeID = item.id
                 begin(item, limit: share, deviceCapped: false, in: next)
             } else {
-                return startAlone(item, after: drained) || began
+                guard startAlone(item, after: drained, deviceBudget: &deviceBudget) else { break }
+                changed = true
+                // After a refusal we can try the next file in this same save, except during handoff:
+                // the old session must close before another route is considered.
+                if drained != nil || lane != nil { break }
+                continue
             }
-            began = true
+            changed = true
         }
-        if began { publish() }
-        return began
+        return changed
     }
-    private func startAlone(_ item: ManagedDownload, after drained: Lane?) -> Bool {
+    private func startAlone(_ item: ManagedDownload, after drained: Lane?, deviceBudget: inout Int?) -> Bool {
         guard let index = index(item.id) else { return false }
         let retained = items.filter { $0.retainsDownloadedBytes }.reduce(UInt64(0)) { $0 + $1.receivedBytes }
         func available() -> Int {
@@ -508,32 +752,30 @@ public final class DownloadManager {
         let needed = item.expectedBytes ?? UInt64(fileLimit)
         for other in items.indices where items[other].id != item.id && holdsPartialBytes(items[other]) {
             guard UInt64(min(fileLimit, available())) < needed else { break }
-            do { try discardPartialBytes(at: other) } catch { cleanupBlockedIDs.insert(items[other].id); publish(); return true }
+            do { try discardPartialBytes(at: other) } catch { cleanupBlockedIDs.insert(items[other].id); return true }
+            deviceBudget = nil
         }
         let storageLimit = min(fileLimit, available())
         // Bytes this job already keeps on disk are reused or truncated, never added to.
         let kept = Int(clamping: partialLength(item) ?? 0)
-        let deviceLimit = availableDeviceBytes(directory).map { kept + max(0, Int(clamping: $0) - Self.reservedDeviceBytes) } ?? Int.max
+        let deviceLimit = kept + min(fileLimit, max(0, deviceRoom(&deviceBudget)))
         let limit = min(storageLimit, deviceLimit)
         guard limit > 0, item.expectedBytes.map({ $0 <= UInt64(limit) }) ?? true else {
             let budgetExceeded = storageLimit <= 0 || item.expectedBytes.map({ $0 > UInt64(storageLimit) }) ?? false
             let error: DownloadManagerError = budgetExceeded ? .storageFull : .deviceStorageFull
             items[index].state = .failed; items[index].message = error.localizedDescription
             contexts.removeValue(forKey: item.id)
-            publish()
-            if drained == nil { startNext() }
             return true
         }
         guard let service = contexts[item.id]?.service else { return false }
         let managed = service as? any ManagedRemoteFileDownloading
         // A job without a resumable transport, or whose kept bytes vanished, starts from zero.
         if item.partialVersion != nil, managed == nil || partialLength(item) == nil {
-            do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id); publish(); return true }
+            do { try discardPartialBytes(at: index) } catch { cleanupBlockedIDs.insert(item.id); return true }
         }
         let next = Lane(leader: item, service: service, batch: managed.map { _ in drained?.batch ?? SnapshotTransferBatch() }, overlapped: false)
         lane = next; activeID = item.id
         begin(items[index], limit: limit, deviceCapped: deviceLimit < storageLimit, in: next)
-        publish()
         return true
     }
     /// Gives `item` its place in `lane`. The caller saves the list.
@@ -542,10 +784,13 @@ public final class DownloadManager {
         items[index].state = .downloading
         activeIDs.insert(item.id)
         lane.members.append(item.id); lane.reserved[item.id] = limit
+        if canAdapt, lane.reserved.count > Self.filesAtOnce {
+            if lane.reserved.count == Self.filesAtOnce + 1 { lane.widened = Set(lane.reserved.keys) }
+            else { lane.widened.insert(item.id) }
+        }
         let onFailure = contexts[item.id]?.onFailure
         lane.runs[item.id] = Task { [weak self] in
             await self?.transfer(item, limit: limit, deviceCapped: deviceCapped, onFailure: onFailure, in: lane)
-            await self?.finish(item, in: lane)
             // Whatever else is waiting for the main actor goes first, and files that arrived meanwhile join the line.
             await Task.yield()
             lane.finishing.nextTurn(after: item.id)
@@ -558,8 +803,11 @@ public final class DownloadManager {
             try Task.checkCancellation()
             try FileManager.default.createTransferDirectory(at: jobDirectory(item.id))
             let target = fileURL(item)
+            let clock = lane.overlapped && canAdapt ? pacingClock : nil
             let progress: DownloadProgressHandler = { [weak self] progress in
-                await self?.updateProgress(progress, id: item.id)
+                // Timestamp data before waiting on the main actor, which may be busy saving other files.
+                let arrival = clock?()
+                await self?.updateProgress(progress, id: item.id, at: arrival)
             }
             let started: ManagedDownloadStartHandler = { [weak self] version, offset in
                 await self?.recordStart(version: version, offset: offset, id: item.id)
@@ -603,20 +851,22 @@ public final class DownloadManager {
                 items[index].partialVersion = nil
                 items[index].state = .pendingFinalization
                 try finalizeDownload(item.id)
-                // Closing the socket can outlive our background time.
-                persist()
+                // A locked file keeps its own checkpoint. A protected one is saved by finish
+                // below, in this same turn, together with any files that take the freed space.
+                if items[index].state == .pendingFinalization { persist() }
             } else {
                 try Task.checkCancellation()
             }
         } catch {
             // Describe a moved or redirected selection in terms of the chosen file. The original
             // error still reaches onFailure, which escalates connection security failures.
-            let shown: Error = switch error {
+            let reported = (error as? SFTPRemoteFileService.ReadOpenRefusal)?.reported ?? error
+            let shown: Error = switch reported {
             case RemoteDocumentLinkError.outsideConnection, RemoteResourceError.outsideDocument: OriginalFileExportError.outsideRoot
             // An unknown-size file outgrew the device's free storage, not the per-file limit.
             case RemoteFileError.tooLarge where deviceCapped, OriginalFileExportError.tooLarge where deviceCapped:
                 DownloadManagerError.deviceStorageFull
-            default: error
+            default: reported
             }
             if let index = index(item.id),
                items[index].state == .downloading || items[index].state == .pendingFinalization {
@@ -625,7 +875,7 @@ public final class DownloadManager {
                 } else {
                     items[index].state = error is CancellationError ? .cancelled : .failed
                     items[index].message = error is CancellationError ? nil : shown.localizedDescription
-                    if !(error is CancellationError) { onFailure?(error, item.profile) }
+                    if !(error is CancellationError) { onFailure?(reported, item.profile) }
                 }
             }
             // A pause keeps the partial for the transport to verify on Resume.
@@ -647,18 +897,29 @@ public final class DownloadManager {
                 }
             }
         }
+        if finish(item, in: lane) { await close(item, in: lane) }
     }
-    /// Whether a file that ran beside others returns to the queue instead of failing: one that outgrew its share, to
-    /// run alone, or one whose connection dropped or fell silent, which they all see at once.
+    /// A wider OPEN refused before it obtained a handle, a file that outgrew its share, or a shared connection loss.
     private func goesBack(_ id: UUID, after error: Error, in lane: Lane) -> Bool {
         guard lane.overlapped else { return false }
         switch error {
+        case is SFTPRemoteFileService.ReadOpenRefusal:
+            guard !Task.isCancelled, lane.widened.contains(id), !lane.opened.contains(id),
+                  let index = index(id), items[index].state == .downloading,
+                  items[index].partialVersion == nil, items[index].receivedBytes == 0 else { return false }
+            // Drain every peer and close the batch before retrying via the original job contexts.
+            // The retry cannot itself widen, even if more fast files finish in the meantime.
+            lane.deferredRetries.insert(id)
+            lane.takesMore = false
+            keepInitialWindowUntilIdle = true
+            return true
         case RemoteFileError.tooLarge, OriginalFileExportError.tooLarge:
+            lane.deferredRetries.insert(id)
             outgrown.insert(id)
             return true
         // A request dropped with the connection a neighbour lost; nobody stopped this file.
         case is CancellationError: guard !Task.isCancelled else { return false }
-        default: guard lane.opened, SFTPRemoteFileService.endsConnection(error) else { return false }
+        default: guard !lane.opened.isEmpty, SFTPRemoteFileService.endsConnection(error) else { return false }
         }
         lane.lost[id] = error
         return true
@@ -680,24 +941,35 @@ public final class DownloadManager {
         }
         contexts.removeValue(forKey: item.id)
     }
-    /// Frees a drained file's place, fills it, and hands over or closes the connection behind the lane's last file.
-    private func finish(_ item: ManagedDownload, in lane: Lane) async {
+    /// Save each completion before yielding, handing off or waiting for a close that could outlive
+    /// our background time. Return true when the last worker must close the lane.
+    private func finish(_ item: ManagedDownload, in lane: Lane) -> Bool {
         lane.reserved.removeValue(forKey: item.id)
-        let state = items.first { $0.id == item.id }?.state
+        let finished = items.first { $0.id == item.id }
+        let state = finished?.state
         if state != .completed {
             lane.takesMore = false
             if state != .queued { lane.endedOne = true }
+        } else if lane.overlapped, canAdapt, let finished {
+            lane.pacing.completed(item.id, bytes: finished.receivedBytes)
         }
         // While others wait their turn to finish, the last of them fills every place at once: one look at the free
         // storage and one save, rather than one of each per file.
-        let next = removeWhenFinished.contains(item.id) || !lane.finishing.received.isEmpty ? false : startNext()
+        let next = state == .completed && !removeWhenFinished.contains(item.id)
+            && lane.finishing.received.isEmpty && fill(after: nil)
+        if state == .completed {
+            persist()
+            // A refill used to make a second save. Keep that chance to recover a failed write.
+            if next, persistenceError != nil { persist() }
+            if next { updateStatus(); didChange?() }
+        }
         if !lane.reserved.isEmpty {
             lane.runs.removeValue(forKey: item.id)
             leave(item.id)
             // A completed file is in the saved list already.
             if state != .completed || removeWhenFinished.contains(item.id) { removeIfAsked(item.id); publish() }
             else if !next { updateStatus(); didChange?() }
-            return
+            return false
         }
         settleLoss(of: lane)
         // Hand the lane directly to the adjacent job. A refused storage check must
@@ -708,11 +980,14 @@ public final class DownloadManager {
             startNext(after: lane)
             if self.lane !== lane {
                 leave(item.id)
-                return
+                return false
             }
         }
         lane.takesMore = false
         updateStatus()
+        return true
+    }
+    private func close(_ item: ManagedDownload, in lane: Lane) async {
         let service = lane.service
         if let batch = lane.batch { await (service as? any ManagedRemoteFileDownloading)?.endSnapshotBatch(batch) }
         // Only the finished route is ours to close on a multi-host transport.
@@ -791,7 +1066,10 @@ public final class DownloadManager {
     /// Files opened together share one save, which each waits for.
     private func recordStart(version: RemoteFileVersion?, offset: UInt64, id: UUID) async {
         guard let index = index(id), isActive(id), items[index].state == .downloading || items[index].state == .paused else { return }
-        lane?.opened = true
+        lane?.opened.insert(id)
+        if let lane, lane.overlapped, canAdapt {
+            lane.pacing.opened(id, version: version, offset: offset, listed: items[index].expectedBytes)
+        }
         items[index].partialVersion = version; items[index].receivedBytes = offset
         let save = startsSave ?? Task { startsSave = nil; publish() }
         startsSave = save
@@ -805,19 +1083,27 @@ public final class DownloadManager {
         default: return true
         }
     }
-    private func updateProgress(_ progress: DownloadProgress, id: UUID) {
+    private func updateProgress(_ progress: DownloadProgress, id: UUID, at arrival: ContinuousClock.Instant?) {
         guard let index = index(id), items[index].state == .downloading else { return }
+        let listed = items[index].expectedBytes
+        let beforeRead = arrival != nil && !progress.isComplete && progress.receivedBytes == 0
+            && progress.totalBytes == listed && SmallDownloadPacing.Window(listed) != nil
+        if let arrival, !beforeRead { lane?.pacing.observe(progress, id: id, listed: listed, at: arrival) }
         items[index].receivedBytes = progress.receivedBytes
         // Keep progress out of disk writes: persist at state transitions only.
         didChange?()
+        // The transport has to wait for this callback before it can even issue the READ.
+        if beforeRead { lane?.pacing.observe(progress, id: id, listed: listed, at: pacingClock()) }
     }
     private func updateStatus() {
         let pending = items.contains { $0.state == .queued || $0.state == .downloading }
+        if !pending { keepInitialWindowUntilIdle = false }
         if pending != hasPendingDownloads { hasPendingDownloads = pending }
     }
     private func publish() { updateStatus(); persist(); didChange?() }
     static let listName = "downloads.json", unsavedListName = "downloads-unsaved.json"
     private let files: SavedQueueFiles<ManagedDownload>
+    private let encoder = SavedQueueEncoder<ManagedDownload>()
     private var revision: UInt64 = 0
     /// Writes the saved list. Replaced in tests to stand for a locked device, which refuses it.
     var writeList: (Data, URL) throws -> Void = { bytes, url in
@@ -826,7 +1112,7 @@ public final class DownloadManager {
     private func persist() {
         guard revision < UInt64.max else { persistenceError = DownloadManagerError.unavailable.localizedDescription; return }
         revision += 1
-        persistenceError = files.write(.init(revision: revision, items: items), using: writeList)
+        persistenceError = files.write(.init(revision: revision, items: items), encode: encoder.encodeDownloads, using: writeList)
     }
     private func removeDirectory(_ url: URL) throws {
         guard FileManager.default.fileExists(atPath: url.path) else { return }

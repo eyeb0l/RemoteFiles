@@ -32,7 +32,7 @@ class WorkloadTests(unittest.TestCase):
                 patch.object(bench.subprocess, "run") as launch:
             menu = Path(parent) / "cases"
             args = SimpleNamespace(case=["selection:100:8192:wide:10:cold"], case_file=[menu],
-                                   window=None, arm=[], port=22222, inside=False)
+                                   window=None, arm=[], port=22222, inside=False, omit_listed_sizes=False)
             for alias in ("0100:8192:wide:10", "100:8192:wide:010", "100:08192:wide:10"):
                 with self.subTest(alias=alias):
                     menu.write_text(f"selection:{alias}:cold\n")
@@ -107,7 +107,7 @@ class WorkloadTests(unittest.TestCase):
                         self.fail("Started the next sample with a stale receipt")
                 target.write_bytes(original)
             args = SimpleNamespace(arm=["arm=" + str(root)], window=None, case=["download:1:1:wide:0:cold"],
-                                   case_file=None, inside=True)
+                                   case_file=None, inside=True, omit_listed_sizes=False)
             with patch.dict(bench.os.environ, REMOTEFILES_AVALANCHE_INPUTS="stale"), \
                     self.assertRaisesRegex(ValueError, "fixture launcher"):
                 bench.run(args)
@@ -132,7 +132,7 @@ class EvidenceTests(unittest.TestCase):
             original.write_bytes(b"abc")
             expected = fixtures.manifest(source)
             case = bench.Case.parse("pipeput:1:3:wide:0:cold")
-            args = SimpleNamespace(browse=False, idle_browser=False, no_counters=True, timeout=1)
+            args = SimpleNamespace(browse=False, idle_browser=False, no_counters=True, timeout=1, omit_listed_sizes=False)
 
             def corrupt(*unused):
                 (tree / "output/a").write_bytes(original.read_bytes())
@@ -263,7 +263,8 @@ class EvidenceTests(unittest.TestCase):
             original = next(source.iterdir())
             expected = fixtures.manifest(source)
             case = bench.Case.parse("pipeput:1:3:wide:0:cold")
-            args = SimpleNamespace(browse=False, idle_browser=False, no_counters=True, timeout=1, mbit=20)
+            args = SimpleNamespace(browse=False, idle_browser=False, no_counters=True, timeout=1, mbit=20,
+                                   omit_listed_sizes=False)
 
             def client(*unused):
                 (tree / "output" / original.name).write_bytes(original.read_bytes())

@@ -56,7 +56,7 @@ extension AppModel {
     private(set) var log: [String] = []
     /// Run as the short time is given back, before the call returns.
     var onEnd: (() -> Void)?
-    private var expired: (@MainActor () -> Void)?
+    private(set) var expired: (@MainActor () -> Void)?
     func expire() { expired?() }
 
     /// How many times the coordinator has begun to wait for its next look.
@@ -166,7 +166,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     private let first = ConnectionProfile(name: "Web", host: "web.invalid", username: "deploy", identityID: UUID(), startingDirectory: "/srv")
     private let second = ConnectionProfile(name: "Backup", host: "backup.invalid", username: "deploy", identityID: UUID(), startingDirectory: "/data")
 
-    private func makeModel(_ service: HostService, directory: URL? = nil) async throws -> AppModel {
+    private func makeModel(_ service: any RemoteFileService, directory: URL? = nil) async throws -> AppModel {
         let directory = directory ?? temporaryURL()
         let model = try AppModel(directory: directory, fileService: service)
         await model.load()
@@ -607,6 +607,45 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(beside.folderChangeCount(second.id, path: "/srv"), 0)
     }
 
+    func testOutOfOrderUploadNoticesEndAtIdleEvenWhenTheLastRowPausesOrFails() async throws {
+        for fail in [false, true] {
+            let directory = temporaryURL()
+            let service = OverlappingUploadFixture(failures: fail ? ["a.txt": RemoteFileError.timedOut] : [:])
+            let window = try await makeModel(service, directory: directory)
+            let beside = try await makeModel(service, directory: directory)
+            let queue = try XCTUnwrap(window.transfers)
+            XCTAssertTrue(queue === beside.transfers)
+            func label(_ model: AppModel) -> String {
+                TransferStatusButton.label(pending: queue.items.filter(\.isPending), problems: model.unseenTransferProblems,
+                                           finished: model.transferNotice)
+            }
+            await window.enqueueUploads([try file("a.txt"), try file("b.txt")], to: first, directory: "/srv")
+            await beside.enqueueUploads([try file("other.txt")], to: first, directory: "/srv")
+            try await waitUntil { await service.waiting.count == 3 }
+            let ids = queue.items.map(\.id)
+            await service.release(Array(ids.dropFirst()))
+            try await waitUntil { queue.items.map(\.state) == [.transferring, .completed, .completed] }
+            XCTAssertNil(window.transferNotice)
+            XCTAssertNil(beside.transferNotice)
+            if fail { await service.release([ids[0]]) } else { window.pauseTransfer(ids[0]) }
+            try await waitUntil { queue.activeID == nil }
+            XCTAssertEqual(queue.items[0].state, fail ? .failed : .paused)
+            if fail {
+                XCTAssertEqual(label(window), "Transfers, one needs attention")
+                window.transferProblemsSeen()
+                beside.transferProblemsSeen()
+            }
+            XCTAssertEqual(label(window), "Transfers, Uploaded b.txt to srv")
+            XCTAssertEqual(label(beside), "Transfers, Uploaded other.txt to srv")
+            queue.removeAll(service: service)
+            await window.enqueueUploads([try file("c.txt")], to: first, directory: "/srv")
+            await service.releaseAll()
+            try await waitUntil { queue.activeID == nil && queue.items.map(\.state) == [.completed] }
+            XCTAssertEqual(window.transferNotice, "Uploaded c.txt to srv")
+            XCTAssertEqual(label(window), "Transfers, Uploaded c.txt to srv")
+        }
+    }
+
     func testBatchCopyConflictsApplyOnlyToTheReviewedByteName() async throws {
         let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
         await model.load()
@@ -624,6 +663,29 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertNotEqual(TransferDestinationPicker.Place(connectionID: second.id, path: names[0]),
                           TransferDestinationPicker.Place(connectionID: second.id, path: names[1]))
         await transfers.interrupt(reason: "Reviewed policies recorded before sending")
+    }
+
+    func testSelectedDownloadsShareOneSaveAndReportOnlyRejectedFiles() async throws {
+        let model = try await makeModel(HostService())
+        let downloads = try XCTUnwrap(model.downloads)
+        downloads.availableDeviceBytes = { _ in Int64(DownloadManager.reservedDeviceBytes + 1_024) }
+        let write = downloads.writeList
+        var saves = 0
+        downloads.writeList = { bytes, url in saves += 1; try write(bytes, url) }
+        model.enqueueDownloads(profile: first, entries: [
+            .init(name: "one", path: "/srv/one", kind: .file, size: 1),
+            .init(name: "folder", path: "/srv/folder", kind: .directory),
+            .init(name: "huge", path: "/srv/huge", kind: .file, size: .max),
+            .init(name: "two", path: "/srv/sub/two", kind: .file, size: 1, canonicalRoot: "/srv")
+        ])
+        XCTAssertEqual(saves, 1)
+        XCTAssertEqual(downloads.items.map(\.filename), ["one", "two"])
+        XCTAssertEqual(downloads.items.map(\.canonicalRoot), ["/srv", "/srv"])
+        XCTAssertEqual(model.downloadSlots, DownloadManager.maximumItems - 2)
+        XCTAssertEqual(model.errorMessage, "1 couldn’t be queued.\nhuge — "
+                       + OriginalFileExportError.tooLarge(DownloadManager.maximumFileBytes).localizedDescription)
+        await downloads.interrupt(reason: "Stopped for the test.")
+        XCTAssertEqual(downloads.items.map(\.state), [.interrupted, .interrupted])
     }
 
     /// Files copied together are saved together, and one that is refused holds back none of the others.
@@ -1301,6 +1363,105 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         await service.release("slow.txt")
         try await waitUntil { model.transfers?.activeID == nil }
         XCTAssertEqual(model.transfers?.items.map(\.state), [.interrupted])
+    }
+
+    func testUploadGroupKeepsOneShortTimeAndItsProgressWhenTheLeaderLeaves() async throws {
+        let model = try await makeModel(HostService())
+        let queue = try XCTUnwrap(model.transfers)
+        let service = OverlappingUploadFixture(), system = ShortTime()
+        let coordinator = system.coordinator(), original = queue.didChange
+        defer { queue.didChange = original }
+        queue.didChange = { [weak queue] in if let queue { coordinator.update(queue) } }
+        var ids = [UUID]()
+        for name in ["first", "stop", "last"] {
+            ids.append(try await queue.enqueueUpload(consuming: file(name), named: name, to: first,
+                                                     directory: "/srv", service: service))
+        }
+        try await waitUntil { await service.waiting.count == 3 }
+        XCTAssertEqual(system.log, ["taken"])
+        let initial = try XCTUnwrap(queue.runningTransfer(ids[0]))
+        XCTAssertEqual(initial.title, "Uploading 3 files")
+        XCTAssertEqual(initial.completed, 3)
+        XCTAssertEqual(initial.total, queue.items.reduce(0) { $0 + ($1.expectedBytes ?? 0) })
+        await service.release([ids[0]])
+        try await waitUntil { queue.items[0].state == .completed }
+        queue.cancel(ids[1])
+        queue.removeFinished()
+        let running = try XCTUnwrap(queue.runningTransfer(ids[0]))
+        let sent = try XCTUnwrap(queue.items[0].expectedBytes)
+        let left = try XCTUnwrap(queue.items[2].expectedBytes)
+        XCTAssertEqual(running.title, "Uploading file")
+        XCTAssertEqual(running.completed, sent + 1)
+        XCTAssertEqual(running.total, sent + left)
+        XCTAssertEqual(running.remaining, left - 1)
+        XCTAssertEqual(model.copySlots, TransferManager.maximumItems - 3)
+        XCTAssertEqual(system.log, ["taken"])
+        XCTAssertTrue(coordinator.canContinue)
+        await service.releaseAll()
+        try await waitUntil { queue.activeID == nil }
+        XCTAssertEqual(queue.items.map(\.id), [ids[2]])
+        XCTAssertTrue(queue.transferSucceeded(ids[0]))
+        XCTAssertEqual(model.copySlots, TransferManager.maximumItems)
+        XCTAssertEqual(system.log, ["taken", "given back"])
+    }
+
+    func testOutgrownCopyLeaderGetsFreshBackgroundCoverageAfterItsPeerFails() async throws {
+        let queue = try TransferManager(directory: temporaryURL())
+        let size = BackgroundDownloadCoordinator.shortBytes
+        let service = OverlappingUploadFixture(sizes: ["/data/leader": size], failures: ["peer": RemoteFileError.timedOut])
+        let system = ShortTime(), coordinator = system.coordinator()
+        queue.didChange = { [weak queue] in if let queue { coordinator.update(queue) } }
+        let leader = try queue.enqueueCopy(of: .init(name: "leader", path: "/data/leader", kind: .file, size: 0),
+                                           from: second, to: first, directory: "/srv", service: service)
+        let peer = try queue.enqueueCopy(of: .init(name: "peer", path: "/data/peer", kind: .file, size: 8),
+                                         from: second, to: first, directory: "/srv", service: service)
+        try await waitUntil { queue.items[0].state == .queued && queue.items[1].sentBytes == 1 }
+        XCTAssertEqual(queue.items[0].expectedBytes, size)
+        XCTAssertEqual(system.log, ["taken"])
+        XCTAssertTrue(system.asked.isEmpty)
+        let staleExpiry = try XCTUnwrap(system.expired)
+        var outcomes: [Bool] = []
+        system.onEnd = { outcomes.append(queue.transferSucceeded(leader)) }
+        await service.release([peer])
+        try await waitUntil { queue.activeIDs == [leader] && queue.items[0].sentBytes == 1 }
+        XCTAssertEqual(queue.items[1].state, .failed)
+        XCTAssertEqual(system.log, ["taken", "given back", "taken"])
+        XCTAssertEqual(outcomes, [false])
+        XCTAssertEqual(system.asked, [leader], "The solo request uses the measured size before its first byte")
+        XCTAssertEqual(queue.runningTransfer(leader)?.total, size)
+        staleExpiry()
+        XCTAssertEqual(queue.items[0].state, .transferring, "An expired request for the previous run cannot stop this one")
+        XCTAssertTrue(coordinator.canContinue)
+        await service.releaseAll()
+        try await waitUntil { queue.activeID == nil }
+        XCTAssertEqual(outcomes, [false, true])
+        XCTAssertEqual(queue.items.map(\.state), [.completed, .failed])
+        XCTAssertEqual(system.log, ["taken", "given back", "taken", "given back"])
+    }
+
+    func testUploadGroupExpiryAfterPausingLeaderSavesEveryOtherMemberFirst() async throws {
+        let directory = temporaryURL(), queue = try TransferManager(directory: directory)
+        let service = OverlappingUploadFixture(), system = ShortTime()
+        let coordinator = system.coordinator()
+        queue.didChange = { [weak queue] in if let queue { coordinator.update(queue) } }
+        let ids = try ["a", "b", "c"].map { name in
+            try queue.enqueueCopy(of: .init(name: name, path: "/data/" + name, kind: .file, size: 8),
+                                  from: second, to: first, directory: "/srv", service: service)
+        }
+        try await waitUntil { await service.waiting.count == 3 }
+        queue.pause(ids[0])
+        XCTAssertEqual(queue.runningTransfer(ids[0])?.title, "Copying 2 files")
+        XCTAssertEqual(system.log, ["taken"])
+        let list = directory.appendingPathComponent(TransferManager.listName)
+        var atRelease: [ManagedTransferState]?
+        system.onEnd = { atRelease = try? TransferManager.files(in: directory).read(list)?.items.map(\.state) }
+        queue.setForeground(false)
+        system.expire()
+        XCTAssertEqual(atRelease, [.paused, .interrupted, .interrupted])
+        try await waitUntil { queue.activeID == nil }
+        XCTAssertFalse(queue.transferSucceeded(ids[0]))
+        XCTAssertEqual(system.log, ["taken", "given back"])
+        XCTAssertTrue(queue.items.allSatisfy(\.keepsPartialBytes))
     }
 
     func testOneTransferEndingAndTheNextStartingGivesBackTheFirstsShortTimeBeforeTakingTheSeconds() async throws {

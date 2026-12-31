@@ -11,20 +11,10 @@ public final class SFTPClient: Sendable {
     /// The SSH child channel created for this connection.
     fileprivate let channel: Channel
     
-    /// A monotonically increasing counter for gneerating request IDs.
-    private let _nextRequestId = NIOLockedValueBox<UInt32>(0)
-
-    private func incrementAndGetNextRequestId() -> UInt32 {
-        _nextRequestId.withLockedValue { value in
-            value &+= 1
-            return value
-        }
-    }
-    
-    fileprivate let extensions = NIOLockedValueBox<[(String, String)]>([])
+    private let requestActivity: (@Sendable (_ started: Bool) -> Void)?
 
     public func supportsExtension(_ name: String, version: String? = nil) -> Bool {
-        extensions.withLockedValue { pairs in
+        responses.extensions.withLockedValue { pairs in
             pairs.contains { $0.0 == name && (version == nil || $0.1 == version) }
         }
     }
@@ -35,10 +25,19 @@ public final class SFTPClient: Sendable {
     /// What it says on the tin.
     public let logger: Logger
     
-    fileprivate init(channel: Channel, responses: SFTPResponses, logger: Logger) {
+    fileprivate init(channel: Channel, responses: SFTPResponses, logger: Logger,
+                     requestActivity: (@Sendable (Bool) -> Void)? = nil) {
         self.channel = channel
         self.responses = responses
         self.logger = logger
+        self.requestActivity = requestActivity
+    }
+
+    /// A view of this same channel. Only requests issued through the view or its
+    /// file handles report a start and a matching completion (including errors).
+    /// The callback runs on the submitting task and the channel's event loop.
+    public func observingRequests(_ activity: @escaping @Sendable (_ started: Bool) -> Void) -> SFTPClient {
+        SFTPClient(channel: channel, responses: responses, logger: logger, requestActivity: activity)
     }
 
     public func close() async throws {
@@ -93,14 +92,15 @@ public final class SFTPClient: Sendable {
     /// Returns a unique request ID for use in an SFTP message. Does _not_ register the ID for
     /// a response; that is handled by `sendRequest(_:)`.
     internal func allocateRequestId() -> UInt32 {
-        return incrementAndGetNextRequestId()
+        responses.nextRequestId.withLockedValue { value in
+            value &+= 1
+            return value
+        }
     }
     
     /// Sends an SFTP request. The request's ID is used to track the response.
     ///
-    /// - Warning: It is the caller's responsibility to ensure that only one request with any given
-    ///   ID is in flight at any given time; multiple reponses to the same ID are likely to cause
-    ///   unpredictable behavior.
+    /// - Warning: The caller must use a distinct ID for each request still awaiting a response.
     internal func sendRequest(_ request: SFTPRequest) async throws -> SFTPResponse {
         try await self.sendRequestFuture(request).get()
     }
@@ -108,11 +108,18 @@ public final class SFTPClient: Sendable {
     /// RemoteFiles: queues the request without waiting for its response. Event-loop tasks run in
     /// submission order, so requests issued one after another reach the server in that order.
     internal func sendRequestFuture(_ request: SFTPRequest) -> EventLoopFuture<SFTPResponse> {
+        guard let requestActivity else { return submit(request) }
+        requestActivity(true)
+        let reply = submit(request)
+        reply.whenComplete { _ in requestActivity(false) }
+        return reply
+    }
+
+    private func submit(_ request: SFTPRequest) -> EventLoopFuture<SFTPResponse> {
         self.eventLoop.flatSubmit {
             let requestId = request.requestId
             let promise = self.channel.eventLoop.makePromise(of: SFTPResponse.self)
-            
-            // In release builds, silently accept overlapping request IDs, since it can accidentally work correctly.
+
             assert(self.responses.responses[requestId] == nil, "Attempt to send request with request ID \(requestId) already in flight.")
 
             let message = request.makeMessage()
@@ -124,9 +131,7 @@ public final class SFTPClient: Sendable {
             #if REMOTEFILES_SFTP_BENCHMARK
             let observation = SFTPRequestMetrics.begin(request)
             #endif
-            let response = self.channel.writeAndFlush(request.makeMessage()).flatMap {
-                promise.futureResult
-            }
+            let response = self.channel.writeAndFlush(message).flatMap { promise.futureResult }
             #if REMOTEFILES_SFTP_BENCHMARK
             if let observation {
                 response.whenComplete { SFTPRequestMetrics.finish(observation, $0) }
@@ -200,7 +205,7 @@ public final class SFTPClient: Sendable {
         let window = max(1, concurrentReads)
         var inFlight = CircularBuffer<EventLoopFuture<SFTPResponse>>()
         var names = [SFTPMessage.Name]()
-        var returned: Set<String>?
+        var returned = Set<Data>()
         var closing: EventLoopFuture<SFTPResponse>?
         var failure: Error?
         var entryCount = 0
@@ -228,6 +233,7 @@ public final class SFTPClient: Sendable {
             if let onBatch {
                 deliveredFilenames.append(contentsOf: name.components.lazy.map(\.filename))
                 try await onBatch(name.components)
+                try Task.checkCancellation()
             } else {
                 names.append(name)
             }
@@ -241,8 +247,15 @@ public final class SFTPClient: Sendable {
         fill()
         while let next = inFlight.popFirst() {
             do {
-                let response = try await next.get()
+                let response: SFTPResponse
+                do { response = try await next.get() }
+                catch is SFTPMessage.Status where closing != nil {
+                    // A server may reject a surplus READDIR on the exhausted handle. A status thrown
+                    // by the caller while handling a late batch must still fail the listing.
+                    continue
+                }
                 guard failure == nil else { continue }
+                try Task.checkCancellation()
                 switch response {
                 case .name(let name) where closing == nil:
                     // RemoteFiles: a server with nothing left to list answers EOF (SFTP v3, section 6.7). A
@@ -256,9 +269,12 @@ public final class SFTPClient: Sendable {
                 case .name(let name):
                     // Only a server that reorders one handle's requests, or rewinds after EOF, answers names
                     // after EOF. Keep those not already returned, so no entry is lost or repeated.
-                    var seen = returned ?? Set(names.flatMap { $0.components.map(\.filename) } + deliveredFilenames)
-                    let fresh = name.components.filter { seen.insert($0.filename).inserted }
-                    returned = seen
+                    // SFTP names are byte strings. Swift String equality folds distinct spellings.
+                    if returned.isEmpty {
+                        for batch in names { returned.formUnion(batch.components.lazy.map { Data($0.filename.utf8) }) }
+                        returned.formUnion(deliveredFilenames.lazy.map { Data($0.utf8) })
+                    }
+                    let fresh = name.components.filter { returned.insert(Data($0.filename.utf8)).inserted }
                     if !fresh.isEmpty { try await append(.init(requestId: name.requestId, components: fresh)) }
                 case .status(let status) where status.errorCode == .eof && closing == nil:
                     closing = self.sendRequestFuture(.closeFile(.init(requestId: self.allocateRequestId(), handle: handle.handle)))
@@ -267,8 +283,6 @@ public final class SFTPClient: Sendable {
                 default:
                     throw SFTPError.invalidResponse
                 }
-            } catch is SFTPMessage.Status where closing != nil {
-                // A server may reject READDIR on an exhausted or closed handle; the listing is already complete.
             } catch {
                 failure = failure ?? error
             }
@@ -284,10 +298,10 @@ public final class SFTPClient: Sendable {
         if let deferringClose {
             // The listing is complete. The caller retires the channel if this fails.
             deferringClose(close.flatMapThrowing { try Self.requireOK($0) })
-            return names
+        } else {
+            try Self.requireOK(try await close.get())
         }
-        try Self.requireOK(try await close.get())
-
+        try Task.checkCancellation()
         return names
     }
     
@@ -590,6 +604,8 @@ extension SSHClient {
     ///
     /// - Parameters:
     ///   - logger: A logger to use for logging SFTP operations. Creates a new logger by default.
+    ///   - onInitializeSent: Runs on the event loop after writing INIT. The subsystem
+    ///     can still fail to open. No SFTP requests may use this client until return.
     /// - Returns: An initialized SFTP client
     /// - Throws: SFTPError if connection fails or version is unsupported
     ///
@@ -605,7 +621,8 @@ extension SSHClient {
     /// try await sftp.close()
     /// ```
     public func openSFTP(
-        logger: Logger = .init(label: "nl.orlandos.citadel.sftp")
+        logger: Logger = .init(label: "nl.orlandos.citadel.sftp"),
+        onInitializeSent: (@Sendable () -> Void)? = nil
     ) async throws -> SFTPClient {
         try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
             let createChannel = eventLoop.makePromise(of: Channel.self)
@@ -655,6 +672,7 @@ extension SSHClient {
                 //logger.trace("SFTP OUT: \(initializeMessage.debugRawBytesRepresentation)")
 
                 return client.channel.writeAndFlush(initializeMessage).flatMap {
+                    onInitializeSent?()
                     return client.responses.sftpVersion.futureResult
                 }.flatMapThrowing { serverVersion in
                     guard serverVersion.version >= .v3 else {
@@ -662,7 +680,7 @@ extension SSHClient {
                         throw SFTPError.unsupportedVersion(serverVersion.version)
                     }
                     
-                    client.extensions.withLockedValue { $0 = serverVersion.extensionData }
+                    client.responses.extensions.withLockedValue { $0 = serverVersion.extensionData }
                     logger.info("SFTP connection opened and ready")
                     return client
                 }
@@ -696,6 +714,9 @@ private extension SFTPPathComponent {
 
 /// A tracker for in-flight SFTP requests. Request IDs are allocated by `SFTPClient`.
 final class SFTPResponses: Sendable {
+    // All views of the channel share one request ID space and VERSION reply.
+    let nextRequestId = NIOLockedValueBox<UInt32>(0)
+    let extensions = NIOLockedValueBox<[(String, String)]>([])
     let _initialized: NIOLockedValueBox<Bool> = NIOLockedValueBox<Bool>(false)
     var isInitialized: Bool {
         get { _initialized.withLockedValue { $0 } }
@@ -715,11 +736,11 @@ final class SFTPResponses: Sendable {
             self?.isInitialized = true
         }
     }
-    
+
     func close() {
         self.isInitialized = false
         self.sftpVersion.fail(SFTPError.connectionClosed)
-        
+
         for promise in self.responses.values {
             promise.fail(SFTPError.connectionClosed)
         }

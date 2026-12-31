@@ -102,6 +102,8 @@ def summarise(paths):
                 for name in ("payloadUtilisation", "overheadBytes"):
                     if name in row:
                         metrics[name].append(row[name])
+            for name, value in (row.get("folder") or {}).items():
+                metrics["folder." + name].append(value)
             for name, value in (row.get("copy") or {}).items():
                 metrics["copy." + name].append(value)
             for name in ("filesPerSecond", "payloadMbit", "requestsPerFile", "meanOutstanding", "verifyMS", "verifiedMS"):

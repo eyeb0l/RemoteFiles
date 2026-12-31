@@ -8,18 +8,31 @@ import RemoteFilesCore
 // MARK: - The Transfers list
 
 struct TransferActivityView: View {
+    enum ListKind { case downloads, transfers, folders }
     let model: AppModel
-    @State var downloads: Bool
+    @State var selection: ListKind
+    @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
         Group {
-            if downloads { DownloadsView(model: model) }
-            else { TransfersView(model: model) }
+            switch selection {
+            case .downloads: DownloadsView(model: model)
+            case .transfers: TransfersView(model: model)
+            case .folders: FolderTransfersView(model: model)
+            }
         }
         .safeAreaInset(edge: .top) {
-            Picker("Activity", selection: $downloads) {
-                Text("Downloads").tag(true)
-                Text("Uploads & Copies").tag(false)
-            }.pickerStyle(.segmented).padding(.horizontal).padding(.vertical, 6).background(.bar)
+            Group {
+                if typeSize.isAccessibilitySize { picker.pickerStyle(.menu) }
+                else { picker.pickerStyle(.segmented) }
+            }
+            .padding(.horizontal).padding(.vertical, 6).background(.bar)
+        }
+    }
+    private var picker: some View {
+        Picker("Activity", selection: $selection) {
+            Text("Downloads").tag(ListKind.downloads)
+            Text("Uploads & Copies").tag(ListKind.transfers)
+            if model.supportsFolderTransfers { Text("Folders").tag(ListKind.folders) }
         }
     }
 }
@@ -30,7 +43,7 @@ struct TransfersView: View {
     var body: some View {
         List {
             if let queue = model.transfers {
-                let failed = queue.items.filter { $0.state == .failed && !$0.nameTaken && $0.id != queue.activeID }
+                let failed = queue.items.filter { $0.state == .failed && !$0.nameTaken && !queue.isActive($0.id) }
                 if failed.count > 1 {
                     Button("Retry Failed Transfers") { model.retryTransfers(failed) }.disabled(!model.canTransfer)
                 }
@@ -42,7 +55,7 @@ struct TransfersView: View {
                 }
                 Section {
                     ForEach(queue.items) { item in
-                        TransferRow(item: item, isActive: queue.activeID == item.id, canRetry: model.canTransfer,
+                        TransferRow(item: item, isActive: queue.isActive(item.id), canRetry: model.canTransfer,
                                     pause: { model.pauseTransfer(item.id) },
                                     cancel: { queue.cancel(item.id) },
                                     retry: { model.retryTransfer(item, conflict: $0) },
@@ -72,13 +85,17 @@ struct TransfersView: View {
                 }
             }
         }
-        .modifier(DeleteAllLocalFilesAction(title: "Remove all transfers?",
-            message: "This cancels queued and active transfers and clears this list. Files already sent stay on their servers.",
-            isAvailable: model.transfers?.items.isEmpty == false) { [queue = model.transfers, transport = model.uploadTransport] in
-            queue?.removeAll(service: transport)
-        })
+        .modifier(deleteAllAction)
         .onAppear { model.transferProblemsSeen() }
         .onChange(of: model.transfers?.items.count) { model.transferProblemsSeen() }
+    }
+    var deleteAllAction: DeleteAllLocalFilesAction {
+        let folders = model.supportsFolderTransfers ? " Folder transfers are managed separately in Folders and won’t be affected." : ""
+        return DeleteAllLocalFilesAction(title: "Remove all uploads and copies in this list?",
+            message: "This cancels queued and active uploads and copies in this list and clears their history. Files already sent stay on their servers." + folders,
+            isAvailable: model.transfers?.items.isEmpty == false) { [queue = model.transfers, transport = model.uploadTransport] in
+            queue?.removeAll(service: transport)
+        }
     }
 }
 
@@ -172,7 +189,7 @@ private struct TransferRow: View {
                     Button("Replace", systemImage: "arrow.triangle.2.circlepath", role: .destructive) { retry(.replace) }
                     Button("Keep Both", systemImage: "plus.square.on.square") { retry(.keepBoth) }
                 } label: { IconTarget(symbol: "questionmark.circle") }
-                    .accessibilityLabel("Name Taken: Replace or Keep Both").disabled(!canRetry)
+                    .accessibilityLabel("Name Taken: Replace or Keep Both").disabled(!canRetry || isActive)
             default:
                 Button { retry(nil) } label: { IconTarget(symbol: "arrow.clockwise") }.accessibilityLabel("Retry").disabled(!canRetry || isActive)
             }
@@ -200,19 +217,41 @@ struct TransferStatus: ToolbarContent {
 struct TransferStatusButton: View {
     let model: AppModel
     static func isShown(_ model: AppModel, whenListed: Bool) -> Bool {
+        if let folders = model.folderTransfers {
+            // While running, observe only the worker's lifetime here. The button
+            // reads its progress separately, without rebuilding the folder's bar.
+            if folders.activeID != nil || model.folderTransferNotice != nil || (whenListed && !folders.items.isEmpty) { return true }
+        }
         if model.downloads?.hasPendingDownloads == true { return true }
         guard let queue = model.transfers else { return false }
         return queue.hasPendingTransfers || model.unseenTransferProblems > 0
             || model.transferNotice != nil || (whenListed && queue.hasTransfers)
     }
     var body: some View {
+        if let folders = model.folderTransfers, folders.activeID != nil {
+            FolderStatusButton(model: model, queue: folders)
+        } else { fileStatus }
+    }
+    private var fileStatus: some View {
         let pending = model.transfers?.items.filter(\.isPending) ?? []
         let problems = model.unseenTransferProblems
         let finished = model.transferNotice
         let downloads = model.downloads?.items.filter(\.isPending) ?? []
-        Button { model.sheet = pending.isEmpty && !downloads.isEmpty ? .downloads : .transfers } label: {
+        let notice = model.folderTransferNotice
+        let folders = pending.isEmpty && downloads.isEmpty && problems == 0 && finished == nil &&
+            (notice != nil || (model.folderTransfers?.items.isEmpty == false && model.transfers?.hasTransfers != true))
+        let fileLabel = !downloads.isEmpty && pending.isEmpty ? "Downloads, \(downloads.count) in progress" : Self.label(pending: pending, problems: problems, finished: finished)
+        return Button {
+            if folders { model.sheet = .folderTransfers }
+            else { model.sheet = pending.isEmpty && !downloads.isEmpty ? .downloads : .transfers }
+        } label: {
             Group {
-                if !pending.isEmpty { TransferRing(symbol: downloads.isEmpty ? "arrow.up" : "arrow.up.arrow.down", fraction: Self.fraction(of: pending)) }
+                if folders {
+                    if notice?.needsAttention == true { Image(systemName: "exclamationmark.circle").foregroundStyle(.orange) }
+                    else if notice?.state == .completed { Image(systemName: "checkmark.circle").foregroundStyle(.green) }
+                    else if notice?.state == .paused { Image(systemName: "pause.circle") }
+                    else { Image(systemName: "folder") }
+                } else if !pending.isEmpty { TransferRing(symbol: downloads.isEmpty ? "arrow.up" : "arrow.up.arrow.down", fraction: Self.fraction(of: pending)) }
                 else if let first = downloads.first { TransferRing(symbol: "arrow.down", fraction: first.progress.fraction) }
                 else if problems > 0 { Image(systemName: "exclamationmark.circle").foregroundStyle(.orange) }
                 else if finished != nil { Image(systemName: "checkmark.circle").foregroundStyle(.green) }
@@ -220,7 +259,7 @@ struct TransferStatusButton: View {
             }
             .contentTransition(.symbolEffect(.replace))
         }
-        .accessibilityLabel(!downloads.isEmpty && pending.isEmpty ? "Downloads, \(downloads.count) in progress" : Self.label(pending: pending, problems: problems, finished: finished))
+        .accessibilityLabel(folders ? notice?.activityLabel ?? "Folder Transfers" : fileLabel)
         .accessibilityIdentifier("transfer-manager")
         .sensoryFeedback(.success, trigger: finished) { _, new in new != nil }
     }
@@ -240,6 +279,61 @@ struct TransferStatusButton: View {
             sent += min(item.sentBytes, expected); total += expected
         }
         return total == 0 ? nil : Double(sent) / Double(total)
+    }
+}
+
+/// Folder progress comes from one coalesced parent. Retain its ring while a
+/// file result needs attention, without walking either file queue for progress.
+struct FolderActivityStatus {
+    enum Badge { case attention, success }
+    let item: FolderTransfer?
+    let badge: Badge?
+    let label: String
+    var hint: String { badge == nil ? "Opens Folder Transfers." : "Opens Uploads and Copies." }
+
+    @MainActor init(model: AppModel, queue: any FolderTransferQueue) {
+        item = queue.activeItem
+        let problems = model.unseenTransferProblems
+        let finished = model.transferNotice
+        let alsoFiles = model.downloads?.hasPendingDownloads == true || model.transfers?.hasPendingTransfers == true
+        var parts: [String] = []
+        if problems > 0 { parts.append(TransferStatusButton.label(pending: [], problems: problems, finished: nil)) }
+        if let finished { parts.append(finished) }
+        if let item, !item.transferring {
+            // A stopped worker may still release its entire reservation. Don't
+            // announce a removal or reselection action before it has drained.
+            parts.append("\(item.directionLabel), \(RemotePath.displayName(item.name)), \(item.stateLabel), finishing up")
+        } else { parts.append(item?.activityLabel ?? "Folder Transfers") }
+        if alsoFiles { parts.append("Other transfers in progress") }
+        label = parts.joined(separator: ". ")
+        badge = problems > 0 ? .attention : finished == nil ? nil : .success
+    }
+    @MainActor func open(in model: AppModel) {
+        model.sheet = badge == nil ? .folderTransfers : .transfers
+    }
+}
+
+private struct FolderStatusButton: View {
+    let model: AppModel
+    let queue: any FolderTransferQueue
+    var body: some View {
+        let status = FolderActivityStatus(model: model, queue: queue)
+        Button { status.open(in: model) } label: {
+            HStack(spacing: 4) {
+                if let item = status.item, item.transferring {
+                    TransferRing(symbol: item.direction == .upload ? "arrow.up" : "arrow.down", fraction: item.fileFraction)
+                } else { Image(systemName: "clock") }
+                switch status.badge {
+                case .attention: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                case .success: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                case nil: EmptyView()
+                }
+            }
+        }
+        .accessibilityLabel(status.label)
+        .accessibilityHint(status.hint)
+        .accessibilityIdentifier("transfer-manager")
+        .sensoryFeedback(.success, trigger: model.transferNotice) { _, new in new != nil }
     }
 }
 
@@ -335,11 +429,12 @@ enum UploadDrop {
     /// What to say of dropped items that were left out, or nil if none was. One that isn't a file (a folder,
     /// a link, selected text) is a different matter from a file that couldn't be read, as one in iCloud that
     /// didn't arrive, and the second is not told that folders can't be uploaded.
-    static func message(skipped: Int, unread: Int) -> String? {
+    static func message(skipped: Int, unread: Int, supportsFolders: Bool = false) -> String? {
         var said: [String] = []
         if skipped > 0 {
-            said.append(skipped == 1 ? "One item wasn’t a file and wasn’t uploaded. Folders can’t be uploaded yet."
-                : "\(skipped) items weren’t files and weren’t uploaded. Folders can’t be uploaded yet.")
+            said.append(skipped == 1 ? "One item wasn’t a file and wasn’t uploaded."
+                : "\(skipped) items weren’t files and weren’t uploaded.")
+            said.append(supportsFolders ? "To send a folder, choose Upload Folder in Folder actions." : "Folders can’t be uploaded yet.")
         }
         if unread > 0 {
             said.append(unread == 1 ? "One file couldn’t be read and wasn’t uploaded." : "\(unread) files couldn’t be read and weren’t uploaded.")

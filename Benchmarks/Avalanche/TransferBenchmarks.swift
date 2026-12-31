@@ -17,6 +17,7 @@ final class TransferBenchmarks: XCTestCase {
         let observe: Bool
         let width: Int?
         let credit: Int?
+        let omitListedSizes: Bool?
     }
 
     private final class Secrets: IdentitySecretStore, @unchecked Sendable {
@@ -54,6 +55,9 @@ final class TransferBenchmarks: XCTestCase {
             output = tree.appendingPathComponent("output")
             work = base.appendingPathComponent("client")
             request = try JSONDecoder().decode(Request.self, from: Data(contentsOf: base.appendingPathComponent("request.json")))
+            if request.omitListedSizes == true && (request.mode != "folderget" || !request.observe) {
+                throw Failure("Omitting listed sizes requires a counted folder download")
+            }
             let identity = IdentityStore(secretStore: Secrets())
             let key = try await identity.importKey(name: "Avalanche", openSSH: String(contentsOf: base.appendingPathComponent("plain"), encoding: .utf8))
             let metadata = try MetadataStore(fileURL: work.appendingPathComponent("metadata.json"))
@@ -128,6 +132,7 @@ final class TransferBenchmarks: XCTestCase {
         let setup = try await Setup()
         addTeardownBlock { await setup.competitor.disconnect(); await setup.browser.disconnect(); await setup.service.disconnect() }
         SFTPRequestMetrics.start()
+        let folderCase = try await FolderCase(setup)
         try await setup.warmConnections()
         let request = setup.request
         let selection = request.mode == "selection" ? try await setup.entries() : nil
@@ -156,6 +161,9 @@ final class TransferBenchmarks: XCTestCase {
         case "walk":
             settings = ["width": request.width ?? OfflineFolderDownload.concurrentFiles, "credit": OfflineFolderDownload.overlapPool]
             check = try await walk(setup, time)
+        case "folderget", "folderput":
+            guard let folderCase else { throw Failure("Missing folder job") }
+            check = try await folder(setup, folderCase, time)
         case "pipeget", "pipeput":
             settings = ["width": request.width ?? 16, "credit": request.credit ?? (1 << 20)]
             check = try await pipeline(setup, time)
@@ -201,7 +209,7 @@ final class TransferBenchmarks: XCTestCase {
         try JSONEncoder().encode(result).write(to: setup.work.appendingPathComponent("result.json"), options: .atomic)
     }
 
-    @MainActor private var settings: [String: Int] = [:]
+    @MainActor var settings: [String: Int] = [:]
 
     // Foreground directory reads deliberately defer CLOSE. Allow those replies to
     // settle on the live browser channel on each side of the measured interval.

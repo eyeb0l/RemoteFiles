@@ -60,6 +60,9 @@ public struct UploadRequest: Sendable {
     /// The source version an existing partial copy was written from, or nil to start again.
     public var resumeVersion: TransferSourceVersion?
     public var limit: UInt64
+    /// A small file may have grown since it was selected. A cooperating transport checks this
+    /// separate allowance before touching the destination, so it can safely run alone instead.
+    var overlapLimit: UInt64?
     public init(directory: String, name: String, conflict: UploadConflictPolicy, partialName: String,
                 resumeVersion: TransferSourceVersion? = nil, limit: UInt64) {
         self.directory = directory; self.name = name; self.conflict = conflict

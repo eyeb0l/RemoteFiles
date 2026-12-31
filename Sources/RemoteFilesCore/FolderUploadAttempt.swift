@@ -1,0 +1,156 @@
+import Citadel
+import Foundation
+
+/// One file, one attempt. The durable checkpoint always precedes its request.
+/// Keep the outcome beside the caller as well. A cancellation or idle timeout
+/// outside the transport operation can mask an already received negative reply.
+final class FolderUploadAttempt: @unchecked Sendable {
+    enum Outcome {
+        case untouched
+        case temporary
+        case publication
+    }
+
+    typealias Record = @Sendable (FolderMember.State) async throws -> Void
+    let requiresExclusivePublication: Bool
+    private let checkpoint: Record
+    private let rejected: Record
+    private let lock = NSLock()
+    private var recorded = Outcome.untouched
+    private var negative = false
+    var outcome: Outcome { lock.withLock { recorded } }
+    var receivedRefusal: Bool { lock.withLock { negative } }
+
+    init(requiresExclusivePublication: Bool, rejected: @escaping Record = { _ in },
+         checkpoint: @escaping Record) {
+        self.requiresExclusivePublication = requiresExclusivePublication
+        self.rejected = rejected
+        self.checkpoint = checkpoint
+    }
+
+    func beforeCreation() async throws {
+        try await checkpoint(.writing)
+        try Task.checkCancellation()
+    }
+
+    func requestingCreation() {
+        lock.withLock { recorded = .temporary }
+    }
+
+    func beforePublication() async throws {
+        try await checkpoint(.publishing)
+        try Task.checkCancellation()
+    }
+
+    func requestingPublication() {
+        lock.withLock {
+            negative = false
+            recorded = .publication
+        }
+    }
+
+    /// Only a definite refusal can demote a committed intent. Connection
+    /// failures, missing replies and failed cleanup keep their original scope.
+    static func refused(_ error: Error) -> Bool {
+        let reply: SFTPMessage.Status
+        switch error {
+        case let status as SFTPMessage.Status: reply = status
+        case SFTPError.errorStatus(let status): reply = status
+        default: return false
+        }
+        switch reply.errorCode {
+        case .noSuchFile, .permissionDenied, .failure, .badMessage, .unsupportedOperation: return true
+        default: return false
+        }
+    }
+
+    func creationFailed(_ error: Error) async throws {
+        guard Self.refused(error) else { return }
+        lock.withLock {
+            recorded = .untouched
+            negative = true
+        }
+        try await rejected(.failed)
+    }
+
+    /// An acknowledged write or close error cannot be reclassified as a
+    /// cancellation during subsequent cleanup. The private name may exist.
+    func dataFailed(_ error: Error) async throws {
+        guard Self.refused(error) else { return }
+        lock.withLock { negative = true }
+        try await rejected(.writing)
+    }
+
+    /// Do this even when cancelled, before asking about another name or
+    /// waiting for a fallback slot. A later RENAME needs its own new intent.
+    func publicationFailed(_ error: Error) async throws {
+        guard Self.refused(error) else { return }
+        lock.withLock {
+            recorded = .temporary
+            negative = true
+        }
+        try await rejected(.writing)
+    }
+}
+
+/// Only folder uploads use this contract. Pending, failed and previously
+/// reviewed files all require a new, exclusively created temporary file.
+struct FolderUploadPublication: Sendable {
+    let attempt: FolderUploadAttempt
+    let source: FolderUploadSource
+    private var closedFile: SFTPFileAttributes?
+
+    init(attempt: FolderUploadAttempt, source: FolderUploadSource) {
+        self.attempt = attempt
+        self.source = source
+    }
+
+    /// Compare FSTAT of the handle we wrote with no-follow LSTAT of the
+    /// name we propose to publish. SFTP v3 does not expose an inode number.
+    func checked(handle: SFTPFileAttributes, named: SFTPFileAttributes, size: UInt64) async throws -> Self {
+        // FSTAT and LSTAT may supply different optional attribute sets.
+        func agree<T: Equatable>(_ a: T?, _ b: T?) -> Bool { a == nil || b == nil || a == b }
+        guard handle.size == size, named.size == size,
+              let mode = handle.permissions, mode & 0o170000 == 0o100000, named.permissions == mode,
+              agree(handle.uidgid, named.uidgid),
+              agree(handle.accessModificationTime?.modificationTime, named.accessModificationTime?.modificationTime)
+        else { throw FolderTransferFailure.conflict }
+        var ready = self
+        ready.closedFile = named
+        try source.validate()
+        return ready
+    }
+
+    /// Subsequent checks are all LSTAT. Require the original named evidence
+    /// to stay stable, including which optional fields the server supplied.
+    func check(_ named: SFTPFileAttributes) throws {
+        guard let closedFile, named.size == closedFile.size, named.permissions == closedFile.permissions,
+              named.uidgid == closedFile.uidgid,
+              named.accessModificationTime?.modificationTime == closedFile.accessModificationTime?.modificationTime
+        else { throw FolderTransferFailure.conflict }
+    }
+
+    /// Called only inside the granted turn. Waiting for a peer must never
+    /// broaden a temporary-file review to include a matching final name.
+    func perform(recheck: @Sendable () async throws -> Void,
+                 _ request: @Sendable () async throws -> Void) async throws {
+        guard closedFile != nil else { throw FolderTransferFailure.invalid }
+        try Task.checkCancellation()
+        try source.validate()
+        // Wait for the last remote probes in the private-only state. Even
+        // if the process dies there, no final name is eligible for review.
+        // Commit only at the edge of the naming request. An SFTP request
+        // and a local transaction cannot be atomic with one another.
+        try await recheck()
+        try source.validate()
+        try await attempt.beforePublication()
+        try source.validate()
+        try Task.checkCancellation()
+        attempt.requestingPublication()
+        do { try await request() }
+        catch {
+            try await attempt.publicationFailed(error)
+            throw error
+        }
+    }
+}

@@ -15,7 +15,7 @@ public protocol HostSessionClosing: Sendable {
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
     ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, OverlappedRemoteFileDownloading, HostKeyAttesting,
-    SnapshotBatchDownloading, BatchedTransferring, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
+    SnapshotBatchDownloading, OverlappedRemoteFileUploading, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
     @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
     private let lock = NSLock()
@@ -28,6 +28,10 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     public convenience init(identityStore: IdentityStore, trustStore: HostTrustStore, metadataStore: MetadataStore) {
         self.init { SFTPRemoteFileService(identityStore: identityStore, trustStore: trustStore, metadataStore: metadataStore) }
     }
+
+    /// A folder has its own session and pins. It must never borrow the connection
+    /// another queue or window may already have authenticated.
+    func newFolderHost() -> SFTPRemoteFileService { make() }
 
     func host(_ profile: ConnectionProfile) -> SFTPRemoteFileService {
         lock.withLock {
@@ -77,6 +81,10 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
     func listDirectoryForWalk(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         try await host(profile).listDirectoryForWalk(profile: profile, path: path)
+    }
+    func enumerateForTransfer(profile: ConnectionProfile, path: String, canonicalRoot: String,
+                              receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        try await host(profile).enumerateForTransfer(profile: profile, path: path, canonicalRoot: canonicalRoot, receive: receive)
     }
     func resolvingLinks(in entries: [RemoteEntry], profile: ConnectionProfile) async throws -> [RemoteEntry] {
         try await host(profile).resolvingLinks(in: entries, profile: profile)
@@ -203,6 +211,8 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
 
     // MARK: Uploads and copies
+
+    var supportsMultipleTransferHosts: Bool { true }
 
     public func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                            started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {

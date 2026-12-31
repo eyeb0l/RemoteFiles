@@ -91,6 +91,12 @@ password-offer and rejected-password transitions. This does not change server au
 The synchronized `hasOfferedPassword` flag lets the installer also refuse a connection that
 authenticates using the discovery `none` offer alone, before any remote command is executed.
 
+`SSHClient.openSFTP` in `Sources/Citadel/SFTP/Client/SFTPClient.swift` accepts an optional
+`onInitializeSent` callback. After the directory channel has written `SSH_FXP_INIT`, a private
+folder download can start opening a second channel on that SSH connection. Both opens still
+require a supported `SSH_FXP_VERSION` before returning a client. The callback exposes no channel
+or file handle. `SFTPIntegrationTests` holds back both versions to check overlap and cancellation.
+
 `Sources/Citadel/SFTP/Client/SFTPClient.swift` makes `listDirectory` send `SSH_FXP_CLOSE` for its directory
 handle after the final `readdir` (and best-effort when a `readdir` fails). Upstream leaves the handle open,
 which forced RemoteFiles to open a fresh SFTP channel per operation. With the handle closed, RemoteFiles
@@ -111,17 +117,32 @@ order, so pipelined requests reach the server in issue order. Responses are cons
 every issued request is awaited. SFTP v3 does not promise that a server handles one handle's requests in
 order (OpenSSH's sftp-server does), so correctness does not depend on it: each `readdir` takes a distinct
 batch of the server's directory stream, names that arrive after an earlier request's EOF are kept unless
-their filename was already returned (so a server that rewinds after EOF cannot repeat entries), and an
-error status after EOF is ignored. After EOF no `readdir` is sent and `SSH_FXP_CLOSE` goes out at once behind
+their exact UTF-8 bytes were already returned (so a rewind cannot repeat entries). Only a surplus
+`readdir` status after EOF is ignored. A batch handler's error still fails the listing, and cancellation
+is checked while consuming replies, when the handler returns and before reporting success, independently
+of refilling the window. After EOF no `readdir` is sent and `SSH_FXP_CLOSE` goes out at once behind
 those still in flight, so draining them costs no extra round trip; its status must still be `ok`. An error
 before EOF, task cancellation, or a reply other than names or EOF (upstream silently ended the listing on
 one) stops new requests, drains those in flight, closes the handle and fails the listing.
+
+The `NAME` decoder checks each filename against its original UTF-8 bytes before the client sees
+the reply. A name that would require replacement characters fails that request with
+`invalidPayload`, including after EOF, before filtering rewinds. A literal U+FFFD and distinct valid
+Unicode spellings are preserved. A well-framed reply retains its request ID so other requests can
+drain and the caller can close the handle. Descriptive longnames keep the upstream decoding behaviour.
 
 `SFTPClient` also exposes its child channel's `closeFuture` as a read-only property. Servers that limit
 session channels free a slot only once its channel has closed, and a close can begin in several places
 (a deadline, cancellation, the connection ending). RemoteFiles waits on it before reopening the channel
 a one-channel server lent to a transfer, and before falling back after its Linux search helper ran out of
 channels. Nothing else about the channel or its pipeline is exposed.
+
+`SFTPClient.observingRequests` gives each overlapping transfer a view of the same client channel.
+The views share the channel's request ID counter, pending replies and negotiated extensions.
+Each view reports submission and completion of its own SFTP requests, including pipelined requests
+on its file handles. This lets a stopped copy bound unanswered requests on the right connection.
+Waiting for the source alone cannot close a healthy destination that another file still uses.
+The ordinary client has no observer. The change does not open a channel or alter wire messages.
 
 The vendored SFTP decoder rejects a zero-length frame and any frame larger than 1 MiB as soon as its
 four-byte length prefix arrives. The `ByteToMessageHandler` uses the matching
@@ -322,6 +343,11 @@ for a file it creates, which gives a saved edit's hidden copy a private mode fro
 as long as the server liked. `sendRemoveDirectory` requires an `ok` status like the calls above: upstream's
 `rmdir` discarded the reply, so a directory the server refused to remove counted as removed.
 `SFTPFileManagementIntegrationTests` exercises these against real OpenSSH.
+
+Checked folder transfers use `sendLinkAttributes` on the listing channel in bounded groups when
+`READDIR` omits the entry type or gives unrecognised type bits. This identifies links without
+following them. The transfer keeps the listed size and modification time and fails the pass if
+the type remains unknown. Each accepted page of a large `NAME` reply renews the idle deadline.
 
 `SFTPUploadIntegrationTests` exercises all of these against real OpenSSH, including replacement with
 `posix-rename` and, through a test switch, without it.

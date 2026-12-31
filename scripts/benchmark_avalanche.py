@@ -31,7 +31,7 @@ TEST = "AvalancheBenchmarks.TransferBenchmarks/testOperation"
 FLAGS = ["--force-resolved-versions", "-c", "release", "--jobs", "2", "-Xswiftc", "-enable-testing",
          "-Xswiftc", "-DREMOTEFILES_SFTP_BENCHMARK"]
 LIMITS = {"selection": 100, "download": 100, "upload": 500, "copy": 500, "cross": 500, "walk": 10_000,
-          "pipeget": 50_000, "pipeput": 50_000}
+          "pipeget": 50_000, "pipeput": 50_000, "folderget": 50_000, "folderput": 50_000}
 SHAPES = {"wide", "deep", "extreme", "tree", "project"}
 
 
@@ -57,7 +57,7 @@ class Case:
     def unsupported(self):
         if self.count > LIMITS[self.mode]:
             return f"{self.mode} accepts at most {LIMITS[self.mode]} files"
-        if self.mode != "walk" and self.shape != "wide":
+        if self.mode not in ("walk", "folderget", "folderput") and self.shape != "wide":
             return "The file selection queue does not accept folders"
         if self.mode == "walk" and self.shape == "extreme":
             return "OfflineFolderDownload permits at most 16 levels"
@@ -68,7 +68,7 @@ class Case:
                 return "OfflineFolderDownload permits at most 256 directories and 10,000 entries"
             if self.payload() > 512 << 20 or self.size != "mixed" and int(self.size) > 128 << 20:
                 return "OfflineFolderDownload permits at most 128 MiB per file and 512 MiB total"
-        if self.mode in ("selection", "download") and self.payload() > 64 << 30:
+        if self.mode in ("selection", "download", "folderget", "folderput") and self.payload() > 64 << 30:
             return "The downloads queue permits at most 64 GiB"
         return None
 
@@ -281,7 +281,37 @@ def run_test(bundle, port, snapshot, timeout):
     return net
 
 
+def folder_manifest(case, source, work, destination):
+    queue = work / "queue"
+    record = json.loads((queue / "folders.json").read_text())
+    job, = record["items"]
+    identifier = job["id"]
+    if (str(uuid.UUID(identifier)).upper() != identifier or job["name"] != "source" or
+            job["state"] != "completed" or job["completedFiles"] != case.count or
+            job["direction"] != ("download" if case.mode == "folderget" else "upload")):
+        raise ValueError("Wrong saved folder job")
+    job_dir = queue / identifier
+    def check_names(directory, names):
+        if directory.is_symlink() or {p.name for p in directory.iterdir()} != set(names):
+            raise ValueError("Unexpected folder transfer artefacts")
+    check_names(queue, ["folders.json", identifier])
+    check_names(job_dir, ["Ledger", "Contents", "Partials"])
+    check_names(job_dir / "Ledger", ["members.sqlite"])
+    check_names(job_dir / "Partials", [])
+    check_names(job_dir / "Contents", ["source"])
+    local = fixtures.manifest(job_dir / "Contents" / "source")
+    if case.mode == "folderget":
+        check_names(destination, [])
+        return local
+    check_names(destination, ["source"])
+    result = fixtures.manifest(destination / "source")
+    fixtures.verify(local, result)
+    return result
+
+
 def actual_manifest(case, source, work, destination):
+    if case.mode in ("folderget", "folderput"):
+        return folder_manifest(case, source, work, destination)
     if case.mode in ("upload", "copy", "cross", "pipeget", "pipeput"):
         return fixtures.manifest(destination)
     queue = work / "queue"
@@ -396,9 +426,9 @@ def validate_metrics(case, data, observe, payload, net):
     if case.mode == "copy":
         data["copyPath"] = copy_path(case, data["copy"], payload, net, operations)
     else:
-        if case.mode in ("cross", "upload", "pipeput") and net["client_to_server_bytes"] < payload:
+        if case.mode in ("cross", "upload", "pipeput", "folderput") and net["client_to_server_bytes"] < payload:
             raise ValueError("Incomplete upload byte accounting")
-        if case.mode not in ("upload", "pipeput") and net["server_to_client_bytes"] < payload:
+        if case.mode not in ("upload", "pipeput", "folderput") and net["server_to_client_bytes"] < payload:
             raise ValueError("Incomplete download byte accounting")
 
 
@@ -411,6 +441,16 @@ def order(arms, iteration):
     return items[shift:] + items[:shift]
 
 
+def validate_listed_sizes(case, data, omitted, browse):
+    if data.get("settings", {}).get("labOmitListedSizes", 0) != int(omitted):
+        raise ValueError("Binary disagrees with the listed-size experiment")
+    if omitted:
+        operations = data["requests"]["operations"]
+        # The observer includes any competing browser's requests.
+        if successes(operations, "STAT") < case.count or not browse and operations["STAT"]["count"] != case.count:
+            raise ValueError("Expected one successful STAT per file with listed sizes omitted")
+
+
 def sample(args, root, case, arm, expected):
     bundle, info, width, credit = arm
     tree = root / "files/avalanche"
@@ -421,7 +461,7 @@ def sample(args, root, case, arm, expected):
     destination.mkdir()
     try:
         request = dict(asdict(case), browse=args.browse, idleBrowser=args.idle_browser, observe=not args.no_counters,
-                       width=width, credit=credit)
+                       width=width, credit=credit, omitListedSizes=args.omit_listed_sizes)
         (root / "request.json").write_text(json.dumps(request))
         with relay(args, root, case) as (port, snapshot):
             net = run_test(bundle, port, snapshot, args.timeout)
@@ -440,6 +480,14 @@ def sample(args, root, case, arm, expected):
             data["browseNoCompletions"] = not data["browseCompletions"]
         payload = sum(entry[0] for entry in expected.values() if entry is not None)
         validate_metrics(case, data, not args.no_counters, payload, net)
+        validate_listed_sizes(case, data, args.omit_listed_sizes, args.browse)
+        if case.mode in ("folderget", "folderput"):
+            # Keep the independent variables separate from measured outcomes.
+            # Otherwise a different number of parent saves splits a replicate group.
+            data["folder"] = {name: data["settings"].pop(name) for name in
+                              ("journalCommits", "journalChanges", "peakFiles", "parentSaves", "parentBytes")}
+            if min(data["folder"].values()) <= 0 or data["folder"]["peakFiles"] > data["settings"]["width"]:
+                raise ValueError("Incomplete or unbounded folder accounting")
         data.update(build=info, network=net, payloadBytes=payload, filesPerSecond=case.count * 1000 / wall,
                     verifyMS=verify_ms, verifiedMS=wall + data["times"]["stateCheckMS"] + verify_ms,
                     payloadMbit=payload * .008 / wall, verified=True)
@@ -474,7 +522,11 @@ def run(args):
     cases = [Case.parse(text) for text in specs]
     if not cases or len(set(cases)) != len(cases):
         raise ValueError("Provide a nonempty set of distinct workloads with --case or --case-file")
-    if args.window and any(c.mode not in ("download", "selection", "walk", "pipeget", "pipeput") for c in cases):
+    if args.omit_listed_sizes:
+        if args.no_counters or any(case.mode != "folderget" for case in cases):
+            raise ValueError("Omitting listed sizes requires counted folderget cases")
+        built = {label + "@lab-omit-listed-sizes": arm for label, arm in built.items()}
+    if args.window and any(c.mode not in ("download", "selection", "walk", "pipeget", "pipeput", "folderget", "folderput") for c in cases):
         raise ValueError("Window overrides require a supported scheduler")
     if args.window and any(c.mode == "walk" for c in cases) and any(":" in value for value in args.window):
         raise ValueError("Offline walks have fixed byte limits")
@@ -568,6 +620,8 @@ def main():
     browser.add_argument("--browse", action="store_true")
     browser.add_argument("--idle-browser", action="store_true", help="matched preconnected, idle browser control")
     command.add_argument("--no-counters", action="store_true")
+    command.add_argument("--omit-listed-sizes", action="store_true",
+                         help="lab only, hide SIZE from folderget listings while keeping real STAT and GET")
     command.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.action == "build":
