@@ -444,9 +444,13 @@ final class FolderLedger {
                 """
         case .download:
             // restore() already checks each present discovery tuple and parent/pass relationship.
+            // A probe can fill gaps in a listing, but replay relies on every known file value.
             // A directory may lack an inode only before publication, with no recorded children.
             invalidRole = """
                 state IN ('writing','publishing','confirmed') OR (sequence<>1 AND discoveredIn IS NULL) OR
+                (kind='file' AND (
+                    (firstSize IS NOT NULL AND firstSize IS NOT size) OR
+                    (firstModified IS NOT NULL AND firstModified IS NOT modified))) OR
                 (kind='directory' AND (
                     (state='complete' AND sealedPass IS NULL) OR
                     (state='pending' AND versionSize IS NOT NULL) OR versionSize='0' OR

@@ -632,6 +632,57 @@ final class FolderLedgerTests: XCTestCase {
         try FolderLedger(directory: directory, create: false).close()
     }
 
+    func testDownloadRestoreRequiresKnownListingMetadataButAllowsProbeResultsInBothSchemas() throws {
+        for version in [1, 2] {
+            if version == 1 { try FolderLedgerFixture.createVersionOne(in: directory) }
+            let ledger = try FolderLedger(directory: directory, create: version == 2)
+            let root = FolderMember(path: "", kind: .directory, state: .started, versionSize: 1)
+            let time = Date(timeIntervalSinceReferenceDate: 123.25)
+            var file = FolderMember(path: "file", kind: .file, size: 3, modifiedAt: time)
+            var probed = FolderMember(path: "probed", kind: .file)
+            let listing: [FolderMember] = [file, probed, .init(path: "sized", kind: .file, size: 3),
+                                           .init(path: "dated", kind: .file, modifiedAt: time)]
+            try ledger.apply(inserting: [root])
+            try ledger.discover(listing, in: root, pass: UUID())
+            // The root is still being listed, but this file will be skipped on retry.
+            file.state = .complete
+            file.bytes = 3
+            file.versionSize = file.size
+            file.versionDate = file.modifiedAt
+            probed.state = .started
+            probed.size = 4
+            probed.modifiedAt = time
+            probed.versionSize = probed.size
+            probed.versionDate = probed.modifiedAt
+            try ledger.apply(replacing: [file, probed])
+            try ledger.close()
+
+            // Use pending rows for NULLs so the completed-byte check cannot mask a missing size.
+            for (path, damage, repair) in [
+                ("file", "firstSize='2'", "firstSize=size"),
+                ("file", "firstModified=123.5", "firstModified=modified"),
+                ("sized", "size=NULL", "size=firstSize"),
+                ("dated", "modified=NULL", "modified=firstModified")
+            ] {
+                try withDatabase("UPDATE members SET \(damage) WHERE path='\(path)'")
+                let saved = try FolderLedger(directory: directory, create: false)
+                XCTAssertThrowsError(try saved.validateForRestore(direction: .download), "v\(version) \(damage)") { error in
+                    guard case FolderLedger.Failure.invalidLedger = error else { return XCTFail("\(error)") }
+                }
+                try saved.close()
+                try withDatabase("UPDATE members SET \(repair) WHERE path='\(path)'")
+            }
+
+            let retry = try FolderLedger(directory: directory, create: false)
+            try retry.validateForRestore(direction: .download)
+            XCTAssertEqual(try retry.discover(listing, in: root, pass: UUID(), finishing: true), 0)
+            XCTAssertEqual(try retry.member(path: probed.path)?.size, 4)
+            XCTAssertEqual(try retry.member(path: probed.path)?.modifiedAt, time)
+            try retry.close()
+            try files.removeItem(at: directory)
+        }
+    }
+
     private func withDatabase(_ sql: String, body: () throws -> Void = {}) throws {
         try FolderLedgerFixture.execute(sql, on: database, body: body)
     }
