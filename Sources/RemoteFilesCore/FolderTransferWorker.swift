@@ -63,7 +63,7 @@ struct FolderFileWindow {
         if steady { files = distant ? Self.distantFiles : 64 }
         // Extra slots require a whole cohort of small, fresh files. At most
         // 800 KiB GET or 100 KiB PUT, with no increase to the ordinary 1 MiB.
-        smallLimit = direction == .upload ? 1024 : (distant ? 8192 : 4096)
+        smallLimit = direction == .upload ? 1024 : (distant || adaptive ? 8192 : 4096)
     }
 
     mutating func discovered(files: Int) { queueing?.listed = files }
