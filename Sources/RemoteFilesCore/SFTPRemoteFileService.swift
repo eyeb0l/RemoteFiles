@@ -47,6 +47,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// Lets a test wait for requests to join a connection being opened before cancelling one.
     var connectionWaiterCount: Int { pending?.waiterCount ?? 0 }
     func channelOpenWaiterCount(in batch: SnapshotTransferBatch) -> Int { batch.pendingOpen?.waiters.count ?? 0 }
+    func hasPendingChannelOpen(in batch: SnapshotTransferBatch) -> Bool { batch.pendingOpen != nil }
     var foregroundLoanWaiterCount: Int { active?.foregroundLoan?.waiters.count ?? 0 }
     var activeTransferChannelCount: Int { active?.transferChannels.count ?? 0 }
     var foregroundChannelUserCount: Int { active?.sftp[.foreground]?.users ?? 0 }
@@ -1502,10 +1503,21 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     if batch.openingID == openingID { batch.pendingOpen = nil }
                 }
                 let channel: TransferChannel
-                if copySource && batch.overlappingTransfers {
-                    channel = try await self.openCopyReader(for: session)
-                } else {
-                    channel = try await self.openTransferSFTP(for: session, purpose: .transfer)
+                do {
+                    if copySource && batch.overlappingTransfers {
+                        channel = try await self.openCopyReader(for: session)
+                    } else {
+                        channel = try await self.openTransferSFTP(for: session, purpose: .transfer)
+                    }
+                } catch {
+                    // Every original waiter still has this task and its error.
+                    // All may have left before the failure, so don't rely on
+                    // one of them reaching batchClient to detach this open.
+                    if let pending, batch.pendingOpen === pending {
+                        batch.opening = nil
+                        self.retireBatchChannel(batch)
+                    }
+                    throw error
                 }
                 if batch.openingID == openingID {
                     // Nobody may be left to claim the open. An idle loan must

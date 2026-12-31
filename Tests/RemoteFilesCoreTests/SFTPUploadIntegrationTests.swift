@@ -434,11 +434,28 @@ final class SFTPUploadIntegrationTests: XCTestCase {
 
     func testALateCopyAdoptsACancelledPeersPendingOpenOnAOneSlotDestination() async throws {
         let (port, log) = try await startLimitedSSHD(sessions: 1)
+        try await checkLateCopy(port: port, openings: [.withinGrace, .afterGrace])
+        XCTAssertFalse(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
+    }
+
+    func testALateCopyDoesNotInheritAnUnclaimedFailedOpen() async throws {
+        let scripts = try temporaryFolder()
+        let script = scripts.appendingPathComponent("sftp"), marker = scripts.appendingPathComponent("first").path
+        try "#!/bin/sh\nif mkdir '\(marker)' 2>/dev/null; then exit 1; fi\nexec /usr/libexec/sftp-server\n"
+            .write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let (port, _) = try await startLimitedSSHD(sessions: 3, options: ["ForceCommand=" + script.path])
+        try await checkLateCopy(port: port, openings: [.failed(marker)])
+    }
+
+    private enum FirstOpen { case withinGrace, afterGrace, failed(String) }
+
+    private func checkLateCopy(port: Int, openings: [FirstOpen]) async throws {
         let source = try await connected(name: "Late copy source")
         let bytes = Self.pattern(4_096), path = source.folder + "/source"
         try bytes.write(to: URL(fileURLWithPath: path))
         let local = LocalFileTransferSource(url: try stage(bytes, modified: .now))
-        for afterGrace in [false, true] {
+        for opening in openings {
             let proxy = try await ReplyStallingProxy.start(target: port)
             addTeardownBlock { await proxy.stop() }
             defer { proxy.resumeReplies() }
@@ -481,13 +498,28 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 do { _ = try await stopped.value; XCTFail("The stopped copy completed") } catch is CancellationError {}
                 let departed = await writer.channelOpenWaiterCount(in: batch)
                 XCTAssertEqual(departed, 0)
-                _ = release.setOnce()
-                try await waitUntil(within: .seconds(2)) { await writer.channelOpenWaiterCount(in: batch) == 1 }
-                if afterGrace { try await Task.sleep(for: .milliseconds(1_150)) }
-                XCTAssertTrue(proxy.hasConnectedClient)
-                let pending = await writer.metrics()
-                XCTAssertEqual(pending.sftpChannels, 1, "The original open must still own the only slot")
-                proxy.resumeReplies()
+                let unclaimed = await writer.hasPendingChannelOpen(in: batch)
+                XCTAssertTrue(unclaimed)
+                switch opening {
+                case .failed(let marker):
+                    // No claimant remains when the first subsystem exits.
+                    // Admit the next file only after the service saw the error.
+                    proxy.resumeReplies()
+                    try await waitUntil(within: .seconds(5)) {
+                        guard FileManager.default.fileExists(atPath: marker) else { return false }
+                        return await !writer.hasPendingChannelOpen(in: batch)
+                    }
+                    XCTAssertTrue(proxy.hasConnectedClient)
+                    _ = release.setOnce()
+                case .withinGrace, .afterGrace:
+                    _ = release.setOnce()
+                    try await waitUntil(within: .seconds(2)) { await writer.channelOpenWaiterCount(in: batch) == 1 }
+                    if case .afterGrace = opening { try await Task.sleep(for: .milliseconds(1_150)) }
+                    XCTAssertTrue(proxy.hasConnectedClient)
+                    let pending = await writer.metrics()
+                    XCTAssertEqual(pending.sftpChannels, 1, "The original open must still own the only slot")
+                    proxy.resumeReplies()
+                }
                 let result = try await peer.value
                 XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: result.path)), bytes)
             } catch {
@@ -503,12 +535,13 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             await writer.endSnapshotBatch(batch)
             let after = await writer.metrics()
             XCTAssertEqual(after.connections, 1)
-            XCTAssertEqual(after.sftpChannels, 1)
+            if case .failed = opening { XCTAssertEqual(after.sftpChannels, 2) }
+            else { XCTAssertEqual(after.sftpChannels, 1) }
+            XCTAssertEqual(after.fileOperations, 1)
             XCTAssertEqual(after.bytesSent, bytes.count)
             XCTAssertEqual(opened.values, ["late"])
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["late"])
         }
-        XCTAssertFalse(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
     }
 
     @MainActor func testCancelledOpenerReturnsALateLoanToACopyAlreadyWaitingForItsDescription() async throws {
