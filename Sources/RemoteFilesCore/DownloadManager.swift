@@ -490,8 +490,8 @@ public final class DownloadManager {
         else { members = [id] }
         return items.filter { members.contains($0.id) }
     }
-    /// Files that outgrew the share they had beside others: they run alone, with all the storage there is.
-    private var outgrown: Set<UUID> = []
+    /// Files that outgrew their share or whose tight slot failed before growth could be ruled out.
+    private var soloRetryIDs: Set<UUID> = []
     private struct JobContext {
         let service: any RemoteFileService
         let onFailure: ((Error, ConnectionProfile) -> Void)?
@@ -700,7 +700,7 @@ public final class DownloadManager {
 
     private func removeRecord(_ id: UUID) throws {
         try removeDirectory(jobDirectory(id))
-        cleanupBlockedIDs.remove(id); contexts.removeValue(forKey: id); outgrown.remove(id)
+        cleanupBlockedIDs.remove(id); contexts.removeValue(forKey: id); soloRetryIDs.remove(id)
         items.removeAll { $0.id == id }
     }
 
@@ -820,12 +820,12 @@ public final class DownloadManager {
         try removeDirectory(jobDirectory(items[index].id))
     }
     /// What a small file may be given beside others, or nil if it runs alone: a large file, one of unknown size, one
-    /// continuing from kept bytes, one that outgrew its share, or any on a transport that takes one at a time.
+    /// continuing from kept bytes, one that needs a solo retry, or any on a transport that takes one at a time.
     private func share(of item: ManagedDownload) -> Int? {
         guard let size = item.expectedBytes, size <= UInt64(Self.bytesAtOnce), item.partialVersion == nil,
-              !outgrown.contains(item.id), contexts[item.id]?.service is any OverlappedRemoteFileDownloading else { return nil }
+              !soloRetryIDs.contains(item.id), contexts[item.id]?.service is any OverlappedRemoteFileDownloading else { return nil }
         // Extra slots must not multiply the ordinary allowance for growth. Probe past the listed size
-        // as usual. If the file has grown, the existing outgrown path will give it a turn alone.
+        // as usual. If the file has grown, retry it alone.
         if canAdapt, let lane, lane.reserved.count >= Self.filesAtOnce, SmallDownloadPacing.Window(size) != nil {
             return min(fileLimit, Int(size))
         }
@@ -1012,16 +1012,16 @@ public final class DownloadManager {
                 try Task.checkCancellation()
             }
         } catch {
-            // Cancellation or the idle deadline can mask growth detected by FSTAT or
-            // the EOF probe while CLOSE drains. Retry an interrupted tight slot alone.
-            let interrupted = if case RemoteFileError.timedOut = error { true } else { Task.isCancelled }
-            if interrupted, lane.widened.contains(item.id),
-               limit < fileLimit, item.expectedBytes == UInt64(limit) {
-                outgrown.insert(item.id)
+            // A failed READ can strand a positive EOF probe behind it, and CLOSE can
+            // mask an earlier size rejection. Only a refused OPEN rules out both.
+            let refusal = error as? SFTPRemoteFileService.ReadOpenRefusal
+            if lane.widened.contains(item.id), limit < fileLimit, item.expectedBytes == UInt64(limit),
+               refusal == nil || lane.opened.contains(item.id) {
+                soloRetryIDs.insert(item.id)
             }
             // Describe a moved or redirected selection in terms of the chosen file. The original
             // error still reaches onFailure, which escalates connection security failures.
-            let reported = (error as? SFTPRemoteFileService.ReadOpenRefusal)?.reported ?? error
+            let reported = refusal?.reported ?? error
             let shown: Error = switch reported {
             case RemoteDocumentLinkError.outsideConnection, RemoteResourceError.outsideDocument: OriginalFileExportError.outsideRoot
             // An unknown-size file outgrew the device's free storage, not the per-file limit.
@@ -1076,7 +1076,7 @@ public final class DownloadManager {
             return true
         case RemoteFileError.tooLarge, OriginalFileExportError.tooLarge:
             lane.deferredRetries.insert(id)
-            outgrown.insert(id)
+            soloRetryIDs.insert(id)
             return true
         // A request dropped with the connection a neighbour lost; nobody stopped this file.
         case is CancellationError: guard !Task.isCancelled else { return false }
