@@ -1047,6 +1047,93 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
     }
 
+    @MainActor func testNextCopyCanDescribeItsSourceWhenEitherRetiredChannelDrains() async throws {
+        let (port, log) = try await serverWithSlowExit(sessions: 2)
+        for firstToDrain in [0, 1] {
+            let (fixture, service, profile) = try await connectedToOpenSSH(name: "Two retired descriptions", port: port)
+            let root = try uploadFolder(in: fixture), folders = try (0..<3).map { _ in try uploadFolder(in: fixture) }
+            let manager = try TransferManager(directory: temporaryURL())
+            let data = ["paused-0": Self.pattern(377), "paused-1": Self.pattern(449), "next": Self.pattern(529)]
+            let fail = [ListingGate(), ListingGate()], drain = [ListingGate(), ListingGate()], describe = ListingGate()
+            let gates = [fail[0], drain[0], fail[1], drain[1], describe], acquired = LockedCount()
+            var completed = [String]()
+            func enqueue(_ name: String, in folder: String) throws -> UUID {
+                let path = root + "/" + name
+                if let bytes = data[name] { try bytes.write(to: URL(fileURLWithPath: path)) }
+                // The last returning task starts the next group. Use the same
+                // observer for every admission and grant one description at a time.
+                return try ForegroundAdmission.$observer.withValue({ hasChannel in
+                    guard hasChannel else { return }
+                    let index = acquired.add(1) - 1
+                    if gates.indices.contains(index) { await gates[index].wait() }
+                }) {
+                    try manager.enqueueCopy(of: .init(name: name, path: path, kind: .file, size: UInt64(data[name]?.count ?? 1)),
+                        from: profile, to: profile, directory: folder, service: service,
+                        onCompletion: { completed.append($0.filename) })
+                }
+            }
+            do {
+                _ = try enqueue("missing-0", in: folders[0])
+                for group in 0..<2 {
+                    try await waitUntil { acquired.value == group * 2 + 1 }
+                    let paused = try enqueue("paused-\(group)", in: folders[group])
+                    try await waitUntil { acquired.value == group * 2 + 2 }
+                    let users = await service.foregroundChannelUserCount
+                    XCTAssertEqual(users, 2)
+                    let next = try enqueue(group == 0 ? "missing-1" : "next", in: folders[group + 1])
+                    await fail[group].open()
+                    try await waitUntil { manager.items[group * 2].state == .failed }
+                    XCTAssertEqual(manager.items[group * 2].message, RemoteFileError.notFound.localizedDescription)
+                    manager.pause(paused)
+                    try await waitUntil { manager.activeID == next }
+                }
+                try await waitUntil(within: .seconds(5)) { await service.retiredForegroundWaiters == 1 }
+                let channels = await service.activeTransferChannelCount
+                XCTAssertEqual(channels, 0)
+                XCTAssertEqual(acquired.value, 4)
+                XCTAssertEqual(manager.items.map(\.state), [.failed, .paused, .failed, .paused, .transferring])
+
+                // The next copy and an independent caller must both get the
+                // freed slot while the other retired description is still held.
+                let returned = LockedTestFlag()
+                let probe = Task {
+                    defer { _ = returned.setOnce() }
+                    return try await service.transferVersion(profile: profile, path: root + "/next", canonicalRoot: root)
+                }
+                defer { probe.cancel() }
+                try await waitUntil(within: .seconds(5)) { await service.retiredForegroundWaiters == 2 }
+                await drain[firstToDrain].open()
+                try await waitUntil("both callers with the other channel still held", within: .seconds(8)) {
+                    acquired.value == 5 && returned.isSet
+                }
+                let version = try await probe.value
+                XCTAssertEqual(version.size, 529)
+                let waiting = await service.retiredForegroundWaiters
+                XCTAssertEqual(waiting, 0)
+                await drain[1 - firstToDrain].open()
+                await describe.open()
+                try await waitUntil(within: .seconds(15)) { manager.activeID == nil }
+            } catch {
+                for gate in gates { await gate.open() }
+                await manager.interrupt(reason: "Test cleanup")
+                throw error
+            }
+            XCTAssertEqual(manager.items.map(\.state), [.failed, .paused, .failed, .paused, .completed],
+                           manager.items.compactMap(\.message).joined(separator: ", "))
+            XCTAssertEqual(completed, ["next"])
+            for folder in folders.prefix(2) { XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), []) }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folders[2]), ["next"])
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folders[2] + "/next")), data["next"])
+            for (name, bytes) in data {
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: root + "/" + name)), bytes)
+            }
+            let metrics = await service.metrics()
+            XCTAssertEqual(metrics.connections, 1)
+            XCTAssertEqual(metrics.serverSideCopies, 1)
+            XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("no more sessions"))
+        }
+    }
+
     @MainActor func testAPausedDescriptionKeepsItsRetiredSlotUntilTheReplyDrains() async throws {
         for slots in [1, 2] {
             let (port, log) = try await startLimitedSSHD(sessions: slots)

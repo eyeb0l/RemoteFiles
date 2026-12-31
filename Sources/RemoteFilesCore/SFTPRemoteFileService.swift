@@ -52,7 +52,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     var activeTransferChannelCount: Int { active?.transferChannels.count ?? 0 }
     var foregroundChannelUserCount: Int { active?.sftp[.foreground]?.users ?? 0 }
     var waitingForForegroundUsers: Bool { active?.foregroundLoan?.drained != nil }
-    var retiredForegroundWaiters: Int { active?.retiredForeground?.replacements?.waiters.count ?? 0 }
+    var retiredForegroundWaiters: Int { active?.metadataReplacements?.waiters.count ?? 0 }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -159,7 +159,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     /// A shared OPEN must let each caller wait under its own deadline and cancellation.
     private struct OccupiedMetadata: Error {
-        let channel: SharedSFTPChannel
+        let channels: [SharedSFTPChannel]
         let refusal: Error
     }
 
@@ -170,15 +170,20 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private func retryingRefusal<T: Sendable>(_ session: LiveSession, expected: Bool, replacingShared: Bool = false,
                                               _ open: @Sendable () async throws -> T) async throws -> T {
         let started = ContinuousClock.now
+        let held = replacingShared ? session.retiredForeground.filter(\.holdsSlot) : []
         var delay = Duration.milliseconds(25)
         while true {
             do { return try await open() } catch {
                 guard expected, Self.isChannelRefusal(error), session.client.isConnected else { throw error }
-                if replacingShared, let held = session.retiredForeground,
-                   held.users > 0, held.client.isActive, !held.closing.isSet {
-                    throw OccupiedMetadata(channel: held, refusal: error)
+                let withinGrace = started.duration(to: .now) < dedicatedCloseGrace
+                if !held.isEmpty, held.allSatisfy(\.holdsSlot) {
+                    // A different retired channel may already be closing. Give its
+                    // slot the usual grace before waiting on the remaining users.
+                    let otherSlot = session.sharedChannels.count > held.count
+                        || session.sharedChannels.lastClosed.map { $0.duration(to: .now) < Self.slotReleaseAllowance } == true
+                    if !withinGrace || !otherSlot { throw OccupiedMetadata(channels: held, refusal: error) }
                 }
-                guard started.duration(to: .now) < dedicatedCloseGrace,
+                guard withinGrace,
                       session.mayStillHoldASlot(within: Self.slotReleaseAllowance, replacingShared: replacingShared) else { throw error }
                 try await Task.sleep(for: delay)
                 delay = min(delay * 2, .milliseconds(400))
@@ -1927,12 +1932,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             if session.openingSFTP[role] == opening { session.openingSFTP[role] = nil }
             if let held = error as? OccupiedMetadata {
                 guard !madeRoom else { throw held.refusal }
-                // Only the former channel's users block CLOSE. Waiting on all
-                // foreground grants here would include our own. Stay inside
-                // sharedDeadline and retry only this refused OPEN, once.
-                if held.channel.users > 0 {
-                    let queue = held.channel.replacements ?? PendingTransferChannel()
-                    held.channel.replacements = queue
+                // Any one retired channel can make room. A release between
+                // the refused OPEN and joining this queue already did so.
+                // Stay inside each caller's sharedDeadline and retry once.
+                if held.channels.allSatisfy(\.holdsSlot) {
+                    let queue = session.metadataReplacements ?? PendingTransferChannel()
+                    session.metadataReplacements = queue
                     let id = UUID(), waiter = queue.join(id)
                     defer { queue.waiters[id] = nil }
                     try await withTaskCancellationHandler {
@@ -1975,8 +1980,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         shared.users -= 1
         if !reusable { retire(shared, from: session) } else if shared.retired, shared.users == 0 { shared.close() }
         if shared.users == 0 {
-            if session.retiredForeground === shared { session.retiredForeground = nil }
-            shared.replacements?.finish()
+            if shared.retired, shared.role == .foreground { releaseMetadataSlot(shared, in: session) }
             let waiters = shared.idleWaiters; shared.idleWaiters = []
             waiters.forEach { $0.resume() }
         }
@@ -1987,9 +1991,24 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         shared.retired = true
         if session.sftp[shared.role] === shared {
             session.sftp[shared.role] = nil
-            if shared.role == .foreground, shared.users > 0 { session.retiredForeground = shared }
+            if shared.role == .foreground, shared.holdsSlot {
+                session.retiredForeground.append(shared)
+                // A server or a deadline can close the channel before its
+                // last operation returns to the actor.
+                shared.client.closeFuture.whenComplete { [weak self, weak shared, weak session] _ in
+                    guard let self, let shared, let session else { return }
+                    Task { await self.releaseMetadataSlot(shared, in: session) }
+                }
+            }
         }
         if shared.users == 0 { shared.close() }
+    }
+
+    private func releaseMetadataSlot(_ shared: SharedSFTPChannel, in session: LiveSession) {
+        guard let index = session.retiredForeground.firstIndex(where: { $0 === shared }) else { return }
+        session.retiredForeground.remove(at: index)
+        session.metadataReplacements?.finish()
+        session.metadataReplacements = nil
     }
 
     private nonisolated static func sftpLogger() -> Logger {
@@ -3544,8 +3563,9 @@ private final class LiveSession: @unchecked Sendable {
     }
     // Actor-isolated to SFTPRemoteFileService; closing the SSH socket also closes these channels.
     var sftp: [SFTPChannelRole: SharedSFTPChannel] = [:]
-    /// A failed description can retire metadata while a peer still holds its channel.
-    weak var retiredForeground: SharedSFTPChannel?
+    /// Several failed descriptions can retire successive channels while peers still hold them.
+    var retiredForeground: [SharedSFTPChannel] = []
+    var metadataReplacements: PendingTransferChannel?
     var openingSFTP: [SFTPChannelRole: Task<SharedSFTPChannel, Error>] = [:]
     var walkUsesForeground = false
     var walkReclamation: Task<Void, Never>?
@@ -3609,7 +3629,7 @@ private final class SharedSFTPChannel: @unchecked Sendable {
     let closing = LockedFlag()
     var users = 0
     var retired = false
-    var replacements: PendingTransferChannel?
+    var holdsSlot: Bool { users > 0 && client.isActive && !closing.isSet }
     var idleWaiters: [CheckedContinuation<Void, Never>] = []
     private let closeLock = NSLock()
     private var closeTask: Task<Void, Never>?
