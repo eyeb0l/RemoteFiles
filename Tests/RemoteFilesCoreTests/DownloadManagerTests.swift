@@ -1555,36 +1555,49 @@ final class OverlappedDownloadTests: XCTestCase {
 
     func testBlockedRefillKeepsAHealthyWaveWhenPayloadCallbacksArriveOutOfOrder() async throws {
         for first in [33, 34] {
-            let selection = try await widenedSelection(initialCount: 64)
-            let manager = selection.manager
-            // Row 16 is late and cannot be used for widening. Keep its CLOSE
-            // pending while the next sixteen earn a new grant.
-            try await selection.advance(.start, 16..<17, at: 310_000)
-            try await selection.advance(.payload, 16..<17, at: 500_000)
-            try await selection.advance(.start, 17..<33, at: 1_000_000)
-            try await selection.stagger(.payload, 17..<33, from: 1_150_000)
-            try await selection.advance(.close, 17..<33, at: 1_200_000)
-            try await selection.advance(.start, 33..<64, at: 1_260_000)
-            try await selection.stagger(.payload, 35..<51, from: 1_411_500, spacing: 750)
-            func earlyPayload(_ row: Int) async throws {
-                try await selection.advance(.payload, row..<(row + 1), at: 1_410_000 + 750 * (row - 33))
-            }
-            try await earlyPayload(first)
-            // The same set of arrivals looks briefly slow in only one order.
-            // Neither order can refill until row 16 finishes.
-            selection.clock.withLock { $0 = selection.origin + .milliseconds(1_423) }
-            let entries = (64..<80).map { RemoteEntry(name: name($0), path: path($0), kind: .file, size: 8_192) }
-            let extra = try manager.enqueueSelection(profile: profile, entries: entries).map { try $0.get() }
-            let ids = selection.ids + extra
-            XCTAssertEqual(manager.activeIDs, Set(ids[33..<64]).union([ids[16]]))
-            try await earlyPayload(first == 33 ? 34 : 33)
-            try await selection.stagger(.payload, 51..<64, from: 1_423_500, spacing: 750)
-            try await selection.advance(.close, 16..<17, at: 1_450_000)
-            XCTAssertEqual(manager.activeIDs, Set(ids[33..<80]), "First callback from row \(first)")
-            await selection.service.releaseAll()
-            try await idle(manager)
-            try checkBytes(ids, manager, bytes: 8_192)
+            try await checkBlockedRefill(first: first, lateClose: false)
+            try await checkBlockedRefill(first: first, lateClose: true)
         }
+    }
+
+    func testBlockedRefillStillRejectsSlowDeliveryAfterTheLastClose() async throws {
+        try await checkBlockedRefill(first: 34, lateClose: true, slowTail: true)
+    }
+
+    private func checkBlockedRefill(first: Int, lateClose: Bool, slowTail: Bool = false) async throws {
+        let selection = try await widenedSelection(initialCount: 64)
+        let manager = selection.manager
+        // Row 16 is late and cannot be used for widening. Keep its CLOSE
+        // pending while the next sixteen earn a new grant.
+        try await selection.advance(.start, 16..<17, at: 310_000)
+        try await selection.advance(.payload, 16..<17, at: 500_000)
+        try await selection.advance(.start, 17..<33, at: 1_000_000)
+        try await selection.stagger(.payload, 17..<33, from: 1_150_000)
+        // Either the last CLOSE that earns the grant or a queue refill
+        // can run between two out-of-order progress callbacks.
+        try await selection.advance(.close, 17..<(lateClose ? 32 : 33), at: 1_200_000)
+        try await selection.advance(.start, 33..<64, at: 1_260_000)
+        try await selection.stagger(.payload, 35..<51, from: 1_411_500, spacing: 750)
+        func earlyPayload(_ row: Int) async throws {
+            try await selection.advance(.payload, row..<(row + 1), at: 1_410_000 + 750 * (row - 33))
+        }
+        try await earlyPayload(first)
+        if lateClose { try await selection.advance(.close, 32..<33, at: 1_422_900) }
+        // The same set of arrivals looks briefly slow in only one order.
+        // Neither order can refill until row 16 finishes.
+        selection.clock.withLock { $0 = selection.origin + .milliseconds(1_423) }
+        let entries = (64..<80).map { RemoteEntry(name: name($0), path: path($0), kind: .file, size: 8_192) }
+        let extra = try manager.enqueueSelection(profile: profile, entries: entries).map { try $0.get() }
+        let ids = selection.ids + extra
+        XCTAssertEqual(manager.activeIDs, Set(ids[33..<64]).union([ids[16]]))
+        try await earlyPayload(first == 33 ? 34 : 33)
+        try await selection.stagger(.payload, 51..<64, from: 1_423_500, spacing: slowTail ? 1_300 : 750)
+        try await selection.advance(.close, 16..<17, at: 1_450_000)
+        let expected = slowTail ? 33..<64 : 33..<80
+        XCTAssertEqual(manager.activeIDs, Set(ids[expected]), "First callback from row \(first), delayed CLOSE \(lateClose), slow tail \(slowTail)")
+        await selection.service.releaseAll()
+        try await idle(manager)
+        try checkBytes(ids, manager, bytes: 8_192)
     }
 
     func testEnqueueIntoAFullWindowCannotDiscardAHealthyWaveBetweenCallbacks() async throws {
