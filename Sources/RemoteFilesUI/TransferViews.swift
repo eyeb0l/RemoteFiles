@@ -30,7 +30,7 @@ struct TransfersView: View {
     var body: some View {
         List {
             if let queue = model.transfers {
-                let failed = queue.items.filter { $0.state == .failed && !$0.nameTaken && $0.id != queue.activeID }
+                let failed = queue.items.filter { $0.state == .failed && !$0.nameTaken && !queue.isActive($0.id) }
                 if failed.count > 1 {
                     Button("Retry Failed Transfers") { model.retryTransfers(failed) }.disabled(!model.canTransfer)
                 }
@@ -42,7 +42,7 @@ struct TransfersView: View {
                 }
                 Section {
                     ForEach(queue.items) { item in
-                        TransferRow(item: item, isActive: queue.activeID == item.id, canRetry: model.canTransfer,
+                        TransferRow(item: item, isActive: queue.isActive(item.id), canRetry: model.canTransfer,
                                     pause: { model.pauseTransfer(item.id) },
                                     cancel: { queue.cancel(item.id) },
                                     retry: { model.retryTransfer(item, conflict: $0) },
@@ -172,7 +172,7 @@ private struct TransferRow: View {
                     Button("Replace", systemImage: "arrow.triangle.2.circlepath", role: .destructive) { retry(.replace) }
                     Button("Keep Both", systemImage: "plus.square.on.square") { retry(.keepBoth) }
                 } label: { IconTarget(symbol: "questionmark.circle") }
-                    .accessibilityLabel("Name Taken: Replace or Keep Both").disabled(!canRetry)
+                    .accessibilityLabel("Name Taken: Replace or Keep Both").disabled(!canRetry || isActive)
             default:
                 Button { retry(nil) } label: { IconTarget(symbol: "arrow.clockwise") }.accessibilityLabel("Retry").disabled(!canRetry || isActive)
             }

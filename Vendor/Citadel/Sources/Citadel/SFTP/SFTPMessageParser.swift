@@ -304,14 +304,22 @@ struct SFTPMessageParser: ByteToMessageDecoder {
             }
             
             var components = [SFTPPathComponent]()
+            var hasInvalidFilename = false
             
             for _ in 0..<componentCount {
                 guard
-                    let filename = payload.readSSHString(),
+                    let bytes = payload.readSSHBuffer(),
                     let longname = payload.readSSHString(),
                     let attributes = payload.readSFTPFileAttributes()
                 else {
                     throw SFTPError.invalidPayload(type: type)
+                }
+                // Repairing malformed UTF-8 can turn two different names into one. Accept a literal
+                // U+FFFD (and either Unicode normalisation) only with the original bytes intact.
+                let filename = String(decoding: bytes.readableBytesView, as: UTF8.self)
+                guard filename.utf8.elementsEqual(bytes.readableBytesView) else {
+                    hasInvalidFilename = true
+                    continue
                 }
                 
                 components.append(
@@ -326,7 +334,8 @@ struct SFTPMessageParser: ByteToMessageDecoder {
             message = .name(
                 .init(
                     requestId: requestId,
-                    components: components
+                    components: hasInvalidFilename ? [] : components,
+                    hasInvalidFilename: hasInvalidFilename
                 )
             )
         case .fstat:

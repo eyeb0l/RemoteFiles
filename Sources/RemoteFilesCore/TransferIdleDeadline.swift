@@ -48,17 +48,29 @@ extension ManagedRemoteFileDownloading {
     }
 }
 
-/// Time a transfer spends queued for a channel it may not use yet, such as a folder save's file waiting while
-/// browsing has back the slot it lent, is not idle: the transport's own idle deadline starts once the wait is
-/// over. A caller timing the transfer itself, as `RemoteOriginalExporter` does, binds `observer` to leave the
-/// wait out too. The transport calls it with `true` as the wait begins and `false` as it ends.
+/// Time queued for a channel the file may not yet use is outside its idle budget.
+/// A caller with its own timer, such as a copy's writer or `RemoteOriginalExporter`,
+/// binds `observer` to exclude it too. Each local wait reports `true` on entry and
+/// `false` on exit, including cancellation.
 enum TransferQueueing {
     @TaskLocal static var observer: (@Sendable (_ waiting: Bool) -> Void)?
 }
 
 struct TransferActivity: Sendable {
     let receivedBytes: @Sendable (Int) -> Void
+    /// False if the interval had already elapsed on entry to the queue.
+    var setQueued: (@Sendable (_ waiting: Bool) -> Bool)? = nil
     static let ignored = TransferActivity(receivedBytes: { _ in })
+
+    /// A copy's writer may already have an open handle when its reader
+    /// queues. Report only this file's local waits to both deadlines.
+    var queueObserver: @Sendable (Bool) -> Void {
+        let enclosing = TransferQueueing.observer
+        return { waiting in
+            _ = setQueued?(waiting)
+            enclosing?(waiting)
+        }
+    }
 }
 
 enum TransferIdleDeadline {
@@ -71,7 +83,7 @@ enum TransferIdleDeadline {
         operation: @escaping @Sendable (TransferActivity) async throws -> T) async throws -> T where C.Duration == Duration {
         precondition(idle > .zero)
         let state = IdleState(clock: clock, interval: idle)
-        let activity = TransferActivity { state.received($0) }
+        let activity = TransferActivity(receivedBytes: { state.received($0) }, setQueued: { state.setQueued($0) })
         let closeAfterTimeout: @Sendable () -> Void = {
             guard state.claimExpirationClose() else { return }
             timeoutFailure?.set()
@@ -86,8 +98,13 @@ enum TransferIdleDeadline {
                         return try await operation(activity)
                     }
                     group.addTask {
-                        while let deadline = state.nextDeadline {
-                            try await clock.sleep(until: deadline, tolerance: nil)
+                        while let wait = state.nextWait {
+                            switch wait {
+                            case .deadline(let deadline):
+                                try await clock.sleep(until: deadline, tolerance: nil)
+                            case .queued(let turn):
+                                try await withCheckedThrowingContinuation { turn.install($0) }
+                            }
                             try Task.checkCancellation()
                             if state.expireIfIdle() {
                                 closeAfterTimeout()
@@ -119,6 +136,7 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
     private let clock: C
     private let interval: Duration
     private var deadline: C.Instant
+    private var queue: (turn: FirstOutcome<Void>, remaining: Duration)?
     private var finished = false
     private var expired = false
     private var expirationCloseClaimed = false
@@ -127,9 +145,35 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
         self.clock = clock; self.interval = interval
         deadline = clock.now.advanced(by: interval)
     }
-    var nextDeadline: C.Instant? {
+    enum Wait {
+        case deadline(C.Instant)
+        case queued(FirstOutcome<Void>)
+    }
+    var nextWait: Wait? {
         lock.lock(); defer { lock.unlock() }
-        return finished || expired ? nil : deadline
+        guard !finished, !expired else { return nil }
+        if let queue { return .queued(queue.turn) }
+        return .deadline(deadline)
+    }
+    /// Preserve the unused part of this file's interval. A queue can't revive
+    /// an expired file, and joining it repeatedly never earns idle credit.
+    func setQueued(_ waiting: Bool) -> Bool {
+        if waiting {
+            return lock.withLock {
+                let now = clock.now
+                guard !finished, !expired, queue == nil, now < deadline else { return false }
+                queue = (FirstOutcome<Void>(), now.duration(to: deadline))
+                return true
+            }
+        }
+        let turn = lock.withLock { () -> FirstOutcome<Void>? in
+            guard let queue else { return nil }
+            deadline = clock.now.advanced(by: queue.remaining)
+            self.queue = nil
+            return queue.turn
+        }
+        turn?.resolve(.success(()))
+        return true
     }
     var didExpire: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -141,12 +185,12 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
         let now = clock.now
         // A late packet cannot revive a channel whose idle budget already elapsed,
         // including when the timer task has not yet been scheduled.
-        guard !finished, !expired, now < deadline else { return }
+        guard !finished, !expired, queue == nil, now < deadline else { return }
         deadline = now.advanced(by: interval)
     }
     func expireIfIdle() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard !finished, !expired, clock.now >= deadline else { return false }
+        guard !finished, !expired, queue == nil, clock.now >= deadline else { return false }
         expired = true
         return true
     }

@@ -36,6 +36,9 @@ final class SFTPClientInboundHandler: ChannelInboundHandler {
                         self.logger.debug("SFTP error received: \(status)")
                         promise.fail(status)
                     }
+                } else if case .name(let name) = response, name.hasInvalidFilename {
+                    // Even after EOF this is a failed decode, never a surplus READDIR status.
+                    promise.fail(SFTPError.invalidPayload(type: .name))
                 } else {
                     promise.succeed(response)
                 }

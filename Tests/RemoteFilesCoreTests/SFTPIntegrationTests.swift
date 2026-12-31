@@ -468,6 +468,44 @@ final class SFTPIntegrationTests: XCTestCase {
     }
     #endif
 
+    func testCancellingOneTransferWalkLetsItsPeerFinishOnTheSharedChannel() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Concurrent transfer walks")
+        let (folder, files) = try smallFiles(820, size: 8, in: fixture)
+        let root = try await service.listDirectory(profile: profile, path: folder).path
+        let before = await service.metrics()
+        let gate = ListingGate(), pages = LockedList<[RemoteEntry]>()
+        // Both handles initially have eight READDIRs. The survivor must refill after cancellation,
+        // so replies that were already buffered are insufficient for this test to pass.
+        let survivor = Task {
+            try await service.enumerateForTransfer(profile: profile, path: root, canonicalRoot: root) { entries in
+                pages.add(entries)
+                await gate.wait()
+            }
+        }
+        addTeardownBlock { survivor.cancel(); await gate.open() }
+        try await waitUntil("the first directory page") { !pages.values.isEmpty }
+        let started = LockedTestFlag()
+        let cancelled = Task {
+            try await service.enumerateForTransfer(profile: profile, path: root, canonicalRoot: root) { _ in
+                _ = started.setOnce()
+                try await Task.sleep(for: .seconds(30))
+            }
+        }
+        addTeardownBlock { cancelled.cancel() }
+        try await waitUntil("two simultaneous walkers") { started.isSet }
+        cancelled.cancel()
+        do { try await cancelled.value; XCTFail("A cancelled walk must not succeed") } catch is CancellationError {}
+        await gate.open()
+        try await survivor.value
+        let entries = pages.values.flatMap { $0 }
+        XCTAssertEqual(entries.count, files.count)
+        XCTAssertEqual(Set(entries.map(\.name)), Set(files.indices.map { "\($0).bin" }))
+        let after = await service.metrics()
+        XCTAssertEqual(after.connections, before.connections)
+        XCTAssertEqual(after.sftpChannels, before.sftpChannels + 1)
+        XCTAssertEqual(after.directoryOperations, before.directoryOperations + 1)
+    }
+
     func testOfflineFolderSnapshotStaysConfinedAndReadableAfterDisconnect() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Offline folder")
         let tree = fixture.files + "/offline-tree-" + UUID().uuidString
@@ -1159,6 +1197,16 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(alias.path, parent.path, "Configured root symlinks are canonicalized before confinement")
     }
 
+    /// `count` files of `size` bytes in a folder of their own, each unlike the others.
+    private func smallFiles(_ count: Int, size: Int, in fixture: OpenSSHFixture) throws -> (root: String, files: [Data]) {
+        let root = URL(fileURLWithPath: fixture.files + "/side-by-side-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let files = (0..<count).map { file in Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8 &+ file &* 7) }) }
+        for (index, data) in files.enumerated() { try data.write(to: root.appendingPathComponent("\(index).bin")) }
+        return (root.path, files)
+    }
+
     #if os(macOS)
     @MainActor
     func testTwentyAdjacentManagedDownloadsShareOneConnectionAndCloseItWhenIdle() async throws {
@@ -1185,16 +1233,6 @@ final class SFTPIntegrationTests: XCTestCase {
         _ = try await service.listDirectory(profile: profile, path: tree)
         let later = await service.metrics()
         XCTAssertEqual(later.connections, 2, "A new request after the queue drains must start a fresh connection")
-    }
-
-    /// `count` files of `size` bytes in a folder of their own, each unlike the others.
-    private func smallFiles(_ count: Int, size: Int, in fixture: OpenSSHFixture) throws -> (root: String, files: [Data]) {
-        let root = URL(fileURLWithPath: fixture.files + "/side-by-side-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let files = (0..<count).map { file in Data((0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8 &+ file &* 7) }) }
-        for (index, data) in files.enumerated() { try data.write(to: root.appendingPathComponent("\(index).bin")) }
-        return (root.path, files)
     }
     @MainActor private func enqueue(_ files: [Data], in root: String, profile: ConnectionProfile, canonical: String? = nil, to manager: DownloadManager) throws -> [UUID] {
         try files.enumerated().map { index, data in
@@ -2989,7 +3027,7 @@ private actor StaggeredSearchListings: RemoteFileService {
 /// answering would, while the TCP connection itself stays open. `resumeReplies()` delivers the held
 /// bytes in order, as the same server answering again, and `dropConnections()` closes the relayed
 /// connections, as the server process ending would.
-private final class ReplyStallingProxy: @unchecked Sendable {
+final class ReplyStallingProxy: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: Channel?
     private var stalled = false, stallsAfterNext = false
@@ -3497,7 +3535,7 @@ final class SilentConnectionSFTPIntegrationTests: XCTestCase {
 
 /// Loopback relay for a network that changes under open connections. It can forget them, silently or by ending each
 /// when it is next used, while new ones work, and can slow or delay everything.
-private final class ChangingNetwork: @unchecked Sendable {
+final class ChangingNetwork: @unchecked Sendable {
     private enum Fate { case carried, lost, ended }
     private struct State {
         var listener: Channel?, connections: [Channel] = [], accepted = 0

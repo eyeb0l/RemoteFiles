@@ -530,6 +530,9 @@ public enum SFTPMessage: Sendable {
         public let requestId: UInt32
         public var count: UInt32 { UInt32(components.count) }
         public let components: [SFTPPathComponent]
+        // A well-framed NAME can contain a name the String API cannot represent. Keep its request
+        // ID so the client can fail just that request and drain the handle on the same channel.
+        var hasInvalidFilename = false
         
         var path: String {
             return components.map(\.filename).joined(separator: "/")
