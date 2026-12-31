@@ -157,11 +157,14 @@ final class FolderTransferWindowTests: XCTestCase {
 
     func testOnlyAFullWindowOfALargeFreshDownloadGrows() {
         let now = ContinuousClock.now
-        for direction in [FolderTransfer.Direction.download, .upload] {
-            for shape in [candidate(total: 511, direction: direction), candidate(restoring: true, direction: direction)] {
+        for (direction, grown) in [(FolderTransfer.Direction.download, 400), (.upload, 128)] {
+            for (shape, expected) in [(candidate(total: 511, direction: direction), 100),
+                                      (candidate(restoring: true, direction: direction), 100),
+                                      (candidate(total: 512, direction: direction), grown)] {
                 var window = shape
-                burst(&window, at: now)
-                XCTAssertEqual(window.files, 100)
+                // No upload widens in its first burst, before a file is published.
+                for i in 0..<2 { burst(&window, at: now + .seconds(i)) }
+                XCTAssertEqual(window.files, expected)
             }
         }
         var fixed = FolderFileWindow(fixed: (128, 1 << 20))
@@ -616,7 +619,8 @@ final class FolderTransferWindowTests: XCTestCase {
 
     func testUploadsNeverPassTheJournalsRecoveryLimit() {
         // The files in flight and those awaiting the next completion commit.
-        XCTAssertLessThanOrEqual(FolderFileWindow.maximum + 31, FolderSFTPService.maximumReviewMembers)
+        XCTAssertLessThanOrEqual(FolderFileWindow.maximum + FolderTransferWorker.completionBatch - 1,
+                                 FolderSFTPService.maximumReviewMembers)
         for trip in [20, 40, 100, 150, 300] {
             var window = candidate(direction: .upload, trip: trip)
             let run = RollingServer(upload: true, trip: { _ in Double(trip) / 1000 }).run(&window, files: 5000)
@@ -1272,23 +1276,49 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(manager.items.first?.completedFiles, 1)
     }
 
-    func testALargeUploadStopsAtTheJournalsRecoveryLimit() async throws {
-        let timeline = WindowTimeline(), count = 640
-        let server = WindowServer(count: count, bytes: 1024, timeline: timeline)
+    private func uploadSource(_ count: Int) throws -> URL {
         let source = try temporaryFolder()
         for index in 0..<count {
             try WindowServer.payload(index, count: 1024).write(to: source.appendingPathComponent("file-\(index)"))
         }
-        let (manager, _) = try start(server, direction: .upload, source: source)
+        return source
+    }
+
+    /// Publish a hundred files, then hold the first hundred that can widen the window.
+    private func readyToWiden(_ server: WindowServer, _ timeline: WindowTimeline) async throws {
         try await waitUntil("the starting width") { await server.held == 100 }
         await server.releaseHeld()
         try await waitUntil("the files after the first publications") { await server.held >= 100 }
         // Files opened within three round trips of a decision do not count.
         for _ in 0..<3 { timeline.advance() }
-        for width in [100, FolderFileWindow.maximum, FolderFileWindow.maximum] {
+        await server.releaseHeld()
+        try await waitUntil("a hundred uploads") { await server.held >= 100 }
+    }
+
+    func testALargeUploadStopsAtTheJournalsRecoveryLimit() async throws {
+        let timeline = WindowTimeline(), count = 640, directory = temporaryURL()
+        let server = WindowServer(count: count, bytes: 1024, timeline: timeline)
+        let (manager, job) = try start(server, direction: .upload, source: uploadSource(count), directory: directory)
+        try await readyToWiden(server, timeline)
+        for _ in 0..<2 {
             await server.releaseHeld()
-            try await waitUntil("\(width) uploads") { await server.held >= width }
+            try await waitUntil("the widest upload") { await server.held >= FolderFileWindow.maximum }
         }
+        // The first completion commits alone, so a multiple of the batch
+        // leaves one file fewer than a batch waiting for its commit.
+        let batch = FolderTransferWorker.completionBatch, before = await server.published.count
+        let extra = (batch - before % batch) % batch
+        await server.releaseHeld(extra)
+        try await waitUntil("the refill") {
+            let held = await server.held, published = await server.published.count
+            return held == FolderFileWindow.maximum && published == before + extra
+        }
+        // What a crash would leave now.
+        let snapshot = temporaryURL()
+        try FileManager.default.copyItem(at: FolderLocal(root: directory, job: job).ledger, to: snapshot)
+        let ledger = try FolderLedger(directory: snapshot, create: false)
+        XCTAssertEqual(try ledger.unresolvedPublications().count, FolderFileWindow.maximum + batch - 1)
+        try ledger.close()
         await server.releaseAll()
         try await waitUntil { manager.activeID == nil }
         let most = await server.mostHeld, attempts = await server.attempts
@@ -1787,19 +1817,24 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         XCTAssertFalse(resume)
         XCTAssertEqual(try Data(contentsOf: url), Self.payload(index, count: bytes))
         XCTAssertEqual(version.size, UInt64(bytes))
-        // The WRITE is held, or the OPEN of the file that is refused.
-        let refused = errors && index == 0
-        if !refused { await progress(.init(totalBytes: version.size)) }
-        try await hold()
-        if refused { throw RemoteUploadError.refused }
-        if errors && index == 1 {
-            await progress(.init(receivedBytes: version.size / 2, totalBytes: version.size))
+        if errors && index < 2 {
+            // Neither file sends an OPEN, so neither has an intent.
+            if index == 1 { await progress(.init(totalBytes: version.size)) }
+            try await hold()
+            if index == 1 { await progress(.init(receivedBytes: version.size / 2, totalBytes: version.size)) }
             throw RemoteUploadError.refused
         }
-        await progress(.init(receivedBytes: version.size, totalBytes: version.size))
         try await attempt.beforeCreation()
+        attempt.requestingCreation()
+        XCTAssertTrue(active.insert(index).inserted)
+        peak = max(peak, open)
+        defer { active.remove(index) }
+        await progress(.init(totalBytes: version.size))
+        // The WRITE is held.
+        try await hold()
+        await progress(.init(receivedBytes: version.size, totalBytes: version.size))
         try await attempt.beforePublication()
-        try Task.checkCancellation()
+        attempt.requestingPublication()
         XCTAssertNotNil(marker)
         XCTAssertTrue(published.insert(id).inserted)
         await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))

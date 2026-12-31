@@ -7,9 +7,9 @@ import os
 /// narrower once they queue. Restored jobs only ever narrow.
 struct FolderFileWindow {
     static let ordinary = 32
-    // At most 128 active publication intents and another 31 awaiting the next
-    // completion commit fit the journal's recovery limit of 160. No upload
-    // may be wider than this.
+    // At most 128 active publication intents and one file fewer than a
+    // completion batch fit the journal's recovery limit of 160. No upload may
+    // be wider than this.
     static let maximum = 128
     static let distantFiles = 100
     private static let capacitySteps = [192, 256, 384, 512]
@@ -404,6 +404,8 @@ extension FolderFileWindow {
 /// The database, not an in-memory queue, absorbs wide or fast listings.
 actor FolderTransferWorker {
     typealias Update = @Sendable (FolderTransfer, Bool) async throws -> Void
+    /// Finished files share a commit. Until then the journal still counts them as unresolved.
+    static let completionBatch = 32
     private var job: FolderTransfer
     private let locations: FolderLocal
     private let service: any FolderTransferService
@@ -1942,7 +1944,7 @@ extension FolderTransferWorker {
         do {
             let first = !began && member.state == .complete
             if first { began = true }
-            if first || dirty.count >= 32 || member.state == .failed {
+            if first || dirty.count >= Self.completionBatch || member.state == .failed {
                 try flush()
                 // Do not count a file again as in-flight after its commit.
                 inFlight -= active[id] ?? 0
