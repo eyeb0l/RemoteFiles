@@ -1828,25 +1828,38 @@ def queue_guest_environment(root, endpoint):
 
 
 def queue_screen_result(text, args):
-    """A passed XCTest without a matching measurement is not evidence for this arm."""
+    """Accept complete v2 samples only. V1 callback gaps had a polling-dependent tail."""
     lines = re.findall(r"^DEVICE_QUEUE_SCREEN (.*)$", text, re.M)
-    expected = {"direction": args.queue_screen, "transport": "sftp" if args.queue_guest else "component",
+    expected = {"measurementVersion": 2, "direction": args.queue_screen, "transport": "sftp" if args.queue_guest else "component",
                 "platform": "simulator" if args.simulator else "device", "verifiedFiles": 100, "bytesPerFile": 8192}
     try:
         result = json.loads(lines[0]) if len(lines) == 1 else None
     except ValueError:
         return None
-    if not isinstance(result, dict) or any(result.get(key) != value for key, value in expected.items()):
+    if not isinstance(result, dict) or any(type(result.get(k)) is not type(v) or result[k] != v for k, v in expected.items()):
         return None
-    for key in ("frames", "activeFrames", "visibleFrames", "scrollFrames"):
+    for key in ("frames", "activeFrames", "visibleFrames", "scrollFrames", "estimatedRefreshGaps"):
         if type(result.get(key)) is not int or result[key] <= 0:
             return None
-    for key in ("elapsedMS", "maxGapMS", "p95GapMS", "medianGapMS", "idleMedianMS", "enqueueMS"):
+    for key in ("gapsOverTwiceIdle", "estimatedMissedRefreshes", "excludedRefreshGaps"):
+        if type(result.get(key)) is not int or result[key] < 0:
+            return None
+    for key in ("elapsedMS", "maxGapMS", "p95GapMS", "medianGapMS", "idleMedianMS", "enqueueMS", "firstVisibleMS"):
         if type(result.get(key)) not in (int, float) or not 0 < result[key] < float("inf"):
             return None
-    if not (result["scrollFrames"] <= result["visibleFrames"] <= result["activeFrames"] <= result["frames"]
+    if (type(result.get("lowPower")) is not bool or not isinstance(result.get("systemVersion"), str)
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", result["systemVersion"])
+            or any(type(result.get(k)) is not int or result[k] not in range(4) for k in ("thermalStart", "thermalEnd"))):
+        return None
+    missed, eligible, share = result["estimatedMissedRefreshes"], result["estimatedRefreshGaps"], result.get("estimatedMissedRefreshShare")
+    if (type(share) not in (int, float) or not 0 <= share < 1 or abs(share - missed / (eligible + missed)) > 1e-12
+            or eligible + result["excludedRefreshGaps"] != result["frames"]):
+        return None
+    if not (result["scrollFrames"] <= result["visibleFrames"] <= result["activeFrames"] < result["frames"]
             and result["medianGapMS"] <= result["p95GapMS"] <= result["maxGapMS"]
-            and result["enqueueMS"] <= result["elapsedMS"]):
+            and max(result["enqueueMS"], result["firstVisibleMS"]) <= result["elapsedMS"]
+            and result["gapsOverTwiceIdle"] <= result["frames"]
+            and bool(result["gapsOverTwiceIdle"]) == (result["maxGapMS"] > 2 * result["idleMedianMS"] + 1)):
         return None
     return result
 

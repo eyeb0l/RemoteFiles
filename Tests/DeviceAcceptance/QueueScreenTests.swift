@@ -15,6 +15,31 @@ import XCTest
     func testDownloads() async throws { try await measure(upload: false) }
     func testUploads() async throws { try await measure(upload: true) }
 
+    func testRefreshEstimateSeparatesCallbackDelayAndStopsAtTheDrainBoundary() {
+        var timing = QueueTiming()
+        let slow = 1.0 / 60, fast = 1.0 / 120
+        func tick(_ time: Double, _ period: Double, delay: Double = 0) {
+            timing.record(callback: time + delay, timestamp: time, target: time + period)
+        }
+        tick(0, slow)
+        tick(slow, slow)
+        timing.begin()
+        tick(3 * slow, slow, delay: 0.01)
+        XCTAssertEqual(timing.missed, 1)
+        tick(9 * slow, slow)
+        XCTAssertEqual(timing.missed, 6)
+        tick(10 * slow, fast) // A change of cadence is ambiguous.
+        XCTAssertEqual(timing.excluded, 1)
+        timing.draining = true
+        tick(10 * slow + fast, fast)
+        XCTAssertTrue(timing.finished)
+        tick(11 * slow, fast) // A polling waiter can wake after another refresh.
+        XCTAssertEqual(timing.gaps.count, 4)
+        XCTAssertEqual(timing.missed, 6)
+        XCTAssertEqual(timing.eligible, 3)
+        XCTAssertEqual(timing.missedShare, 6.0 / 9.0, accuracy: 0.0001)
+    }
+
     private func measure(upload: Bool) async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let transport = environment["REMOTEFILES_QUEUE_SCREEN"] else { throw XCTSkip("Opt in with --queue-screen") }
@@ -82,10 +107,9 @@ import XCTest
             return upload ? transfers.activeID == nil && !transfers.items.contains(where: \.isPending)
                           : downloads.activeID == nil && !downloads.items.contains(where: \.isPending)
         }
-        let drained = CACurrentMediaTime()
-        // Include a gap spanning the final save, even if that save stalled the main run loop.
-        try await waitUntil("the first display callback after drain") { frames.last > drained }
-        frames.stop()
+        let drained = frames.markDrain()
+        // The callback stops the link itself, even if the waiter wakes several refreshes later.
+        try await waitUntil("the first display callback after drain") { frames.timing.finished }
         let thermalEnd = ProcessInfo.processInfo.thermalState.rawValue
         guard frames.foreground, let firstVisible = frames.firstVisible, frames.scrolled > 0 else { throw ScreenError.noVisibleWork }
         guard model.errorMessage == nil, downloads.persistenceError == nil, transfers.persistenceError == nil else {
@@ -107,17 +131,22 @@ import XCTest
             }
         }
 
-        let gaps = frames.gaps.sorted()
+        let timing = frames.timing
+        guard timing.eligible > 0 else { throw ScreenError.noCadence }
+        let gaps = timing.gaps.sorted()
         let maxGap = try XCTUnwrap(gaps.last)
         let sample: [String: Any] = [
+            "measurementVersion": 2,
             "direction": upload ? "upload" : "download", "platform": platform, "transport": transport,
             "verifiedFiles": queueBytes.count, "bytesPerFile": 8192, "systemVersion": UIDevice.current.systemVersion,
             "enqueueMS": (enqueued - start) * 1000, "elapsedMS": (drained - start) * 1000,
             "firstVisibleMS": (firstVisible - start) * 1000,
             "activeFrames": frames.active, "visibleFrames": frames.visible, "scrollFrames": frames.scrolled,
-            "idleMedianMS": frames.idleMedian, "frames": gaps.count, "medianGapMS": gaps[gaps.count / 2],
+            "idleMedianMS": timing.idleMedian, "frames": gaps.count, "medianGapMS": gaps[gaps.count / 2],
             "p95GapMS": gaps[(gaps.count * 95 - 1) / 100], "maxGapMS": maxGap,
-            "gapsOverTwiceIdle": gaps.filter { $0 > 2 * frames.idleMedian + 1 }.count,
+            "gapsOverTwiceIdle": gaps.filter { $0 > 2 * timing.idleMedian + 1 }.count,
+            "estimatedRefreshGaps": timing.eligible, "excludedRefreshGaps": timing.excluded,
+            "estimatedMissedRefreshes": timing.missed, "estimatedMissedRefreshShare": timing.missedShare,
             "thermalStart": thermalStart, "thermalEnd": thermalEnd, "lowPower": lowPower
         ]
         let json = try JSONSerialization.data(withJSONObject: sample, options: [.sortedKeys])
@@ -134,26 +163,59 @@ import XCTest
     }
 }
 
-private enum ScreenError: Error { case configuration, background, noVisibleWork, queue, contents }
+private enum ScreenError: Error { case configuration, background, noVisibleWork, noCadence, queue, contents }
 
 private let queueBytes = Dictionary(uniqueKeysWithValues: (0..<100).map {
     (String(format: "queue-%03d.bin", $0), Data(repeating: UInt8($0), count: 8192))
 })
 
-/// Measure callback intervals on the main run loop. Warm up with the empty queue and keep the
-/// last timestamp across synchronous admission so a freeze there is counted.
+/// Callback gaps use the main run loop clock, including its scheduling jitter. Separately
+/// estimate missed refresh opportunities from the display timeline. Neither measures pixels
+/// presented. Version 1 had no estimate and could include extra callbacks before its poll woke.
+private struct QueueTiming {
+    private var previous: (callback: Double, timestamp: Double, period: Double)?
+    private(set) var gaps: [Double] = []
+    private(set) var idleMedian = 0.0
+    private(set) var missed = 0, excluded = 0
+    private(set) var finished = false
+    var draining = false
+    var eligible: Int { gaps.count - excluded }
+    var missedShare: Double { Double(missed) / Double(eligible + missed) }
+
+    mutating func begin() {
+        idleMedian = gaps.sorted()[gaps.count / 2]
+        gaps.removeAll(keepingCapacity: true) // Keep the last tick across synchronous admission.
+    }
+
+    mutating func record(callback: Double, timestamp: Double, target: Double) {
+        guard !finished else { return }
+        let period = target - timestamp
+        defer { self.previous = (callback, timestamp, period) }
+        guard let previous else { return }
+        gaps.append((callback - previous.callback) * 1000)
+        guard idleMedian > 0 else { return }
+        finished = draining
+        // targetTimestamp - timestamp reflects the effective cadence, including a ProMotion
+        // downshift. Exclude transitions (>5% change) and unusable timestamp pairs.
+        guard period > 0, previous.period > 0,
+              abs(period - previous.period) <= 0.05 * min(period, previous.period),
+              let slots = Int(exactly: ((timestamp - previous.timestamp) / previous.period).rounded()),
+              slots > 0 else { excluded += 1; return }
+        missed += slots - 1
+    }
+}
+
 @MainActor private final class QueueFrames: NSObject {
     private let window: TestWindow
     private let running: () -> Bool
     private weak var list: UICollectionView?
     private var link: CADisplayLink?
-    private(set) var gaps: [Double] = []
-    private(set) var last: CFTimeInterval = 0, idleMedian = 0.0
+    private(set) var timing = QueueTiming()
     private(set) var active = 0, visible = 0, scrolled = 0
     private(set) var firstVisible: CFTimeInterval?
     private var lostFocus = false
     var foreground: Bool { !lostFocus && window.isKeyWindow && window.windowScene?.activationState == .foregroundActive }
-    var ready: Bool { foreground && list?.window === window && gaps.count >= 12 }
+    var ready: Bool { foreground && list?.window === window && timing.gaps.count >= 12 }
 
     init(window: TestWindow, running: @escaping () -> Bool) {
         self.window = window
@@ -164,9 +226,12 @@ private let queueBytes = Dictionary(uniqueKeysWithValues: (0..<100).map {
         self.link = link
     }
     func begin() -> CFTimeInterval {
-        idleMedian = gaps.sorted()[gaps.count / 2]
-        gaps.removeAll(keepingCapacity: true)
+        timing.begin()
         NotificationCenter.default.addObserver(self, selector: #selector(resigned(_:)), name: UIApplication.willResignActiveNotification, object: nil)
+        return CACurrentMediaTime()
+    }
+    func markDrain() -> CFTimeInterval {
+        timing.draining = true
         return CACurrentMediaTime()
     }
     func stop() {
@@ -177,10 +242,10 @@ private let queueBytes = Dictionary(uniqueKeysWithValues: (0..<100).map {
     @objc private func resigned(_ note: Notification) { lostFocus = true }
     @objc private func tick(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
-        if last > 0 { gaps.append((now - last) * 1000) }
-        last = now
+        timing.record(callback: now, timestamp: link.timestamp, target: link.targetTimestamp)
+        if timing.finished { stop(); return }
         if list?.window !== window { list = window.views(UICollectionView.self).first }
-        guard idleMedian > 0 else { return }
+        guard timing.idleMedian > 0 else { return }
         guard foreground else { lostFocus = true; return }
         guard running() else { return }
         active += 1

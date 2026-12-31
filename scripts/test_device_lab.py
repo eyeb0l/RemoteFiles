@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -754,9 +755,12 @@ class FixtureFileTests(unittest.TestCase):
 class QueueScreenTests(unittest.TestCase):
     """Only mock launchers and synthetic strings. No device, simulator, keys or network."""
     simulator = "11111111-2222-3333-4444-555555555555"
-    sample = {"direction": "download", "transport": "component", "platform": "simulator",
+    sample = {"measurementVersion": 2, "direction": "download", "transport": "component", "platform": "simulator",
               "verifiedFiles": 100, "bytesPerFile": 8192, "frames": 10, "activeFrames": 9, "visibleFrames": 8, "scrollFrames": 7,
-              "elapsedMS": 200, "enqueueMS": 25, "maxGapMS": 40.5, "p95GapMS": 20, "medianGapMS": 17, "idleMedianMS": 16.6}
+              "elapsedMS": 200, "enqueueMS": 25, "firstVisibleMS": 35, "maxGapMS": 40.5, "p95GapMS": 40.5,
+              "medianGapMS": 17, "idleMedianMS": 16.6, "gapsOverTwiceIdle": 1, "estimatedRefreshGaps": 9,
+              "excludedRefreshGaps": 1, "estimatedMissedRefreshes": 3, "estimatedMissedRefreshShare": 0.25,
+              "thermalStart": 0, "thermalEnd": 1, "lowPower": False, "systemVersion": "27.2"}
 
     def setUp(self):
         stack = contextlib.ExitStack()
@@ -951,13 +955,43 @@ class QueueScreenTests(unittest.TestCase):
         self.assertNotEqual(lab.main(args), 0)
         lab.stream.assert_not_called()
 
+    def test_callback_context_and_estimates_are_required_and_consistent(self):
+        def parsed(record):
+            args = SimpleNamespace(queue_screen="download", queue_guest=None, simulator=self.simulator)
+            return lab.queue_screen_result("DEVICE_QUEUE_SCREEN " + json.dumps(record), args)
+
+        self.assertEqual(parsed(self.sample), self.sample)
+        for key in self.sample:
+            record = self.sample.copy()
+            del record[key]
+            with self.subTest(missing=key):
+                self.assertIsNone(parsed(record))
+        for key, values in {
+            "measurementVersion": (1, 2.0), "verifiedFiles": (100.0,), "activeFrames": (10,),
+            "firstVisibleMS": (0, -1, 201, float("nan"), float("inf"), True),
+            "gapsOverTwiceIdle": (-1, 0, True, 1.5, 11), "lowPower": ("false", 0),
+            "thermalStart": (-1, 4, False), "thermalEnd": (1.0, "nominal"), "systemVersion": (None, " ", 27.2),
+            "estimatedRefreshGaps": (False, 0, 8, 10), "excludedRefreshGaps": (-1, True, 2),
+            "estimatedMissedRefreshes": (-1, 2, 3.0), "estimatedMissedRefreshShare": (0.3, 1, False, float("nan")),
+        }.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertIsNone(parsed({**self.sample, key: value}))
+        smooth = dict(self.sample, p95GapMS=25, maxGapMS=25, gapsOverTwiceIdle=0, estimatedMissedRefreshes=0,
+                      estimatedMissedRefreshShare=0, estimatedRefreshGaps=10, excludedRefreshGaps=0)
+        self.assertEqual(parsed(smooth), smooth)
+        # Several missed opportunities can occur in a single callback gap.
+        stall = dict(self.sample, estimatedMissedRefreshes=27, estimatedMissedRefreshShare=0.75)
+        self.assertEqual(parsed(stall), stall)
+
     def test_missing_duplicate_or_mislabelled_evidence_fails_even_when_xctest_passes(self):
         self.manifest()
         args = ["--simulator", self.simulator, "test", "--queue-screen", "download"]
         for record in (None, dict(self.sample, verifiedFiles=99), dict(self.sample, transport="sftp"),
                        dict(self.sample, visibleFrames=0), dict(self.sample, scrollFrames=0), dict(self.sample, frames=2),
                        dict(self.sample, maxGapMS=0), dict(self.sample, platform="device"), dict(self.sample, activeFrames=9.5),
-                       dict(self.sample, medianGapMS=21), dict(self.sample, enqueueMS=201),
+                       dict(self.sample, medianGapMS=45), dict(self.sample, enqueueMS=201), dict(self.sample, firstVisibleMS=201),
+                       dict(self.sample, measurementVersion=1), dict(self.sample, estimatedMissedRefreshShare=0),
                        "duplicate"):
             def run(command, log, *_, **kwargs):
                 line = "DEVICE_QUEUE_SCREEN " + json.dumps(self.sample if record == "duplicate" else record) + "\n"
