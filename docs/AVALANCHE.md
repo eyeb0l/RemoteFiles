@@ -63,6 +63,15 @@ Run the queue-only series with `REMOTEFILES_AVALANCHE_QUEUE=1 REMOTEFILES_BENCHM
 
 ## Leaderboard
 
+### What the 150 ms tests show
+
+- **100 × 8 KiB folder download** — [three Release runs each](benchmarks/avalanche/folder.csv) at `f7083a6c` took 2.525 s cold (2.510–2.529) and 1.493 s with a prepared private connection (1.468–1.517). With independent state and destination checks those medians were 2.556 and 1.521 s. The first completed file was reported at 2.290 and 1.261 s respectively. Only the preconnected experiment was under two seconds. The app cannot claim that time for the first folder a person selects while browsing. The separate connection isolates the browser from a stalled transfer and binds the job to its saved host keys.
+- **10,000 × 1 KiB folder download** — in the [fixed window sweep](benchmarks/avalanche/README.md#fixed-window-research), moving from 100 to 256 occupied file slots cut the median from 80.022 to 32.926 s. A 512-slot experiment reached 18.198 s. All 100,111 numbered requests remained. These are fixed-window stress tests on a Mac.
+- **10,000 × 1 KiB folder upload** — the [staged experiment](benchmarks/avalanche/staged-uploads.md) lost all three pairs, taking 387.21 s at the median against 195.78 s for the control. A late acknowledgement reduced the window for the rest of every staged run.
+- **1,000 × 1 KiB on the MacBook Air** — the [automatic download window](AVALANCHE_AIR_GET_GAP.md) never admitted more than 100 files in six 150 ms trials. It could not exercise the proposed 256-file renewal rule. The medians were 9.684 s and 9.673 s. Capacity checks prevented staged uploads in the [first upload pair](AVALANCHE_AIR_PUT_STAGES.md). Of [two more pairs](AVALANCHE_AIR_PUT_SUPPLEMENT.md) the staging experiment won once and lost once. Neither Air series reached 10,000 files.
+
+The latest folder upload tests include private creation, before-publication checkpoints, checked publication and cleanup. Older upload rows that predate this protocol remain labelled by revision. They are not interchangeable controls.
+
 ### Later controlled comparisons
 
 [Full leaderboard and samples](benchmarks/avalanche/README.md) · [Independent iPad simulator runs](AVALANCHE_AIR_QUEUE_324.md)
@@ -80,6 +89,9 @@ These are measurements of separate changes. Multiplying the factors would double
 | 5 · Folder journal locality | 50,000 × 1 KiB folder download, cold loopback | 37.382 → 32.123 s | 5.259 s | 1.16× | Two pairs, low timing confidence. Keep rebuild, low-space and interrupted-commit tests. |
 | 6 · Early folder channel | 100 × 8 KiB folder download, cold 150 ms, fixed 100 | 3.001 → 2.587 s | 0.415 s | 1.16× | Three pairs. Check recovery when the server permits only one channel. |
 | 7 · [Missing file sizes](AVALANCHE_AIR_LISTED_SIZES.md) | 1,000 × 1 KiB folder downloads, cold 150 ms, size withheld | 162.452 → 13.654 s | 148.798 s | 11.90× | Three pairs on M3 Air. Applies only to missing metadata. Peak outstanding requests rose from 300 to 390. |
+| Rejected · [Fewer directory reads](benchmarks/avalanche/README.md#fewer-directory-reads-in-offline-files) | 1,000 × 1 KiB tree, cold 0 ms, Offline Files | 1.277 → 1.363 s | −0.086 s | 0.94× | Three pairs. 762 fewer requests gave no wall-time gain. |
+| Rejected · [Staged uploads](benchmarks/avalanche/staged-uploads.md) | 1,000 × 1 KiB folder upload, cold 150 ms | 15.100 → 12.594 s | +2.505 s | 1.20× | Three pairs. Higher peak memory and more journal commits. |
+| Rejected · [Staged uploads](benchmarks/avalanche/staged-uploads.md) | 10,000 × 1 KiB folder upload, cold 150 ms | 195.784 → 387.213 s | -191.429 s | 0.51× | Three pairs. Both arms backed off. High timing variability. |
 | Research only · Fixed window | 10,000 × 1 KiB folder download, cold 150 ms, 100 → 512 | 80.022 → 18.198 s | 61.824 s | 4.40× | Three pairs. Requires real device and descriptor-limit evidence before adoption. Peak memory climbed from 20 to 38 MiB. |
 
 The missing-size row uses the difference and ratio of medians. The median of the paired savings was 148.873 s and the median paired speed-up was 11.91×. With ordinary OpenSSH listings the change saved only 0.040 s per pair at the median, and one of the three pairs was slower.
@@ -181,3 +193,11 @@ The [connection trace](PERFORMANCE.md#connection-setup) accounts for about seven
 For N equal files, R seconds RTT, C independent file slots occupied until close, d dependent turns, q requests per file and Q request slots, a useful ideal lower bound for this implementation after setup is the largest of `ceil(N/C) × d × R`, `N × q × R / Q`, bytes in each direction divided by its available rate, and unavoidable serial client or server work. Add mandatory setup and discovery on the critical path. This assumes no short reads, stalls or contention. Sum only steps known to be sequential. Different channel negotiation or separately bounded handle and close stages can change the bound.
 
 With 100 selected files at 150 ms and 16 slots, the round-based estimate is 6.30 s cold before scheduling and server costs. With 100 slots it is 1.80 s. A forced 100-file, 800 KiB experiment took 2.176–2.192 s, two verified runs. At 20 Mbit/s the payload alone for 100 × 8 KiB takes 328 ms. A 100-wide queue cannot be assumed safe on arbitrary servers. A directory adds its own open and READDIR stream. At 10,000 files, 64 slots and 150 ms, five turns per download already cost about 118 seconds in file-slot occupancy. This is a constraint of that algorithm and server, not a universal SFTP limit.
+
+### Floor for the checked folder path
+
+For the 100-file cold folder job, a first estimate is seven turns to open the SFTP service, at least two for root checks and the first directory page, then five dependent groups for the first complete download. At 150 ms this is approximately 2.10 s before local publication. The observed first completion was 2.29 s. The ceiling on stored payloads, availability of the file channel, directory batching, server scheduling and the final drain all matter. A warm test deliberately removes the connection work from the timed interval. Hiding it after the tap would not count as an improvement.
+
+Each 1 KiB checked folder download in the 10,000-file sweep used four REALPATHs, one OPEN, two handle checks, two READs (including EOF) and one CLOSE. Add one root REALPATH, OPENDIR, 108 READDIRs and one directory CLOSE. With five turns per file, holding slots through completion gives 75.0, 30.0 and 15.0 s of occupancy at 100, 256 and 512 slots respectively. The measured medians are 5.02, 2.93 and 3.20 s above those partial floors. Discovery overlaps file work, so adding its full time would count some of the same wait twice.
+
+The [later upload path](benchmarks/avalanche/staged-uploads.md) measured 190,007 requests for 10,000 files, including no-follow existence checks and acknowledged cleanup. Eight dependent turns at 100 slots cost about 120 s in file occupancy. The payload alone takes only 4.096 s at 20 Mbit/s. On that shaped connection the encrypted protocol traffic must also fit, with client and server directions considered separately. The latency estimate describes the tested implementation. A design that safely releases individual resources at different points can have a different bound.

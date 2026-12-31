@@ -160,6 +160,23 @@ For each trial the harness requested a cut after at least 5,000 of 10,000 files 
 
 The two strict controls deliberately lacked permission to reconcile uncertain uploads. Both exited unsuccessfully. Each reported exactly the unresolved cohort with an unchanged journal and output. Neither is a successful transfer sample. The two successful upload trials explicitly authorised verification of the displayed cohort. A matching final file can only be considered for a recorded publication intent. A private-write intent can only authorise checking the private file. SFTP v3 cannot prove which writer created an independently matching final file.
 
+## Fewer directory reads in Offline Files
+
+The 24 `traversal-v3-ab` rows in [experiments.csv](experiments.csv) compare `178ed101` with `93b9d206`. This **rejected experiment** used prior child-directory hints to reduce speculative READDIR calls. It measured the Offline Files walk, including discovery and hashing but excluding the library commit. It does not measure [#332](https://github.com/eyeb0l/RemoteFiles/pull/332), which provides checked, streaming directory pages for the new folder jobs. Three pairs per case, 1 KiB files.
+
+| Files and path | RTT ms | A wall s | B wall s | Saved s | Factor | READDIR per job | First s | CPU s | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 wide, cold | 0 | 0.237 (0.176–0.269) | 0.284 (0.238–0.310) | -0.047 | 0.83× | 8 → 8 | 0.081 → 0.099 | 0.304 → 0.322 | 9.28 → 9.23 |
+| 100 project, warm | 40 | 2.165 (2.157–2.201) | 2.169 (2.139–2.276) | -0.004 | 1.00× | 360 → 96 | 0.873 → 0.866 | 0.420 → 0.450 | 9.55 → 9.45 |
+| 1,000 tree, cold | 0 | 1.277 (1.277–1.479) | 1.363 (1.271–1.376) | -0.086 | 0.94× | 1,024 → 262 | 0.101 → 0.108 | 2.791 → 2.661 | 12.61 → 12.80 |
+| 100 deep, warm | 10 | 0.582 (0.571–0.586) | 0.577 (0.569–0.592) | +0.005 | 1.01× | 144 → 42 | 0.203 → 0.199 | 0.288 → 0.273 | 9.25 → 9.22 |
+
+All three wide-directory pairs were slower, even though they used identical request counts. Two of three 1,000-file tree pairs improved, but the medians worsened. The count reduction on branching trees removed mostly requests that already overlapped. The warmer project medians differ by less than 5 ms. Neither the extra hint plumbing nor a claim of faster enumeration is justified by these results. Reconsider only if a different server or topology shows an actual improvement on the critical path.
+
+## Upload admission and acknowledgement delays
+
+[Staged upload measurements](staged-uploads.md) include the Mac mini samples and separate MacBook Air controls. The original and experimental windows use the same journal, security checks and request sequence. A short trial on one machine overstated the gain. Do not select a default using only the 1,000-file rows.
+
 ## Interpreting the CSV files
 
 Each row identifies the series, acquisition order, repetition, label, workload, shaping and load. Revision, executable and expected-manifest identifiers are abbreviated. Fields ending in MS are milliseconds. Disk MB is decimal. Peak MiB is binary. CPU, energy and disk counts describe the client process, excluding the verifier. The relay counts encrypted TCP stream bytes during the interval. Requests include expected EOF and missing-name replies. Outstanding counts include other SFTP work captured in the same process. Browser samples are included only where requested. A blank field means that the metric was unavailable or inapplicable. A shutdown error occurs after the measured interval and is retained as a qualification even if verification succeeded.
