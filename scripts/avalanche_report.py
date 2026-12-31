@@ -73,6 +73,12 @@ def check_receipt(row, pins):
                 (build["binarySHA256"], row["runnerSHA256"], row["manifestSHA256"])), "invalid receipt digest")
     require(all(isinstance(v, str) and v for v in (build["swift"], row["campaign"], row["started"],
                 *(row["environment"][key] for key in ("machine", "os", "sshd", "xcode")))), "missing provenance")
+    # The public format describes the local stream relay. Guest frame loss
+    # and experimental scheduler switches need their own labelled reports.
+    require(set(link) == {"mbit", "jitterMS", "stallMS", "stallEveryBytes", "seed",
+                          "counters", "browse", "idleBrowser"}
+            and not any(key.startswith("guest") for key in row), "unsupported network profile")
+    require(not (set(row["settings"]) - {"width", "credit", "adaptive"}), "unlabelled experiment")
     numbers(link, "mbit jitterMS stallMS")
     numbers(link, "stallEveryBytes", counts=True)
     require(type(link["seed"]) is int and bool(link["stallMS"]) == bool(link["stallEveryBytes"])

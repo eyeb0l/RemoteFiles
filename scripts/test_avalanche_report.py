@@ -92,6 +92,18 @@ class ReportTests(unittest.TestCase):
         path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
         return path
 
+    def test_experimental_profiles_cannot_appear_as_ordinary_transfers(self):
+        for section, field in (("link", "lossPercent"), ("link", "transport"),
+                               ("settings", "labPutWindow"), ("settings", "labOmitListedSizes"),
+                               (None, "guestPackets")):
+            with self.subTest(field=field):
+                row = fixture()
+                (row[section] if section else row)[field] = 1
+                with self.assertRaises(report.Invalid):
+                    report.extract([self.write([row])], PINS)
+                with self.assertRaises(report.Invalid):
+                    report.summary(self.write([row]), PINS)
+
     def test_csv_contract_and_no_private_fields(self):
         row = fixture()
         row["network"]["teardownErrors"] = 2
