@@ -667,6 +667,33 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// Bytes just before a resume offset that must still match the server's copy.
     static let resumeOverlapBytes = 64 * 1024
 
+    /// A failed download still owns its slot and idle deadline until every request it sent has
+    /// settled. Drain later replies on failure without letting them replace the first error.
+    struct DownloadPathRequests: Sendable {
+        let root: EventLoopFuture<String>
+        let target: EventLoopFuture<String>
+
+        func resolved() async throws -> (String, String) {
+            let resolvedRoot: String
+            do { resolvedRoot = try await root.get() }
+            catch { _ = try? await target.get(); throw error }
+            return (resolvedRoot, try await target.get())
+        }
+
+        func checkedAttributes(_ attributes: EventLoopFuture<SFTPFileAttributes>, root: String,
+                               path: String) async throws -> SFTPFileAttributes {
+            do {
+                let (currentRoot, currentTarget) = try await resolved()
+                guard currentRoot.utf8.elementsEqual(root.utf8),
+                      currentTarget.utf8.elementsEqual(path.utf8) else { throw RemoteResourceError.outsideDocument }
+            } catch {
+                _ = try? await attributes.get()
+                throw error
+            }
+            return try await attributes.get()
+        }
+    }
+
     /// SFTP v3 has no distinct "out of handles" status. Preserve only a generic refusal of the
     /// read-only OPEN itself so the managed queue can back off after trying a wider window.
     /// Never infer this from the mapped message, which several quite different errors share.
@@ -704,10 +731,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (RemoteEntry, Int, WindowSample) = { sftp, activity in
             batch?.fileStarted()
             defer { batch?.fileEnded() }
-            let rootPath = sftp.sendRealPath(atPath: try Self.validated(allowedRoot))
-            let targetPath = sftp.sendRealPath(atPath: try Self.validated(path))
-            let root = try await rootPath.get()
-            let canonical = try await targetPath.get()
+            // Validate both arguments before either request can escape.
+            let rootPath = try Self.validated(allowedRoot), targetPath = try Self.validated(path)
+            let paths = DownloadPathRequests(root: sftp.sendRealPath(atPath: rootPath),
+                                             target: sftp.sendRealPath(atPath: targetPath))
+            let (root, canonical) = try await paths.resolved()
+            try Task.checkCancellation()
             if canonicalPaths {
                 guard root.utf8.elementsEqual(allowedRoot.utf8), canonical.utf8.elementsEqual(path.utf8) else {
                     throw RemoteDocumentLinkError.outsideConnection
@@ -724,16 +753,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             do {
                 // This post-OPEN stability check catches durable path replacement before
                 // publication. Atomic confinement still requires a server-side jail or helper.
-                let rootCheck = sftp.sendRealPath(atPath: root)
-                let targetCheck = sftp.sendRealPath(atPath: canonical)
-                let handleAttributes = file.sendReadAttributes()
-                let currentRoot = try await rootCheck.get()
-                let currentTarget = try await targetCheck.get()
-                guard currentRoot.utf8.elementsEqual(root.utf8),
-                      currentTarget.utf8.elementsEqual(canonical.utf8) else {
-                    throw RemoteResourceError.outsideDocument
-                }
-                let attributes = try await handleAttributes.get()
+                let checks = DownloadPathRequests(root: sftp.sendRealPath(atPath: root),
+                                                  target: sftp.sendRealPath(atPath: canonical))
+                let attributes = try await checks.checkedAttributes(file.sendReadAttributes(), root: root, path: canonical)
+                try Task.checkCancellation()
                 let entry = Self.entry(name: RemotePath.name(of: canonical), path: canonical, attributes: attributes)
                 guard entry.kind == .file else { throw RemoteFileError.unsupportedFile }
                 if let size = attributes.size, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
