@@ -786,16 +786,27 @@ class QueueScreenTests(unittest.TestCase):
         stack.enter_context(patch.object(lab, "tailnet_address", return_value="100.64.0.1"))
         stack.enter_context(patch.object(lab, "matching_profiles", return_value=[{}]))
 
-    def manifest(self, simulator=True, **changes):
-        folder = self.home / ("build-simulator" if simulator else "build")
-        folder.mkdir(exist_ok=True)
-        self.source = folder / "Lab.xctestrun"
-        self.plan = {"RemoteFilesTests": {"BlueprintName": "RemoteFilesTests",
-                                          "TestHostBundleIdentifier": lab.LAB_BUNDLE + "TestHost"}}
+    def write_plan(self, products, sdk, *, overrides=None, v2=False):
+        host = products / f"Release-{sdk}/RemoteFilesTestHost.app"
+        bundle = host / "PlugIns/RemoteFilesTests.xctest"
+        bundle.mkdir(parents=True, exist_ok=True)
+        (host / "RemoteFilesTestHost").touch()
+        (bundle / "RemoteFilesTests").touch()
+        self.source = products / f"RemoteFilesCoreCI_{sdk}27.3-arm64.xctestrun"
+        target = {"BlueprintName": "RemoteFilesTests", "TestHostBundleIdentifier": lab.LAB_BUNDLE + "TestHost",
+                  "TestHostPath": f"__TESTROOT__/Release-{sdk}/RemoteFilesTestHost.app",
+                  "TestBundlePath": "__TESTHOST__/PlugIns/RemoteFilesTests.xctest", **(overrides or {})}
+        self.plan = ({"__xctestrun_metadata__": {"FormatVersion": 2}, "TestConfigurations": [{"TestTargets": [target]}]}
+                     if v2 else {"RemoteFilesTests": target})
         self.source.write_bytes(plistlib.dumps(self.plan))
+
+    def manifest(self, simulator=True, *, overrides=None, v2=False, **changes):
+        folder = self.home / ("build-simulator" if simulator else "build")
+        sdk = "iphonesimulator" if simulator else "iphoneos"
+        self.write_plan(folder / "DerivedData/Build/Products", sdk, overrides=overrides, v2=v2)
         details = dict(inputs="same", scheme="RemoteFilesCoreCI", configuration="Release", bundle=lab.LAB_BUNDLE,
                        packages_sha256="a" * 64, package_resolved_sha256="b" * 64,
-                       sdk="iphonesimulator" if simulator else "iphoneos", xctestrun=str(self.source))
+                       sdk=sdk, xctestrun=str(self.source), xctestrun_sha256=lab.hashlib.sha256(self.source.read_bytes()).hexdigest())
         (folder / "manifest.json").write_text(json.dumps({**details, **changes}))
 
     def run_sample(self, command, log, timeout, on_line):
@@ -814,31 +825,48 @@ class QueueScreenTests(unittest.TestCase):
                        f"Test Case '-[RemoteFilesTests.QueueScreenTests {method}]' passed (0.3 seconds).\n")
         return 0, False
 
-    def test_build_keeps_device_products_separate_and_records_the_pins(self):
+    def mock_build(self, sim, existing_only=False, *, count=1, overrides=None):
         # Fake the copy and both launchers. Exercise the real workspace pin sync and manifest selection.
         repo = self.home / "repo"
         overlay = repo / "Tests/DeviceAcceptance/QueueScreenTests.swift"
-        overlay.parent.mkdir(parents=True)
+        overlay.parent.mkdir(parents=True, exist_ok=True)
         overlay.write_text("// mock")
         lab.source_identity.return_value.update(head="test-sha", branch="sample", dirty=False)
         lab.run.side_effect = None
+        sdk = "iphonesimulator" if sim else "iphoneos"
+        home = self.home / ("build-simulator" if sim else "build")
+        source = home / "source"
+        (source / "Tests/RemoteFilesCoreTests").mkdir(parents=True, exist_ok=True)
+        (source / "Package.resolved").write_text('{"pins":[]}')
+        products = home / "DerivedData/Build/Products"
+        debug = {"TestHostPath": f"__TESTROOT__/Debug-{sdk}/RemoteFilesTestHost.app"}
+        self.write_plan(products, sdk, overrides=debug)
+        stale = self.source.rename(products / f"RemoteFilesCoreCI_{sdk}27.2-arm64.xctestrun")
+        os.utime(stale, (time.time() + 3600,) * 2)
+        unrelated = products / f"RemoteFiles_{sdk}27.3-arm64.xctestrun"
+        unrelated.touch()
+
+        def produce(*args, **kwargs):
+            self.assertTrue(lab.lock_holders("build"))
+            self.assertFalse(stale.exists())
+            self.assertTrue(unrelated.exists())
+            if count:
+                self.write_plan(products, sdk, overrides=overrides, v2=sim)
+            if count > 1:
+                stale.write_bytes(self.source.read_bytes())
+            return 0, False
+
+        lab.stream.side_effect = produce
+        destination = ["--simulator", self.simulator] if sim else ["--device", "iPad"]
+        with patch.object(lab, "ROOT", repo), patch.object(lab, "modern_python", return_value="python3"), \
+                patch.object(lab, "lab_rewrites", return_value=[]), patch.object(lab, "add_lab_idle_timer", return_value=[]):
+            args = destination + ["build", "--scheme", "RemoteFilesCoreCI", "--configuration", "Release", "--jobs", "1"]
+            return lab.main(args + (["--no-provisioning-updates"] if existing_only else []))
+
+    def test_build_keeps_device_products_separate_and_records_the_pins(self):
         for sim, existing_only in ((True, False), (False, True), (False, False)):
             sdk = "iphonesimulator" if sim else "iphoneos"
-            home = self.home / ("build-simulator" if sim else "build")
-            source = home / "source"
-            (source / "Tests/RemoteFilesCoreTests").mkdir(parents=True, exist_ok=True)
-            (source / "Package.resolved").write_text('{"pins":[]}')
-            products = home / "DerivedData/Build/Products"
-            products.mkdir(parents=True, exist_ok=True)
-            plan = products / f"RemoteFilesCoreCI_{sdk}.xctestrun"
-            plan.touch()
-            lab.stream.side_effect = None
-            lab.stream.return_value = (0, False)
-            destination = ["--simulator", self.simulator] if sim else ["--device", "iPad"]
-            with patch.object(lab, "ROOT", repo), patch.object(lab, "modern_python", return_value="python3"), \
-                    patch.object(lab, "lab_rewrites", return_value=[]), patch.object(lab, "add_lab_idle_timer", return_value=[]):
-                args = destination + ["build", "--scheme", "RemoteFilesCoreCI", "--configuration", "Release", "--jobs", "1"]
-                self.assertEqual(lab.main(args + (["--no-provisioning-updates"] if existing_only else [])), 0)
+            self.assertEqual(self.mock_build(sim, existing_only), 0)
             command = lab.stream.call_args[0][0]
             self.assertEqual(command[command.index("-jobs") + 1], "1")
             self.assertIn("-onlyUsePackageVersionsFromResolvedFile", command)
@@ -847,11 +875,18 @@ class QueueScreenTests(unittest.TestCase):
             self.assertEqual("CODE_SIGN_IDENTITY=-" in command, sim)
             manifest, fresh = lab.lab_manifest(False, simulator=sim)
             self.assertTrue(fresh)
-            self.assertEqual((manifest["sdk"], manifest["xctestrun"]), (sdk, str(plan)))
+            self.assertEqual((manifest["sdk"], manifest["xctestrun"]), (sdk, str(self.source)))
+            self.assertEqual(manifest["xctestrun_sha256"], lab.hashlib.sha256(self.source.read_bytes()).hexdigest())
             self.assertEqual(manifest["packages_sha256"], lab.hashlib.sha256(b"[]").hexdigest())
             self.assertEqual(manifest["package_resolved_sha256"], lab.hashlib.sha256(b'{"pins":[]}').hexdigest())
-            self.assertEqual(manifest["suites"], [overlay.name])
+            self.assertEqual(manifest["suites"], ["QueueScreenTests.swift"])
         self.assertEqual([call.args for call in lab.resolve_device.call_args_list], [("iPad",), ("iPad",)])
+
+    def test_build_refuses_missing_ambiguous_and_debug_plans(self):
+        for options in ({"count": 0}, {"count": 2}, {"overrides": {"TestHostPath": "__TESTROOT__/Debug-iphonesimulator/RemoteFilesTestHost.app"}}):
+            with self.subTest(options=options):
+                self.assertNotEqual(self.mock_build(True, **options), 0)
+                self.assertFalse((self.home / "build-simulator/manifest.json").exists())
 
     def test_simulator_uses_its_own_snapshot_and_never_calls_physical_tools(self):
         self.manifest()
@@ -1010,14 +1045,57 @@ class QueueScreenTests(unittest.TestCase):
     def test_debug_wrong_platform_and_wrong_host_never_launch(self):
         args = ["--simulator", self.simulator, "test", "--queue-screen", "download"]
         for invalid in ({"configuration": "Debug"}, {"sdk": "iphoneos"}, {"scheme": "RemoteFiles"},
-                        {"packages_sha256": None}, {"packages_sha256": "stale"}, {"package_resolved_sha256": None}):
+                        {"packages_sha256": None}, {"packages_sha256": "stale"}, {"package_resolved_sha256": None},
+                        {"xctestrun_sha256": None}):
             self.manifest(**invalid)
             self.assertNotEqual(lab.main(args), 0)
-        self.manifest()
-        self.plan["RemoteFilesTests"]["TestHostBundleIdentifier"] = lab.PRODUCTION_BUNDLE
-        self.source.write_bytes(plistlib.dumps(self.plan))
-        self.assertNotEqual(lab.main(args), 0)
+        for overrides in ({"TestHostBundleIdentifier": lab.PRODUCTION_BUNDLE},
+                          {"TestHostPath": "__TESTROOT__/Debug-iphonesimulator/RemoteFilesTestHost.app"},
+                          {"TestHostPath": "__TESTROOT__/Release-iphoneos/RemoteFilesTestHost.app"},
+                          {"TestBundlePath": "__TESTROOT__/Debug-iphonesimulator/RemoteFilesTestHost.app/PlugIns/RemoteFilesTests.xctest"},
+                          {"TestBundlePath": "__TESTHOST__/PlugIns/Different.xctest"}, {"IsUITestBundle": True},
+                          {"UseDestinationArtifacts": True}):
+            for v2 in (False, True):
+                with self.subTest(overrides=overrides, v2=v2):
+                    self.manifest(overrides=overrides, v2=v2)
+                    self.assertNotEqual(lab.main(args), 0)
         lab.stream.assert_not_called()
+
+    def test_queue_revalidates_the_plan_receipt_location_and_products_at_launch(self):
+        args = ["--simulator", self.simulator, "test", "--queue-screen", "download"]
+        self.manifest()
+        self.source.write_bytes(plistlib.dumps(self.plan, fmt=plistlib.FMT_BINARY))
+        self.assertNotEqual(lab.main(args), 0, "different plan bytes after the build")
+        self.manifest()
+        elsewhere = self.home / self.source.name
+        elsewhere.write_bytes(self.source.read_bytes())
+        self.manifest(xctestrun=str(elsewhere))
+        self.assertNotEqual(lab.main(args), 0, "matching plan outside this build")
+        self.manifest()
+        extra = self.source.with_name("RemoteFilesCoreCI_iphonesimulator27.2-arm64.xctestrun")
+        extra.write_bytes(self.source.read_bytes())
+        self.assertNotEqual(lab.main(args), 0, "ambiguous plans")
+        extra.unlink()
+        binary = self.source.parent / "Release-iphonesimulator/RemoteFilesTestHost.app/PlugIns/RemoteFilesTests.xctest/RemoteFilesTests"
+        binary.unlink()
+        self.assertNotEqual(lab.main(args), 0, "missing test bundle executable")
+        debug = self.home / "Debug"
+        debug.touch()
+        binary.symlink_to(debug)
+        self.assertNotEqual(lab.main(args), 0, "redirected test bundle executable")
+        lab.stream.assert_not_called()
+        self.assertFalse(list(self.source.parent.glob(".lab-*")))
+
+    def test_v2_plan_is_configured_only_for_the_receipted_target(self):
+        self.manifest(v2=True)
+        manifest, _ = lab.lab_manifest(False, simulator=True)
+        with lab.configured_xctestrun(self.source, {lab.QUEUE_SCREEN: "component"}, "sample", queue_manifest=manifest) as plan:
+            target = plistlib.loads(plan.read_bytes())["TestConfigurations"][0]["TestTargets"][0]
+            self.assertEqual(target["EnvironmentVariables"], {lab.QUEUE_SCREEN: "component"})
+        self.assertFalse(plan.exists())
+        self.manifest()
+        with self.assertRaises(lab.LabError), lab.configured_xctestrun(self.source, {lab.QUEUE_SCREEN: "component"}, "sample"):
+            self.fail("unreceipted plan")
 
     def test_callback_context_and_estimates_are_required_and_consistent(self):
         def parsed(record):

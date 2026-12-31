@@ -1351,6 +1351,13 @@ def add_lab_idle_timer(source):
     return entries
 
 
+def unique_test_plan(products, scheme, sdk):
+    plans = list(products.glob(f"{scheme}_*{sdk}*.xctestrun"))
+    if len(plans) != 1 or plans[0].is_symlink() or not plans[0].is_file():
+        raise LabError(f"Expected one regular {scheme} {sdk} test plan, found {len(plans)}. Rebuild the lab.")
+    return plans[0]
+
+
 def build(args):
     from local_build import sync_resolved_pins
 
@@ -1359,6 +1366,8 @@ def build(args):
     bundle = LAB_BUNDLE  # never the owner's: a lab build installs beside RemoteFiles, not over it
     build_home = HOME / ("build-simulator" if args.simulator else "build")
     source, derived = build_home / "source", build_home / "DerivedData"
+    products = derived / "Build/Products"
+    sdk = "iphonesimulator" if args.simulator else "iphoneos"
     out = evidence_dir("build")
     with exclusive("build", wait=args.wait_lock):
         # The products are about to change: no install or test may use the old manifest's paths from here on.
@@ -1400,18 +1409,26 @@ def build(args):
             command.append("ENABLE_TESTABILITY=YES")
         print(f"Building {identity['branch']} @ {identity['head'][:9]}{' + uncommitted changes' if identity['dirty'] else ''} "
               f"as {bundle} ({args.configuration}); log: {out / 'build.log'}", flush=True)
+        # Plan names omit the configuration. Retire only this scheme/platform under the build
+        # lock so that even a later-dated Debug plan from another SDK cannot win selection.
+        for old in products.glob(f"{args.scheme}_*{sdk}*.xctestrun"):
+            if old.is_symlink() or not old.is_file():
+                raise LabError("Unexpected non-file in the lab's test plans.")
+            old.unlink()
         started = time.monotonic()
         code, timed_out = stream(command, out / "build.log", args.timeout_minutes * 60, cwd=source)
         if code or timed_out:
             errors = [line for line in (out / "build.log").read_text(errors="replace").splitlines() if " error: " in line or "error:" in line[:8]]
             raise LabError(("build timed out" if timed_out else f"build failed (exit {code})") + "\n" + "\n".join(errors[:15]) +
                            f"\nFull log: {out / 'build.log'}")
-        products = derived / "Build/Products"
-        sdk = "iphonesimulator" if args.simulator else "iphoneos"
-        xctestruns = sorted(glob.glob(str(products / f"{args.scheme}_*{sdk}*.xctestrun")), key=os.path.getmtime)
+        source_plan = unique_test_plan(products, args.scheme, sdk)
+        payload = source_plan.read_bytes()
+        if args.scheme == "RemoteFilesCoreCI" and args.configuration == "Release":
+            read_test_plan(payload, products, queue_sdk=sdk)
         apps = [p for p in glob.glob(str(products / f"{args.configuration}-{sdk}/*.app")) if not p.endswith("-Runner.app")]
         manifest = {"stamp": stamp, "bundle": bundle, "scheme": args.scheme, "configuration": args.configuration, **identity,
-                    "suites": [Path(s).name for s in suites], "rewritten": changed, "xctestrun": xctestruns[-1] if xctestruns else None,
+                    "suites": [Path(s).name for s in suites], "rewritten": changed, "xctestrun": str(source_plan),
+                    "xctestrun_sha256": hashlib.sha256(payload).hexdigest(),
                     "apps": apps, "sdk": sdk, "packages_sha256": pins, "package_resolved_sha256": resolved,
                     "built": datetime.datetime.now().isoformat(timespec="seconds"),
                     "seconds": round(time.monotonic() - started), "log": str(out / "build.log")}
@@ -1887,25 +1904,56 @@ def queue_screen_result(text, args):
     return result
 
 
-@contextlib.contextmanager
-def configured_xctestrun(xctestrun, environment, label):
-    """A copy of the xctestrun with the run's settings in every target's environment. Xcode 27.2 no longer hands
-    TEST_RUNNER_ variables to tests run from an xctestrun, so they go into the file. The copy sits beside the original,
-    because its paths are relative to __TESTROOT__. It can hold fixture keys, so only this user can read it, and it is
-    removed however the run ends."""
-    source = Path(xctestrun)
-    with open(source, "rb") as handle:
-        plan = plistlib.load(handle)
+def read_test_plan(payload, products, *, queue_sdk=None):
+    try:
+        plan = plistlib.loads(payload)
+    except plistlib.InvalidFileException as error:
+        raise LabError("Invalid lab test plan. Rebuild the lab.") from error
     targets = []
     if plan.get("__xctestrun_metadata__", {}).get("FormatVersion", 1) >= 2:
         for configuration in plan.get("TestConfigurations", []):
             targets += configuration.get("TestTargets", [])
     else:
         targets = [value for key, value in plan.items() if not key.startswith("__") and isinstance(value, dict)]
-    if QUEUE_SCREEN in environment:
-        if (len(targets) != 1 or targets[0].get("BlueprintName") != "RemoteFilesTests" or targets[0].get("IsUITestBundle")
+    if queue_sdk:
+        if (len(targets) != 1 or targets[0].get("BlueprintName") != "RemoteFilesTests"
+                or targets[0].get("IsUITestBundle") or targets[0].get("UseDestinationArtifacts")
                 or targets[0].get("TestHostBundleIdentifier") != LAB_BUNDLE + "TestHost"):
             raise LabError("Queue measurements require the separate lab test host alone.")
+        target = targets[0]
+        host_path = f"Release-{queue_sdk}/RemoteFilesTestHost.app"
+        bundle_path = "PlugIns/RemoteFilesTests.xctest"
+        host = products / host_path
+        bundle = host / bundle_path
+        if (target.get("TestHostPath") not in (f"__TESTROOT__/{host_path}", str(host))
+                or target.get("TestBundlePath") not in (f"__TESTHOST__/{bundle_path}",
+                                                       f"__TESTROOT__/{host_path}/{bundle_path}", str(bundle))):
+            raise LabError("Queue measurements require the Release host and test bundle for this platform.")
+        for binary in (host / "RemoteFilesTestHost", bundle / "RemoteFilesTests"):
+            if not binary.is_file() or binary.resolve() != products.resolve() / binary.relative_to(products):
+                raise LabError("The queue's Release executables are missing or redirected. Rebuild the lab.")
+    return plan, targets
+
+
+@contextlib.contextmanager
+def configured_xctestrun(xctestrun, environment, label, *, queue_manifest=None):
+    """A copy of the xctestrun with the run's settings in every target's environment. Xcode 27.2 no longer hands
+    TEST_RUNNER_ variables to tests run from an xctestrun, so they go into the file. The copy sits beside the original,
+    because its paths are relative to __TESTROOT__. It can hold fixture keys, so only this user can read it, and it is
+    removed however the run ends."""
+    source = Path(xctestrun)
+    sdk = None
+    if QUEUE_SCREEN in environment:
+        if not queue_manifest:
+            raise LabError("Queue measurements need a fresh Release receipt.")
+        sdk = queue_manifest["sdk"]
+        products = HOME / ("build-simulator" if sdk == "iphonesimulator" else "build") / "DerivedData/Build/Products"
+        if source != unique_test_plan(products, "RemoteFilesCoreCI", sdk):
+            raise LabError("The queue test plan is outside this build's products.")
+    payload = source.read_bytes()
+    if sdk and hashlib.sha256(payload).hexdigest() != queue_manifest.get("xctestrun_sha256"):
+        raise LabError("The queue test plan does not match its build receipt. Rebuild the lab.")
+    plan, targets = read_test_plan(payload, source.parent, queue_sdk=sdk)
     # The UI runner is not the foreground app. Never forward fixture keys or arbitrary --env values.
     idle_settings = {key: environment[key] for key in IDLE_TIMER_KEYS if key in environment}
     for target in targets:
@@ -2064,7 +2112,7 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                 environment.update(transfer_fixture(state, device, evidence))
                 print("Shaping: " + proxy(f"{transfer_port} shape 0ms 0ms 0% {TRANSFER_RATE}"), flush=True)
             result_bundle = evidence / f"{label}.xcresult"
-            with configured_xctestrun(xctestrun, environment, label) as plan:
+            with configured_xctestrun(xctestrun, environment, label, queue_manifest=manifest if args.queue_screen else None) as plan:
                 destination = ("platform=iOS Simulator," if args.simulator else "") + f"id={device['udid']}"
                 command = ["xcodebuild", "test-without-building", "-xctestrun", str(plan), "-destination", destination,
                            "-resultBundlePath", str(result_bundle), "-parallel-testing-enabled", "NO",
