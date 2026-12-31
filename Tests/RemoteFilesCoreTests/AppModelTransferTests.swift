@@ -166,7 +166,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
     private let first = ConnectionProfile(name: "Web", host: "web.invalid", username: "deploy", identityID: UUID(), startingDirectory: "/srv")
     private let second = ConnectionProfile(name: "Backup", host: "backup.invalid", username: "deploy", identityID: UUID(), startingDirectory: "/data")
 
-    private func makeModel(_ service: HostService, directory: URL? = nil) async throws -> AppModel {
+    private func makeModel(_ service: any RemoteFileService, directory: URL? = nil) async throws -> AppModel {
         let directory = directory ?? temporaryURL()
         let model = try AppModel(directory: directory, fileService: service)
         await model.load()
@@ -605,6 +605,45 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertEqual(beside.folderChangeCount(first.id, path: "/srv"), 1)
         XCTAssertEqual(beside.folderChangeCount(first.id, path: "/data"), 0)
         XCTAssertEqual(beside.folderChangeCount(second.id, path: "/srv"), 0)
+    }
+
+    func testOutOfOrderUploadNoticesEndAtIdleEvenWhenTheLastRowPausesOrFails() async throws {
+        for fail in [false, true] {
+            let directory = temporaryURL()
+            let service = OverlappingUploadFixture(failures: fail ? ["a.txt": RemoteFileError.timedOut] : [:])
+            let window = try await makeModel(service, directory: directory)
+            let beside = try await makeModel(service, directory: directory)
+            let queue = try XCTUnwrap(window.transfers)
+            XCTAssertTrue(queue === beside.transfers)
+            func label(_ model: AppModel) -> String {
+                TransferStatusButton.label(pending: queue.items.filter(\.isPending), problems: model.unseenTransferProblems,
+                                           finished: model.transferNotice)
+            }
+            await window.enqueueUploads([try file("a.txt"), try file("b.txt")], to: first, directory: "/srv")
+            await beside.enqueueUploads([try file("other.txt")], to: first, directory: "/srv")
+            try await waitUntil { await service.waiting.count == 3 }
+            let ids = queue.items.map(\.id)
+            await service.release(Array(ids.dropFirst()))
+            try await waitUntil { queue.items.map(\.state) == [.transferring, .completed, .completed] }
+            XCTAssertNil(window.transferNotice)
+            XCTAssertNil(beside.transferNotice)
+            if fail { await service.release([ids[0]]) } else { window.pauseTransfer(ids[0]) }
+            try await waitUntil { queue.activeID == nil }
+            XCTAssertEqual(queue.items[0].state, fail ? .failed : .paused)
+            if fail {
+                XCTAssertEqual(label(window), "Transfers, one needs attention")
+                window.transferProblemsSeen()
+                beside.transferProblemsSeen()
+            }
+            XCTAssertEqual(label(window), "Transfers, Uploaded b.txt to srv")
+            XCTAssertEqual(label(beside), "Transfers, Uploaded other.txt to srv")
+            queue.removeAll(service: service)
+            await window.enqueueUploads([try file("c.txt")], to: first, directory: "/srv")
+            await service.releaseAll()
+            try await waitUntil { queue.activeID == nil && queue.items.map(\.state) == [.completed] }
+            XCTAssertEqual(window.transferNotice, "Uploaded c.txt to srv")
+            XCTAssertEqual(label(window), "Transfers, Uploaded c.txt to srv")
+        }
     }
 
     func testBatchCopyConflictsApplyOnlyToTheReviewedByteName() async throws {

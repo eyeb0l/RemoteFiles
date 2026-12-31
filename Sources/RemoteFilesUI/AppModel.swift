@@ -470,11 +470,23 @@ final class AppModel {
             loaded.hasForegroundWindow = foreground
             backgroundTransfers = coordinator
             loaded.didChange = { [weak coordinator, weak loaded] in
-                guard let coordinator, let loaded else { return }
-                coordinator.update(loaded)
+                guard let loaded else { return }
+                coordinator?.update(loaded)
+                // The last member to stop need not be the one that succeeded.
+                // Each window reports only its own completions for this queue.
+                if !loaded.hasPendingTransfers {
+                    for window in Self.windows.allObjects where window.transfers === loaded {
+                        window.reportFinishedTransfers()
+                    }
+                }
             }
             queue = loaded; transferError = nil
         } catch { queue = nil; transferError = error.localizedDescription }
+        if transfers !== queue {
+            finishedSinceIdle.removeAll()
+            transferNoticeTask?.cancel()
+            transferNotice = nil
+        }
         do {
             let manager = try DownloadManager.shared(directory: demo ? downloadDirectory.appendingPathComponent("Demo", isDirectory: true) : downloadDirectory)
             manager.protectedDataAvailable = { UIApplication.shared.isProtectedDataAvailable }
@@ -655,7 +667,7 @@ final class AppModel {
         return { [weak self] item in
             guard let self, self.demo == queuedInDemo else { return }
             self.folderChanged(item.destination.id, path: item.directory)
-            self.noteFinished(item)
+            self.finishedSinceIdle.append(item)
         }
     }
     /// What the toolbar button says for a few seconds once the queue has nothing left: a transfer into a folder
@@ -663,9 +675,8 @@ final class AppModel {
     private(set) var transferNotice: String?
     @ObservationIgnored private var transferNoticeTask: Task<Void, Never>?
     @ObservationIgnored private var finishedSinceIdle: [ManagedTransfer] = []
-    private func noteFinished(_ item: ManagedTransfer) {
-        finishedSinceIdle.append(item)
-        guard transfers?.items.contains(where: { $0.isPending && $0.id != item.id }) != true else { return }
+    private func reportFinishedTransfers() {
+        guard let item = finishedSinceIdle.last else { return }
         let finished = finishedSinceIdle
         finishedSinceIdle = []
         let folder = RemotePath.displayName(RemotePath.name(of: item.directory))
