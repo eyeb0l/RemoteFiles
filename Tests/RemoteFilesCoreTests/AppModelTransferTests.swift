@@ -690,9 +690,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
 
     /// Files copied together are saved together, and one that is refused holds back none of the others.
     func testFilesCopiedTogetherAreSavedOnceAndARefusedOneLeavesTheRestQueued() async throws {
-        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
-        await model.load()
-        model.metadata.connections = [first, second]
+        let model = try await makeModel(DemoRemoteFileService(delayNanoseconds: 0))
         let transfers = try XCTUnwrap(model.transfers)
         let saves = LockedCount(), write = transfers.writeList
         transfers.writeList = { bytes, url in saves.increment(); try write(bytes, url) }

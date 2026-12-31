@@ -9,7 +9,7 @@ RemoteFiles can send a file to a server from this device, or copy a file from on
 
 Starting a transfer leaves the folder you started it from on screen. A ring in the folder's navigation bar fills as the server confirms bytes, turns into a tick for a few seconds when the queue has finished, and into an orange mark when a transfer needs attention. A file that arrives in a folder on screen appears there without a refresh, in every window showing that folder and not only the one the transfer was started in. Tapping the ring opens **Transfers**, which lists every upload and copy with **Pause**, **Resume**, **Cancel**, **Retry** and **Remove**; once the list has something in it, Home shows the same button beside Settings. **Clear Finished** removes completed and cancelled entries (one cancelled a moment ago goes once it has stopped, so that its partial file is still removed from the server), and **Delete All** cancels what is running and empties the list. Files already sent stay on their servers.
 
-Only regular files are sent. Folders can't be uploaded or copied yet. To copy several files, [select them](FILE_MANAGEMENT.md) and choose **Review & Transfer**.
+**Upload Files…** and **Copy to Server…** send regular files only. To copy several files, [select them](FILE_MANAGEMENT.md) and choose **Review & Transfer**. In builds with **Upload Folder…**, [folder transfers](FOLDER_TRANSFERS.md) have their own list, limits and retry actions. You can’t copy a whole folder between servers.
 
 ## What is written, and where
 
