@@ -46,6 +46,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     public func metrics() -> TransportMetrics { measurements }
     /// Lets a test wait for requests to join a connection being opened before cancelling one.
     var connectionWaiterCount: Int { pending?.waiterCount ?? 0 }
+    func channelOpenWaiterCount(in batch: SnapshotTransferBatch) -> Int { batch.pendingOpen?.waiters.count ?? 0 }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -1463,7 +1464,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         if let existing = batch.opening {
             opening = existing
         } else {
+            let pending = batch.overlappingTransfers ? PendingTransferOpen() : nil
+            batch.pendingOpen = pending
             opening = Task {
+                defer {
+                    pending?.finish()
+                    if batch.openingID == openingID { batch.pendingOpen = nil }
+                }
                 let channel = try await self.openTransferSFTP(for: session, purpose: .transfer)
                 if batch.openingID == openingID, let loan = channel.loan { self.lend(loan, to: batch) }
                 return channel.sftp
@@ -1477,20 +1484,34 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             if batch.users == 0, let loan = batch.loan, !loan.waiters.isEmpty { batch.retire() }
         }
         let control = batch.control, drained = LockedFlag(), grace = dedicatedCloseGrace
+        let pending = batch.pendingOpen
+        let opened = pending?.opened
         let closeNow: @Sendable () -> Void = {
             control.close()
-            drained.closeIfStalled(after: grace) { session.control.close() }
+            // The final waiter may have left before its operation even began.
+            if let opened, !opened.isSet { opened.closeIfStalled(after: grace) { session.control.close() } }
+            else { drained.closeIfStalled(after: grace) { session.control.close() } }
         }
         // Uploads and both legs of a copy share cancellation accounting, but never one
         // another's idle credit. One stalled file must time out even beside a busy one.
         let independent = batch.overlappingTransfers
         let sharer = sharing || independent ? UUID() : nil
+        let waiting = sharer.flatMap { pending?.join($0) }
         if let sharer { batch.share(sharer) }
         // Set here too, for a file cancelled before its operation began.
-        defer { if let sharer { batch.leave(sharer); drained.set() } }
+        defer {
+            if let sharer {
+                pending?.waiters[sharer] = nil
+                batch.leave(sharer)
+                drained.set()
+            }
+        }
         let close: @Sendable () -> Void = {
             guard let sharer, batch.stop(sharer) else { closeNow(); return }
             if independent {
+                // A peer still owns the channel open. Until it finishes, this waiter
+                // has issued no file requests and has nothing of its own to drain.
+                if waiting?.resolve(.failure(CancellationError())) == true { return }
                 // Give just this operation time to drain its replies and close its own handles.
                 // A missing reply can't be abandoned on a live channel indefinitely.
                 drained.closeIfStalled(after: grace) { control.close(); session.control.close() }
@@ -1511,6 +1532,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(), close: close) { activity in
                 defer { drained.set() }
                 if sharing, let sharer { batch.share(sharer, received: activity.receivedBytes) }
+                if let waiting { try await withCheckedThrowingContinuation { waiting.install($0) } }
                 let sftp = try await self.batchClient(opening, id: openingID, batch: batch)
                 try Task.checkCancellation()
                 return try await operation(sftp, sharing ? TransferActivity { batch.received($0) } : activity)
@@ -3044,6 +3066,26 @@ actor UploadPublicationGate {
     }
 }
 
+/// One per shared upload or copy channel being opened. Only the service actor
+/// touches the collection. The stop handlers race the open through FirstOutcome,
+/// so an individual cancellation needs neither a new task nor a socket close.
+private final class PendingTransferOpen {
+    let opened = LockedFlag()
+    var waiters = [UUID: FirstOutcome<Void>]()
+    func join(_ id: UUID) -> FirstOutcome<Void>? {
+        guard !opened.isSet else { return nil }
+        let waiter = FirstOutcome<Void>()
+        waiters[id] = waiter
+        return waiter
+    }
+    func finish() {
+        opened.set()
+        // The opening task itself supplies the shared result, including errors.
+        for waiter in waiters.values { waiter.resolve(.success(())) }
+        waiters.removeAll()
+    }
+}
+
 /// The files of one offline folder share an SFTP channel, opened by the first of them and closed by
 /// `endSnapshotBatch`. Each file still sends every request it sent on a channel of its own, in the same order
 /// and judged the same way; what it saves is the channel's open, subsystem, version and close, four of about
@@ -3061,6 +3103,7 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     fileprivate var session: LiveSession?
     fileprivate var openingID = UUID()
     fileprivate var opening: Task<SFTPClient, Error>?
+    fileprivate var pendingOpen: PendingTransferOpen?
     fileprivate var control = SFTPChannelControl()
     fileprivate var ended = false
     /// Browsing's slot, when this batch's channel borrowed it, and the files using or waiting for the channel.
@@ -3101,7 +3144,7 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     fileprivate func retire() {
         Self.close(control, opening: opening)
         openingID = UUID()
-        session = nil; opening = nil; control = SFTPChannelControl(); loan = nil; settledWindow = nil
+        session = nil; opening = nil; pendingOpen = nil; control = SFTPChannelControl(); loan = nil; settledWindow = nil
     }
     private static func close(_ control: SFTPChannelControl, opening: Task<SFTPClient, Error>?) {
         control.close()

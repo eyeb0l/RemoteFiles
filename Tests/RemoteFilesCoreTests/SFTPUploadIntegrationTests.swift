@@ -1083,6 +1083,106 @@ private struct HeldUploadRead: TransferSource {
 }
 
 extension SFTPUploadIntegrationTests {
+    func testCancellingAWaiterForTheSharedOpenLeavesTheWriterAndCopyReaderAlive() async throws {
+        for reading in [false, true] {
+            let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
+            addTeardownBlock { await proxy.stop() }
+            defer { proxy.resumeReplies() }
+            let server = try await connected(name: "Shared open cancellation", port: proxy.port)
+            let service = server.service, profile = server.profile, folder = server.folder
+            let bytes = Self.pattern(4_096), local = try stage(bytes, modified: .now)
+            let path = folder + "/source"
+            try bytes.write(to: URL(fileURLWithPath: path))
+            // Warm the connection and the description channel, then withhold only
+            // replies for a new batch. Neither participant can yet issue a file OPEN.
+            let version = try await service.transferVersion(profile: profile, path: path, canonicalRoot: folder)
+            await service.setTransferTimings(idle: .seconds(2), closeGrace: .milliseconds(100))
+            let before = await service.metrics()
+            let batch = SnapshotTransferBatch(overlappingTransfers: true)
+            proxy.stallReplies()
+            func start(_ index: Int) -> Task<Data, Error> {
+                Task {
+                    if reading {
+                        let result = Collected()
+                        try await service.streamFile(profile: profile, path: path, canonicalRoot: folder, from: 0,
+                                                     expecting: version, batch: batch) { await result.append($0) }
+                        return await result.data
+                    }
+                    let entry = try await service.uploadFile(profile: profile,
+                        request: .init(directory: folder, name: "target-\(index)", conflict: .fail,
+                                       partialName: UploadRequest.partialName(for: UUID()), limit: 65_536),
+                        source: LocalFileTransferSource(url: local), batch: batch, started: { _, _ in
+                            XCTAssertEqual(index, 1, "A stopped waiter must never open its file")
+                        }, progress: { _ in })
+                    return try Data(contentsOf: URL(fileURLWithPath: entry.path))
+                }
+            }
+            let stopped = start(0), peer = start(1)
+            do {
+                try await proxy.waitForHeldReplies()
+                try await waitUntil(within: .seconds(2)) { await service.channelOpenWaiterCount(in: batch) == 2 }
+                stopped.cancel()
+                try await waitUntil(within: .seconds(1)) { await service.channelOpenWaiterCount(in: batch) == 1 }
+                do { _ = try await stopped.value; XCTFail("The stopped waiter completed") } catch is CancellationError {}
+                // Longer than the cancelled waiter's close grace, shorter than its peer's idle budget.
+                try await Task.sleep(for: .milliseconds(250))
+                XCTAssertTrue(proxy.hasConnectedClient)
+                let waiting = await service.channelOpenWaiterCount(in: batch)
+                XCTAssertEqual(waiting, 1)
+                proxy.resumeReplies()
+                let result = try await peer.value
+                XCTAssertEqual(result, bytes)
+                let after = await service.metrics()
+                XCTAssertEqual(after.connections, before.connections)
+                XCTAssertEqual(after.sftpChannels, before.sftpChannels + 1)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(),
+                               reading ? ["source"] : ["source", "target-1"])
+            } catch {
+                proxy.resumeReplies()
+                stopped.cancel(); peer.cancel()
+                _ = await stopped.result; _ = await peer.result
+                await service.endSnapshotBatch(batch)
+                throw error
+            }
+            await service.endSnapshotBatch(batch)
+        }
+    }
+
+    func testLastWaiterOnAnUnansweredUploadChannelOpenDrainsOnCancelOrIdleDeadline() async throws {
+        for cancel in [true, false] {
+            let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
+            addTeardownBlock { await proxy.stop() }
+            defer { proxy.resumeReplies() }
+            let server = try await connected(name: "Last upload opener", port: proxy.port)
+            let service = server.service, profile = server.profile, folder = server.folder
+            _ = try await service.listDirectory(profile: profile, path: folder)
+            await service.setTransferTimings(idle: cancel ? .seconds(30) : .seconds(1), closeGrace: .milliseconds(100))
+            let batch = SnapshotTransferBatch(overlappingTransfers: true)
+            let local = try stage(Self.pattern(1_024), modified: .now), done = LockedTestFlag()
+            proxy.stallReplies()
+            let job = Task {
+                defer { _ = done.setOnce() }
+                return try await service.uploadFile(profile: profile,
+                    request: .init(directory: folder, name: "never", conflict: .fail,
+                                   partialName: UploadRequest.partialName(for: UUID()), limit: 1_024),
+                    source: LocalFileTransferSource(url: local), batch: batch,
+                    started: { _, _ in XCTFail("No file request may start") }, progress: { _ in })
+            }
+            defer { job.cancel() }
+            try await proxy.waitForHeldReplies()
+            try await waitUntil(within: .seconds(2)) { await service.channelOpenWaiterCount(in: batch) == 1 }
+            if cancel { job.cancel() }
+            try await waitUntil("The final waiter must close an unanswered open", within: .seconds(4)) {
+                done.isSet && !proxy.hasConnectedClient
+            }
+            do { _ = try await job.value; XCTFail("The unanswered open succeeded") }
+            catch is CancellationError where cancel {}
+            catch RemoteFileError.timedOut where !cancel {}
+            await service.endSnapshotBatch(batch)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), [])
+        }
+    }
+
     func testManagedUploadCloseWithNoReplyRetiresItsSocketWithinTheGraceWindow() async throws {
         let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
         addTeardownBlock { await proxy.stop() }
