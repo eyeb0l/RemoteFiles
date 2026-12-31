@@ -694,6 +694,69 @@ final class TransferManagerTests: XCTestCase {
         }
     }
 
+    func testAConfirmedUploadCanFreeTheSpaceForItsOwnCompletionSaveBeforeClosing() async throws {
+        struct Refused: Error {}
+        enum Device: CaseIterable, Sendable { case full, locked, unwritable }
+        for device in Device.allCases {
+            let directory = temporaryURL(), name = "published.txt"
+            let service = UploadFixture(held: [name], holdsClose: true)
+            addTeardownBlock { await service.finishClose() }
+            let manager = try TransferManager(directory: directory)
+            manager.progressSaveInterval = .seconds(3_600)
+            let id = try await manager.enqueueUpload(consuming: file(name), named: name, to: profile,
+                                                      directory: "/srv", conflict: .keepBoth, service: service)
+            try await waitUntil { await service.waiting == [name] }
+            let list = directory.appendingPathComponent(TransferManager.listName)
+            let beside = directory.appendingPathComponent(TransferManager.unsavedListName)
+            let stage = Self.stagedFile(manager.items[0], in: directory)
+            let start = try XCTUnwrap(Self.readList(list))
+            XCTAssertNotNil(start.items[0].partialVersion)
+            if device != .locked {
+                try FileManager.default.createDirectory(at: beside.appendingPathComponent("blocked"), withIntermediateDirectories: true)
+            }
+            let atSave = LockedList<Bool>(), write = manager.writeList
+            manager.writeList = { bytes, url in
+                let staged = FileManager.default.fileExists(atPath: stage.path)
+                atSave.add(staged)
+                guard device == .full, !staged else { throw Refused() }
+                try write(bytes, url)
+            }
+            await service.release(name)
+            try await waitUntil { await service.closing }
+            XCTAssertEqual(atSave.values, device == .locked ? [true] : [true, false])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+            XCTAssertEqual(manager.items.map(\.state), [.completed])
+            XCTAssertEqual(manager.persistenceError == nil, device == .full)
+            let killed = temporaryURL()
+            try FileManager.default.copyItem(at: directory, to: killed)
+            await service.finishClose()
+            try await waitUntil { manager.activeID == nil }
+            if device != .locked {
+                let obstruction = killed.appendingPathComponent(TransferManager.unsavedListName)
+                if FileManager.default.fileExists(atPath: obstruction.path) { try FileManager.default.removeItem(at: obstruction) }
+            }
+            let reopened = try TransferManager(directory: killed)
+            if device == .unwritable {
+                // Neither save took. A stale transferring row must not send a second Keep Both copy.
+                XCTAssertEqual(reopened.items.map(\.state), [.failed])
+                XCTAssertEqual(reopened.items[0].message, RemoteUploadError.sourceUnavailable.localizedDescription)
+                XCTAssertThrowsError(try reopened.retry(id, profiles: [profile], service: service))
+                try FileManager.default.removeItem(at: beside)
+                manager.writeList = write
+                manager.saveIfUnsaved()
+                XCTAssertNil(manager.persistenceError)
+                XCTAssertEqual(try TransferManager(directory: directory).items, manager.items)
+            } else {
+                XCTAssertEqual(reopened.items, manager.items)
+                XCTAssertNil(reopened.items[0].partialVersion)
+                try reopened.retry(id, profiles: [profile], service: service)
+            }
+            XCTAssertNil(reopened.activeID)
+            let requests = await service.requests
+            XCTAssertEqual(requests.count, 1)
+        }
+    }
+
     private func entries(_ count: Int) -> [RemoteEntry] {
         (0..<count).map { RemoteEntry(name: "photo \($0).jpg", path: "/data/photo \($0).jpg", kind: .file, size: 8).selectedForTransfer }
     }

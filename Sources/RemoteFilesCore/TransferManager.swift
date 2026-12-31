@@ -828,7 +828,10 @@ public final class TransferManager {
         } else {
             publish()
         }
-        if discardStage { removeLocalFiles(item.id) }
+        // Only a confirmed publication can release this private copy. It may
+        // have occupied the last space needed for either saved list. Retry now,
+        // before the next worker or a potentially slow close, if both failed.
+        if discardStage, removeLocalFiles(item.id), !lastTransitionStored { publish() }
         if last && !handOff { await finish(group) }
     }
 
@@ -911,6 +914,7 @@ public final class TransferManager {
     }
     private let files: SavedQueueFiles<ManagedTransfer>
     @ObservationIgnored private var revision: UInt64 = 0
+    @ObservationIgnored private var lastTransitionStored = true
     /// Used only on `writer`.
     private let encoder = SavedQueueEncoder<ManagedTransfer>()
     private let writer = DispatchQueue(label: "RemoteFiles.transfers.persistence", qos: .utility)
@@ -923,17 +927,21 @@ public final class TransferManager {
     private func persist(progressOnly: Bool = false) {
         revision += 1
         let snapshot = SavedQueue(revision: revision, items: items)
-        let save: @Sendable () -> String? = { [files, encoder, writeList] in files.write(snapshot, encode: encoder.encode, using: writeList) }
+        let save: @Sendable () -> (error: String?, stored: Bool) = { [files, encoder, writeList] in
+            files.writeSnapshot(snapshot, encode: encoder.encode, using: writeList)
+        }
         if progressOnly {
             writer.async { [weak self] in
-                let error = save()
+                let error = save().error
                 Task { @MainActor [weak self] in
                     guard let self, self.revision == snapshot.revision else { return }
                     self.persistenceError = error
                 }
             }
         } else {
-            persistenceError = writer.sync(execute: save)
+            let result = writer.sync(execute: save)
+            lastTransitionStored = result.stored
+            persistenceError = result.error
         }
     }
 }

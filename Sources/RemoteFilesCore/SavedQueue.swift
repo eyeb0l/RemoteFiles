@@ -69,19 +69,30 @@ struct SavedQueueFiles<Item: Codable & Sendable>: Sendable {
     /// Returns what went wrong, or nil once the list is saved.
     func write(_ queue: SavedQueue<Item>, encode: (SavedQueue<Item>) throws -> Data = { try JSONEncoder().encode($0) },
                using writeList: (Data, URL) throws -> Void) -> String? {
+        writeSnapshot(queue, encode: encode, using: writeList).error
+    }
+
+    /// A protected fallback still needs a later primary save, but already survives a relaunch.
+    func writeSnapshot(_ queue: SavedQueue<Item>, encode: (SavedQueue<Item>) throws -> Data,
+                       using writeList: (Data, URL) throws -> Void) -> (error: String?, stored: Bool) {
         let bytes: Data
-        do { bytes = try encode(queue) } catch { return error.localizedDescription }
+        do { bytes = try encode(queue) } catch { return (error.localizedDescription, false) }
         do {
             try writeList(bytes, list)
             try? FileManager.default.removeItem(at: unsaved)
-            return nil
+            return (nil, true)
         } catch {
             // The list can't be rewritten while the device is locked, and a transfer can finish then. This file may be
             // created while locked and is as closed once written. The next launch opens it if its count is the higher;
             // the next save removes it, and if that removal fails its count is by then the lower.
             // If this write fails too, as on a full disk, the change is in memory only until a save succeeds.
-            try? bytes.write(to: unsaved, options: [.atomic, .protectedUnlessOpen])
-            return error.localizedDescription
+            let primaryError = error.localizedDescription
+            do {
+                try bytes.write(to: unsaved, options: [.atomic, .protectedUnlessOpen])
+                return (primaryError, true)
+            } catch {
+                return (primaryError, false)
+            }
         }
     }
 }
