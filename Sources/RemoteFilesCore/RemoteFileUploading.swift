@@ -68,6 +68,8 @@ public struct UploadRequest: Sendable {
     /// The queue's persisted lower bound, including zero for a fresh job. A managed retry
     /// must leave a private name it cannot verify alone. Direct callers manage their own names.
     var confirmedPartialBytes: UInt64?
+    /// An interrupted Replace keeps the same backup namespace across restarts.
+    var backupID: UUID?
     public init(directory: String, name: String, conflict: UploadConflictPolicy, partialName: String,
                 resumeVersion: TransferSourceVersion? = nil, limit: UInt64) {
         self.directory = directory; self.name = name; self.conflict = conflict
@@ -121,7 +123,7 @@ enum UploadCleanup: Sendable {
 }
 
 protocol ManagedUploadCleaning: RemoteFileUploading {
-    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String,
+    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
                        restoring name: String?, action: UploadCleanup) async throws
 }
 

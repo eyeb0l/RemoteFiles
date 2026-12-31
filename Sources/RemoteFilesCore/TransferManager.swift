@@ -33,6 +33,10 @@ public struct ManagedTransfer: Identifiable, Codable, Equatable, Sendable {
     /// A failed preflight can invalidate the saved bytes without resolving an interrupted Replace.
     var pendingRestoration: Bool?
     var mayHaveBackup: Bool { pendingRestoration == true || (partialVersion != nil && conflict == .replace) }
+    /// A non-resumable retry needs a fresh private file. The row, staging and
+    /// any backup of the original name remain tied to the stable transfer id.
+    var partialID: UUID?
+    var partialName: String { UploadRequest.partialName(for: partialID ?? id) }
     /// Failed because the name is taken: the bytes are already on the server, waiting for a decision.
     public var nameTaken: Bool
 
@@ -335,6 +339,14 @@ public final class TransferManager {
             throw RemoteUploadError.sourceUnavailable
         }
         if items[index].isCopy, !(service is any RemoteFileStreaming) { throw TransferManagerError.unavailable }
+        if items[index].partialVersion?.allowsResume == false {
+            // Without a source timestamp the old file cannot be verified. Do
+            // not open it, remove it or let it block a fresh exclusive OPEN.
+            if items[index].mayHaveBackup { items[index].pendingRestoration = true }
+            items[index].partialID = UUID()
+            items[index].partialVersion = nil
+            items[index].sentBytes = 0
+        }
         if let conflict { items[index].conflict = conflict }
         contexts[id] = .init(service: service, onFailure: onFailure, onCompletion: onCompletion)
         items[index].state = .queued; items[index].message = nil; items[index].nameTaken = false
@@ -441,14 +453,14 @@ public final class TransferManager {
             let epoch = next.epoch
             let cleanup = Task<Void, Never> {
                 guard !Task.isCancelled, self.isForeground, self.cleanupEpoch == epoch else { return }
-                let item = next.item, partial = UploadRequest.partialName(for: item.id)
+                let item = next.item
                 let restore = item.conflict == .replace || item.mayHaveBackup ? item.filename : nil
                 if let managed = next.service as? any ManagedUploadCleaning {
                     try? await managed.cleanUpUpload(profile: item.destination, directory: item.directory,
-                                                     partialName: partial, restoring: restore, action: next.action)
+                                                     partialName: item.partialName, backupID: item.id, restoring: restore, action: next.action)
                 } else if case .removePartial = next.action {
                     try? await next.service.removePartialUpload(profile: item.destination, directory: item.directory,
-                                                               partialName: partial, restoring: restore)
+                                                               partialName: item.partialName, restoring: restore)
                 }
             }
             activeCleanup = ActiveCleanup(item: next.item, service: next.service, task: cleanup)
@@ -785,8 +797,9 @@ public final class TransferManager {
             source = remote
         }
         var request = UploadRequest(directory: item.directory, name: item.filename, conflict: item.conflict,
-                                    partialName: UploadRequest.partialName(for: item.id), resumeVersion: item.partialVersion,
+                                    partialName: item.partialName, resumeVersion: item.partialVersion,
                                     limit: item.isCopy ? Self.maximumCopyBytes : Self.maximumUploadBytes)
+        request.backupID = item.id
         request.confirmedPartialBytes = item.sentBytes
         if group.overlapping { request.overlapLimit = item.expectedBytes }
         else { request.retryingCopy = contexts[item.id]?.retryingCopy }

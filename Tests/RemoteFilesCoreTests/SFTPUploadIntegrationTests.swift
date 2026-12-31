@@ -274,6 +274,49 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(after.bytesSent, before.bytesSent)
     }
 
+    @MainActor func testUndatedCopyRestartsExclusivelyAfterRelaunchAndANameConflict() async throws {
+        let server = try await connected(name: "Undated source")
+        let source = ConnectionProfile(name: "Undated", host: "source.example", username: "fixture", identityID: UUID())
+        let old = Data("first".utf8), new = Data("later".utf8), other = Data("other writer".utf8)
+        for policy in [UploadConflictPolicy.keepBoth, .replace] {
+            let directory = temporaryURL(), name = policy.rawValue + ".bin"
+            let original = URL(fileURLWithPath: server.folder + "/" + name)
+            let initial = UndatedCopy(destination: server.service, bytes: old, takeName: {
+                try other.write(to: original, options: .withoutOverwriting)
+            })
+            let first = try TransferManager(directory: directory)
+            let entry = RemoteEntry(name: name, path: "/source/" + name, kind: .file, size: UInt64(old.count))
+            let id = try first.enqueueCopy(of: entry, from: source, to: server.profile, directory: server.folder, service: initial)
+            try await waitUntil { first.activeID == nil }
+            XCTAssertEqual(first.items[0].state, .failed)
+            XCTAssertTrue(first.items[0].nameTaken)
+            XCTAssertEqual(first.items[0].partialVersion?.allowsResume, false)
+            let saved = URL(fileURLWithPath: server.folder + "/" + UploadRequest.partialName(for: id))
+            XCTAssertEqual(try Data(contentsOf: saved), old)
+            XCTAssertEqual(try Data(contentsOf: original), other)
+
+            let restored = try TransferManager(directory: directory)
+            let retry = UndatedCopy(destination: server.service, bytes: new)
+            try restored.retry(id, profiles: [source, server.profile], conflict: policy, service: retry)
+            try await waitUntil { restored.activeID == nil }
+            XCTAssertEqual(restored.items[0].state, .completed)
+            XCTAssertEqual(restored.items[0].id, id)
+            let request = try XCTUnwrap(retry.requests.values.first)
+            XCTAssertNil(request.resumeVersion)
+            XCTAssertEqual(request.confirmedPartialBytes, 0)
+            XCTAssertNotEqual(request.partialName, saved.lastPathComponent)
+            XCTAssertEqual(request.partialName, restored.items[0].partialName)
+            XCTAssertEqual(request.backupID, id)
+            XCTAssertEqual(retry.offsets.values, [0])
+            XCTAssertEqual(try Data(contentsOf: saved), old)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: server.folder + "/" + request.partialName))
+            XCTAssertEqual(try Data(contentsOf: original), policy == .replace ? new : other)
+            let published = URL(fileURLWithPath: server.folder + "/" + restored.items[0].filename)
+            XCTAssertEqual(published == original, policy == .replace)
+            XCTAssertEqual(try Data(contentsOf: published), new)
+        }
+    }
+
     @MainActor func testRecoveredReplaceRestoresItsOriginalIndependentlyOfAnUnverifiedPartial() async throws {
         enum Action { case missingSource, removeLink, occupied }
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Interrupted Replace")
@@ -2303,6 +2346,35 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             }
         }
         return bytes
+    }
+}
+
+/// A scripted remote source without a modification time. The destination is a real SFTP server.
+private struct UndatedCopy: RemoteFileUploading, RemoteFileStreaming {
+    let destination: SFTPRemoteFileService
+    let bytes: Data
+    var takeName: (@Sendable () throws -> Void)?
+    let requests = LockedList<UploadRequest>(), offsets = LockedList<UInt64>()
+    func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
+        .init(size: UInt64(bytes.count), modifiedAt: nil)
+    }
+    func readFileRange(profile: ConnectionProfile, path: String, canonicalRoot: String, offset: UInt64, count: Int) async throws -> Data {
+        XCTFail("The old bytes cannot be used for resume")
+        throw RemoteUploadError.sourceChanged
+    }
+    func streamFile(profile: ConnectionProfile, path: String, canonicalRoot: String, from offset: UInt64,
+                    expecting version: TransferSourceVersion, consume: @escaping @Sendable (Data) async throws -> Void) async throws {
+        offsets.add(offset)
+        try await consume(bytes)
+        try takeName?()
+    }
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        requests.add(request)
+        return try await destination.uploadFile(profile: profile, request: request, source: source, started: started, progress: progress)
+    }
+    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
+        try await destination.removePartialUpload(profile: profile, directory: directory, partialName: partialName, restoring: name)
     }
 }
 

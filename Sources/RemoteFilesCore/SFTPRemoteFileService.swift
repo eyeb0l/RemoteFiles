@@ -2688,7 +2688,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             throw RemoteUploadError.noFreeName(request.name)
         case .replace:
             let path = RemotePath.appending(request.name, to: directory)
-            let backups = backupPaths(for: request.partialName, in: directory)
+            let backups = backupPaths(for: request.backupID.map(UploadRequest.partialName(for:)) ?? request.partialName, in: directory)
             for attempt in 0..<2 {
                 // The look sent with the close answers the first time round.
                 let occupant = attempt == 0 && asked != nil ? try await asked?.kind() : try await Self.occupant(of: path, sftp: sftp)
@@ -2762,10 +2762,11 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     }
 
     public func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
-        try await cleanUpUpload(profile: profile, directory: directory, partialName: partialName, restoring: name, action: .removePartial)
+        try await cleanUpUpload(profile: profile, directory: directory, partialName: partialName, backupID: nil,
+                                restoring: name, action: .removePartial)
     }
 
-    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String,
+    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
                        restoring name: String?, action: UploadCleanup) async throws {
         guard UploadRequest.isPartialName(partialName), name.map(UploadRequest.isValidName) ?? true else { throw RemoteUploadError.invalidName }
         let session = try await session(for: profile), hardLinks = publishesWithHardLinks
@@ -2773,7 +2774,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             let requested = try Self.validated(directory)
             guard try await sftp.getRealPath(atPath: requested).utf8.elementsEqual(requested.utf8) else { throw RemoteUploadError.destinationMoved }
             if let name {
-                try await Self.restoreBackup(for: partialName, as: name, in: requested, hardLinks: hardLinks, sftp: sftp)
+                let backupName = backupID.map(UploadRequest.partialName(for:)) ?? partialName
+                try await Self.restoreBackup(for: backupName, as: name, in: requested, hardLinks: hardLinks, sftp: sftp)
             }
             guard case .removePartial = action else { return }
             try Task.checkCancellation()
