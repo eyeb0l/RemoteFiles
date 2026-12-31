@@ -3500,7 +3500,7 @@ final class SilentConnectionSFTPIntegrationTests: XCTestCase {
 
 /// Loopback relay for a network that changes under open connections. It can forget them, silently or by ending each
 /// when it is next used, while new ones work, and can slow or delay everything.
-private final class ChangingNetwork: @unchecked Sendable {
+final class ChangingNetwork: @unchecked Sendable {
     private enum Fate { case carried, lost, ended }
     private struct State {
         var listener: Channel?, connections: [Channel] = [], accepted = 0

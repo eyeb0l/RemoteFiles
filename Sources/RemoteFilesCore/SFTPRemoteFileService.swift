@@ -1586,7 +1586,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 let client = replies.map { replies in
                     sftp.observingRequests { replies.request(started: $0) }
                 } ?? sftp
-                return try await operation(client, sharing ? TransferActivity { batch.received($0) } : activity)
+                return try await operation(client, sharing ? TransferActivity(receivedBytes: { batch.received($0) }) : activity)
             }
         } catch {
             retireBrokenSocket(error, session: session)
@@ -2225,7 +2225,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
                 guard try await recheck.get().utf8.elementsEqual(directory.utf8) else { throw RemoteUploadError.destinationMoved }
                 try Task.checkCancellation()
                 let published = try await Self.publish(partialPath, in: directory, request: request, atomicReplace: atomicReplace,
-                                                       hardLinks: hardLinks, asked: nameTaken, sftp: sftp, gate: batch?.publication)
+                                                       hardLinks: hardLinks, asked: nameTaken, sftp: sftp, gate: batch?.publication,
+                                                       activity: activity)
                 await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
                 let entry = RemoteEntry(name: published.name, path: RemotePath.appending(published.name, to: directory), kind: .file,
                                         size: version.size, modifiedAt: version.modifiedAt)
@@ -2374,6 +2375,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
         let sftp: SFTPClient
         var usesHardLinks: Bool
         var gate: UploadPublicationGate? = nil
+        var activity: TransferActivity = .ignored
         private(set) var linked = false
 
         /// False if the name is taken, and `source` is then untouched.
@@ -2381,7 +2383,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             guard usesHardLinks else { return try await rename(source, to: destination) }
             do {
                 if let gate {
-                    try await gate.perform(exclusive: false) { [sftp] waited in
+                    try await gate.perform(exclusive: false, activity: activity) { [sftp] waited in
                         if waited { try await Self.recheckFolder(of: destination, sftp: sftp) }
                         try await sftp.hardLink(at: source, to: destination)
                     }
@@ -2416,7 +2418,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             if let gate {
                 // A server's path aliases need not be the client's. Keep the final look and
                 // rename exclusive even against a peer whose hard link would succeed.
-                return try await gate.perform(exclusive: true) { [sftp] _ in
+                return try await gate.perform(exclusive: true, activity: activity) { [sftp] _ in
                     try await Self.recheckFolder(of: destination, sftp: sftp)
                     return try await Self.renameIfFree(source, to: destination, sftp: sftp, cancellable: true)
                 }
@@ -2427,7 +2429,10 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
 
         private static func renameIfFree(_ source: String, to destination: String, sftp: SFTPClient, cancellable: Bool) async throws -> Bool {
             guard try await SFTPRemoteFileService.occupant(of: destination, sftp: sftp) == nil else { return false }
-            if cancellable { try Task.checkCancellation() }
+            if cancellable {
+                try Task.checkCancellation()
+                UploadPublicationGate.willRename?()
+            }
             do { try await sftp.rename(at: source, to: destination); return true }
             catch {
                 // Taken between the look and the rename.
@@ -2453,8 +2458,9 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
     /// aside, so a failure part-way leaves the old file on the server, under its name or the hidden one.
     nonisolated static func publish(_ partialPath: String, in directory: String, request: UploadRequest, atomicReplace: Bool,
                                     hardLinks: Bool, asked: PendingOccupant?, sftp: SFTPClient,
-                                    gate: UploadPublicationGate? = nil) async throws -> (name: String, linked: Bool) {
-        var mover = NoReplaceMove(sftp: sftp, usesHardLinks: hardLinks, gate: gate)
+                                    gate: UploadPublicationGate? = nil,
+                                    activity: TransferActivity = .ignored) async throws -> (name: String, linked: Bool) {
+        var mover = NoReplaceMove(sftp: sftp, usesHardLinks: hardLinks, gate: gate, activity: activity)
         switch request.conflict {
         case .fail:
             guard try await mover.move(partialPath, to: RemotePath.appending(request.name, to: directory)) else {
@@ -3148,31 +3154,62 @@ struct TransferNeedsOwnSlot: Error {
 /// refuses them may implement RENAME by replacing an existing file. No peer may publish
 /// between the fallback's occupant check and rename. Waiting remains cancellable.
 actor UploadPublicationGate {
+    private struct Waiter {
+        let exclusive: Bool
+        let turn: FirstOutcome<Void>
+    }
     private var users = 0
     private var renaming = false
-    private var waiters: [AsyncStream<Void>.Continuation] = []
+    private var waiters: [Waiter] = []
+    /// Test observations for queue admission and a withheld RENAME reply.
+    var waiterCount: Int { waiters.count }
+    @TaskLocal static var willRename: (@Sendable () -> Void)?
 
-    func perform<T: Sendable>(exclusive: Bool, _ operation: @Sendable (_ waited: Bool) async throws -> T) async throws -> T {
-        var waited = false
-        while renaming || (exclusive && users > 0) {
-            try Task.checkCancellation()
-            waited = true
-            let (turn, resume) = AsyncStream<Void>.makeStream()
-            waiters.append(resume)
-            for await _ in turn {}
-        }
+    func perform<T: Sendable>(exclusive: Bool, activity: TransferActivity = .ignored,
+                              _ operation: @Sendable (_ waited: Bool) async throws -> T) async throws -> T {
         try Task.checkCancellation()
-        users += 1
-        renaming = exclusive
+        let waited = !waiters.isEmpty || renaming || (exclusive && users > 0)
+        if waited {
+            // Only this wait is local queue time. Resume before the folder
+            // recheck, occupant lookup and publication, even on cancellation.
+            let resume = try activity.pauseForPublication?()
+            defer { resume?() }
+            let turn = FirstOutcome<Void>()
+            waiters.append(Waiter(exclusive: exclusive, turn: turn))
+            do {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { turn.install($0) }
+                } onCancel: { turn.resolve(.failure(CancellationError())) }
+            } catch {
+                waiters.removeAll { $0.turn === turn }
+                admitWaiters()
+                throw error
+            }
+        } else {
+            users += 1
+            renaming = exclusive
+        }
+        // A grant can win the race with cancellation. Return the reservation
+        // in that case too, before any request goes to the server.
         defer {
             users -= 1
-            if users == 0 {
-                renaming = false
-                for waiter in waiters { waiter.finish() }
-                waiters.removeAll()
+            if users == 0 { renaming = false }
+            admitWaiters()
+        }
+        try Task.checkCancellation()
+        return try await operation(waited)
+    }
+
+    /// Reserve in arrival order, admitting consecutive hard links together.
+    /// A later link cannot keep an earlier fallback rename waiting.
+    private func admitWaiters() {
+        while let first = waiters.first, !renaming, !first.exclusive || users == 0 {
+            waiters.removeFirst()
+            if first.turn.resolve(.success(())) {
+                users += 1
+                renaming = first.exclusive
             }
         }
-        return try await operation(waited)
     }
 }
 

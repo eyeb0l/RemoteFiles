@@ -2037,6 +2037,170 @@ extension SFTPUploadIntegrationTests {
 }
 
 extension SFTPUploadIntegrationTests {
+    /// Fifteen earlier fallback turns need at least 15 * 3 * 75 ms, longer
+    /// than the whole idle interval even before this file gets its turn.
+    func testQueuedFallbackRenamesDoNotConsumeTheWaitingFilesIdleTime() async throws {
+        for size in [1_024, 0] {
+            let network = try await ChangingNetwork.start(target: OpenSSHFixture().port)
+            addTeardownBlock { await network.stop() }
+            let server = try await connected(name: "Queued publication", port: network.port)
+            let service = server.service, profile = server.profile, folder = server.folder
+            _ = try await service.listDirectory(profile: profile, path: folder)
+            await service.setPublishesWithHardLinks(false)
+            let idle = Duration.seconds(2)
+            await service.setTransferTimings(idle: idle, closeGrace: .seconds(2))
+            network.setDelay(oneWay: .microseconds(37_500))
+            let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let inputs = (0..<16).map { Data(repeating: UInt8($0), count: size) }
+            let urls = try inputs.map { try stage($0, modified: Date(timeIntervalSince1970: 1_790_000_000)) }
+            let arrived = LockedCount(), renames = LockedCount(), release = ListingGate()
+            let before = await service.metrics()
+            let jobs = inputs.indices.map { index in
+                Task {
+                    try await UploadPublicationGate.$willRename.withValue({ renames.increment() }) {
+                        let source = LocalFileTransferSource(url: urls[index])
+                        return try await service.uploadFile(profile: profile,
+                            request: .init(directory: folder, name: "file-\(index)", conflict: .fail,
+                                           partialName: UploadRequest.partialName(for: UUID()), limit: 1_024),
+                            source: source, batch: batch, started: { _, _ in
+                                arrived.increment()
+                                await release.wait()
+                            }, progress: { _ in })
+                    }
+                }
+            }
+            do {
+                try await waitUntil(within: .seconds(10)) { arrived.value == inputs.count }
+                let start = ContinuousClock.now
+                await release.open()
+                for index in jobs.indices {
+                    let entry = try await jobs[index].value
+                    XCTAssertEqual(entry.name, "file-\(index)")
+                    XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), inputs[index])
+                }
+                XCTAssertGreaterThan(start.duration(to: .now), idle)
+            } catch {
+                for job in jobs { job.cancel() }
+                await release.open()
+                for job in jobs { _ = await job.result }
+                await service.endSnapshotBatch(batch)
+                throw error
+            }
+            await service.endSnapshotBatch(batch)
+            let after = await service.metrics()
+            XCTAssertEqual(arrived.value, inputs.count)
+            XCTAssertEqual(renames.value, inputs.count)
+            XCTAssertEqual(after.fileOperations - before.fileOperations, inputs.count)
+            XCTAssertEqual(after.bytesSent - before.bytesSent, inputs.count * size)
+            XCTAssertEqual(after.linkedPublishes, before.linkedPublishes)
+            XCTAssertEqual(after.sftpChannels - before.sftpChannels, 1)
+            XCTAssertEqual(after.connections, 1)
+            let names = try FileManager.default.contentsOfDirectory(atPath: folder)
+            XCTAssertEqual(Set(names), Set(inputs.indices.map { "file-\($0)" }))
+        }
+    }
+
+    func testCancellingAWaitingPublisherDrainsBeforeItsPeerGetsTheGate() async throws {
+        let server = try await connected(name: "Withdraw a queued rename")
+        let service = server.service, profile = server.profile, folder = server.folder
+        await service.setPublishesWithHardLinks(false)
+        await service.setTransferTimings(idle: .seconds(2), closeGrace: .seconds(1))
+        let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+        let gate = try XCTUnwrap(batch.publication), occupied = ListingGate(), release = ListingGate()
+        let bytes = Self.pattern(1_024), partial = UploadRequest.partialName(for: UUID())
+        let source = LocalFileTransferSource(url: try stage(bytes, modified: .now))
+        let holder = Task {
+            try await gate.perform(exclusive: true) { _ in
+                await occupied.open()
+                await release.wait()
+            }
+        }
+        await occupied.wait()
+        let stopped = LockedTestFlag()
+        let cancelled = Task {
+            defer { _ = stopped.setOnce() }
+            return try await service.uploadFile(profile: profile,
+                request: .init(directory: folder, name: "stopped", conflict: .fail, partialName: partial, limit: 1_024),
+                source: source, batch: batch, started: { _, _ in }, progress: { _ in })
+        }
+        let peer = Task {
+            try await service.uploadFile(profile: profile,
+                request: .init(directory: folder, name: "peer", conflict: .fail,
+                               partialName: UploadRequest.partialName(for: UUID()), limit: 1_024),
+                source: source, batch: batch, started: { _, _ in }, progress: { _ in })
+        }
+        do {
+            try await waitUntil(within: .seconds(5)) { await gate.waiterCount == 2 }
+            // Both timers have now reached their original wake-up point.
+            try await Task.sleep(for: .milliseconds(2_100))
+            cancelled.cancel()
+            try await waitUntil(within: .seconds(2)) { stopped.isSet }
+            do { _ = try await cancelled.value; XCTFail("A cancelled waiter published") }
+            catch is CancellationError {}
+            let waiting = await gate.waiterCount
+            XCTAssertEqual(waiting, 1)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + partial)), bytes)
+            await release.open()
+            try await holder.value
+            let entry = try await peer.value
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes)
+        } catch {
+            cancelled.cancel(); peer.cancel()
+            await release.open()
+            _ = await holder.result; _ = await cancelled.result; _ = await peer.result
+            await service.endSnapshotBatch(batch)
+            throw error
+        }
+        await service.endSnapshotBatch(batch)
+        let after = await service.metrics()
+        XCTAssertEqual(after.sftpChannels, 1)
+        XCTAssertEqual(after.connections, 1)
+        try await service.removePartialUpload(profile: profile, directory: folder, partialName: partial, restoring: nil)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["peer"])
+    }
+
+    func testAnUnansweredRenameStillTimesOutAfterTakingThePublicationGate() async throws {
+        let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
+        addTeardownBlock { await proxy.stop() }
+        let server = try await connected(name: "Missing rename acknowledgement", port: proxy.port)
+        let service = server.service, profile = server.profile, folder = server.folder
+        await service.setPublishesWithHardLinks(false)
+        await service.setTransferTimings(idle: .seconds(2), closeGrace: .seconds(1))
+        let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+        let bytes = Self.pattern(1_024), source = LocalFileTransferSource(url: try stage(bytes, modified: .now))
+        let attempts = LockedCount(), completed = LockedCount(), returned = LockedTestFlag()
+        let job = Task {
+            defer { _ = returned.setOnce() }
+            return try await UploadPublicationGate.$willRename.withValue({
+                attempts.increment()
+                proxy.stallReplies()
+            }) {
+                try await service.uploadFile(profile: profile,
+                    request: .init(directory: folder, name: "renamed", conflict: .fail,
+                                   partialName: UploadRequest.partialName(for: UUID()), limit: 1_024),
+                    source: source, batch: batch, started: { _, _ in },
+                    progress: { if $0.isComplete { completed.increment() } })
+            }
+        }
+        do {
+            try await waitUntil(within: .seconds(6)) { proxy.heldReplyBytes > 0 }
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/renamed")), bytes)
+            try await waitUntil(within: .seconds(7)) { returned.isSet && !proxy.hasConnectedClient }
+            do { _ = try await job.value; XCTFail("A missing RENAME reply was ignored") }
+            catch RemoteFileError.timedOut {}
+        } catch {
+            job.cancel()
+            proxy.resumeReplies()
+            _ = await job.result
+            await service.endSnapshotBatch(batch)
+            throw error
+        }
+        await service.endSnapshotBatch(batch)
+        XCTAssertEqual(attempts.value, 1)
+        XCTAssertEqual(completed.value, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["renamed"])
+    }
+
     /// Both writers must get past the early name check. A later fallback rename must
     /// recheck after its peer and leave exactly one complete, untouched file.
     func testOverlappingFallbackPublicationRefusesTheSecondWriter() async throws {

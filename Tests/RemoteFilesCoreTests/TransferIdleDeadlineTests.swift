@@ -82,6 +82,107 @@ final class TransferIdleDeadlineTests: XCTestCase {
         catch { guard case RemoteFileError.timedOut = error else { return XCTFail("Expected idle timeout, got \(error)") } }
     }
 
+    func testLaterLinksCannotOvertakeARenameAndCanShareAgainWhenItLeaves() async throws {
+        for withdraw in [false, true] {
+            let gate = UploadPublicationGate(), entered = LockedList<Int>()
+            let initial = ListingGate(), rename = ListingGate(), links = ListingGate()
+            func enter(_ id: Int, until release: ListingGate) -> Task<Void, Error> {
+                Task {
+                    try await gate.perform(exclusive: id == 1) { _ in
+                        entered.add(id)
+                        await release.wait()
+                    }
+                }
+            }
+            var jobs = [enter(0, until: initial)]
+            do {
+                try await waitUntil { entered.values == [0] }
+                for id in 1...3 {
+                    jobs.append(enter(id, until: id == 1 ? rename : links))
+                    try await waitUntil(within: .seconds(3)) { await gate.waiterCount == id }
+                }
+                XCTAssertEqual(entered.values, [0])
+                if withdraw {
+                    // Removing the head waiter lets both links join the
+                    // still active link, even though it hasn't left yet.
+                    jobs[1].cancel()
+                    do { try await jobs[1].value; XCTFail("The cancelled rename entered") }
+                    catch is CancellationError {}
+                } else {
+                    await initial.open()
+                    try await waitUntil(within: .seconds(3)) { entered.values == [0, 1] }
+                    await rename.open()
+                }
+                try await waitUntil(within: .seconds(3)) { entered.values.count == (withdraw ? 3 : 4) }
+                XCTAssertEqual(Set(entered.values.suffix(2)), [2, 3])
+                await initial.open(); await links.open()
+                for id in jobs.indices where id != 1 || !withdraw { try await jobs[id].value }
+            } catch {
+                for job in jobs { job.cancel() }
+                await initial.open(); await rename.open(); await links.open()
+                for job in jobs { _ = await job.result }
+                throw error
+            }
+        }
+    }
+
+    func testPublicationWaitPreservesOnlyTheRemainingBudgetAndCannotReviveAnExpiredFile() async throws {
+        for late in [false, true] {
+            let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount()
+            let gate = UploadPublicationGate(), hold = ListingGate(), begin = ListingGate()
+            let occupied = LockedTestFlag(), ready = LockedTestFlag()
+            let owner = Task {
+                try await gate.perform(exclusive: true) { _ in
+                    _ = occupied.setOnce()
+                    await hold.wait()
+                }
+            }
+            let task = Task {
+                try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) { activity in
+                    _ = ready.setOnce()
+                    await begin.wait()
+                    return try await gate.perform(exclusive: false, activity: activity) { waited in
+                        XCTAssertTrue(waited)
+                        return try await transfer.run(activity)
+                    }
+                }
+            }
+            do {
+                try await waitUntil { occupied.isSet && ready.isSet && clock.pendingSleeps > 0 }
+                // Leave the timer asleep for the late case. The queue must
+                // reject an expired interval before the timer gets CPU time.
+                clock.advance(by: .seconds(late ? 60 : 50), wake: !late)
+                await begin.open()
+                if late {
+                    try await waitUntil(within: .seconds(3)) { closed.value == 1 }
+                    let queued = await gate.waiterCount
+                    XCTAssertEqual(queued, 0)
+                } else {
+                    try await waitUntil { await gate.waiterCount == 1 }
+                    clock.advance(by: .seconds(300))
+                    await hold.open()
+                    try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
+                    clock.advance(by: .seconds(9))
+                    XCTAssertEqual(closed.value, 0)
+                    clock.advance(by: .seconds(1))
+                    try await waitUntil(within: .seconds(3)) { closed.value == 1 }
+                    await transfer.finish(.success(0))
+                }
+                do { _ = try await task.value; XCTFail("A publisher cannot borrow a fresh budget") }
+                catch RemoteFileError.timedOut {}
+                XCTAssertEqual(clock.pendingSleeps, 0)
+                await hold.open()
+                try await owner.value
+            } catch {
+                task.cancel()
+                await begin.open(); await hold.open()
+                await transfer.finish(.failure(TestFailure.channelClosed))
+                _ = await task.result; _ = await owner.result
+                throw error
+            }
+        }
+    }
+
     func testCancellationClosesImmediatelyAndDrainsBeforeReturning() async throws {
         let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount(), returned = LockedCount()
         let task = Task {
@@ -147,9 +248,10 @@ private final class ManualTransferClock: Clock, @unchecked Sendable {
         lock.unlock()
         continuation?.resume(throwing: CancellationError())
     }
-    func advance(by duration: Duration) {
+    func advance(by duration: Duration, wake: Bool = true) {
         lock.lock()
         instant = instant.advanced(by: duration)
+        guard wake else { lock.unlock(); return }
         let ready = sleepers.filter { $0.value.0 <= instant }
         for id in ready.keys { sleepers.removeValue(forKey: id) }
         lock.unlock()

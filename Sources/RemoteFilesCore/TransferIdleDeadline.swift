@@ -58,6 +58,8 @@ enum TransferQueueing {
 
 struct TransferActivity: Sendable {
     let receivedBytes: @Sendable (Int) -> Void
+    /// Returns a release action for an actual wait behind another publisher.
+    var pauseForPublication: (@Sendable () throws -> (@Sendable () -> Void))? = nil
     static let ignored = TransferActivity(receivedBytes: { _ in })
 }
 
@@ -69,7 +71,8 @@ enum TransferIdleDeadline {
         operation: @escaping @Sendable (TransferActivity) async throws -> T) async throws -> T where C.Duration == Duration {
         precondition(idle > .zero)
         let state = IdleState(clock: clock, interval: idle)
-        let activity = TransferActivity { state.received($0) }
+        let activity = TransferActivity(receivedBytes: { state.received($0) },
+                                        pauseForPublication: { try state.pauseForPublication() })
         let closeAfterTimeout: @Sendable () -> Void = {
             if state.claimExpirationClose() { close() }
         }
@@ -82,8 +85,13 @@ enum TransferIdleDeadline {
                         return try await operation(activity)
                     }
                     group.addTask {
-                        while let deadline = state.nextDeadline {
-                            try await clock.sleep(until: deadline, tolerance: nil)
+                        while let wait = state.nextWait {
+                            switch wait {
+                            case .deadline(let deadline):
+                                try await clock.sleep(until: deadline, tolerance: nil)
+                            case .publication(let turn):
+                                try await withCheckedThrowingContinuation { turn.install($0) }
+                            }
                             try Task.checkCancellation()
                             if state.expireIfIdle() {
                                 closeAfterTimeout()
@@ -115,6 +123,7 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
     private let clock: C
     private let interval: Duration
     private var deadline: C.Instant
+    private var publication: FirstOutcome<Void>?
     private var finished = false
     private var expired = false
     private var expirationCloseClaimed = false
@@ -123,9 +132,33 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
         self.clock = clock; self.interval = interval
         deadline = clock.now.advanced(by: interval)
     }
-    var nextDeadline: C.Instant? {
+    enum Wait {
+        case deadline(C.Instant)
+        case publication(FirstOutcome<Void>)
+    }
+    var nextWait: Wait? {
         lock.lock(); defer { lock.unlock() }
-        return finished || expired ? nil : deadline
+        guard !finished, !expired else { return nil }
+        if let publication { return .publication(publication) }
+        return .deadline(deadline)
+    }
+    /// Preserve the unused part of this file's interval. A queue can't revive
+    /// an expired file, and joining it repeatedly never earns idle credit.
+    func pauseForPublication() throws -> @Sendable () -> Void {
+        let turn = FirstOutcome<Void>()
+        let remaining = try lock.withLock {
+            let now = clock.now
+            guard !finished, !expired, now < deadline else { throw RemoteFileError.timedOut }
+            publication = turn
+            return now.duration(to: deadline)
+        }
+        return {
+            self.lock.withLock {
+                self.deadline = self.clock.now.advanced(by: remaining)
+                self.publication = nil
+            }
+            turn.resolve(.success(()))
+        }
     }
     var didExpire: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -142,7 +175,7 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
     }
     func expireIfIdle() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard !finished, !expired, clock.now >= deadline else { return false }
+        guard !finished, !expired, publication == nil, clock.now >= deadline else { return false }
         expired = true
         return true
     }
