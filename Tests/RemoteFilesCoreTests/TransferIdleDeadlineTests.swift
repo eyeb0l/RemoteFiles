@@ -7,7 +7,7 @@ import NIOPosix
 final class TransferIdleDeadlineTests: XCTestCase {
 
     func testDownloadMetadataRetainsTheDeadlineAndFirstFailureUntilEveryReplySettles() async throws {
-        enum Fault: CaseIterable, Sendable { case beforeOpen, openedRoot, openedTarget, moved }
+        enum Fault: CaseIterable, Sendable { case beforeOpen, openedRoot, openedTarget, openedAttributes, moved }
         enum Stop: CaseIterable { case reply, cancel, expire }
         let loop = MultiThreadedEventLoopGroup.singleton.next()
         for fault in Fault.allCases {
@@ -23,19 +23,30 @@ final class TransferIdleDeadlineTests: XCTestCase {
                 switch fault {
                 case .beforeOpen, .openedRoot: target = held.futureResult.map { "/root/file" }
                 case .openedTarget: target = denied
+                case .openedAttributes: target = loop.makeSucceededFuture("/root/file")
                 case .moved: target = loop.makeSucceededFuture("/root/other")
                 }
                 let paths = SFTPRemoteFileService.DownloadPathRequests(
                     root: rootDenied ? denied : loop.makeSucceededFuture("/root"), target: target, failure: failed)
-                let attributes: EventLoopFuture<SFTPFileAttributes> = rootDenied
-                    ? loop.makeSucceededFuture(.none) : held.futureResult.map { .none }
+                let attributes: EventLoopFuture<SFTPFileAttributes>
+                switch fault {
+                case .beforeOpen, .openedRoot: attributes = loop.makeSucceededFuture(.none)
+                case .openedTarget, .moved: attributes = held.futureResult.map { .none }
+                case .openedAttributes: attributes = loop.makeFailedFuture(RemoteFileError.permissionDenied)
+                }
                 let task = Task<Void, Error> {
                     try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) { _ in
                         defer { _ = left.setOnce() }
                         if fault == .beforeOpen {
                             _ = try await paths.resolved()
                         } else {
-                            _ = try await paths.checkedAttributes(attributes, root: "/root", path: "/root/file")
+                            do { _ = try await paths.checkedAttributes(attributes, root: "/root", path: "/root/file") }
+                            catch {
+                                // When both names are stable but FSTAT fails, the outstanding
+                                // reply is the cleanup CLOSE on the already-open handle.
+                                if fault == .openedAttributes { _ = try? await held.futureResult.get() }
+                                throw error
+                            }
                         }
                     }
                 }

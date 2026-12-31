@@ -2875,10 +2875,12 @@ final class OverlappedDownloadTests: XCTestCase {
     }
 
     func testRejectedLookupStopsRefillsWhileItsLastReplyAndSlotAreOutstanding() async throws {
+        enum Denial: CaseIterable, Sendable { case root, target, attributes }
         let loop = MultiThreadedEventLoopGroup.singleton.next()
-        for afterOpen in [false, true] {
+        for denial in Denial.allCases {
             let (service, manager, _) = try await queue(17)
             let held = loop.makePromise(of: Void.self), released = LockedTestFlag()
+            let cleanup = LockedCount()
             let release: @Sendable () -> Void = {
                 if released.setOnce() { held.fail(RemoteFileError.notFound) }
             }
@@ -2888,12 +2890,26 @@ final class OverlappedDownloadTests: XCTestCase {
                 guard path == rejected else { return }
                 batches.add(batch)
                 let denied: EventLoopFuture<String> = loop.makeFailedFuture(RemoteFileError.permissionDenied)
+                let target: EventLoopFuture<String>
+                switch denial {
+                case .root: target = held.futureResult.map { path }
+                case .target: target = denied
+                case .attributes: target = loop.makeSucceededFuture(path)
+                }
                 let checks = SFTPRemoteFileService.DownloadPathRequests(
-                    root: afterOpen ? loop.makeSucceededFuture("/safe") : denied,
-                    target: afterOpen ? denied : held.futureResult.map { path }, failure: batch.downloadCheckFailed)
-                if afterOpen {
-                    _ = try await checks.checkedAttributes(held.futureResult.map { .none }, root: "/safe", path: path)
-                } else { _ = try await checks.resolved() }
+                    root: denial == .root ? denied : loop.makeSucceededFuture("/safe"),
+                    target: target, failure: batch.downloadCheckFailed)
+                if denial == .root { _ = try await checks.resolved(); return }
+                let attributes: EventLoopFuture<SFTPFileAttributes> = denial == .attributes
+                    ? loop.makeFailedFuture(RemoteFileError.permissionDenied) : held.futureResult.map { .none }
+                do { _ = try await checks.checkedAttributes(attributes, root: "/safe", path: path) }
+                catch {
+                    // The scripted handle's CLOSE follows the ordered checks. With
+                    // FSTAT denied, CLOSE is the only outstanding request.
+                    cleanup.increment()
+                    if denial == .attributes { _ = try? await held.futureResult.get() }
+                    throw error
+                }
             }
             addTeardownBlock { @MainActor in
                 release()
@@ -2903,8 +2919,11 @@ final class OverlappedDownloadTests: XCTestCase {
             let ids = try (0..<17).map { try add($0, to: manager) }
             try await waitUntil("the first failure with fifteen live peers") {
                 let count = await service.active.count
-                return count == 16 && batches.values.first?.downloadCheckFailed.isSet == true
+                let waiting = denial == .attributes ? cleanup.value == 1 : batches.values.first?.downloadCheckFailed.isSet == true
+                return count == 16 && waiting
             }
+            XCTAssertEqual(batches.values.first?.downloadCheckFailed.isSet, true)
+            XCTAssertEqual(cleanup.value, denial == .attributes ? 1 : 0)
             await service.releaseAll()
             try await waitUntil("all eligible neighbours to finish") {
                 manager.activeIDs == [ids[0]] && ids[1..<16].allSatisfy { self.state($0, manager) == .completed }
@@ -2925,6 +2944,7 @@ final class OverlappedDownloadTests: XCTestCase {
             XCTAssertEqual(count, 2)
             XCTAssertEqual(closes, 2)
             XCTAssertEqual(batches.values.count, 1)
+            XCTAssertEqual(cleanup.value, denial == .root ? 0 : 1)
         }
     }
 

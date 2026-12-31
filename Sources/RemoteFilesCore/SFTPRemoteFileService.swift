@@ -696,7 +696,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 _ = try? await attributes.get()
                 throw error
             }
-            return try await attributes.get()
+            // A rejected FSTAT still leaves the opened handle to close.
+            do { return try await attributes.get() }
+            catch { failure?.set(); throw error }
         }
     }
 
@@ -816,6 +818,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 await progress(.init(receivedBytes: UInt64(count), totalBytes: UInt64(count), isComplete: true))
                 return (entry, count - start, window)
             } catch {
+                // Local validation and READ failures can also leave a CLOSE
+                // outstanding. Never spend a peer's success on another refill.
+                if file.isActive { batch?.downloadCheckFailed.set() }
                 try? await file.close()
                 throw error
             }
