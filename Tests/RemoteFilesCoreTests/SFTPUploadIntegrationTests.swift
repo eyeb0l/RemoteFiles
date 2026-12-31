@@ -2470,6 +2470,132 @@ extension SFTPUploadIntegrationTests {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["peer"])
     }
 
+    func testConfirmedUploadSurvivesIdleExpiryDuringFinalProgress() async throws {
+        let server = try await connected(name: "Slow final progress")
+        let service = server.service, profile = server.profile, folder = server.folder
+        await service.setTransferTimings(idle: .seconds(2), closeGrace: .seconds(5))
+        let before = await service.metrics()
+        let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+        let bytes = Self.pattern(1_024), source = LocalFileTransferSource(url: try stage(bytes, modified: .now))
+        let release = ListingGate(), completed = LockedCount(), expired = LockedTestFlag(), returned = LockedTestFlag()
+        let job = Task {
+            defer { _ = returned.setOnce() }
+            return try await service.uploadFile(profile: profile,
+                request: .init(directory: folder, name: "confirmed", conflict: .fail,
+                               partialName: UploadRequest.partialName(for: UUID()), limit: 1_024),
+                source: source, batch: batch, started: { _, _ in }, progress: { update in
+                    guard update.isComplete else { return }
+                    XCTAssertFalse(Task.isCancelled)
+                    completed.increment()
+                    await withTaskCancellationHandler {
+                        await release.wait()
+                    } onCancel: { _ = expired.setOnce() }
+                })
+        }
+        do {
+            try await waitUntil(within: .seconds(10)) { expired.isSet || returned.isSet }
+            XCTAssertTrue(expired.isSet)
+            XCTAssertFalse(returned.isSet)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder), ["confirmed"])
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/confirmed")), bytes)
+            await release.open()
+            let entry = try await job.value
+            XCTAssertEqual(entry.path, folder + "/confirmed")
+            XCTAssertEqual(entry.size, UInt64(bytes.count))
+        } catch {
+            job.cancel()
+            await release.open()
+            _ = await job.result
+            await service.endSnapshotBatch(batch)
+            throw error
+        }
+        await service.endSnapshotBatch(batch)
+        let after = await service.metrics()
+        XCTAssertEqual(completed.value, 1)
+        XCTAssertEqual(after.fileOperations - before.fileOperations, 1)
+        XCTAssertEqual(after.bytesSent - before.bytesSent, bytes.count)
+    }
+
+    func testRenameAcknowledgedDuringDrainCompletesOnceBesideAWaitingPeer() async throws {
+        let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
+        addTeardownBlock { await proxy.stop() }
+        let server = try await connected(name: "Late rename acknowledgement", port: proxy.port)
+        let service = server.service, profile = server.profile, folder = server.folder
+        await service.setPublishesWithHardLinks(false)
+        let idle = Duration.seconds(2)
+        await service.setTransferTimings(idle: idle, closeGrace: .seconds(8))
+        let before = await service.metrics()
+        let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+        let gate = try XCTUnwrap(batch.publication), occupied = ListingGate(), release = ListingGate()
+        let bytes = Self.pattern(1_024), source = LocalFileTransferSource(url: try stage(bytes, modified: .now))
+        let attempts = LockedList<String>(), completed = LockedList<String>()
+        let holder = Task {
+            try await gate.perform(exclusive: true) { _ in
+                await occupied.open()
+                await release.wait()
+            }
+        }
+        func upload(_ name: String) -> Task<RemoteEntry, Error> {
+            Task {
+                try await UploadPublicationGate.$willRename.withValue({
+                    attempts.add(name)
+                    if name == "late" { proxy.stallReplies() }
+                }) {
+                    try await service.uploadFile(profile: profile,
+                        request: .init(directory: folder, name: name, conflict: .fail,
+                                       partialName: UploadRequest.partialName(for: UUID()), limit: 1_024),
+                        source: source, batch: batch, started: { _, _ in }, progress: { update in
+                            guard update.isComplete else { return }
+                            // Only the first writer's deadline fired while its
+                            // real RENAME reply was still held by the proxy.
+                            XCTAssertEqual(Task.isCancelled, name == "late")
+                            completed.add(name)
+                        })
+                }
+            }
+        }
+        await occupied.wait()
+        var jobs = [upload("late")]
+        do {
+            try await waitUntil(within: .seconds(5)) { await gate.waiterCount == 1 }
+            jobs.append(upload("peer"))
+            try await waitUntil(within: .seconds(5)) { await gate.waiterCount == 2 }
+            await release.open()
+            try await holder.value
+            try await waitUntil(within: .seconds(5)) { proxy.heldReplyBytes > 0 }
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/late")), bytes)
+            try await Task.sleep(for: idle + .milliseconds(500))
+            let waiting = await gate.waiterCount
+            XCTAssertEqual(waiting, 1)
+            XCTAssertEqual(attempts.values, ["late"])
+            XCTAssertTrue(completed.values.isEmpty)
+            XCTAssertTrue(proxy.hasConnectedClient)
+            proxy.resumeReplies()
+            for (job, name) in zip(jobs, ["late", "peer"]) {
+                let entry = try await job.value
+                XCTAssertEqual(entry.path, folder + "/" + name)
+                XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes)
+            }
+        } catch {
+            proxy.resumeReplies()
+            await release.open()
+            for job in jobs { job.cancel() }
+            _ = await holder.result
+            for job in jobs { _ = await job.result }
+            await service.endSnapshotBatch(batch)
+            throw error
+        }
+        await service.endSnapshotBatch(batch)
+        let after = await service.metrics()
+        XCTAssertEqual(attempts.values, ["late", "peer"])
+        XCTAssertEqual(completed.values.sorted(), ["late", "peer"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), ["late", "peer"])
+        XCTAssertEqual(after.fileOperations - before.fileOperations, 2)
+        XCTAssertEqual(after.bytesSent - before.bytesSent, 2 * bytes.count)
+        XCTAssertEqual(after.connections, 1)
+        XCTAssertEqual(after.sftpChannels - before.sftpChannels, 1)
+    }
+
     func testAnUnansweredRenameStillTimesOutAfterTakingThePublicationGate() async throws {
         let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
         addTeardownBlock { await proxy.stop() }

@@ -2296,11 +2296,11 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
                 let published = try await Self.publish(partialPath, in: directory, request: request, atomicReplace: atomicReplace,
                                                        hardLinks: hardLinks, asked: nameTaken, sftp: sftp, gate: batch?.publication,
                                                        activity: activity)
-                await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
                 let entry = RemoteEntry(name: published.name, path: RemotePath.appending(published.name, to: directory), kind: .file,
                                         size: version.size, modifiedAt: version.modifiedAt)
                 let outcome = (entry, serverCopy ? 0 : version.size - start, published.linked, serverCopy)
                 publishedResult.set(outcome)
+                await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
                 return outcome
             } catch {
                 try? await file.close()
@@ -2320,6 +2320,11 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading {
             // result across TransferIdleDeadline's trailing cancellation check so Pause cannot
             // leave a stale paused row that would collide on Resume.
             guard let published = publishedResult.value else { throw CancellationError() }
+            result = published
+        } catch RemoteFileError.timedOut {
+            // The server may have confirmed publication while the operation
+            // drained, or before a slow completion callback. Require its reply.
+            guard let published = publishedResult.value else { throw RemoteFileError.timedOut }
             result = published
         }
         if copyDataRejected.isSet { session.serverCopyDataUnavailable = true }
