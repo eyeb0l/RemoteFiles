@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Observation
+import os
 
 public enum ManagedTransferState: String, Codable, Sendable {
     case queued, transferring, paused, completed, cancelled, interrupted, failed
@@ -63,6 +64,80 @@ public enum TransferManagerError: LocalizedError {
         case .unavailable: return "This transfer is no longer available. Start it again."
         case .notRegularFile: return "Only regular files can be transferred."
         }
+    }
+}
+
+/// Verification applies only to a saved job, never to an OPEN still being drained.
+/// No partial larger than this is read or removed by saved-job cleanup.
+struct SavedUploadCheck: Sendable {
+    static let limit: UInt64 = 8 * 1024 * 1024
+    enum Source: Sendable {
+        case local(StagedUploadLease)
+        case remote(ConnectionProfile, path: String, root: String)
+    }
+    let source: Source
+    let version: TransferSourceVersion
+    let confirmed: UInt64
+}
+
+/// Keep the exact staged inode available to queued cleanup even when Remove
+/// synchronously releases the row and its whole staging directory. No descriptor
+/// stays open while waiting. A crash leaves an unclaimed UUID for the launch sweep.
+final class StagedUploadLease: Sendable {
+    let url: URL
+    private let device: dev_t
+    private let inode: ino_t
+    private let held = OSAllocatedUnfairLock(initialState: true)
+
+    init?(file: URL, in directory: URL) {
+        var metadata = stat()
+        guard lstat(file.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG else { return nil }
+        device = metadata.st_dev
+        inode = metadata.st_ino
+        let lease = directory.appendingPathComponent(UUID().uuidString)
+        guard Darwin.link(file.path, lease.path) == 0 else { return nil }
+        url = lease
+    }
+
+    private func owns(_ metadata: stat) -> Bool {
+        metadata.st_mode & S_IFMT == S_IFREG && metadata.st_dev == device && metadata.st_ino == inode
+    }
+
+    deinit { release() }
+
+    func release() {
+        guard held.withLock({ value in
+            defer { value = false }
+            return value
+        }) else { return }
+        var current = stat()
+        if lstat(url.path, &current) == 0, owns(current) { _ = Darwin.unlink(url.path) }
+    }
+
+    func prefix(_ count: Int, expecting version: TransferSourceVersion) throws -> Data {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw RemoteUploadError.sourceUnavailable }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        func check() throws {
+            var info = stat()
+            guard fstat(descriptor, &info) == 0, owns(info),
+                  UInt64(exactly: info.st_size) == version.size,
+                  Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)) == version.modifiedAt else {
+                throw RemoteUploadError.sourceChanged
+            }
+        }
+        try check()
+        var bytes = Data()
+        while bytes.count < count {
+            try Task.checkCancellation()
+            guard let chunk = try handle.read(upToCount: min(count - bytes.count, 64 * 1024)), !chunk.isEmpty else {
+                throw RemoteUploadError.sourceChanged
+            }
+            bytes.append(chunk)
+        }
+        try check()
+        return bytes
     }
 }
 
@@ -439,8 +514,29 @@ public final class TransferManager {
     /// Only noted here. The caller starts the worker once it has finished changing the list, so that a
     /// removal of several transfers can't start one of them part-way through.
     private func discardSavedPartial(_ item: ManagedTransfer, service: any RemoteFileUploading, epoch: UInt64? = nil) {
-        guard item.partialVersion != nil || item.mayHaveBackup else { return }
-        cleanups.append((item, service, epoch ?? cleanupEpoch, item.partialVersion == nil ? .restoreOnly : .removePartial))
+        guard service is any ManagedUploadCleaning, item.partialVersion != nil || item.mayHaveBackup else { return }
+        let action: UploadCleanup
+        if let version = item.partialVersion {
+            if let check = savedCheck(for: item, version: version) { action = .verify(check) }
+            else if item.mayHaveBackup { action = .restoreOnly }
+            else { return }
+        } else { action = .restoreOnly }
+        cleanups.append((item, service, epoch ?? cleanupEpoch, action))
+    }
+
+    private func savedCheck(for item: ManagedTransfer, version: TransferSourceVersion) -> SavedUploadCheck? {
+        guard version.allowsResume, item.sentBytes <= min(version.size, SavedUploadCheck.limit) else { return nil }
+        let source: SavedUploadCheck.Source
+        switch item.source {
+        case .local:
+            guard let lease = StagedUploadLease(file: stagedURL(item), in: directory) else { return nil }
+            source = .local(lease)
+        case .remote(let profile, let path, let root):
+            guard profile.id != item.destination.id ||
+                (profile == item.destination && OfflinePin.routeKey(profile) == OfflinePin.routeKey(item.destination)) else { return nil }
+            source = .remote(profile, path: path, root: root)
+        }
+        return SavedUploadCheck(source: source, version: version, confirmed: item.sentBytes)
     }
     /// Returns the transports the removals went through.
     private func runCleanups() async -> [any RemoteFileUploading] {
@@ -465,6 +561,9 @@ public final class TransferManager {
             }
             activeCleanup = ActiveCleanup(item: next.item, service: next.service, task: cleanup)
             await cleanup.value
+            // An interrupted channel can retain its operation past the cleanup
+            // deadline. It must not keep the staged file alive as well.
+            if case .verify(let check) = next.action, case .local(let lease) = check.source { lease.release() }
             if let closing = activeCleanup?.closing {
                 await closing.value
                 used.removeAll { ($0 as AnyObject) === (next.service as AnyObject) }
@@ -902,8 +1001,14 @@ public final class TransferManager {
             // A saved version lets the transport check an earlier partial. Only a
             // confirmed start says this attempt actually owns the file it found.
             if !attempt.opened, items[index].mayHaveBackup { items[index].pendingRestoration = true }
-            if let epoch = attempt.cleanupEpoch, attempt.opened || items[index].mayHaveBackup {
-                cleanups.append((items[index], context.service, epoch, attempt.opened ? .removePartial : .restoreOnly))
+            if let epoch = attempt.cleanupEpoch {
+                if attempt.opened {
+                    cleanups.append((items[index], context.service, epoch, .removePartial))
+                } else if attempt.removeWhenFinished || items[index].state == .cancelled {
+                    discardSavedPartial(items[index], service: context.service, epoch: epoch)
+                } else if items[index].mayHaveBackup {
+                    cleanups.append((items[index], context.service, epoch, .restoreOnly))
+                }
             }
             items[index].partialVersion = nil; items[index].sentBytes = 0
         }

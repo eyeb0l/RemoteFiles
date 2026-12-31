@@ -225,8 +225,14 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
     func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
                        restoring name: String?, action: UploadCleanup) async throws {
-        try await host(profile).cleanUpUpload(profile: profile, directory: directory, partialName: partialName, backupID: backupID,
-                                              restoring: name, action: action)
+        let destination = host(profile)
+        var reader: SFTPRemoteFileService?
+        if case .verify(let check) = action, case .remote(let source, _, _) = check.source, source.id != profile.id {
+            let available = host(source)
+            if available !== destination { reader = available }
+        }
+        try await destination.cleanUpUpload(profile: profile, directory: directory, partialName: partialName, backupID: backupID,
+                                            restoring: name, action: action, reader: reader)
     }
     public func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
         try await host(profile).transferVersion(profile: profile, path: path, canonicalRoot: canonicalRoot)

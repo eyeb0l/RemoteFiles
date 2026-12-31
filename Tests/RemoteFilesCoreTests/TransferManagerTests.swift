@@ -116,6 +116,47 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(restored.items.map(\.state), [.completed, .paused, .completed])
     }
 
+    func testSavedCleanupHoldsTheOriginalStageOnlyUntilInterrupted() async throws {
+        for active in [false, true] {
+            let row = row("queued.bin", .paused, partial: true)
+            let (manager, directory) = try openQueue(of: [row])
+            let service = UploadFixture()
+            await service.holdCleanups()
+            manager.setForeground(false)
+            manager.remove(row.id, service: service)
+            XCTAssertTrue(manager.items.isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: Self.stagedFile(row, in: directory).path))
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            let held = try XCTUnwrap(files.first { UUID(uuidString: $0.lastPathComponent) != nil })
+            XCTAssertEqual(try Data(contentsOf: held), Self.contents(row))
+            if active {
+                manager.setForeground(true)
+                try await waitUntil { await service.removedPartials.count == 1 }
+                XCTAssertTrue(FileManager.default.fileExists(atPath: held.path))
+            }
+            await manager.interrupt(reason: "Disconnected")
+            try await waitUntil { !FileManager.default.fileExists(atPath: held.path) }
+            let removed = await service.removedPartials
+            XCTAssertEqual(removed.count, active ? 1 : 0)
+        }
+    }
+
+    func testCleanupLeaseNeitherReadsNorUnlinksAReusedPath() throws {
+        let directory = try temporaryFolder(), source = directory.appendingPathComponent("stage")
+        let bytes = Data("original".utf8), replacement = Data("not ours".utf8)
+        try bytes.write(to: source)
+        let version = try LocalFileTransferSource.version(of: source)
+        var lease = StagedUploadLease(file: source, in: directory)
+        let retained = try XCTUnwrap(lease?.url)
+        try replacement.write(to: source, options: .atomic)
+        XCTAssertEqual(try lease?.prefix(bytes.count, expecting: version), bytes)
+        try replacement.write(to: retained, options: .atomic)
+        XCTAssertThrowsError(try lease?.prefix(bytes.count, expecting: version))
+        lease = nil
+        XCTAssertEqual(try Data(contentsOf: retained), replacement)
+        XCTAssertEqual(try Data(contentsOf: source), replacement)
+    }
+
     func testRemovingAPausedUploadWhileItDrainsCleansUpExactlyOnce() async throws {
         let directory = temporaryURL()
         let service = UploadFixture(held: ["a"], confirmsBeforeHolding: true)
@@ -1516,6 +1557,19 @@ private func XCTUnwrapAsync<T>(_ value: @autoclosure () async -> T?, file: Stati
     let unwrapped = await value()
     return try XCTUnwrap(unwrapped, file: file, line: line)
 }
+
+/// These two stateful doubles model an owned partial. Actual verification
+/// against the source and a changed remote name is exercised over SFTP.
+protocol SimulatedUploadCleaning: ManagedUploadCleaning {}
+extension SimulatedUploadCleaning {
+    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
+                       restoring name: String?, action: UploadCleanup) async throws {
+        if case .restoreOnly = action { return }
+        try await removePartialUpload(profile: profile, directory: directory, partialName: partialName, restoring: name)
+    }
+}
+extension UploadFixture: SimulatedUploadCleaning {}
+extension OverlappingUploadFixture: SimulatedUploadCleaning {}
 
 /// A destination that takes whatever its source sends, with failures and holds a test asks for.
 private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileService, RemoteFileSessionClosing {

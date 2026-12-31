@@ -46,14 +46,18 @@ This is the one case in which a file can be replaced unasked. It needs a folder 
 A transfer interrupted by a lost network, Disconnect, the app going to the background or a crash keeps its partial file on the server, and Transfers shows how much was sent. While bytes are moving, the queue saves progress in the background every two seconds. An interruption saves the new state before the app gives back its background time. Closing the app mid-transfer can leave the last saved figure a little short of what the server holds. **Retry** measures the server's copy and continues from the end of those bytes only if all of these hold:
 
 - the source still has the size and modification time it had when the partial file was written;
-- the partial file is a regular file no longer than the source; and
+- the partial file is a regular file at least as long as the saved progress and no longer than the source; and
 - its final 64 KiB equal the source's bytes at the same offsets.
 
-Otherwise it starts again from the first byte. As for [downloads](DOWNLOADS.md#resuming-interrupted-downloads), a rewrite of the source that keeps its size within one modification-time tick, away from where the transfer stopped, can't be told apart without sending everything.
+If the partial is missing, Retry starts at zero. If the source had no modification time, Retry uses a fresh hidden name and leaves the previous file alone. A private name that has changed or cannot be identified can block Retry. The queue leaves it in place. As for [downloads](DOWNLOADS.md#resuming-interrupted-downloads), a rewrite of the source that keeps its size within one modification-time tick, away from where the transfer stopped, can't be told apart without sending everything.
 
-**Cancel**, **Remove**, and a refusal that Retry would only repeat (permission denied, a missing or redirected folder, a source that changed) remove the partial file from the server. Cleanup is best effort. Disconnect and background expiration cancel cleanup, and no cleanup starts while the app is in the background. If cleanup stops or the server cannot be reached, a hidden `.rf-upload-….part` file stays in the folder; it is safe to delete. The same is true of one left beside a finished file, if the server named the file and then refused to remove the partial name: it is a second name for that file, not a second copy.
+**Cancel** and **Remove** ask the server to discard the partial. A transfer that has opened its file can also discard it after a permanent failure. A failed preflight alone never authorises deletion. RemoteFiles can still put back a file set aside during Replace if its original name is free. It checks both names without following links and prefers an atomic hard link for a regular file where available. The rename fallback has the same race with another writer described above.
 
-An upload's file is copied into the app when you choose it and deleted once it has been sent or removed from the list. Its private folder is excluded from backups and protected like the download folder. A copy keeps nothing on the device.
+For a saved transfer, including a Retry stopped before it starts, cleanup can read up to 8 MiB from the original source and 8 MiB from the partial. It checks the source version and compares **every byte** of the partial. A larger partial, missing evidence or unavailable source leaves the hidden file in place. The app rechecks the folder and file before removal. SFTP cannot distinguish an identical replacement or make removal conditional on the last check. A different file substituted after that check can still be affected.
+
+Cleanup is best effort. Disconnect and background expiration cancel cleanup, and no cleanup starts while the app is in the background. A hidden `.rf-upload-….part` file can remain on the server. Check its contents before deleting it. If the server published a hard link but refused to remove the hidden name, both names refer to the same file.
+
+An upload's file is copied into the app when you choose it. Sending it or removing its row releases the staged name. A pending cleanup can retain a private hard link until the check finishes or is abandoned. A fresh launch clears abandoned staging. The private folder is excluded from backups and protected like the download folder. A copy keeps nothing on the device.
 
 ## Limits
 

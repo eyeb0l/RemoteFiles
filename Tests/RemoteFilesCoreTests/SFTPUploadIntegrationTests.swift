@@ -274,6 +274,98 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(after.bytesSent, before.bytesSent)
     }
 
+    @MainActor func testCancellingOrRemovingAQueuedRetryChecksEveryByteBeforeCleanup() async throws {
+        enum Ingress { case local, sameHost, separate }
+        enum Part { case matching, changed, gone, missingSource, overLimit }
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
+        let key = try await stores.identity.generate(name: "Queued cleanup")
+        try fixture.authorize(key.publicKey)
+        try await stores.trustFixtureHost()
+        let source = try await stores.profile(identity: key)
+        var target = source
+        target.id = UUID(); target.name = "Second profile"
+        var library = AppMetadata()
+        library.identities = [key]; library.connections = [source, target]
+        try await stores.metadata.save(library)
+        let pool = MultiHostFileService { stores.service() }
+        addTeardownBlock { await pool.disconnect() }
+        let root = try uploadFolder(in: fixture), modified = Date(timeIntervalSince1970: 1_790_000_000)
+        let bytes = Self.pattern(72 * 1024), prefix = Data(bytes.dropLast(23))
+        let cases: [(Ingress, Bool, Part)] = [
+            (.local, false, .matching), (.local, false, .changed), (.local, false, .gone),
+            (.local, true, .matching), (.local, true, .changed), (.local, true, .gone),
+            (.sameHost, false, .matching), (.sameHost, true, .changed), (.sameHost, true, .gone),
+            (.separate, true, .matching), (.separate, false, .changed), (.separate, true, .missingSource),
+            (.separate, false, .overLimit)
+        ]
+        for (i, scenario) in cases.enumerated() {
+            let (ingress, remove, part) = scenario
+            let directory = temporaryURL(), folder = try uploadFolder(in: fixture), name = "report-\(i)"
+            let destination = ingress == .sameHost ? source : target
+            let original = URL(fileURLWithPath: root + "/" + name)
+            let length = part == .overLimit ? SavedUploadCheck.limit + 1 : UInt64(bytes.count)
+            let seed = OverlappingUploadFixture(sizes: [original.path: length], failures: [name: RemoteFileError.connectionEnded])
+            await seed.releaseAll()
+            let manager = try TransferManager(directory: directory)
+            let id: UUID
+            if ingress == .local {
+                id = try await manager.enqueueUpload(consuming: stage(bytes, modified: modified), named: name,
+                                                     to: destination, directory: folder, service: seed)
+            } else {
+                try bytes.write(to: original)
+                if part == .overLimit {
+                    let handle = try FileHandle(forWritingTo: original)
+                    try handle.truncate(atOffset: length)
+                    try handle.close()
+                }
+                try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: original.path)
+                let entry = RemoteEntry(name: name, path: original.path, kind: .file, size: length)
+                id = try manager.enqueueCopy(of: entry, from: source, to: destination, directory: folder, service: seed)
+            }
+            try await waitUntil { manager.activeID == nil }
+            XCTAssertEqual(manager.items[0].state, .failed)
+            XCTAssertEqual(manager.items[0].sentBytes, 1)
+            XCTAssertEqual(manager.items[0].partialVersion, TransferSourceVersion(size: length, modifiedAt: modified))
+            let hidden = URL(fileURLWithPath: folder + "/" + UploadRequest.partialName(for: id))
+            var occupant = prefix
+            if part == .changed { occupant[0] ^= 0xff } // Outside the usual 64 KiB resume overlap.
+            if part == .overLimit { try FileManager.default.copyItem(at: original, to: hidden) }
+            else if part != .gone { try occupant.write(to: hidden) }
+            if part == .missingSource { try FileManager.default.removeItem(at: original) }
+            manager.setForeground(false)
+            try manager.retry(id, profiles: [source, target], service: pool)
+            XCTAssertEqual(manager.items[0].state, .queued)
+            if remove {
+                manager.remove(id, service: pool)
+                XCTAssertTrue(manager.items.isEmpty)
+            } else {
+                manager.cancel(id)
+                XCTAssertEqual(manager.items[0].state, .cancelled)
+                XCTAssertNil(manager.items[0].partialVersion)
+                XCTAssertEqual(manager.items[0].sentBytes, 0)
+            }
+            let stageDirectory = directory.appendingPathComponent(id.uuidString)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: stageDirectory.path), ingress == .local && !remove)
+            // The sentinel cannot publish before the pending cleanup has drained.
+            try await manager.enqueueUpload(consuming: stage(Data([1]), modified: modified), named: "sentinel",
+                                            to: destination, directory: folder, service: pool)
+            manager.setForeground(true)
+            try await waitUntil { manager.items.last?.state == .completed && manager.activeID == nil }
+            XCTAssertEqual(manager.items.map(\.state), remove ? [.completed] : [.cancelled, .completed])
+            XCTAssertEqual(manager.arrivals(on: destination.id, in: folder), 1)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder + "/" + name))
+            switch part {
+            case .matching, .gone: XCTAssertFalse(FileManager.default.fileExists(atPath: hidden.path), "\(scenario)")
+            case .changed, .missingSource: XCTAssertEqual(try Data(contentsOf: hidden), occupant)
+            case .overLimit:
+                let attributes = try FileManager.default.attributesOfItem(atPath: hidden.path)
+                XCTAssertEqual((attributes[.size] as? NSNumber)?.uint64Value, length)
+            }
+            let staged = try FileManager.default.contentsOfDirectory(atPath: directory).filter { UUID(uuidString: $0) != nil }
+            XCTAssertEqual(staged, ingress == .local && !remove ? [id.uuidString] : [], "\(scenario)")
+        }
+    }
+
     @MainActor func testUndatedCopyRestartsExclusivelyAfterRelaunchAndANameConflict() async throws {
         let server = try await connected(name: "Undated source")
         let source = ConnectionProfile(name: "Undated", host: "source.example", username: "fixture", identityID: UUID())

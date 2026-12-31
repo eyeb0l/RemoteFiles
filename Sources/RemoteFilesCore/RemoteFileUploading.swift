@@ -120,6 +120,7 @@ public protocol RemoteFileUploading: Sendable {
 enum UploadCleanup: Sendable {
     case removePartial
     case restoreOnly
+    case verify(SavedUploadCheck)
 }
 
 protocol ManagedUploadCleaning: RemoteFileUploading {
