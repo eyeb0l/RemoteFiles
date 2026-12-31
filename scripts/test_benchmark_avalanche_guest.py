@@ -59,15 +59,43 @@ class RoutingTests(unittest.TestCase):
             client = Mock(stdout=io.StringIO("AVALANCHE READY\nAVALANCHE SETTLED\nTest Case passed (0.1s)\n"))
             client.poll.return_value = client.wait.return_value = 0
             popen.return_value = nullcontext(client)
-            snapshots = iter([dict(active=1, errors=0, sent=5), dict(active=1, errors=0, sent=105),
-                              dict(active=0, errors=1, sent=120)])
+            snapshots = iter([dict(active=1, connections=2, errors=0, sent=5),
+                              dict(active=1, connections=2, errors=0, sent=105),
+                              dict(active=0, connections=2, errors=1, sent=120)])
             with patch.object(bench.threading, "Timer"):
                 net = bench.run_test("bundle", port, lambda: next(snapshots), 10, guest)
             self.assertEqual((net["sent"], net["teardownErrors"], net["activeAtExit"]), (100, 1, 0))
+            self.assertEqual(net["connections"], 0)  # both connections predate READY
             env = popen.call_args.kwargs["env"]
             self.assertEqual((env["REMOTEFILES_SFTP_PORT"], env["REMOTEFILES_SFTP_USER"],
                               env["REMOTEFILES_SFTP_FIXTURE"]), ("34567", "rfbench", "root"))
             self.assertEqual(os.environ["REMOTEFILES_SFTP_PORT"], "11111")
+
+    def test_relay_lifetime_uses_a_fresh_drained_shutdown_snapshot(self):
+        args = arguments("--guest-image", "ubuntu.img")
+        case = bench.Case.parse("download:1:3:wide:0:warm")
+        with tempfile.TemporaryDirectory() as directory:
+            stats = Path(directory) / "relay.json"
+            for sequence, active in ((5, 0), (4, 0), (5, 1)):
+                stats.write_text(json.dumps(dict(sequence=4, connections=2, active=0)))
+                final = dict(sequence=sequence, connections=3, active=active)
+                proxy = Mock(returncode=0, stdout=io.StringIO("proxy ready 34567 -> backend\n"))
+                proxy.wait.side_effect = lambda timeout: stats.write_text(json.dumps(final))
+                valid = sequence == 5 and active == 0
+                outcome = nullcontext() if valid else self.assertRaisesRegex(ValueError, "shutdown snapshot")
+                captured = {}
+                with self.subTest(final=final), patch.object(bench.subprocess, "Popen", return_value=nullcontext(proxy)):
+                    with outcome, bench.relay(args, stats.parent, case, 45678, final_stats=captured):
+                        self.assertEqual(captured, {})
+                    self.assertEqual(captured, final if valid else {})
+
+    def test_missing_or_inconsistent_connection_evidence_fails_closed(self):
+        for opened, lifetime, measured in ((0, 0, 0), (1, 2, 1), (1, 1, 2), (1, 1, -1),
+                                            (None, 1, 1), (1, None, 1), (1, 1, None),
+                                            (True, 1, 1), (1, 1.0, 1), (1, 1, False)):
+            with self.subTest(counts=(opened, lifetime, measured)), self.assertRaisesRegex(ValueError, "connection"):
+                bench.guest_connections(dict(initial_connections=opened), dict(connections=measured),
+                                        dict(connections=lifetime))
 
 
 class GuestDriverTests(unittest.TestCase):
@@ -105,6 +133,7 @@ class GuestDriverTests(unittest.TestCase):
         self.profiles = []
         self.active = False
         self.drops = 1
+        self.opened = self.lifetime = self.measured = 1
         self.vm.verify.side_effect = self.verify
         self.writes = []
         self.corrupt = None
@@ -119,8 +148,16 @@ class GuestDriverTests(unittest.TestCase):
             yield packets
         finally:
             self.active = False
-            packets.update(profile, to_guest=dict(matched_frames=75, dropped_frames=self.drops),
+            packets.update(profile, initial_connections=self.opened,
+                           to_guest=dict(matched_frames=75, dropped_frames=self.drops),
                            from_guest=dict(matched_frames=25, dropped_frames=0))
+
+    @contextmanager
+    def relay(self, args, root, case, target, *, final_stats=None):
+        yield "34567", None
+        if final_stats is not None:
+            self.assertTrue(self.active)
+            final_stats.update(connections=self.lifetime)
 
     def verify(self, expected, *, writes):
         self.assertFalse(self.active)
@@ -168,14 +205,14 @@ class GuestDriverTests(unittest.TestCase):
             data["persistence"] = {queue: dict(saves=1, writes=1, inFlight=0, encodingFailures=0, writeFailures=0,
                                                fallbackWrites=0, fallbackFailures=0, bytes=50, totalNS=150, encodingNS=75)}
         (self.root / "client/result.json").write_text(json.dumps(data))
-        return dict(complete=True, client_to_server_bytes=100, server_to_client_bytes=200)
+        return dict(complete=True, connections=self.measured, client_to_server_bytes=100, server_to_client_bytes=200)
 
     def campaign(self):
         with patch.dict(sys.modules, qemu_sftp_fixture=self.module), patch.object(bench, "LAUNCHER_PARENT", self.parent), \
                 patch.dict(os.environ, {"REMOTEFILES_SFTP_FIXTURE": str(self.root)}, clear=True), \
                 patch.object(bench, "output", return_value="host"), \
                 patch.object(bench.shutil, "disk_usage", return_value=SimpleNamespace(free=self.host_free)), \
-                patch.object(bench, "relay", return_value=nullcontext(("34567", None))) as relay, \
+                patch.object(bench, "relay", side_effect=self.relay) as relay, \
                 patch.object(bench, "run_test", side_effect=self.client), redirect_stdout(io.StringIO()):
             bench.run(self.args)
         expected = (0, self.vm.port) if self.args.guest_image is not None else (40, None)
@@ -204,6 +241,8 @@ class GuestDriverTests(unittest.TestCase):
             self.assertEqual(row["times"]["sourceChannels"], 1)
             self.assertEqual(row["requestsPerFile"], 3)
             self.assertEqual(row["network"]["server_to_client_bytes"], 200)
+            self.assertEqual(row["network"]["lifetimeConnections"], 1)
+            self.assertEqual(row["guestPackets"]["initial_connections"], 1)
             self.assertEqual(row["guestPackets"]["observedLossPercent"], 1)
             self.assertTrue(row["verified"] and row["link"]["lossObserved"])
             self.assertFalse(row["link"]["guestInodeEvidence"])
@@ -216,6 +255,24 @@ class GuestDriverTests(unittest.TestCase):
             self.assertGreaterEqual(row["verifyMS"], row["guestVerifyMS"])
         self.assertEqual([group["n"] for group in results.summarise([self.args.output])], [2, 2])
 
+    def test_warm_control_counts_connections_opened_before_ready(self):
+        self.args.case = ["download:1:3:wide:40:warm"]
+        self.args.loss_percent = self.drops = self.measured = 0
+        self.opened = self.lifetime = 2
+        row, = self.campaign()
+        self.assertTrue(row["verified"])
+        self.assertEqual(row["network"]["connections"], 0)
+        self.assertEqual(row["network"]["lifetimeConnections"], 2)
+        self.assertEqual(row["guestPackets"]["initial_connections"], 2)
+        self.assertFalse(row["link"]["lossObserved"])
+
+    def test_extra_guest_connection_cannot_supply_the_samples_only_drop(self):
+        self.opened = 2
+        with self.assertRaisesRegex(ValueError, "2 openings, 1 relay lifetime"):
+            self.campaign()
+        self.vm.verify.assert_not_called()
+        self.assertFalse(json.loads(self.args.output.read_text())["verified"])
+
     def test_local_copy_preserves_copy_path_and_has_no_guest_metadata_or_dependencies(self):
         self.args.guest_image = self.args.loss_percent = None
         self.args.inside = True
@@ -226,6 +283,7 @@ class GuestDriverTests(unittest.TestCase):
         self.module.guest.assert_not_called()
         self.assertEqual(row["copyPath"], "copy-data")
         self.assertNotIn("guestPackets", row)
+        self.assertNotIn("lifetimeConnections", row["network"])
         self.assertNotIn("lossPercent", row["link"])
         self.assertEqual(row["runnerSHA256"], bench.runner_digest())
 

@@ -3,7 +3,7 @@
 
 The optional QEMU guest uses the same v3 XCTest binary for upload and download.
 The guest TCP frame profile spans the client process, including warm-up and teardown.
-Stream counters cover READY to SETTLED. Guest manifest readback is outside wallMS
+Stream bytes cover READY to SETTLED. Guest manifest readback is outside wallMS
 and included in verifyMS. Retired guest output consumes space until guest shutdown.
 """
 from __future__ import annotations
@@ -217,7 +217,7 @@ def checked_launch(arm, runner, *, guest=False):
 
 
 @contextlib.contextmanager
-def relay(args, root, case, target=None):
+def relay(args, root, case, target=None, *, final_stats=None):
     stats = root / "relay.json"
     target = os.environ["REMOTEFILES_SFTP_PORT"] if target is None else str(target)
     command = [sys.executable, "-B", str(ROOT / "scripts/latency_proxy.py"), "--listen", "0",
@@ -243,6 +243,8 @@ def relay(args, root, case, target=None):
                 raise TimeoutError("No byte counter snapshot")
 
             yield ready[2], snapshot
+            if final_stats is not None:
+                last_sequence = json.loads(stats.read_text())["sequence"]
         finally:
             proxy.terminate()
             try:
@@ -253,6 +255,12 @@ def relay(args, root, case, target=None):
                 raise
         if proxy.returncode != 0:
             raise RuntimeError(f"Relay exited {proxy.returncode}")
+        if final_stats is not None:
+            # SIGTERM publishes a final cumulative snapshot before cancelling active clients.
+            final = json.loads(stats.read_text())
+            if final["sequence"] <= last_sequence or final["active"]:
+                raise ValueError("Missing or undrained relay shutdown snapshot")
+            final_stats.update(final)
 
 
 def run_test(bundle, port, snapshot, timeout, fixture_env=None):
@@ -452,6 +460,18 @@ def guest_storage(cases, samples):
     return budgets
 
 
+def guest_connections(packets, net, final_stats):
+    """Reject unaccounted guest openings, including those outside READY–SETTLED."""
+    opened = packets.get("initial_connections")
+    lifetime = final_stats.get("connections")
+    measured = net.get("connections")
+    if (any(type(n) is not int for n in (opened, lifetime, measured))
+            or opened <= 0 or opened != lifetime or not 0 <= measured <= lifetime):
+        raise ValueError(f"Guest TCP connection mismatch: {opened} openings, {lifetime} relay lifetime, "
+                         f"{measured} during measurement")
+    return lifetime
+
+
 def sample(args, root, case, arm, expected, vm=None):
     remote_output = vm is not None and guest_upload(case)
     bundle, info, width, credit = arm
@@ -472,9 +492,12 @@ def sample(args, root, case, arm, expected, vm=None):
         if vm is not None:
             profile = vm.measure(rtt_ms=case.rtt, loss_percent=args.loss_percent, seed=args.seed)
             relay_case, target, fixture_env = replace(case, rtt=0), vm.port, vm.environment
+        final_stats = {} if vm is not None else None
         with profile as packets:
-            with relay(args, root, relay_case, target) as (port, snapshot):
+            with relay(args, root, relay_case, target, final_stats=final_stats) as (port, snapshot):
                 net = run_test(bundle, port, snapshot, args.timeout, fixture_env)
+        if vm is not None:
+            net["lifetimeConnections"] = guest_connections(packets, net, final_stats)
         data = json.loads((work / "result.json").read_text())
         started = time.monotonic()
         if vm is not None:

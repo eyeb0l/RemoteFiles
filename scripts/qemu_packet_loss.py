@@ -19,8 +19,9 @@ commands and never changes host traffic control.
 Only qemu_sftp_fixture.py uses --sftp-only-guest (stock guest port 22, no management login)
 and --control-stdin. The latter accepts one atomic JSON line containing loss_percent, rtt_ms,
 and seed per request, with a configured or busy response. Each controlled profile admits
-only connections opened by a fresh SYN. Late packets on retired connections pass through
-without consuming a draw, adding delay or affecting the quiet interval.
+only connections opened by a fresh SYN. initial_connections counts each opening once,
+even if the SYN is dropped and retransmitted. Late packets on retired connections pass
+through without consuming a draw, adding delay or affecting the quiet interval.
 """
 import argparse
 import asyncio
@@ -100,6 +101,11 @@ class ProfileFlows:
     def advance(self):
         self.retired.update(self.current)
         self.current.clear()
+
+    @property
+    def initial_connections(self):
+        # Entries survive FIN/RST until advance(). A repeated SYN shares its first entry.
+        return len(self.current)
 
     def admits(self, frame, to_guest):
         # matches() already validated the header and the fixed guest IP/port.
@@ -218,8 +224,11 @@ async def serve(args):
     directions = {queue: Direction(args, queue, flows) for queue in ("tx", "rx")}
 
     def snapshot():
-        return dict(seed=args.seed, loss_percent=args.loss_percent, rtt_ms=args.rtt_ms,
-                    to_guest=directions["tx"].stats, from_guest=directions["rx"].stats)
+        stats = dict(seed=args.seed, loss_percent=args.loss_percent, rtt_ms=args.rtt_ms,
+                     to_guest=directions["tx"].stats, from_guest=directions["rx"].stats)
+        if flows is not None:
+            stats["initial_connections"] = flows.initial_connections
+        return stats
 
     def report(event, **extra):
         print(json.dumps(dict(event=event, **snapshot(), **extra)), flush=True)

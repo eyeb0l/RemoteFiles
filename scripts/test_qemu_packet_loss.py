@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import Mock
 
 import qemu_packet_loss as loss
 import qemu_sftp_fixture as guest
@@ -71,16 +72,41 @@ class FilterTests(unittest.TestCase):
             flows.admits(frame(flags=0x02, sequence=2), True)
         self.assertTrue(flows.admits(frame(False, flags=0x11), False))
         self.assertTrue(flows.admits(frame(), True))  # final ACK
+        self.assertEqual(flows.initial_connections, 1)
         with self.assertRaisesRegex(ValueError, "reuse"):
             flows.admits(syn, True)
         flows.advance()
         self.assertFalse(flows.admits(frame(), True))
         self.assertFalse(flows.admits(frame(False), False))
+        self.assertEqual(flows.initial_connections, 0)
         with self.assertRaisesRegex(ValueError, "reuse"):
             flows.admits(syn, True)
 
 
 class FramingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fresh_extra_syn_counts_even_when_it_is_the_only_drop(self):
+        flows = loss.ProfileFlows()
+        self.assertTrue(flows.admits(frame(flags=0x02, payload=b""), True))
+        flows.advance()
+        syn = frame(client_port=47001, flags=0x02, payload=b"")
+        ack = frame(client_port=47001, payload=b"")
+        late = frame(flags=0x11, payload=b"")
+        extra = frame(client_port=47002, flags=0x02, payload=b"")
+        # Seed 19 drops eligible TX frame four. The retired FIN consumes
+        # no draw, so an unrelated new connection supplies the only drop.
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"".join(map(packet, (syn, syn, ack, late, extra))))
+        reader.feed_eof()
+        writer = Mock(spec=asyncio.StreamWriter)
+        tx = loss.Direction(loss.arguments(BASE), "tx", flows)
+        await tx.relay(reader, writer)
+        self.assertEqual([call.args[0] for call in writer.write.call_args_list],
+                         list(map(packet, (syn, syn, ack, late))))
+        self.assertEqual((tx.stats["matched_frames"], tx.stats["dropped_frames"]), (4, 1))
+        self.assertEqual(flows.initial_connections, 2)
+        self.assertTrue(flows.admits(extra, True))  # retry of the dropped opening
+        self.assertEqual(flows.initial_connections, 2)
+
     async def test_truncated_or_unbounded_chardev_records_cannot_be_forwarded(self):
         original = asyncio.all_tasks()
         for data, error in ((b"\x00", asyncio.IncompleteReadError), (packet(frame())[:-1], asyncio.IncompleteReadError),
@@ -224,6 +250,7 @@ class SocketTests(unittest.TestCase):
             # Seed 19 drops the fourth (data) and fifth (ACK) of these six frames.
             self.exchange("tx", syn + ack * 2 + data + ack + data, syn + ack * 2 + data)
             sample = guest.configure(self.process, 0, 0, 0)
+            self.assertEqual(sample["initial_connections"], 1)
             self.assertEqual(sample["to_guest"]["dropped_frames"], 2)
             self.assertEqual(sample["to_guest"]["dropped_data_frames"], 1)
             self.assertEqual(sample["to_guest"]["repeated_data_ranges"], 1)
@@ -249,6 +276,7 @@ class SocketTests(unittest.TestCase):
                 self.exchange(queue, frames, frames)
             samples.append(guest.configure(self.process, 0, 0, 0))
         self.assertEqual(samples[0], samples[1])
+        self.assertEqual(samples[0]["initial_connections"], 1)
         for name, count in (("to_guest", 3), ("from_guest", 2)):
             self.assertEqual(samples[0][name]["matched_frames"], count)
             self.assertEqual(samples[0][name]["dropped_frames"], 0)

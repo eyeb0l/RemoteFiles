@@ -337,6 +337,9 @@ class Fixture:
             raise ValueError("Unexpected measured packet profile")
         if any(not stats[key]["matched_frames"] or stats[key]["queued_frames"] for key in ("to_guest", "from_guest")):
             raise ValueError("Missing or undrained guest packets")
+        openings = stats.get("initial_connections")
+        if type(openings) is not int or not 0 < openings <= stats["to_guest"]["matched_frames"]:
+            raise ValueError("Missing or inconsistent guest TCP connection count")
         self.state = "verify"
 
     def verify(self, expected, *, writes):
@@ -422,6 +425,8 @@ def smoke(image):
         for percent in (0, 1):
             with vm.measure(rtt_ms=40, loss_percent=percent, seed=19) as stats:
                 vm.transfer(roundtrip)
+            if stats["initial_connections"] != 1:
+                raise ValueError("Expected a single guest TCP connection for the smoke transfer")
             vm.verify(expected, writes=True)
             repeats = sum(stats[key]["repeated_data_ranges"] for key in ("to_guest", "from_guest"))
             dropped = sum(stats[key]["dropped_frames"] for key in ("to_guest", "from_guest"))

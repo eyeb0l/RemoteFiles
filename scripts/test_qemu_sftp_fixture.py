@@ -201,7 +201,7 @@ class GuestCaseTests(unittest.TestCase):
         self.vm.stage(self.expected, {})
         self.remote = self.server.path(self.vm.tree)
         self.packet = {key: dict(matched_frames=10, queued_frames=0) for key in ("to_guest", "from_guest")}
-        self.packet.update(rtt_ms=40, loss_percent=1, seed=19)
+        self.packet.update(rtt_ms=40, loss_percent=1, seed=19, initial_connections=1)
         control = patch.object(fixture, "configure", side_effect=lambda p, r, l, s: (
             self.packet if (r, l, s) == (0, 0, 0) else dict(rtt_ms=0, loss_percent=0, seed=0)))
         self.configure = control.start()
@@ -327,6 +327,11 @@ class GuestCaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing"), self.measure():
             pass
 
+    def test_missing_opening_count_is_not_inferred_from_frame_counts(self):
+        del self.packet["initial_connections"]
+        with self.assertRaisesRegex(ValueError, "guest TCP connection count"), self.measure():
+            pass
+
     def test_unsafe_or_missing_ancestors_cannot_be_uploaded(self):
         for bad in ("../file", "/file", "sub/file", "a\\b", "a\nb", "a\x00b"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -334,7 +339,7 @@ class GuestCaseTests(unittest.TestCase):
 
 
 class SmokeTests(unittest.TestCase):
-    def run_offline(self, output, repeats):
+    def run_offline(self, output, repeats, openings=1):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "host"
             vm = fixture.Fixture(root, 23456, None)
@@ -346,7 +351,8 @@ class SmokeTests(unittest.TestCase):
                 nonlocal previous
                 packet = dict(matched_frames=100, queued_frames=0, dropped_frames=loss_percent,
                               repeated_data_ranges=repeats if loss_percent else 0)
-                current = dict(rtt_ms=rtt_ms, loss_percent=loss_percent, seed=seed, to_guest=packet, from_guest=packet)
+                current = dict(rtt_ms=rtt_ms, loss_percent=loss_percent, seed=seed,
+                               initial_connections=openings, to_guest=packet, from_guest=packet)
                 previous, result = current, previous
                 return result
 
@@ -365,6 +371,12 @@ class SmokeTests(unittest.TestCase):
         output = io.StringIO()
         with self.assertRaisesRegex(ValueError, "No repeated TCP"):
             self.run_offline(output, repeats=0)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_extra_connection_invalidates_the_single_transfer_smoke(self):
+        output = io.StringIO()
+        with self.assertRaisesRegex(ValueError, "single guest TCP connection"):
+            self.run_offline(output, repeats=1, openings=2)
         self.assertEqual(output.getvalue(), "")
 
 
