@@ -94,16 +94,16 @@ final class FolderTransferWindowTests: XCTestCase {
             var wide = window(150, 153)
             XCTAssertTrue(wide.admit(size: 0, resume: false, active: 32, reserved: 0))
             let refused = UUID()
-            XCTAssertTrue(wide.deferRead(refused, retried: false))
+            XCTAssertTrue(wide.deferOpen(refused, retried: false))
             let opened = (0..<handles).map { _ in UUID() }
             for id in opened {
                 wide.observe(.init(totalBytes: 0), id: id, size: 0, at: .now)
-                XCTAssertFalse(wide.deferRead(id, retried: false), "Even an empty read opened a handle")
+                XCTAssertFalse(wide.deferOpen(id, retried: false), "Even an empty read opened a handle")
             }
             for id in opened { wide.finish(id, size: 0, resume: false) }
             wide.drained()
             XCTAssertEqual(wide.files, min(32, max(1, handles)))
-            XCTAssertFalse(wide.deferRead(refused, retried: true))
+            XCTAssertFalse(wide.deferOpen(refused, retried: true))
             XCTAssertEqual(wide.files, 1)
         }
     }
@@ -338,7 +338,7 @@ final class FolderTransferWindowTests: XCTestCase {
         burst(&window, at: start)
         XCTAssertEqual(window.files, 200)
         let refused = UUID()
-        XCTAssertTrue(window.deferRead(refused, retried: false))
+        XCTAssertTrue(window.deferOpen(refused, retried: false))
         let accepted = (0..<7).map { _ in UUID() }
         for id in accepted { window.observe(.init(totalBytes: 1024), id: id, size: 1024, at: start + .milliseconds(500)) }
         for id in accepted {
@@ -347,7 +347,7 @@ final class FolderTransferWindowTests: XCTestCase {
         }
         window.drained()
         XCTAssertEqual(window.files, 7, "Do not reuse the larger overlap from the previous successful wave")
-        XCTAssertFalse(window.deferRead(refused, retried: true))
+        XCTAssertFalse(window.deferOpen(refused, retried: true))
         XCTAssertEqual(window.files, 1)
     }
 
@@ -747,7 +747,7 @@ final class FolderTransferWindowTests: XCTestCase {
         for expected in [100, 32] {
             let id = UUID()
             window.observe(.init(totalBytes: 1024), id: id, size: 1024, at: now + .seconds(3))
-            if expected == 100 { XCTAssertTrue(window.deferRead(UUID(), retried: false)) }
+            if expected == 100 { XCTAssertTrue(window.deferOpen(UUID(), retried: false)) }
             window.observe(late, id: id, size: 1024, at: now + .seconds(4))
             window.finish(id, size: 1024, resume: false)
             if expected == 100 { window.drained() }
@@ -1641,7 +1641,7 @@ private struct RollingServer {
             now = reply.at
             if reply.trip == 1, rejected.remove(reply.file) != nil {
                 result.refused += 1
-                if active > 1 || !aside.isEmpty, window.deferRead(id, retried: again.contains(reply.file)) {
+                if active > 1 || !aside.isEmpty, window.deferOpen(id, retried: again.contains(reply.file)) {
                     result.retried += 1
                     again.insert(reply.file)
                     aside.append(reply.file)

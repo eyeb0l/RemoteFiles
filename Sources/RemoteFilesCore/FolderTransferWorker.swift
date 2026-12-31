@@ -21,6 +21,8 @@ struct FolderFileWindow {
     private var ordinaryOnly = 0
     private var widened = false
     private var uploading = false
+    /// The width an upload first grew from. A full window of it met no refusal.
+    private var proven: Int?
     private var queueing: Queueing?
     private var refillsHeld = false
     private var unchecked = 0
@@ -139,6 +141,8 @@ struct FolderFileWindow {
             if adaptive {
                 guard let active, progress.receivedBytes == size else { return }
                 if queueing?.add(delay, active: active, opened: start) == true { decide(at: now) }
+            } else if uploading, peakDuringDrain != nil {
+                // The window that was too wide says nothing about the next one.
             } else if delay > latency + min(.milliseconds(40), latency / 4) || delay < latency / 2 {
                 // No outstanding file loses its slot or its reserved bytes.
                 backOff()
@@ -157,7 +161,9 @@ struct FolderFileWindow {
             guard case .opened(let start, .some) = report, start.duration(to: now) > late else { return nil }
             return start.duration(to: now)
         }
+        let before = files
         files = queueing?.decide(files: files, unanswered: unanswered, at: now) ?? files
+        if uploading, files > before, proven == nil { proven = before }
         guard files > Self.distantFiles else { return }
         if (queueing?.listed ?? 0) >= 512, activity.alone { limitToCapacity() } else { files = Self.distantFiles }
         if files > Self.distantFiles, !uploading { expanded = true }
@@ -170,8 +176,8 @@ struct FolderFileWindow {
     }
 
     /// One bad file says nothing lasting about the connection. If the server
-    /// is in trouble, the delay of the other files shows it. An upload has no
-    /// retry for a refused OPEN, so there fewer files should meet the refusal.
+    /// is in trouble, the delay of the other files shows it. An upload retries
+    /// a refused OPEN only once, so there fewer files should meet the refusal.
     mutating func fileFailed(lasting: Bool) {
         if lasting || uploading || !adaptive { backOff() }
     }
@@ -197,10 +203,13 @@ struct FolderFileWindow {
         latency = nil
     }
 
-    /// Called only for the transport's typed, read-only OPEN refusal. Even
-    /// a zero-byte progress callback means that the file already opened.
-    mutating func deferRead(_ id: UUID, retried: Bool) -> Bool {
+    /// Called only for the transport's typed refusal of an OPEN. Even a
+    /// zero-byte progress callback means that the file already opened.
+    mutating func deferOpen(_ id: UUID, retried: Bool) -> Bool {
         guard files > 1, reports[id] == nil else { return false }
+        // Every upload is given the ordinary window. A refusal there, or of a
+        // file that waited for the others, is not about too many open files.
+        if uploading, retried || !widened { return false }
         stopExpanding()
         if retried {
             files = 1
@@ -215,8 +224,16 @@ struct FolderFileWindow {
         // A server that accepted an ordinary window need not pay for a
         // serial retry of the whole tree after rejecting the extra handles.
         // Count only peers known to be open together around this refusal.
-        files = widened ? min(Self.ordinary, max(1, peakDuringDrain ?? 0)) : 1
-        latency = nil
+        let together = widened ? min(Self.ordinary, max(1, peakDuringDrain ?? 0)) : 1
+        if uploading {
+            // Go back to what the upload would have been without growing. If
+            // even that was too much, the ordinary window is still proven.
+            files = min(files, proven ?? together)
+            if proven != nil { proven = Self.ordinary }
+        } else {
+            files = together
+            latency = nil
+        }
         widened = false
         peakDuringDrain = nil
     }
@@ -447,8 +464,9 @@ actor FolderTransferWorker {
     private var intentTimer: Task<Void, Never>?
     private var uploadPhases: [UUID: FolderMember.State] = [:]
     /// The negative receipt is durable, but a permitted fallback is still
-    /// part of the same attempt. Count it on failure or restart, never while
-    /// the file can still finish normally.
+    /// part of the same attempt, or a refused OPEN is about to be tried again.
+    /// Count it on failure or restart, never while the file can still finish
+    /// normally.
     private var retryingPublication: Set<UUID> = []
     private var refused: [File] = []
     private var sizeCheckWidth = 1
@@ -1428,6 +1446,8 @@ extension FolderTransferWorker {
             await task.value
         } onCancel: { task.cancel() }
         schedule = nil
+        // Files that a stopped job did not try again stay refused.
+        retryingPublication.removeAll()
         try flush()
         if let fatal { throw fatal }
     }
@@ -1871,13 +1891,23 @@ extension FolderTransferWorker {
                 // the retry waiting for one that opens.
                 await openingAnswered(id, opened: false, answered: Self.answeredLookups(error))
             }
-            if error is SFTPRemoteFileService.ReadOpenRefusal, downloading, !alone, active[id] == 0, !Task.isCancelled,
-               admission.deferRead(id, retried: file.retriedOpen) {
-                // Only a read-only OPEN can be retried here, after every issued
+            let openRefused: Bool
+            if downloading {
+                openRefused = error is SFTPRemoteFileService.ReadOpenRefusal && !alone
+            } else {
+                // The journal already holds the refusal, so a crash finds no
+                // intent. The last file refused may have only refused peers.
+                openRefused = attempt?.refusedOpen == true && uploadPhases[id] == .failed && !Self.stopsJob(error) &&
+                    fatal == nil && (!alone || !refused.isEmpty)
+            }
+            if openRefused, active[id] == 0, !Task.isCancelled, admission.deferOpen(id, retried: file.retriedOpen) {
+                // Only a refused OPEN can be retried here, after every issued
                 // handle has drained. A second refusal is a normal file error.
+                // An upload starts again from its absence checks and a new intent.
                 var retry = file
                 retry.retriedOpen = true
                 refused.append(retry)
+                if !downloading { retryingPublication.insert(id) }
                 draining?(.refused(refused.count))
                 return
             }

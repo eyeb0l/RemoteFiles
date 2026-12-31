@@ -19,10 +19,14 @@ final class FolderUploadAttempt: @unchecked Sendable {
     private var recorded = Outcome.untouched
     private var preflightFailure: Error?
     private var negative = false
+    private var openRefused = false
     private var observingWrites = true
     private var writeSave: Task<Void, Error>?
     var outcome: Outcome { lock.withLock { recorded } }
     var receivedRefusal: Bool { lock.withLock { negative } }
+    /// The server answered the exclusive OPEN with a generic failure, its only
+    /// way to report too many open files. Nothing was sent after that OPEN.
+    var refusedOpen: Bool { lock.withLock { openRefused && recorded == .untouched } }
     var writeRefusalSave: Task<Void, Error>? { lock.withLock { writeSave } }
 
     /// A stop may overtake the drain of a different lookup. Retiring the
@@ -73,15 +77,17 @@ final class FolderUploadAttempt: @unchecked Sendable {
     /// Only a definite refusal can demote a committed intent. Connection
     /// failures, missing replies and failed cleanup keep their original scope.
     static func refused(_ error: Error) -> Bool {
-        let reply: SFTPMessage.Status
-        switch error {
-        case let status as SFTPMessage.Status: reply = status
-        case SFTPError.errorStatus(let status): reply = status
-        default: return false
-        }
-        switch reply.errorCode {
+        switch code(error) {
         case .noSuchFile, .permissionDenied, .failure, .badMessage, .unsupportedOperation: return true
         default: return false
+        }
+    }
+
+    private static func code(_ error: Error) -> SFTPStatusCode? {
+        switch error {
+        case let status as SFTPMessage.Status: return status.errorCode
+        case SFTPError.errorStatus(let status): return status.errorCode
+        default: return nil
         }
     }
 
@@ -90,6 +96,7 @@ final class FolderUploadAttempt: @unchecked Sendable {
         lock.withLock {
             recorded = .untouched
             negative = true
+            openRefused = Self.code(error) == .failure
         }
         try await rejected(.failed)
     }
