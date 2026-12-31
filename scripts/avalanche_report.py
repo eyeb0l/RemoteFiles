@@ -3,10 +3,11 @@
 
     python3 -B scripts/avalanche_report.py csv one.jsonl two.jsonl > samples.csv
     python3 -B scripts/avalanche_report.py summary one.jsonl --pair stock trial --runs 6
+    python3 -B scripts/avalanche_report.py summary --guest loss.jsonl --runs 3
 
 One complete campaign per file. Use public, lower-case series filenames and arm labels.
-Without --runs a whole missing final rotation cannot be inferred from the remaining
-records. No JSONL reader can identify a workload omitted entirely from the input.
+Guest reports require both arms and the complete recorded plan. Ordinary campaigns
+have no plan. Use --runs to detect a missing final rotation and check the case menu.
 """
 from __future__ import annotations
 
@@ -32,6 +33,19 @@ filesPerSecond payloadBytes payloadMbit clientBytes serverBytes requests meanOut
 maxOutstanding filesActive peakReadAllowance queueSaves queueSaveMS journalCommits journalChanges
 parentSaves mainMS cpuMS peakMiB diskWriteMB energyJ peakMainLatenessMS ticksLate16ms
 browserSamples browserP95MS browserTailMS shutdownErrors""".split()
+FRAME_COUNTS = {"matchedFrames": "Matched frames", "droppedFrames": "Dropped frames",
+                "droppedDataFrames": "Dropped data frames", "repeatedDataRanges": "Repeated data ranges"}
+FRAME_FIELDS = dict(matchedFrames="matched_frames", droppedFrames="dropped_frames",
+                    droppedDataFrames="dropped_data_frames", repeatedDataRanges="repeated_data_ranges",
+                    matchedBytes="matched_bytes", droppedBytes="dropped_bytes")
+BY_DIRECTION = {prefix + name[0].upper() + name[1:]: (direction, key)
+                for direction, prefix in (("to_guest", "toGuest"), ("from_guest", "fromGuest"))
+                for name, key in FRAME_FIELDS.items()}
+GUEST_FIELDS = """transport packetScope streamScope seed rttMS lossPercent observedLossPercent
+lossObserved guestVerifyMS""".split() + list(FRAME_COUNTS) + list(BY_DIRECTION)
+GUEST_LINK = dict(transport="qemuGuestTCP", packetScope="wholeClientProcess", streamScope="readyToSettled",
+                  guestFileCache="uncontrolled", guestInodeEvidence=False, relayRTTMS=0,
+                  jitterMS=0, stallMS=0, stallEveryBytes=0, browse=False, idleBrowser=False, counters=True)
 DECIMALS = """load1 wallMS verifiedMS stateCheckMS verifyMS firstMS enqueuedMS preparedMS discoveredMS
 filesPerSecond payloadMbit meanOutstanding queueSaveMS mainMS cpuMS peakMiB diskWriteMB energyJ
 peakMainLatenessMS browserP95MS browserTailMS""".split()
@@ -105,6 +119,67 @@ def report_case(spec):
     return case, transport
 
 
+def frame_totals(packets):
+    return {name: packets["to_guest"][key] + packets["from_guest"][key]
+            for name, key in FRAME_FIELDS.items() if name in FRAME_COUNTS}
+
+
+def check_guest(row, case):
+    link, packets = row["link"], row["guestPackets"]
+    require(case.mode in ("download", "upload")
+            and set(link) == GUEST_LINK.keys() | {"mbit", "seed", "lossPercent", "lossObserved"}
+            and all(link[k] == v for k, v in GUEST_LINK.items()) and link["guestInodeEvidence"] is False,
+            "unexpected guest profile")
+    require(set(row["settings"]) <= {"width", "credit", "adaptive"}
+            and all(not k.startswith("guest") or k in {"guestPlan", "guestPackets", "guestVerifyMS"} for k in row),
+            "unlabelled guest experiment")
+    numbers(row, "guestVerifyMS")
+    require(0 < row["guestVerifyMS"] <= row["verifyMS"], "missing or inconsistent guest verification")
+    numbers(link, "lossPercent relayRTTMS")
+    numbers(packets, "loss_percent observedLossPercent rtt_ms")
+    require(set(packets) == {"seed", "rtt_ms", "loss_percent", "observedLossPercent", "to_guest", "from_guest"}
+            and type(packets["seed"]) is int and packets["seed"] == link["seed"]
+            and packets["rtt_ms"] == case.rtt and packets["loss_percent"] == link["lossPercent"] < 100,
+            "applied guest profile differs from requested profile")
+    for d in (packets["to_guest"], packets["from_guest"]):
+        numbers(d, "queued_frames " + " ".join(FRAME_FIELDS.values()), counts=True)
+        forwarded = d["matched_frames"] - d["dropped_frames"]
+        # The filter matches Ethernet + IPv4 + TCP headers and counts a
+        # repeated range only on a forwarded frame carrying data.
+        headers = 14 + 20 + 20
+        require(set(d) == set(FRAME_FIELDS.values()) | {"queued_frames"} and not d["queued_frames"]
+                and forwarded > 0 and d["repeated_data_ranges"] <= forwarded
+                and d["repeated_data_ranges"] <= d["dropped_data_frames"] <= d["dropped_frames"]
+                and bool(d["dropped_bytes"]) == bool(d["dropped_frames"])
+                and d["dropped_bytes"] >= headers * d["dropped_frames"] + d["dropped_data_frames"]
+                and d["matched_bytes"] - d["dropped_bytes"] >= headers * forwarded + d["repeated_data_ranges"],
+                "inconsistent or undrained guest frames")
+    totals = frame_totals(packets)
+    dropped = totals["droppedFrames"]
+    require(link["lossObserved"] is bool(dropped) and bool(dropped) == bool(link["lossPercent"])
+            and math.isclose(packets["observedLossPercent"], 100 * dropped / totals["matchedFrames"]),
+            "guest loss was unobserved or inconsistent")
+
+
+def check_guest_plan(rows, arms):
+    from qemu_sftp_fixture import IMAGE_SHA256
+
+    try:
+        results.validate_guest_campaign(rows)
+    except ValueError:
+        raise Invalid("incomplete guest campaign or missing plan") from None
+    plan = rows[0]["guestPlan"]
+    require(set(plan) == {"cases", "labels", "runs"} and len(arms) == 2 and plan["labels"] == list(arms)
+            and rows[0]["case"] == plan["cases"][0]
+            and rows[0]["run"] == rows[0]["position"] == 1, "expected a paired guest plan in recorded arm order")
+    environment = rows[0]["environment"]
+    packages = json.loads((bench.ROOT / "Package.resolved").read_bytes())["pins"]
+    canonical = json.dumps(sorted(packages, key=lambda pin: pin["identity"]), sort_keys=True, separators=(",", ":"))
+    require(environment.get("guestImageSHA256") == IMAGE_SHA256
+            and environment.get("packagesSHA256") == hashlib.sha256(canonical.encode()).hexdigest()
+            and isinstance(environment.get("qemu"), str) and environment["qemu"].strip(), "invalid guest provenance")
+
+
 def check_counters(row, case, transport):
     net, requests = row["network"], row["requests"]
     numbers(net, "client_to_server_bytes server_to_client_bytes warmupErrors errors activeAtExit teardownErrors",
@@ -165,7 +240,7 @@ def check_counters(row, case, transport):
         require(row["browseNoCompletions"] is (not row["browseCompletions"]), "inconsistent browse completion flag")
 
 
-def validate(row, pins):
+def validate(row, pins, guest=False):
     require(isinstance(row, dict) and row.get("verified") is True and "unsupported" not in row and "error" not in row,
             "unsupported or unverified sample")
     check_receipt(row, pins)
@@ -174,6 +249,11 @@ def validate(row, pins):
     require(isinstance(row["load"], list) and len(row["load"]) == 3
             and all(type(v) in (float, int) and math.isfinite(v) and v >= 0 for v in row["load"]), "invalid load")
     case, transport = report_case(row["case"])
+    if guest:
+        check_guest(row, case)
+    else:
+        require("transport" not in row["link"] and not any(key.startswith("guest") for key in row)
+                and "guestImageSHA256" not in row["environment"], "guest samples require --guest")
     require(row["payloadBytes"] == case.payload(), "case count or size disagrees with payload")
     arm, settings = ARM.fullmatch(row["label"]), row["settings"]
     numbers(settings, "width credit", counts=True)
@@ -210,7 +290,7 @@ def validate(row, pins):
         require(math.isclose(row[key], value, rel_tol=1e-10, abs_tol=1e-9), f"inconsistent {key}")
 
 
-def read_campaign(path, pins, runs=None):
+def read_campaign(path, pins, runs=None, *, guest=False):
     """Keep input order for CSV, but form complete pairs by case, label and run."""
     rows, cases = [], {}
     builds, fixtures, configurations, starts = {}, {}, {}, set()
@@ -219,7 +299,7 @@ def read_campaign(path, pins, runs=None):
         for line, raw in enumerate(stream, 1):
             try:
                 row = json.loads(raw, object_pairs_hook=unique_object)
-                validate(row, pins)
+                validate(row, pins, guest)
                 spec, label, run = row["case"], row["label"], row["run"]
                 if rows:
                     first = rows[0]
@@ -247,6 +327,8 @@ def read_campaign(path, pins, runs=None):
             "missing case, arm or run, or unexpected run count")
     first_case = next(iter(cases.values()))
     arms = dict.fromkeys(sorted(first_case, key=lambda label: first_case[label][1]["position"]))
+    if guest:
+        check_guest_plan(rows, arms)
     for group in cases.values():
         for run in range(1, n + 1):
             for position, (label, _) in enumerate(bench.order(arms, run - 1), 1):
@@ -264,7 +346,7 @@ def sample(series, row):
     stats, q, folder = row["resources"], row["requests"], row.get("folder", {})
     saves = row["persistence"].values()
     browse = sorted(row["browseMS"])
-    return dict(
+    public = dict(
         series=series, order=row["position"], run=row["run"], arm=row["label"], case=row["case"],
         mbit=link["mbit"], jitterMS=link["jitterMS"], browse=int(link["browse"]), load1=row["load"][0],
         revision=build["revision"][:12], executable=build["binarySHA256"][:16], manifest=row["manifestSHA256"][:16],
@@ -283,15 +365,29 @@ def sample(series, row):
         browserSamples=len(browse), browserP95MS=browse[(95 * len(browse) - 1) // 100] if browse else None,
         browserTailMS=row.get("trailingBrowseMS"), shutdownErrors=net["teardownErrors"],
     )
+    if "guestPackets" in row:
+        public.update(guest_sample(row))
+    return public
 
 
-def extract(paths, pins, runs=None):
+def guest_sample(row):
+    link, packets = row["link"], row["guestPackets"]
+    public = dict(transport=link["transport"], packetScope=link["packetScope"], streamScope=link["streamScope"],
+                  seed=packets["seed"], rttMS=packets["rtt_ms"], lossPercent=packets["loss_percent"],
+                  observedLossPercent=packets["observedLossPercent"], lossObserved=int(link["lossObserved"]),
+                  guestVerifyMS=row["guestVerifyMS"], **frame_totals(packets))
+    for name, (direction, key) in BY_DIRECTION.items():
+        public[name] = packets[direction][key]
+    return public
+
+
+def extract(paths, pins, runs=None, *, guest=False):
     output = io.StringIO(newline="")
-    writer = csv.DictWriter(output, fieldnames=FIELDS, lineterminator="\n")
+    writer = csv.DictWriter(output, fieldnames=FIELDS + (GUEST_FIELDS if guest else []), lineterminator="\n")
     writer.writeheader()
     campaigns, names = set(), set()
     for path in paths:
-        rows, _ = read_campaign(path, pins, runs)
+        rows, _ = read_campaign(path, pins, runs, guest=guest)
         campaign = rows[0]["campaign"]
         require(path.stem not in names and campaign not in campaigns, "duplicate series or split campaign")
         names.add(path.stem)
@@ -313,19 +409,26 @@ def spread(values):
     return f"{statistics.median(values):.3f} [{min(values):.3f}, {max(values):.3f}]"
 
 
-def summary(path, pins, pair=None, runs=None):
-    rows, cases = read_campaign(path, pins, runs)
+def summary(path, pins, pair=None, runs=None, *, guest=False):
+    rows, cases = read_campaign(path, pins, runs, guest=guest)
     link = rows[0]["link"]
     browser = "competing" if link["browse"] else "idle" if link["idleBrowser"] else "off"
     rate = f"{link['mbit']} Mbit/s" if link["mbit"] else "uncapped"
+    profile = (f"Relay {rate}, jitter {link['jitterMS']} ms, seed {link['seed']}. Browser {browser}. "
+               + (f"Stall {link['stallMS']} ms every {link['stallEveryBytes']} bytes." if link["stallMS"]
+                  else "Stalls off."))
+    if guest:
+        packets = rows[0]["guestPackets"]
+        profile = (f"Transport `{link['transport']}`. Relay {rate}. No relay delay, stalls or browser. "
+                   f"Applied seed {packets['seed']}, target loss {packets['loss_percent']}%. "
+                   "The case RTT applies on the guest leg only.")
     lines = [
         f"# Avalanche Release · `{path.stem}`",
         "",
         f"{len(rows)} verified samples. Recorded revisions identify the measured builds only. "
         f"Package pins `{pins}`. Runner `{rows[0]['runnerSHA256'][:16]}`.",
         "",
-        f"Relay {rate}, jitter {link['jitterMS']} ms, seed {link['seed']}. Browser {browser}. "
-        + (f"Stall {link['stallMS']} ms every {link['stallEveryBytes']} bytes." if link["stallMS"] else "Stalls off."),
+        profile,
         "",
         "Case fields are mode, files, bytes per file, shape, added RTT in ms and SSH state. "
         "Warm primes SSH with a listing. Cold omits that warm-up. Transfer channels may still open. "
@@ -347,6 +450,18 @@ def summary(path, pins, pair=None, runs=None):
         "cpuMS": "CPU ms", "mainMS": "Main CPU ms", "peakMiB": "Peak MiB", "diskWriteMB": "Disk writes MB",
         "energyJ": "Energy J", "peakMainLatenessMS": "Peak main lateness ms",
     }
+    if guest:
+        pair = pair or rows[0]["guestPlan"]["labels"]
+        counts = [frame_totals(row["guestPackets"]) for row in rows]
+        total = {k: sum(r[k] for r in counts) for k in FRAME_COUNTS}
+        lines += ["", f"Dropped {total['droppedFrames']} of {total['matchedFrames']} matched frames, "
+                  f"including {total['droppedDataFrames']} data frames. "
+                  f"Repeated data ranges {total['repeatedDataRanges']}. "
+                  f"Frame totals cover `{link['packetScope']}`, including setup and teardown. "
+                  f"Stream bytes cover `{link['streamScope']}`. Independent guest readback is in verification, "
+                  "outside both intervals. Repeated ranges count forwarded matches after data drops. "
+                  "They do not measure all retransmissions. Remote inode independence is unproven."]
+        metrics.update(guestVerifyMS="Guest verification ms")
     if link["browse"]:
         lines += ["", "Requests and stream bytes include the competing browser. "
                   "Its p95 uses in-window completions per run. A trailing listing finishes after the wall cutoff."]
@@ -379,6 +494,12 @@ def summary(path, pins, pair=None, runs=None):
                                                  for s in settings), *suffix)
         table_row("Load > 10", *(sum(r["load1"] > 10 for r in samples[a]) for a in arms), *suffix)
         table_row("Teardown errors", *(sum(r["shutdownErrors"] for r in samples[a]) for a in arms), *suffix)
+        if guest:
+            totals = {a: {k: sum(r[k] for r in samples[a]) for k in FRAME_COUNTS} for a in arms}
+            for key, title in FRAME_COUNTS.items():
+                table_row(title + " (total)", *(totals[a][key] for a in arms), *suffix)
+            table_row("Observed frame loss", *(f"{100 * t['droppedFrames'] / t['matchedFrames']:.4f}%"
+                                               for t in totals.values()), *suffix)
         for field, title in metrics.items():
             values = {a: [r[field] for r in samples[a]] for a in arms}
             cells = [spread(values[a]) for a in arms]
@@ -407,13 +528,14 @@ def main(argv=None):
     report.add_argument("--pair", nargs=2, metavar=("BEFORE", "AFTER"), help="compare two exact arm labels by run")
     for command in (raw, report):
         command.add_argument("--runs", type=int, help="require this many runs per case and arm")
+        command.add_argument("--guest", action="store_true", help="require a paired QEMU guest plan and report frame loss")
     args = parser.parse_args(argv)
     try:
         pins = bench.sha256(bench.ROOT / "Package.resolved")
         if args.action == "csv":
-            output = extract(args.files, pins, args.runs)
+            output = extract(args.files, pins, args.runs, guest=args.guest)
         else:
-            output = summary(args.file, pins, args.pair, args.runs)
+            output = summary(args.file, pins, args.pair, args.runs, guest=args.guest)
     except Invalid as error:
         parser.error(str(error))
     except (OSError, UnicodeError):
