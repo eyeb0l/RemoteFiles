@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -778,6 +779,7 @@ class QueueScreenTests(unittest.TestCase):
             stack.enter_context(patch.object(lab, name, self.home))
         for name in ("run", "running_fixture", "authorize", "proxy", "apply_look", "crash_reports", "stream"):
             stack.enter_context(patch.object(lab, name, side_effect=AssertionError("Unexpected " + name)))
+        self.read_identity = lab.source_identity
         stack.enter_context(patch.object(lab, "source_identity", return_value={"inputs": "same"}))
         stack.enter_context(patch.object(lab, "resolve_device", return_value=self.device))
         stack.enter_context(patch.object(lab, "wait_ready", return_value=self.device))
@@ -790,8 +792,9 @@ class QueueScreenTests(unittest.TestCase):
         host = products / f"Release-{sdk}/RemoteFilesTestHost.app"
         bundle = host / "PlugIns/RemoteFilesTests.xctest"
         bundle.mkdir(parents=True, exist_ok=True)
-        (host / "RemoteFilesTestHost").touch()
-        (bundle / "RemoteFilesTests").touch()
+        self.executables = (host / "RemoteFilesTestHost", bundle / "RemoteFilesTests")
+        for binary in self.executables:
+            binary.write_bytes(binary.name.encode())
         self.source = products / f"RemoteFilesCoreCI_{sdk}27.3-arm64.xctestrun"
         target = {"BlueprintName": "RemoteFilesTests", "TestHostBundleIdentifier": lab.LAB_BUNDLE + "TestHost",
                   "TestHostPath": f"__TESTROOT__/Release-{sdk}/RemoteFilesTestHost.app",
@@ -806,6 +809,7 @@ class QueueScreenTests(unittest.TestCase):
         self.write_plan(folder / "DerivedData/Build/Products", sdk, overrides=overrides, v2=v2)
         details = dict(inputs="same", scheme="RemoteFilesCoreCI", configuration="Release", bundle=lab.LAB_BUNDLE,
                        packages_sha256="a" * 64, package_resolved_sha256="b" * 64,
+                       queue_executables_sha256={p.name: lab.hashlib.sha256(p.read_bytes()).hexdigest() for p in self.executables},
                        sdk=sdk, xctestrun=str(self.source), xctestrun_sha256=lab.hashlib.sha256(self.source.read_bytes()).hexdigest())
         (folder / "manifest.json").write_text(json.dumps({**details, **changes}))
 
@@ -825,19 +829,17 @@ class QueueScreenTests(unittest.TestCase):
                        f"Test Case '-[RemoteFilesTests.QueueScreenTests {method}]' passed (0.3 seconds).\n")
         return 0, False
 
-    def mock_build(self, sim, existing_only=False, *, count=1, overrides=None):
-        # Fake the copy and both launchers. Exercise the real workspace pin sync and manifest selection.
+    def mock_build(self, sim, existing_only=False, *, count=1, overrides=None, on_lock=None, during_copy=None):
+        # Only the underlying commands are fake. Exercise input enumeration, pin sync and manifest selection.
         repo = self.home / "repo"
         overlay = repo / "Tests/DeviceAcceptance/QueueScreenTests.swift"
         overlay.parent.mkdir(parents=True, exist_ok=True)
         overlay.write_text("// mock")
-        lab.source_identity.return_value.update(head="test-sha", branch="sample", dirty=False)
-        lab.run.side_effect = None
+        (repo / "Tests/RemoteFilesCoreTests").mkdir(parents=True, exist_ok=True)
+        (repo / "Package.resolved").write_text('{"pins":[]}')
         sdk = "iphonesimulator" if sim else "iphoneos"
         home = self.home / ("build-simulator" if sim else "build")
         source = home / "source"
-        (source / "Tests/RemoteFilesCoreTests").mkdir(parents=True, exist_ok=True)
-        (source / "Package.resolved").write_text('{"pins":[]}')
         products = home / "DerivedData/Build/Products"
         debug = {"TestHostPath": f"__TESTROOT__/Debug-{sdk}/RemoteFilesTestHost.app"}
         self.write_plan(products, sdk, overrides=debug)
@@ -845,6 +847,33 @@ class QueueScreenTests(unittest.TestCase):
         os.utime(stale, (time.time() + 3600,) * 2)
         unrelated = products / f"RemoteFiles_{sdk}27.3-arm64.xctestrun"
         unrelated.touch()
+
+        exclusive = lab.exclusive
+
+        @contextlib.contextmanager
+        def locked(name, **kwargs):
+            with exclusive(name, **kwargs):
+                if on_lock:
+                    on_lock(overlay)
+                yield
+
+        def run(command, **kwargs):
+            if command[0] == "rsync":
+                self.assertTrue(lab.lock_holders("build"))
+                shutil.rmtree(source)
+                shutil.copytree(repo, source)
+                if during_copy:
+                    during_copy(source / overlay.relative_to(repo))
+            elif command[0] == "python3":
+                self.assertEqual(command[2], "scripts/generate-project.py")
+            elif command[:2] == ["git", "hash-object"]:
+                blobs = [lab.hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in kwargs["input"].splitlines()]
+                return SimpleNamespace(stdout="\n".join(blobs))
+            elif command[0] == "git" and command[2] == "ls-files":
+                tree = Path(command[1].removeprefix("--work-tree="))
+                return SimpleNamespace(stdout="\0".join(str(p.relative_to(tree)) for p in tree.rglob("*") if p.is_file()))
+            else:
+                self.fail(f"Unexpected command: {command}")
 
         def produce(*args, **kwargs):
             self.assertTrue(lab.lock_holders("build"))
@@ -857,11 +886,15 @@ class QueueScreenTests(unittest.TestCase):
             return 0, False
 
         lab.stream.side_effect = produce
+        lab.run.side_effect = run
         destination = ["--simulator", self.simulator] if sim else ["--device", "iPad"]
         with patch.object(lab, "ROOT", repo), patch.object(lab, "modern_python", return_value="python3"), \
+                patch.object(lab, "exclusive", locked), patch.object(lab, "git", side_effect=lambda cmd, *args: "" if cmd == "status" else "test-sha"), \
                 patch.object(lab, "lab_rewrites", return_value=[]), patch.object(lab, "add_lab_idle_timer", return_value=[]):
             args = destination + ["build", "--scheme", "RemoteFilesCoreCI", "--configuration", "Release", "--jobs", "1"]
-            return lab.main(args + (["--no-provisioning-updates"] if existing_only else []))
+            lab.source_identity.return_value.update(self.read_identity())  # The original checkout when testing this receipt.
+            with patch.object(lab, "source_identity", self.read_identity):
+                return lab.main(args + (["--no-provisioning-updates"] if existing_only else []))
 
     def test_build_keeps_device_products_separate_and_records_the_pins(self):
         for sim, existing_only in ((True, False), (False, True), (False, False)):
@@ -877,10 +910,42 @@ class QueueScreenTests(unittest.TestCase):
             self.assertTrue(fresh)
             self.assertEqual((manifest["sdk"], manifest["xctestrun"]), (sdk, str(self.source)))
             self.assertEqual(manifest["xctestrun_sha256"], lab.hashlib.sha256(self.source.read_bytes()).hexdigest())
+            self.assertEqual(manifest["queue_executables_sha256"],
+                             {p.name: lab.hashlib.sha256(p.read_bytes()).hexdigest() for p in self.executables})
             self.assertEqual(manifest["packages_sha256"], lab.hashlib.sha256(b"[]").hexdigest())
             self.assertEqual(manifest["package_resolved_sha256"], lab.hashlib.sha256(b'{"pins":[]}').hexdigest())
             self.assertEqual(manifest["suites"], ["QueueScreenTests.swift"])
         self.assertEqual([call.args for call in lab.resolve_device.call_args_list], [("iPad",), ("iPad",)])
+
+    def test_build_captures_queued_changes_and_uses_only_the_verified_overlay(self):
+        live = self.home / "repo/Tests/DeviceAcceptance/QueueScreenTests.swift"
+        copied = self.home / "build-simulator/source/Tests/RemoteFilesCoreTests/QueueScreenTests.swift"
+        copy = shutil.copy2
+
+        def edit_before_overlay(suite, target):
+            if target == copied.parent:
+                live.write_text("// edited after verification")
+            return copy(suite, target)
+
+        with patch.object(shutil, "copy2", edit_before_overlay):
+            self.assertEqual(self.mock_build(True, on_lock=lambda suite: suite.write_text("// edited while queued")), 0)
+        self.assertEqual(live.read_text(), "// edited after verification")
+        self.assertEqual(copied.read_text(), "// edited while queued")
+        with self.assertRaisesRegex(lab.LabError, "sources differ"):
+            lab.lab_manifest(False, simulator=True)  # A second checkout with the pre-lock contents.
+
+    def test_build_rejects_mixed_or_extra_snapshot_inputs_before_generation(self):
+        home = self.home / "build-simulator"
+        home.mkdir()
+        for edit in (lambda suite: suite.write_text("// changed during copy"),
+                     lambda suite: suite.with_name("Extra.swift").write_text("// new untracked input"),
+                     lambda suite: suite.unlink()):
+            (home / "manifest.json").write_text("{}")
+            lab.run.reset_mock()
+            self.assertNotEqual(self.mock_build(True, during_copy=edit), 0)
+            self.assertFalse((home / "manifest.json").exists())
+            self.assertFalse(any(call.args[0][0] == "python3" for call in lab.run.call_args_list))
+            lab.stream.assert_not_called()
 
     def test_build_refuses_missing_ambiguous_and_debug_plans(self):
         for options in ({"count": 0}, {"count": 2}, {"overrides": {"TestHostPath": "__TESTROOT__/Debug-iphonesimulator/RemoteFilesTestHost.app"}}):
@@ -904,7 +969,7 @@ class QueueScreenTests(unittest.TestCase):
 
     def test_guest_passes_only_the_disposable_data_key_under_all_three_locks(self):
         self.manifest(simulator=False)
-        self.record = dict(self.sample, direction="upload", platform="device", transport="sftp")
+        self.record = dict(self.sample, direction="upload", platform="device", transport="sftp", systemVersion=self.device["os"])
         lab.stream.side_effect = self.run_sample
         with tempfile.TemporaryDirectory(prefix="remotefiles-openssh.", dir=self.home) as root:
             self.keys(Path(root))
@@ -921,9 +986,25 @@ class QueueScreenTests(unittest.TestCase):
         self.assertFalse(list(self.source.parent.glob(".lab-*")))
         self.assertIsNone(lab.lock_holders("fixture"))
 
+    def test_physical_measurement_uses_the_refreshed_os_with_only_trailing_zeroes_ignored(self):
+        self.manifest(simulator=False)
+        args = ["--device", "iPad", "test", "--queue-screen", "download"]
+        lab.stream.side_effect = self.run_sample
+        for refreshed, reported, valid in (("27.2.1", "27.2", False), ("27.2", "27.2.1", False),
+                                         ("27.2.0", "27.2", True), ("27.2", "27.2.0", True), ("27.0.0", "27.0", True)):
+            with self.subTest(refreshed=refreshed, reported=reported):
+                before = set(self.home.glob("*/summary.json"))
+                lab.wait_ready.return_value = dict(self.device, os=refreshed)
+                self.record = dict(self.sample, platform="device", systemVersion=reported)
+                self.assertEqual(lab.main(args) == 0, valid)
+                evidence, = set(self.home.glob("*/summary.json")) - before
+                summary = json.loads(evidence.read_bytes())
+                self.assertEqual(summary["device"]["os"], refreshed)
+                self.assertEqual(summary["runs"][0]["queue_screen"], self.record if valid else None)
+
     def test_guest_refuses_a_missing_host_profile_and_rejects_a_relay_before_or_after_the_run(self):
         self.manifest(simulator=False)
-        self.record = dict(self.sample, transport="sftp", platform="device")
+        self.record = dict(self.sample, transport="sftp", platform="device", systemVersion=self.device["os"])
         with tempfile.TemporaryDirectory(prefix="remotefiles-openssh.", dir=self.home) as root:
             self.keys(Path(root))
             args = ["--device", "iPad", "test", "--queue-screen", "download", "--queue-guest", root, "100.64.0.1:2048"]
@@ -972,7 +1053,7 @@ class QueueScreenTests(unittest.TestCase):
 
     def test_guest_rejects_a_different_direct_ipad_in_both_orders_and_a_replaced_peer(self):
         self.manifest(simulator=False)
-        self.record = dict(self.sample, transport="sftp", platform="device")
+        self.record = dict(self.sample, transport="sftp", platform="device", systemVersion=self.device["os"])
         other = dict(self.peer, ID="node-2", DNSName="other-ipad.example.ts.net.")
         relay = dict(self.peer, CurAddr="", Relay="lhr")
         with tempfile.TemporaryDirectory(prefix="remotefiles-openssh.", dir=self.home) as root:
@@ -1046,7 +1127,7 @@ class QueueScreenTests(unittest.TestCase):
         args = ["--simulator", self.simulator, "test", "--queue-screen", "download"]
         for invalid in ({"configuration": "Debug"}, {"sdk": "iphoneos"}, {"scheme": "RemoteFiles"},
                         {"packages_sha256": None}, {"packages_sha256": "stale"}, {"package_resolved_sha256": None},
-                        {"xctestrun_sha256": None}):
+                        {"xctestrun_sha256": None}, {"queue_executables_sha256": None}, {"queue_executables_sha256": {}}):
             self.manifest(**invalid)
             self.assertNotEqual(lab.main(args), 0)
         for overrides in ({"TestHostBundleIdentifier": lab.PRODUCTION_BUNDLE},
@@ -1076,7 +1157,14 @@ class QueueScreenTests(unittest.TestCase):
         extra.write_bytes(self.source.read_bytes())
         self.assertNotEqual(lab.main(args), 0, "ambiguous plans")
         extra.unlink()
-        binary = self.source.parent / "Release-iphonesimulator/RemoteFilesTestHost.app/PlugIns/RemoteFilesTests.xctest/RemoteFilesTests"
+        for binary in self.executables:
+            with self.subTest(replaced=binary.name):
+                replacement = self.home / binary.name
+                replacement.write_bytes(b"other build")
+                replacement.replace(binary)
+                self.assertNotEqual(lab.main(args), 0, "regular executable replaced at the same path")
+                self.manifest()
+        binary = self.executables[1]
         binary.unlink()
         self.assertNotEqual(lab.main(args), 0, "missing test bundle executable")
         debug = self.home / "Debug"
@@ -1111,7 +1199,8 @@ class QueueScreenTests(unittest.TestCase):
         for key, values in {
             "measurementVersion": (1, 2.0), "verifiedFiles": (100.0,), "activeFrames": (10,),
             "firstVisibleMS": (0, -1, 201, float("nan"), float("inf"), True),
-            "gapsOverTwiceIdle": (-1, 0, True, 1.5, 11), "lowPower": ("false", 0),
+            "elapsedMS": (246, 1000), "p95GapMS": (39,),
+            "gapsOverTwiceIdle": (-1, 0, True, 1.5, 5, 10, 11), "lowPower": ("false", 0),
             "thermalStart": (-1, 4, False), "thermalEnd": (1.0, "nominal"), "systemVersion": (None, " ", 27.2),
             "estimatedRefreshGaps": (False, 0, 8, 10), "excludedRefreshGaps": (-1, True, 2),
             "estimatedMissedRefreshes": (-1, 2, 3.0), "estimatedMissedRefreshShare": (0.3, 1, False, float("nan")),
@@ -1126,6 +1215,28 @@ class QueueScreenTests(unittest.TestCase):
         stall = dict(self.sample, estimatedMissedRefreshes=27, estimatedMissedRefreshShare=0.75)
         self.assertEqual(parsed(stall), stall)
 
+    def test_timing_window_bounds_use_the_swift_quantile_ranks_and_strict_threshold(self):
+        args = SimpleNamespace(queue_screen="download", queue_guest=None, simulator=self.simulator)
+
+        def check(valid, **changes):
+            record = dict(self.sample, **changes)
+            self.assertEqual(lab.queue_screen_result("DEVICE_QUEUE_SCREEN " + json.dumps(record), args), record if valid else None)
+
+        # Ten gaps: at most six times 17, three times 34.2 and one time 40.5.
+        check(True, elapsedMS=245.1 + 1e-8)
+        check(False, elapsedMS=245.1 + 1e-4)
+        check(True, gapsOverTwiceIdle=4)
+        # With twenty gaps, ranks 11 and 19 are the upper median and p95. Exactly 34 ms is short.
+        twenty = dict(frames=20, idleMedianMS=16.5, estimatedRefreshGaps=19, estimatedMissedRefreshShare=3 / 22)
+        check(True, **twenty, p95GapMS=34, gapsOverTwiceIdle=1)
+        check(False, **twenty, p95GapMS=34, gapsOverTwiceIdle=2)
+        check(False, **twenty, p95GapMS=35, gapsOverTwiceIdle=1)
+        check(True, **twenty, p95GapMS=35, gapsOverTwiceIdle=2)
+        check(True, **twenty, medianGapMS=34, gapsOverTwiceIdle=9)
+        check(False, **twenty, medianGapMS=34, gapsOverTwiceIdle=10)
+        check(True, **twenty, medianGapMS=35, gapsOverTwiceIdle=10)
+        check(False, **twenty, medianGapMS=35, gapsOverTwiceIdle=9)
+
     def test_missing_duplicate_or_mislabelled_evidence_fails_even_when_xctest_passes(self):
         self.manifest()
         args = ["--simulator", self.simulator, "test", "--queue-screen", "download"]
@@ -1134,6 +1245,7 @@ class QueueScreenTests(unittest.TestCase):
                        dict(self.sample, maxGapMS=0), dict(self.sample, platform="device"), dict(self.sample, activeFrames=9.5),
                        dict(self.sample, medianGapMS=45), dict(self.sample, enqueueMS=201), dict(self.sample, firstVisibleMS=201),
                        dict(self.sample, measurementVersion=1), dict(self.sample, estimatedMissedRefreshShare=0),
+                       dict(self.sample, elapsedMS=1000), dict(self.sample, gapsOverTwiceIdle=10),
                        "duplicate"):
             def run(command, log, *_, **kwargs):
                 line = "DEVICE_QUEUE_SCREEN " + json.dumps(self.sample if record == "duplicate" else record) + "\n"

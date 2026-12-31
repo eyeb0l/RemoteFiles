@@ -1300,15 +1300,32 @@ BUILD_INPUTS = ("App", "Fixtures", "Package.resolved", "Package.swift", "RemoteF
                 "scripts/generate-project.py")
 
 
+def build_inputs_digest(tree):
+    """Use this checkout's index, but enumerate and hash the actual files in each tree independently."""
+    tree = tree.resolve()
+    names = run(["git", f"--work-tree={tree}", "ls-files", "-z", "-co", "--exclude-standard", "--", *BUILD_INPUTS],
+                cwd=ROOT).stdout.split("\0")
+    files = []
+    for name in sorted(set(names)):
+        if not name or name.endswith(".md"):
+            continue
+        path = tree / name
+        if "\n" in name or path.resolve() != path:
+            raise LabError(f"Cannot verify a linked or multiline build input: {name!r}")
+        if path.is_file():  # A tracked deletion is represented by its absence.
+            files.append(name)
+    blobs = run(["git", "hash-object", "--stdin-paths", "--no-filters"], cwd=ROOT,
+                input="".join(f"{tree / name}\n" for name in files)).stdout.split()
+    if not files or len(blobs) != len(files):
+        raise LabError("Could not fingerprint every lab build input.")
+    return hashlib.sha256("\n".join(f"{blob} {name}" for name, blob in zip(files, blobs)).encode()).hexdigest()
+
+
 def source_identity():
     """Head and branch for the record; `inputs` is a digest of the build inputs' current content, tracked or not."""
-    files = run(["git", "ls-files", "-z", "-co", "--exclude-standard", "--", *BUILD_INPUTS], cwd=ROOT).stdout.split("\0")
-    files = sorted(name for name in files if name and not name.endswith(".md") and (ROOT / name).is_file())
-    blobs = run(["git", "hash-object", "--stdin-paths"], cwd=ROOT, input="\n".join(files) + "\n").stdout.split()
-    digest = hashlib.sha256("\n".join(f"{blob} {name}" for name, blob in zip(files, blobs)).encode()).hexdigest()
     dirty = bool(git("status", "--porcelain=v1", "--", *BUILD_INPUTS))
     return {"head": git("rev-parse", "HEAD"), "branch": git("rev-parse", "--abbrev-ref", "HEAD"), "dirty": dirty,
-            "inputs": digest, "worktree": str(ROOT)}
+            "inputs": build_inputs_digest(ROOT), "worktree": str(ROOT)}
 
 
 def lab_rewrites(source, bundle, stamp):
@@ -1362,7 +1379,6 @@ def build(args):
     from local_build import sync_resolved_pins
 
     device = resolve_device(args.device) if args.device else None
-    identity = source_identity()
     bundle = LAB_BUNDLE  # never the owner's: a lab build installs beside RemoteFiles, not over it
     build_home = HOME / ("build-simulator" if args.simulator else "build")
     source, derived = build_home / "source", build_home / "DerivedData"
@@ -1370,6 +1386,7 @@ def build(args):
     sdk = "iphonesimulator" if args.simulator else "iphoneos"
     out = evidence_dir("build")
     with exclusive("build", wait=args.wait_lock):
+        identity = source_identity()
         # The products are about to change: no install or test may use the old manifest's paths from here on.
         with contextlib.suppress(FileNotFoundError):
             (build_home / "manifest.json").unlink()
@@ -1378,7 +1395,9 @@ def build(args):
         run(["rsync", "-rlpc", "--delete", "--exclude", ".git", "--exclude", ".build", "--exclude", "DerivedData*",
              "--exclude", "*.xcresult", "--exclude", ".swiftpm", "--exclude", "__pycache__", "--filter", ":- .gitignore",
              f"{ROOT}/", f"{source}/"], timeout=600)
-        suites = sorted(glob.glob(str(ROOT / "Tests/DeviceAcceptance/*.swift")))
+        if build_inputs_digest(source) != identity["inputs"] or source_identity() != identity:
+            raise LabError("The lab snapshot does not match the checkout. Check for edits during the copy and rebuild.")
+        suites = sorted((source / "Tests/DeviceAcceptance").glob("*.swift"))
         for suite in suites:
             shutil.copy2(suite, source / "Tests/RemoteFilesCoreTests")
         run([modern_python(), "-B", "scripts/generate-project.py"], cwd=source)
@@ -1423,8 +1442,9 @@ def build(args):
                            f"\nFull log: {out / 'build.log'}")
         source_plan = unique_test_plan(products, args.scheme, sdk)
         payload = source_plan.read_bytes()
+        executables = {}
         if args.scheme == "RemoteFilesCoreCI" and args.configuration == "Release":
-            read_test_plan(payload, products, queue_sdk=sdk)
+            _, _, executables = read_test_plan(payload, products, queue_sdk=sdk)
         apps = [p for p in glob.glob(str(products / f"{args.configuration}-{sdk}/*.app")) if not p.endswith("-Runner.app")]
         manifest = {"stamp": stamp, "bundle": bundle, "scheme": args.scheme, "configuration": args.configuration, **identity,
                     "suites": [Path(s).name for s in suites], "rewritten": changed, "xctestrun": str(source_plan),
@@ -1432,6 +1452,8 @@ def build(args):
                     "apps": apps, "sdk": sdk, "packages_sha256": pins, "package_resolved_sha256": resolved,
                     "built": datetime.datetime.now().isoformat(timespec="seconds"),
                     "seconds": round(time.monotonic() - started), "log": str(out / "build.log")}
+        if executables:
+            manifest["queue_executables_sha256"] = executables
         (build_home / "manifest.json").write_text(json.dumps(manifest, indent=2))
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     print(f"Built in {manifest['seconds']} s, build {stamp}: {manifest['xctestrun']}")
@@ -1867,7 +1889,30 @@ def queue_guest_environment(root, endpoint):
             QUEUE_SCREEN + "_PIN": pin, QUEUE_SCREEN + "_KEY": client + "\n"}
 
 
-def queue_screen_result(text, args):
+def consistent_queue_window(result):
+    """Bound the sum of all callback gaps using QueueTiming's sorted ranks and long-gap count."""
+    count = result["frames"]
+    short = count - result["gapsOverTwiceIdle"]
+    threshold = 2 * result["idleMedianMS"] + 1
+    if short < 0:
+        return False
+    # One-based ranks. A gap above the threshold must lie strictly after the short prefix.
+    ranks = ((count // 2 + 1, result["medianGapMS"]), ((count * 95 - 1) // 100 + 1, result["p95GapMS"]),
+             (count, result["maxGapMS"]))
+    covered, previous, upper_ms = 0, 0, 0
+    for rank, gap in ranks:
+        if gap < previous or (rank == covered and gap != previous) or (rank > short) != (gap > threshold):
+            return False
+        if covered < short < rank:
+            upper_ms += (short - covered) * threshold
+            covered = short
+        upper_ms += (rank - covered) * gap
+        covered, previous = rank, gap
+    # The last idle tick precedes admission and the final tick follows drain. Allow 1 ns for rounding.
+    return result["elapsedMS"] <= upper_ms + 1e-6
+
+
+def queue_screen_result(text, args, *, device_os=None):
     """Accept complete v2 samples only. V1 callback gaps had a polling-dependent tail."""
     lines = re.findall(r"^DEVICE_QUEUE_SCREEN (.*)$", text, re.M)
     expected = {"measurementVersion": 2, "direction": args.queue_screen, "transport": "sftp" if args.queue_guest else "component",
@@ -1891,15 +1936,16 @@ def queue_screen_result(text, args):
             or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", result["systemVersion"])
             or any(type(result.get(k)) is not int or result[k] not in range(4) for k in ("thermalStart", "thermalEnd"))):
         return None
+    if device_os and (not isinstance(device_os, str)
+                      or re.sub(r"(?:\.0)+$", "", device_os) != re.sub(r"(?:\.0)+$", "", result["systemVersion"])):
+        return None
     missed, eligible, share = result["estimatedMissedRefreshes"], result["estimatedRefreshGaps"], result.get("estimatedMissedRefreshShare")
     if (type(share) not in (int, float) or not 0 <= share < 1 or abs(share - missed / (eligible + missed)) > 1e-12
             or eligible + result["excludedRefreshGaps"] != result["frames"]):
         return None
     if not (result["scrollFrames"] <= result["visibleFrames"] <= result["activeFrames"] < result["frames"]
-            and result["medianGapMS"] <= result["p95GapMS"] <= result["maxGapMS"]
             and max(result["enqueueMS"], result["firstVisibleMS"]) <= result["elapsedMS"]
-            and result["gapsOverTwiceIdle"] <= result["frames"]
-            and bool(result["gapsOverTwiceIdle"]) == (result["maxGapMS"] > 2 * result["idleMedianMS"] + 1)):
+            and consistent_queue_window(result)):
         return None
     return result
 
@@ -1915,6 +1961,7 @@ def read_test_plan(payload, products, *, queue_sdk=None):
             targets += configuration.get("TestTargets", [])
     else:
         targets = [value for key, value in plan.items() if not key.startswith("__") and isinstance(value, dict)]
+    executables = {}
     if queue_sdk:
         if (len(targets) != 1 or targets[0].get("BlueprintName") != "RemoteFilesTests"
                 or targets[0].get("IsUITestBundle") or targets[0].get("UseDestinationArtifacts")
@@ -1932,7 +1979,9 @@ def read_test_plan(payload, products, *, queue_sdk=None):
         for binary in (host / "RemoteFilesTestHost", bundle / "RemoteFilesTests"):
             if not binary.is_file() or binary.resolve() != products.resolve() / binary.relative_to(products):
                 raise LabError("The queue's Release executables are missing or redirected. Rebuild the lab.")
-    return plan, targets
+            with binary.open("rb") as handle:
+                executables[binary.name] = digest(handle)
+    return plan, targets, executables
 
 
 @contextlib.contextmanager
@@ -1953,7 +2002,9 @@ def configured_xctestrun(xctestrun, environment, label, *, queue_manifest=None):
     payload = source.read_bytes()
     if sdk and hashlib.sha256(payload).hexdigest() != queue_manifest.get("xctestrun_sha256"):
         raise LabError("The queue test plan does not match its build receipt. Rebuild the lab.")
-    plan, targets = read_test_plan(payload, source.parent, queue_sdk=sdk)
+    plan, targets, executables = read_test_plan(payload, source.parent, queue_sdk=sdk)
+    if sdk and executables != queue_manifest.get("queue_executables_sha256"):
+        raise LabError("The queue's Release executables do not match their build receipt. Rebuild the lab.")
     # The UI runner is not the foreground app. Never forward fixture keys or arbitrary --env values.
     idle_settings = {key: environment[key] for key in IDLE_TIMER_KEYS if key in environment}
     for target in targets:
@@ -2092,6 +2143,8 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
     try:
         if not args.simulator:
             device = wait_ready(device, args.wait)
+            if args.queue_screen:
+                summary["device"].update({k: device[k] for k in summary["device"] if device.get(k) is not None})
         if args.queue_guest:
             peer_id = assert_direct_tailnet(device)
             environment.update(queue_guest_environment(*args.queue_guest))
@@ -2149,7 +2202,7 @@ def run_tests(args, device, targets, channel, transfers, fixture, locks):
                    "markers": sorted(set(re.findall(r"^(DEVICE_[A-Z_]+ .*)$", text, re.M)))[:40]}
             if args.queue_screen:
                 run["markers"] = []  # Keep only validated measurements in the summary.
-                run["queue_screen"] = queue_screen_result(text, args)
+                run["queue_screen"] = queue_screen_result(text, args, device_os=summary["device"].get("os"))
                 if not run["queue_screen"]:
                     problems.append("Expected one verified foreground queue sample for this platform and transport.")
                 if args.queue_guest:

@@ -61,9 +61,10 @@ scripts/device-lab.py --device "$UDID" test --queue-screen download
 scripts/device-lab.py --device "$UDID" test --queue-screen upload
 ```
 
-Each test runs one direction in the separate lab test host. The lab requires a fresh build, one newly
-generated plan matching its recorded SHA-256 and the expected Release host and bundle executables. A busy lab
-lock or locked device stops the sample. The default `component` transport runs real managed queues and scrolling
+Each test runs one direction in the separate lab test host. The lab requires a fresh build and one newly
+generated plan. Before launch it checks the recorded SHA-256 of the plan and of both Release executables
+(`RemoteFilesTestHost` and `RemoteFilesTests`). Rebuild once if the queue receipt lacks these hashes. A busy
+lab lock or locked device stops the sample. The default `component` transport runs real managed queues and scrolling
 lists with immediate local file operations. Its downloads use the serial fallback. For `sftp` on a physical device,
 add `--queue-guest ROOT TAILNET_IP:PORT` only for an assigned, isolated `rfbench` fixture on this Mac. Its owner
 stages the synthetic files, verifies the result and retires the output. See [the fixture contract](../Tests/DeviceAcceptance/QueueScreenTests.swift).
@@ -80,6 +81,9 @@ effective period (`targetTimestamp - timestamp`), round to the nearest whole slo
 as `estimatedMissedRefreshes`. Exclude unusable pairs and period changes exceeding 5% of the shorter period.
 `estimatedMissedRefreshShare` divides the estimate by the sum of estimated misses and eligible intervals
 (`estimatedRefreshGaps`). These measurements describe scheduling and cannot establish rendered frame rate.
+The lab rejects samples whose callback gap ranks and long-gap count contradict each other or cannot cover
+the elapsed window. On hardware it also compares the reported OS with the refreshed device record when
+available, treating trailing zero version components as equivalent.
 
 ## Suites
 
@@ -128,7 +132,9 @@ effect (for example by polling the server), because the lab acts after the line 
 
 Locks in `~/Library/Developer/RemoteFilesDeviceLab/locks` name their holder. A build is exclusive of installs
 and tests reading its products, and removes the previous build's manifest before it changes them, so nothing
-installs half-built products. One run at a time uses a device, and one uses the fixture's faults and files.
+installs half-built products. The builder fingerprints inputs after acquiring the lock, verifies the snapshot
+against the checkout before generation and takes the acceptance tests from that snapshot.
+One run at a time uses a device, and one uses the fixture's faults and files.
 The lab only installs its own app; it has no way to build or install over the owner's RemoteFiles.
 
 The fixture's daemons listen on loopback and are reached through the proxy on the tailnet address, so a peer
