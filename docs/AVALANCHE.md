@@ -35,7 +35,7 @@ python3 -B scripts/benchmark_avalanche.py run \
 python3 -B scripts/benchmark_avalanche.py summary "$lab/comparison.jsonl"
 ```
 
-Two arms alternate AB/BA. For larger sets the runner rotates the starting arm, reversing after each full rotation. Each sample uses a new test process, destination and loopback relay. Arm hashes are checked before running. The isolated launcher creates ephemeral client and server keys, pins the exact host key, uses the SFTP subsystem and owns cleanup. The default ports are 36512 and 36513. Set `--port` to reserve another adjacent pair. The fixtures are disposable. Use no real profiles, credentials, directories or servers.
+Two arms alternate AB/BA. For larger sets the runner rotates the starting arm, reversing after each full rotation. Each sample uses a new test process, destination and loopback relay. The runner checks the test executable, build receipt and Python and shell drivers before and after each successful sample. The isolated launcher creates ephemeral client and server keys, pins the exact host key, uses the SFTP subsystem and owns cleanup. The default ports are 36512 and 36513. Set `--port` to reserve another adjacent pair. The fixtures are disposable. Use no real profiles, credentials, directories or servers.
 
 ```sh
 python3 -B scripts/benchmark_avalanche.py matrix --mode pipeget --mode pipeput --suite scale > "$lab/scale.txt"
@@ -53,17 +53,19 @@ Warm means an untimed listing primed each relevant SSH connection. A transfer ch
 ## Reading the evidence
 
 - `wallMS` is elapsed client work through drain. `firstMS` and `lastMS` use observable completion, including progress callbacks for walks. The last download observation includes up to a polling interval plus scheduling delay. `discoveredMS`, `preparedMS` and `enqueuedMS` are cumulative offsets. Upload staging can overlap transfer.
-- `verifiedMS` adds the saved-state check and independent destination manifest time to wall time. The runner rehashes the source before accepting each destination sample, outside the wall timer. Walk packages are mapped to their logical paths. Only the worker's empty UUID scratch directories are ignored. Extra names, links, missing files, bad lengths, duplicates or differing SHA-256 values reject a sample. The independent verifier is outside app throughput.
-- `requests` counts numbered SFTP operations, including EOF, missing names during conflict checks and failed writes. It excludes SSH negotiation and SFTP INIT. Mean outstanding requests are the sum of elapsed request lifetimes divided by the capture interval, including deferred replies. Peak active queue rows can include a draining predecessor. Use the transport's last-batch peak where available. Browser runs include both clients in the request and wire counters and finish outstanding listings outside the transfer timer.
+- `verifiedMS` adds the saved-state check and independent destination manifest time to wall time. The runner checks the source against the deterministic plan. It rehashes the source before accepting each destination sample, outside the wall timer. The verifier rejects extra hard links. Saved rows are matched to their original admissions. Walk packages are mapped to their logical paths. Only the worker's empty UUID scratch directories are ignored. Extra names, links, missing files, bad lengths, duplicates or differing SHA-256 values reject a sample. The independent verifier is outside app throughput.
+- `requests` counts numbered SFTP operations, including EOF, missing names during conflict checks and failed writes. It excludes SSH negotiation and SFTP INIT. Mean outstanding requests are the sum of elapsed request lifetimes divided by the capture interval, including deferred replies. Peak active queue rows can include a draining predecessor. Use the transport's last-batch peak where available. Browser runs include both clients in the request and wire counters. A listing that spans the transfer cutoff reports its elapsed and full durations separately. The summary gives the number of runs without a completed listing and the number without a start.
 - `network` measures encrypted TCP stream bytes through the relay with snapshots after warm-up and after SFTP drain, before the independent check and teardown. This includes framing, authentication and close traffic but excludes IP/TCP headers and retransmissions. `overheadBytes` subtracts one payload or two for streamed copies. Server-side copies and competing browser runs omit that estimate. Per-direction payload utilisation uses the configured bottleneck.
 - CPU is client process time and main-thread CPU, relative to wall time. Peak footprint is process-lifetime physical footprint, including setup. The 16 ms probe measures delayed main-actor turns. It cannot count dropped display frames. Logical and physical writes are kernel counters. Unix calls include non-filesystem calls. Queue counts cover actual JSON encoder/write calls, including protected fallback. Energy is the kernel estimate in joules when available. No server or relay energy is attributed to the app.
-- `--no-counters` disables request and queue capture in the measured interval. It still runs the same transfer and verifier. Use it to estimate observer cost. The runner copies its own package manifest and test sources into .build/avalanche, using RemoteFilesCore as a dependency and copying the project lockfile. The compiler flag `REMOTEFILES_SFTP_BENCHMARK` is absent in ordinary builds. Summaries reject failures and duplicate samples and keep distinct binaries, fixture hashes, environments and link settings separate.
+- `--no-counters` disables request and queue capture in the measured interval. It still runs the same transfer and verifier. Deferred replies cannot be proven drained in this mode, so wire totals are excluded from comparisons. Use it to estimate observer cost. The runner copies its own package manifest and test sources into .build/avalanche, using RemoteFilesCore as a dependency and copying the project lockfile. The compiler flag `REMOTEFILES_SFTP_BENCHMARK` is absent in ordinary builds. Summaries reject failures and duplicate samples and keep distinct binaries, fixture hashes, environments and link settings separate.
 
 Run the queue-only series with `REMOTEFILES_AVALANCHE_QUEUE=1 REMOTEFILES_BENCHMARK_RUNS=3 xcrun xctest -XCTest AvalancheBenchmarks.QueuePersistenceBenchmarkTests/testQueueOnly "$lab/after/AvalancheBenchmarks.xctest"`. This uses an immediate test transport and real manager, local staging, writes and reopen verification. It does not measure SSH throughput.
 
 ## Leaderboard
 
-31 December 2026. Start point `db0b3a00`. M2 Mac mini, 8 GiB, macOS 27.3.1, Xcode 27.3, Swift 6.4.4, OpenSSH 10.6p1, pinned package SHA-256 `6d110644253c1fb55a0debba24c692aff2dcb1e6619eb91ba0375f32f5cb45bc`. These are local results, independent of review and hosted checks. Times are medians in seconds with min–max in parentheses, three samples per arm in alternating order, except where marked. The saved-queue comparisons used the same test overlay `aedfadb7`, before the separate SwiftPM runner and stricter accounting. All destination hashes matched and all series passed the final shared source check. One of 24 download samples reported a relay error. These runs do not support wire-byte comparisons.
+### First pass
+
+31 December 2026. Start point `db0b3a00`. M2 Mac mini, 8 GiB, macOS 27.3.1, Xcode 27.3, Swift 6.4.4, OpenSSH 10.6p1, pinned package SHA-256 `6d110644253c1fb55a0debba24c692aff2dcb1e6619eb91ba0375f32f5cb45bc`. These are local results, independent of review and hosted checks. Times are medians in seconds with min–max in parentheses, three samples per arm in alternating order, except where marked. The saved-queue comparisons used the same test overlay `aedfadb7`, before the separate SwiftPM runner and stricter accounting. All destination hashes matched and all series passed the final shared source check. One of 24 download samples reported a relay error. These runs do not support wire-byte comparisons. New work uses schema 3. Older measurements remain here for comparison with later corrections.
 
 | Order and change | Workload and direction | Before | After | Saved | Factor |
 |---|---|---:|---:|---:|---:|
@@ -82,6 +84,27 @@ Run the queue-only series with `REMOTEFILES_AVALANCHE_QUEUE=1 REMOTEFILES_BENCHM
 - **Upload overlap** is experimental with high lifecycle risk. At 40 ms median CPU fell from 3,149 to 500 ms and peak footprint rose from 9.8 to 10.7 MiB. The 70 initial Release tests passed. Review found additional cases involving peer cancellation, scoped session cleanup, background handoff, single-channel servers and announcement order. Re-test the fixes before recommending a merge.
 - **Citadel response table** is a component measurement only. Seven pairs at 300 pending requests reduced steady insert/remove from 2,741 ns to 96 ns. Updating in place avoids copying pending promises. This cannot explain seconds of transfer time.
 
+### Measurements after the first reviews
+
+The following campaigns used the isolated Release package and schema 2 (`e1639aaa`), interleaved three times per arm. Copy checks then compared paths and bytes only. Schema 3 also rejects aliases and checks which copy mechanism ran. The checked SFTP interval ends at transfer drain, including acknowledged close, in-process persistence and finalisation. Independent verification follows. Clean build receipts name each arm and hash the binary. The baseline revision was e1639aaa. Selection does not include the prior listing. Warm starts prime the relevant SSH transports. OpenSSH is on the same Mac behind the loopback relay. Load was variable and briefly high during the first download pair. Treat differences of a few percent with caution.
+
+| Change | Scenario | Before in s | After in s | Saved in s | Speed-up |
+|---|---|---:|---:|---:|---:|
+| Adaptive download `6442531c` | 100 × 8 KiB selected downloads cold, 150 ms | 6.827 (6.820–6.930) | 3.822 (3.818–3.831) | 3.005 | 1.79× |
+| Same | 100 × 1 KiB downloads with discovery warm, 40 ms | 2.066 (2.047–2.095) | 2.129 (2.082–2.132) | -0.063 | 0.97× |
+| Same | 100 × 8 KiB selected downloads cold, 0 ms | 0.443 (0.426–0.464) | 0.441 (0.427–0.453) | 0.002 | 1.00× |
+| Same | 100 empty selected downloads warm, 100 ms | 4.335 (4.317–4.346) | 4.335 (4.321–4.363) | 0.001 | 1.00× |
+| Same | 100 × 64 KiB selected downloads warm, 10 ms | 2.685 (2.675–2.785) | 2.762 (2.742–2.832) | -0.076 | 0.97× |
+| Upload overlap `23655852` | 100 × 1 KiB uploads cold, 40 ms | 27.873 (27.864–27.972) | 2.562 (2.485–2.572) | 25.311 | 10.88× |
+| Same | 100 empty uploads warm, 10 ms | 7.079 (7.079–7.384) | 0.709 (0.705–0.728) | 6.371 | 9.99× |
+| Same | 100 × 1 KiB uploads cold, 0 ms | 0.503 (0.483–0.543) | 0.298 (0.293–0.301) | 0.205 | 1.69× |
+| Same | 20 × 8 KiB same-profile copies warm, 40 ms | 11.053 (11.019–11.076) | 1.401 (1.400–1.420) | 9.653 | 7.89× |
+| Same | 20 × 8 KiB cross-profile copies warm, 40 ms | 10.205 (10.159–10.322) | 1.432 (1.405–1.483) | 8.773 | 7.13× |
+
+- Adaptive download (arm 314f9bb7) widened from 16 to 48 for the 8 KiB delayed case. Median client CPU went from 1,077 to 680 ms and memory from 11.8 to 12.8 MiB. It did not widen in the other cases. First completion took 2.01 vs 2.05 seconds at 150 ms. Remaining main-thread pauses exceeded 100 ms in several cases. This is an intermediate result, before the separate tiny-file rule or queue changes.
+- Upload overlap (arm 3bd19b22) reduced median CPU from 2,965 to 608 ms at 40 ms. Peak process footprint increased from 10.0 to 10.5 MiB. First completion took 703 vs 721 ms. Copies used two profiles of a single isolated host in the cross-profile case. These runs preceded the independent-link check, the retry on a full staging volume, and the late waiter fix. No different-host claim.
+- Independent M3 Air validation of #324 used the same selected entries as AppModel and a separate Release test overlay. Six pairs at each delay, ordered ABBA three times, 36 cold processes, 3,600 verified 8 KiB files. Median elapsed at 0 ms was .400 (.385–.683) to .249 (.237–.404), at 40 ms 2.109 (2.094–2.115) to 2.023 (2.018–2.067), at 150 ms 6.800 (6.793–6.819) to 6.701 (6.692–6.712). Manager admission through the first no-pending poll excludes listing, final active-ID drain, disconnect, hashing and UI. Total CPU fell across the series. Elapsed time fell in all 18 pairs. At 40 ms the median paired system CPU cost rose 48 ms, offset by 116 ms less user CPU.
+
 ### Baseline and scaling
 
 The M3 Air (16 GiB, same OS, compiler and OpenSSH) ran the existing preselected test in alternating 1/16/16/1 order, three independent processes per delay. Six samples per width, 3,600 SHA-256 comparisons passed. At 0, 40 and 150 ms the shipped 16-wide medians were .856 (.728–1.146), 2.134 (2.102–2.249) and 6.856 (6.705–7.091) seconds. Width one on the same revision was 3.572 (2.303–9.231), 23.819 (23.377–24.926) and 81.257 (79.593–83.123). The timer ended at no pending rows, ahead of explicit drain and hash checks. The machine was shared, with substantial load variation, especially on loopback. The test processes and OpenSSH launcher exited zero. An older outer log wrapper failed after being replaced mid-run.
@@ -95,6 +118,36 @@ The mini's rolling pipeline, with 32 slots, initially enumerates the whole direc
 | 50,000 | 24.790 | 2,017 | 40.696 | 1,229 | 44.3 / 49.0 |
 
 At equivalent payload, one 10,240,000-byte file took .060 (.052–.072) down and .056 (.056–.058) up, one 51,200,000-byte file .108 (.107–.127) and .120 (.116–.121), three samples. The gap is large even before the queue. The existing Offline Files worker at 10,000 files took 12.969 s at 0 ms, including its fingerprinting, with a larger research count allowance and no library commit.
+
+### First complete folder jobs
+
+The original 100-download and 500-transfer queues cannot admit these trees. The experimental folder path uses one saved parent and a private protected SQLite member journal. Timed work includes directory discovery, upload capture, admission, permissions, transfer, publication, commits at synchronous FULL, queue drain and close. Every saved job and member is reopened afterwards, with independent SHA-256 verification of every name and file. These app-core measurements exclude the picker, file provider costs and UI rendering. They are early controls for later work, with no finite comparison against an unsupported selection.
+
+One sample per size, 1 KiB files, cold 0 ms loopback, width 32, 1 MiB payload credit, combined branch at `84d5410b`. Subsequent changes added upload directory markers, stricter quota checks and changed-source handling. The last column includes saved-state and content verification.
+
+| Direction | Files | Wall s | Files/s | First s | Main CPU ms | Peak MiB | Disk writes MB | Commits | Parent writes | Verified s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Download | 1,000 | 0.694 | 1,441 | 0.109 | 11 | 11.2 | 12.4 | 56 | 4 | 0.808 |
+| Upload | 1,000 | 0.837 | 1,194 | 0.204 | 15 | 10.8 | 10.9 | 52 | 3 | 1.007 |
+| Download | 5,000 | 3.238 | 1,544 | 0.110 | 45 | 14.3 | 89.4 | 252 | 4 | 3.811 |
+| Upload | 5,000 | 4.104 | 1,218 | 0.750 | 61 | 13.7 | 74.1 | 241 | 3 | 4.898 |
+| Download | 10,000 | 6.700 | 1,492 | 0.110 | 95 | 18.1 | 229.8 | 497 | 4 | 8.850 |
+| Upload | 10,000 | 10.947 | 914 | 4.079 | 139 | 17.3 | 187.3 | 475 | 3 | 14.552 |
+| Download | 50,000 | 38.314 | 1,305 | 0.168 | 525 | 45.1 | 2047.6 | 2,459 | 4 | 49.727 |
+| Upload | 50,000 | 59.781 | 836 | 24.230 | 792 | 44.5 | 1757.1 | 2,349 | 3 | 81.963 |
+
+At 50,000 files, macOS reported 2.05 GB of client disk writes for a 51.2 MB download. Capturing the upload took 24.06 seconds before any local file could be sent. Memory is a process lifetime peak. Neither every byte written nor the full peak can be attributed to SQLite.
+
+A separate sweep after the first directory marker and quota fixes (`91511a69`, two samples per setting) varied only the folder file limit. Each run kept the same 1 MiB credit cap. Times in seconds.
+
+| Workload | 32 | 64 | 100 | First at 32 / 100 | Peak MiB at 32 / 100 |
+|---|---:|---:|---:|---:|---:|
+| 100 × 8 KiB download folder cold, 150 ms | 5.327 (5.249–5.405) | 3.741 (3.733–3.749) | 2.919 (2.890–2.948) | 2.748 / 2.708 | 11.3 / 14.0 |
+| 100 × 8 KiB download folder warm, 150 ms | 4.684 (4.673–4.696) | 3.187 (3.113–3.261) | 2.309 (2.302–2.317) | 2.109 / 2.101 | 11.8 / 14.6 |
+| 100 × 1 KiB upload folder cold, 40 ms | 1.876 (1.867–1.885) | 1.392 (1.378–1.406) | 1.153 (1.149–1.157) | 0.926 / 0.934 | 9.9 / 12.7 |
+| 100 × 1 KiB upload folder warm, 150 ms | 5.517 (5.492–5.541) | 3.641 (3.641–3.641) | 2.776 (2.774–2.779) | 2.066 / 2.073 | 10.2 / 12.7 |
+| 1,000 × 1 KiB download folder cold, 0 ms | 0.699 (0.698–0.699) | 0.714 (0.700–0.729) | 0.702 (0.702–0.702) | 0.106 / 0.117 | 11.3 / 13.9 |
+| 1,000 × 1 KiB upload folder cold, 0 ms | 0.899 (0.894–0.904) | 0.859 (0.845–0.873) | 0.850 (0.841–0.859) | 0.201 / 0.223 | 10.9 / 13.5 |
 
 ### How much latency is left
 
