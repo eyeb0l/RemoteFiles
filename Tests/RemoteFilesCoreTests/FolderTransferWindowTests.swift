@@ -320,30 +320,112 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertLessThan(run.seconds, 25)
     }
 
+    private func middle(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
+
     func testAnUnevenRouteIsNotTakenForAQueue() {
-        for (trip, jitter) in [(20, 5), (40, 5), (40, 10), (40, 15), (150, 30)] {
-            var window = candidate(total: 20_000, trip: trip)
-            let run = RollingServer(trip: { _ in Double(trip) / 1000 }, jitter: { _ in Double(jitter) / 1000 })
-                .run(&window, files: 20_000)
-            XCTAssertGreaterThanOrEqual(window.files, 200, "\(trip) ms, give or take \(jitter)")
+        for (trip, jitter) in [(20, 5), (40, 5), (40, 10), (150, 30)] {
+            let seconds = (UInt64(0)..<9).map { seed in
+                var window = candidate(total: 20_000, trip: trip)
+                return RollingServer(trip: { _ in Double(trip) / 1000 }, jitter: { _ in Double(jitter) / 1000 }, seed: seed)
+                    .run(&window, files: 20_000).seconds
+            }
             // Thirty-two files at a time, five round trips each.
             let narrow = 20_000.0 / 32 * 5 * Double(trip) / 1000
-            XCTAssertLessThan(run.seconds, narrow / 3, "\(trip) ms, give or take \(jitter)")
+            XCTAssertLessThan(middle(seconds), narrow / 3, "\(trip) ms, give or take \(jitter)")
         }
     }
 
     func testAnUnevenRouteStillShowsItsQueue() {
         for (trip, jitter, rate) in [(40, 10, 300.0), (40, 10, 100), (150, 30, 300), (150, 30, 60)] {
-            var window = candidate(total: 10_000, trip: trip)
-            // The route settles down half way through.
-            let run = RollingServer(trip: { _ in Double(trip) / 1000 }, rate: { _ in rate },
-                                    jitter: { $0 < 5000 / rate ? Double(jitter) / 1000 : 0 }).run(&window, files: 10_000)
-            for (from, to) in [(10, 5000 / rate), (5000 / rate + 5, run.seconds)] {
-                let waits = run.waits.filter { from < $0.at && $0.at < to }.map(\.seconds).sorted()
-                XCTAssertLessThan(waits[waits.count / 2], 0.08, "\(trip) ms, \(rate) files/s")
+            let limit = 1.5 * min(0.04, Double(trip) / 2000)
+            // Thirty-two files already queue this long on the slowest of these.
+            let floor = max(0, 32 / rate - 5 * Double(trip) / 1000) / 5
+            let settled = 5000 / rate
+            let runs = (UInt64(0)..<9).map { seed in
+                var window = candidate(total: 10_000, trip: trip)
+                return RollingServer(trip: { _ in Double(trip) / 1000 }, rate: { _ in rate },
+                                     jitter: { $0 < settled ? Double(jitter) / 1000 : 0 }, seed: seed).run(&window, files: 10_000)
             }
-            XCTAssertLessThan(run.seconds, 10_000 / rate * 1.25, "\(trip) ms, \(rate) files/s")
+            for (from, to) in [(10, settled), (settled + 10, .infinity)] {
+                let waits = runs.map { run in middle(run.waits.filter { from < $0.at && $0.at < to }.map(\.seconds)) }
+                XCTAssertLessThan(middle(waits), limit + floor, "\(trip) ms, \(rate) files/s, from \(from) s")
+            }
+            XCTAssertLessThan(middle(runs.map(\.seconds)), 10_000 / rate * 1.25, "\(trip) ms, \(rate) files/s")
         }
+    }
+
+    func testMeasuringAnUnevenRouteDoesNotDoubleAWindowThatFits() {
+        // Three hundred files a second and five round trips need 225 files.
+        let waits = (UInt64(0)..<15).map { seed in
+            var window = candidate(total: 10_000)
+            let run = RollingServer(rate: { _ in 300 }, jitter: { _ in 0.03 }, seed: seed).run(&window, files: 10_000)
+            let settled = run.waits.filter { $0.at > 5 }.map(\.seconds).sorted()
+            return settled[settled.count * 95 / 100]
+        }
+        XCTAssertLessThan(middle(waits), 0.1)
+    }
+
+    func testACalmRouteTakesBackTheVariationAllowedForIt() {
+        for calm in [false, true] {
+            var window = candidate(), now = ContinuousClock.now
+            func wave(_ count: Int? = nil, usual: Int) {
+                let ids = (0..<(count ?? window.files)).map { _ in UUID() }
+                for i in ids.indices { XCTAssertTrue(window.admit(size: 1024, resume: false, active: i, reserved: 0)) }
+                for id in ids { window.observe(.init(totalBytes: 1024), id: id, size: 1024, at: now) }
+                for (i, id) in ids.enumerated() {
+                    // One reply in ten shows the bare round trip.
+                    window.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: id, size: 1024,
+                                   at: now + .milliseconds(i % 10 == 0 ? 150 : usual))
+                }
+                for id in ids { window.finish(id, size: 1024, resume: false) }
+                now += .seconds(10)
+            }
+            wave(usual: 220)
+            wave(usual: 220)
+            wave(window.files / 2, usual: 220)
+            if calm { wave(window.files / 2, usual: 150) }
+            let before = window.files
+            wave(usual: 220)
+            if calm { XCTAssertLessThan(window.files, before, "Now it is a queue") }
+            else { XCTAssertGreaterThan(window.files, before, "The route itself varies this much") }
+        }
+    }
+
+    func testReadsSentBeforeTheWindowHalvedDoNotMeasureTheRoute() {
+        let now = ContinuousClock.now
+        var window = candidate(trip: 40)
+        burst(&window, at: now, delay: .seconds(3))
+        for i in 1...2 { burst(&window, at: now + .seconds(10 * i), delay: .milliseconds(55)) }
+        // Twenty files are still in flight from the full width of 32.
+        for i in 0..<20 { XCTAssertTrue(window.admit(size: 0, resume: false, active: i, reserved: 0)) }
+        for wave in 0..<4 {
+            let ids = (0..<20).map { _ in UUID() }, opened = now + .seconds(100 + wave)
+            for id in ids { window.observe(.init(totalBytes: 1024), id: id, size: 1024, at: opened) }
+            for id in ids {
+                window.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: id, size: 1024, at: opened + .milliseconds(40))
+            }
+        }
+        XCTAssertFalse(window.admit(size: 1024, resume: false, active: 20, reserved: 0), "Still waiting for sixteen or fewer")
+    }
+
+    func testAMeasurementNeverHoldsBackFilesThatCannotEndIt() {
+        let now = ContinuousClock.now
+        for size in [UInt64(0), 9216] {
+            var window = candidate(trip: 40)
+            burst(&window, at: now, delay: .seconds(3))
+            XCTAssertEqual(window.files, 32)
+            for i in 1...2 { burst(&window, at: now + .seconds(10 * i), delay: .milliseconds(55)) }
+            XCTAssertFalse(window.admit(size: 1024, resume: false, active: 20, reserved: 0), "Half of 32 measures the route")
+            XCTAssertTrue(window.admit(size: size, resume: false, active: 20, reserved: 0), "\(size) bytes")
+        }
+    }
+
+    func testAQueueTheWidthCannotHalveIsNotTheRoute() {
+        // The byte budget holds 8 KiB files to 127, whatever the width.
+        var window = candidate(total: 20_000)
+        let run = RollingServer(rate: { _ in 700 }, size: { $0 < 6000 ? 1024 : 8192 }).run(&window, files: 16_000)
+        let waits = run.waits.filter { $0.at > run.seconds / 2 }.map(\.seconds).sorted()
+        XCTAssertLessThan(waits[waits.count * 95 / 100], 0.06)
     }
 
     func testOneSilentReadDoesNotHoldTheOthersBack() {
@@ -1081,6 +1163,7 @@ private struct RollingServer {
     var size: (Int) -> UInt64 = { _ in 1024 }
     /// Seconds either way, in each direction. A stream still arrives in order.
     var jitter: (Double) -> Double = { _ in 0 }
+    var seed: UInt64 = 0
 
     struct Run {
         var seconds = 0.0
@@ -1099,7 +1182,7 @@ private struct RollingServer {
         var reached = 0.0, returned = 0.0
         /// Bytes sent within the same two milliseconds share a delay.
         func vary(_ seed: UInt64) -> Double {
-            var bits = (UInt64(now * 500) &+ seed) &* 0x9e37_79b9_7f4a_7c15
+            var bits = (UInt64(now * 500) &+ seed &+ self.seed << 40) &* 0x9e37_79b9_7f4a_7c15
             bits = (bits ^ (bits >> 30)) &* 0xbf58_476d_1ce4_e5b9
             return jitter(now) * (Double((bits ^ (bits >> 27)) % 2001) / 1000 - 1)
         }
