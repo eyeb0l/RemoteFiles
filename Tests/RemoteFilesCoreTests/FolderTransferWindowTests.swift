@@ -268,6 +268,27 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(window.files, 1)
     }
 
+    func testASlowFirstListingOnlyDecidesWhereTheWindowStarts() {
+        // A server takes its time over the first page of a large folder.
+        for (trip, page) in [(12, 40), (20, 45), (40, 65), (150, 250)] {
+            for direction in [FolderTransfer.Direction.download, .upload] {
+                let activity = FolderFileWindow.Activity()
+                activity.enter()
+                var window = FolderFileWindow(activity: activity, capacity: { 512 })
+                window.discovered(files: 10_000)
+                window.configure(.init(lookup: .milliseconds(trip), followUp: .milliseconds(page)), direction: direction)
+                XCTAssertEqual(window.files, 32)
+                XCTAssertEqual(window.adaptive, direction == .download)
+                guard direction == .download else { continue }
+                _ = RollingServer(trip: { _ in Double(trip) / 1000 }).run(&window, files: 10_000)
+                XCTAssertGreaterThanOrEqual(window.files, trip == 12 ? 200 : 300, "\(trip) ms")
+            }
+        }
+        for near in [(2, 150), (150, 5), (9, 10)] {
+            XCTAssertFalse(window(near.0, near.1).adaptive, "\(near) is not a distant server")
+        }
+    }
+
     func testLateRepliesDoNotNarrowTheRestOfALargeDownload() {
         for late in [100, 1] {
             var window = candidate(total: 10_000)
