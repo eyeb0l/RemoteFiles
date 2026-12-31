@@ -128,7 +128,7 @@ def prepared(image):
 
 
 def machine_command(network):
-    return ["qemu-system-aarch64", "-no-user-config", "-M", "virt,dump-guest-core=off", "-accel", "hvf",
+    return ["qemu-system-aarch64", "-no-user-config", "-M", "virt", "-accel", "hvf",
             "-cpu", "host", "-smp", "2", "-m", "2048",
             "-nodefaults", "-no-reboot", "-display", "none", "-monitor", "none", "-serial", "file:console.log",
             "-drive", f"if=pflash,format=raw,readonly=on,file={EFI}/edk2-aarch64-code.fd",
@@ -329,6 +329,21 @@ class Fixture:
         self.state = "staged"
 
 
+def wait_for_boot(machine, packet_filter, root):
+    """Stop waiting for the serial marker if either producer has already exited."""
+    command = [sys.executable, "-B", str(SCRIPTS / "wait_for_log.py"), "console.log", MARKER, "--timeout", "180"]
+    with child(command, root) as waiter:
+        while waiter.poll() is None:
+            if machine.poll() is not None or packet_filter.poll() is not None:
+                raise RuntimeError("QEMU or its packet filter exited during startup")
+            try:
+                waiter.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                continue
+        if waiter.returncode:
+            raise RuntimeError("No guest initialisation marker")
+
+
 @contextmanager
 def guest(image):
     with prepared(image) as root:
@@ -341,8 +356,7 @@ def guest(image):
             network = event(packet_filter, "ready")["qemu_args"]
             with child(machine_command(network), root, stdin=subprocess.DEVNULL) as machine:
                 event(packet_filter, "connected", timeout=30)
-                subprocess.run([sys.executable, "-B", str(SCRIPTS / "wait_for_log.py"), "console.log", MARKER,
-                                "--timeout", "180"], cwd=root, check=True)
+                wait_for_boot(machine, packet_filter, root)
                 if machine.poll() is not None:
                     raise RuntimeError("Guest exited during startup")
                 fixture = Fixture(root, port, packet_filter)

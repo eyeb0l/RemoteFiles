@@ -77,7 +77,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(command[-2:], ["-netdev", "isolated"])
         self.assertIn("-nodefaults", command)
         self.assertIn("-no-user-config", command)
-        self.assertIn("virt,dump-guest-core=off", command)
+        self.assertEqual(command[command.index("-M") + 1], "virt")
         self.assertNotIn("-virtfs", command)
         self.assertNotIn("-fsdev", command)
         drives = [command[i + 1] for i, arg in enumerate(command) if arg == "-drive"]
@@ -86,6 +86,20 @@ class PreparationTests(unittest.TestCase):
         self.assertIn("readonly=on", drives[3])
         self.assertTrue(drives[1].endswith("file=vars.fd"))
         self.assertTrue(drives[2].endswith("file=disk.qcow2"))
+
+    def test_startup_failure_stops_the_marker_waiter_immediately(self):
+        for machine_code, filter_code in ((1, None), (None, 1)):
+            machine = Mock()
+            machine.poll.return_value = machine_code
+            packet_filter = Mock()
+            packet_filter.poll.return_value = filter_code
+            waiter = Mock()
+            waiter.poll.return_value = None
+            with patch.object(fixture.subprocess, "Popen", return_value=nullcontext(waiter)), \
+                    self.assertRaisesRegex(RuntimeError, "exited during startup"):
+                fixture.wait_for_boot(machine, packet_filter, ROOT)
+            waiter.terminate.assert_called_once_with()
+            waiter.wait.assert_called_once_with(timeout=10)
 
     def test_ssh_client_rejects_wrong_jail_before_any_file_operation(self):
         @asynccontextmanager
