@@ -217,16 +217,17 @@ final class RemoteFilesUITests: XCTestCase {
     }
 
     func testLongTitleStaysClearOfTheReadersControlsAfterACancelledBackSwipe() throws {
+        try requireIPhone()
         let app = launchDemoProjects()
         renameExample(to: "Example-2119869351289630953-0123456789", in: app).tap()
-        try XCTSkipIf(app.otherElements["workspace-reader"].firstMatch.exists, "The workspace's reader has nothing to swipe back to.")
         let title = "Example-2119869351289630953-0123456789.swift"
         expectTitle(title, clearOf: "Save Original to Files", in: app)
         cancelBackSwipe(in: app)
         expectTitle(title, clearOf: "Save Original to Files", in: app)
     }
 
-    func testLongTitleStaysClearOfTheOfflineReadersControlsAfterACancelledBackSwipe() {
+    func testLongTitleStaysClearOfTheOfflineReadersControlsAfterACancelledBackSwipe() throws {
+        try requireIPhone()
         let app = launchDemoProjects()
         let title = "Example-2119869351289630953-0123456789.swift"
         let row = renameExample(to: "Example-2119869351289630953-0123456789", in: app)
@@ -234,19 +235,23 @@ final class RemoteFilesUITests: XCTestCase {
         // Other tests expect an empty library, and saved copies outlast the app, so this one goes even after a failure.
         addTeardownBlock { @MainActor in
             app.terminate(); app.launch()
-            if !library.waitForExistence(timeout: 20) { self.revealWorkspaceColumn(containing: library, in: app) }
-            library.tap()
+            XCTAssertTrue(library.waitForExistence(timeout: 20)); library.tap()
             guard file.waitForExistence(timeout: 5) else { return }
             file.press(forDuration: 1); app.buttons["Remove Offline Copy"].tap()
             XCTAssertTrue(file.waitForNonExistence(timeout: 10), app.debugDescription)
         }
         keepOffline(in: app) { row.press(forDuration: 1) }
-        if app.homeButton.exists { app.homeButton.tap() } else { revealWorkspaceColumn(containing: library, in: app) }
+        app.homeButton.tap()
         XCTAssertTrue(library.waitForExistence(timeout: 10)); library.tap()
         XCTAssertTrue(file.waitForExistence(timeout: 10)); file.tap()
         expectTitle(title, clearOf: "Share Original", in: app)
         cancelBackSwipe(in: app)
         expectTitle(title, clearOf: "Share Original", in: app)
+    }
+
+    /// The title only runs out of room in a narrow bar, and an iPad's workspace has no reader to swipe back from.
+    private func requireIPhone() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "Requires an iPhone's narrow bar.")
     }
 
     /// Demo has no file with a long name. A new name starting with "Example" keeps the row in the first screenful.
