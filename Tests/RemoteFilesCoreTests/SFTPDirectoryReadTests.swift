@@ -1310,8 +1310,11 @@ final class SFTPDirectoryReadTests: XCTestCase {
             await reply.open()
             try await waitUntil("the PUT to drain", within: .seconds(4)) { returned.isSet }
             do { _ = try await put.value; XCTFail("A failed check must not complete the upload") }
-            catch RemoteUploadError.destinationExists(let name) where phase == .occupied { XCTAssertEqual(name, "file") }
+            catch RemoteUploadError.destinationExists(let name) where phase == .occupied {
+                XCTAssertEqual(name, "file")
+            }
             catch RemoteFileError.connectionEnded where phase == .lateWrite {}
+            // A refused look at the final name is not evidence that it is free.
             catch RemoteFileError.permissionDenied where phase != .occupied && phase != .lateWrite {}
             await host.endSnapshotBatch(batch)
             let failedBeforeOpen = phase == .ordinary || phase == .directory || phase == .occupied
@@ -1457,6 +1460,40 @@ final class SFTPDirectoryReadTests: XCTestCase {
             XCTAssertEqual(review.entries.map(\.path), ["file"])
             XCTAssertEqual(review.entries.map(\.canAcceptFinal), [false])
             XCTAssertEqual(review.maximumReadBytes, 2)
+        }
+    }
+
+    @MainActor
+    func testPauseDuringTheLastLookAtTheFinalNameNeverRequestsIt() async throws {
+        for paused in [true, false] {
+            let held = ListingGate()
+            // The name proves free, so only Pause can stop the HARDLINK.
+            let script = FakeDirectory(entries: [], rejectedPUT: (.finalName, held), finalNameStatus: 2)
+            let (queue, job, root, transport, recorder) = try await startHeldPUT(script, files: ["file": Data()])
+            try await waitUntil("the last look at the final name") {
+                recorder.requests.contains("held") || queue.activeID == nil
+            }
+            XCTAssertTrue(recorder.requests.contains("held"))
+            let attempt = try XCTUnwrap(transport.attempts.values.first)
+            XCTAssertEqual(attempt.outcome, .temporary)
+            if paused {
+                queue.pause(job.id)
+                try await waitUntil("Pause to reach the PUT") { transport.cancelled.isSet || queue.activeID == nil }
+                XCTAssertTrue(transport.cancelled.isSet)
+            }
+            await held.open()
+            try await waitUntil("the PUT and its journal to drain") { queue.activeID == nil }
+            XCTAssertEqual(recorder.requests.filter { $0 == "link" }.count, paused ? 0 : 1)
+            XCTAssertFalse(recorder.requests.contains("unexpected mutation"))
+            XCTAssertEqual(attempt.outcome, paused ? .temporary : .publication)
+            XCTAssertFalse(attempt.receivedRefusal)
+            let row = try XCTUnwrap(queue.items.first)
+            XCTAssertEqual(row.state, paused ? .paused : .failed)
+            XCTAssertEqual(row.awaitingConfirmation, 1)
+            XCTAssertEqual(row.completedFiles, 0)
+            let ledger = try FolderLedger(directory: FolderLocal(root: root, job: job).ledger, create: false)
+            defer { try? ledger.close() }
+            XCTAssertEqual(try XCTUnwrap(ledger.member(path: "file")).state, paused ? .writing : .publishing)
         }
     }
 
@@ -2282,9 +2319,11 @@ private struct FakeDirectory: Sendable {
         var closeSent: Bool { self == .attributes || self == .changedSize || self == .finalClose }
     }
     var rejectedLookup: (phase: RejectedLookup, reply: ListingGate)?
-    enum RejectedPUT: CaseIterable, Sendable { case ordinary, directory, occupied, lateWrite, close, beforeLink, afterLink }
+    enum RejectedPUT: CaseIterable, Sendable { case ordinary, directory, occupied, lateWrite, close, finalName, beforeLink, afterLink }
     var rejectedPUT: (phase: RejectedPUT, reply: ListingGate)?
     var pausedWriteStatus: UInt32?
+    /// Answers the last look at the final name before HARDLINK.
+    var finalNameStatus: UInt32 = 3
     var occupiedReply: ListingGate?
     var heldRealPath: (path: String, gate: ListingGate)?
 }
@@ -2543,6 +2582,9 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                     return status(id, code: 2, context: context)
                 }
                 if !final { return emptyFileAttributes(id, context: context) }
+                if fault.phase == .finalName, !recorder.requests.contains("link") {
+                    return holdReply(id, until: fault.reply, code: directory.finalNameStatus, context: context)
+                }
                 if (fault.phase == .beforeLink && lookups == 3) || (fault.phase == .afterLink && lookups == 4) {
                     return holdMetadata(id, until: fault.reply, context: context)
                 }
@@ -2566,7 +2608,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                     return holdMetadata(id, until: fault.reply, context: context)
                 }
             }
-            if directory.emptyFile != nil { return emptyFileAttributes(id, context: context) }
+            if directory.emptyFile != nil || directory.rejectedPUT != nil { return emptyFileAttributes(id, context: context) }
             send(context) {
                 $0.writeInteger(UInt8(105)); $0.writeInteger(id)
                 $0.writeInteger(UInt32(1)); $0.writeInteger(directory.fileSize)

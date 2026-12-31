@@ -1217,6 +1217,72 @@ extension FolderUploadRecoveryTests {
         assertAbsent(final)
     }
 
+    func testPutThatWaitedForAPeerChecksItsNamesAgainBeforeTheFinalIntent() async throws {
+        for change in [Replacement.final, .part, .parent] {
+            let fixture = try await fixture(), files = FileManager.default
+            let bytes = Data([1, 2, 3]), other = Data([9])
+            let member = try fixture.member("waited", bytes, state: .started)
+            let part = fixture.part(member), final = fixture.final(member)
+            let moved = fixture.remote.deletingLastPathComponent().appendingPathComponent("moved")
+            let trace = UploadTrace(part, reviewed: false)
+            let host = fixture.service.host, profile = fixture.service.job.profile
+            let source = try FolderUploadSource(url: fixture.locations.file(member),
+                                                version: .init(size: 3, modifiedAt: Fixture.date))
+            let request = UploadRequest(directory: fixture.remote.path, name: member.path, conflict: .fail,
+                                        partialName: UploadRequest.partialName(for: member.id), resumeVersion: nil, limit: 3)
+            let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let gate = try XCTUnwrap(batch.publication), occupied = ListingGate(), release = ListingGate()
+            let peer = Task {
+                try await gate.perform(exclusive: true) { _ in
+                    await occupied.open()
+                    await release.wait()
+                }
+            }
+            await occupied.wait()
+            let upload = Task {
+                try await host.uploadFile(profile: profile, request: request, source: source, batch: batch,
+                                          folderUpload: FolderUploadPublication(attempt: trace.attempt, source: source),
+                                          started: { _, _ in }, progress: { trace.progress.add($0) })
+            }
+            do {
+                // The checks sent with CLOSE have passed. Change what they saw.
+                try await waitUntil("the upload to wait for its peer", within: .seconds(10)) { await gate.waiterCount == 1 }
+                switch change {
+                case .final: try other.write(to: final, options: .withoutOverwriting)
+                case .part:
+                    try files.moveItem(at: part, to: moved)
+                    try other.write(to: part, options: .withoutOverwriting)
+                case .parent:
+                    try files.moveItem(at: fixture.remote, to: moved)
+                    try files.createSymbolicLink(atPath: fixture.remote.path, withDestinationPath: moved.path)
+                }
+            } catch {
+                upload.cancel()
+                await release.open()
+                _ = await upload.result
+                await host.endSnapshotBatch(batch)
+                throw error
+            }
+            await release.open()
+            let result = await upload.result
+            await host.endSnapshotBatch(batch)
+            try await peer.value
+            do {
+                _ = try result.get()
+                XCTFail("Checks from before the wait allowed publication: \(change)")
+            } catch RemoteUploadError.destinationExists(let name) where change == .final {
+                XCTAssertEqual(name, member.path)
+            } catch FolderTransferFailure.conflict where change == .part {
+            } catch RemoteUploadError.destinationMoved where change == .parent {}
+            // Without a new look, the final intent would already be saved.
+            trace.check(.temporary, after: [.writing])
+            XCTAssertTrue(trace.refusals.values.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: part), change == .part ? other : bytes)
+            if change == .part { XCTAssertEqual(try Data(contentsOf: moved), bytes) }
+            if change == .final { XCTAssertEqual(try Data(contentsOf: final), other) } else { assertAbsent(final) }
+        }
+    }
+
     func testDirectPublicationChecksBothNamesBeforeGrantingReview() async throws {
         try await checkPrivatePreflight(fixture(), fallback: false)
     }
