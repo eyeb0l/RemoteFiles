@@ -316,16 +316,63 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually exercise channel refusal")
     }
 
+    /// The same refusal, but a download takes the slot as the helper gives it up. Its SFTP server doesn't start
+    /// until `start` exists, so the server stays full: browsing must report the refusal soon, not keep asking.
+    func testOneChannelSearchStillReportsARefusalWhenTheServerStaysFull() async throws {
+        let folder = try temporaryFolder()
+        let held = folder.appendingPathComponent("held"), start = folder.appendingPathComponent("start")
+        let (server, leave) = try await oneChannelServerHoldingSessions(
+            later: "touch '\(held.path)'; wait_for '\(start.path)'")
+        addTeardownBlock { _ = FileManager.default.createFile(atPath: start.path, contents: nil) }
+        let (service, profile, root) = (server.service, server.profile, server.fixture.files)
+        let destination = folder.appendingPathComponent("copy"), helperClosed = LockedTestFlag()
+        let download = Task {
+            try await waitUntil("The helper's channel never closed") { helperClosed.isSet }
+            _ = try await service.downloadSnapshotFile(profile: profile, path: root + "/report.md", canonicalRoot: root,
+                                                       destination: destination, limit: 1024, progress: { _ in })
+        }
+        defer { download.cancel() }
+        let refused = LockedList<ContinuousClock.Instant>(), opened = LockedCount()
+        try await BrowsingChannelRefusal.$observer.withValue({ helpers in
+            _ = FileManager.default.createFile(atPath: leave.path, contents: nil)
+            guard await helpers.closed(within: .seconds(60)) else { return }
+            _ = helperClosed.setOnce()
+            try? await waitUntil("The download never took the slot") { FileManager.default.fileExists(atPath: held.path) }
+            opened.add(await service.metrics().sftpChannels)
+            refused.add(.now)
+        }) {
+            do {
+                for try await _ in RemoteFolderSearch.names(matching: "report", below: root, profile: profile, service: service, includeHidden: false) { }
+                XCTFail("The server has no room for the search")
+            } catch RemoteFileError.unavailable(let message) {
+                XCTAssertTrue(message.contains("refused an SSH channel"), message)
+            }
+        }
+        XCTAssertEqual(refused.values.count, 1)
+        // Asking stops a second after the helper's channel closed; the rest is for a loaded host.
+        XCTAssertLessThan(try XCTUnwrap(refused.values.first).duration(to: .now), .seconds(10))
+        var metrics = await service.metrics()
+        XCTAssertLessThanOrEqual(metrics.sftpChannels - opened.value, 1, "Browsing makes at most one more attempt")
+        _ = FileManager.default.createFile(atPath: start.path, contents: nil)
+        try await download.value
+        XCTAssertEqual(try Data(contentsOf: destination), try Data(contentsOf: URL(fileURLWithPath: root + "/report.md")))
+        metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+    }
+
     /// A one-channel server whose sessions stay after their SFTP server has exited, until the file `leave` exists.
-    /// They give up after a minute or so, in case the test never makes it.
-    private func oneChannelServerHoldingSessions() async throws -> (server: LimitedServer, leave: URL) {
+    /// Sessions started after that run `later` first. Each wait ends after a minute or so, in case the test never
+    /// makes its file.
+    private func oneChannelServerHoldingSessions(later: String = ":") async throws -> (server: LimitedServer, leave: URL) {
         let folder = try temporaryFolder()
         let script = folder.appendingPathComponent("sftp"), leave = folder.appendingPathComponent("leave")
         try """
             #!/bin/sh
+            wait_for() { for _ in $(seq 1200); do [ -e "$1" ] && return; sleep 0.05; done; }
+            if [ -e '\(leave.path)' ]; then \(later); fi
             /usr/libexec/sftp-server
             exec </dev/null >/dev/null 2>&1
-            for _ in $(seq 1200); do [ -e '\(leave.path)' ] && exit; sleep 0.05; done
+            wait_for '\(leave.path)'
 
             """.write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)

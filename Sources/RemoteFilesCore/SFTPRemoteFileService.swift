@@ -1652,6 +1652,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     return try await acquireSFTP(for: session, role: .foreground, madeRoom: true)
                 }
                 if await reclaimWalk(for: session) { return try await acquireSFTP(for: session, role: .foreground, madeRoom: true) }
+                // What held the slot can also have closed since the refusal, so that nothing above is left to wait for.
+                if session.mayStillHoldASlot(within: Self.slotReleaseAllowance, replacingShared: false) {
+                    return try await acquireSFTP(for: session, role: .foreground, madeRoom: true)
+                }
             }
             throw error
         }
