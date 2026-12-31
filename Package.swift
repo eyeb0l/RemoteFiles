@@ -31,7 +31,12 @@ let package = Package(
         .target(name: "RemoteFilesUI", dependencies: ["RemoteFilesCore", .product(name: "Textual", package: "textual")]),
         .testTarget(name: "RemoteFilesCoreTests", dependencies: [
             "RemoteFilesCore", "RemoteFilesUI", .product(name: "NIOEmbedded", package: "swift-nio")
-        ])
+        ]),
+        // The Mac harness is opt-in. It runs against disposable SFTP fixtures only.
+        .testTarget(name: "AvalancheBenchmarks", dependencies: [
+            "RemoteFilesCore", .product(name: "Citadel", package: "Citadel"),
+            .product(name: "NIOSSH", package: "swift-nio-ssh")
+        ], path: "Benchmarks/Avalanche")
     ],
     swiftLanguageModes: [.v5]
 )

@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Interleaved Release measurements against an isolated OpenSSH fixture. See docs/AVALANCHE.md."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import asdict, dataclass
+
+import avalanche_fixtures as fixtures
+import avalanche_results as results
+
+ROOT = Path(__file__).resolve().parents[1]
+BUNDLE = "AvalancheBenchmarks.xctest"
+TEST = "AvalancheBenchmarks.TransferBenchmarks/testOperation"
+FLAGS = ["--force-resolved-versions", "-c", "release", "--jobs", "2", "-Xswiftc", "-enable-testing",
+         "-Xswiftc", "-DREMOTEFILES_SFTP_BENCHMARK"]
+LIMITS = {"selection": 100, "download": 100, "upload": 500, "copy": 500, "cross": 500, "walk": 10_000,
+          "pipeget": 50_000, "pipeput": 50_000}
+SHAPES = {"wide", "deep", "extreme", "tree", "project"}
+
+
+@dataclass(frozen=True)
+class Case:
+    mode: str
+    count: int
+    size: str
+    shape: str
+    rtt: int
+    warm: bool
+
+    @classmethod
+    def parse(cls, text):
+        mode, count, size, shape, rtt, state = text.split(":")
+        count, rtt = int(count), int(rtt)
+        if (mode not in LIMITS or not 1 <= count <= 50_000 or shape not in SHAPES or
+                not 0 <= rtt <= 10_000 or state not in ("cold", "warm") or
+                size != "mixed" and not (size.isascii() and size.isdecimal() and int(size) <= 1 << 30)):
+            raise ValueError("Invalid workload " + text)
+        return cls(mode, count, size, shape, rtt, state == "warm")
+
+    def unsupported(self):
+        if self.count > LIMITS[self.mode]:
+            return f"{self.mode} accepts at most {LIMITS[self.mode]} files"
+        if self.mode != "walk" and self.shape != "wide":
+            return "The file selection queue does not accept folders"
+        if self.mode == "walk" and self.shape == "extreme":
+            return "OfflineFolderDownload permits at most 16 levels"
+        if self.mode == "walk":
+            directories = {parent for name, _ in fixtures._layout(self.count, self.shape)
+                           for parent in (Path(name), *Path(name).parents)}
+            if len(directories) > 256 or len(directories) - 1 + self.count > 10_000:
+                return "OfflineFolderDownload permits at most 256 directories and 10,000 entries"
+            if self.payload() > 512 << 20 or self.size != "mixed" and int(self.size) > 128 << 20:
+                return "OfflineFolderDownload permits at most 128 MiB per file and 512 MiB total"
+        if self.mode in ("selection", "download") and self.payload() > 64 << 30:
+            return "The downloads queue permits at most 64 GiB"
+        return None
+
+    def payload(self):
+        if self.size == "mixed":
+            return sum(map(fixtures._mixed_size, range(self.count)))
+        return self.count * int(self.size)
+
+    def required_space(self):
+        # Include per-file blocks, packages and journals. Never run a large fixture
+        # right up against the space the client reserves on the system volume.
+        return 3 * self.payload() + (64 << 10) * self.count + (2 << 30)
+
+
+def describe(case):
+    return f"{case.mode}:{case.count}:{case.size}:{case.shape}:{case.rtt}:" + ("warm" if case.warm else "cold")
+
+
+def output(*command):
+    return subprocess.check_output(command, cwd=ROOT, text=True, stderr=subprocess.STDOUT).strip()
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def build(directory):
+    """Freeze a built arm independently of later edits and rebuilds in the same checkout."""
+    if directory.exists():
+        raise ValueError(f"Refusing to replace {directory}")
+    subprocess.run(["swift", "build", "--build-tests", *FLAGS], cwd=ROOT, check=True)
+    products = Path(output("swift", "build", "-c", "release", "--show-bin-path").splitlines()[-1])
+    bundle = products / BUNDLE
+    binary = bundle / "Contents/MacOS/AvalancheBenchmarks"
+    digest = sha256(binary)
+    directory.mkdir(mode=0o700, parents=True)
+    shutil.copytree(bundle, directory / BUNDLE)
+    info = {"revision": output("git", "rev-parse", "HEAD"), "dirty": bool(output("git", "status", "--porcelain")),
+            "binarySHA256": digest, "swift": output("swift", "--version"), "flags": FLAGS}
+    (directory / "build.json").write_text(json.dumps(info, indent=2) + "\n")
+    print(json.dumps(info))
+
+
+def arms(specs, windows):
+    result = {}
+    for text in specs:
+        name, path = text.split("=", 1)
+        folder = Path(path).resolve()
+        info = json.loads((folder / "build.json").read_text())
+        binary = folder / BUNDLE / "Contents/MacOS/AvalancheBenchmarks"
+        if sha256(binary) != info["binarySHA256"]:
+            raise ValueError("Binary changed after build")
+        for window in windows or [None]:
+            width = credit = None
+            if window is not None:
+                values = window.split(":")
+                if len(values) not in (1, 2):
+                    raise ValueError("Expected WIDTH or WIDTH:BYTES")
+                width = int(values[0])
+                if len(values) == 2:
+                    credit = int(values[1])
+                if not 1 <= width <= 128 or credit is not None and not 1 <= credit <= 4 << 20:
+                    raise ValueError("The research window is bounded at 128 files and 4 MiB")
+            label = name + ("@" + window if window else "")
+            if not label or label in result:
+                raise ValueError("Missing or duplicate arm label")
+            result[label] = (folder / BUNDLE, info, width, credit)
+    return result
+
+
+@contextlib.contextmanager
+def relay(args, root, case):
+    stats = root / "relay.json"
+    command = [sys.executable, "-B", str(ROOT / "scripts/latency_proxy.py"), "--listen", "0",
+               "--target", os.environ["REMOTEFILES_SFTP_PORT"], "--shared-bandwidth", "--rtt-ms", str(case.rtt),
+               "--mbit", str(args.mbit), "--jitter-ms", str(args.jitter_ms), "--seed", str(args.seed),
+               "--stall-every-bytes", str(args.stall_every_bytes), "--stall-ms", str(args.stall_ms),
+               "--stats-json", str(stats)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proxy:
+        try:
+            ready = proxy.stdout.readline().split()
+            if ready[:2] != ["proxy", "ready"]:
+                raise RuntimeError("Loopback relay did not start")
+
+            def snapshot():
+                previous = json.loads(stats.read_text())["sequence"]
+                proxy.send_signal(signal.SIGUSR1)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    data = json.loads(stats.read_text())
+                    if data["sequence"] > previous:
+                        return data
+                    time.sleep(.002)
+                raise TimeoutError("No byte counter snapshot")
+
+            yield ready[2], snapshot
+        finally:
+            proxy.terminate()
+            try:
+                proxy.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proxy.kill()
+                proxy.wait()
+                raise
+        if proxy.returncode != 0:
+            raise RuntimeError(f"Relay exited {proxy.returncode}")
+
+
+def run_test(bundle, port, snapshot, timeout):
+    env = dict(os.environ, REMOTEFILES_AVALANCHE="1", REMOTEFILES_SFTP_PORT=port)
+    command = ["xcrun", "xctest", "-XCTest", TEST, str(bundle)]
+    with subprocess.Popen(command, env=env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          stdin=subprocess.PIPE, text=True) as test:
+        deadline = threading.Timer(timeout, test.kill)
+        deadline.start()
+        before, lines = None, []
+        try:
+            for line in test.stdout:
+                if line.rstrip() == "AVALANCHE READY":
+                    before = snapshot()
+                    test.stdin.write("GO\n")
+                    test.stdin.flush()
+                elif "Test Case" in line or "error:" in line or "threw error" in line:
+                    lines.append(line.strip())
+            code = test.wait()
+            if code or before is None or not any("passed (" in line for line in lines):
+                raise RuntimeError(f"XCTest exited {code}: " + " ".join(lines[-5:]))
+            after = snapshot()
+        finally:
+            deadline.cancel()
+            if test.poll() is None:
+                test.kill()
+                test.wait()
+    return {key: after[key] - before[key] for key in after if key not in ("sequence", "active")}
+
+
+def actual_manifest(case, source, work, destination):
+    if case.mode in ("upload", "copy", "cross", "pipeget", "pipeput"):
+        return fixtures.manifest(destination)
+    queue = work / "queue"
+    found = fixtures.manifest(queue)
+    logical = {}
+    if case.mode == "walk":
+        data = json.loads((work / "walk.json").read_text())
+        for directory in data["directories"][0]:
+            relative = Path(directory).relative_to(source).as_posix()
+            if relative != ".":
+                logical[relative] = None
+        paths = [(Path(path).relative_to(source).as_posix(), blob, "original") for path, blob in data["paths"]]
+    else:
+        saved = json.loads((queue / "downloads.json").read_text())
+        del found["downloads.json"]
+        paths = [(item["filename"], item["id"], item["filename"]) for item in saved["items"]]
+    for name, identifier, leaf in paths:
+        if name in logical or found.pop(identifier) is not None:
+            raise ValueError("Duplicate file or invalid package")
+        logical[name] = found.pop(identifier + "/" + leaf)
+    # OfflineFolderDownload gives each exporter its own scratch directory. release()
+    # removes the exporter's contents but the worker keeps the shell until cleanup.
+    # Inventory those separately. Any child, file, symlink or other name still fails.
+    if case.mode == "walk":
+        for name, value in list(found.items()):
+            if value is None and name.startswith(".download-") and "/" not in name:
+                identifier = name.removeprefix(".download-")
+                if str(uuid.UUID(identifier)).upper() == identifier:
+                    del found[name]
+    if found:
+        raise ValueError(f"{len(found)} unexpected local files or directories")
+    return logical
+
+
+def sample(args, root, case, arm, expected):
+    bundle, info, width, credit = arm
+    tree = root / "files/avalanche"
+    source = tree / "source"
+    work = root / "client"
+    destination = tree / "output"
+    work.mkdir()
+    destination.mkdir()
+    try:
+        request = dict(asdict(case), browse=args.browse, observe=not args.no_counters, width=width, credit=credit)
+        (root / "request.json").write_text(json.dumps(request))
+        with relay(args, root, case) as (port, snapshot):
+            net = run_test(bundle, port, snapshot, args.timeout)
+        data = json.loads((work / "result.json").read_text())
+        started = time.monotonic()
+        fixtures.verify(expected, actual_manifest(case, source, work, destination))
+        verify_ms = (time.monotonic() - started) * 1000
+        wall = data["times"]["wallMS"]
+        if not wall > 0 or not data["times"].get("firstMS") or data["times"]["firstMS"] > wall:
+            raise ValueError("Missing first completion or invalid duration")
+        if args.browse and not data["browseMS"]:
+            raise ValueError("No concurrent listing finished")
+        payload = sum(entry[0] for entry in expected.values() if entry is not None)
+        data.update(build=info, network=net, payloadBytes=payload, filesPerSecond=case.count * 1000 / wall,
+                    verifyMS=verify_ms, verifiedMS=wall + data["times"]["stateCheckMS"] + verify_ms,
+                    payloadMbit=payload * .008 / wall, verified=True)
+        if data.get("requests"):
+            requests = data["requests"]
+            data["requestsPerFile"] = requests["total"] / case.count
+            # Includes competing browser traffic when enabled. Report that scope in
+            # the row to keep it out of file-only service demand calculations.
+            data["requestScope"] = "with-browser" if args.browse else "transfer"
+            capture = data["times"].get("requestCaptureMS")
+            if capture:
+                data["meanOutstanding"] = sum(v["totalLatencyUS"] for v in requests["operations"].values()) / (capture * 1000)
+        if not args.browse and case.mode != "copy":
+            directions = 2 if case.mode == "cross" else 1
+            data["overheadBytes"] = net["server_to_client_bytes"] + net["client_to_server_bytes"] - directions * payload
+            if data["overheadBytes"] < 0:
+                raise ValueError("Incomplete SSH stream byte accounting")
+        if args.mbit and not args.browse and case.mode != "copy":
+            data["payloadUtilisation"] = data["payloadMbit"] / args.mbit
+        return data
+    finally:
+        shutil.rmtree(destination)
+        shutil.rmtree(work)
+
+
+def run(args):
+    built = arms(args.arm, args.window)
+    specs = list(args.case or [])
+    for filename in args.case_file or []:
+        specs.extend(line.strip() for line in filename.read_text().splitlines() if line.strip())
+    if not specs or len(set(specs)) != len(specs):
+        raise ValueError("Provide a nonempty set of distinct workloads with --case or --case-file")
+    cases = [Case.parse(text) for text in specs]
+    if args.window and any(c.mode not in ("download", "selection", "walk", "pipeget", "pipeput") for c in cases):
+        raise ValueError("Window overrides require a supported scheduler")
+    if args.window and any(c.mode == "walk" for c in cases) and any(":" in value for value in args.window):
+        raise ValueError("Offline walks have fixed byte limits")
+    if not args.inside:
+        env = dict(os.environ, REMOTEFILES_TEST_PORT=str(args.port), REMOTEFILES_TEST_JUMP_PORT=str(args.port + 1))
+        command = [str(ROOT / "scripts/test-openssh.sh"), sys.executable, "-B", str(Path(__file__).resolve()),
+                   *sys.argv[1:], "--inside"]
+        subprocess.run(command, check=True, env=env)
+        return
+    root = Path(os.environ["REMOTEFILES_SFTP_FIXTURE"])
+    if root.parent != Path("/private/tmp") or not root.name.startswith("remotefiles-openssh."):
+        raise ValueError("Expected disposable launcher directory")
+    tree = root / "files/avalanche"
+    tree.mkdir()
+    (tree / "empty").mkdir()
+    fixtures.generate(tree / "browse", 100, "0", "wide")
+    environment = dict(machine=output("sysctl", "-n", "machdep.cpu.brand_string"), os=platform.mac_ver()[0],
+                       sshd=output("/usr/sbin/sshd", "-V"), xcode=output("xcodebuild", "-version"))
+    link = dict(mbit=args.mbit, jitterMS=args.jitter_ms, seed=args.seed, stallMS=args.stall_ms,
+                stallEveryBytes=args.stall_every_bytes, browse=args.browse, counters=not args.no_counters)
+    with args.output.open("a", encoding="utf-8") as stream:
+        def emit(record):
+            stream.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+            stream.flush()
+
+        for case in cases:
+            spec = describe(case)
+            if reason := case.unsupported():
+                emit(dict(case=spec, unsupported=reason))
+                print(f"{spec} unsupported: {reason}", flush=True)
+                continue
+            source = tree / "source"
+            if case.required_space() > shutil.disk_usage(tree).free:
+                raise OSError("Insufficient free space for this fixture and its verified copies")
+            fixtures.generate(source, case.count, case.size, case.shape)
+            expected = fixtures.manifest(source)
+            if sum(value is not None for value in expected.values()) != case.count:
+                raise ValueError("Fixture count mismatch")
+            digest = hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
+            for iteration in range(args.runs):
+                ordered = list(built.items())
+                if iteration % 2:
+                    ordered.reverse()
+                for label, arm in ordered:
+                    record = dict(case=spec, label=label, run=iteration + 1, link=link, environment=environment,
+                                  started=datetime.datetime.now(datetime.timezone.utc).isoformat(), load=os.getloadavg(),
+                                  manifestSHA256=digest)
+                    try:
+                        record.update(sample(args, root, case, arm, expected))
+                    except Exception as error:
+                        emit(dict(record, verified=False, error=str(error)))
+                        raise
+                    emit(record)
+                    print(f"{spec} {label} #{iteration+1}: {record['times']['wallMS']:.1f} ms, "
+                          f"{record['filesPerSecond']:.1f} files/s, verified", flush=True)
+            fixtures.verify(expected, fixtures.manifest(source))
+            shutil.rmtree(source)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    command = sub.add_parser("build", help="build and save a Release arm")
+    command.add_argument("directory", type=Path)
+    command = sub.add_parser("matrix", help="print workloads for --case-file without running them")
+    command.add_argument("--mode", choices=sorted(LIMITS), action="append", required=True)
+    command.add_argument("--suite", choices=results.SUITES, default="routine")
+    command = sub.add_parser("summary", help="summarise verified JSONL with n, median, minimum and maximum")
+    command.add_argument("results", type=Path, nargs="+")
+    command = sub.add_parser("run", help="measure one or more alternating Release arms")
+    command.add_argument("--arm", action="append", metavar="LABEL=DIRECTORY", required=True)
+    command.add_argument("--case", action="append", metavar="MODE:COUNT:BYTES:SHAPE:RTT:STATE")
+    command.add_argument("--case-file", action="append", type=Path)
+    command.add_argument("--window", action="append", metavar="WIDTH[:BYTES]")
+    command.add_argument("--output", required=True, type=Path)
+    command.add_argument("--port", type=int, default=36512)
+    command.add_argument("--runs", type=int, default=3)
+    command.add_argument("--timeout", type=int, default=900, help="seconds per sample")
+    command.add_argument("--mbit", type=float, default=0)
+    command.add_argument("--jitter-ms", type=float, default=0)
+    command.add_argument("--seed", type=int, default=0)
+    command.add_argument("--stall-every-bytes", type=int, default=0)
+    command.add_argument("--stall-ms", type=float, default=0)
+    command.add_argument("--browse", action="store_true")
+    command.add_argument("--no-counters", action="store_true")
+    command.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.action == "build":
+        build(args.directory)
+    elif args.action == "matrix":
+        for spec in results.matrix(args.mode, args.suite):
+            print(spec)
+    elif args.action == "summary":
+        for summary in results.summarise(args.results):
+            print(json.dumps(summary, sort_keys=True, allow_nan=False))
+    elif (not all(math.isfinite(value) and value >= 0 for value in (args.mbit, args.stall_ms, args.jitter_ms))
+          or args.stall_every_bytes < 0 or bool(args.stall_every_bytes) != bool(args.stall_ms)):
+        parser.error("Expected nonnegative finite rates and a complete stall configuration")
+    elif args.runs < 1 or args.timeout <= 0 or not 1024 <= args.port < 65535:
+        parser.error("Use positive runs and timeout, and two unprivileged ports")
+    else:
+        run(args)
+
+
+if __name__ == "__main__":
+    main()
