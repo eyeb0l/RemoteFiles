@@ -105,10 +105,15 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                     let name = "date-\(Int64(seconds))-\(bytes.count)", partial = UploadRequest.partialName(for: UUID())
                     names.insert(name)
                     let versions = LockedList<TransferSourceVersion>(), marked = LockedTestFlag(), completed = LockedCount()
+                    let source = try FolderUploadSource(url: local, version: version)
+                    let phases = LockedList<FolderMember.State>()
+                    // Exercise a reviewed retry as well as the ordinary folder path.
+                    let attempt = FolderUploadAttempt(requiresExclusivePublication: bytes.isEmpty) { phases.add($0) }
+                    let publication = FolderUploadPublication(attempt: attempt, source: source)
                     let before = await service.metrics()
                     let entry = try await service.uploadFile(profile: server.profile,
                         request: .init(directory: folder, name: name, conflict: .fail, partialName: partial, limit: version.size),
-                        source: LocalFileTransferSource(url: local), batch: batch,
+                        source: source, batch: batch, folderUpload: publication,
                         started: { versions.add($0); XCTAssertEqual($1, 0) },
                         progress: { progress in
                             if progress.isComplete { completed.increment(); return }
@@ -120,6 +125,9 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                         })
                     let after = await service.metrics()
                     XCTAssertTrue(marked.isSet)
+                    XCTAssertEqual(phases.values, [.writing, .publishing])
+                    XCTAssertEqual(attempt.outcome, .publication)
+                    try source.validate()
                     XCTAssertEqual(versions.values, [version])
                     XCTAssertEqual(try LocalFileTransferSource.version(of: local), version)
                     let original = try FileManager.default.attributesOfItem(atPath: local.path)[.modificationDate] as? Date
@@ -1465,7 +1473,7 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                     manager.pause(paused)
                     try await waitUntil { manager.activeID == next }
                 }
-                try await waitUntil(within: .seconds(5)) { await service.retiredForegroundWaiters == 1 }
+                try await waitUntil(within: .seconds(5)) { await service.retiredDirectoryWaiters == 1 }
                 let channels = await service.activeTransferChannelCount
                 XCTAssertEqual(channels, 0)
                 XCTAssertEqual(acquired.value, 4)
@@ -1479,14 +1487,14 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                     return try await service.transferVersion(profile: profile, path: root + "/next", canonicalRoot: root)
                 }
                 defer { probe.cancel() }
-                try await waitUntil(within: .seconds(5)) { await service.retiredForegroundWaiters == 2 }
+                try await waitUntil(within: .seconds(5)) { await service.retiredDirectoryWaiters == 2 }
                 await drain[firstToDrain].open()
                 try await waitUntil("both callers with the other channel still held", within: .seconds(8)) {
                     acquired.value == 5 && returned.isSet
                 }
                 let version = try await probe.value
                 XCTAssertEqual(version.size, 529)
-                let waiting = await service.retiredForegroundWaiters
+                let waiting = await service.retiredDirectoryWaiters
                 XCTAssertEqual(waiting, 0)
                 await drain[1 - firstToDrain].open()
                 await describe.open()
@@ -1548,19 +1556,19 @@ final class SFTPUploadIntegrationTests: XCTestCase {
                 try await waitUntil { manager.items.first?.state == .failed }
                 manager.pause(paused)
                 try await waitUntil { manager.activeID == last }
-                try await waitUntil(within: .seconds(5)) { await service.retiredForegroundWaiters == 1 }
+                try await waitUntil(within: .seconds(5)) { await service.retiredDirectoryWaiters == 1 }
                 // A second caller can leave the same wait immediately. Its
                 // cancellation must not cost the next group its reservation.
                 let probe = Task {
                     try await service.transferVersion(profile: profile, path: root + "/next", canonicalRoot: root)
                 }
                 defer { probe.cancel() }
-                try await waitUntil(within: .seconds(5)) { await service.retiredForegroundWaiters == 2 }
+                try await waitUntil(within: .seconds(5)) { await service.retiredDirectoryWaiters == 2 }
                 probe.cancel()
                 do { _ = try await probe.value; XCTFail("A cancelled probe completed") } catch is CancellationError {}
-                try await waitUntil(within: .seconds(2)) { await service.retiredForegroundWaiters == 1 }
+                try await waitUntil(within: .seconds(2)) { await service.retiredDirectoryWaiters == 1 }
                 try await Task.sleep(for: grace + .milliseconds(350))
-                let waiting = await service.retiredForegroundWaiters
+                let waiting = await service.retiredDirectoryWaiters
                 XCTAssertEqual(waiting, 1)
                 XCTAssertEqual(manager.activeID, last)
                 XCTAssertEqual(manager.items.last?.state, .transferring)
@@ -3740,14 +3748,33 @@ extension SFTPUploadIntegrationTests {
             let jobs = inputs.indices.map { index in
                 Task {
                     try await UploadPublicationGate.$willRename.withValue({ renames.increment() }) {
-                        let source = LocalFileTransferSource(url: urls[index])
-                        return try await service.uploadFile(profile: profile,
+                        let source: any TransferSource
+                        let publication: FolderUploadPublication?
+                        let phases = LockedList<FolderMember.State>()
+                        if size == 0 {
+                            // No positive WRITE to retire the original admission
+                            // clock. Use the actual folder intent and source checks.
+                            let url = urls[index]
+                            let staged = try FolderUploadSource(url: url, version: LocalFileTransferSource.version(of: url))
+                            let attempt = FolderUploadAttempt(requiresExclusivePublication: false) { phases.add($0) }
+                            source = staged
+                            publication = FolderUploadPublication(attempt: attempt, source: staged)
+                        } else {
+                            source = LocalFileTransferSource(url: urls[index])
+                            publication = nil
+                        }
+                        let entry = try await service.uploadFile(profile: profile,
                             request: .init(directory: folder, name: "file-\(index)", conflict: .fail,
                                            partialName: UploadRequest.partialName(for: UUID()), limit: 1_024),
-                            source: source, batch: batch, started: { _, _ in
+                            source: source, batch: batch, folderUpload: publication, started: { _, _ in
                                 arrived.increment()
                                 await release.wait()
                             }, progress: { _ in })
+                        if let publication {
+                            XCTAssertEqual(phases.values, [.writing, .publishing])
+                            XCTAssertEqual(publication.attempt.outcome, .publication)
+                        }
+                        return entry
                     }
                 }
             }

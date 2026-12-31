@@ -73,16 +73,39 @@ struct TransferActivity: Sendable {
     }
 }
 
+/// A shared channel open can have to queue once for already-admitted
+/// directory users. Every file joining that open gets its own full interval
+/// from release. An already silent open cannot be revived by joining a queue.
+final class TransferAdmission<C: Clock>: @unchecked Sendable where C.Duration == Duration {
+    private let lock = NSLock()
+    private let clock: C
+    private var queued: C.Instant?
+    private var released: C.Instant?
+
+    init(clock: C) { self.clock = clock }
+    func beginWaiting() { lock.withLock { queued = clock.now } }
+    func endWaiting() { lock.withLock { released = clock.now } }
+
+    fileprivate func deadline(_ original: C.Instant, now: C.Instant, idle: Duration) -> C.Instant {
+        lock.withLock {
+            guard let queued, queued < original else { return original }
+            // While queued, sleep at most one interval at a time. Releasing
+            // the slot never moves the next deadline earlier than that sleep.
+            return max(original, (released ?? now).advanced(by: idle))
+        }
+    }
+}
+
 enum TransferIdleDeadline {
     /// Structured children keep the caller occupied until the channel operation drains.
     /// Only positive byte receipts reset the deadline; status/progress UI updates do not.
     /// Signal expiry before requesting a close. Cancellation alone also closes, without this signal.
-    static func run<C: Clock, T: Sendable>(idle: Duration, clock: C,
+    static func run<C: Clock, T: Sendable>(idle: Duration, clock: C, admission: TransferAdmission<C>? = nil,
         timeoutFailure: LockedFlag? = nil,
         close: @escaping @Sendable () -> Void,
         operation: @escaping @Sendable (TransferActivity) async throws -> T) async throws -> T where C.Duration == Duration {
         precondition(idle > .zero)
-        let state = IdleState(clock: clock, interval: idle)
+        let state = IdleState(clock: clock, interval: idle, admission: admission)
         let activity = TransferActivity(receivedBytes: { state.received($0) }, setQueued: { state.setQueued($0) })
         let closeAfterTimeout: @Sendable () -> Void = {
             guard state.claimExpirationClose() else { return }
@@ -135,15 +158,19 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
     private let lock = NSLock()
     private let clock: C
     private let interval: Duration
+    private var admission: TransferAdmission<C>?
     private var deadline: C.Instant
     private var queue: (turn: FirstOutcome<Void>, remaining: Duration)?
     private var finished = false
     private var expired = false
     private var expirationCloseClaimed = false
 
-    init(clock: C, interval: Duration) {
-        self.clock = clock; self.interval = interval
+    init(clock: C, interval: Duration, admission: TransferAdmission<C>?) {
+        self.clock = clock; self.interval = interval; self.admission = admission
         deadline = clock.now.advanced(by: interval)
+    }
+    private func effectiveDeadline(at now: C.Instant) -> C.Instant {
+        admission?.deadline(deadline, now: now, idle: interval) ?? deadline
     }
     enum Wait {
         case deadline(C.Instant)
@@ -153,7 +180,7 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
         lock.lock(); defer { lock.unlock() }
         guard !finished, !expired else { return nil }
         if let queue { return .queued(queue.turn) }
-        return .deadline(deadline)
+        return .deadline(effectiveDeadline(at: clock.now))
     }
     /// Preserve the unused part of this file's interval. A queue can't revive
     /// an expired file, and joining it repeatedly never earns idle credit.
@@ -161,8 +188,12 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
         if waiting {
             return lock.withLock {
                 let now = clock.now
-                guard !finished, !expired, queue == nil, now < deadline else { return false }
-                queue = (FirstOutcome<Void>(), now.duration(to: deadline))
+                // An empty upload may have waited for shared channel admission
+                // without ever receiving a WRITE that superseded its first budget.
+                let due = effectiveDeadline(at: now)
+                guard !finished, !expired, queue == nil, now < due else { return false }
+                admission = nil
+                queue = (FirstOutcome<Void>(), now.duration(to: due))
                 return true
             }
         }
@@ -185,19 +216,22 @@ private final class IdleState<C: Clock>: @unchecked Sendable where C.Duration ==
         let now = clock.now
         // A late packet cannot revive a channel whose idle budget already elapsed,
         // including when the timer task has not yet been scheduled.
-        guard !finished, !expired, queue == nil, now < deadline else { return }
+        guard !finished, !expired, queue == nil, now < effectiveDeadline(at: now) else { return }
+        admission = nil // A byte receipt supersedes the initial channel budget.
         deadline = now.advanced(by: interval)
     }
     func expireIfIdle() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard !finished, !expired, queue == nil, clock.now >= deadline else { return false }
+        let now = clock.now
+        guard !finished, !expired, queue == nil, now >= effectiveDeadline(at: now) else { return false }
         expired = true
         return true
     }
     func finish() {
         lock.lock(); defer { lock.unlock() }
         // Preserve an elapsed deadline even if the worker wins the scheduling race.
-        if !finished, clock.now >= deadline { expired = true }
+        let now = clock.now
+        if !finished, now >= effectiveDeadline(at: now) { expired = true }
         finished = true
     }
     func claimExpirationClose() -> Bool {

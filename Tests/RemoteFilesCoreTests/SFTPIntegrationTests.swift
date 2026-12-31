@@ -259,6 +259,13 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(metrics.connections, 1)
     }
 
+    private func oneChannelServerWithSlowExit(afterExit: String = "sleep 1") async throws -> LimitedServer {
+        let slowExit = try temporaryFolder().appendingPathComponent("sftp")
+        try "#!/bin/sh\n/usr/libexec/sftp-server\nexec </dev/null >/dev/null 2>&1\n\(afterExit)\n".write(to: slowExit, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowExit.path)
+        return try await limitedServer(sessions: 1, options: ["ForceCommand=" + slowExit.path])
+    }
+
     /// OpenSSH frees a session's slot when its process exits, which can be after the client has seen the channel
     /// close. A download refused while a failed preview's browsing channel is closing must ask again even when
     /// that close has arrived before the refusal is handled, as it did once on a loaded CI runner
@@ -266,11 +273,7 @@ final class SFTPIntegrationTests: XCTestCase {
     /// holds the close until then, so the download is always refused; the refusal then waits for that close
     /// before the connection decides how to make room.
     func testOneChannelDownloadRefusedAfterBrowsingClosedAsksAgain() async throws {
-        let scripts = try temporaryFolder()
-        let slowExit = scripts.appendingPathComponent("sftp")
-        try "#!/bin/sh\n/usr/libexec/sftp-server\nexec </dev/null >/dev/null 2>&1\nsleep 1\n".write(to: slowExit, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowExit.path)
-        let server = try await limitedServer(sessions: 1, options: ["ForceCommand=" + slowExit.path])
+        let server = try await oneChannelServerWithSlowExit()
         let (service, profile, fixture) = (server.service, server.profile, server.fixture)
         let tree = try Self.offlineTree(in: fixture, folders: 1, files: 4)
         let root = try await service.listDirectory(profile: profile, path: tree).path
@@ -449,6 +452,633 @@ final class SFTPIntegrationTests: XCTestCase {
         // The client fails as soon as it reads the server's offer, which can be before sshd has read the
         // client's and logged its refusal, so wait for the line rather than reading the log once.
         try await waitForLog(server, containing: serverLog)
+    }
+
+    func testFolderFilesQueueOutsideIdleWhileDiscoveryOwnsTheOnlySlot() async throws {
+        for cancelAll in [false, true] {
+            let server = try await limitedServer(sessions: 1)
+            let (root, files) = try smallFiles(230, size: 8, in: server.fixture)
+            let folder = try await preparedFolder(server, root: root)
+            await server.service.setTransferTimings(idle: .seconds(1), closeGrace: .milliseconds(300))
+            let gate = ListingGate(), pages = LockedCount()
+            let walk = Task {
+                try await folder.list(root) { _ in
+                    let page = pages.add(1)
+                    if page == 1 { await gate.wait() }
+                    // Healthy discovery makes progress more often than once
+                    // per second, but owns the slot for longer than a second.
+                    if page <= 3 { try await Task.sleep(for: .milliseconds(400)) }
+                }
+            }
+            addTeardownBlock { walk.cancel(); await gate.open() }
+            try await waitUntil("first page") { pages.value == 1 }
+            let firstTarget = temporaryURL(), secondTarget = temporaryURL()
+            let first = Task {
+                _ = try await folder.get(root + "/0.bin", into: firstTarget, size: 8, date: nil, limit: 8,
+                                         resume: nil, progress: { _ in })
+            }
+            defer { first.cancel() }
+            try await waitUntil("first borrower behind a live walk") { await server.service.queuedFolderFiles == 1 }
+            let second = Task {
+                _ = try await folder.get(root + "/1.bin", into: secondTarget, size: 8, date: nil, limit: 8,
+                                         resume: nil, progress: { _ in })
+            }
+            defer { second.cancel() }
+            try await waitUntil("a second ticket joining the same queue") { await server.service.queuedFolderFiles == 2 }
+            first.cancel()
+            do { try await first.value; XCTFail("A cancelled ticket cannot claim the slot") } catch is CancellationError {}
+            XCTAssertFalse(FileManager.default.fileExists(atPath: firstTarget.path))
+            if cancelAll {
+                second.cancel()
+                do { try await second.value; XCTFail("The last queued file must withdraw") } catch is CancellationError {}
+                XCTAssertFalse(FileManager.default.fileExists(atPath: secondTarget.path))
+            }
+            await gate.open()
+            try await walk.value
+            XCTAssertGreaterThanOrEqual(pages.value, 3)
+            if !cancelAll {
+                try await second.value
+                XCTAssertEqual(try Data(contentsOf: secondTarget), files[1])
+            }
+            try await folder.list(root) { _ in }
+            await folder.finish()
+            let metrics = await server.service.metrics()
+            XCTAssertEqual(metrics.connections, 1)
+            XCTAssertEqual(metrics.foregroundLoans, cancelAll ? 0 : 1)
+            XCTAssertTrue(try server.log().contains("no more sessions"))
+        }
+    }
+
+    func testFolderReservationWaitsForRetiredMetadataOnTheOnlySlot() async throws {
+        let server = try await oneChannelServerWithSlowExit()
+        let root = server.fixture.files, file = root + "/report.md"
+        let folder = try await preparedFolder(server, root: root)
+        try await folder.list(root) { _ in }
+        let target = temporaryURL()
+        do { _ = try await folder.details(root + "/" + UUID().uuidString); XCTFail("The probe must fail") }
+        catch RemoteFileError.notFound {}
+        _ = try await folder.get(file, into: target, size: nil, date: nil, limit: 1024, resume: nil, progress: { _ in })
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: URL(fileURLWithPath: file)))
+        try await folder.list(root + "/empty") { _ in }
+        await folder.finish()
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.foregroundLoans, 1)
+        XCTAssertTrue(try server.log().contains("no more sessions"))
+    }
+
+    func testFolderLoanWaitsForARetiredWalkToReleaseTheOnlySlot() async throws {
+        let server = try await oneChannelServerWithSlowExit()
+        let root = server.fixture.files, file = root + "/report.md"
+        let folder = try await preparedFolder(server, root: root)
+        let offered = LockedTestFlag(), gate = ListingGate()
+        let walk = Task {
+            try await folder.list(root) { _ in
+                _ = offered.setOnce()
+                await gate.wait()
+            }
+        }
+        addTeardownBlock { walk.cancel(); await gate.open() }
+        try await waitUntil("the walk owns the directory handle") { offered.isSet }
+        // The first file must consume a real early refusal. Its normal loan
+        // then waits on the walk even after the failed probe evicts the cache.
+        try await waitForLog(server, containing: "no more sessions")
+        let users = await server.service.foregroundChannelUserCount
+        XCTAssertEqual(users, 1)
+        do { _ = try await folder.details(root + "/" + UUID().uuidString); XCTFail("The probe must fail") }
+        catch RemoteFileError.notFound {}
+        let cached = await server.service.foregroundChannelUserCount
+        XCTAssertEqual(cached, 0)
+        let target = temporaryURL()
+        let sibling = Task {
+            _ = try await folder.get(file, into: target, size: nil, date: nil, limit: 1024, resume: nil, progress: { _ in })
+        }
+        defer { sibling.cancel() }
+        try await waitUntil("the sibling is queued behind the retired walk") { await server.service.queuedFolderFiles == 1 }
+        let queued = await server.service.metrics()
+        XCTAssertEqual(queued.foregroundLoans, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        await gate.open()
+        try await walk.value
+        try await sibling.value
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: URL(fileURLWithPath: file)))
+        try await folder.list(root + "/empty") { _ in }
+        await folder.finish()
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.foregroundLoans, 1)
+        XCTAssertEqual(metrics.fileOperations, 1)
+    }
+
+    func testFailedChildCreationLeavesTheOnlySlotForAnEmptySiblingUpload() async throws {
+        let server = try await oneChannelServerWithSlowExit()
+        let root = server.fixture.files + "/" + UUID().uuidString
+        let folder = try await preparedFolder(server, root: root, direction: .upload)
+        try await folder.create(root)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try await folder.establish(root, id: folder.job.id)
+        let taken = URL(fileURLWithPath: root + "/taken"), source = temporaryURL()
+        try Data([1]).write(to: taken)
+        try Data().write(to: source)
+        let version = try LocalFileTransferSource.version(of: source)
+        do { try await folder.create(taken.path); XCTFail("MKDIR must not replace a file") }
+        catch RemoteFileError.operationFailed {}
+        let attempt = FolderUploadAttempt(requiresExclusivePublication: false) { _ in }
+        _ = try await folder.put(root + "/empty", from: source, id: UUID(), version: version,
+                                 resume: false, attempt: attempt, progress: { _ in })
+        XCTAssertEqual(attempt.outcome, .publication)
+        try await folder.release(root, id: folder.job.id)
+        await folder.finish()
+        XCTAssertEqual(try Data(contentsOf: taken), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: root + "/empty")), Data())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root).sorted(), ["empty", "taken"])
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.foregroundLoans, 1)
+        XCTAssertTrue(try server.log().contains("no more sessions"))
+    }
+
+    /// A fresh folder starts with a listing. On resume a saved ledger row can
+    /// reach GET first. In either order an idle batch must yield to the next walk.
+    func testFolderBatchReturnsTheSlotForTheNextDirectoryInEitherOrder() async throws {
+        for (listingFirst, slots) in [(true, 1), (false, 1), (false, 2)] {
+            let server = try await limitedServer(sessions: slots)
+            let root = server.fixture.files, file = root + "/report.md"
+            let expected = try Data(contentsOf: URL(fileURLWithPath: file))
+            let folder = try await preparedFolder(server, root: root)
+            if listingFirst { try await folder.list(root) { _ in } }
+            let before = await server.service.metrics()
+            XCTAssertEqual(before.foregroundLoans, 0, "Only an admitted file may borrow the directory slot")
+            for index in 0..<2 {
+                let target = temporaryURL()
+                _ = try await folder.get(file, into: target, size: UInt64(expected.count), date: nil,
+                                         limit: 1024, resume: nil, progress: { _ in })
+                XCTAssertEqual(try Data(contentsOf: target), expected)
+                if index == 0 { try await folder.list(root + "/empty") { _ in } }
+            }
+            await folder.finish()
+            let after = await server.service.metrics()
+            XCTAssertEqual(after.connections, 1)
+            XCTAssertEqual(after.foregroundLoans, slots == 1 ? 2 : 1, "A first-file reservation must not imply a one-slot limit")
+            XCTAssertEqual(try server.log().contains("no more sessions"), slots == 1)
+        }
+    }
+
+    // Keep stdout open, consume INIT without returning VERSION, exit on socket EOF.
+    private static let holdVersion = "while IFS= read -r line; do :; done; exit 0"
+    private static let slowSubsystemExit = "/usr/libexec/sftp-server; exec </dev/null >/dev/null 2>&1; sleep 1; exit 0"
+
+    func testColdFolderStartsBothChannelsBeforeDirectoryVersionAndDrainsOnCancellation() async throws {
+        let (server, starts) = try await folderChannelServer(first: Self.holdVersion, second: Self.holdVersion)
+        let root = server.fixture.files
+        let folder = try await preparedFolder(server, root: root)
+        let listing = Task {
+            try await folder.list(root) { _ in XCTFail("No page is valid before VERSION") }
+        }
+        defer { listing.cancel() }
+        try await waitUntil("Both SSH subsystems while the directory still owes VERSION") {
+            (try? Self.subsystems(starts)) == 2
+        }
+        listing.cancel()
+        let drained = LockedTestFlag()
+        let finish = Task {
+            defer { _ = drained.setOnce() }
+            do { try await listing.value; XCTFail("A cancelled listing cannot succeed") } catch is CancellationError {}
+            await folder.finish()
+        }
+        defer { finish.cancel() }
+        try await waitUntil("Cancellation must release both pending opens", within: .seconds(4)) { drained.isSet }
+        try await finish.value
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.sftpChannels, 2)
+        XCTAssertEqual(metrics.foregroundLoans, 0)
+        XCTAssertEqual(metrics.fileOperations, 0)
+        let exchange = await server.service.keyExchange(of: server.profile.id)
+        XCTAssertNil(exchange)
+    }
+
+    func testFolderOpensTheFileChannelBeforeAcceptingTheFirstListingPage() async throws {
+        let (server, starts) = try await folderChannelServer()
+        let root = server.fixture.files, file = root + "/report.md"
+        let folder = try await preparedFolder(server, root: root)
+        let received = LockedTestFlag()
+        try await folder.list(root) { _ in
+            guard received.setOnce() else { return }
+            // No member can be admitted until this page has been journalled.
+            try await waitUntil("a second OpenSSH subsystem during listing") { try Self.subsystems(starts) == 2 }
+        }
+        XCTAssertTrue(received.isSet)
+        let target = temporaryURL()
+        _ = try await folder.get(file, into: target, size: nil, date: nil, limit: 1024, resume: nil, progress: { _ in })
+        await folder.finish()
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: URL(fileURLWithPath: file)))
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.sftpChannels, 2)
+        XCTAssertEqual(try Self.subsystems(starts), 2, "The file must reuse the early open")
+    }
+
+    func testFolderCreationOpensTheSecondChannelWithoutPublishingAnUpload() async throws {
+        let (server, starts) = try await folderChannelServer()
+        let root = server.fixture.files + "/" + UUID().uuidString
+        let folder = try await preparedFolder(server, root: root, direction: .upload)
+        try await folder.create(root)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try await waitUntil("a second OpenSSH subsystem before any upload") { try Self.subsystems(starts) == 2 }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root), [])
+        try await folder.establish(root, id: folder.job.id)
+        let source = temporaryURL(), bytes = Data("staged file".utf8)
+        try bytes.write(to: source)
+        let attempt = FolderUploadAttempt(requiresExclusivePublication: false) { _ in }
+        let entry = try await folder.put(root + "/file", from: source, id: UUID(),
+                                         version: LocalFileTransferSource.version(of: source), resume: false,
+                                         attempt: attempt, progress: { _ in })
+        XCTAssertEqual(attempt.outcome, .publication)
+        try await folder.release(root, id: folder.job.id)
+        await folder.finish()
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root), ["file"])
+        XCTAssertEqual(try Self.subsystems(starts), 2)
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.bytesSent, bytes.count)
+    }
+
+    func testRequiredMetadataCanClaimTheUnusedFolderChannelDuringAWalk() async throws {
+        enum Reply: CaseIterable { case ready, retiring, silent, cancelled }
+        for reply in Reply.allCases {
+            let second: String
+            switch reply {
+            case .ready: second = "exec /usr/libexec/sftp-server"
+            case .retiring: second = Self.slowSubsystemExit
+            case .silent, .cancelled: second = Self.holdVersion
+            }
+            let (server, starts) = try await folderChannelServer(second: second)
+            let root = server.fixture.files, file = root + "/report.md"
+            let folder = try await preparedFolder(server, root: root)
+            // A cold walk may launch both scripts together. Only the spare
+            // should withhold VERSION, so prime the directory channel first.
+            _ = try await server.service.listDirectory(profile: server.profile, path: root + "/empty")
+            await server.service.setTransferTimings(idle: .seconds(2), closeGrace: reply == .retiring ? .seconds(5) : .milliseconds(500))
+            let offered = LockedTestFlag(), gate = ListingGate()
+            let walk = Task {
+                try await folder.list(root) { _ in
+                    _ = offered.setOnce()
+                    await gate.wait()
+                }
+            }
+            addTeardownBlock { walk.cancel(); await gate.open() }
+            try await waitUntil("both slots and a live directory handle") {
+                try offered.isSet && Self.subsystems(starts) == 2
+            }
+            do { _ = try await folder.details(root + "/" + UUID().uuidString); XCTFail("The missing probe must retire its channel") }
+            catch RemoteFileError.notFound {}
+            if reply == .retiring {
+                // The second miss adopts and immediately retires the spare.
+                // That slot can return without releasing the first walk.
+                do { _ = try await folder.details(root + "/" + UUID().uuidString); XCTFail("The spare must retire") }
+                catch RemoteFileError.notFound {}
+            }
+            let done = LockedTestFlag()
+            let probe = Task {
+                defer { _ = done.setOnce() }
+                return try await folder.details(file)
+            }
+            defer { probe.cancel() }
+            if reply == .cancelled {
+                try await waitUntil("required metadata claimed the silent open", within: .seconds(3)) {
+                    await server.service.openingForegroundChannel
+                }
+                probe.cancel()
+            }
+            try await waitUntil("metadata must finish before the old walk", within: .seconds(4)) { done.isSet }
+            let started = reply == .retiring ? 3 : 2
+            XCTAssertEqual(try Self.subsystems(starts), started)
+            switch reply {
+            case .ready, .retiring:
+                let expected = try Data(contentsOf: URL(fileURLWithPath: file))
+                let version = try await probe.value
+                XCTAssertEqual(version.size, UInt64(expected.count))
+                await gate.open()
+                try await walk.value
+                let target = temporaryURL()
+                _ = try await folder.get(file, into: target, size: version.size, date: version.modifiedAt, limit: 1024,
+                                         resume: nil, progress: { _ in })
+                XCTAssertEqual(try Data(contentsOf: target), expected)
+                XCTAssertEqual(try Self.subsystems(starts), started + 1)
+            case .silent, .cancelled:
+                do { _ = try await probe.value; XCTFail("No metadata can arrive without VERSION") }
+                catch is CancellationError where reply == .cancelled {}
+                catch RemoteFileError.connectionEnded where reply == .silent {}
+                try await waitUntil("the unresponsive open drains even after cancellation", within: .seconds(4)) {
+                    await !server.service.openingForegroundChannel
+                }
+                walk.cancel()
+                await gate.open()
+                _ = try? await walk.value
+            }
+            await folder.finish()
+            let metrics = await server.service.metrics()
+            XCTAssertEqual(metrics.connections, 1)
+            let exchange = await server.service.keyExchange(of: server.profile.id)
+            XCTAssertNil(exchange)
+        }
+    }
+
+    func testRequiredMetadataWaitsForTheRetiredWalkButBoundsAnUnansweredClose() async throws {
+        for silentClose in [false, true] {
+            let release = temporaryURL(), closing = temporaryURL()
+            let server: LimitedServer
+            if silentClose {
+                // Keep the SSH slot occupied after the directory handle is
+                // closed and sftp-server exits, until the probe has failed.
+                try Data().write(to: release)
+                server = try await oneChannelServerWithSlowExit(afterExit: """
+                : > '\(closing.path)'
+                while test -f '\(release.path)'; do sleep 0.1; done
+                """)
+            } else {
+                server = try await limitedServer(sessions: 1)
+            }
+            defer { try? FileManager.default.removeItem(at: release) }
+            let root = server.fixture.files, file = root + "/report.md"
+            let folder = try await preparedFolder(server, root: root)
+            await server.service.setTransferTimings(idle: .seconds(60), closeGrace: .milliseconds(500))
+            let offered = LockedTestFlag(), gate = ListingGate()
+            let walk = Task {
+                try await folder.list(root) { _ in
+                    _ = offered.setOnce()
+                    await gate.wait()
+                }
+            }
+            addTeardownBlock { walk.cancel(); await gate.open() }
+            try await waitUntil("a live directory handle") { offered.isSet }
+            try await waitForLog(server, containing: "no more sessions")
+            do { _ = try await folder.details(root + "/" + UUID().uuidString); XCTFail("The probe must retire the walk") }
+            catch RemoteFileError.notFound {}
+            if !silentClose {
+                let cancelled = Task { try await folder.details(file) }
+                defer { cancelled.cancel() }
+                try await waitUntil("the first probe is queued on the retired channel") { await server.service.retiredDirectoryWaiters == 1 }
+                cancelled.cancel()
+                do { _ = try await cancelled.value; XCTFail("The cancelled probe must withdraw") }
+                catch is CancellationError {}
+                let waiting = await server.service.retiredDirectoryWaiters
+                XCTAssertEqual(waiting, 0)
+            }
+            let done = LockedTestFlag()
+            let probe = Task {
+                defer { _ = done.setOnce() }
+                return try await folder.details(file)
+            }
+            defer { probe.cancel() }
+            try await waitUntil("the replacement probe is queued") { await server.service.retiredDirectoryWaiters == 1 }
+            if !silentClose {
+                try await Task.sleep(for: .milliseconds(1500))
+                XCTAssertFalse(done.isSet, "An active walk cannot spend the subsequent CLOSE grace")
+            }
+            await gate.open()
+            try await walk.value
+            if silentClose {
+                try await waitUntil("the subsystem exited but SSH still holds CLOSE") { FileManager.default.fileExists(atPath: closing.path) }
+                try await waitUntil("refused replacement opens are bounded", within: .seconds(5)) { done.isSet }
+                do { _ = try await probe.value; XCTFail("An unanswered CLOSE cannot yield its slot") }
+                catch RemoteFileError.unavailable {}
+            } else {
+                let version = try await probe.value
+                let target = temporaryURL()
+                _ = try await folder.get(file, into: target, size: version.size, date: version.modifiedAt, limit: 1024,
+                                         resume: nil, progress: { _ in })
+                XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: URL(fileURLWithPath: file)))
+            }
+            await folder.finish()
+            let metrics = await server.service.metrics()
+            XCTAssertEqual(metrics.connections, 1)
+            XCTAssertEqual(metrics.fileOperations, silentClose ? 0 : 1)
+        }
+    }
+
+    func testRequiredMetadataCanReclaimAClaimedFolderChannelDuringAWalk() async throws {
+        enum Handoff: CaseIterable { case idle, active, grantedBeforeRetirement }
+        for handoff in Handoff.allCases {
+            let (server, starts) = try await folderChannelServer(second: handoff == .grantedBeforeRetirement
+                                                                ? Self.slowSubsystemExit : "exec /usr/libexec/sftp-server")
+            let (root, files) = try smallFiles(2, size: 32, in: server.fixture)
+            let folder = try await preparedFolder(server, root: root)
+            // Make the slow-exit script the file channel, even with early INIT.
+            _ = try await server.service.listDirectory(profile: server.profile, path: root)
+            let offered = LockedTestFlag(), walkGate = ListingGate()
+            let walk = Task {
+                try await folder.list(root) { _ in
+                    _ = offered.setOnce()
+                    await walkGate.wait()
+                }
+            }
+            addTeardownBlock { walk.cancel(); await walkGate.open() }
+            try await waitUntil("a live walk and a spare slot") { try offered.isSet && Self.subsystems(starts) == 2 }
+            let before = temporaryURL(), after = temporaryURL(), valid = root + "/1.bin"
+            let running = LockedTestFlag(), fileGate = ListingGate()
+            let first = Task {
+                _ = try await folder.get(root + "/0.bin", into: before, size: 32, date: nil, limit: 32, resume: nil) { _ in
+                    if handoff == .active, running.setOnce() { await fileGate.wait() }
+                }
+            }
+            addTeardownBlock { first.cancel(); await fileGate.open() }
+            if handoff == .active { try await waitUntil("first file open") { running.isSet } }
+            else { try await first.value }
+            let original = await server.service.metrics()
+            XCTAssertEqual(original.foregroundLoans, 0)
+            let channels = await server.service.activeTransferChannelCount
+            XCTAssertEqual(channels, 1)
+
+            let granted = LockedTestFlag(), probeGate = ListingGate(), done = LockedTestFlag()
+            func probe() -> Task<TransferSourceVersion, Error> {
+                Task {
+                    defer { _ = done.setOnce() }
+                    return try await folder.details(valid)
+                }
+            }
+            let early = handoff == .grantedBeforeRetirement ? ForegroundAdmission.$observer.withValue({ acquired in
+                if !acquired, granted.setOnce() { await probeGate.wait() }
+            }) { probe() } : nil
+            addTeardownBlock { early?.cancel(); await probeGate.open() }
+            if early != nil { try await waitUntil("metadata grant before retirement") { granted.isSet } }
+            do { _ = try await folder.details(root + "/missing"); XCTFail("The missing probe must retire its channel") }
+            catch RemoteFileError.notFound {}
+            if handoff == .active {
+                let cancelled = Task { try await folder.details(valid) }
+                defer { cancelled.cancel() }
+                try await waitUntil("the probe waits for the active file") { await server.service.foregroundLoanWaiterCount == 1 }
+                cancelled.cancel()
+                do { _ = try await cancelled.value; XCTFail("The cancelled probe cannot claim the slot") }
+                catch is CancellationError {}
+                try await waitUntil("the cancelled probe withdraws") { await server.service.foregroundLoanWaiterCount == 0 }
+            }
+            let required = early ?? probe()
+            defer { required.cancel() }
+            await probeGate.open()
+            if handoff == .active {
+                try await waitUntil("a later probe requests the same slot") { await server.service.foregroundLoanWaiterCount == 1 }
+                await fileGate.open()
+                try await first.value
+            }
+            XCTAssertEqual(try Data(contentsOf: before), files[0])
+            try await waitUntil("metadata must finish before the old walk", within: .seconds(10)) { done.isSet }
+            let version = try await required.value
+            XCTAssertEqual(version.size, 32)
+            XCTAssertEqual(try Self.subsystems(starts), 3)
+            await walkGate.open()
+            try await walk.value
+            _ = try await folder.get(valid, into: after, size: version.size, date: version.modifiedAt, limit: 32,
+                                     resume: nil, progress: { _ in })
+            await folder.finish()
+            XCTAssertEqual(try Data(contentsOf: after), files[1])
+            let metrics = await server.service.metrics()
+            XCTAssertEqual(metrics.connections, 1)
+            XCTAssertEqual(metrics.fileOperations, 2)
+            XCTAssertEqual(metrics.bytesReceived, 64)
+        }
+    }
+
+    func testFailedEarlyFolderOpenLeavesTheFirstFileItsOwnAttempt() async throws {
+        let (server, starts) = try await folderChannelServer(second: "exit 1")
+        let root = server.fixture.files, file = root + "/report.md"
+        let folder = try await preparedFolder(server, root: root)
+        // Give the failing script to the file subsystem regardless of process scheduling.
+        _ = try await server.service.listDirectory(profile: server.profile, path: root + "/empty")
+        try await folder.list(root) { _ in }
+        try await waitUntil("the second subsystem must exit before VERSION") { try Self.subsystems(starts) == 2 }
+        let target = temporaryURL()
+        _ = try await folder.get(file, into: target, size: nil, date: nil, limit: 1024, resume: nil, progress: { _ in })
+        await folder.finish()
+        XCTAssertEqual(try Data(contentsOf: target), try Data(contentsOf: URL(fileURLWithPath: file)))
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(try Self.subsystems(starts), 3)
+    }
+
+    func testFolderEndsThePrivateLoginOnAnUnansweredSSHChannelOpen() async throws {
+        let (port, log) = try await startLimitedSSHD(sessions: 2, options: ["LogLevel=DEBUG3"])
+        let proxy = try await ReplyStallingProxy.start(target: port)
+        addTeardownBlock { await proxy.stop() }
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Late channel confirmation", port: proxy.port)
+        let server = LimitedServer(service: service, profile: profile, fixture: fixture, directory: fixture.directory, logURL: log)
+        let root = fixture.files
+        let folder = try await preparedFolder(server, root: root)
+        _ = try await service.listDirectory(profile: profile, path: root)
+        // Count SSH_MSG_CHANNEL_OPEN_CONFIRMATION, including an SSH slot
+        // that the client never got far enough to start a subsystem on.
+        func confirmations() throws -> Int {
+            try server.log().components(separatedBy: "send packet: type 91").count - 1
+        }
+        XCTAssertEqual(try confirmations(), 1)
+        proxy.stallReplies()
+        let walk = Task {
+            try await folder.list(root) { _ in XCTFail("No page can pass the relay") }
+        }
+        defer { walk.cancel(); proxy.resumeReplies() }
+        try await waitUntil("the second SSH channel was accepted but its reply is held", within: .seconds(5)) {
+            try proxy.heldReplyBytes > 0 && confirmations() == 2
+        }
+        // Exercise Citadel's real 15 s setup timer, inside the fixture's
+        // 60 s walk budget. A parent socket close releases both SSH slots.
+        try await waitUntil("the private connection closes before any file or job teardown", within: .seconds(25)) {
+            !proxy.hasConnectedClient
+        }
+        proxy.resumeReplies()
+        do { try await walk.value; XCTFail("The failed connection cannot seal the walk") }
+        catch RemoteFileError.connectionEnded {}
+        catch RemoteFileError.timedOut {}
+        let target = temporaryURL()
+        do {
+            _ = try await folder.get(root + "/report.md", into: target, size: nil, date: nil, limit: 1024,
+                                     resume: nil, progress: { _ in XCTFail("The timed-out job cannot issue file requests") })
+            XCTFail("A late member cannot log in again or borrow the remaining slot")
+        } catch RemoteFileError.timedOut {}
+        await folder.finish()
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.foregroundLoans, 0)
+        XCTAssertEqual(try confirmations(), 2)
+        XCTAssertFalse(try server.log().contains("no more sessions"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testFolderDrainsAnUnansweredEarlyChannelOnWalkCancellationOrFileIdle() async throws {
+        for admit in [false, true] {
+            let (server, starts) = try await folderChannelServer(second: Self.holdVersion)
+            let root = server.fixture.files
+            let folder = try await preparedFolder(server, root: root)
+            // Only the file subsystem should withhold its VERSION in these cases.
+            _ = try await server.service.listDirectory(profile: server.profile, path: root + "/empty")
+            await server.service.setTransferTimings(idle: .seconds(1), closeGrace: .milliseconds(100))
+            let offered = LockedTestFlag()
+            let walk = Task {
+                try await folder.list(root) { _ in
+                    _ = offered.setOnce()
+                    if !admit { try await Task.sleep(for: .seconds(30)) }
+                }
+            }
+            defer { walk.cancel() }
+            try await waitUntil("a listing page and an unanswered second subsystem") {
+                try offered.isSet && Self.subsystems(starts) == 2
+            }
+            if !admit { walk.cancel() }
+            do {
+                try await walk.value
+                XCTAssertTrue(admit, "A cancelled page cannot seal discovery")
+            } catch is CancellationError where !admit {}
+            let target = temporaryURL(), done = LockedTestFlag()
+            let job = Task {
+                defer { _ = done.setOnce() }
+                if admit {
+                    do {
+                        _ = try await folder.get(root + "/report.md", into: target, size: nil, date: nil, limit: 1024,
+                                                 resume: nil, progress: { _ in XCTFail("No bytes can arrive before VERSION") })
+                        XCTFail("An unanswered channel must time out")
+                    } catch RemoteFileError.timedOut {}
+                }
+                await folder.finish()
+            }
+            defer { job.cancel() }
+            try await waitUntil("Closing the private socket must release the opener", within: .seconds(4)) { done.isSet }
+            try await job.value
+            let exchange = await server.service.keyExchange(of: server.profile.id)
+            XCTAssertNil(exchange)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+            XCTAssertEqual(try Self.subsystems(starts), 2)
+        }
+    }
+
+    /// Count actual sshd subsystem starts, independently of client counters.
+    private func folderChannelServer(first: String = "exec /usr/libexec/sftp-server",
+                                     second: String = "exec /usr/libexec/sftp-server") async throws -> (LimitedServer, String) {
+        let script = try OpenSSHFixture().directory + "/folder-channel-" + UUID().uuidString
+        let starts = script + ".starts"
+        try """
+        #!/bin/sh
+        echo $$ >> '\(starts)'
+        if mkdir '\(script).first' 2>/dev/null; then \(first); fi
+        if mkdir '\(script).second' 2>/dev/null; then \(second); fi
+        exec /usr/libexec/sftp-server
+        """.write(toFile: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script)
+        return (try await limitedServer(sessions: 2, options: ["ForceCommand=" + script]), starts)
+    }
+
+    private static func subsystems(_ log: String) throws -> Int {
+        try String(contentsOfFile: log, encoding: .utf8).split(separator: "\n").count
+    }
+
+    private func preparedFolder(_ server: LimitedServer, root: String,
+                                direction: FolderTransfer.Direction = .download) async throws -> FolderSFTPService {
+        let host = server.service
+        let job = FolderTransfer(profile: server.profile, name: RemotePath.name(of: root), remotePath: root,
+                                 direction: direction, trusted: await host.trustedHostKeys(for: server.profile))
+        let folder = FolderSFTPService(job, MultiHostFileService { host })
+        try await folder.prepare(job)
+        return folder
     }
 
     private struct LimitedServer {
@@ -1040,6 +1670,196 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertEqual(completed.unreadableFiles, 1, "The fixture's denied file remains unreadable")
         XCTAssertGreaterThan(completed.skippedDeepFolders, 0)
     }
+
+    func testFolderMemberRejectsUnsafeRecoveryPathsBeforeConnecting() async throws {
+        let service = SFTPRemoteFileService(identityStore: IdentityStore(secretStore: FixtureIdentitySecrets()),
+            trustStore: try HostTrustStore(fileURL: temporaryURL()), metadataStore: try MetadataStore(fileURL: temporaryURL()))
+        let profile = ConnectionProfile(name: "Unused", host: "127.0.0.1", username: "unused", identityID: UUID())
+        let partial = temporaryURL(), batch = SnapshotTransferBatch()
+        for (root, path) in [(".", "/root/a"), ("/root/", "/root/a"), ("/root", "/root/../a"),
+                             ("/root", "/root//a"), ("/root", "/root/a\0b"), ("/root", "/root/a\\b"),
+                             ("/root", "/root"), ("/root", "/rooted/a"), ("/café", "/cafe\u{301}/a")] {
+            do {
+                _ = try await service.downloadFolderMember(profile: profile, path: path, canonicalRoot: root,
+                    destination: partial, limit: 100, expectedSize: nil, expectedDate: nil, resumeVersion: nil,
+                    batch: batch, progress: { _ in XCTFail("No transfer should start") })
+                XCTFail("Accepted an invalid member \(path) under \(root)")
+            } catch RemoteFileError.invalidPath { }
+            catch RemoteDocumentLinkError.outsideConnection { }
+        }
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+    }
+
+    func testFolderMemberChecksTheHandleBeforeTouchingAJournalledPartial() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Folder member checks")
+        let root = fixture.files, partial = temporaryURL(), batch = SnapshotTransferBatch()
+        let live = try await service.resolveEntry(profile: profile, path: root + "/report.md")
+        let size = try XCTUnwrap(live.size), date = try XCTUnwrap(live.modifiedAt)
+        let kept = Data("prior attempt".utf8)
+        try kept.write(to: partial)
+        let mismatches: [(UInt64, Date, RemoteFileVersion?)] = [
+            (size + 1, date, nil), (size, date.addingTimeInterval(1), nil),
+            (size, date, RemoteFileVersion(size: size, modifiedAt: date.addingTimeInterval(-1)))
+        ]
+        for (length, modified, resume) in mismatches {
+            do {
+                _ = try await service.downloadFolderMember(profile: profile, path: live.path, canonicalRoot: root,
+                    destination: partial, limit: 4096, expectedSize: length, expectedDate: modified, resumeVersion: resume,
+                    batch: batch, progress: { _ in XCTFail("The initial version disagreed") })
+                XCTFail("A member's identity changed")
+            } catch RemoteResourceError.changed { }
+            XCTAssertEqual(try Data(contentsOf: partial), kept)
+        }
+        for (directory, name) in [(root, "report-link.md"), (fixture.directory + "/root-alias", "report.md")] {
+            do {
+                _ = try await service.downloadFolderMember(profile: profile, path: directory + "/" + name, canonicalRoot: directory,
+                    destination: partial, limit: 4096, expectedSize: size, expectedDate: date, resumeVersion: nil,
+                    batch: batch, progress: { _ in XCTFail("The saved path was redirected") })
+                XCTFail("A redirect to the very same version must still fail")
+            } catch RemoteDocumentLinkError.outsideConnection { }
+            XCTAssertEqual(try Data(contentsOf: partial), kept)
+        }
+        do {
+            _ = try await service.downloadFolderMember(profile: profile, path: live.path, canonicalRoot: root,
+                destination: partial, limit: Int(size) - 1, expectedSize: nil, expectedDate: nil, resumeVersion: nil,
+                batch: batch, progress: { _ in XCTFail("The handle exceeded its allowance") })
+            XCTFail("An unlisted size must still respect the byte limit")
+        } catch RemoteFileError.tooLarge { }
+        XCTAssertEqual(try Data(contentsOf: partial), kept)
+        await service.endSnapshotBatch(batch)
+    }
+
+    func testFolderMemberContinuesOnlyMatchingBytesWithAJournalledDate() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Folder member continuation")
+        let root = fixture.files, partial = temporaryURL(), batch = SnapshotTransferBatch()
+        let live = try await service.resolveEntry(profile: profile, path: root + "/large-report.md")
+        let version = try XCTUnwrap(RemoteFileVersion(size: live.size, modifiedAt: live.modifiedAt))
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: live.path))
+        let prefix = Data(bytes.prefix(90_000))
+        var stale = prefix
+        stale[stale.count - 1] ^= 1
+        for (kept, date, offset) in [(prefix, live.modifiedAt, prefix.count), (bytes, live.modifiedAt, bytes.count),
+                                     (stale, live.modifiedAt, 0), (prefix, nil, 0), (bytes + Data([0]), live.modifiedAt, 0)] {
+            try kept.write(to: partial)
+            let before = await service.metrics(), reports = ProgressRecorder()
+            let entry = try await service.downloadFolderMember(profile: profile, path: live.path, canonicalRoot: root,
+                destination: partial, limit: bytes.count, expectedSize: live.size, expectedDate: date, resumeVersion: version,
+                batch: batch, progress: { await reports.record($0) })
+            let after = await service.metrics(), updates = await reports.values
+            XCTAssertEqual(entry, live)
+            XCTAssertEqual(updates.first, DownloadProgress(receivedBytes: UInt64(offset), totalBytes: live.size))
+            XCTAssertEqual(updates.last, DownloadProgress(receivedBytes: version.size, totalBytes: live.size, isComplete: true))
+            XCTAssertFalse(updates.dropLast().contains(where: \.isComplete))
+            XCTAssertEqual(after.bytesReceived - before.bytesReceived, bytes.count - offset)
+            XCTAssertEqual(try Data(contentsOf: partial), bytes)
+        }
+        await service.endSnapshotBatch(batch)
+    }
+
+    func testFolderMemberRejectsEarlyEOFAndChangesBeforeAndAfterTheLastRead() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Changing folder members")
+        let (root, _) = try smallFiles(3, size: 8192, in: fixture)
+        let batch = SnapshotTransferBatch()
+        for (index, change) in ["truncate", "grow", "change date"].enumerated() {
+            let live = try await service.resolveEntry(profile: profile, path: root + "/\(index).bin")
+            let date = try XCTUnwrap(live.modifiedAt), partial = temporaryURL()
+            let changed = LockedTestFlag(), reports = LockedList<DownloadProgress>()
+            do {
+                _ = try await service.downloadFolderMember(profile: profile, path: live.path, canonicalRoot: root,
+                    destination: partial, limit: 16_384, expectedSize: live.size, expectedDate: date,
+                    resumeVersion: nil, batch: batch) { update in
+                    reports.add(update)
+                    // The start callback precedes READ. The first data callback on this small
+                    // file follows all its bytes, so only the final FSTAT can catch the date.
+                    guard !update.isComplete, update.receivedBytes == (change == "change date" ? 8192 : 0),
+                          changed.setOnce() else { return }
+                    do {
+                        if change == "change date" {
+                            try FileManager.default.setAttributes([.modificationDate: date.addingTimeInterval(-60)], ofItemAtPath: live.path)
+                        } else {
+                            let writer = try FileHandle(forWritingTo: URL(fileURLWithPath: live.path))
+                            defer { try? writer.close() }
+                            try writer.truncate(atOffset: change == "grow" ? 8193 : 0)
+                        }
+                    } catch { XCTFail("Could not change the source: \(error)") }
+                }
+                XCTFail("Accepted a change to the open file: \(change)")
+            } catch RemoteResourceError.changed { }
+            XCTAssertTrue(changed.isSet)
+            XCTAssertFalse(reports.values.contains(where: \.isComplete))
+            XCTAssertLessThanOrEqual(try Data(contentsOf: partial).count, 8192)
+        }
+        await service.endSnapshotBatch(batch)
+    }
+
+    func testFolderMemberRefusesLinkedStagingFiles() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Linked partial")
+        let batch = SnapshotTransferBatch(), target = temporaryURL(), original = Data("keep me".utf8)
+        try original.write(to: target)
+        for symbolic in [true, false] {
+            let partial = temporaryURL()
+            if symbolic { try FileManager.default.createSymbolicLink(at: partial, withDestinationURL: target) }
+            else { try FileManager.default.linkItem(at: target, to: partial) }
+            do {
+                _ = try await service.downloadFolderMember(profile: profile, path: fixture.files + "/report.md",
+                    canonicalRoot: fixture.files, destination: partial, limit: 4096, expectedSize: nil, expectedDate: nil,
+                    resumeVersion: nil, batch: batch, progress: { _ in XCTFail("A link cannot be a partial") })
+                XCTFail("The linked staging file was accepted")
+            } catch is POSIXError where symbolic { }
+            catch DownloadManagerError.unavailable where !symbolic { }
+            XCTAssertEqual(try Data(contentsOf: target), original)
+        }
+        await service.endSnapshotBatch(batch)
+    }
+
+    #if os(macOS)
+    func testFolderMembersShareOneLimitedChannelIncludingEmptyFiles() async throws {
+        let server = try await limitedServer(sessions: 1)
+        let root = server.fixture.files, batch = SnapshotTransferBatch(), firstURL = temporaryURL(), emptyURL = temporaryURL()
+        let reached = LockedTestFlag(), (hold, release) = AsyncStream<Void>.makeStream()
+        let first = Task {
+            try await server.service.downloadFolderMember(profile: server.profile, path: root + "/report.md",
+                canonicalRoot: root, destination: firstURL, limit: 4096, expectedSize: nil, expectedDate: nil,
+                resumeVersion: nil, batch: batch) { _ in
+                if reached.setOnce() { for await _ in hold { } }
+            }
+        }
+        defer { release.finish(); first.cancel() }
+        try await waitUntil { reached.isSet }
+        let progress = LockedList<DownloadProgress>()
+        let empty = try await server.service.downloadFolderMember(profile: server.profile, path: root + "/empty.txt",
+            canonicalRoot: root, destination: emptyURL, limit: 0, expectedSize: 0, expectedDate: nil,
+            resumeVersion: nil, batch: batch, progress: { progress.add($0) })
+        release.finish()
+        _ = try await first.value
+        await server.service.endSnapshotBatch(batch)
+        let metrics = await server.service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertEqual(metrics.sftpChannels, 1)
+        XCTAssertEqual(metrics.lastBatchPeakFiles, 2)
+        XCTAssertEqual(try Data(contentsOf: firstURL), try Data(contentsOf: URL(fileURLWithPath: root + "/report.md")))
+        XCTAssertEqual(empty.size, 0)
+        XCTAssertEqual(try Data(contentsOf: emptyURL), Data())
+        XCTAssertEqual(progress.values, [.init(totalBytes: 0), .init(totalBytes: 0, isComplete: true)])
+    }
+
+    func testFolderMemberRequiresAnAcknowledgedCloseBeforeCompletion() async throws {
+        let server = try await limitedServer(sessions: 1, options: ["ForceCommand=/usr/libexec/sftp-server -P close"])
+        let batch = SnapshotTransferBatch(), partial = temporaryURL(), reports = LockedList<DownloadProgress>()
+        let path = server.fixture.files + "/report.md"
+        do {
+            _ = try await server.service.downloadFolderMember(profile: server.profile, path: path,
+                canonicalRoot: server.fixture.files, destination: partial, limit: 4096, expectedSize: nil, expectedDate: nil,
+                resumeVersion: nil, batch: batch, progress: { reports.add($0) })
+            XCTFail("The server refused CLOSE")
+        } catch RemoteFileError.permissionDenied { }
+        await server.service.endSnapshotBatch(batch)
+        XCTAssertEqual(try Data(contentsOf: partial), try Data(contentsOf: URL(fileURLWithPath: path)))
+        XCTAssertFalse(reports.values.contains(where: \.isComplete))
+    }
+    #endif
 
     func testManagedDownloadStreamsWithProgressAndPreservesRootAndByteBounds() async throws {
         let (fixture, service, profile) = try await connectedToOpenSSH(name: "Managed transfer fixture")

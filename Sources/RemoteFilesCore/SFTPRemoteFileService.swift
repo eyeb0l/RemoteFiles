@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Citadel
 import Crypto
@@ -18,6 +19,78 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private let trustStore: HostTrustStore
     private let metadataStore: MetadataStore
     private let timeoutSeconds: UInt64
+    /// Applies to the first handshake, replacement connections and every rekey.
+    private var folderKeys: ServerHostKeys?
+    /// Only a folder job has a private host. Its first directory operation can start
+    /// the file channel's handshake before the first member is ready for admission.
+    private var expectsFolderFiles = false
+    private var folderOpening: (session: LiveSession, task: Task<SFTPClient, Error>)?
+    private weak var folderBatch: SnapshotTransferBatch?
+    private var folderOpenTimedOut = false
+
+    func prepareForFolder(_ job: FolderTransfer) async throws {
+        #if REMOTEFILES_SFTP_BENCHMARK
+        if let keys = folderKeys, let active, active.hostKeys == keys, job.matches(active.profile, trusted: keys),
+           keys == (await trustedHostKeys(for: job.profile)) { return }
+        #endif
+        try Task.checkCancellation()
+        guard let keys = job.trusted, keys == (await trustedHostKeys(for: job.profile)),
+              let saved = await metadataStore.snapshot().connections.first(where: { $0.id == job.profile.id }),
+              job.matches(saved, trusted: keys),
+              (job.profile.jumpHost == nil) == (keys.jumpHost == nil),
+              active == nil, pending == nil, retired.isEmpty, folderKeys == nil else {
+            throw FolderTransferFailure.changed
+        }
+        folderKeys = keys
+        expectsFolderFiles = !job.sealing
+    }
+
+    /// The directory channel has its slot already. Try one more on that connection,
+    /// without reclaiming a slot, borrowing one or issuing any file request. Only an
+    /// admitted file can act on a refusal, under the usual batch deadline.
+    private func startFolderChannel(on session: LiveSession) {
+        guard expectsFolderFiles, !Task.isCancelled, active === session, session.isOpen,
+              session.hostKeys == folderKeys, !session.lendsForeground else { return }
+        expectsFolderFiles = false
+        folderOpening = (session, Task {
+            try Task.checkCancellation()
+            do {
+                return try await session.client.openSFTP(logger: Self.sftpLogger())
+            } catch SFTPError.missingResponse {
+                // Citadel may have timed out before SSH confirmed CHANNEL_OPEN.
+                // A late child would have no owner. End this private attempt
+                // even if no file has yet claimed the speculative task.
+                if self.active === session { self.folderOpenTimedOut = true }
+                session.control.close()
+                throw RemoteFileError.timedOut
+            }
+        })
+    }
+
+    /// A file and a replacement directory channel can both need this slot.
+    /// Transfer ownership on the service actor, before waiting for the result.
+    private func takeFolderChannel(on session: LiveSession) -> Task<SFTPClient, Error>? {
+        guard let opening = folderOpening, opening.session === session else { return nil }
+        folderOpening = nil
+        return opening.task
+    }
+
+    func finishFolderTransfer(_ batch: SnapshotTransferBatch) async {
+        expectsFolderFiles = false
+        await endSnapshotBatch(batch)
+        // An empty, failed or interrupted discovery can leave an unclaimed open.
+        // Close the job's socket before waiting, including if INIT never answered.
+        let unused = folderOpening
+        folderOpening = nil
+        unused?.task.cancel()
+        closeSessionPreservingUnlockedIdentities()
+        if let unused {
+            // The normal batch counts its first attempt when it claims the open.
+            measurements.sftpChannels += 1
+            unused.session.control.close()
+            if let client = try? await unused.task.value { try? await client.closeFuture.get() }
+        }
+    }
     private var active: LiveSession?
     private var pending: ConnectionAttempt?
     /// Connections given up because they went silent, until what is still running on them has ended. See `retire`.
@@ -49,11 +122,19 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     var connectionWaiterCount: Int { pending?.waiterCount ?? 0 }
     func channelOpenWaiterCount(in batch: SnapshotTransferBatch) -> Int { batch.pendingOpen?.waiters.count ?? 0 }
     func hasPendingChannelOpen(in batch: SnapshotTransferBatch) -> Bool { batch.pendingOpen != nil }
+    var openingForegroundChannel: Bool { active?.openingSFTP[.foreground] != nil }
+    var queuedFolderFiles: Int {
+        guard let active, active.foregroundLoan?.drained != nil else { return 0 }
+        return active.pendingFolderOpen?.waiters.count ?? 0
+    }
     var foregroundLoanWaiterCount: Int { active?.foregroundLoan?.waiters.count ?? 0 }
     var activeTransferChannelCount: Int { active?.transferChannels.count ?? 0 }
     var foregroundChannelUserCount: Int { active?.sftp[.foreground]?.users ?? 0 }
     var waitingForForegroundUsers: Bool { active?.foregroundLoan?.drained != nil }
-    var retiredForegroundWaiters: Int { active?.metadataReplacements?.waiters.count ?? 0 }
+    var retiredDirectoryWaiters: Int {
+        if folderKeys == nil { return active?.metadataReplacements?.waiters.count ?? 0 }
+        return active?.retiredDirectory?.replacements?.waiters.count ?? 0
+    }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -169,9 +250,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// closing, or soon after one closed, is asked again, briefly, rather than taken for the server's limit.
     /// Nothing is sent on a refused channel, so asking again is safe.
     private func retryingRefusal<T: Sendable>(_ session: LiveSession, expected: Bool, replacingShared: Bool = false,
+                                              occupiedBy directory: SharedSFTPChannel? = nil,
                                               _ open: @Sendable () async throws -> T) async throws -> T {
         let started = ContinuousClock.now
-        let held = replacingShared ? session.retiredForeground.filter(\.holdsSlot) : []
+        let held = folderKeys == nil && replacingShared ? session.retiredForeground.filter(\.holdsSlot) : []
         var delay = Duration.milliseconds(25)
         while true {
             do { return try await open() } catch {
@@ -183,6 +265,15 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     let otherSlot = session.sharedChannels.count > held.count
                         || session.sharedChannels.lastClosed.map { $0.duration(to: .now) < Self.slotReleaseAllowance } == true
                     if !withinGrace || !otherSlot { throw OccupiedMetadata(channels: held, refusal: error) }
+                }
+                // Let a different, recently returned slot settle first. The
+                // retired directory cannot start CLOSE while its walk owns it.
+                if folderKeys != nil, let directory, directory.client.isActive, !directory.closing.isSet {
+                    // The adopted spare can itself be closing after a second
+                    // failed probe, before the first CLOSE has been recorded.
+                    let otherSlot = session.sharedChannels.count > 1
+                        || session.mayStillHoldASlot(within: Self.slotReleaseAllowance, replacingShared: false)
+                    if !withinGrace || !otherSlot { throw RetryFolderAdmission.directory(directory) }
                 }
                 guard withinGrace,
                       session.mayStillHoldASlot(within: Self.slotReleaseAllowance, replacingShared: replacingShared) else { throw error }
@@ -389,22 +480,47 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// handle's CLOSE, seals a pass. The walk channel never silently repeats a partially delivered pass.
     /// The consumer must cooperate with cancellation. It owns the skip policy and cross-page deduplication.
     func enumerateForTransfer(profile: ConnectionProfile, path: String, canonicalRoot: String,
+                              rootTiming: FolderTransferTiming? = nil,
                               receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        _ = try await readTransferDirectory(profile: profile, path: path, canonicalRoot: canonicalRoot,
+                                             rootTiming: rootTiming, consumer: .journal(receive))
+    }
+
+    /// Each reviewed member contributes at most a final and a part, or one child directory.
+    /// Include the ownership marker. Never return a partial selection, even if every name matched.
+    func selectForUploadRecovery(profile: ConnectionProfile, path: String, canonicalRoot: String,
+                                 names: Set<Data>) async throws -> [Data: RemoteEntry] {
+        guard names.count <= 2 * FolderSFTPService.maximumReviewMembers + 1,
+              names.allSatisfy({ $0.count <= Self.directoryNameLimit }) else { throw FolderTransferFailure.invalid }
+        let pages = try await readTransferDirectory(profile: profile, path: path, canonicalRoot: canonicalRoot,
+                                                    rootTiming: nil, consumer: .recovery(names))
+        let selected = await pages.selected
+        try Task.checkCancellation()
+        return selected
+    }
+
+    private func readTransferDirectory(profile: ConnectionProfile, path: String, canonicalRoot: String,
+                                       rootTiming: FolderTransferTiming?,
+                                       consumer: TransferDirectoryPages.Consumer) async throws -> TransferDirectoryPages {
         try Task.checkCancellation()
         guard OfflineFolderPin.validPath(canonicalRoot), OfflineFolderPin.validPath(path) else { throw RemoteFileError.invalidPath }
         guard RemoteResourcePath.contains(path, in: canonicalRoot) else { throw RemoteDocumentLinkError.outsideConnection }
         let session = try await session(for: profile)
-        let pages = TransferDirectoryPages(path: path, receive: receive)
+        let pages = TransferDirectoryPages(path: path, consumer: consumer)
         do {
             try await performRead(session: session, role: .walk) { sftp, _, progress in
                 // As in snapshot, pipeline REALPATH with OPENDIR. Check both paths before the first
                 // delivery and even for an empty folder. Drain both replies if either check fails.
                 let paths = path.utf8.elementsEqual(canonicalRoot.utf8) ? [path] : [canonicalRoot, path]
+                // Exclude login and channel setup. A delayed first page alone cannot tell
+                // the worker that a short request also incurs a long round trip.
+                let sent = rootTiming.map { _ in ContinuousClock.now }
                 let requests = paths.map { sftp.sendRealPath(atPath: $0) }
-                let checked = EventLoopFuture.whenAllComplete(requests, on: requests[0].eventLoop).flatMapThrowing { results -> Void in
+                let checked = EventLoopFuture.whenAllComplete(requests, on: requests[0].eventLoop).flatMapThrowing { results -> ContinuousClock.Instant? in
                     for (expected, result) in zip(paths, results) {
                         guard try result.get().utf8.elementsEqual(expected.utf8) else { throw RemoteDocumentLinkError.outsideConnection }
                     }
+                    return sent == nil ? nil : .now
                 }
                 let listed: Result<Void, Error>
                 do {
@@ -412,16 +528,19 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                                                      maximumEntries: Self.directoryEntryLimit,
                                                      maximumMetadataBytes: Self.walkMetadataLimit, onBatch: { components in
                         progress.record()
-                        try await checked.get()
+                        if let reply = try await checked.get(), let sent {
+                            rootTiming?.record(lookup: sent.duration(to: reply), followUp: reply.duration(to: .now))
+                        }
                         try await pages.accept(components, on: sftp, progress: progress)
                     })
                     listed = .success(())
                 } catch { listed = .failure(error) }
-                try await checked.get()
+                _ = try await checked.get()
                 try listed.get()
             }
             try Task.checkCancellation()
             measurements.directoryOperations += 1
+            return pages
         } catch {
             // A cancelled walk can still be draining on the shared channel. Its consumer must be
             // finished before the transfer worker is free to close the journal or start a new pass.
@@ -753,6 +872,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// Bytes just before a resume offset that must still match the server's copy.
     static let resumeOverlapBytes = 64 * 1024
 
+    typealias FolderDownloadCheck = (size: UInt64?, date: Date?, attempt: FolderDownloadAttempt?)
+
     /// A failed download still owns its slot and idle deadline until every request it sent has
     /// settled. Drain later replies on failure without letting them replace the first error.
     struct DownloadPathRequests: Sendable {
@@ -771,20 +892,38 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             return (resolvedRoot, try await target.get())
         }
 
-        func checkedAttributes(_ attributes: EventLoopFuture<SFTPFileAttributes>, root: String,
-                               path: String) async throws -> SFTPFileAttributes {
+        func checkedAttributes(_ attributes: EventLoopFuture<SFTPFileAttributes>, root: String, path: String,
+                               folderMember: FolderDownloadCheck? = nil) async throws -> RemoteEntry {
+            let pathError: Error?
             do {
                 let (currentRoot, currentTarget) = try await resolved()
                 guard currentRoot.utf8.elementsEqual(root.utf8),
                       currentTarget.utf8.elementsEqual(path.utf8) else { throw RemoteResourceError.outsideDocument }
+                pathError = nil
             } catch {
                 failure?.set()
-                _ = try? await attributes.get()
-                throw error
+                pathError = error
             }
-            // A rejected FSTAT still leaves the opened handle to close.
-            do { return try await attributes.get() }
-            catch { failure?.set(); throw error }
+            // Even after REALPATH failed, an already-issued FSTAT can disprove
+            // the saved prefix. It can never admit the file or mask the path error.
+            let reply: SFTPFileAttributes
+            do { reply = try await attributes.get() }
+            catch { failure?.set(); throw pathError ?? error }
+            let entry = SFTPRemoteFileService.entry(name: RemotePath.name(of: path), path: path, attributes: reply)
+            let matches = folderMember.map {
+                ($0.size == nil || $0.size == entry.size) && ($0.date == nil || $0.date == entry.modifiedAt)
+            } ?? true
+            if let folderMember, !matches || (entry.kind != .file && SFTPRemoteFileService.entryKind(reply) != nil) {
+                failure?.set()
+                await folderMember.attempt?.sourceChanged()
+            }
+            if let pathError { throw pathError }
+            try Task.checkCancellation()
+            guard entry.kind == .file else { throw RemoteFileError.unsupportedFile }
+            guard matches else { throw RemoteResourceError.changed }
+            // Without a size a folder GET cannot distinguish a premature EOF.
+            if folderMember != nil, entry.size == nil { throw RemoteFileError.unsupportedFile }
+            return entry
         }
     }
 
@@ -805,11 +944,41 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
+    /// The worker has already journalled this member and owns its private staging path. Only the
+    /// worker publishes it, after both handles have closed and the source has been checked again.
+    func downloadFolderMember(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,
+                              limit: Int, expectedSize: UInt64?, expectedDate: Date?, resumeVersion: RemoteFileVersion?,
+                              batch: SnapshotTransferBatch, attempt: FolderDownloadAttempt? = nil,
+                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try Task.checkCancellation()
+        guard OfflineFolderPin.validPath(canonicalRoot), OfflineFolderPin.validPath(path), destination.isFileURL else {
+            throw RemoteFileError.invalidPath
+        }
+        guard RemoteResourcePath.contains(path, in: canonicalRoot), !path.utf8.elementsEqual(canonicalRoot.utf8) else {
+            throw RemoteDocumentLinkError.outsideConnection
+        }
+        guard RemotePath.components(of: path, under: canonicalRoot).allSatisfy({ RemotePath.isSafeLocalFilename(String($0)) }) else {
+            throw RemoteFileError.invalidPath
+        }
+        // A date learned only from this OPEN cannot vouch for the bytes left by an earlier one.
+        let recorded = RemoteFileVersion(size: expectedSize, modifiedAt: expectedDate)
+        if let recorded, let resumeVersion, recorded != resumeVersion {
+            await attempt?.sourceChanged()
+            throw RemoteResourceError.changed
+        }
+        return try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination,
+                                  limit: limit, progress: progress, canonicalPaths: true, managed: true,
+                                  resumeVersion: recorded == nil ? nil : resumeVersion, batch: batch, overlapped: true,
+                                  folderMember: (expectedSize, expectedDate, attempt)).entry
+    }
+
     private func download(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
                           limit: Int, progress: @escaping DownloadProgressHandler, canonicalPaths: Bool,
                           managed: Bool = false, resumeVersion: RemoteFileVersion? = nil,
                           started: @escaping ManagedDownloadStartHandler = { _, _ in },
-                          batch: SnapshotTransferBatch? = nil, overlapped: Bool = false) async throws -> (entry: RemoteEntry, hostKeys: ServerHostKeys?) {
+                          batch: SnapshotTransferBatch? = nil, overlapped: Bool = false,
+                          folderMember: FolderDownloadCheck? = nil) async throws
+        -> (entry: RemoteEntry, hostKeys: ServerHostKeys?) {
         // An extra slot for an empty managed file has no write allowance. The bounded
         // reader still probes for EOF, so even one byte of growth gets a solo retry.
         guard limit >= (managed && overlapped ? 0 : 1), limit < Int.max else { throw RemoteFileError.tooLarge(limit) }
@@ -818,9 +987,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let reportInterval = progressInterval, windowFloor = transferWindowFloor
         // Files that overlap keep the starting window, so together they hold no more in flight than one growing transfer.
         let windowLimit = overlapped ? transferWindowFloor : transferWindowLimit
-        // Only the download queue passes a batch with a managed transfer. Its files follow one another without a
-        // pause, so one starts where the last left off instead of climbing again from the floor.
-        let queue = managed ? batch : nil
+        // The managed queue's files follow one another without a pause, so one starts where the last left off.
+        let queue = managed && folderMember == nil ? batch : nil
         let windowStart = queue?.session === session ? min(windowLimit, max(windowFloor, queue?.settledWindow ?? windowFloor)) : windowFloor
         let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (RemoteEntry, Int, WindowSample) = { sftp, activity in
             batch?.fileStarted()
@@ -849,38 +1017,45 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 // publication. Atomic confinement still requires a server-side jail or helper.
                 let checks = DownloadPathRequests(root: sftp.sendRealPath(atPath: root),
                                                   target: sftp.sendRealPath(atPath: canonical), failure: batch?.downloadCheckFailed)
-                let attributes = try await checks.checkedAttributes(file.sendReadAttributes(), root: root, path: canonical)
-                try Task.checkCancellation()
-                let entry = Self.entry(name: RemotePath.name(of: canonical), path: canonical, attributes: attributes)
-                guard entry.kind == .file else { throw RemoteFileError.unsupportedFile }
-                if let size = attributes.size, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
-                let version = RemoteFileVersion(size: attributes.size, modifiedAt: entry.modifiedAt)
+                let entry = try await checks.checkedAttributes(file.sendReadAttributes(), root: root, path: canonical,
+                                                               folderMember: folderMember)
+                if let size = entry.size, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
+                let version = RemoteFileVersion(size: entry.size, modifiedAt: entry.modifiedAt)
+                let readOverlap: (UInt64, UInt32) async throws -> ByteBuffer = { offset, amount in
+                    let bytes = try await file.read(from: offset, length: amount)
+                    activity.receivedBytes(bytes.readableBytes)
+                    return bytes
+                }
+                let checkedSize = folderMember == nil ? nil : entry.size
+                let handle: FileHandle
                 var start = 0
-                if let resumeVersion, resumeVersion == version {
-                    start = try await Self.resumableOffset(destination: destination, size: resumeVersion.size, limit: limit) { offset, amount in
-                        let bytes = try await file.read(from: offset, length: amount)
-                        activity.receivedBytes(bytes.readableBytes)
-                        return bytes
+                if let checkedSize {
+                    (handle, start) = try await Self.folderPartial(destination, size: checkedSize, attempt: folderMember?.attempt,
+                        resume: resumeVersion != nil && resumeVersion == version, readChunk: readOverlap)
+                } else {
+                    if let resumeVersion, resumeVersion == version {
+                        start = try await Self.resumableOffset(destination: destination, size: resumeVersion.size, limit: limit, readChunk: readOverlap)
+                    }
+                    if start > 0 {
+                        handle = try FileHandle(forWritingTo: destination)
+                        try handle.truncate(atOffset: UInt64(start))
+                        try handle.seekToEnd()
+                    } else {
+                        FileManager.default.createFile(atPath: destination.path, contents: nil)
+                        handle = try FileHandle(forWritingTo: destination)
                     }
                 }
-                let handle: FileHandle
-                if start > 0 {
-                    handle = try FileHandle(forWritingTo: destination)
-                    try handle.truncate(atOffset: UInt64(start))
-                    try handle.seekToEnd()
-                } else {
-                    FileManager.default.createFile(atPath: destination.path, contents: nil)
-                    handle = try FileHandle(forWritingTo: destination)
-                }
-                defer { try? handle.close() }
+                var closed = false
+                defer { if !closed { try? handle.close() } }
                 // The caller records the version before any byte of it reaches the destination.
                 await started(version, UInt64(start))
                 try Task.checkCancellation()
                 var count = start
-                await progress(.init(receivedBytes: UInt64(start), totalBytes: attributes.size))
+                await progress(.init(receivedBytes: UInt64(start), totalBytes: entry.size))
                 var lastReport: ContinuousClock.Instant?
                 var window = WindowSample()
-                window.settled = try await BoundedPreviewReader.stream(initialSize: attributes.size, limit: limit, startOffset: start,
+                let readLimit = checkedSize.map { Int($0) } ?? limit
+                window.settled = try await BoundedPreviewReader.stream(initialSize: entry.size, limit: readLimit, startOffset: start,
                                                                        window: windowStart, windowLimit: windowLimit, windowFloor: windowFloor,
                                                                        failure: batch?.downloadCheckFailed,
                                                                        observe: { window.add(window: $0, inFlight: $1) }, readChunk: { offset, amount in
@@ -888,6 +1063,18 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     defer { batch?.answered(Int(amount)) }
                     let bytes = try await file.read(from: offset, length: amount)
                     activity.receivedBytes(bytes.readableBytes)
+                    // A sibling READ can fail first, leaving this reply to be discarded
+                    // on drain. Record growth or premature EOF here, before that join.
+                    if let checkedSize {
+                        let remaining = offset < checkedSize ? checkedSize - offset : 0
+                        if UInt64(bytes.readableBytes) > remaining || (remaining > 0 && bytes.readableBytes == 0) {
+                            batch?.downloadCheckFailed.set()
+                            await folderMember?.attempt?.sourceChanged()
+                            // An oversized payload reply retains the reader's bound error.
+                            if remaining > 0, bytes.readableBytes > Int(amount) { throw RemoteFileError.tooLarge(readLimit) }
+                            throw RemoteResourceError.changed
+                        }
+                    }
                     return bytes
                 }) { chunk in
                     try handle.write(contentsOf: Data(chunk.readableBytesView))
@@ -897,10 +1084,40 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     let now = ContinuousClock.now
                     if lastReport.map({ $0.duration(to: now) >= reportInterval }) ?? true {
                         lastReport = now
-                        await progress(.init(receivedBytes: UInt64(count), totalBytes: attributes.size))
+                        await progress(.init(receivedBytes: UInt64(count), totalBytes: entry.size))
                     }
                 }.settledWindow
-                try await file.close()
+                if let checkedSize {
+                    guard UInt64(count) == checkedSize else {
+                        batch?.downloadCheckFailed.set()
+                        await folderMember?.attempt?.sourceChanged()
+                        throw RemoteResourceError.changed
+                    }
+                    try handle.close()
+                    closed = true
+                    // Queue FSTAT immediately ahead of CLOSE, after the last data and EOF replies.
+                    // Preserve CLOSE failure precedence, but consume the version even
+                    // when CLOSE fails first or is still waiting for its reply.
+                    let after = file.sendReadAttributes(), closing = file.sendClose()
+                    closing.whenFailure { _ in batch?.downloadCheckFailed.set() }
+                    let checked: Result<Void, Error>
+                    do {
+                        let final = Self.entry(name: entry.name, path: canonical, attributes: try await after.get())
+                        if final != entry {
+                            batch?.downloadCheckFailed.set()
+                            await folderMember?.attempt?.sourceChanged()
+                            throw RemoteResourceError.changed
+                        }
+                        checked = .success(())
+                    } catch {
+                        batch?.downloadCheckFailed.set()
+                        checked = .failure(error)
+                    }
+                    try await closing.get()
+                    try checked.get()
+                } else {
+                    try await file.close()
+                }
                 try Task.checkCancellation()
                 await progress(.init(receivedBytes: UInt64(count), totalBytes: UInt64(count), isComplete: true))
                 return (entry, count - start, window)
@@ -914,7 +1131,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
         let result: (RemoteEntry, Int, WindowSample)
         if let batch {
-            result = try await performOnBatchChannel(session: session, batch: batch, sharing: managed && overlapped, operation: operation)
+            // A folder file has its own idle clock. Its expiry still vetoes wide refills
+            // immediately, while this file drains and the other files make progress.
+            let checked = managed && overlapped
+            result = try await performOnBatchChannel(session: session, batch: batch,
+                                                     sharing: checked && folderMember == nil,
+                                                     timeoutFailure: checked ? batch.downloadCheckFailed : nil,
+                                                     operation: operation)
         } else {
             result = try await performOnDedicatedChannel(session: session, budget: managed ? .idle(managedTransferIdle) : .total(180), operation: operation)
         }
@@ -927,6 +1150,46 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         return (result.0, session.hostKeys)
     }
 
+    /// Use one descriptor for checking and continuing a journalled partial. A link or a
+    /// special file left at the staging name must never lead us to overwrite another file.
+    private static func folderPartial(_ destination: URL, size: UInt64, attempt: FolderDownloadAttempt?, resume: Bool,
+                                      readChunk: (UInt64, UInt32) async throws -> ByteBuffer) async throws -> (FileHandle, Int) {
+        try Task.checkCancellation()
+        var path = destination.path
+        guard OfflineFolderPin.validPath(path) else { throw RemoteFileError.invalidPath }
+        // Apple container and temporary URLs can begin with either of these system aliases.
+        if path.utf8.starts(with: "/var/".utf8) || path.utf8.starts(with: "/tmp/".utf8) { path = "/private" + path }
+        let fd = Darwin.open(path, O_RDWR | O_CREAT | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+                  info.st_nlink == 1, info.st_size >= 0 else { throw DownloadManagerError.unavailable }
+            try FileManager.default.protect(destination)
+            let length = UInt64(info.st_size)
+            var start = 0
+            if resume, length > 0, length <= size {
+                start = try await matchingOffset(reader: handle, length: length, readChunk: readChunk)
+            }
+            // A mismatch must discard the old prefix even if Pause raced the
+            // overlap reply. A successful truncation starts a new, resumable file.
+            if length != UInt64(start) {
+                do { try handle.truncate(atOffset: UInt64(start)) }
+                catch {
+                    await attempt?.sourceChanged()
+                    throw error
+                }
+            }
+            try Task.checkCancellation()
+            try handle.seek(toOffset: UInt64(start))
+            return (handle, start)
+        } catch {
+            try? handle.close()
+            throw error
+        }
+    }
+
     /// The local length a transfer may continue from, or zero. The partial file must be a
     /// regular file no longer than the remote file or the limit, and its final bytes (up to
     /// `resumeOverlapBytes`) must equal the server's bytes at the same offsets. Size and
@@ -937,19 +1200,28 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
               attributes[.type] as? FileAttributeType == .typeRegular,
               let length = (attributes[.size] as? NSNumber)?.uint64Value,
               length > 0, length <= size, length <= UInt64(limit) else { return 0 }
-        let overlap = Int(min(length, UInt64(resumeOverlapBytes)))
-        let overlapStart = length - UInt64(overlap)
         guard let reader = try? FileHandle(forReadingFrom: destination) else { return 0 }
         defer { try? reader.close() }
+        return try await matchingOffset(reader: reader, length: length, readChunk: readChunk)
+    }
+
+    private static func matchingOffset(reader: FileHandle, length: UInt64,
+                                       readChunk: (UInt64, UInt32) async throws -> ByteBuffer) async throws -> Int {
+        let overlap = Int(min(length, UInt64(resumeOverlapBytes)))
+        let overlapStart = length - UInt64(overlap)
         guard (try? reader.seek(toOffset: overlapStart)) != nil,
               let local = try? reader.read(upToCount: overlap), local.count == overlap else { return 0 }
-        var remote = Data()
-        while remote.count < overlap {
-            let bytes = try await readChunk(overlapStart + UInt64(remote.count), UInt32(overlap - remote.count))
-            guard bytes.readableBytes > 0, bytes.readableBytes <= overlap - remote.count else { return 0 }
-            remote.append(contentsOf: bytes.readableBytesView)
+        // A later READ can fail. Act on a differing piece before requesting
+        // the next one, so the caller can discard the prefix immediately.
+        var matched = 0
+        while matched < overlap {
+            let bytes = try await readChunk(overlapStart + UInt64(matched), UInt32(overlap - matched))
+            let count = bytes.readableBytes
+            guard count > 0, count <= overlap - matched,
+                  local.dropFirst(matched).prefix(count).elementsEqual(bytes.readableBytesView) else { return 0 }
+            matched += count
         }
-        return remote == local ? Int(length) : 0
+        return Int(length)
     }
 
     /// User-tapped document links are bounded by the connection's canonical starting folder.
@@ -1030,6 +1302,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// With `silent`, opens the connection that may take its place, leaving it in use meanwhile.
     private func session(for profile: ConnectionProfile, replacing silent: (session: LiveSession, since: ContinuousClock.Instant)? = nil) async throws -> LiveSession {
         try Task.checkCancellation()
+        // A queued member must not start another login after the private
+        // folder's speculative SSH channel timed out. Retry owns a new host.
+        guard !folderOpenTimedOut else { throw RemoteFileError.timedOut }
         guard profile.hasValidSSHEndpoints else {
             throw RemoteFileError.operationFailed("Enter a valid hostname, username, and port from 1 to 65535 for both endpoints.")
         }
@@ -1043,6 +1318,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let metadataStore = self.metadataStore
         let trustStore = self.trustStore
         let timeout = timeoutSeconds
+        let folderKeys = self.folderKeys
         let destinationKey = VerifiedHostKey(), jumpHostKey = profile.jumpHost == nil ? nil : VerifiedHostKey()
         let destinationExchange = AgreedKeyExchange(), jumpExchange = profile.jumpHost == nil ? nil : AgreedKeyExchange()
         let arrivals = ConnectionArrivals()
@@ -1058,11 +1334,11 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             let privateKey = try await key(profile.identityID)
             return try await Self.deadline(seconds: timeout, close: { control.close() }) {
                 func settings(host: String, port: Int, username: String, key: IdentityPrivateKey, trusted: HostEndpoint,
-                              verified: VerifiedHostKey?, exchange: AgreedKeyExchange?) -> SSHClientSettings {
+                              verified: VerifiedHostKey?, expected: HostKeyDetails?, exchange: AgreedKeyExchange?) -> SSHClientSettings {
                     var value = SSHClientSettings(
                         host: host, port: port,
                         authenticationMethod: { key.authentication(username: username) },
-                        hostKeyValidator: .custom(TrustValidator(store: trustStore, endpoint: trusted, verified: verified))
+                        hostKeyValidator: .custom(TrustValidator(store: trustStore, endpoint: trusted, verified: verified, expected: expected))
                     )
                     value.connectTimeout = .seconds(Int64(timeout))
                     // NIOSSH also uses this as its receive window, which has to hold a full transfer window.
@@ -1076,13 +1352,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     try Task.checkCancellation()
                     // Trusted as the server behind this jump host, not as that address reached directly.
                     var destination = settings(host: profile.host, port: profile.port, username: profile.username, key: privateKey,
-                                               trusted: .destination(of: profile), verified: destinationKey, exchange: destinationExchange)
+                                               trusted: .destination(of: profile), verified: destinationKey, expected: folderKeys?.destination, exchange: destinationExchange)
                     destination.onChannelCreated = { control.install($0); arrivals.watch($0) }
                     let client: SSHClient
                     var bastion: SSHClient?
                     if let hop = profile.jumpHost, let jumpKey {
                         let jump = try await SSHClient.connect(to: settings(host: hop.host, port: hop.port, username: hop.username, key: jumpKey,
-                                                                            trusted: HostEndpoint(host: hop.host, port: hop.port), verified: jumpHostKey,
+                                                                            trusted: HostEndpoint(host: hop.host, port: hop.port), verified: jumpHostKey, expected: folderKeys?.jumpHost,
                                                                             exchange: jumpExchange))
                         bastion = jump
                         try Task.checkCancellation()
@@ -1210,8 +1486,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// for the next request, unless it stays silent for the close grace.
     private func perform<T: Sendable>(session: LiveSession, role: SFTPChannelRole = .foreground, progress: DeadlineExtension? = nil,
                                       budget: ReadBudget? = nil, repeats: Bool = false,
+                                      managing: Bool = false,
                                       operation: @escaping @Sendable (SFTPClient, DeferredCloses) async throws -> T) async throws -> T {
         let channel = SFTPChannelControl(), asked = ContinuousClock.now
+        let prepareFiles = expectsFolderFiles && (role == .walk || managing)
         do {
             // Outside the deadline: on a one-channel server this waits for a transfer, which may take a while.
             try await enterForeground(session)
@@ -1235,6 +1513,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 let closes = DeferredCloses()
                 do {
                     try Task.checkCancellation()
+                    if prepareFiles {
+                        await self.startFolderChannel(on: session)
+                        try Task.checkCancellation()
+                    }
                     let value = try await operation(shared.client, closes)
                     let pending = closes.take()
                     if pending.isEmpty {
@@ -1253,6 +1535,24 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     throw error
                 }
             }
+        } catch let retry as RetryFolderAdmission where !channel.hasClient {
+            // acquireSFTP released our grant before any operation was issued.
+            // Queue outside the request deadline and acquire a fresh grant.
+            try Task.checkCancellation()
+            if case .directory(let retired) = retry, retired.users > 0 {
+                let started = ContinuousClock.now
+                let queue = retired.replacements ?? PendingTransferChannel()
+                retired.replacements = queue
+                let id = UUID(), waiter = queue.join(id)
+                defer { queue.waiters[id] = nil }
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { waiter.install($0) }
+                } onCancel: { waiter.resolve(.failure(CancellationError())) }
+                try Task.checkCancellation()
+                budget?.start(waited: started.duration(to: .now))
+            }
+            return try await perform(session: session, role: role, progress: progress, budget: budget,
+                                     repeats: repeats, managing: managing, operation: operation)
         } catch {
             retireBrokenSocket(error, session: session)
             throw Self.mapped(error)
@@ -1394,10 +1694,31 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
+    private enum RetryFolderAdmission: Error {
+        case loan
+        case directory(SharedSFTPChannel)
+    }
+
+    /// A probe can retire the directory channel after a file has already
+    /// claimed the spare. Make that file slot returnable on the next demand
+    /// for metadata, without inferring a permanent one-channel limit.
+    private func foregroundLoan(in session: LiveSession) -> ForegroundLoan? {
+        if let loan = session.foregroundLoan { return loan }
+        guard session.sftp[.foreground] == nil, session.openingSFTP[.foreground] == nil,
+              let batch = folderBatch, batch.session === session,
+              !batch.control.hasInactiveClient, let closed = batch.control.closeFuture else { return nil }
+        let loan = ForegroundLoan()
+        session.foregroundLoan = loan
+        closed.whenComplete { _ in Task { await self.endLoan(loan, in: session) } }
+        measurements.foregroundLoans += 1
+        lend(loan, to: batch)
+        return loan
+    }
+
     /// Waits while a transfer holds the session slot that browsing lent it (see `lendForeground`), then counts
     /// the caller as using the session's shared channels until `leaveForeground`. Cancellable.
     private func enterForeground(_ session: LiveSession) async throws {
-        while let loan = session.foregroundLoan {
+        while let loan = foregroundLoan(in: session) {
             // The slot came back and `endLoan` counted this caller in, ahead of any transfer.
             if try await wait(on: loan, admitted: true) { return }
         }
@@ -1537,7 +1858,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// channel closes at once if every file on it is stopping, or once a grace period passes with nothing arriving
     /// for any of them. Their idle deadlines are shared too (`OverlappedRemoteFileDownloading`).
     private func performOnBatchChannel<T: Sendable>(session: LiveSession, batch: SnapshotTransferBatch, sharing: Bool = false, copySource: Bool = false,
-                                                    settleReplies: Bool = false,
+                                                    settleReplies: Bool = false, timeoutFailure: LockedFlag? = nil,
                                                     operation: @escaping @Sendable (SFTPClient, TransferActivity) async throws -> T) async throws -> T {
         // A wake-up can race another foreground loan or stop. Recheck on the
         // service actor after every suspension, then select and join without one.
@@ -1570,6 +1891,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
             break
         }
+        if folderKeys != nil, batch.opening == nil { folderBatch = batch }
         let openingID = batch.openingID
         let opening: Task<SFTPClient, Error>
         if let existing = batch.opening {
@@ -1577,8 +1899,15 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         } else {
             let pending = batch.overlappingTransfers ? PendingTransferChannel() : nil
             batch.pendingOpen = pending
+            // A private folder has one file batch. Only its pending open can
+            // borrow this session's slot while directory work is in progress.
+            if folderKeys != nil, let pending {
+                pending.admission = TransferAdmission(clock: ContinuousClock())
+                session.pendingFolderOpen = pending
+            }
             opening = Task {
                 defer {
+                    if session.pendingFolderOpen === pending { session.pendingFolderOpen = nil }
                     pending?.finish()
                     if batch.openingID == openingID { batch.pendingOpen = nil }
                 }
@@ -1674,7 +2003,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         do {
             // A peer can finish and refill the queue while the timed-out GET still awaits its replies.
             return try await TransferIdleDeadline.run(idle: managedTransferIdle, clock: ContinuousClock(),
-                timeoutFailure: sharing ? batch.downloadCheckFailed : nil, close: close) { activity in
+                admission: pending?.admission, timeoutFailure: timeoutFailure,
+                close: close) { activity in
                 defer { drained.set() }
                 if sharing, let sharer { batch.share(sharer, received: activity.receivedBytes) }
                 if let waiting {
@@ -1752,8 +2082,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
-    /// Waiting for a description to finish owns no request. Withdraw only
-    /// this opener's loan, leaving the description and its channel alone.
+    /// Waiting for foreground work to finish owns no request. Withdraw only
+    /// this opener's loan, leaving its users and their channel alone.
     private func withdrawQueuedOpen(_ pending: PendingTransferChannel, batch: SnapshotTransferBatch,
                                     session: LiveSession) -> Bool {
         guard batch.pendingOpen === pending, let loan = pending.queuedLoan,
@@ -1770,6 +2100,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private func closeUnclaimedOpen(_ pending: PendingTransferChannel, last: UUID,
                                     batch: SnapshotTransferBatch, session: LiveSession) {
         guard pending.unclaimed == last else { return }
+        // The refusal may have arrived after the final waiter left.
         if !withdrawQueuedOpen(pending, batch: batch, session: session) { session.control.close() }
     }
 
@@ -1817,6 +2148,22 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     private struct TransferChannel { let sftp: SFTPClient; let loan: ForegroundLoan? }
 
+    private func trackTransfer(_ client: SFTPClient, on session: LiveSession, loan: ForegroundLoan? = nil) -> TransferChannel {
+        session.transferChannels.add(client.closeFuture)
+        var slot = loan
+        // The directory channel can retire while this open is in flight. Just
+        // as when a restored file goes first, keep that slot returnable.
+        if slot == nil, folderKeys != nil, session.sftp[.foreground] == nil, session.foregroundLoan == nil {
+            slot = ForegroundLoan()
+            session.foregroundLoan = slot
+        }
+        if let slot {
+            client.closeFuture.whenComplete { _ in Task { await self.endLoan(slot, in: session) } }
+            measurements.foregroundLoans += 1
+        }
+        return TransferChannel(sftp: client, loan: slot)
+    }
+
     /// Opens a dedicated channel. When the server refuses a transfer one, makes room on this connection rather
     /// than reconnecting, in this order: wait for a finished search's channels, or a retired browsing channel, to
     /// close, or for the server to free a slot one of this connection's channels has just given up; reclaim the
@@ -1825,19 +2172,39 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// deadlines stay its own. Only an explicit channel-open refusal counts as a lack of room.
     private func openTransferSFTP(for session: LiveSession, purpose: DedicatedChannelPurpose, copySource: Bool = false,
                                   pending: PendingTransferChannel? = nil) async throws -> TransferChannel {
-        let tracked = purpose == .transfer ? session.transferChannels : session.helperChannels
         var waited = false, reclaimed = false, settled = false
+        if purpose == .transfer, folderKeys != nil {
+            // A saved file may arrive first. Never race its own open or reuse
+            // a channel from a connection that has since been replaced.
+            expectsFolderFiles = false
+            if let opening = takeFolderChannel(on: session) {
+                let result = await opening.result
+                if folderOpenTimedOut { throw RemoteFileError.timedOut }
+                if case .success(let client) = result, client.isActive {
+                    return trackTransfer(client, on: session)
+                }
+                try Task.checkCancellation()
+                guard session.isOpen else { throw RemoteFileError.connectionEnded }
+                if case .failure(let error) = result, Self.isChannelRefusal(error),
+                   let lent = try await lendForeground(session, pending: pending) { return lent }
+                // An idle channel may have expired during discovery. Give this
+                // first real file its normal attempt on the live connection.
+                measurements.sftpChannels += 1
+            }
+        }
         while true {
             // A missing metadata channel does not imply a free slot. A description
             // may already have its turn, or still be using a retired channel.
             // Check again after any refusal, before attempting another OPEN.
-            let reserving = copySource && session.sftp[.foreground] == nil
+            // A resumed folder can also admit a file before its first listing.
+            let reserving = (copySource || folderKeys != nil) && session.sftp[.foreground] == nil
             if purpose == .transfer, session.lendsForeground || reserving,
                let lent = try await lendForeground(session, reserving: reserving, pending: pending) { return lent }
             do {
                 let client = session.client, expected = waited || reclaimed || settled || purpose == .search(expectsRoom: true)
                 let sftp = try await retryingRefusal(session, expected: expected) { try await client.openSFTP(logger: Self.sftpLogger()) }
-                tracked.add(sftp.closeFuture)
+                if purpose == .transfer { return trackTransfer(sftp, on: session) }
+                session.helperChannels.add(sftp.closeFuture)
                 return TransferChannel(sftp: sftp, loan: nil)
             } catch {
                 guard purpose == .transfer, Self.isChannelRefusal(error) else { throw error }
@@ -1924,7 +2291,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 // no OPEN to adopt now and no reason to block foreground work.
                 guard pending?.waiters.isEmpty != true else { throw CancellationError() }
                 pending?.queuedLoan = loan
+                pending?.admission?.beginWaiting()
                 await withCheckedContinuation { loan.drained = $0 }
+                pending?.admission?.endWaiting()
                 pending?.queuedLoan = nil
                 try Task.checkCancellation()
             }
@@ -1943,11 +2312,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             let sftp = try await retryingRefusal(session, expected: true, replacingShared: true) {
                 try await client.openSFTP(logger: Self.sftpLogger())
             }
-            session.transferChannels.add(sftp.closeFuture)
-            sftp.closeFuture.whenComplete { _ in Task { await self.endLoan(loan, in: session) } }
-            measurements.foregroundLoans += 1
+            // Only an actual refusal establishes that directory and file work
+            // cannot run in parallel on the rest of this connection.
             if !reserving { session.lendsForeground = true }
-            return TransferChannel(sftp: sftp, loan: loan)
+            return trackTransfer(sftp, on: session, loan: loan)
         } catch {
             endLoan(loan, in: session)
             throw error
@@ -1968,8 +2336,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
-    private func acquireSFTP(for session: LiveSession, role: SFTPChannelRole = .foreground, madeRoom: Bool = false) async throws -> SharedSFTPChannel {
-        if role == .walk, session.walkUsesForeground { return try await acquireSFTP(for: session, role: .foreground, madeRoom: madeRoom) }
+    private func acquireSFTP(for session: LiveSession, role requestedRole: SFTPChannelRole = .foreground, madeRoom: Bool = false) async throws -> SharedSFTPChannel {
+        // The private folder host has no interactive browser to protect. Keep its
+        // listings and metadata on one slot so a one-channel server can lend that
+        // slot to the batch and give queued directory work the next turn.
+        let shareForeground = requestedRole == .walk && (session.walkUsesForeground || folderKeys != nil)
+        let role = shareForeground ? .foreground : requestedRole
         if let shared = session.sftp[role] {
             if !shared.retired, !shared.closing.isSet, shared.client.isActive { shared.users += 1; return shared }
             retire(shared, from: session)
@@ -1986,10 +2358,41 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 || session.sharedChannels.lastClosed.map { $0.duration(to: .now) < Self.slotReleaseAllowance } == true
             let expected = role == .foreground && session.helperChannels.count == 0
                 && session.sftp[.walk] == nil && session.openingSFTP[.walk] == nil
-                && (session.transferChannels.count == 0 || replacingMetadata)
+                && (session.transferChannels.count == 0 || (folderKeys == nil && replacingMetadata))
+            // The cold directory channel owns its slot once it can send INIT.
+            // Overlap its VERSION wait with the independent file-channel open.
+            // A warm walk still starts the same one-shot open in perform().
+            let onInitializeSent: (@Sendable () -> Void)?
+            if requestedRole == .walk, expectsFolderFiles {
+                onInitializeSent = { [weak self] in
+                    guard let self else { return }
+                    Task { await self.startFolderChannel(on: session) }
+                }
+            } else {
+                onInitializeSent = nil
+            }
+            // A failed probe can retire the first channel while a long walk
+            // still holds it. Give required metadata the unused second slot.
+            let spare = role == .foreground ? takeFolderChannel(on: session) : nil
             opening = Task {
-                let sftp = try await self.retryingRefusal(session, expected: expected, replacingShared: true) {
-                    try await client.openSFTP(logger: Self.sftpLogger())
+                if let spare {
+                    // No file has used this channel. Adopt it in place, but
+                    // never wait indefinitely for a speculative VERSION.
+                    let settled = LockedFlag()
+                    settled.closeIfStalled(after: self.dedicatedCloseGrace) { session.control.close() }
+                    let ready = try? await spare.value
+                    settled.set()
+                    if self.folderOpenTimedOut { throw RemoteFileError.timedOut }
+                    guard session.isOpen else { throw RemoteFileError.connectionEnded }
+                    if let ready, ready.isActive {
+                        session.sharedChannels.add(ready.closeFuture)
+                        return SharedSFTPChannel(client: ready, role: role)
+                    }
+                    self.measurements.sftpChannels += 1
+                }
+                let sftp = try await self.retryingRefusal(session, expected: expected, replacingShared: true,
+                                                          occupiedBy: session.retiredDirectory) {
+                    try await client.openSFTP(logger: Self.sftpLogger(), onInitializeSent: onInitializeSent)
                 }
                 session.sharedChannels.add(sftp.closeFuture)
                 return SharedSFTPChannel(client: sftp, role: role)
@@ -2029,6 +2432,11 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             // the slot first: wait for the helper's channels to close, or take the walk's back (it shares browsing's
             // from then on), and try once more.
             if role == .foreground, !madeRoom, Self.isChannelRefusal(error), session.client.isConnected {
+                // Retirement can also race a grant already made to this
+                // caller. A lender waiting on that grant must never block it.
+                if folderKeys != nil, let loan = foregroundLoan(in: session), loan.drained == nil {
+                    throw RetryFolderAdmission.loan
+                }
                 if session.helperChannels.count > 0 {
                     await awaitHelperChannels(session)
                     return try await acquireSFTP(for: session, role: .foreground, madeRoom: true)
@@ -2052,7 +2460,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         shared.users -= 1
         if !reusable { retire(shared, from: session) } else if shared.retired, shared.users == 0 { shared.close() }
         if shared.users == 0 {
-            if shared.retired, shared.role == .foreground { releaseMetadataSlot(shared, in: session) }
+            if session.retiredDirectory === shared { session.retiredDirectory = nil }
+            shared.replacements?.finish()
+            if folderKeys == nil, shared.retired, shared.role == .foreground { releaseMetadataSlot(shared, in: session) }
             let waiters = shared.idleWaiters; shared.idleWaiters = []
             waiters.forEach { $0.resume() }
         }
@@ -2063,7 +2473,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         shared.retired = true
         if session.sftp[shared.role] === shared {
             session.sftp[shared.role] = nil
-            if shared.role == .foreground, shared.holdsSlot {
+            if folderKeys != nil, shared.role == .foreground, shared.users > 0 {
+                session.retiredDirectory = shared
+            } else if shared.role == .foreground, shared.holdsSlot {
                 session.retiredForeground.append(shared)
                 // A server or a deadline can close the channel before its
                 // last operation returns to the actor.
@@ -2310,7 +2722,19 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     /// which is four of each file's round trips. Every other request is the same, in the same order.
     func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch?,
                     started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        try await uploadFile(profile: profile, request: request, source: source, batch: batch,
+                             folderUpload: nil, started: started, progress: progress)
+    }
+
+    /// A folder job journals the exact set of files that might have received their
+    /// final names. The normal queue has its own checkpoints and conflict policy.
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource, batch: SnapshotTransferBatch?,
+                    folderUpload: FolderUploadPublication?,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         guard UploadRequest.isValidName(request.name), UploadRequest.isPartialName(request.partialName) else { throw RemoteUploadError.invalidName }
+        if folderUpload != nil {
+            guard request.conflict == .fail, request.resumeVersion == nil else { throw FolderTransferFailure.invalid }
+        }
         let directory = try Self.validated(request.directory)
         guard RemotePath.isAbsolute(directory) else { throw RemoteUploadError.destinationMoved }
         // A copy within one server reads over the channel it writes on. A server that allows one channel has
@@ -2328,7 +2752,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         guard version.size <= request.limit, version.size < UInt64(Int.max) else { throw RemoteUploadError.tooLarge(request.limit) }
         if let allowance = request.overlapLimit, version.size > allowance { throw TransferNeedsOwnSlot(size: version.size) }
         if let original = request.retryingCopy, original.version != version { throw RemoteUploadError.sourceChanged }
-        let sharingHandles = (within != nil || request.confirmedPartialBytes == 0)
+        let sharingHandles = folderUpload == nil && (within != nil || request.confirmedPartialBytes == 0)
             && request.overlapLimit != nil && batch?.overlappingTransfers == true
             && request.resumeVersion == nil && request.conflict == .fail
         let usesServerCopyData = usesServerCopyData && !session.serverCopyDataUnavailable
@@ -2379,18 +2803,44 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             let described = sftp.sendAttributes(at: directory)
             let partialName = PendingOccupant(of: partialPath, sftp: sftp)
             let finalName = PendingOccupant(of: finalPath, sftp: sftp)
-            guard try await resolved.get().utf8.elementsEqual(directory.utf8) else { throw RemoteUploadError.destinationMoved }
-            guard Self.entry(name: "", path: directory, attributes: try await described.get()).kind == .directory else {
-                throw RemoteUploadError.destinationMoved
+            do {
+                guard try await resolved.get().utf8.elementsEqual(directory.utf8) else { throw RemoteUploadError.destinationMoved }
+                guard Self.entry(name: "", path: directory, attributes: try await described.get()).kind == .directory else {
+                    throw RemoteUploadError.destinationMoved
+                }
+                if let folderUpload {
+                    // Never infer absence from a failed probe. LSTAT also sees
+                    // dangling symlinks. A staged page is not evidence of ownership.
+                    try await Self.requireAbsent(finalName.described, name: request.name)
+                    try await Self.requireAbsent(partialName.described, name: request.partialName)
+                    if folderUpload.attempt.requiresExclusivePublication &&
+                        (!hardLinks || !sftp.supportsExtension("hardlink@openssh.com", version: "1")) {
+                        throw FolderTransferFailure.exclusivePublication
+                    }
+                }
+            } catch {
+                folderUpload?.attempt.preflightFailed(Self.mapped(error))
+                throw error
             }
-            let (partial, partialIsLink) = try await partialName.partialFile()
-            let occupied = try await finalName.kind() != nil
+            let partial: SFTPFileAttributes?
+            let partialIsLink: Bool
+            let occupied: Bool
+            if folderUpload != nil {
+                partial = nil
+                partialIsLink = false
+                occupied = false
+            } else {
+                let candidate = try await partialName.partialFile()
+                partial = candidate.file
+                partialIsLink = candidate.isLink
+                occupied = try await finalName.kind() != nil
+            }
             // Known before a byte is sent, so a large file isn't sent only to be refused its name.
             if request.conflict == .fail, occupied { throw RemoteUploadError.destinationExists(request.name) }
             try Task.checkCancellation()
 
             // Neither a fresh transfer nor a refused OPEN owns an existing name.
-            if sharingHandles || request.retryingCopy != nil, partial != nil || partialIsLink { throw RemoteUploadError.refused }
+            if folderUpload == nil, sharingHandles || request.retryingCopy != nil, partial != nil || partialIsLink { throw RemoteUploadError.refused }
             // On separate hosts a source OPEN refusal must not strand an empty
             // destination where REMOVE is denied. Finish the checked read first.
             // The group already budgets all these bytes, including short reads.
@@ -2459,13 +2909,22 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 }
                 // Exclusive, so the server makes a new file and never follows a name planted since.
                 try Task.checkCancellation()
+                if let folderUpload {
+                    try await folderUpload.attempt.beforeCreation()
+                    folderUpload.attempt.requestingCreation()
+                }
                 do { file = try await sftp.openFile(filePath: partialPath, flags: [.write, .create, .forceCreate]) }
-                catch let status as SFTPMessage.Status where status.errorCode == .failure {
-                    guard sharingHandles else { throw RemoteUploadError.refused }
-                    await CopyHandleAdmission.observer?(request.name, .destinationRefused)
-                    throw CopyOpenRefused(version: version, failure: RemoteUploadError.refused, prepared: prepared)
+                catch {
+                    try await folderUpload?.attempt.creationFailed(error)
+                    if let status = error as? SFTPMessage.Status, status.errorCode == .failure {
+                        guard sharingHandles else { throw RemoteUploadError.refused }
+                        await CopyHandleAdmission.observer?(request.name, .destinationRefused)
+                        throw CopyOpenRefused(version: version, failure: RemoteUploadError.refused, prepared: prepared)
+                    }
+                    throw error
                 }
             }
+            var unfinishedWriter: PipelinedWriter?
             var submitted = start
             do {
                 if let handle = request.managedHandle { try await handle.notifyStart(version, offset: start, to: started) }
@@ -2486,26 +2945,42 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                     let writer = PipelinedWriter(file: file, offset: start, total: version.size, activity: activity,
                                                  reportInterval: reportInterval, progress: progress)
                     defer { submitted = writer.offset }
-                    do { try await sendSource(start, reader) { try await writer.write($0) } }
-                    catch RemoteFileError.tooLarge { throw RemoteUploadError.sourceChanged } // The source grew.
-                    try await writer.finish()
+                    if folderUpload != nil { unfinishedWriter = writer }
+                    do {
+                        try await writer.send(attempt: folderUpload?.attempt) { try await sendSource(start, reader, $0) }
+                    } catch RemoteFileError.tooLarge {
+                        throw RemoteUploadError.sourceChanged // The source grew.
+                    }
+                    unfinishedWriter = nil
                     guard writer.offset == version.size else { throw RemoteUploadError.sourceChanged }
                 }
                 try Task.checkCancellation()
                 let timed = Self.uploadTimes(for: version.modifiedAt).map { file.sendSetAttributes(to: $0) }
+                let handleCheck = folderUpload == nil ? nil : file.sendReadAttributes()
                 let closed = file.sendClose()
+                let partCheck = folderUpload == nil ? nil : sftp.sendLinkAttributes(at: partialPath)
                 // Asked with the close, once every byte is there, and judged before the file takes its name: the
                 // folder is still where it was. Asked as the bytes began, it would say only where it was then.
                 let recheck = sftp.sendRealPath(atPath: directory)
                 // Replacing needs to know what is there; asked with the close, it costs no round trip of its own.
                 let nameTaken = request.conflict == .replace ? PendingOccupant(of: finalPath, sftp: sftp) : nil
+                // Record a definite CLOSE refusal even if the earlier, best-effort FSETSTAT is silent.
+                do { try await closed.get() }
+                catch {
+                    try await folderUpload?.attempt.dataFailed(error)
+                    throw error
+                }
                 _ = try? await timed?.get() // Best effort: some servers refuse to set times.
-                try await closed.get()
                 guard try await recheck.get().utf8.elementsEqual(directory.utf8) else { throw RemoteUploadError.destinationMoved }
                 try Task.checkCancellation()
+                let verified: FolderUploadPublication?
+                if let folderUpload {
+                    guard let handleCheck, let partCheck else { throw FolderTransferFailure.invalid }
+                    verified = try await folderUpload.checked(handle: handleCheck.get(), named: partCheck.get(), size: version.size)
+                } else { verified = nil }
                 let published = try await Self.publish(partialPath, in: directory, request: request, atomicReplace: atomicReplace,
                                                        hardLinks: hardLinks, asked: nameTaken, sftp: sftp, gate: batch?.publication,
-                                                       activity: activity)
+                                                       activity: activity, folderUpload: verified)
                 let entry = RemoteEntry(name: published.name, path: RemotePath.appending(published.name, to: directory), kind: .file,
                                         size: version.size, modifiedAt: version.modifiedAt)
                 let outcome = (entry, serverCopy ? 0 : version.size - start, published.linked, serverCopy)
@@ -2513,15 +2988,26 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 await progress(.init(receivedBytes: version.size, totalBytes: version.size, isComplete: true))
                 return outcome
             } catch {
+                var receiptError: Error?
                 if let handle = request.managedHandle {
                     await handle.closeAfterFailure(file, version: version, start: start, submitted: submitted)
-                } else { try? await file.close() }
+                } else {
+                    do { try await file.close() }
+                    catch {
+                        do { try await folderUpload?.attempt.dataFailed(error) }
+                        catch { receiptError = error }
+                    }
+                }
+                // Even a failed receipt save must join outstanding WRITEs before returning.
+                await unfinishedWriter?.drainAfterFailure()
+                if let save = folderUpload?.attempt.endWriteObservations() { try await save.value }
+                if let receiptError { throw receiptError }
                 if let status = error as? SFTPMessage.Status, status.errorCode == .failure { throw RemoteUploadError.refused }
                 throw error
             }
         }
         let operation: @Sendable (SFTPClient, TransferActivity) async throws -> UploadResult = { sftp, activity in
-            guard let within, version.size > 0, sharingHandles || request.retryingCopy != nil else {
+            guard folderUpload == nil, let within, version.size > 0, sharingHandles || request.retryingCopy != nil else {
                 return try await transfer(sftp, activity, nil)
             }
             // Two readers can fill the handle table before either writer is admitted.
@@ -2562,8 +3048,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             guard let published = publishedResult.value else { throw CancellationError() }
             result = published
         } catch RemoteFileError.timedOut {
-            // The server may have confirmed publication while the operation
-            // drained, or before a slow completion callback. Require its reply.
+            // The deadline retired its channel. If the delay was only in the
+            // completion callback, all publication and cleanup replies arrived.
             guard let published = publishedResult.value else { throw RemoteFileError.timedOut }
             result = published
         }
@@ -2666,7 +3152,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     /// LSTAT describes the name itself. Even a dangling link or a link whose target isn't UTF-8
     /// takes a name, and neither can be continued as a partial file.
     struct PendingOccupant {
-        private let described: EventLoopFuture<SFTPFileAttributes>
+        fileprivate let described: EventLoopFuture<SFTPFileAttributes>
         init(of path: String, sftp: SFTPClient) {
             described = sftp.sendLinkAttributes(at: path)
         }
@@ -2690,6 +3176,12 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         }
     }
 
+    private nonisolated static func requireAbsent(_ attributes: EventLoopFuture<SFTPFileAttributes>, name: String) async throws {
+        do { _ = try await attributes.get() }
+        catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return }
+        throw RemoteUploadError.destinationExists(name)
+    }
+
     /// Gives a file a name only if nothing has it. `hardlink@openssh.com` does that in one step: the link is
     /// refused if the name exists, whatever the server's RENAME does, and the old name is then removed.
     ///
@@ -2702,31 +3194,70 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         var usesHardLinks: Bool
         var gate: UploadPublicationGate? = nil
         var activity: TransferActivity = .ignored
+        var folderUpload: FolderUploadPublication?
         private(set) var linked = false
 
         /// False if the name is taken, and `source` is then untouched.
         mutating func move(_ source: String, to destination: String) async throws -> Bool {
             guard usesHardLinks else { return try await rename(source, to: destination) }
-            do {
-                if let gate {
-                    try await gate.perform(exclusive: false, activity: activity) { [sftp] waited in
-                        if waited { try await Self.recheckFolder(of: destination, sftp: sftp) }
+            let link: @Sendable () async throws -> Void = { [sftp, folderUpload] in
+                if let folderUpload {
+                    try await folderUpload.perform(recheck: {
+                        try await Self.recheckPart(source, destination, on: sftp, upload: folderUpload)
+                    }) {
+                        UploadPublicationGate.willLink?()
                         try await sftp.hardLink(at: source, to: destination)
                     }
                 } else {
                     try await sftp.hardLink(at: source, to: destination)
                 }
             }
-            catch is SFTPMessage.Status {
-                if try await SFTPRemoteFileService.occupant(of: destination, sftp: sftp) != nil { return false }
+            do {
+                if let gate {
+                    try await gate.perform(exclusive: false, activity: activity) { [sftp, folderUpload] waited in
+                        if waited && folderUpload == nil {
+                            try await Self.recheckFolder(of: destination, sftp: sftp)
+                        }
+                        try await link()
+                    }
+                } else {
+                    try await link()
+                }
+            }
+            catch let status as SFTPMessage.Status {
+                if let folderUpload {
+                    guard folderUpload.attempt.receivedRefusal, status.errorCode != .badMessage else { throw status }
+                    if folderUpload.attempt.requiresExclusivePublication {
+                        try await SFTPRemoteFileService.requireAbsent(sftp.sendLinkAttributes(at: destination),
+                                                                    name: RemotePath.name(of: destination))
+                        throw FolderTransferFailure.exclusivePublication
+                    }
+                    // The exclusive fallback will check both names without
+                    // following a symlink, after any peer has left the gate.
+                } else if try await SFTPRemoteFileService.occupant(of: destination, sftp: sftp) != nil { return false }
                 // The name is free and the link was still refused: no hard links here.
                 usesHardLinks = false
                 return try await rename(source, to: destination)
             }
-            // The file has its name: that can't be taken back by path, since by now the name may be someone
-            // else's again. Removing the old name is tidying, and a failure leaves only a second, hidden name
-            // for the same file.
-            try? await sftp.remove(at: source)
+            // Never roll back the final name by path. It may already belong to someone else.
+            if let folderUpload {
+                // The link succeeded, but either name may have changed while
+                // its reply was in flight. Keep this outside the refusal path:
+                // failure here leaves a publication with unresolved cleanup.
+                try Task.checkCancellation()
+                let folder = RemotePath.parent(of: destination)
+                let canonical = sftp.sendRealPath(atPath: folder)
+                let part = sftp.sendLinkAttributes(at: source)
+                let final = sftp.sendLinkAttributes(at: destination)
+                guard try await canonical.get().utf8.elementsEqual(folder.utf8) else { throw RemoteUploadError.destinationMoved }
+                try folderUpload.check(try await part.get())
+                try folderUpload.check(try await final.get())
+                // SFTP v3 cannot condition REMOVE on the observed file identity.
+                try Task.checkCancellation()
+                try await sftp.remove(at: source)
+            } else {
+                try? await sftp.remove(at: source)
+            }
             linked = true
             return true
         }
@@ -2739,21 +3270,67 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             try Task.checkCancellation()
         }
 
+        /// These requests share a round trip. Judge the canonical parent
+        /// first. Missing READLINK permission must never conceal a dangling
+        /// symlink behind an apparently absent destination.
+        private static func recheckPart(_ source: String, _ destination: String, on sftp: SFTPClient,
+                                        upload: FolderUploadPublication) async throws {
+            try UploadPublicationGate.willCheckNames?()
+            let folder = RemotePath.parent(of: destination)
+            let expected = sftp.sendRealPath(atPath: folder)
+            let part = sftp.sendLinkAttributes(at: source)
+            let taken = sftp.sendLinkAttributes(at: destination)
+            guard try await expected.get().utf8.elementsEqual(folder.utf8) else { throw RemoteUploadError.destinationMoved }
+            try upload.check(try await part.get())
+            try await SFTPRemoteFileService.requireAbsent(taken, name: RemotePath.name(of: destination))
+            try Task.checkCancellation()
+        }
+
         /// Looks, then renames. Enough where only this transfer's own names can be in the way.
         func rename(_ source: String, to destination: String) async throws -> Bool {
+            if folderUpload?.attempt.requiresExclusivePublication == true {
+                throw FolderTransferFailure.exclusivePublication
+            }
             if let gate {
                 // A server's path aliases need not be the client's. Keep the final look and
                 // rename exclusive even against a peer whose hard link would succeed.
-                return try await gate.perform(exclusive: true, activity: activity) { [sftp] _ in
-                    try await Self.recheckFolder(of: destination, sftp: sftp)
-                    return try await Self.renameIfFree(source, to: destination, sftp: sftp, cancellable: true)
+                return try await gate.perform(exclusive: true, activity: activity) { [sftp, folderUpload] _ in
+                    if folderUpload == nil { try await Self.recheckFolder(of: destination, sftp: sftp) }
+                    return try await Self.renameIfFree(source, to: destination, sftp: sftp, cancellable: true,
+                                                       folderUpload: folderUpload)
                 }
             }
             // A serial Replace may be putting the original back after cancellation.
-            return try await Self.renameIfFree(source, to: destination, sftp: sftp, cancellable: false)
+            return try await Self.renameIfFree(source, to: destination, sftp: sftp, cancellable: false,
+                                               folderUpload: folderUpload)
         }
 
-        private static func renameIfFree(_ source: String, to destination: String, sftp: SFTPClient, cancellable: Bool) async throws -> Bool {
+        private static func renameIfFree(_ source: String, to destination: String, sftp: SFTPClient, cancellable: Bool,
+                                         folderUpload: FolderUploadPublication?) async throws -> Bool {
+            if let folderUpload {
+                try await folderUpload.perform(recheck: {
+                    try await recheckPart(source, destination, on: sftp, upload: folderUpload)
+                }) {
+                    if cancellable { UploadPublicationGate.willRename?() }
+                    try await sftp.rename(at: source, to: destination)
+                }
+                // Acknowledging RENAME confirms a name change, not the contents
+                // found there. As for HARDLINK, keep any later error outside
+                // the refusal handler. Never undo a completed rename by path.
+                let folder = RemotePath.parent(of: destination)
+                let canonical = sftp.sendRealPath(atPath: folder)
+                let final = sftp.sendLinkAttributes(at: destination)
+                do {
+                    guard try await canonical.get().utf8.elementsEqual(folder.utf8) else {
+                        throw RemoteUploadError.destinationMoved
+                    }
+                } catch {
+                    _ = try? await final.get()
+                    throw error
+                }
+                try folderUpload.check(try await final.get())
+                return true
+            }
             guard try await SFTPRemoteFileService.occupant(of: destination, sftp: sftp) == nil else { return false }
             if cancellable {
                 try Task.checkCancellation()
@@ -2784,9 +3361,9 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     /// aside, so a failure part-way leaves the old file on the server, under its name or the hidden one.
     nonisolated static func publish(_ partialPath: String, in directory: String, request: UploadRequest, atomicReplace: Bool,
                                     hardLinks: Bool, asked: PendingOccupant?, sftp: SFTPClient,
-                                    gate: UploadPublicationGate? = nil,
-                                    activity: TransferActivity = .ignored) async throws -> (name: String, linked: Bool) {
-        var mover = NoReplaceMove(sftp: sftp, usesHardLinks: hardLinks, gate: gate, activity: activity)
+                                    gate: UploadPublicationGate? = nil, activity: TransferActivity = .ignored,
+                                    folderUpload: FolderUploadPublication? = nil) async throws -> (name: String, linked: Bool) {
+        var mover = NoReplaceMove(sftp: sftp, usesHardLinks: hardLinks, gate: gate, activity: activity, folderUpload: folderUpload)
         switch request.conflict {
         case .fail:
             guard try await mover.move(partialPath, to: RemotePath.appending(request.name, to: directory)) else {
@@ -3050,7 +3627,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     func manage<T: Sendable>(profile: ConnectionProfile, progress: DeadlineExtension? = nil,
                              operation: @escaping @Sendable (SFTPClient) async throws -> T) async throws -> T {
         let session = try await session(for: profile)
-        let value = try await perform(session: session, progress: progress) { sftp, _ in try await operation(sftp) }
+        let value = try await perform(session: session, progress: progress, managing: true) { sftp, _ in try await operation(sftp) }
         measurements.fileOperations += 1
         return value
     }
@@ -3228,14 +3805,28 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     }
 
     private func describeSource(session: LiveSession, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
-        try await perform(session: session) { sftp in
-            let rootPath = sftp.sendRealPath(atPath: try Self.validated(canonicalRoot))
-            let targetPath = sftp.sendRealPath(atPath: try Self.validated(path))
+        let folder = folderKeys != nil
+        return try await perform(session: session) { sftp in
+            let rootName = try Self.validated(canonicalRoot), targetName = try Self.validated(path)
+            let rootPath = sftp.sendRealPath(atPath: rootName)
+            let targetPath = sftp.sendRealPath(atPath: targetName)
             let describing = sftp.sendAttributes(at: path)
-            let root = try await rootPath.get()
-            let target = try await targetPath.get()
-            guard root.utf8.elementsEqual(canonicalRoot.utf8), target.utf8.elementsEqual(path.utf8),
-                  RemoteResourcePath.contains(target, in: root) else { throw RemoteDocumentLinkError.outsideConnection }
+            let target: String
+            do {
+                let root = try await rootPath.get()
+                target = try await targetPath.get()
+                guard root.utf8.elementsEqual(canonicalRoot.utf8), target.utf8.elementsEqual(path.utf8),
+                      RemoteResourcePath.contains(target, in: root) else { throw RemoteDocumentLinkError.outsideConnection }
+            } catch {
+                // A folder can keep going after a missing member. Don't give
+                // its probe slot back with either request still outstanding.
+                // The existing shared deadline covers these replies too.
+                if folder {
+                    _ = try? await targetPath.get()
+                    _ = try? await describing.get()
+                }
+                throw error
+            }
             let attributes = try await describing.get()
             guard Self.entry(name: "", path: target, attributes: attributes).kind == .file, attributes.size != nil else {
                 throw RemoteFileError.unsupportedFile
@@ -3426,18 +4017,54 @@ final class PipelinedWriter: @unchecked Sendable {
         self.activity = activity; self.reportInterval = reportInterval; self.progress = progress
     }
 
-    func write(_ data: Data) async throws {
+    func send(attempt: FolderUploadAttempt?,
+              _ source: (_ sink: @escaping @Sendable (Data) async throws -> Void) async throws -> Void) async throws {
+        do {
+            try await source { [self] in try await write($0, attempt: attempt) }
+            try await finish()
+        } catch {
+            if let attempt {
+                // The source can stop before finish, or an earlier await can
+                // fail first. All WRITEs share one file's event loop. Run
+                // queued observers without waiting for any outstanding reply.
+                if let loop = pending.last?.eventLoop { _ = try? await loop.submit { () }.get() }
+                try await attempt.writeRefusalSave?.value
+            }
+            throw error
+        }
+        // No successful WRITE schedules a save. Do not let a refused
+        // attempt reach publication even if a source swallowed a sink error.
+        if let save = attempt?.endWriteObservations() {
+            try await save.value
+            throw RemoteUploadError.refused
+        }
+    }
+
+    func write(_ data: Data, attempt: FolderUploadAttempt? = nil) async throws {
         var buffer = ByteBuffer(data: data)
         while let slice = buffer.readSlice(length: min(SFTPRemoteFileService.uploadChunkBytes, buffer.readableBytes)), slice.readableBytes > 0 {
             guard offset + UInt64(slice.readableBytes) <= total else { throw RemoteUploadError.sourceChanged }
             while pending.count >= lock.withLock({ pacing.window }) { try await pending.removeFirst().get() }
             try Task.checkCancellation()
             let bytes = slice.readableBytes, sent = ContinuousClock.now
-            let done = sendWrite(slice, offset).map { [self] in confirm(bytes, sentAt: sent) }
+            let done = sendWrite(slice, offset)
+            done.whenComplete { [self] result in
+                switch result {
+                case .success: confirm(bytes, sentAt: sent)
+                case .failure(let error): attempt?.observeWriteFailure(error)
+                }
+            }
             pending.append(done)
             offset += UInt64(bytes)
         }
         await report()
+    }
+
+    /// After a source or WRITE failure, send cleanup CLOSE first. Then join any remaining
+    /// WRITE observers without reporting more progress or replacing the original error.
+    func drainAfterFailure() async {
+        for write in pending { try? await write.get() }
+        pending.removeAll()
     }
 
     /// Waits for every write to be confirmed, in order, and throws the first that wasn't.
@@ -3525,20 +4152,26 @@ final class DeferredCloses: @unchecked Sendable {
     }
 }
 
-/// A walk's cumulative path budget still applies when we retain only one page at a time.
+/// Journal walks charge every path. Recovery keeps only selected entries between pages.
 /// Citadel awaits each call in sequence. Only cancellation or a deadline can race delivery.
 private actor TransferDirectoryPages {
+    enum Consumer: Sendable {
+        case journal(@Sendable ([RemoteEntry]) async throws -> Void)
+        case recovery(Set<Data>)
+    }
+
     /// Keep a consumer's error out of the transport's error mapping and socket retirement logic.
     struct Rejection: Error { let cause: Error }
     private let prefix: String
-    private var receive: (@Sendable ([RemoteEntry]) async throws -> Void)?
+    private var consumer: Consumer?
+    private(set) var selected: [Data: RemoteEntry] = [:]
     private var retained = 0
     private var delivering = false
     private var stopWaiter: CheckedContinuation<Void, Never>?
 
-    init(path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) {
+    init(path: String, consumer: Consumer) {
         self.prefix = RemotePath.childPrefix(of: path)
-        self.receive = receive
+        self.consumer = consumer
     }
 
     func accept(_ components: [SFTPPathComponent], on sftp: SFTPClient, progress: DeadlineExtension) async throws {
@@ -3590,18 +4223,33 @@ private actor TransferDirectoryPages {
             progress.record()
         }
         try Task.checkCancellation()
-        guard let receive else { throw CancellationError() }
-        // Only an active consumer can still touch the journal. Cancellation need not wait here
-        // for a pending LSTAT, which drains under the shared channel's existing deadline.
-        delivering = true
-        defer { delivering = false; stopWaiter?.resume(); stopWaiter = nil }
-        do { try await receive(page) } catch { throw Rejection(cause: error) }
+        guard let consumer else { throw CancellationError() }
+        switch consumer {
+        case .journal(let receive):
+            // Only an active consumer can still touch the journal. Cancellation need not wait here
+            // for a pending LSTAT, which drains under the shared channel's existing deadline.
+            delivering = true
+            defer { delivering = false; stopWaiter?.resume(); stopWaiter = nil }
+            do { try await receive(page) } catch { throw Rejection(cause: error) }
+        case .recovery(let wanted):
+            // The full page and all earlier matches fit together before this point. Only release
+            // discarded paths after validating every entry, including its type. Use byte keys.
+            for entry in page {
+                guard let index = wanted.firstIndex(of: Data(entry.name.utf8)) else {
+                    retained -= entry.nameBytes
+                    continue
+                }
+                guard selected.updateValue(entry, forKey: wanted[index]) == nil else {
+                    throw FolderTransferFailure.conflict
+                }
+            }
+        }
         try Task.checkCancellation()
         progress.record()
     }
 
     func stop() async {
-        receive = nil
+        consumer = nil
         if delivering { await withCheckedContinuation { stopWaiter = $0 } }
     }
 }
@@ -3724,6 +4372,8 @@ actor UploadPublicationGate {
     /// Test observations for queue admission and a withheld RENAME reply.
     var waiterCount: Int { waiters.count }
     @TaskLocal static var willRename: (@Sendable () -> Void)?
+    @TaskLocal static var willLink: (@Sendable () -> Void)?
+    @TaskLocal static var willCheckNames: (@Sendable () throws -> Void)?
 
     func perform<T: Sendable>(exclusive: Bool, activity: TransferActivity = .ignored,
                               _ operation: @Sendable (_ waited: Bool) async throws -> T) async throws -> T {
@@ -3781,6 +4431,7 @@ private final class PendingTransferChannel {
     var queuedLoan: ForegroundLoan? {
         didSet { for observe in queueObservers.values { observe(queuedLoan != nil) } }
     }
+    var admission: TransferAdmission<ContinuousClock>?
     var unclaimed: UUID?
     var waiters = [UUID: FirstOutcome<Void>]()
     func join(_ id: UUID) -> FirstOutcome<Void> {
@@ -3893,6 +4544,8 @@ private final class LiveSession: @unchecked Sendable {
     }
     // Actor-isolated to SFTPRemoteFileService; closing the SSH socket also closes these channels.
     var sftp: [SFTPChannelRole: SharedSFTPChannel] = [:]
+    /// A private folder walk waits on its own directory channel outside the request deadline.
+    weak var retiredDirectory: SharedSFTPChannel?
     /// Several failed descriptions can retire successive channels while peers still hold them.
     var retiredForeground: [SharedSFTPChannel] = []
     var metadataReplacements: PendingTransferChannel?
@@ -3904,6 +4557,7 @@ private final class LiveSession: @unchecked Sendable {
     /// Operations using or opening the shared channels, and the slot browsing has lent a transfer, if any.
     var foregroundUsers = 0
     var foregroundLoan: ForegroundLoan?
+    weak var pendingFolderOpen: PendingTransferChannel?
     /// Set once browsing has had to lend its slot: the server allows one channel.
     var lendsForeground = false
     /// Dedicated channels the server may still count: the search helper's, and transfers'.
@@ -3959,6 +4613,7 @@ private final class SharedSFTPChannel: @unchecked Sendable {
     let closing = LockedFlag()
     var users = 0
     var retired = false
+    var replacements: PendingTransferChannel?
     var holdsSlot: Bool { users > 0 && client.isActive && !closing.isSet }
     var idleWaiters: [CheckedContinuation<Void, Never>] = []
     private let closeLock = NSLock()
@@ -4105,11 +4760,15 @@ struct TrustValidator: NIOSSHClientServerAuthenticationDelegate {
     let endpoint: HostEndpoint
     /// Told the key the store accepted, so the connection knows which key its bytes came through.
     var verified: VerifiedHostKey? = nil
+    var expected: HostKeyDetails? = nil
     func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
         // The event loop receives a promise immediately. Key lookup never blocks it,
         // and unknown/changed keys fail before NIOSSH can offer user authentication.
         validationCompletePromise.completeWithTask {
             let accepted = try await store.validate(endpoint: endpoint, publicKey: hostKey)
+            if let expected, accepted != expected {
+                throw HostTrustError.changed(endpoint: endpoint, previous: expected, current: accepted)
+            }
             verified?.record(accepted)
         }
     }
