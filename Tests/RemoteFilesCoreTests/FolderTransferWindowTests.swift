@@ -320,6 +320,32 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertLessThan(run.seconds, 25)
     }
 
+    func testAnUnevenRouteIsNotTakenForAQueue() {
+        for (trip, jitter) in [(20, 5), (40, 5), (40, 10), (40, 15), (150, 30)] {
+            var window = candidate(total: 20_000, trip: trip)
+            let run = RollingServer(trip: { _ in Double(trip) / 1000 }, jitter: { _ in Double(jitter) / 1000 })
+                .run(&window, files: 20_000)
+            XCTAssertGreaterThanOrEqual(window.files, 200, "\(trip) ms, give or take \(jitter)")
+            // Thirty-two files at a time, five round trips each.
+            let narrow = 20_000.0 / 32 * 5 * Double(trip) / 1000
+            XCTAssertLessThan(run.seconds, narrow / 3, "\(trip) ms, give or take \(jitter)")
+        }
+    }
+
+    func testAnUnevenRouteStillShowsItsQueue() {
+        for (trip, jitter, rate) in [(40, 10, 300.0), (40, 10, 100), (150, 30, 300), (150, 30, 60)] {
+            var window = candidate(total: 10_000, trip: trip)
+            // The route settles down half way through.
+            let run = RollingServer(trip: { _ in Double(trip) / 1000 }, rate: { _ in rate },
+                                    jitter: { $0 < 5000 / rate ? Double(jitter) / 1000 : 0 }).run(&window, files: 10_000)
+            for (from, to) in [(10, 5000 / rate), (5000 / rate + 5, run.seconds)] {
+                let waits = run.waits.filter { from < $0.at && $0.at < to }.map(\.seconds).sorted()
+                XCTAssertLessThan(waits[waits.count / 2], 0.08, "\(trip) ms, \(rate) files/s")
+            }
+            XCTAssertLessThan(run.seconds, 10_000 / rate * 1.25, "\(trip) ms, \(rate) files/s")
+        }
+    }
+
     func testOneSilentReadDoesNotHoldTheOthersBack() {
         var window = candidate(total: 5000)
         let run = RollingServer(extra: { $0 == 40 ? nil : 0 }).run(&window, files: 5000)
@@ -1053,6 +1079,8 @@ private struct RollingServer {
     /// Seconds added to one file's READ. Nil never answers it.
     var extra: (Int) -> Double? = { _ in 0 }
     var size: (Int) -> UInt64 = { _ in 1024 }
+    /// Seconds either way, in each direction. A stream still arrives in order.
+    var jitter: (Double) -> Double = { _ in 0 }
 
     struct Run {
         var seconds = 0.0
@@ -1068,14 +1096,23 @@ private struct RollingServer {
         let ids = (0..<files).map { _ in UUID() }
         var result = Run(), replies: [(at: Double, file: Int, trip: Int)] = []
         var next = 0, active = 0, reserved: UInt64 = 0, busiest = 0, idle = 0.0, now = 0.0, width = window.files
+        var reached = 0.0, returned = 0.0
+        /// Bytes sent within the same two milliseconds share a delay.
+        func vary(_ seed: UInt64) -> Double {
+            var bits = (UInt64(now * 500) &+ seed) &* 0x9e37_79b9_7f4a_7c15
+            bits = (bits ^ (bits >> 30)) &* 0xbf58_476d_1ce4_e5b9
+            return jitter(now) * (Double((bits ^ (bits >> 27)) % 2001) / 1000 - 1)
+        }
         func instant() -> ContinuousClock.Instant { start + .microseconds(Int64(now * 1_000_000)) }
         func send(_ file: Int, _ leg: Int) {
-            let arrival = now + trip(now) / 2
+            let arrival = max(reached, now + trip(now) / 2 + vary(1))
+            reached = arrival
             result.waits.append((now, max(0, idle - arrival)))
             // READ replies carry the file, so a larger one holds the link.
             idle = max(idle, arrival) + (leg == 3 ? Double(size(file)) / 1024 : 1) / rate(now) / 5
             guard let extra = leg == 3 ? extra(file) : 0 else { return }
-            let reply = (at: idle + trip(now) / 2 + extra, file: file, trip: leg)
+            returned = max(returned, idle + trip(now) / 2 + vary(1 << 32))
+            let reply = (at: returned + extra, file: file, trip: leg)
             replies.insert(reply, at: (replies.lastIndex { $0.at <= reply.at } ?? -1) + 1)
         }
         func refill() {
