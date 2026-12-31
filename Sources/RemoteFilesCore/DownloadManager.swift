@@ -247,22 +247,35 @@ struct SmallDownloadPacing {
         }
         let index = arrivals.lastIndex { $0.arrival <= sample.arrival }.map { $0 + 1 } ?? 0
         arrivals.insert(sample, at: index)
-        // The initial sixteen get their whole burst to qualify. After that a separate
-        // group with enough measured payload can revoke credit before its first CLOSE.
-        guard arrivals.count >= Self.initialFiles else { return }
         // A delayed callback can fill a gap before the next grant or admission.
         // Check the affected endpoints together once the decision is needed.
-        let firstEnd = arrivals.count > width ? index : max(index, Self.initialFiles - 1)
         if let unchecked {
-            self.unchecked = (min(unchecked.first, firstEnd), min(unchecked.sent, sample.sent),
+            self.unchecked = (min(unchecked.first, index), min(unchecked.sent, sample.sent),
                               max(unchecked.arrival, sample.arrival))
-        } else { unchecked = (firstEnd, sample.sent, sample.arrival) }
+        } else { unchecked = (index, sample.sent, sample.arrival) }
+    }
+
+    /// Only the first sixteen READs in flight together get their whole
+    /// interval to qualify. Earlier disjoint replies may still await CLOSE.
+    private var initialDelivery: Range<Int> {
+        for first in arrivals.indices {
+            let end = first + Self.initialFiles - 1
+            guard end < arrivals.endIndex else { break }
+            let anchor = arrivals[first].arrival
+            if arrivals[first...end].allSatisfy({ $0.sent < anchor }) { return first..<end }
+        }
+        return 0..<0
     }
 
     private mutating func checkDelivery(in window: Window) -> Bool {
         guard let unchecked else { return true }
         self.unchecked = nil
+        // Trimming a full history must not give a later group a new allowance.
+        let initial = arrivals.count <= window.maximumFiles ? initialDelivery : 0..<0
         for end in unchecked.first..<arrivals.endIndex where arrivals[end].sent < unchecked.arrival {
+            // An older READ may have been overtaken and still reach into the prefix.
+            if initial.contains(end),
+               initial.lowerBound == 0 || arrivals[initial.lowerBound - 1].arrival <= arrivals[end].sent { continue }
             if slowDelivery(through: end, in: window) { reset(); return false }
         }
         return true
@@ -301,6 +314,37 @@ struct SmallDownloadPacing {
         return slow
     }
 
+    /// A failed cohort cannot spend credit. Drop fully drained groups without
+    /// judging callbacks that can still change before the next admission.
+    private mutating func retireDrainedDelivery() {
+        let count = arrivals.count
+        var end = count
+        var earliest: ContinuousClock.Instant?
+        while end > 0 {
+            // Walk back to a gap in the READs, irrespective of CLOSE order.
+            var first = end - 1
+            let finish = arrivals[first].arrival
+            var start = arrivals[first].sent
+            while first > 0, arrivals[first - 1].arrival > start {
+                first -= 1
+                start = min(start, arrivals[first].sent)
+            }
+            let pending = reads.values.contains { read in
+                switch read {
+                case .started(let sent, _): return sent < finish
+                case .arrived(let sample): return sample.sent < finish && sample.arrival > start
+                default: return false
+                }
+            }
+            if pending { earliest = start }
+            else { arrivals.removeSubrange(first..<end) }
+            end = first
+        }
+        guard arrivals.count < count else { return }
+        if let earliest, let last = arrivals.last { unchecked = (0, earliest, last.arrival) }
+        else { unchecked = nil }
+    }
+
     mutating func completed(_ id: UUID, bytes: UInt64) {
         switch reads.removeValue(forKey: id) {
         case .stale?, .inconsistent?: return
@@ -308,7 +352,10 @@ struct SmallDownloadPacing {
         default: reset(); return
         }
         guard burst.count == Self.initialFiles else { return }
-        defer { burst.removeAll(keepingCapacity: true) }
+        defer {
+            burst.removeAll(keepingCapacity: true)
+            if credit == nil, unchecked != nil { retireDrainedDelivery() }
+        }
         credit = nil
         // A burst can offer credit, but only an actual refill can spend it.
         // An unrelated CLOSE may be processed between two out-of-order
