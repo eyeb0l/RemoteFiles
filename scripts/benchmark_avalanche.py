@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Interleaved Release measurements against an isolated OpenSSH fixture. See docs/AVALANCHE.md."""
+"""Interleaved Release measurements against an isolated OpenSSH fixture. See docs/AVALANCHE.md.
+
+The optional QEMU guest uses the same v3 XCTest binary for upload and download.
+The guest TCP frame profile spans the client process, including warm-up and teardown.
+Stream counters cover READY to SETTLED. Guest manifest readback is outside wallMS
+and included in verifyMS. Retired guest output consumes space until guest shutdown.
+"""
 from __future__ import annotations
 
 import argparse
@@ -15,15 +21,17 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import avalanche_fixtures as fixtures
 import avalanche_results as results
 
 ROOT = Path(__file__).resolve().parents[1]
+LAUNCHER_PARENT = Path("/private/tmp")
 PACKAGE = ROOT / ".build/avalanche"
 SCHEMA = 3
 BUNDLE = "AvalancheBenchmarks.xctest"
@@ -126,10 +134,13 @@ def input_identity():
             "dirty": digest.hexdigest() != hashlib.sha256().hexdigest()}
 
 
-def runner_digest():
+def runner_digest(*, guest=False):
+    names = ("benchmark_avalanche.py", "avalanche_fixtures.py", "avalanche_results.py",
+             "latency_proxy.py", "test-openssh.sh")
+    if guest:
+        names += ("qemu_sftp_fixture.py", "qemu_packet_loss.py", "wait_for_log.py")
     digest = hashlib.sha256()
-    for name in ("benchmark_avalanche.py", "avalanche_fixtures.py", "avalanche_results.py",
-                 "latency_proxy.py", "test-openssh.sh"):
+    for name in names:
         digest.update(name.encode() + b"\0" + bytes.fromhex(sha256(ROOT / "scripts" / name)))
     return digest.hexdigest()
 
@@ -186,13 +197,15 @@ def arms(specs, windows):
 
 
 @contextlib.contextmanager
-def checked_launch(arm, runner):
+def checked_launch(arm, runner, *, guest=False):
     """Recheck the initial receipts on both sides of every launch, outside the timer."""
     bundle, info, _, _ = arm
 
     def check():
-        if runner_digest() != runner:
+        if runner_digest(guest=guest) != runner:
             raise ValueError("Benchmark launcher inputs changed during the campaign")
+        if guest and sha256(ROOT / "Package.resolved") != info["pinsSHA256"]:
+            raise ValueError("Guest Package.resolved changed during the campaign")
         if (json.loads((bundle.parent / "build.json").read_text()) != info or
                 sha256(bundle / "Contents/MacOS/AvalancheBenchmarks") != info["binarySHA256"]):
             raise ValueError("Benchmark arm changed during the campaign")
@@ -203,10 +216,11 @@ def checked_launch(arm, runner):
 
 
 @contextlib.contextmanager
-def relay(args, root, case):
+def relay(args, root, case, target=None):
     stats = root / "relay.json"
+    target = os.environ["REMOTEFILES_SFTP_PORT"] if target is None else str(target)
     command = [sys.executable, "-B", str(ROOT / "scripts/latency_proxy.py"), "--listen", "0",
-               "--target", os.environ["REMOTEFILES_SFTP_PORT"], "--shared-bandwidth", "--rtt-ms", str(case.rtt),
+               "--target", target, "--shared-bandwidth", "--rtt-ms", str(case.rtt),
                "--mbit", str(args.mbit), "--jitter-ms", str(args.jitter_ms), "--seed", str(args.seed),
                "--stall-every-bytes", str(args.stall_every_bytes), "--stall-ms", str(args.stall_ms),
                "--stats-json", str(stats)]
@@ -240,8 +254,12 @@ def relay(args, root, case):
             raise RuntimeError(f"Relay exited {proxy.returncode}")
 
 
-def run_test(bundle, port, snapshot, timeout):
-    env = dict(os.environ, REMOTEFILES_AVALANCHE="1", REMOTEFILES_SFTP_PORT=port)
+def run_test(bundle, port, snapshot, timeout, fixture_env=None):
+    env = os.environ.copy()
+    if fixture_env is not None:
+        env.update(fixture_env)
+    # XCTest always connects through the byte-counting relay, including for a guest.
+    env.update(REMOTEFILES_AVALANCHE="1", REMOTEFILES_SFTP_PORT=port)
     command = ["xcrun", "xctest", "-XCTest", TEST, str(bundle)]
     with subprocess.Popen(command, env=env, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           stdin=subprocess.PIPE, text=True) as test:
@@ -411,7 +429,15 @@ def order(arms, iteration):
     return items[shift:] + items[:shift]
 
 
-def sample(args, root, case, arm, expected):
+def guest_upload(case):
+    # SFTP v3 cannot establish that remote copies have independent inodes.
+    if case.mode not in ("download", "upload"):
+        raise ValueError("Guest measurements support only download and upload")
+    return case.mode == "upload"
+
+
+def sample(args, root, case, arm, expected, vm=None):
+    remote_output = vm is not None and guest_upload(case)
     bundle, info, width, credit = arm
     tree = root / "files/avalanche"
     source = tree / "source"
@@ -423,11 +449,34 @@ def sample(args, root, case, arm, expected):
         request = dict(asdict(case), browse=args.browse, idleBrowser=args.idle_browser, observe=not args.no_counters,
                        width=width, credit=credit)
         (root / "request.json").write_text(json.dumps(request))
-        with relay(args, root, case) as (port, snapshot):
-            net = run_test(bundle, port, snapshot, args.timeout)
+        # Impose RTT once, below guest TCP. The stream relay still counts bytes
+        # between READY and SETTLED and can provide a shared bandwidth cap.
+        profile = contextlib.nullcontext()
+        relay_case, target, fixture_env = case, None, None
+        if vm is not None:
+            profile = vm.measure(rtt_ms=case.rtt, loss_percent=args.loss_percent, seed=args.seed)
+            relay_case, target, fixture_env = replace(case, rtt=0), vm.port, vm.environment
+        with profile as packets:
+            with relay(args, root, relay_case, target) as (port, snapshot):
+                net = run_test(bundle, port, snapshot, args.timeout, fixture_env)
         data = json.loads((work / "result.json").read_text())
         started = time.monotonic()
-        fixtures.verify(expected, actual_manifest(case, source, work, destination))
+        if vm is not None:
+            # measure() has drained and disabled the packet profile. Independently
+            # check the complete jailed tree and retire this arm's output.
+            vm.verify(expected, writes=remote_output)
+            data["guestVerifyMS"] = (time.monotonic() - started) * 1000
+            frame_counts = (packets["to_guest"], packets["from_guest"])
+            matched = sum(d["matched_frames"] for d in frame_counts)
+            dropped = sum(d["dropped_frames"] for d in frame_counts)
+            if not args.loss_percent and dropped:
+                raise ValueError("Unexpected drops in the guest control")
+            data["guestPackets"] = dict(packets, observedLossPercent=100 * dropped / matched)
+        if remote_output:
+            # A stray local copy must never stand in for a verified guest write.
+            fixtures.verify({}, fixtures.manifest(destination))
+        else:
+            fixtures.verify(expected, actual_manifest(case, source, work, destination))
         verify_ms = (time.monotonic() - started) * 1000
         started = time.monotonic()
         fixtures.verify(expected, fixtures.manifest(source))
@@ -465,8 +514,57 @@ def sample(args, root, case, arm, expected):
         shutil.rmtree(work)
 
 
+@contextlib.contextmanager
+def campaign_output(output_path, campaign, guest):
+    """Only publish successful guest samples after QEMU and the filter exit cleanly."""
+    with output_path.open("a", encoding="utf-8") as stream:
+        if not guest:
+            yield stream
+            return
+
+        def cancel(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        # The fleet queue may terminate the process group. Unwind the guest's
+        # private disks and key directory even when the driver receives SIGTERM.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as pending:
+            previous = signal.signal(signal.SIGTERM, cancel)
+            try:
+                yield pending
+            except BaseException as error:
+                # Preserve diagnostics and any completed arms, but keep an
+                # interrupted campaign out of the verified summary.
+                pending.seek(0)
+                recorded = False
+                for row in map(json.loads, pending):
+                    if "unsupported" not in row:
+                        row["verified"] = False
+                        row.setdefault("error", f"Guest campaign aborted: {error}")
+                        recorded = True
+                    print(json.dumps(row, sort_keys=True, allow_nan=False), file=stream)
+                if not recorded:
+                    print(json.dumps(dict(campaign=campaign, verified=False, error=str(error))), file=stream)
+                raise
+            else:
+                pending.seek(0)
+                shutil.copyfileobj(pending, stream)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+
+
+def prepare_tree(root):
+    if root.parent != LAUNCHER_PARENT or not root.name.startswith("remotefiles-openssh."):
+        raise ValueError("Expected disposable launcher directory")
+    tree = root / "files/avalanche"
+    tree.mkdir()
+    (tree / "empty").mkdir()
+    fixtures.generate(tree / "browse", 100, "0", "wide")
+    return tree
+
+
 def run(args):
-    runner = runner_digest()
+    use_guest = getattr(args, "guest_image", None) is not None
+    runner = runner_digest(guest=use_guest)
     built = arms(args.arm, args.window)
     specs = list(args.case or [])
     for filename in args.case_file or []:
@@ -478,33 +576,58 @@ def run(args):
         raise ValueError("Window overrides require a supported scheduler")
     if args.window and any(c.mode == "walk" for c in cases) and any(":" in value for value in args.window):
         raise ValueError("Offline walks have fixed byte limits")
+    if use_guest:
+        for case in cases:
+            guest_upload(case)  # Validate the full menu before starting a guest.
     # Carry the outer process's receipt through the fixture launcher, which
     # re-enters this driver in a new interpreter before the first sample.
     receipts = {label: arm[1] for label, arm in built.items()}
     launch = hashlib.sha256(json.dumps([runner, receipts], sort_keys=True).encode()).hexdigest()
-    if not args.inside:
+    if not use_guest and not args.inside:
         env = dict(os.environ, REMOTEFILES_TEST_PORT=str(args.port), REMOTEFILES_TEST_JUMP_PORT=str(args.port + 1),
                    REMOTEFILES_AVALANCHE_INPUTS=launch)
         command = [str(ROOT / "scripts/test-openssh.sh"), sys.executable, "-B", str(Path(__file__).resolve()),
                    *sys.argv[1:], "--inside"]
         subprocess.run(command, check=True, env=env)
         return
-    if os.environ.get("REMOTEFILES_AVALANCHE_INPUTS", launch) != launch:
-        raise ValueError("Benchmark inputs changed across the fixture launcher")
-    root = Path(os.environ["REMOTEFILES_SFTP_FIXTURE"])
-    if root.parent != Path("/private/tmp") or not root.name.startswith("remotefiles-openssh."):
-        raise ValueError("Expected disposable launcher directory")
-    tree = root / "files/avalanche"
-    tree.mkdir()
-    (tree / "empty").mkdir()
-    fixtures.generate(tree / "browse", 100, "0", "wide")
+    if not use_guest:
+        if os.environ.get("REMOTEFILES_AVALANCHE_INPUTS", launch) != launch:
+            raise ValueError("Benchmark inputs changed across the fixture launcher")
+        root = Path(os.environ["REMOTEFILES_SFTP_FIXTURE"])
+        tree = prepare_tree(root)
     environment = dict(machine=output("sysctl", "-n", "machdep.cpu.brand_string"), os=platform.mac_ver()[0],
-                       sshd=output("/usr/sbin/sshd", "-V"), xcode=output("xcodebuild", "-version"))
+                       xcode=output("xcodebuild", "-version"))
     link = dict(mbit=args.mbit, jitterMS=args.jitter_ms, seed=args.seed, stallMS=args.stall_ms,
                 stallEveryBytes=args.stall_every_bytes, browse=args.browse, idleBrowser=args.idle_browser,
                 counters=not args.no_counters)
+    server = contextlib.nullcontext()
+    if use_guest:
+        # Use the exact helpers covered by checked_launch. The local OpenSSH
+        # route needs neither QEMU nor the guest's Python dependencies.
+        import qemu_sftp_fixture as guest
+        if guest.SCRIPTS != ROOT / "scripts":
+            raise ValueError("Use the guest helpers from the benchmark checkout")
+        lockfile = ROOT / "Package.resolved"
+        raw = lockfile.read_bytes()
+        pins = hashlib.sha256(raw).hexdigest()
+        if any(info.get("pinsSHA256") != pins for _, info, _, _ in built.values()):
+            raise ValueError("Guest arms must use the same project Package.resolved")
+        packages = sorted(json.loads(raw)["pins"], key=lambda pin: pin["identity"])
+        canonical = json.dumps(packages, sort_keys=True, separators=(",", ":")).encode()
+        server = guest.guest(args.guest_image)
+        environment.update(guestImageSHA256=guest.IMAGE_SHA256, packagesSHA256=hashlib.sha256(canonical).hexdigest(),
+                           qemu=output("qemu-system-aarch64", "--version").splitlines()[0])
+        link.update(transport="qemuGuestTCP", lossPercent=args.loss_percent, relayRTTMS=0,
+                    guestInodeEvidence=False, guestFileCache="uncontrolled",
+                    packetScope="wholeClientProcess", streamScope="readyToSettled")
+    else:
+        environment["sshd"] = output("/usr/sbin/sshd", "-V")
     campaign = str(uuid.uuid4())
-    with args.output.open("a", encoding="utf-8") as stream:
+    with campaign_output(args.output, campaign, use_guest) as stream, server as vm:
+        if use_guest:
+            root = vm.root
+            tree = prepare_tree(root)
+
         def emit(record):
             stream.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
             stream.flush()
@@ -521,6 +644,9 @@ def run(args):
             fixtures.generate(source, case.count, case.size, case.shape)
             expected = fixtures.manifest(source)
             fixtures.verify_plan(expected, case.count, case.size, case.shape)
+            if vm is not None:
+                vm.stage(expected, fixtures.manifest(tree / "browse"), upload_only=guest_upload(case))
+                environment["sshd"] = vm.server_version
             digest = hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
             for iteration in range(args.runs):
                 for position, (label, arm) in enumerate(order(built, iteration), 1):
@@ -529,14 +655,19 @@ def run(args):
                                   started=datetime.datetime.now(datetime.timezone.utc).isoformat(), load=os.getloadavg(),
                                   manifestSHA256=digest)
                     try:
-                        with checked_launch(arm, runner):
-                            record.update(sample(args, root, case, arm, expected))
+                        with checked_launch(arm, runner, guest=use_guest):
+                            record.update(sample(args, root, case, arm, expected, vm))
+                        if vm is not None:
+                            # A small sample can get zero drops even with a positive
+                            # target. Keep it, but never pool it with observed loss.
+                            record["link"] = dict(link, lossObserved=record["guestPackets"]["observedLossPercent"] > 0)
                     except Exception as error:
                         emit(dict(record, verified=False, error=str(error)))
                         raise
                     emit(record)
+                    state = "verified" if vm is None else "manifests verified, pending guest shutdown"
                     print(f"{spec} {label} #{iteration+1}: {record['times']['wallMS']:.1f} ms, "
-                          f"{record['filesPerSecond']:.1f} files/s, verified", flush=True)
+                          f"{record['filesPerSecond']:.1f} files/s, {state}", flush=True)
             shutil.rmtree(source)
 
 
@@ -556,7 +687,11 @@ def main():
     command.add_argument("--case-file", action="append", type=Path)
     command.add_argument("--window", action="append", metavar="WIDTH[:BYTES]")
     command.add_argument("--output", required=True, type=Path)
-    command.add_argument("--port", type=int, default=36512)
+    command.add_argument("--port", type=int, default=36512, help="first port of the local sshd launcher's port pair")
+    command.add_argument("--guest-image", type=Path, help="use the pinned disposable QEMU SFTP guest for download "
+                         "and upload only (see Tests/LinuxSearchAcceptance/QEMU_PACKET_LOSS.md)")
+    command.add_argument("--loss-percent", type=float, help="seeded frame loss on the guest TCP leg, default 0 "
+                         "with --guest-image. The case RTT applies on that leg only")
     command.add_argument("--runs", type=int, default=3)
     command.add_argument("--timeout", type=int, default=900, help="seconds per sample")
     command.add_argument("--mbit", type=float, default=0)
@@ -583,7 +718,13 @@ def main():
         parser.error("Expected nonnegative finite rates and a complete stall configuration")
     elif args.runs < 1 or args.timeout <= 0 or not 1024 <= args.port < 65535:
         parser.error("Use positive runs and timeout, and two unprivileged ports")
+    elif args.loss_percent is not None and (args.guest_image is None or not 0 <= args.loss_percent <= 100):
+        parser.error("--loss-percent requires --guest-image and a percentage between 0 and 100")
+    elif args.guest_image is not None and (args.inside or args.jitter_ms or args.stall_ms):
+        parser.error("Use the guest without the local launcher, stream jitter or modelled stalls")
     else:
+        if args.guest_image is not None and args.loss_percent is None:
+            args.loss_percent = 0.0
         run(args)
 
 

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, nullcontext, redirect_stdout
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -141,7 +142,7 @@ class LocalSFTP:
 
     async def lstat(self, path):
         info = self.path(path).lstat()
-        return SimpleNamespace(permissions=info.st_mode, size=info.st_size)
+        return SimpleNamespace(permissions=info.st_mode, size=info.st_size, nlink=info.st_nlink)
 
     async def scandir(self, path):
         for item in self.path(path).iterdir():
@@ -208,6 +209,54 @@ class GuestCaseTests(unittest.TestCase):
             (self.remote / "source/sub/東京 notes").write_bytes(b"z" * 72000)
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             self.vm.verify(self.expected, writes=False)
+
+    def test_known_hardlink_alias_fails_even_with_the_right_names_and_hashes(self):
+        with self.measure():
+            self.vm.transfer(lambda sftp: fixture.put_tree(sftp, self.vm.tree / "source",
+                                                           self.vm.tree / "output", self.expected))
+            output = self.remote / "output/.hidden"
+            output.unlink()
+            os.link(self.remote / "source/.hidden", output)
+        with self.assertRaisesRegex(ValueError, "Hard-linked"):
+            self.vm.verify(self.expected, writes=True)
+
+    def test_v3_without_link_counts_still_rechecks_same_size_files_after_every_sample(self):
+        original = self.server.lstat
+
+        async def v3(path):
+            attrs = await original(path)
+            attrs.nlink = None
+            return attrs
+
+        self.server.lstat = v3
+        with self.measure():
+            pass
+        self.vm.verify(self.expected, writes=False)
+        with self.measure():
+            (self.remote / "source/sub/東京 notes").write_bytes(b"x" * 72000)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.vm.verify(self.expected, writes=False)
+
+    def test_upload_stages_no_payload_and_requires_a_fresh_independent_readback(self):
+        self.vm.stage(self.expected, {}, upload_only=True)
+        self.assertEqual(list((self.remote / "source").iterdir()), [])
+        with self.measure():
+            self.vm.transfer(lambda sftp: fixture.put_tree(sftp, self.vm.tree / "source",
+                                                           self.vm.tree / "output", self.expected))
+        self.vm.verify(self.expected, writes=True)
+        with self.measure():
+            self.assertEqual(list((self.remote / "output").iterdir()), [])
+        with self.assertRaisesRegex(ValueError, "requires remote output"):
+            self.vm.verify(self.expected, writes=False)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            self.vm.verify(self.expected, writes=True)
+
+    def test_upload_reference_cannot_be_changed_by_mutating_the_callers_manifest(self):
+        self.vm.stage(self.expected, {}, upload_only=True)
+        with self.measure():
+            self.expected.clear()
+        with self.assertRaisesRegex(ValueError, "manifest changed"):
+            self.vm.verify(self.expected, writes=True)
 
     def test_missing_empty_directory_and_unexpected_output_fail(self):
         with self.measure():

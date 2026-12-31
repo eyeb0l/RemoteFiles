@@ -186,7 +186,7 @@ def valid_name(name):
 
 
 async def check_tree(sftp, root, expected):
-    """Independently enumerate and hash the complete remote tree, including empty and hidden entries."""
+    """Read the whole quiescent tree afresh. SFTP v3 provides no portable inode or link count."""
     if not stat.S_ISDIR((await sftp.lstat(root)).permissions):
         raise ValueError("Unexpected remote root type")
     pending = [""]
@@ -204,12 +204,17 @@ async def check_tree(sftp, root, expected):
                 raise ValueError("Duplicate or unexpected remote entry")
             seen.add(relative)
             value = expected[relative]
-            attrs = entry.attrs
+            # Fetch current, non-following attributes independently of the listing.
+            attrs = await sftp.lstat(root / relative)
             if value is None and stat.S_ISDIR(attrs.permissions):
                 pending.append(relative)
                 continue
             if value is None or not stat.S_ISREG(attrs.permissions) or attrs.size != value[0]:
                 raise ValueError("Remote type or size mismatch")
+            # Some file-backed doubles and newer protocol versions expose nlink.
+            # Missing link counts cannot establish independent remote copies.
+            if getattr(attrs, "nlink", None) not in (None, 1):
+                raise ValueError("Hard-linked remote fixture file")
             digest = hashlib.sha256()
             size = 0
             async with sftp.open(root / relative, "rb") as handle:
@@ -259,6 +264,8 @@ class Fixture:
                                 REMOTEFILES_SFTP_PORT=str(port))
         self.server_version = None
         self.staged = None
+        self.expected = None
+        self.upload_only = False
         self.state = "new"
 
     def transfer(self, operation):
@@ -275,11 +282,13 @@ class Fixture:
 
         return asyncio.run(asyncio.wait_for(run(), timeout=600))
 
-    def stage(self, expected, browse):
+    def stage(self, expected, browse, *, upload_only=False):
         if self.state not in ("new", "staged"):
             raise RuntimeError("Unverified previous sample")
         self.state = "staging"
-        source = {**subtree("source", expected), **subtree("browse", browse), "empty": None}
+        # Uploads originate on the Mac. Never preload their payload under the
+        # same remote path, where a link to it could masquerade as a copy.
+        source = {**subtree("source", {} if upload_only else expected), **subtree("browse", browse), "empty": None}
 
         async def upload(sftp):
             if self.staged is not None:
@@ -290,6 +299,9 @@ class Fixture:
 
         self.transfer(upload)
         self.staged = source
+        # Snapshot the reference, never the results of a previous verification.
+        self.expected = dict(expected)
+        self.upload_only = upload_only
         self.state = "staged"
 
     @contextmanager
@@ -315,10 +327,11 @@ class Fixture:
     def verify(self, expected, *, writes):
         if self.state != "verify":
             raise RuntimeError("No pending sample")
-        staged_source = {k: v for k, v in self.staged.items() if k == "source" or k.startswith("source/")}
-        if subtree("source", expected) != staged_source:
+        if self.expected != expected:
             raise ValueError("Source manifest changed between staging and verification")
-        complete = {**self.staged, **subtree("output", expected if writes else {})}
+        if self.upload_only and not writes:
+            raise ValueError("An upload-only fixture requires remote output")
+        complete = {**self.staged, **subtree("output", self.expected if writes else {})}
 
         async def verify_and_retire(sftp):
             await check_tree(sftp, self.tree, complete)

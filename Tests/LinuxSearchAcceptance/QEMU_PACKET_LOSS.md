@@ -14,7 +14,7 @@ Set `IMAGE` to the absolute path to the verified regular file. From the reposito
 
 ```sh
 python3 -B scripts/qemu_sftp_fixture.py prepare --image "$IMAGE"
-(cd scripts && python3 -B -m unittest test_qemu_packet_loss test_qemu_sftp_fixture)
+(cd scripts && python3 -B -m unittest test_qemu_packet_loss test_qemu_sftp_fixture test_avalanche_fixtures test_benchmark_avalanche test_benchmark_avalanche_guest)
 ```
 
 Preparation builds a NoCloud ISO with fresh Ed25519 keys, checks the client configuration and creates an overlay, then removes the temporary workspace. Unit tests use synthetic Ethernet frames over private Unix sockets and file-backed SFTP doubles. Neither proves that a guest boots or retransmits.
@@ -31,33 +31,31 @@ This boots one new guest with an eight-minute smoke timeout plus cleanup. QEMU's
 
 The smoke stages an empty directory, a hidden empty file and a 1 MiB synthetic Unicode-named file. It reads and writes them under a 0% control and then 1% seeded loss, both at 40 ms added RTT. Each arm gets a fresh output directory. The verifier reads the complete guest tree back, checking exact names, directory presence, file types, sizes and SHA-256. Success requires a repeated data range after a drop in the impaired arm, both manifests and clean fixture shutdown. Discard incomplete runs and report failures. The context manager stops the guest before the filter and removes the disposable files on exit.
 
-## Using the benchmark harness
+## Using the schema 3 benchmark harness
 
-The `guest(image)` context replaces the local sshd launcher. In the benchmark process, use `vm.root` as the fixture directory and supply `vm.environment` to the relay and XCTest launcher. It contains `REMOTEFILES_SFTP_FIXTURE`, `REMOTEFILES_SFTP_USER` and `REMOTEFILES_SFTP_PORT`. Both the local and jailed `files/avalanche` paths use the same absolute spelling. Swift can continue to load `plain` and `host.pub` from the fixture root. The client process receives the relay's listening port, and the relay targets `vm.port`.
+Without `--guest-image`, the [Release driver](../../docs/AVALANCHE.md) uses the local OpenSSH launcher. For the optional guest, point `BASE` and `CANDIDATE` at frozen schema 3 arm directories built with the checkout's `Package.resolved`. Set `IMAGE` as above, `PERCENT` to 0 for a control or 1 for a separate impaired campaign, and `OUTPUT` to a fresh JSONL path for each invocation.
 
-Use this sequence inside the context with the benchmark's existing helpers.
-
-```python
-# Generate vm.tree/{source,browse,empty} locally once per case.
-expected = fixtures.manifest(vm.tree / "source")
-vm.stage(expected, fixtures.manifest(vm.tree / "browse"))
-
-# Per sample, create the usual local client, request and output directories.
-with vm.measure(rtt_ms=case.rtt, loss_percent=percent, seed=args.seed) as packets:
-    with relay(args, vm.root, dataclasses.replace(case, rtt=0)) as (port, snapshot):
-        network = run_test(bundle, port, snapshot, args.timeout)
-writes = case.mode in {"upload", "copy", "cross", "pipeput"}
-vm.verify(expected, writes=writes)
-if not writes:
-    fixtures.verify(expected, actual_manifest(case, vm.tree / "source", work, vm.tree / "output"))
+```sh
+python3 -B scripts/benchmark_avalanche.py run \
+  --guest-image "$IMAGE" --loss-percent "$PERCENT" --seed 19 \
+  --arm "baseline=$BASE" --arm "candidate=$CANDIDATE" --runs 2 \
+  --case download:100:8192:wide:40:cold --case upload:100:8192:wide:40:cold \
+  --output "$OUTPUT"
+python3 -B scripts/benchmark_avalanche.py summary "$OUTPUT"
 ```
 
-Keep relay jitter and modelled stalls off for the packet-loss comparison. Use the same bandwidth setting across arms. Check the local source again after the case. For uploads and remote copies the guest output is authoritative. For downloads, including `pipeget`, also check the local destination. Stage and verify outside transfer timing with the packet profile disabled. Retired guest directories remain on the disposable overlay until shutdown, so use a fresh guest for a new campaign before filling it. Record the guest image digest and `vm.server_version` after staging alongside the host, binary, driver, seed and arm order.
+Omitting `--loss-percent` with a guest selects 0%. Compare against this guest control at the same RTT, seed and optional shared stream cap (`--mbit`). Stream jitter and modelled stalls are rejected on this route. The case RTT is applied once on the virtual guest leg, with zero extra delay in the byte-counting relay. XCTest connects only to the relay. The fixture uses the same absolute source and output names on the Mac and in its separate SFTP jail.
+
+Only `download` and `upload` are accepted for guest measurements. Local copies retain the normal inode and transport checks. SFTP v3 has no portable inode or link count, so matching remote hashes cannot establish that a server-side copy is independent. The verifier rejects known hard links when a link count is available. It never treats an unknown count as inode evidence.
+
+The driver validates the local reference against the workload plan. It stages downloads once per case and keeps upload inputs on the Mac. Each arm gets a new guest output directory. After the frame filter drains and returns to zero impairment, a separate SFTP session enumerates the complete active tree and reads every file afresh. Download verification also checks the actual saved queue contents. Upload verification requires the expected guest output and an empty local output directory. Every sample rechecks the original local source. Guest readback is outside `wallMS`, included in `verifyMS` and reported separately as `guestVerifyMS`. Staging and verification can warm filesystem caches. Cold and warm refer to client connections only.
+
+The launcher checks the driver, helpers, arm receipt, executable and pins around each sample. Success rows are held until the guest and frame filter exit cleanly. Discard failed or interrupted runs. Retired trees and outputs remain on the disposable 8 GiB overlay until shutdown, so use small campaigns and allow time for serial readback. Each invocation boots its own guest.
 
 ## Interpreting observations
 
-- The relay counts encrypted stream bytes after forwarding, excluding headers and retries. A READY-to-exit delta is a narrower interval than the frame profile, which wraps the whole client process, including connection setup, warmup and drain.
+- The relay's `network` counters cover encrypted stream bytes from READY to SETTLED, excluding TCP headers and retransmissions. With `--no-counters` the deferred CLOSE drain is unproven and stream accounting is marked incomplete. The raw `guestPackets` profile covers the whole client process, including setup, warm-up and teardown. Verification traffic is outside both intervals.
 - QEMU terminates the host TCP connection. Frame loss occurs only between QEMU's user network backend and the guest. This measures one virtualised TCP path. A stream-level stall is a separate modelled impairment.
 - Each direction gets a separate seeded draw sequence over matching unfragmented IPv4/TCP frames, including ACKs and retries. The seed reproduces draw positions given the same traffic order. Packetisation, timing and connection order can still vary. Half the requested RTT is added in each direction. The filter leaves unrelated traffic untouched.
-- Read `to_guest` and `from_guest` after leaving `measure`. `matched_bytes` counts Ethernet bytes supplied by QEMU before dropping frames. Compute observed loss from `dropped_frames / matched_frames`. Require traffic both ways, zero queued frames and actual drops to claim an impaired sample. Report zero-drop arms as such. Avoid silently retrying or selecting favourable samples.
+- Inspect `guestPackets.to_guest` and `guestPackets.from_guest` in the raw JSONL. `matched_bytes` counts Ethernet bytes supplied by QEMU before dropping frames. `guestPackets.observedLossPercent` uses total drops divided by total matched frames across both directions. `link.lossPercent` records the target. The summary groups zero-drop samples separately via `link.lossObserved`. Require traffic both ways, zero queued frames and actual drops to claim an impaired sample. Avoid silently retrying or selecting favourable samples.
 - `dropped_data_frames` excludes pure ACKs. `repeated_data_ranges` counts subsequent forwarded frames with the same addresses, ports, TCP sequence and non-empty payload length as a dropped segment. At most 4,096 unresolved ranges are tracked per direction. Resegmentation can hide repetitions. No packet contents are logged. Confirm recovery using both the observed repeats and independent file verification.
