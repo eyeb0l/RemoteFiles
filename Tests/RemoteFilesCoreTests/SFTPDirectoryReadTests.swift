@@ -528,6 +528,41 @@ final class SFTPDirectoryReadTests: XCTestCase {
         }
     }
 
+    func testSavedCleanupAcceptsOnlyStableHandleAndNameEvidenceAcrossTheRead() async throws {
+        let directory = try temporaryFolder(), file = directory.appendingPathComponent("source")
+        let modified = Date(timeIntervalSince1970: 1_790_000_000)
+        try Data("test".utf8).write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+        let lease = try XCTUnwrap(StagedUploadLease(file: file, in: directory))
+        let check = SavedUploadCheck(source: .local(lease), version: .init(size: 4, modifiedAt: modified), confirmed: 1)
+        let profile = ConnectionProfile(name: "Cleanup", host: "localhost", username: "test", identityID: UUID())
+        let path = "/fake/" + UploadRequest.partialName(for: UUID())
+        for change in CleanupChange.allCases {
+            let server = try await FakeSFTPServer.start(FakeDirectory(entries: [], cleanupChange: change))
+            addTeardownBlock { try? await server.stop() }
+            let client = try await server.connect()
+            addTeardownBlock { try? await client.close() }
+            let sftp = try await client.openSFTP(logger: FakeSFTPServer.quietLogger)
+            let initial = try await sftp.sendLinkAttributes(at: path).get()
+            do {
+                try await SFTPRemoteFileService.removeVerifiedPartial(initial, path: path, directory: "/fake", profile: profile,
+                                                                      check: check, reader: nil, sftp: sftp)
+                XCTAssertEqual(change, .atimeOnly)
+            } catch let failure as RemoteUploadError {
+                XCTAssertNotEqual(change, .atimeOnly)
+                XCTAssertEqual(failure, change == .groupAtClose ? .sourceChanged : .refused)
+            }
+            let events = server.recorder.requests
+            XCTAssertEqual(events.filter { $0 == "remove" }.count, change == .atimeOnly ? 1 : 0, "\(change)")
+            if change == .missingOwner || change == .groupAtOpen {
+                XCTAssertFalse(events.contains("read"))
+            } else {
+                XCTAssertTrue(events.contains("read"))
+                XCTAssertEqual(events.filter { $0 == "lstat" }.count, change == .groupAtClose ? 1 : 2)
+            }
+        }
+    }
+
     func testOpenFileAttributesUseHandleBasedFstat() async throws {
         let server = try await FakeSFTPServer.start(FakeDirectory(entries: [], fileSize: 42))
         addTeardownBlock { try? await server.stop() }
@@ -992,6 +1027,10 @@ private struct LinkUpload: Sendable {
     }
 }
 
+private enum CleanupChange: CaseIterable, Sendable {
+    case atimeOnly, missingOwner, groupAtOpen, groupAtClose, ownerAtFinalLookup, lostOwner, modeAtFinalLookup
+}
+
 private struct FakeDirectory: Sendable {
     var entries: [String]
     var batch = 100
@@ -1011,6 +1050,7 @@ private struct FakeDirectory: Sendable {
     var linesBeforeVersion = ""
     var closeStatus: UInt32 = 0
     var invalidInitialPacketLength: UInt32?
+    var cleanupChange: CleanupChange?
     var fileSize: UInt64 = 0
     var redirects: [String: String] = [:]
     var modes: [String: UInt32] = [:]
@@ -1184,6 +1224,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
     private let recorder: FakeRecorder
     private var buffer = ByteBuffer()
     private var cursor = 0
+    private var cleanupRead = false
     private var exhausted = false
     private var closed = false
     private var readdirCount = 0
@@ -1218,6 +1259,9 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
 
     private func handle(_ packet: inout ByteBuffer, context: ChannelHandlerContext) {
         guard let type: UInt8 = packet.readInteger() else { return }
+        if let change = directory.cleanupChange, type != 1 {
+            return cleanup(change, type: type, packet: &packet, context: context)
+        }
         if type == 1 { // INIT -> VERSION 3
             if let length = directory.invalidInitialPacketLength {
                 return sendRawLength(length, context: context)
@@ -1360,6 +1404,45 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                     } else { buffer.writeInteger(UInt32(0)) }
                 }
             }
+        }
+    }
+
+    /// The first READ substitutes the directory entry. The open handle still
+    /// reports the original bytes, size and mtime, even for a new owner.
+    private func cleanup(_ change: CleanupChange, type: UInt8, packet: inout ByteBuffer, context: ChannelHandlerContext) {
+        guard let id: UInt32 = packet.readInteger() else { return }
+        switch type {
+        case 16: // REALPATH
+            guard let length: UInt32 = packet.readInteger(), let name = packet.readString(length: Int(length)) else { return }
+            send(context) {
+                $0.writeInteger(UInt8(104)); $0.writeInteger(id); $0.writeInteger(UInt32(1))
+                $0.writeFakeString(name); $0.writeFakeString(name); $0.writeInteger(UInt32(0))
+            }
+        case 3: // OPEN
+            send(context) { $0.writeInteger(UInt8(102)); $0.writeInteger(id); $0.writeFakeString("file") }
+        case 7, 8: // LSTAT and FSTAT
+            recorder.record(type == 7 ? "lstat" : "fstat")
+            let finalLookup = type == 7 && cleanupRead
+            let hasOwner = change != .missingOwner && !(finalLookup && change == .lostOwner)
+            let replaced = finalLookup && change == .ownerAtFinalLookup
+            let changedGroup = type == 8 && (change == .groupAtOpen || (cleanupRead && change == .groupAtClose))
+            let mode: UInt32 = finalLookup && change == .modeAtFinalLookup ? 0o100644 : 0o100600
+            let access: UInt32 = cleanupRead ? 1_790_000_001 : 1_790_000_000
+            send(context) {
+                $0.writeInteger(UInt8(105)); $0.writeInteger(id)
+                $0.writeInteger(UInt32(hasOwner ? 15 : 13)); $0.writeInteger(UInt64(4))
+                if hasOwner { $0.writeInteger(UInt32(replaced ? 502 : 501)); $0.writeInteger(UInt32(changedGroup ? 21 : 20)) }
+                $0.writeInteger(mode); $0.writeInteger(access); $0.writeInteger(UInt32(1_790_000_000))
+            }
+        case 5: // READ
+            cleanupRead = true
+            recorder.record("read")
+            send(context) { $0.writeInteger(UInt8(103)); $0.writeInteger(id); $0.writeFakeString("test") }
+        case 4: status(id, code: 0, context: context) // CLOSE
+        case 13: // REMOVE
+            recorder.record("remove")
+            status(id, code: 0, context: context)
+        default: status(id, code: 8, context: context)
         }
     }
 

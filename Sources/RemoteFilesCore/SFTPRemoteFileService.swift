@@ -2824,22 +2824,33 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             guard !current.isLink else { throw RemoteUploadError.refused }
             guard let partial = current.file else { return }
             if case .verify(let check) = action {
-                try await Self.verifySavedPartial(partial, path: path, directory: requested, profile: profile,
-                                                  check: check, reader: reader, sftp: sftp)
+                return try await Self.removeVerifiedPartial(partial, path: path, directory: requested, profile: profile,
+                                                            check: check, reader: reader, sftp: sftp)
             }
             try Task.checkCancellation()
             try await Self.removeIgnoringMissing(path, sftp: sftp)
         }
     }
 
+    /// Reads can advance atime. All other supplied evidence, including ownership,
+    /// permissions and extension attributes, must agree across names and handles.
+    private nonisolated static func sameUploadEntry(_ first: SFTPFileAttributes, _ next: SFTPFileAttributes) -> Bool {
+        guard first.accessModificationTime?.modificationTime == next.accessModificationTime?.modificationTime else { return false }
+        var lhs = first, rhs = next
+        lhs.accessModificationTime = nil
+        rhs.accessModificationTime = nil
+        return lhs == rhs
+    }
+
     /// A saved version and progress only identify a candidate. Compare every
     /// byte, then recheck the folder and the non-followed name just before REMOVE.
     /// SFTP v3 has no conditional unlink to exclude a subsequent substitution.
-    private nonisolated static func verifySavedPartial(_ partial: SFTPFileAttributes, path: String, directory: String,
-                                                       profile: ConnectionProfile, check: SavedUploadCheck,
-                                                       reader: SFTPRemoteFileService?, sftp: SFTPClient) async throws {
+    nonisolated static func removeVerifiedPartial(_ partial: SFTPFileAttributes, path: String, directory: String,
+                                                  profile: ConnectionProfile, check: SavedUploadCheck,
+                                                  reader: SFTPRemoteFileService?, sftp: SFTPClient) async throws {
         guard let length = partial.size, length >= check.confirmed, length <= check.version.size,
-              length <= SavedUploadCheck.limit, partial.accessModificationTime != nil else { throw RemoteUploadError.refused }
+              length <= SavedUploadCheck.limit, partial.accessModificationTime != nil, partial.uidgid != nil,
+              entry(name: "", path: path, attributes: partial).kind == .file else { throw RemoteUploadError.refused }
         let count = Int(length), version = transferVersion(partial)
         let bytes: Data
         switch check.source {
@@ -2854,13 +2865,14 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 bytes = try await reader.checkedPrefix(profile: source, path: original, root: root, count: count, version: check.version)
             }
         }
-        _ = try await checkedPrefix(path, root: directory, count: count, version: version, matching: bytes, sftp: sftp)
+        _ = try await checkedPrefix(path, root: directory, count: count, version: version, matching: bytes, expected: partial, sftp: sftp)
         let resolved = sftp.sendRealPath(atPath: directory)
         let lookup = sftp.sendLinkAttributes(at: path)
         guard try await resolved.get().utf8.elementsEqual(directory.utf8) else { throw RemoteUploadError.destinationMoved }
         let current = try await lookup.get()
-        guard entry(name: "", path: path, attributes: current).kind == .file,
-              current.size == length, transferVersion(current) == version else { throw RemoteUploadError.refused }
+        guard sameUploadEntry(partial, current) else { throw RemoteUploadError.refused }
+        try Task.checkCancellation()
+        try await removeIgnoringMissing(path, sftp: sftp)
     }
 
     private func checkSavedRoute(_ profile: ConnectionProfile) async throws {
@@ -2883,11 +2895,12 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     /// At most one saved prefix is retained. Compare the other in bounded READs
     /// on the same foreground deadline, without ever opening a writer.
     private nonisolated static func checkedPrefix(_ path: String, root: String, count: Int, version: TransferSourceVersion,
-                                                  matching: Data? = nil, sftp: SFTPClient) async throws -> Data {
+                                                  matching: Data? = nil, expected: SFTPFileAttributes? = nil, sftp: SFTPClient) async throws -> Data {
         try Task.checkCancellation()
         let (file, attributes) = try await openCanonicalFile(path, root: root, sftp: sftp)
         do {
             guard transferVersion(attributes) == version else { throw RemoteUploadError.sourceChanged }
+            if let expected, !sameUploadEntry(expected, attributes) { throw RemoteUploadError.refused }
             var data = Data(), offset = 0
             // A server returning a byte at a time must not turn cleanup into
             // millions of requests. Short replies are fine within this budget.
@@ -2908,7 +2921,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
             let after = file.sendReadAttributes()
             try await file.close()
             let final = try await after.get()
-            guard final.size == version.size, transferVersion(final) == version else { throw RemoteUploadError.sourceChanged }
+            guard sameUploadEntry(attributes, final) else { throw RemoteUploadError.sourceChanged }
             return data
         } catch {
             try? await file.close()
