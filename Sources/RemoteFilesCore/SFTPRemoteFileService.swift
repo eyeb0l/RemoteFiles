@@ -48,6 +48,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     var connectionWaiterCount: Int { pending?.waiterCount ?? 0 }
     func channelOpenWaiterCount(in batch: SnapshotTransferBatch) -> Int { batch.pendingOpen?.waiters.count ?? 0 }
     var foregroundLoanWaiterCount: Int { active?.foregroundLoan?.waiters.count ?? 0 }
+    var activeTransferChannelCount: Int { active?.transferChannels.count ?? 0 }
 
     /// Shortens transfer timings so tests need not wait the production intervals.
     func setTransferTimings(idle: Duration, closeGrace: Duration) {
@@ -1548,6 +1549,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 // Keep the original drain deadline even if the actor is busy.
                 // Only the actor may decide this is the last user of a live slot.
                 let deadline = ContinuousClock.now + grace
+                // A copy can still be draining its other connection. Once this
+                // channel closes, no request on it can need a socket close.
+                control.closeFuture?.whenComplete { _ in drained.set() }
                 Task { await self.stopBatchUser(sharer, batch: batch, id: openingID, session: session, drained: drained, by: deadline) }
                 return
             }

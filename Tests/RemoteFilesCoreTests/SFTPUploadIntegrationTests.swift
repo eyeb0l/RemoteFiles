@@ -1529,6 +1529,92 @@ extension SFTPUploadIntegrationTests {
         XCTAssertEqual(metrics.bytesSent, data.count, "No write is replayed")
     }
 
+    func testAStoppedReaderOutlivingItsWriterDoesNotCloseTheReplacementWriter() async throws {
+        let proxy = try await ReplyStallingProxy.start(target: OpenSSHFixture().port)
+        addTeardownBlock { await proxy.stop() }
+        let source = try await connected(name: "Slow source drain", port: proxy.port)
+        let target = try await connected(name: "Replacement writer")
+        let reader = source.service, writer = target.service
+        let grace = Duration.seconds(3)
+        await writer.setTransferTimings(idle: .seconds(30), closeGrace: grace)
+        await reader.setTransferTimings(idle: .seconds(30), closeGrace: .seconds(15))
+        // The EOF probe is a separate READ, sent only after consuming the payload.
+        await reader.setTransferWindow(floor: 1, limit: 1)
+        let reads = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+        let writes = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+        func input(_ name: String, bytes: Data) throws -> RemoteFileTransferSource {
+            let path = source.folder + "/" + name
+            try bytes.write(to: URL(fileURLWithPath: path))
+            var remote = RemoteFileTransferSource(service: reader, profile: source.profile, path: path, canonicalRoot: source.folder)
+            remote.batch = reads
+            return remote
+        }
+        let read = LockedCount(), send = LockedTestFlag(), described = LockedTestFlag(), admit = LockedTestFlag()
+        let first = HeldUploadRead(base: try input("first", bytes: Self.pattern(4_096)), arrived: read, release: send)
+        // The second file already has its description and needs no further source traffic.
+        let second = HeldCopyDescription(base: try input("second", bytes: Data()), described: described, release: admit)
+        let partial = UploadRequest.partialName(for: UUID())
+        let stoppedDone = LockedTestFlag(), started = LockedList<String>(), publish = ListingGate()
+        let stopped = Task {
+            defer { _ = stoppedDone.setOnce() }
+            return try await writer.uploadFile(profile: target.profile,
+                request: .init(directory: target.folder, name: "first", conflict: .fail, partialName: partial, limit: 4_096),
+                source: first, batch: writes, started: { _, _ in started.add("first") }, progress: { _ in })
+        }
+        let peer = Task {
+            try await writer.uploadFile(profile: target.profile,
+                request: .init(directory: target.folder, name: "second", conflict: .fail,
+                               partialName: UploadRequest.partialName(for: UUID()), limit: 4_096),
+                source: second, batch: writes, started: { _, _ in started.add("second"); await publish.wait() }, progress: { _ in })
+        }
+        do {
+            try await waitUntil { described.isSet && read.value == 1 }
+            proxy.stallReplies()
+            _ = send.setOnce()
+            try await proxy.waitForHeldReplies()
+            let probe = proxy.heldReplyBytes
+            stopped.cancel()
+            let expiry = ContinuousClock.now + grace
+            try await waitUntil("Only the source must still be closing", within: .seconds(2)) {
+                let remaining = await writer.activeTransferChannelCount
+                return remaining == 0 && proxy.heldReplyBytes > probe
+            }
+            _ = admit.setOnce()
+            try await waitUntil(within: .seconds(2)) { started.values == ["first", "second"] }
+            XCTAssertLessThan(ContinuousClock.now, expiry)
+            let replacement = await writer.metrics()
+            XCTAssertEqual(replacement.sftpChannels, 2)
+            XCTAssertEqual(replacement.connections, 1)
+            try await Task.sleep(until: expiry + .milliseconds(250), clock: .continuous)
+            XCTAssertFalse(stoppedDone.isSet, "The original copy must still be waiting on its source")
+            let stillOpen = await writer.activeTransferChannelCount
+            XCTAssertEqual(stillOpen, 1)
+            await publish.open()
+            let entry = try await peer.value
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), Data())
+            proxy.resumeReplies()
+            do { _ = try await stopped.value; XCTFail("The stopped copy completed") } catch is CancellationError {}
+        } catch {
+            proxy.resumeReplies()
+            _ = send.setOnce(); _ = admit.setOnce()
+            await publish.open()
+            stopped.cancel(); peer.cancel()
+            _ = await stopped.result; _ = await peer.result
+            await reader.endSnapshotBatch(reads)
+            await writer.endSnapshotBatch(writes)
+            throw error
+        }
+        await reader.endSnapshotBatch(reads)
+        await writer.endSnapshotBatch(writes)
+        let after = await writer.metrics()
+        XCTAssertEqual(after.connections, 1)
+        XCTAssertEqual(after.sftpChannels, 2)
+        XCTAssertEqual(started.values, ["first", "second"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.folder).sorted(), [partial, "second"].sorted())
+        try await writer.removePartialUpload(profile: target.profile, directory: target.folder, partialName: partial, restoring: nil)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.folder), ["second"])
+    }
+
     func testATricklingPeerCannotKeepASilentUploadAlive() async throws {
         let server = try await connected(name: "Independent transfer deadlines")
         let service = server.service, profile = server.profile, folder = server.folder
