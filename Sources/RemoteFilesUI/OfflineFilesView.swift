@@ -526,6 +526,7 @@ struct OfflineReaderView: View {
                         .accessibilityLabel("Offline copy, saved \(savedCopy.savedAt.formatted(date: .abbreviated, time: .shortened))")
                         .accessibilityIdentifier("offline-copy-date")
                 }
+                .fitsToolbarSlot()
             }
             if lease != nil || share != nil {
                 ToolbarItem(placement: .primaryAction) {
