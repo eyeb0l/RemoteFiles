@@ -1532,6 +1532,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         // Uploads and both legs of a copy share cancellation accounting, but never one
         // another's idle credit. One stalled file must time out even beside a busy one.
         let independent = batch.overlappingTransfers
+        let replies = independent ? TransferReplies(socket: session.control, grace: grace) : nil
         let sharer = sharing || independent ? UUID() : nil
         if independent { TransferChannelAdmission.observer?(batch) }
         let waiting = sharer.flatMap { pending?.join($0) }
@@ -1554,15 +1555,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
         let close: @Sendable () -> Void = {
             guard let sharer else { closeNow(); return }
-            if independent {
+            if let replies {
                 if waiting?.resolve(.failure(CancellationError())) == true { return }
-                // Keep the original drain deadline even if the actor is busy.
-                // Only the actor may decide this is the last user of a live slot.
-                let deadline = ContinuousClock.now + grace
-                // A copy can still be draining its other connection. Once this
-                // channel closes, no request on it can need a socket close.
-                control.closeFuture?.whenComplete { _ in drained.set() }
-                Task { await self.stopBatchUser(sharer, batch: batch, id: openingID, session: session, drained: drained, by: deadline) }
+                // Count only work on this file's own channel. The caller may
+                // still be waiting for another connection or a local callback.
+                replies.stop()
+                control.closeFuture?.whenComplete { [weak replies] _ in replies?.channelClosed() }
+                Task { await self.stopBatchUser(sharer, batch: batch, id: openingID, drained: drained) }
                 return
             }
             guard batch.stop(sharer) else { closeNow(); return }
@@ -1584,7 +1583,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 if let waiting { try await withCheckedThrowingContinuation { waiting.install($0) } }
                 let sftp = try await self.batchClient(opening, id: openingID, batch: batch)
                 try Task.checkCancellation()
-                return try await operation(sftp, sharing ? TransferActivity { batch.received($0) } : activity)
+                let client = replies.map { replies in
+                    sftp.observingRequests { replies.request(started: $0) }
+                } ?? sftp
+                return try await operation(client, sharing ? TransferActivity { batch.received($0) } : activity)
             }
         } catch {
             retireBrokenSocket(error, session: session)
@@ -1592,17 +1594,11 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
-    private func stopBatchUser(_ user: UUID, batch: SnapshotTransferBatch, id: UUID, session: LiveSession,
-                               drained: LockedFlag, by deadline: ContinuousClock.Instant) async {
-        guard !drained.isSet else { return }
-        if batch.openingID == id {
-            // A deadline and cancellation can both call close on a pending open.
-            guard batch.pendingOpen == nil else { return }
-            if !batch.stop(user) { retireBatchChannel(batch) }
-        }
-        // A missing reply can't be abandoned on a live channel indefinitely.
-        try? await Task.sleep(until: deadline, clock: .continuous)
-        if !drained.isSet { session.control.close() }
+    private func stopBatchUser(_ user: UUID, batch: SnapshotTransferBatch, id: UUID, drained: LockedFlag) {
+        // Only the actor may decide this is the last user of the live slot.
+        // A deadline and cancellation can both call close on a pending open.
+        guard !drained.isSet, batch.openingID == id, batch.pendingOpen == nil else { return }
+        if !batch.stop(user) { retireBatchChannel(batch) }
     }
 
     /// Detach the generation immediately. A later admission or the final drain
@@ -3563,6 +3559,52 @@ private final class ConnectionAttempt: @unchecked Sendable {
             return true
         }
         if ends { connecting.cancel(); control.close() }
+    }
+}
+
+/// A stopped file may force its socket closed only while this connection
+/// continuously owes it replies. A late file CLOSE after the other leg drains
+/// starts a fresh wait. Once the channel closes, its generation is finished.
+private final class TransferReplies: @unchecked Sendable {
+    private let lock = NSLock()
+    private let socket: SocketControl
+    private let grace: Duration
+    private var pending = 0
+    private var stopped = false, closed = false
+    private var watchdog: Task<Void, Never>?
+
+    init(socket: SocketControl, grace: Duration) {
+        self.socket = socket
+        self.grace = grace
+    }
+
+    func request(started: Bool) {
+        lock.withLock {
+            pending += started ? 1 : -1
+            if stopped { updateWatchdog() }
+        }
+    }
+
+    func stop() {
+        lock.withLock { stopped = true; updateWatchdog() }
+    }
+
+    func channelClosed() {
+        lock.withLock { closed = true; updateWatchdog() }
+    }
+
+    private func updateWatchdog() {
+        guard !closed, pending > 0 else {
+            watchdog?.cancel()
+            watchdog = nil
+            return
+        }
+        guard watchdog == nil else { return }
+        let deadline = ContinuousClock.now + grace
+        watchdog = Task { [socket] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            if !Task.isCancelled { socket.close() }
+        }
     }
 }
 

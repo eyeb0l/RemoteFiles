@@ -11,20 +11,10 @@ public final class SFTPClient: Sendable {
     /// The SSH child channel created for this connection.
     fileprivate let channel: Channel
     
-    /// A monotonically increasing counter for gneerating request IDs.
-    private let _nextRequestId = NIOLockedValueBox<UInt32>(0)
-
-    private func incrementAndGetNextRequestId() -> UInt32 {
-        _nextRequestId.withLockedValue { value in
-            value &+= 1
-            return value
-        }
-    }
-    
-    fileprivate let extensions = NIOLockedValueBox<[(String, String)]>([])
+    private let requestActivity: (@Sendable (_ started: Bool) -> Void)?
 
     public func supportsExtension(_ name: String, version: String? = nil) -> Bool {
-        extensions.withLockedValue { pairs in
+        responses.extensions.withLockedValue { pairs in
             pairs.contains { $0.0 == name && (version == nil || $0.1 == version) }
         }
     }
@@ -35,10 +25,19 @@ public final class SFTPClient: Sendable {
     /// What it says on the tin.
     public let logger: Logger
     
-    fileprivate init(channel: Channel, responses: SFTPResponses, logger: Logger) {
+    fileprivate init(channel: Channel, responses: SFTPResponses, logger: Logger,
+                     requestActivity: (@Sendable (Bool) -> Void)? = nil) {
         self.channel = channel
         self.responses = responses
         self.logger = logger
+        self.requestActivity = requestActivity
+    }
+
+    /// A view of this same channel. Only requests issued through the view or its
+    /// file handles report a start and a matching completion (including errors).
+    /// The callback runs on the submitting task and the channel's event loop.
+    public func observingRequests(_ activity: @escaping @Sendable (_ started: Bool) -> Void) -> SFTPClient {
+        SFTPClient(channel: channel, responses: responses, logger: logger, requestActivity: activity)
     }
 
     public func close() async throws {
@@ -93,7 +92,10 @@ public final class SFTPClient: Sendable {
     /// Returns a unique request ID for use in an SFTP message. Does _not_ register the ID for
     /// a response; that is handled by `sendRequest(_:)`.
     internal func allocateRequestId() -> UInt32 {
-        return incrementAndGetNextRequestId()
+        responses.nextRequestId.withLockedValue { value in
+            value &+= 1
+            return value
+        }
     }
     
     /// Sends an SFTP request. The request's ID is used to track the response.
@@ -108,6 +110,14 @@ public final class SFTPClient: Sendable {
     /// RemoteFiles: queues the request without waiting for its response. Event-loop tasks run in
     /// submission order, so requests issued one after another reach the server in that order.
     internal func sendRequestFuture(_ request: SFTPRequest) -> EventLoopFuture<SFTPResponse> {
+        guard let requestActivity else { return submit(request) }
+        requestActivity(true)
+        let reply = submit(request)
+        reply.whenComplete { _ in requestActivity(false) }
+        return reply
+    }
+
+    private func submit(_ request: SFTPRequest) -> EventLoopFuture<SFTPResponse> {
         self.eventLoop.flatSubmit {
             let requestId = request.requestId
             let promise = self.channel.eventLoop.makePromise(of: SFTPResponse.self)
@@ -662,7 +672,7 @@ extension SSHClient {
                         throw SFTPError.unsupportedVersion(serverVersion.version)
                     }
                     
-                    client.extensions.withLockedValue { $0 = serverVersion.extensionData }
+                    client.responses.extensions.withLockedValue { $0 = serverVersion.extensionData }
                     logger.info("SFTP connection opened and ready")
                     return client
                 }
@@ -696,6 +706,9 @@ private extension SFTPPathComponent {
 
 /// A tracker for in-flight SFTP requests. Request IDs are allocated by `SFTPClient`.
 final class SFTPResponses: Sendable {
+    // All views of the channel share one request ID space and VERSION reply.
+    let nextRequestId = NIOLockedValueBox<UInt32>(0)
+    let extensions = NIOLockedValueBox<[(String, String)]>([])
     let _initialized: NIOLockedValueBox<Bool> = NIOLockedValueBox<Bool>(false)
     var isInitialized: Bool {
         get { _initialized.withLockedValue { $0 } }

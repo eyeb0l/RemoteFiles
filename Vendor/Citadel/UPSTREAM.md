@@ -131,6 +131,13 @@ session channels free a slot only once its channel has closed, and a close can b
 a one-channel server lent to a transfer, and before falling back after its Linux search helper ran out of
 channels. Nothing else about the channel or its pipeline is exposed.
 
+`SFTPClient.observingRequests` gives each overlapping transfer a view of the same client channel.
+The views share the channel's request ID counter, pending replies and negotiated extensions.
+Each view reports submission and completion of its own SFTP requests, including pipelined requests
+on its file handles. This lets a stopped copy bound unanswered requests on the right connection.
+Waiting for the source alone cannot close a healthy destination that another file still uses.
+The ordinary client has no observer. The change does not open a channel or alter wire messages.
+
 The vendored SFTP decoder rejects a zero-length frame and any frame larger than 1 MiB as soon as its
 four-byte length prefix arrives. The `ByteToMessageHandler` uses the matching
 1 MiB-plus-prefix cumulation cap. SFTP v3 has no negotiated maximum; RemoteFiles requests file data in
