@@ -455,8 +455,15 @@ public final class TransferManager {
     /// gone, so neither looking through the list nor joining a transfer suffices.
     private func interruptCleanup(where matching: (ManagedTransfer) -> Bool) -> Task<Void, Never>? {
         guard let current = activeCleanup, matching(current.item) else { return nil }
-        if let closing = current.closing { return closing }
         current.task.cancel()
+        return closeAfterCleanup(current)
+    }
+
+    /// A scoped reset can select a finished group while another host is
+    /// restoring a replacement through the same pool. Join that removal
+    /// before closing the pool, cancelling only a matching removal.
+    private func closeAfterCleanup(_ current: ActiveCleanup) -> Task<Void, Never> {
+        if let closing = current.closing { return closing }
         let closing = Task {
             await current.task.value
             await Self.close(current.service, lockingKeys: false)
@@ -622,7 +629,11 @@ public final class TransferManager {
             }
             // A predicate may select just one member. Do not close under a surviving peer.
             if activeIDs.isSubset(of: selected) {
-                closing = closeOnce(group, lockingKeys: false)
+                if let activeCleanup, (activeCleanup.service as AnyObject) === (group.service as AnyObject) {
+                    closing = closeAfterCleanup(activeCleanup)
+                } else {
+                    closing = closeOnce(group, lockingKeys: false)
+                }
                 stopping = group.attempts.values.compactMap(\.task)
             }
         }

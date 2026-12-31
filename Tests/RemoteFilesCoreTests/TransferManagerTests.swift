@@ -208,6 +208,53 @@ final class TransferManagerTests: XCTestCase {
         }
     }
 
+    func testEditingACompletedHostDoesNotCloseThePoolDuringAnotherHostsRestore() async throws {
+        for forgetRemovalHost in [false, true] {
+            var paused = row("replacing.bin", .paused, to: other, partial: true)
+            paused.conflict = .replace
+            let (manager, _) = try openQueue(of: [paused])
+            let service = UploadFixture(held: ["done.bin"])
+            await service.holdCleanups()
+            addTeardownBlock { await service.finishCleanups() }
+            let first = try await manager.enqueueUpload(consuming: file("done.bin"), named: "done.bin", to: profile,
+                                                        directory: "/srv", service: service)
+            try await waitUntil { await service.waiting == ["done.bin"] }
+            try await manager.enqueueUpload(consuming: file("pending.bin"), named: "pending.bin", to: profile,
+                                            directory: "/srv", service: service)
+            manager.remove(paused.id, service: service)
+            await service.release("done.bin")
+            try await waitUntil { await service.removedPartials.count == 1 }
+            XCTAssertEqual(manager.activeIDs, [first])
+            XCTAssertEqual(manager.items.map(\.state), [.completed, .queued])
+
+            let edit = Task {
+                await manager.interrupt(reason: "Edited the completed host") { $0.destination.id == self.profile.id }
+            }
+            // The queued row marks the point where the scoped stop has made
+            // its close decision. The other host is still mid-restoration.
+            try await waitUntil { manager.items.last?.state == .interrupted }
+            let during = await service.liveHosts, closes = await service.sessionCloses
+            XCTAssertEqual(during, [profile.id, other.id])
+            XCTAssertEqual(closes, 0)
+            if forgetRemovalHost {
+                await manager.interrupt(reason: "Forgot the other host") { $0.destination.id == self.other.id }
+            } else {
+                await service.finishCleanups()
+            }
+            await edit.value
+            XCTAssertNil(manager.activeID)
+            XCTAssertEqual(manager.items.map(\.state), [.completed, .interrupted])
+            let restored = await service.restored, cancelled = await service.cancelledCleanup
+            let removed = await service.removedPartials, finalCloses = await service.sessionCloses
+            let live = await service.liveHosts
+            XCTAssertEqual(removed, [UploadRequest.partialName(for: paused.id)])
+            XCTAssertEqual(restored, forgetRemovalHost ? [] : [paused.filename])
+            XCTAssertEqual(cancelled, forgetRemovalHost)
+            XCTAssertEqual(finalCloses, 1)
+            XCTAssertTrue(live.isEmpty)
+        }
+    }
+
     func testForgettingARemovedRowsHostWaitsForItsCleanupSessionToClose() async throws {
         let paused = row("gone.txt", .paused, partial: true)
         let (manager, _) = try openQueue(of: [paused])
@@ -1514,14 +1561,18 @@ private actor UploadFixture: RemoteFileUploading, RemoteFileStreaming, FakeFileS
     }
     private var holdsCleanup = false
     private(set) var cancelledCleanup = false
+    private(set) var restored = [String]()
     func holdCleanups() { holdsCleanup = true }
+    func finishCleanups() { holdsCleanup = false }
     func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
         use(profile)
         removedPartials.append(partialName)
         if holdsCleanup {
-            do { try await Task.sleep(for: .seconds(10)) }
+            do { try await waitUntil(within: .seconds(10)) { !self.holdsCleanup } }
             catch is CancellationError { cancelledCleanup = true; throw CancellationError() }
         }
+        guard liveHosts.contains(profile.id) else { throw RemoteFileError.connectionEnded }
+        if let name { restored.append(name) }
     }
 
     func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
