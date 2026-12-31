@@ -2020,8 +2020,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         session.metadataReplacements = nil
     }
 
-    private nonisolated static func sftpLogger() -> Logger {
-        var logger = Logger(label: "RemoteFiles.SFTP")
+    private nonisolated static func sftpLogger() -> Logging.Logger {
+        var logger = Logging.Logger(label: "RemoteFiles.SFTP")
         logger.logLevel = .error
         return logger
     }
