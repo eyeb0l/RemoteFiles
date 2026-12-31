@@ -1420,9 +1420,76 @@ final class OverlappedDownloadTests: XCTestCase {
             // reach the actor before four older, timestamped payloads in reverse order.
             start(25..<29, at: 314_000)
             for row in 25..<29 { receive(row, at: 464_000 + 400 * (row - 25)) }
+            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(466)), .small)
             for row in (21..<25).reversed() { receive(row, at: 450_000 + 400 * (row - 21)) }
             // Only the five-plus-four group has eight gaps (64 KiB of timed bytes).
-            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(466)), earlyCount == 5 ? nil : .small)
+            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(467)), earlyCount == 5 ? nil : .small)
+        }
+    }
+
+    func testWideRefillUsesPayloadTimestampsRegardlessOfCallbackOrder() {
+        let origin = ContinuousClock.now, bytes: UInt64 = 8_192
+        let payload = DownloadProgress(receivedBytes: bytes, totalBytes: bytes)
+        var seed = SmallDownloadPacing()
+        for row in 0..<16 {
+            let id = UUID()
+            seed.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: origin)
+            seed.observe(payload, id: id, listed: bytes, at: origin + .microseconds(150_000 + 400 * row))
+            seed.completed(id, bytes: bytes)
+        }
+        XCTAssertEqual(seed.claimRefill(at: origin + .milliseconds(306)), .small)
+        let start = origin + .seconds(1), refill = start + .milliseconds(340)
+        let ids = (0..<48).map { _ in UUID() }
+        for id in ids { seed.observe(.init(totalBytes: bytes), id: id, listed: bytes, at: start) }
+        // The missing callback at index 1 temporarily leaves only 64 KiB in
+        // 6.75 ms. Eight real gaps take 6 ms, and all 47 take 35.25 ms.
+        let first = Array(2..<18), rest = Array(18..<48)
+        for order in [first + [0, 1] + rest, first + [1, 0] + rest, Array(ids.indices.reversed())] {
+            for slowMiddle in [false, true] {
+                var pacing = seed
+                for row in order {
+                    // A truly slow middle sixteen (15 ms) must still count even though
+                    // the first sixteen and the 35 ms total both meet the rate floor.
+                    let offset: Int
+                    if !slowMiddle || row < 16 { offset = 750 * row }
+                    else if row < 32 { offset = 12_000 + 1_000 * (row - 16) }
+                    else { offset = 27_500 + 500 * (row - 32) }
+                    pacing.observe(payload, id: ids[row], listed: bytes, at: start + .microseconds(150_000 + offset))
+                }
+                for id in ids.prefix(15) { pacing.completed(id, bytes: bytes) }
+                XCTAssertNil(pacing.claimRefill(at: refill))
+                pacing.completed(ids[15], bytes: bytes)
+                XCTAssertEqual(pacing.claimRefill(at: refill), slowMiddle ? nil : .small, "Callback order \(order)")
+            }
+        }
+    }
+
+    func testDisjointWaveCannotEvictAnUncheckedSlowOverlap() {
+        let origin = ContinuousClock.now, bytes: UInt64 = 8_192
+        let ids = (0..<64).map { _ in UUID() }
+        for overlaps in [false, true] {
+            var pacing = SmallDownloadPacing()
+            func start(_ row: Int, at time: Int) {
+                pacing.observe(.init(totalBytes: bytes), id: ids[row], listed: bytes, at: origin + .microseconds(time))
+            }
+            func receive(_ row: Int, at time: Int) {
+                pacing.observe(.init(receivedBytes: bytes, totalBytes: bytes), id: ids[row], listed: bytes,
+                               at: origin + .microseconds(time))
+            }
+            for row in 0..<16 { start(row, at: 0) }
+            for row in 0..<16 {
+                receive(row, at: 150_000 + 400 * row)
+                pacing.completed(ids[row], bytes: bytes)
+                if row == 0 && overlaps { start(16, at: 150_100) }
+            }
+            if !overlaps { start(16, at: 160_000) }
+            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(280)), .small)
+            receive(16, at: overlaps ? 300_100 : 310_000)
+            // The next 47 timely responses displace all sixteen original reports.
+            // Row 16 took 150 ms either way, but only one start overlapped rows 1...15.
+            for row in 17..<64 { start(row, at: 320_000) }
+            for row in 17..<64 { receive(row, at: 470_000 + 400 * (row - 17)) }
+            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(490)), overlaps ? nil : .small)
         }
     }
 

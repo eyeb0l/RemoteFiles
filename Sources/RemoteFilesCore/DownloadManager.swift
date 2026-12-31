@@ -151,11 +151,12 @@ struct SmallDownloadPacing {
     private var reads: [UUID: Read] = [:]
     private var burst: [Sample] = []
     private var arrivals: [Sample] = []
+    private var unchecked: (first: Int, sent: ContinuousClock.Instant, arrival: ContinuousClock.Instant)?
     private var sampling: Window?
     private var credit: (until: ContinuousClock.Instant, latency: Duration)?
 
     mutating func claimRefill(at now: ContinuousClock.Instant) -> Window? {
-        guard let credit, now <= credit.until, let sampling else { return nil }
+        guard let credit, now <= credit.until, let sampling, checkDelivery(in: sampling) else { return nil }
         // A silent peer can already be outside the same tolerance as a late reply.
         // Empty files report only after both the EOF probe and CLOSE.
         let longest = credit.latency + credit.latency / 4
@@ -175,6 +176,7 @@ struct SmallDownloadPacing {
         sampling = nil; credit = nil
         burst.removeAll(keepingCapacity: true)
         arrivals.removeAll(keepingCapacity: true)
+        unchecked = nil
         // Replies and CLOSEs for older reads can still arrive. They must neither restore the old
         // evidence nor discard a new burst. Don't forget silent peers when discarding their timings.
         reads = reads.mapValues { $0.blocksWidening || $0.waitingSince != nil ? .inconsistent : .stale }
@@ -222,18 +224,35 @@ struct SmallDownloadPacing {
         // grants still see it in reads, without maintaining a rate history on the LAN.
         guard sample.latency >= window.minimumLatency else { return }
         let evicting = arrivals.count == window.maximumFiles
-        if evicting { arrivals.removeFirst() }
+        if evicting {
+            // Settle any group that could lose its first payload on eviction.
+            if let unchecked, unchecked.first == 0 || unchecked.sent < arrivals[0].arrival {
+                guard checkDelivery(in: window) else { return }
+            }
+            arrivals.removeFirst()
+            unchecked?.first -= 1
+        }
         let index = arrivals.lastIndex { $0.arrival <= sample.arrival }.map { $0 + 1 } ?? 0
         arrivals.insert(sample, at: index)
         // The initial sixteen get their whole burst to qualify. After that a separate
         // group with enough measured payload can revoke credit before its first CLOSE.
         guard arrivals.count >= Self.initialFiles else { return }
-        // Usually just the new endpoint. Replay affected groups for delayed callbacks,
-        // skipping the first fifteen endpoints while the original history is intact.
+        // A delayed callback can fill a gap before the next grant or admission.
+        // Check the affected endpoints together once the decision is needed.
         let firstEnd = evicting ? index : max(index, Self.initialFiles - 1)
-        for end in firstEnd..<arrivals.endIndex where arrivals[end].sent < sample.arrival {
-            if slowDelivery(through: end, in: window) { reset(); return }
+        if let unchecked {
+            self.unchecked = (min(unchecked.first, firstEnd), min(unchecked.sent, sample.sent),
+                              max(unchecked.arrival, sample.arrival))
+        } else { unchecked = (firstEnd, sample.sent, sample.arrival) }
+    }
+
+    private mutating func checkDelivery(in window: Window) -> Bool {
+        guard let unchecked else { return true }
+        self.unchecked = nil
+        for end in unchecked.first..<arrivals.endIndex where arrivals[end].sent < unchecked.arrival {
+            if slowDelivery(through: end, in: window) { reset(); return false }
         }
+        return true
     }
 
     private func slowDelivery(through end: Int, in window: Window) -> Bool {
@@ -278,7 +297,7 @@ struct SmallDownloadPacing {
         guard burst.count == Self.initialFiles else { return }
         defer { burst.removeAll(keepingCapacity: true) }
         credit = nil
-        guard let sampling, let first = burst.min(by: { $0.arrival < $1.arrival }),
+        guard let sampling, checkDelivery(in: sampling), let first = burst.min(by: { $0.arrival < $1.arrival }),
               let last = burst.map(\.arrival).max(), let shortest = burst.map(\.latency).min(),
               shortest >= sampling.minimumLatency, burst.allSatisfy({ $0.latency <= shortest + shortest / 4 }) else { return }
         let span = first.arrival.duration(to: last)
