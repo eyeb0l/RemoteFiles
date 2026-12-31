@@ -750,6 +750,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
             catch is CancellationError where cancel {}
             XCTAssertTrue(recorder.requests.contains("answered realpath"))
             XCTAssertEqual(batch.downloadCheckFailed.isSet, !cancel)
+            XCTAssertFalse(batch.drainsFailedCheck)
             XCTAssertFalse(FileManager.default.fileExists(atPath: blocked.path))
             await peerGate.open()
             _ = try await peer.value
@@ -783,6 +784,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
                 }
                 XCTAssertTrue(recorder.requests.contains("held"))
                 XCTAssertTrue(batch.downloadCheckFailed.isSet)
+                XCTAssertTrue(batch.drainsFailedCheck)
 
                 // A complete GET on the very same channel is a barrier after the denial.
                 // The rejected operation keeps its slot even if CLOSE is already on the wire.
@@ -795,6 +797,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
                 XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, phase.closeSent ? 2 : 1)
                 if cancel { first.cancel() } else { await reply.open() }
                 try await waitUntil("late reply or channel retirement", within: .seconds(4)) { returned.isSet }
+                XCTAssertFalse(batch.drainsFailedCheck, "A settled file no longer holds back the folder")
                 do { _ = try await first.value; XCTFail("The rejected lookup must fail") }
                 catch is CancellationError where cancel {}
                 catch RemoteResourceError.changed where !cancel && phase == .changedSize {}

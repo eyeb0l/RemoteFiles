@@ -990,13 +990,15 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         // The managed queue's files follow one another without a pause, so one starts where the last left off.
         let queue = managed && folderMember == nil ? batch : nil
         let windowStart = queue?.session === session ? min(windowLimit, max(windowFloor, queue?.settledWindow ?? windowFloor)) : windowFloor
+        let check = batch?.fileCheck()
+        defer { if let check { batch?.settled(check) } }
         let operation: @Sendable (SFTPClient, TransferActivity) async throws -> (RemoteEntry, Int, WindowSample) = { sftp, activity in
             batch?.fileStarted()
             defer { batch?.fileEnded() }
             // Validate both arguments before either request can escape.
             let rootPath = try Self.validated(allowedRoot), targetPath = try Self.validated(path)
             let paths = DownloadPathRequests(root: sftp.sendRealPath(atPath: rootPath),
-                                             target: sftp.sendRealPath(atPath: targetPath), failure: batch?.downloadCheckFailed)
+                                             target: sftp.sendRealPath(atPath: targetPath), failure: check)
             let (root, canonical) = try await paths.resolved()
             try Task.checkCancellation()
             if canonicalPaths {
@@ -1016,7 +1018,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 // This post-OPEN stability check catches durable path replacement before
                 // publication. Atomic confinement still requires a server-side jail or helper.
                 let checks = DownloadPathRequests(root: sftp.sendRealPath(atPath: root),
-                                                  target: sftp.sendRealPath(atPath: canonical), failure: batch?.downloadCheckFailed)
+                                                  target: sftp.sendRealPath(atPath: canonical), failure: check)
                 let entry = try await checks.checkedAttributes(file.sendReadAttributes(), root: root, path: canonical,
                                                                folderMember: folderMember)
                 if let size = entry.size, size > UInt64(limit) { throw RemoteFileError.tooLarge(limit) }
@@ -1057,7 +1059,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 let readLimit = checkedSize.map { Int($0) } ?? limit
                 window.settled = try await BoundedPreviewReader.stream(initialSize: entry.size, limit: readLimit, startOffset: start,
                                                                        window: windowStart, windowLimit: windowLimit, windowFloor: windowFloor,
-                                                                       failure: batch?.downloadCheckFailed,
+                                                                       failure: check,
                                                                        observe: { window.add(window: $0, inFlight: $1) }, readChunk: { offset, amount in
                     batch?.requested(Int(amount))
                     defer { batch?.answered(Int(amount)) }
@@ -1068,7 +1070,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     if let checkedSize {
                         let remaining = offset < checkedSize ? checkedSize - offset : 0
                         if UInt64(bytes.readableBytes) > remaining || (remaining > 0 && bytes.readableBytes == 0) {
-                            batch?.downloadCheckFailed.set()
+                            check?.set()
                             await folderMember?.attempt?.sourceChanged()
                             // An oversized payload reply retains the reader's bound error.
                             if remaining > 0, bytes.readableBytes > Int(amount) { throw RemoteFileError.tooLarge(readLimit) }
@@ -1089,7 +1091,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 }.settledWindow
                 if let checkedSize {
                     guard UInt64(count) == checkedSize else {
-                        batch?.downloadCheckFailed.set()
+                        check?.set()
                         await folderMember?.attempt?.sourceChanged()
                         throw RemoteResourceError.changed
                     }
@@ -1099,18 +1101,18 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     // Preserve CLOSE failure precedence, but consume the version even
                     // when CLOSE fails first or is still waiting for its reply.
                     let after = file.sendReadAttributes(), closing = file.sendClose()
-                    closing.whenFailure { _ in batch?.downloadCheckFailed.set() }
+                    closing.whenFailure { _ in check?.set() }
                     let checked: Result<Void, Error>
                     do {
                         let final = Self.entry(name: entry.name, path: canonical, attributes: try await after.get())
                         if final != entry {
-                            batch?.downloadCheckFailed.set()
+                            check?.set()
                             await folderMember?.attempt?.sourceChanged()
                             throw RemoteResourceError.changed
                         }
                         checked = .success(())
                     } catch {
-                        batch?.downloadCheckFailed.set()
+                        check?.set()
                         checked = .failure(error)
                     }
                     try await closing.get()
@@ -1124,7 +1126,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             } catch {
                 // Local validation and READ failures can also leave a CLOSE
                 // outstanding. Never spend a peer's success on another refill.
-                if file.isActive { batch?.downloadCheckFailed.set() }
+                if file.isActive { check?.set() }
                 try? await file.close()
                 throw error
             }
@@ -1136,7 +1138,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             let checked = managed && overlapped
             result = try await performOnBatchChannel(session: session, batch: batch,
                                                      sharing: checked && folderMember == nil,
-                                                     timeoutFailure: checked ? batch.downloadCheckFailed : nil,
+                                                     timeoutFailure: checked ? check : nil,
                                                      operation: operation)
         } else {
             result = try await performOnDedicatedChannel(session: session, budget: managed ? .idle(managedTransferIdle) : .total(180), operation: operation)
@@ -4478,8 +4480,20 @@ final class SnapshotTransferBatch: @unchecked Sendable {
     /// still holds the slot, byte reservation and deadline through reply drain.
     let downloadCheckFailed = LockedFlag()
     private let lock = NSLock()
-    private var files = 0, bytes = 0, mostFiles = 0, mostBytes = 0
+    private var files = 0, bytes = 0, mostFiles = 0, mostBytes = 0, failing = 0
     deinit { Self.close(control, opening: opening) }
+
+    /// A folder may widen again once the files whose checks failed have settled.
+    var drainsFailedCheck: Bool { lock.lock(); defer { lock.unlock() }; return failing > 0 }
+    func fileCheck() -> LockedFlag {
+        LockedFlag { [weak self] in
+            guard let self else { return }
+            downloadCheckFailed.set()
+            count(failing: 1)
+        }
+    }
+    func settled(_ check: LockedFlag) { if check.retire() { count(failing: -1) } }
+    private func count(failing change: Int) { lock.lock(); failing += change; lock.unlock() }
 
     var peakFiles: Int { lock.lock(); defer { lock.unlock() }; return mostFiles }
     var peakBytes: Int { lock.lock(); defer { lock.unlock() }; return mostBytes }
@@ -4990,8 +5004,19 @@ private final class SFTPChannelControl: @unchecked Sendable {
 final class LockedFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
+    private var onSet: (@Sendable () -> Void)?
+    init(onSet: (@Sendable () -> Void)? = nil) { self.onSet = onSet }
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
-    func set() { lock.lock(); value = true; lock.unlock() }
+    func set() {
+        lock.lock()
+        value = true
+        let call = onSet
+        onSet = nil
+        lock.unlock()
+        call?()
+    }
+    /// True if `onSet` has run or is about to. No later `set()` runs it.
+    func retire() -> Bool { lock.lock(); defer { lock.unlock() }; onSet = nil; return value }
 
     /// A channel close needs a reply. Closing the underlying socket fails requests locally.
     func closeIfStalled(after grace: Duration, _ closeSession: @escaping @Sendable () -> Void) {

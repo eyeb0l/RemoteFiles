@@ -56,6 +56,7 @@ protocol FolderTransferService: Sendable {
 /// larger file window. A restored job may have no directory work left.
 protocol FolderTransferTimingReporting: Sendable {
     var folderTiming: FolderTransferTiming { get }
+    /// True while a file whose check failed still waits for other replies.
     var downloadCheckFailed: Bool { get }
 }
 
@@ -140,7 +141,7 @@ struct FolderSFTPService: FolderMarkerRetirementReporting, FolderTransferTimingR
     let host: SFTPRemoteFileService
     let folderTiming = FolderTransferTiming()
     private let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
-    var downloadCheckFailed: Bool { batch.downloadCheckFailed.isSet }
+    var downloadCheckFailed: Bool { batch.drainsFailedCheck }
 
     init(_ job: FolderTransfer, _ service: MultiHostFileService) {
         self.job = job

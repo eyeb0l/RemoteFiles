@@ -2,15 +2,16 @@ import Darwin
 import Foundation
 import os
 
-/// Root probes select the initial window. Only fresh tiny downloads can
-/// earn more slots, from overlapping reads that subsequently succeeded.
+/// Root probes select the first window. A fresh download then follows the
+/// delay of its own small READs: wider while they come straight back and
+/// narrower once they queue. Uploads and restored jobs only ever narrow.
 struct FolderFileWindow {
     static let ordinary = 32
     // At most 128 active publication intents and another 31 awaiting the next
     // completion commit fit the journal's recovery limit of 160.
     static let maximum = 128
     static let distantFiles = 100
-    private static let downloadSteps = [192, 256, 384, 512]
+    private static let capacitySteps = [192, 256, 384, 512]
     private(set) var files = FolderFileWindow.ordinary
     private(set) var bytes: UInt64 = 1 << 20
     private(set) var configured = false
@@ -18,19 +19,20 @@ struct FolderFileWindow {
     private var smallLimit: UInt64 = .max
     private var ordinaryOnly = 0
     private var widened = false
-    private var tiny: TinyReads?
+    private var queueing: Queueing?
+    private var refillsHeld = false
     private let capacity: @Sendable () -> Int
     private let clock: @Sendable () -> ContinuousClock.Instant
     let activity: Activity
     private(set) var expanded = false
-    var trackingTinyReads: Bool { tiny != nil }
+    var adaptive: Bool { queueing != nil }
 
     init(fixed: (files: Int, bytes: Int)? = nil, restoring: Bool = false, activity: Activity = .shared,
          clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, capacity: (@Sendable () -> Int)? = nil) {
         self.clock = clock
         self.activity = activity
         self.capacity = capacity ?? { FolderFileWindow.localCapacity() }
-        if !restoring && fixed == nil { tiny = TinyReads() }
+        if !restoring && fixed == nil { queueing = Queueing() }
         if let fixed {
             precondition((1...Self.maximum).contains(fixed.files) && (1...(4 << 20)).contains(fixed.bytes))
             files = fixed.files
@@ -42,7 +44,7 @@ struct FolderFileWindow {
     mutating func configure(_ sample: FolderTransferTiming.Sample?, direction: FolderTransfer.Direction) {
         guard !configured else { return }
         configured = true
-        defer { if direction != .download || files != Self.distantFiles { tiny = nil } }
+        defer { if direction != .download || latency == nil { queueing = nil } }
         guard let sample else { return }
         let shortest = min(sample.lookup, sample.followUp)
         let spread = max(sample.lookup, sample.followUp) - shortest
@@ -51,6 +53,7 @@ struct FolderFileWindow {
         guard shortest >= .milliseconds(30), shortest <= .seconds(1),
               spread <= min(.milliseconds(40), shortest / 4) else { return }
         latency = shortest
+        queueing?.base = shortest
         let distant = shortest >= .milliseconds(100)
         files = distant ? Self.distantFiles : 64
         // Extra slots require a whole cohort of small, fresh files. At most
@@ -58,32 +61,14 @@ struct FolderFileWindow {
         smallLimit = direction == .upload ? 1024 : (distant ? 8192 : 4096)
     }
 
-    // Inspect the listing itself. A later details request, a retry or an EOF
-    // cannot establish that the original workload was a large run of tiny files.
-    mutating func discovered(_ members: [FolderMember], files: Int) {
-        guard tiny != nil else { return }
-        guard members.allSatisfy({ $0.kind != .file || ($0.state == .pending && (1...1024).contains($0.size ?? 0)) })
-        else { stopExpanding(); return }
-        tiny?.listed = files
-    }
+    mutating func discovered(files: Int) { queueing?.listed = files }
 
-    mutating func admit(size: UInt64, resume: Bool, active: Int, reserved: UInt64,
-                        at now: ContinuousClock.Instant? = nil) -> Bool {
+    mutating func admit(size: UInt64, resume: Bool, active: Int, reserved: UInt64) -> Bool {
         guard peakDuringDrain == nil else { return false }
-        if tiny != nil {
-            if resume || !(1...1024).contains(size) { stopExpanding() }
-            if let until = tiny?.until {
-                let current = now ?? clock()
-                if overdue(at: current) {
-                    backOff()
-                } else if current > until || !activity.alone {
-                    stopExpanding()
-                } else if tiny?.untilCapacityCheck == 0 {
-                    limitExpansion(to: min(files, capacity()))
-                }
-            }
-        }
-        guard active < files, active == 0 || (size <= bytes && reserved <= bytes - size) else { return false }
+        queueing?.active = active
+        if adaptive, files > Self.distantFiles, !activity.alone { files = Self.distantFiles }
+        guard active < (refillsHeld && adaptive ? min(files, Self.ordinary) : files),
+              active == 0 || (size <= bytes && reserved <= bytes - size) else { return false }
         // The checked-size reader may issue a one-byte EOF probe alongside
         // each READ. Keep those reservations through CLOSE, even on backoff.
         if expanded, active > 0, reserved + size + UInt64(active + 1) > bytes { return false }
@@ -93,109 +78,90 @@ struct FolderFileWindow {
             widened = true
         }
         if restricted { ordinaryOnly += 1 }
-        if tiny?.until != nil { tiny?.untilCapacityCheck -= 1 }
+        queueing?.active = active + 1
         return true
     }
 
     private enum Report {
-        case opened(ContinuousClock.Instant, deadline: ContinuousClock.Instant, group: Int)
-        case received(Payload?), confirmed(Payload)
+        /// `active` is nil for a READ that says nothing about the window.
+        case opened(ContinuousClock.Instant, active: Int?)
+        case received
     }
     private var reports: [UUID: Report] = [:]
     private var awaitingPayload = 0
     private var peakDuringDrain: Int?
-    private var earliestDeadline: ContinuousClock.Instant?
-
-    // A promotion must not give an earlier READ more time. The cached
-    // minimum can be stale after a reply. Rescan only when it has passed,
-    // never once per callback or once per admission in a burst.
-    private mutating func overdue(at now: ContinuousClock.Instant) -> Bool {
-        guard let earliestDeadline, earliestDeadline < now else { return false }
-        self.earliestDeadline = nil
-        for case .opened(_, let deadline, _) in reports.values {
-            if deadline < now { return true }
-            self.earliestDeadline = min(self.earliestDeadline ?? deadline, deadline)
-        }
-        return false
-    }
 
     mutating func observe(_ progress: DownloadProgress, id: UUID, size: UInt64, at instant: ContinuousClock.Instant? = nil) {
         let now = instant ?? clock()
         switch reports[id] {
         case nil:
             guard progress.receivedBytes == 0, !progress.isComplete, progress.totalBytes == size else {
-                reports[id] = .received(nil)
-                stopExpanding()
+                reports[id] = .received
                 return
             }
-            let delay = latency ?? .zero
-            let tolerance = files > Self.distantFiles ? min(.milliseconds(100), delay / 2) : min(.milliseconds(40), delay / 4)
-            let deadline = now + delay + tolerance
-            reports[id] = .opened(now, deadline: deadline, group: tiny?.opened() ?? 0)
-            if tiny != nil { earliestDeadline = min(earliestDeadline ?? deadline, deadline) }
+            // A larger file's own bytes delay every READ beside it, and a
+            // window still draining to a new width tells us about the old one.
+            var active = queueing?.active
+            if size > smallLimit || ordinaryOnly > 0 || active ?? 0 > files { active = nil }
+            reports[id] = .opened(now, active: active)
             awaitingPayload += 1
             if let peak = peakDuringDrain { peakDuringDrain = max(peak, awaitingPayload) }
-        case .opened(let start, let deadline, let group)?:
-            guard progress.receivedBytes > 0 || progress.isComplete else { stopExpanding(); return }
-            reports[id] = .received(nil)
+        case .opened(let start, let active)?:
+            guard progress.receivedBytes > 0 || progress.isComplete else { return }
+            reports[id] = .received
             awaitingPayload -= 1
-            if awaitingPayload == 0 { earliestDeadline = nil }
-            guard let latency, size <= smallLimit, progress.receivedBytes > 0, !progress.isComplete
-            else { stopExpanding(); return }
-            // The initial report precedes the READ or WRITE. Back off as soon
-            // as its first payload or acknowledgement starts queueing. No
-            // outstanding file loses its slot or its reserved bytes.
-            if now > deadline || start.duration(to: now) < latency / 2 {
+            guard let latency, size <= smallLimit, progress.receivedBytes > 0, !progress.isComplete else { return }
+            // The initial report precedes the READ or WRITE, so this is one
+            // round trip and any wait behind other requests.
+            let delay = start.duration(to: now)
+            if adaptive {
+                guard let active, progress.receivedBytes == size else { return }
+                if queueing?.add(delay, active: active, opened: start) == true { decide(at: now) }
+            } else if delay > latency + min(.milliseconds(40), latency / 4) || delay < latency / 2 {
+                // No outstanding file loses its slot or its reserved bytes.
                 backOff()
-            } else if tiny != nil {
-                guard progress.receivedBytes == size, progress.totalBytes == size else { stopExpanding(); return }
-                let read = Payload(opened: start, arrived: now, bytes: size, group: group)
-                reports[id] = .received(read)
-                // A complete payload sample can lower the limit immediately.
-                // Raising or renewing it still requires publication.
-                if let ceiling = tiny?.received(read, files: files, latency: latency), ceiling < files {
-                    if ceiling < 192 { stopExpanding() } else { files = ceiling }
-                }
             }
-        case .received(let payload?)?:
-            guard progress.isComplete, progress.totalBytes == size, progress.receivedBytes == size,
-                  payload.bytes == size else { stopExpanding(); return }
-            reports[id] = .confirmed(payload)
-        case .received(nil)?, .confirmed?: break
+        case .received?: break
         }
     }
 
-    mutating func finish(_ id: UUID, size: UInt64, resume: Bool, completed: Bool = false,
-                         at instant: ContinuousClock.Instant? = nil) {
-        let report = reports.removeValue(forKey: id)
-        if case .opened? = report { awaitingPayload -= 1 }
-        if latency != nil && (resume || size > smallLimit) { ordinaryOnly -= 1 }
-        guard tiny != nil, let latency else { return }
-        let now = instant ?? clock()
-        if let listed = tiny?.listed, listed >= 512, overdue(at: now) { backOff(); return }
-        guard completed, !resume, case .confirmed(let payload)? = report, payload.bytes == size,
-              now >= payload.arrived, now <= payload.arrived + latency * 3 else { stopExpanding(); return }
-        if let until = tiny?.until, now > until { stopExpanding(); return }
-        guard let offered = tiny?.published(payload, reports: reports.values, at: now)
-        else { return }
-        guard offered >= 192, activity.alone else { stopExpanding(); return }
-        // Never spend the same evidence twice. Step up only after a new,
-        // larger cohort has demonstrated real overlap on this connection.
-        let next = Self.downloadSteps.first { $0 > files } ?? files
-        limitExpansion(to: min(offered, next, capacity()))
-        tiny?.until = now + latency * 8
+    private mutating func decide(at now: ContinuousClock.Instant) {
+        guard let late = queueing?.late else { return }
+        // An unanswered READ has already waited this long. One stuck file
+        // cannot move the median, but a silent server can.
+        let unanswered = reports.values.compactMap { report -> Duration? in
+            guard case .opened(let start, .some) = report, start.duration(to: now) > late else { return nil }
+            return start.duration(to: now)
+        }
+        files = queueing?.decide(files: files, unanswered: unanswered, at: now) ?? files
+        guard files > Self.distantFiles else { return }
+        let earned = (queueing?.listed ?? 0) >= 512 && activity.alone
+        files = min(files, earned ? max(Self.distantFiles, capacity()) : Self.distantFiles)
+        if files > Self.distantFiles { expanded = true }
     }
 
-    private mutating func limitExpansion(to ceiling: Int) {
-        guard ceiling >= 192 else { stopExpanding(); return }
-        files = ceiling
-        expanded = true
-        tiny?.untilCapacityCheck = 128
+    mutating func finish(_ id: UUID, size: UInt64, resume: Bool) {
+        if case .opened? = reports.removeValue(forKey: id) { awaitingPayload -= 1 }
+        if latency != nil && (resume || size > smallLimit) { ordinaryOnly -= 1 }
+        if let active = queueing?.active { queueing?.active = max(0, active - 1) }
+    }
+
+    /// One bad file says nothing lasting about the connection. If the server
+    /// is in trouble, the delay of the other files shows it.
+    mutating func fileFailed(lasting: Bool) {
+        if lasting || !adaptive { backOff() }
+    }
+
+    /// Keep refills to the ordinary window while a file whose check failed
+    /// still waits for its other replies. The earned width is kept for later.
+    mutating func holdRefills(_ failing: Bool) {
+        if failing { fileFailed(lasting: false) }
+        refillsHeld = failing
     }
 
     fileprivate mutating func stopExpanding() {
-        guard tiny != nil else { return }
-        tiny = nil
+        guard adaptive else { return }
+        queueing = nil
         files = min(files, Self.distantFiles)
     }
 
@@ -233,116 +199,69 @@ struct FolderFileWindow {
 }
 
 extension FolderFileWindow {
-    /// Membership is fixed by READ overlap and payload arrival, independent
-    /// of the order in which CLOSE and local publication subsequently finish.
-    private struct Payload {
-        let opened, arrived: ContinuousClock.Instant
-        let bytes: UInt64
-        let group: Int
-    }
-
-    private struct TinyReads {
+    /// How long small READs wait beyond one bare round trip. Files in flight
+    /// divided by round trip is throughput, so one measurement of the wait
+    /// gives the width that would leave only the wait we allow.
+    private struct Queueing {
         var listed = 0
-        var untilCapacityCheck = 0
-        var until: ContinuousClock.Instant?
+        var active = 0
+        /// The round trip with nothing queued.
+        var base = Duration.zero
         private var since: ContinuousClock.Instant?
-        private var opening = 0
-        private var starts = 0
-        private var groups: [Int: Group] = [:]
-        private var pendingCeiling = Int.max
+        private var delays: [Duration] = []
+        private var used = 0
+        private var doubling = true
+        private var unseen = 0
+        private var remeasuring = false
 
-        private struct Burst {
-            let first: Payload
-            var earliestOpen, latestArrival: ContinuousClock.Instant
-            var bytes: UInt64
-            var count = 1
+        /// Other people browsing the same server wait behind our queue too.
+        /// Add at most half a round trip to each of theirs, and at most 40 ms.
+        private var allowance: Duration { min(.milliseconds(40), base / 2) }
+        var late: Duration { base + allowance }
 
-            init(_ read: Payload) {
-                first = read
-                earliestOpen = read.opened
-                latestArrival = read.arrived
-                bytes = read.bytes
-            }
-
-            mutating func add(_ read: Payload) {
-                earliestOpen = min(earliestOpen, read.opened)
-                latestArrival = max(latestArrival, read.arrived)
-                bytes += read.bytes
-                count += 1
-            }
-
-            func ceiling(latency: Duration) -> Int {
-                // The first arrival proves no rate. Include excess over one
-                // RTT from the first OPEN report, even on bunched callbacks.
-                let arrivals = first.arrived.duration(to: latestArrival)
-                let span = max(arrivals, earliestOpen.duration(to: latestArrival) - latency)
-                let delivered = bytes - first.bytes
-                guard delivered >= 48 * 1024, arrivals > .zero, span <= latency else { return 0 }
-                let atOneMiBPerSecond = Duration.seconds(Double(delivered) / Double(1 << 20))
-                if span <= atOneMiBPerSecond / 4 { return 512 }
-                if span <= atOneMiBPerSecond / 3 { return 384 }
-                if span <= atOneMiBPerSecond * 2 / 3 { return 256 }
-                return 0
-            }
+        /// True once there are enough READs for a decision.
+        mutating func add(_ delay: Duration, active: Int, opened: ContinuousClock.Instant) -> Bool {
+            if let since, opened < since { return false }
+            delays.append(delay)
+            used += active
+            return delays.count >= max(16, self.active / 2)
         }
 
-        private struct Group {
-            let total, required: Int
-            let since: ContinuousClock.Instant?
-            var observed: Burst?
-            var fresh: Burst?
-            var publications = 0
-            var offer: Int?
+        mutating func decide(files: Int, unanswered: [Duration], at now: ContinuousClock.Instant) -> Int {
+            let width = used / delays.count
+            delays += unanswered
+            delays.sort()
+            let fastest = delays[0], middle = delays[delays.count / 2]
+            delays.removeAll(keepingCapacity: true)
+            used = 0
+            // A file looks up its path, opens and checks before its READ. Wait
+            // those three round trips for files admitted at the new width.
+            since = now + base * 3
 
-            mutating func received(_ read: Payload, latency: Duration) -> Int? {
-                if observed == nil { observed = Burst(read) } else { observed?.add(read) }
-                // Earlier OPENs can veto the rate but cannot earn new credit.
-                if since.map({ read.opened >= $0 }) ?? true {
-                    if fresh == nil { fresh = Burst(read) } else { fresh?.add(read) }
-                }
-                guard let observed, observed.count == total else { return nil }
-                let measured = observed.ceiling(latency: latency)
-                guard let fresh, fresh.count >= required else { return measured }
-                offer = min(measured, fresh.ceiling(latency: latency))
-                return offer
+            // The floor only keeps an instant reply out of the division below.
+            base = max(.milliseconds(1), remeasuring ? fastest : min(base, fastest))
+            let median = max(base, middle)
+            remeasuring = false
+            unseen = fastest > base + allowance / 2 ? unseen + 1 : 0
+            if unseen == 8 {
+                // Either the route is longer or our own queue never empties.
+                // Half the width empties an allowed queue, so what is left is
+                // the route. Doubling then restores the width if it was right.
+                // Eight decisions are some fifty round trips, so it costs little.
+                unseen = 0
+                remeasuring = true
+                doubling = true
+                return max(FolderFileWindow.ordinary, files / 2)
             }
-        }
-
-        // The first arrival seals membership. A later OPEN can reply before
-        // this group's tail without replacing it, or while its CLOSEs lag.
-        mutating func opened() -> Int {
-            starts += 1
-            return opening
-        }
-
-        mutating func received(_ read: Payload, files: Int, latency: Duration) -> Int? {
-            if read.group == opening {
-                opening += 1
-                let count = starts
-                starts = 0
-                let required = max(64, files / 2)
-                guard count >= required else { return nil }
-                groups[read.group] = Group(total: count, required: required, since: since)
+            guard median <= late else {
+                doubling = false
+                return max(FolderFileWindow.ordinary, files / 2, Int(Double(min(files, width)) * (late / median)))
             }
-            guard let measured = groups[read.group]?.received(read, latency: latency), listed >= 512 else { return nil }
-            // An older fast group still waiting for publication cannot undo
-            // a lower measured ceiling when its last CLOSE finally arrives.
-            pendingCeiling = min(pendingCeiling, measured)
-            return pendingCeiling
-        }
-
-        mutating func published(_ read: Payload, reports: Dictionary<UUID, Report>.Values,
-                                at now: ContinuousClock.Instant) -> Int? {
-            // Each retained group owns at least one live file slot.
-            guard var group = groups[read.group] else { return nil }
-            group.publications += 1
-            guard group.publications == group.total else { groups[read.group] = group; return nil }
-            groups.removeValue(forKey: read.group)
-            guard listed >= 512, group.since == since, let offer = group.offer, let sample = group.observed else { return nil }
-            for case .opened(let start, _, _) in reports where start < sample.first.arrived { return nil }
-            since = now
-            defer { pendingCeiling = .max }
-            return min(offer, pendingCeiling)
+            // Growth needs evidence from the width itself.
+            guard width * 4 >= files * 3 else { return files }
+            let clear = median <= base + allowance / 2
+            defer { doubling = clear }
+            return clear && doubling ? files * 2 : Int((Double(files) * (late / median)).rounded(.up))
         }
     }
 
@@ -397,7 +316,7 @@ extension FolderFileWindow {
             free += 1
             if free == ceiling + reserve { return ceiling }
         }
-        return downloadSteps.last { $0 <= ceiling && free >= $0 + reserve } ?? 0
+        return capacitySteps.last { $0 <= ceiling && free >= $0 + reserve } ?? 0
     }
 }
 
@@ -1223,7 +1142,6 @@ extension FolderTransferWorker {
             events.continuation.yield()
         }
         func recordFailure(_ error: Error, for member: FolderMember) throws {
-            admission.stopExpanding()
             if Self.stopsJob(error) { throw error }
             var failed = member
             failed.state = .failed
@@ -1264,7 +1182,7 @@ extension FolderTransferWorker {
                 // A server may share one handle limit across both channels.
                 // Protect the next OPENDIRs with the original window until
                 // every walk returns a page or finishes. No walk is replayed.
-                if !ready.isEmpty, admission.trackingTinyReads || admission.expanded {
+                if !ready.isEmpty, admission.adaptive || admission.expanded {
                     openingWalks = Set(ready.map(\.id))
                     if active.count > FolderFileWindow.distantFiles {
                         draining?(.directories)
@@ -1309,8 +1227,8 @@ extension FolderTransferWorker {
             try database.discover([], in: complete, pass: pass, finishing: true)
             try await report()
         } catch {
-            admission.stopExpanding()
             if Self.stopsJob(error) {
+                admission.stopExpanding()
                 // Wake admission before the group waits for unfinished walks
                 // to unwind. Preserve the original failure across cancellation.
                 fatal = fatal ?? error
@@ -1392,7 +1310,7 @@ extension FolderTransferWorker {
         try database.discover(children, in: parent, pass: pass)
         let totals = try database.totals()
         guard totals.listedBytes <= budget else { throw FolderTransferFailure.space }
-        admission.discovered(children, files: totals.files)
+        admission.discovered(files: totals.files)
         walkOpened(parent.id)
         events.continuation.yield()
     }
@@ -1490,8 +1408,7 @@ extension FolderTransferWorker {
                     }
                     // A failed check may still be draining its other replies. Stop wide
                     // refills now, keeping that file in the active set until it returns.
-                    if job.direction == .download, admission.files > FolderFileWindow.ordinary,
-                       timing?.downloadCheckFailed == true { admission.backOff() }
+                    if job.direction == .download { admission.holdRefills(timing?.downloadCheckFailed == true) }
                     // Allow the normal file policy on fast service. A slow
                     // observation bounds simultaneous six-request OPENs to
                     // about 20 s of work before their 60 s byte-idle limit.
@@ -1803,8 +1720,7 @@ extension FolderTransferWorker {
         defer {
             uploadPhases.removeValue(forKey: id)
             downloads.removeValue(forKey: id)
-            admission.finish(id, size: file.credit, resume: file.resume,
-                             completed: member.state == .complete && member.bytes == file.credit)
+            admission.finish(id, size: file.credit, resume: file.resume)
             inFlight -= active.removeValue(forKey: id) ?? 0
             credit -= file.credit
             if let waiting = walkDrain, active.count <= FolderFileWindow.distantFiles {
@@ -1883,7 +1799,8 @@ extension FolderTransferWorker {
                 draining?(.refused(refused.count))
                 return
             }
-            admission.backOff()
+            let exhausted = (error as? POSIXError).map { [.EMFILE, .ENFILE].contains($0.code) } ?? false
+            admission.fileFailed(lasting: exhausted || error is SFTPRemoteFileService.ReadOpenRefusal || Self.stopsJob(error))
             var failure = (error as? SFTPRemoteFileService.ReadOpenRefusal)?.reported ?? error
             switch error {
             case is CancellationError, RemoteFileError.timedOut:
@@ -1934,9 +1851,7 @@ extension FolderTransferWorker {
                     dirty.append(member)
                 }
             }
-            if admission.expanded, let code = error as? POSIXError, [.EMFILE, .ENFILE].contains(code.code) {
-                fatal = fatal ?? error
-            }
+            if admission.expanded, exhausted { fatal = fatal ?? error }
             if Self.stopsJob(error) { fatal = fatal ?? error }
             if error is CancellationError { return }
             member.state = .failed
@@ -1959,9 +1874,7 @@ extension FolderTransferWorker {
 
     private func receive(_ sample: DownloadProgress, for id: UUID, limit: UInt64) async {
         guard let previous = active[id] else { return }
-        if previous == 0 || (sample.isComplete && admission.trackingTinyReads) {
-            admission.observe(sample, id: id, size: limit)
-        }
+        if previous == 0 { admission.observe(sample, id: id, size: limit) }
         guard sample.receivedBytes <= limit, sample.receivedBytes >= previous else { return }
         active[id] = sample.receivedBytes
         inFlight += sample.receivedBytes - previous
