@@ -429,17 +429,70 @@ final class FolderUploadStagingTests: XCTestCase {
 
     func testDestinationVolumeDecidesCaseAndNormalisationCollisionsWithoutOverwriting() async throws {
         try await withFixture { tree in
-            for (first, second) in [("lower", "LOWER"), ("cafe\u{301}", "café")] {
+            let parent = open(tree.store.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard parent >= 0 else { return XCTFail("Opening fixture directory failed: \(errno)") }
+            defer { close(parent) }
+            for (pair, first, second) in [("case", "lower", "LOWER"), ("normalisation", "cafe\u{301}", "café"),
+                                          ("distinct", "original", "another")] {
                 let original = tree.store.appendingPathComponent(first)
                 let requested = tree.store.appendingPathComponent(second)
                 try Data([7]).write(to: original)
-                if FileManager.default.fileExists(atPath: requested.path) {
-                    XCTAssertThrowsError(try tree.capture(destination: requested))
-                } else {
-                    try tree.capture(destination: requested)
-                    XCTAssertEqual(try tree.names(in: requested), [])
+                let foundation = FileManager.default.fileExists(atPath: requested.path)
+                let name = requested.lastPathComponent
+                let existing = try tree.names().map { Data($0.utf8) }
+                var sentinel = stat(), candidate = stat()
+                guard fstatat(parent, original.lastPathComponent, &sentinel, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    return XCTFail("\(pair) sentinel lookup failed: \(errno)")
                 }
-                XCTAssertEqual(try Data(contentsOf: original), Data([7]))
+
+                // A negative full-path lookup need not mean an exclusive directory rename
+                // can claim this spelling. Probe independently before calling capture.
+                let lookup = fstatat(parent, name, &candidate, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno
+                let exclusive: Int32?
+                if lookup == 0 {
+                    XCTAssertEqual(candidate.st_dev, sentinel.st_dev, pair)
+                    XCTAssertEqual(candidate.st_ino, sentinel.st_ino, pair)
+                    exclusive = nil
+                } else {
+                    guard lookup == ENOENT else { return XCTFail("\(pair) lookup failed: \(lookup)") }
+                    let probe = ".rename-probe"
+                    guard mkdirat(parent, probe, 0o700) == 0 else { return XCTFail("\(pair) mkdirat failed: \(errno)") }
+                    let result = renameatx_np(parent, probe, parent, name, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+                    let cleanup = result == 0 ? name : probe
+                    guard unlinkat(parent, cleanup, AT_REMOVEDIR) == 0 else {
+                        return XCTFail("\(pair) probe removal failed: \(errno)")
+                    }
+                    guard result == 0 || result == EEXIST else { return XCTFail("\(pair) rename failed: \(result)") }
+                    exclusive = result
+                }
+                let rename = exclusive.map { String($0) } ?? "not attempted"
+                let detail = "\(pair) UTF-8 \(Array(first.utf8)) → \(Array(second.utf8)), URL name \(Array(name.utf8)), "
+                    + "fileExists=\(foundation), fstatat=\(lookup), RENAME_EXCL=\(rename)"
+                print("Folder staging volume probe: \(detail)")
+                let occupied = lookup == 0 || exclusive == EEXIST
+                if pair == "distinct" { XCTAssertFalse(occupied, detail) }
+                if occupied {
+                    XCTAssertThrowsError(try tree.capture(destination: requested), detail) { error in
+                        guard case FolderUploadStaging.Failure.conflict = error else {
+                            return XCTFail("\(detail), expected conflict, got \(error)")
+                        }
+                    }
+                    XCTAssertEqual(try tree.names().map { Data($0.utf8) }, existing, detail)
+                } else {
+                    do {
+                        let skipped = try tree.capture(destination: requested) { _ in XCTFail("Unexpected row: \(detail)") }
+                        XCTAssertEqual(skipped, 0, detail)
+                        XCTAssertEqual(try tree.names(in: requested), [], detail)
+                        XCTAssertEqual(try tree.names().count, existing.count + 1, detail)
+                    } catch {
+                        XCTFail("\(detail), exclusive probe succeeded but empty capture failed: \(error)")
+                    }
+                }
+                var after = stat()
+                XCTAssertEqual(fstatat(parent, original.lastPathComponent, &after, AT_SYMLINK_NOFOLLOW), 0, detail)
+                XCTAssertEqual(after.st_dev, sentinel.st_dev, detail)
+                XCTAssertEqual(after.st_ino, sentinel.st_ino, detail)
+                XCTAssertEqual(try Data(contentsOf: original), Data([7]), detail)
             }
         }
     }
