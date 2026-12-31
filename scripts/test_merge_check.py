@@ -52,6 +52,13 @@ class MergeCheckTests(unittest.TestCase):
             self.assertFalse(bad["ok"])
             self.assertIn("one.swift", bad["conflicts"].get("pr3", []) + bad["conflicts"].get("pr1", []))
             self.assertEqual(bad["forbiddenDiffs"], {"pr3": ["RemoteFiles.xcodeproj/project.pbxproj"]})
+
+            # Advancing main's project.pbxproj after pr1/pr2 forked must not blame pr1 or pr2.
+            (repo / "RemoteFiles.xcodeproj/project.pbxproj").write_text("main-updated\n")
+            self._git(repo, "commit", "-am", "main updates project")
+            after_main_advance = merge_check.check_merges(repo, "main", ["pr1", "pr2"], merge_check.PROJECT_PATHS)
+            self.assertTrue(after_main_advance["ok"])
+            self.assertEqual(after_main_advance["forbiddenDiffs"], {})
             self.assertEqual(self._git(repo, "status", "--porcelain"), "")
 
 

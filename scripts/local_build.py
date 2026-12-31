@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -127,23 +128,65 @@ def acquire_lock(lock_file, wait_seconds=0.0):
             time.sleep(0.25)
 
 
-def run_checking_skips(argv):
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+def terminate_group(proc, grace=3.0):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_checking_skips(argv, lock_fd=None):
+    popen_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                        start_new_session=True)
+    if lock_fd is not None:
+        popen_kwargs["pass_fds"] = (lock_fd,)
+    proc = subprocess.Popen(argv, **popen_kwargs)
     assert proc.stdout is not None
+    interrupted = {"sig": None}
+
+    def on_signal(signum, _frame):
+        interrupted["sig"] = signum
+        terminate_group(proc)
+
+    old_int = signal.signal(signal.SIGINT, on_signal)
+    old_term = signal.signal(signal.SIGTERM, on_signal)
     skipped = []
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        if SKIP_PATTERN.search(line):
-            skipped.append(line.strip())
-    proc.stdout.close()
-    rc = proc.wait()
+    try:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if SKIP_PATTERN.search(line):
+                skipped.append(line.strip())
+    finally:
+        if proc.poll() is None:
+            terminate_group(proc)
+        proc.stdout.close()
+        rc = proc.wait()
+        signal.signal(signal.SIGINT, old_int)
+        signal.signal(signal.SIGTERM, old_term)
+
+    if interrupted["sig"] is not None:
+        raise SystemExit(128 + interrupted["sig"])
     if rc == 0 and skipped:
         print(f"local_build: {len(skipped)} unexpected skipped test(s) detected:", file=sys.stderr)
         for line in skipped[:10]:
             print(f"  {line}", file=sys.stderr)
         raise SystemExit(1)
-    raise SystemExit(rc)
+    raise SystemExit(128 + (-rc) if rc < 0 else rc)
 
 
 def run(args, cache):
@@ -165,7 +208,7 @@ def run(args, cache):
         os.chdir(source)
         argv = command(args, cache)
         if fail_on_skip:
-            run_checking_skips(argv)
+            run_checking_skips(argv, lock_fd=lock.fileno())
         # The build itself owns the lock, including while tests run.
         os.set_inheritable(lock.fileno(), True)
         os.execvp(argv[0], argv)

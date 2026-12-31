@@ -339,20 +339,21 @@ def decode_profile(path):
     return None
 
 
-def application_id_matches(app_id, bundle_id):
+def application_id_matches(app_id, bundle_id, team=TEAM):
     if not app_id or "." not in app_id:
         return False
-    pattern = app_id.split(".", 1)[1]
+    prefix, pattern = app_id.split(".", 1)
+    if team and prefix != team:
+        return False
     if pattern == "*":
         return True
     if pattern.endswith(".*"):
-        prefix = pattern[:-1]
-        return bundle_id.startswith(prefix)
+        return bundle_id.startswith(pattern[:-1])
     return pattern == bundle_id
 
 
-def matching_profiles(device_udid, bundle_id=LAB_BUNDLE, directories=None, now=None):
-    """Find non-expired installed provisioning profiles covering device_udid and bundle_id."""
+def matching_profiles(device_udid, bundle_id=LAB_BUNDLE, team=TEAM, directories=None, now=None):
+    """Find non-expired installed provisioning profiles covering device_udid, bundle_id, and team."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     found = []
     seen = set()
@@ -374,9 +375,12 @@ def matching_profiles(device_udid, bundle_id=LAB_BUNDLE, directories=None, now=N
                     continue
             else:
                 continue
+            teams = plist.get("TeamIdentifier") or []
+            if team and team not in teams:
+                continue
             entitlements = plist.get("Entitlements") or {}
             app_id = entitlements.get("application-identifier") or ""
-            if not application_id_matches(app_id, bundle_id):
+            if not application_id_matches(app_id, bundle_id, team=team):
                 continue
             devices = plist.get("ProvisionedDevices") or []
             if not (plist.get("ProvisionsAllDevices") or device_udid in devices):

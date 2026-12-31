@@ -1152,18 +1152,26 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["Lab.xctestrun"])
 
     def test_provisioning_profile_matching_and_require_direct(self):
-        self.assertTrue(lab.application_id_matches("TEAM123.*", "dev.iris.RemoteFilesLab"))
-        self.assertTrue(lab.application_id_matches("TEAM123.dev.iris.*", "dev.iris.RemoteFilesLab"))
-        self.assertTrue(lab.application_id_matches("TEAM123.dev.iris.RemoteFilesLab", "dev.iris.RemoteFilesLab"))
-        self.assertFalse(lab.application_id_matches("TEAM123.dev.other.*", "dev.iris.RemoteFilesLab"))
+        self.assertTrue(lab.application_id_matches(f"{lab.TEAM}.*", "dev.iris.RemoteFilesLab"))
+        self.assertTrue(lab.application_id_matches(f"{lab.TEAM}.dev.iris.*", "dev.iris.RemoteFilesLab"))
+        self.assertTrue(lab.application_id_matches(f"{lab.TEAM}.dev.iris.RemoteFilesLab", "dev.iris.RemoteFilesLab"))
+        self.assertFalse(lab.application_id_matches(f"{lab.TEAM}.dev.other.*", "dev.iris.RemoteFilesLab"))
+        self.assertFalse(lab.application_id_matches("OTHERTEAM1.*", "dev.iris.RemoteFilesLab"))
 
         now = lab.datetime.datetime(2026, 12, 31, tzinfo=lab.datetime.timezone.utc)
         valid_plist = {
             "Name": "iOS Team Provisioning Profile: *",
             "UUID": "valid-uuid",
+            "TeamIdentifier": [lab.TEAM],
             "ExpirationDate": lab.datetime.datetime(2027, 11, 17, tzinfo=lab.datetime.timezone.utc),
-            "Entitlements": {"application-identifier": "TEAM123.*"},
+            "Entitlements": {"application-identifier": f"{lab.TEAM}.*"},
             "ProvisionedDevices": ["UDID-IPAD"],
+        }
+        other_team_plist = {
+            **valid_plist,
+            "UUID": "other-team-uuid",
+            "TeamIdentifier": ["OTHERTEAM1"],
+            "Entitlements": {"application-identifier": "OTHERTEAM1.*"},
         }
         expired_plist = {**valid_plist, "UUID": "old-uuid",
                          "ExpirationDate": lab.datetime.datetime(2026, 1, 1, tzinfo=lab.datetime.timezone.utc)}
@@ -1172,10 +1180,12 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
         with tempfile.TemporaryDirectory() as directory:
             pdir = Path(directory)
             (pdir / "valid.mobileprovision").write_bytes(b"v")
+            (pdir / "other-team.mobileprovision").write_bytes(b"o")
             (pdir / "expired.mobileprovision").write_bytes(b"e")
             (pdir / "phone.mobileprovision").write_bytes(b"p")
             mapping = {
                 str((pdir / "valid.mobileprovision").resolve()): valid_plist,
+                str((pdir / "other-team.mobileprovision").resolve()): other_team_plist,
                 str((pdir / "expired.mobileprovision").resolve()): expired_plist,
                 str((pdir / "phone.mobileprovision").resolve()): iphone_only,
             }
@@ -1184,6 +1194,8 @@ sys.exit(lab.main(['test', '--suite', 'ui', '--no-crash-reports']))
                 self.assertEqual([m["uuid"] for m in ipad_matches], ["valid-uuid"])
                 missing = lab.matching_profiles("UDID-OTHER", directories=[pdir], now=now)
                 self.assertEqual(missing, [])
+            with patch.object(lab, "decode_profile", side_effect=lambda p: other_team_plist if p.name == "other-team.mobileprovision" else None):
+                self.assertEqual(lab.matching_profiles("UDID-IPAD", directories=[pdir], now=now), [])
 
         device = {"name": "Iris iPad", "model": "iPad", "type": "iPad", "os": "27.3", "build": "1",
                   "udid": "UDID-IPAD", "transport": "wifi"}

@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -143,6 +144,62 @@ class LocalBuildTests(unittest.TestCase):
                 [sys.executable, "-c", "print(\"Test Case '-[X testPass]' passed (0.001 seconds).\")"]
             )
         self.assertEqual(ctx_ok.exception.code, 0)
+
+    def test_fail_on_unexpected_skip_terminates_child_and_holds_lock_until_stopped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / "lock"
+            child_pid_file = Path(directory) / "child.pid"
+            child_script = Path(directory) / "child.py"
+            child_script.write_text(
+                "import os, sys, time\n"
+                "with open(sys.argv[1], 'w') as fh:\n"
+                "    fh.write(str(os.getpid()))\n"
+                "time.sleep(30)\n"
+            )
+            wrapper_script = Path(directory) / "wrapper.py"
+            wrapper_script.write_text(
+                "import fcntl, sys\n"
+                "sys.path.insert(0, 'scripts')\n"
+                "import local_build as b\n"
+                "with open(sys.argv[1], 'a') as lk:\n"
+                "    fcntl.flock(lk, fcntl.LOCK_EX)\n"
+                "    b.run_checking_skips([sys.executable, sys.argv[2], sys.argv[3]], lock_fd=lk.fileno())\n"
+            )
+            wrapper = subprocess.Popen(
+                [sys.executable, "-B", str(wrapper_script), str(lock_path), str(child_script), str(child_pid_file)],
+                cwd=build.ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not child_pid_file.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(child_pid_file.is_file(), f"wrapper stderr={wrapper.stderr.read() if wrapper.poll() is not None else 'running'}")
+                child_pid = int(child_pid_file.read_text().strip())
+
+                # Lock must be held while running.
+                with lock_path.open("a") as probe:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                wrapper.send_signal(signal.SIGTERM)
+                wrapper.wait(timeout=10)
+                # Child must already be dead when wrapper exits, and lock is now free.
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+                with lock_path.open("a") as probe:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe, fcntl.LOCK_UN)
+            finally:
+                if wrapper.poll() is None:
+                    wrapper.kill()
+                    wrapper.wait(timeout=5)
+                if wrapper.stdout:
+                    wrapper.stdout.close()
+                if wrapper.stderr:
+                    wrapper.stderr.close()
 
 
 if __name__ == "__main__":

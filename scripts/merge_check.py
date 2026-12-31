@@ -35,7 +35,10 @@ def check_merges(repo, base_ref, ref_names, forbid_diffs=()):
     for name in ref_names:
         sha = git(repo, "rev-parse", name + "^{commit}").stdout.strip()
         refs[name] = sha
-        changed = [line for line in git(repo, "diff", "--name-only", base_sha, sha).stdout.splitlines() if line]
+        changed = [
+            line for line in git(repo, "diff", "--name-only", "--merge-base", base_sha, sha).stdout.splitlines()
+            if line
+        ]
         changed_counts[name] = len(changed)
         hits = sorted(set(changed).intersection(forbid_diffs))
         if hits:
