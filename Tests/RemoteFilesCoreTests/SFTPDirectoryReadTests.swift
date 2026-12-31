@@ -2585,7 +2585,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                 if fault.phase == .finalName, !recorder.requests.contains("link") {
                     return holdReply(id, until: fault.reply, code: directory.finalNameStatus, context: context)
                 }
-                if (fault.phase == .beforeLink && lookups == 3) || (fault.phase == .afterLink && lookups == 4) {
+                if (fault.phase == .beforeLink && lookups == 2) || (fault.phase == .afterLink && lookups == 3) {
                     return holdMetadata(id, until: fault.reply, context: context)
                 }
                 return status(id, code: 2, context: context)
@@ -2646,7 +2646,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                 if requested.hasPrefix("/peer") { return status(id, code: 3, context: context) }
                 lookups += 1
                 switch (fault.phase, lookups) {
-                case (.ordinary, 1), (.directory, 1), (.beforeLink, 3), (.afterLink, 4):
+                case (.ordinary, 1), (.directory, 1), (.beforeLink, 2), (.afterLink, 3):
                     return status(id, code: 3, context: context)
                 default: break
                 }

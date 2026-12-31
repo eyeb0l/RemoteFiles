@@ -1597,8 +1597,9 @@ final class FolderTransferWindowTests: XCTestCase {
 }
 
 /// Each finished file admits the next. Every download takes five round trips
-/// through one FIFO server and its READ is the fourth. An upload takes eight:
-/// lookup, OPEN, WRITE, CLOSE, recheck, HARDLINK, check, REMOVE. No sleeps.
+/// through one FIFO server and its READ is the fourth. A hard-link upload that
+/// waited for a peer takes eight: lookup, OPEN, WRITE, CLOSE, recheck, HARDLINK,
+/// check, REMOVE. Others skip the recheck. The model keeps the longer. No sleeps.
 private struct RollingServer {
     var upload = false
     var trip: (Double) -> Double = { _ in 0.15 }
