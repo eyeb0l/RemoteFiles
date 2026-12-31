@@ -63,6 +63,25 @@ Run the queue-only series with `REMOTEFILES_AVALANCHE_QUEUE=1 REMOTEFILES_BENCHM
 
 ## Leaderboard
 
+### Later controlled comparisons
+
+[Full leaderboard and samples](benchmarks/avalanche/README.md) · [Independent iPad simulator runs](AVALANCHE_AIR_QUEUE_324.md)
+
+These are measurements of separate changes. Multiplying the factors would double count shared work. The larger folder engine uses its own journal. The original app cannot admit one 10,000-file folder as a saved selection.
+
+| Priority | Scope | Baseline → candidate | Time saved | Factor | Confidence and risk |
+|---|---|---:|---:|---:|---|
+| 1 · [#324](https://github.com/eyeb0l/RemoteFiles/pull/324) | Save a selection of 100 downloads | 88.9 → 8.1 ms | 80.8 ms | 10.96× | High for admission, low risk. Simulator display gaps inconclusive. |
+| 2 · [#326](https://github.com/eyeb0l/RemoteFiles/pull/326) | 100 × 64 KiB downloads, warm 10 ms | 2.507 → 2.473 s | 0.034 s | 1.01× | Six pairs. Valuable for fewer saves and disk writes. Keep lifecycle and relaunch tests. |
+| 3 · Parallel uploads, v8 | 100 × 1 KiB uploads, cold 40 ms | 27.730 → 2.509 s | 25.220 s | 11.05× | Three pairs, high impact. Review cancellation, shared channels, conflicts and late replies before adoption. |
+| 3 · Parallel copies, v8 | 20 × 8 KiB across profiles, warm 40 ms | 10.294 → 1.420 s | 8.874 s | 7.25× | Three pairs on one test server. Requires two-profile and single-slot regression coverage. |
+| 4 · Paced reads, v6 | 100 × 8 KiB selected downloads, cold 150 ms | 6.797 → 3.734 s | 3.064 s | 1.82× | Three pairs. Retest the slower-link guards, cancellation and growth retries after changes. |
+| 5 · Folder journal locality | 50,000 × 1 KiB folder download, cold loopback | 37.382 → 32.123 s | 5.259 s | 1.16× | Two pairs, low timing confidence. Keep rebuild, low-space and interrupted-commit tests. |
+| 6 · Early folder channel | 100 × 8 KiB folder download, cold 150 ms, fixed 100 | 3.001 → 2.587 s | 0.415 s | 1.16× | Three pairs. Check recovery when the server permits only one channel. |
+| Research only · Fixed window | 10,000 × 1 KiB folder download, cold 150 ms, 100 → 512 | 80.022 → 18.198 s | 61.824 s | 4.40× | Three pairs. Requires real device and descriptor-limit evidence before adoption. Peak memory climbed from 20 to 38 MiB. |
+
+Each row uses the stated implementation revision in the linked data. These measurements precede subsequent correctness work. The report distinguishes original controls, isolated research branches, release candidates and the first standalone folder workload. The folder-specific modes require the folder engine and its corresponding harness extension.
+
 ### First pass
 
 31 December 2026. Start point `db0b3a00`. M2 Mac mini, 8 GiB, macOS 27.3.1, Xcode 27.3, Swift 6.4.4, OpenSSH 10.6p1, pinned package SHA-256 `6d110644253c1fb55a0debba24c692aff2dcb1e6619eb91ba0375f32f5cb45bc`. These are local results, independent of review and hosted checks. Times are medians in seconds with min–max in parentheses, three samples per arm in alternating order, except where marked. The saved-queue comparisons used the same test overlay `aedfadb7`, before the separate SwiftPM runner and stricter accounting. All destination hashes matched and all series passed the final shared source check. One of 24 download samples reported a relay error. These runs do not support wire-byte comparisons. New work uses schema 3. Older measurements remain here for comparison with later corrections.

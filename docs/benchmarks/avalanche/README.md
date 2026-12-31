@@ -1,0 +1,126 @@
+# Operation Avalanche measurements
+
+These tests use Release builds, disposable synthetic data, a loopback OpenSSH server and a relay on an M2 Mac mini with 8 GiB of RAM. The host ran macOS 27.3.1, Xcode 27.3, Swift 6.4.4 and OpenSSH 10.6p1. The [harness guide](../../AVALANCHE.md) describes the workloads, dependency pins and reproduction steps.
+
+Each time is a median with the minimum and maximum in parentheses. **n is the number of independent processes per arm**. Savings compare medians. CPU is client process time, which can exceed elapsed time. Footprint is the process peak including setup. Runs rotate the order of arms within each case. Compare rows within the same experiment only. A positive number in the savings column means a reduction. Several of these experiments precede subsequent correctness changes.
+
+Elapsed time starts before the selected operation's preparation. It ends when the worker and its required saves have drained. The verifier separately checks saved state and compares the entire destination manifest, including names, directories and file SHA-256s. Verified time includes those checks. In a cold run the timed operation opens its own connection. In a warm run setup already established that connection. The two have separate results throughout.
+
+## Saved queues
+
+These use the application's queue managers. The original selection path handles at most 100 downloads and the upload queue at most 500 entries. The new 10,000-file folder workload has no historical single-action time on that path. The larger widths labelled forced here are controls. They are independent of the shipping limits.
+
+The independent [Air queue measurements](../../AVALANCHE_AIR_QUEUE_324.md) cover foreground rendering on a stock iPad simulator. Admission fell in all 14 download pairs. Display callback gaps went in different directions across the first series and its replication. The Mac runner's main-actor probe cannot determine which frames would be displayed.
+
+[Individual measurements](selection.csv)
+
+| Change | Workload | n | Baseline seconds | Candidate seconds | Saved s | Factor | CPU s | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| #326 after #324 | selection 100 × 8 KiB, 0 ms cold | 6 | 0.272 (0.257–0.288) | 0.266 (0.256–0.280) | +0.006 | 1.02× | 0.31 → 0.31 | 10.9 → 10.9 |
+| #326 after #324 | selection 100 × 64 KiB, 10 ms warm | 6 | 2.507 (2.447–2.647) | 2.473 (2.392–2.585) | +0.034 | 1.01× | 0.98 → 0.94 | 10.7 → 10.6 |
+| #326 after #324 | selection 100 × 1 KiB, 40 ms cold | 6 | 2.052 (1.989–2.086) | 2.044 (2.004–2.058) | +0.008 | 1.00× | 0.56 → 0.56 | 10.4 → 10.3 |
+| #326 forced 100 | selection 100 × 8 KiB, 150 ms cold | 3 | 2.024 (1.995–2.041) | 2.029 (2.027–2.082) | -0.005 | 1.00× | 0.35 → 0.36 | 15.1 → 15.3 |
+| #326 forced 100 | selection 100 × 8 KiB, 150 ms warm | 3 | 1.421 (1.412–1.424) | 1.412 (1.394–1.414) | +0.009 | 1.01× | 0.37 → 0.38 | 15.0 → 15.0 |
+| #326 forced 100 | selection 100 × 8 KiB, 0 ms cold | 3 | 0.188 (0.183–0.200) | 0.183 (0.178–0.197) | +0.004 | 1.02× | 0.22 → 0.21 | 15.1 → 15.0 |
+| Parallel writes v8 | upload 100 × 1 KiB, 40 ms cold | 3 | 27.730 (27.499–27.804) | 2.509 (2.465–2.542) | +25.220 | 11.05× | 2.58 → 0.51 | 10.0 → 10.5 |
+| Parallel writes v8 | upload 100 × empty, 10 ms warm | 3 | 7.073 (7.006–7.180) | 0.719 (0.702–0.947) | +6.354 | 9.84× | 0.98 → 0.31 | 9.8 → 10.2 |
+| Parallel writes v8 | upload 100 × 1 KiB, 0 ms cold | 3 | 0.468 (0.458–0.537) | 0.340 (0.307–0.342) | +0.128 | 1.38× | 0.30 → 0.32 | 9.6 → 10.2 |
+| Parallel writes v8 | copy 20 × 8 KiB, 40 ms warm | 3 | 10.979 (10.781–10.996) | 1.399 (1.375–1.434) | +9.579 | 7.85× | 0.75 → 0.20 | 8.2 → 8.8 |
+| Parallel writes v8 | cross 20 × 8 KiB, 40 ms warm | 3 | 10.294 (10.231–10.338) | 1.420 (1.394–1.423) | +8.874 | 7.25× | 0.75 → 0.12 | 8.5 → 9.9 |
+| Paced reads v6 | selection 100 × 8 KiB, 150 ms cold | 3 | 6.797 (6.794–6.905) | 3.734 (3.717–3.822) | +3.064 | 1.82× | 1.11 → 0.63 | 11.5 → 12.9 |
+| Paced reads v6 | selection 100 × 16 KiB, 100 ms warm | 3 | 5.380 (5.380–5.467) | 5.390 (5.361–5.731) | -0.010 | 1.00× | 1.12 → 1.23 | 11.6 → 11.8 |
+| Paced reads v6 | download 100 × empty, 10 ms warm | 3 | 0.890 (0.850–0.953) | 0.892 (0.851–1.025) | -0.002 | 1.00× | 0.59 → 0.61 | 10.4 → 10.5 |
+| Smallest reads v7 | selection 100 × 64 B, 150 ms cold | 3 | 6.824 (6.804–6.877) | 4.658 (4.605–5.342) | +2.166 | 1.47× | 1.08 → 0.72 | 10.8 → 11.3 |
+| Smallest reads v7 | selection 100 × 64 B, 0 ms cold | 3 | 0.436 (0.428–0.485) | 0.444 (0.438–0.470) | -0.008 | 0.98× | 0.46 → 0.46 | 10.4 → 10.4 |
+| v7 at 16 Mbit/s | selection 100 × 64 B, 150 ms cold | 3 | 6.836 (6.829–6.879) | 4.644 (4.610–5.397) | +2.191 | 1.47× | 1.11 → 0.81 | 10.5 → 11.2 |
+| v7 at 16 Mbit/s with browsing | selection 100 × 64 B, 150 ms cold | 3 | 6.822 (6.813–6.824) | 6.113 (5.396–6.802) | +0.708 | 1.12× | 1.18 → 0.99 | 10.9 → 11.6 |
+| v7 at 4 Mbit/s with browsing | selection 100 × 64 B, 150 ms cold | 3 | 6.907 (6.892–6.949) | 6.875 (6.232–6.900) | +0.032 | 1.00× | 1.09 → 1.05 | 11.0 → 11.1 |
+
+The main gain in #326 is persistence cost. With 100 × 64 KiB at 10 ms, saves fell from 297 to 201 and process disk writes from 25.96 to 19.67 MB. End-to-end time improved about 1.4%. A larger automatic download window is a separate experiment. The 4 Mbit/s browsing comparison had high host load on seven of nine runs, including the additional arm in the CSV.
+
+## Journalled folders
+
+These include discovery, the folder manager, the private journal, verified capture of a picked upload source, transfer and finalisation. Runs at `f7083a6c` use automatic admission. The preconnected rows are laboratory controls. Each standalone app job uses a new private login. A cold selection and a cold folder therefore carry different work. The five- and ten-thousand-file series had two runs with one-minute host load above 10. All 42 folder samples verified.
+
+[Individual measurements](folder.csv)
+
+| Folder job | n | Wall s | Files/s | First s | Including verification s | CPU s | Peak MiB | Requests/file |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| folderget 100 × 8 KiB, 150 ms cold | 3 | 2.525 (2.510–2.529) | 39.6 | 2.290 | 2.556 | 0.40 | 14.5 | 10.11 |
+| folderput 100 × 1 KiB, 40 ms cold | 3 | 1.266 (1.259–1.269) | 79.0 | 0.796 | 1.307 | 0.20 | 12.0 | 13.07 |
+| folderget 100 × 8 KiB, 150 ms warm | 3 | 1.493 (1.468–1.517) | 67.0 | 1.261 | 1.521 | 0.28 | 14.3 | 10.11 |
+| folderput 100 × 1 KiB, 150 ms warm | 3 | 2.335 (2.309–2.346) | 42.8 | 1.621 | 2.365 | 0.42 | 13.6 | 13.07 |
+| folderget 1,000 × 1 KiB, 0 ms cold | 3 | 0.818 (0.783–0.832) | 1,221.8 | 0.112 | 0.944 | 1.21 | 11.7 | 10.02 |
+| folderput 1,000 × 1 KiB, 0 ms cold | 3 | 0.985 (0.967–1.028) | 1,015.1 | 0.220 | 1.171 | 1.00 | 11.4 | 13.01 |
+| folderget 100 × mixed, project, 40 ms cold | 3 | 2.456 (2.426–2.521) | 40.7 | 0.981 | 2.481 | 0.43 | 12.9 | 15.92 |
+| folderput 100 × mixed, project, 40 ms cold | 3 | 4.399 (4.388–4.458) | 22.7 | 2.238 | 4.443 | 0.50 | 13.9 | 17.29 |
+| folderget 1,000 × 1 KiB, tree, 10 ms warm | 3 | 2.561 (2.553–2.565) | 390.4 | 0.393 | 2.716 | 1.67 | 11.9 | 11.54 |
+| folderput 1,000 × 1 KiB, tree, 10 ms warm | 3 | 3.900 (3.879–3.961) | 256.4 | 1.201 | 4.130 | 1.41 | 11.9 | 13.90 |
+| folderget 5,000 × 1 KiB, 0 ms cold | 3 | 3.816 (3.542–3.992) | 1,310.4 | 0.121 | 4.803 | 6.30 | 14.8 | 10.01 |
+| folderput 5,000 × 1 KiB, 0 ms cold | 3 | 4.862 (4.782–4.929) | 1,028.3 | 0.826 | 5.862 | 5.14 | 14.4 | 13.00 |
+| folderget 10,000 × 1 KiB, 0 ms cold | 3 | 7.263 (7.166–7.626) | 1,376.8 | 0.136 | 9.011 | 12.18 | 18.2 | 10.01 |
+| folderput 10,000 × 1 KiB, 0 ms cold | 3 | 13.303 (11.661–13.423) | 751.7 | 4.233 | 19.597 | 10.67 | 18.4 | 13.00 |
+
+## Controlled experiments
+
+The table isolates one change per paired series. The early-opening experiment starts a second channel handshake while the root is listed or prepared. The 100-file limit and 1 MiB allowance are fixed in both arms. Temporary lookup indexes are rebuilt from durable rows. They retain the identity digest, transaction settings, journal rebuild and exact name verification.
+
+[Individual measurements](experiments.csv)
+
+| Change | Workload | n | Baseline seconds | Candidate seconds | Saved s | Factor | CPU s | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Open second channel earlier | folderget 100 × 8 KiB, 150 ms cold | 3 | 3.001 (2.976–3.023) | 2.587 (2.548–2.596) | +0.415 | 1.16× | 0.45 → 0.40 | 14.0 → 14.4 |
+| Open second channel earlier | folderget 100 × 8 KiB, 150 ms warm | 3 | 1.879 (1.862–1.894) | 1.458 (1.450–1.487) | +0.421 | 1.29× | 0.37 → 0.21 | 14.3 → 14.3 |
+| Open second channel earlier | folderput 100 × 1 KiB, 40 ms cold | 3 | 1.155 (1.146–1.160) | 1.030 (1.021–1.032) | +0.125 | 1.12× | 0.25 → 0.25 | 12.7 → 12.3 |
+| Open second channel earlier | folderput 100 × 1 KiB, 150 ms warm | 3 | 2.784 (2.782–2.795) | 2.322 (2.268–2.331) | +0.462 | 1.20× | 0.45 → 0.43 | 12.8 → 12.4 |
+| Open second channel earlier | folderget 1,000 × 1 KiB, 0 ms cold | 3 | 0.710 (0.708–0.731) | 0.706 (0.703–0.710) | +0.004 | 1.01× | 1.12 → 1.12 | 14.1 → 13.8 |
+| Open second channel earlier | folderput 1,000 × 1 KiB, 0 ms cold | 3 | 0.856 (0.841–0.893) | 0.850 (0.850–0.876) | +0.005 | 1.01× | 1.10 → 1.06 | 13.2 → 13.1 |
+| Journal lookup locality | folderget 10,000 × 1 KiB, 0 ms cold | 3 | 6.429 (6.366–6.531) | 6.231 (6.222–6.269) | +0.197 | 1.03× | 11.09 → 10.86 | 18.2 → 18.6 |
+| Journal lookup locality | folderput 10,000 × 1 KiB, 0 ms cold | 3 | 8.279 (8.014–8.538) | 8.121 (8.066–8.347) | +0.158 | 1.02× | 10.74 → 10.55 | 17.4 → 18.1 |
+| Journal lookup locality | folderget 50,000 × 1 KiB, 0 ms cold | 2 | 37.382 (34.935–39.829) | 32.123 (31.965–32.281) | +5.259 | 1.16× | 59.18 → 55.98 | 45.7 → 48.6 |
+| Journal lookup locality | folderput 50,000 × 1 KiB, 0 ms cold | 2 | 56.502 (55.805–57.199) | 55.041 (54.701–55.381) | +1.461 | 1.03× | 58.09 → 56.90 | 44.5 → 47.1 |
+| Dropped reply-table experiment | selection 100 × 8 KiB, 150 ms cold | 3 | 2.164 (2.156–2.252) | 2.182 (2.171–2.226) | -0.017 | 0.99× | 0.50 → 0.55 | 15.0 → 15.6 |
+| Dropped READDIR experiment | walk 100 × 1 KiB, project, 40 ms warm | 3 | 2.165 (2.157–2.201) | 2.169 (2.139–2.276) | -0.004 | 1.00× | 0.42 → 0.45 | 9.5 → 9.5 |
+| Dropped READDIR experiment | walk 1,000 × 1 KiB, tree, 0 ms cold | 3 | 1.277 (1.277–1.479) | 1.363 (1.271–1.376) | -0.086 | 0.94× | 2.79 → 2.66 | 12.6 → 12.8 |
+
+At 50,000 files the derived indexes reduced process disk writes from 2,045 to 571 MB for downloads and 1,758 to 509 MB for uploads. The two samples per arm only provide preliminary timing evidence. The alternative pending-reply table improved a component operation from 2,741 ns to 96 ns, with no material transfer benefit. Starting short listings with fewer requests reduced READDIRs on the project fixture from 360 to 96 without improving wall time. We excluded both changes.
+
+## Fixed-window research
+
+Tests at `9012925a` use one file channel, a second channel for discovery and the same byte budget. Width is the number of admitted files, independently of numbered SFTP requests. The backing macOS process has a high descriptor limit. Smaller process or server limits can make the largest settings inappropriate. No device result follows from these measurements.
+
+[Individual measurements](windows.csv)
+
+| Change | Workload | n | Baseline seconds | Candidate seconds | Saved s | Factor | CPU s | Peak MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 100 → 256, browser idle | folderget 1,000 × 1 KiB, 150 ms cold | 3 | 9.517 (9.487–9.564) | 4.955 (4.951–4.987) | +4.562 | 1.92× | 2.54 → 1.66 | 14.5 → 20.2 |
+| 100 → 512, browser idle | folderget 1,000 × 1 KiB, 150 ms cold | 3 | 9.517 (9.487–9.564) | 4.042 (3.998–4.071) | +5.475 | 2.35× | 2.54 → 1.54 | 14.5 → 30.3 |
+| 100 → 256, browsing | folderget 1,000 × 1 KiB, 150 ms cold | 3 | 9.496 (9.482–9.522) | 4.960 (4.934–4.996) | +4.536 | 1.91× | 2.08 → 1.64 | 14.5 → 20.4 |
+| 100 → 512, browsing | folderget 1,000 × 1 KiB, 150 ms cold | 3 | 9.496 (9.482–9.522) | 4.003 (3.929–4.022) | +5.493 | 2.37× | 2.08 → 1.56 | 14.5 → 30.3 |
+| 100 → 256, uncapped | folderget 10,000 × 1 KiB, 150 ms cold | 3 | 80.022 (80.007–83.029) | 32.926 (32.858–32.992) | +47.096 | 2.43× | 22.39 → 15.28 | 20.0 → 27.0 |
+| 100 → 512, uncapped | folderget 10,000 × 1 KiB, 150 ms cold | 3 | 80.022 (80.007–83.029) | 18.198 (17.905–18.578) | +61.824 | 4.40× | 22.39 → 13.98 | 20.0 → 38.2 |
+
+Both browser comparisons used a 16 Mbit/s connection with 2 ms jitter. During concurrent directory browsing the medians of per-run p95 listing latency at 100, 256 and 512 were 341, 342 and 349 ms. With the idle browser the first completed file at 512 arrived about 0.21 seconds later than at 100. The CSV includes one-run exploration of the intermediate widths. These results motivate a bounded adaptive policy, subject to separate tests with restrictive servers.
+
+In the 10,000-file series, verified wall time fell from 83.649 s at 100 slots to 35.748 s at 256 and 20.582 s at 512. The median time to the first file remained close to 2.28 s at all three widths. Client process energy rose from 31.22 to 40.06 and 45.39 J. One of the nine runs started above a one-minute load of 10, at width 256. At 512 the worst observed main-actor lateness across runs was 56.1 ms. It was 17.7 ms in the median run. This is a reason to test a lower cap. It is not a count of dropped frames.
+
+Five dependent turns per file at 150 ms put the idealised transfer phase at 75 s with 100 slots, 30 s with 256, and 15 s with 512. Add roughly seven turns to set up a fresh SFTP channel and the time to obtain the first safe page. The first-file and final-time measurements show why width helps long jobs much more than short ones. These are bounds for this design. They assume no server stalls, perfectly aligned groups, and sufficient bandwidth.
+
+## Interruption and recovery
+
+For each trial the harness requested a cut after at least 5,000 of 10,000 files were durable. Each row below represents one fresh fixture, build `f7083a6c`. The counter can advance while a disconnect drains. Each successful restart compared all 10,000 files to the expected tree. It also checked that no published file had been replaced. Killing the macOS XCTest process tests journal recovery independently of the iOS lifecycle.
+
+| Direction and cut | Durable before retry | Existing names confirmed by review | Final outcome |
+|---|---:|---:|---|
+| Download, disconnect | 5,092 | — | 10,000 verified |
+| Download, process killed | 5,025 | — | 10,000 verified |
+| Upload, disconnect | 5,171 | 13 | 10,000 verified |
+| Upload, process killed | 5,025 | 3 | 10,000 verified |
+| Upload, strict disconnect control | 5,133 | 0 | Refused with 19 unresolved |
+| Upload, strict process-kill control | 5,153 | 0 | Refused with 31 unresolved |
+
+The two strict controls deliberately lacked permission to reconcile uncertain uploads. Both exited unsuccessfully. Each reported exactly the unresolved cohort with an unchanged journal and output. Neither is a successful transfer sample. The two successful upload trials explicitly authorised verification of the displayed cohort. A matching final file can only be considered for a recorded publication intent. A private-write intent can only authorise checking the private file. SFTP v3 cannot prove which writer created an independently matching final file.
+
+## Interpreting the CSV files
+
+Each row identifies the series, acquisition order, repetition, label, workload, shaping and load. Revision, executable and expected-manifest identifiers are abbreviated. Fields ending in MS are milliseconds. Disk MB is decimal. Peak MiB is binary. CPU, energy and disk counts describe the client process, excluding the verifier. The relay counts encrypted TCP stream bytes during the interval. Requests include expected EOF and missing-name replies. Outstanding counts include other SFTP work captured in the same process. Browser samples are included only where requested. A blank field means that the metric was unavailable or inapplicable. A shutdown error occurs after the measured interval and is retained as a qualification even if verification succeeded.
