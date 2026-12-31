@@ -363,6 +363,116 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
+    func testRenewalVetoesRefillsAtTheLastPayloadWithoutWaitingForClose() {
+        let start = ContinuousClock.now
+        for slow in [false, true] {
+            for reverse in [false, true] {
+                var window = candidate()
+                burst(&window, at: start)
+                XCTAssertEqual(window.files, 192)
+                let ids = (0..<192).map { _ in UUID() }
+                // The first 96 alone would fail in both cases. Only one
+                // complete group delivers 191 KiB in 143.25 ms (1.30 MiB/s).
+                let offsets = ids.indices.map { i in
+                    Duration.microseconds(slow || i < 96 ? i * 750 : 72_000 + (i - 96) * 100)
+                }
+                let wave = start + .milliseconds(500)
+                for i in ids.indices {
+                    let opened = wave + offsets[i]
+                    XCTAssertTrue(window.admit(size: 1024, resume: false, active: i, reserved: UInt64(i) * 1024, at: opened))
+                    window.observe(.init(totalBytes: 1024), id: ids[i], size: 1024, at: opened)
+                }
+                for i in ids.indices {
+                    window.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: ids[i], size: 1024,
+                                   at: wave + .milliseconds(150) + offsets[i])
+                    if i == 95 { XCTAssertEqual(window.files, 192, "The other half may still recover the rate") }
+                }
+                XCTAssertEqual(window.files, slow ? 100 : 192)
+
+                let order = reverse ? Array(ids.reversed()) : ids
+                let firstClose = wave + .milliseconds(300) + (reverse ? offsets[191] : .zero)
+                var active = ids.count
+                var refills = 0
+                for (i, id) in order.enumerated() {
+                    let close = firstClose + offsets[i]
+                    window.observe(.init(receivedBytes: 1024, totalBytes: 1024, isComplete: true), id: id, size: 1024, at: close)
+                    window.finish(id, size: 1024, resume: false, completed: true, at: close)
+                    active -= 1
+                    guard i < 191 else { break }
+                    if window.admit(size: 1024, resume: false, active: active, reserved: UInt64(active) * 1024, at: close) {
+                        active += 1
+                        refills += 1
+                    }
+                    if i == 190 { XCTAssertEqual(window.files, slow ? 100 : 192, "One CLOSE is still outstanding") }
+                }
+                XCTAssertEqual(refills, slow ? 99 : 191, "Only ordinary slots can refill after the measured slowdown")
+                XCTAssertEqual(window.files, slow ? 100 : 256)
+            }
+        }
+    }
+
+    func testDisjointReplyCannotHideTheNinetySixthOverlappingPayload() {
+        let start = ContinuousClock.now
+        for reordered in [false, true] {
+            var window = candidate()
+            burst(&window, at: start)
+            let ids = (0..<97).map { _ in UUID() }
+            let opened = DownloadProgress(totalBytes: 1024)
+            let payload = DownloadProgress(receivedBytes: 1024, totalBytes: 1024)
+            for i in 0..<95 {
+                window.observe(opened, id: ids[i], size: 1024, at: start + .milliseconds(500) + .microseconds(i * 100))
+            }
+            window.observe(opened, id: ids[95], size: 1024, at: start + .milliseconds(640))
+            for i in 0..<95 {
+                window.observe(payload, id: ids[i], size: 1024, at: start + .milliseconds(650) + .microseconds(i * 100))
+            }
+            window.observe(opened, id: ids[96], size: 1024, at: start + .milliseconds(660))
+            if reordered { window.observe(payload, id: ids[96], size: 1024, at: start + .milliseconds(785)) }
+            XCTAssertEqual(window.files, 192)
+            window.observe(payload, id: ids[95], size: 1024, at: start + .milliseconds(790))
+            XCTAssertEqual(window.files, 100, "The first 96 READs overlapped and delivered 95 KiB in 140 ms")
+            if !reordered { window.observe(payload, id: ids[96], size: 1024, at: start + .milliseconds(810)) }
+            XCTAssertEqual(window.files, 100)
+        }
+    }
+
+    func testHeldFastPublicationsCannotHideOrUndoALaterSlowdown() {
+        let start = ContinuousClock.now
+        for spacing in [100, 500, 750] {
+            var window = candidate()
+            for i in 0..<3 { burst(&window, at: start + .milliseconds(500 * i)) }
+            XCTAssertEqual(window.files, 384)
+            let wave = start + .milliseconds(1500)
+            let groups = (0..<2).map { _ in (0..<192).map { _ in UUID() } }
+            for (group, ids) in groups.enumerated() {
+                let first = wave + .milliseconds(group * 180)
+                let step = Duration.microseconds(group == 0 ? 100 : spacing)
+                for i in ids.indices {
+                    let active = group * 192 + i
+                    let opened = first + step * i
+                    XCTAssertTrue(window.admit(size: 1024, resume: false, active: active, reserved: UInt64(active) * 1024, at: opened))
+                    window.observe(.init(totalBytes: 1024), id: ids[i], size: 1024, at: opened)
+                }
+                for i in ids.indices {
+                    window.observe(.init(receivedBytes: 1024, totalBytes: 1024), id: ids[i], size: 1024,
+                                   at: first + .milliseconds(150) + step * i)
+                }
+            }
+            let ceiling = spacing == 100 ? 384 : (spacing == 500 ? 256 : 100)
+            XCTAssertEqual(window.files, ceiling, "Both groups are still awaiting CLOSE")
+            for (group, ids) in groups.enumerated() {
+                let close = wave + .milliseconds(500 + group * 130)
+                for id in ids {
+                    window.observe(.init(receivedBytes: 1024, totalBytes: 1024, isComplete: true), id: id, size: 1024, at: close)
+                    window.finish(id, size: 1024, resume: false, completed: true, at: close)
+                }
+                XCTAssertEqual(window.files, spacing == 100 ? 512 : ceiling)
+            }
+            XCTAssertFalse(window.admit(size: 1024, resume: false, active: 100, reserved: 100 * 1024,
+                                        at: wave + .milliseconds(1701)), "The second group opened before the previous award")
+        }
+    }
+
     func testEarlierOpenKeepsItsDeadlineAndCanVetoTheNextBurst() {
         var window = candidate()
         let start = ContinuousClock.now

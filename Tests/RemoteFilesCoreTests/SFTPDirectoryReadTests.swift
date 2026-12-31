@@ -562,9 +562,10 @@ final class SFTPDirectoryReadTests: XCTestCase {
                 }
                 addTeardownBlock { first.cancel(); await reply.open() }
                 try await waitUntil("the unanswered sibling") {
-                    recorder.requests.contains("held") || returned.isSet
+                    (recorder.requests.contains("held") && batch.downloadCheckFailed.isSet) || returned.isSet
                 }
                 XCTAssertTrue(recorder.requests.contains("held"))
+                XCTAssertTrue(batch.downloadCheckFailed.isSet)
 
                 // A complete GET on the very same channel is a barrier after the denial. The
                 // rejected operation must still own its slot and, after OPEN, its file handle.
@@ -591,6 +592,59 @@ final class SFTPDirectoryReadTests: XCTestCase {
                 XCTAssertEqual(metrics.fileOperations, 1)
                 XCTAssertEqual(metrics.sftpChannels, 1)
             }
+        }
+    }
+
+    @MainActor
+    func testFolderGETStopsWideRefillsBeforeRejectedMetadataDrains() async throws {
+        for phase in FakeDirectory.RejectedLookup.allCases {
+            let reply = ListingGate()
+            let script = FakeDirectory(entries: [], emptyFile: "/fake/blocked", rejectedLookup: (phase, reply))
+            let (service, profile, recorder) = try await transferWalk(script)
+            let keys = await service.trustedHostKeys(for: profile)
+            let job = FolderTransfer(profile: profile, name: "fake", remotePath: "/fake", direction: .download,
+                                     trusted: try XCTUnwrap(keys))
+            let peers = ReadPeers()
+            let transport = CheckedFolderService(live: FolderSFTPService(job, service), peers: peers)
+            let queue = try FolderTransferManager(directory: temporaryURL())
+            queue.availableBytes = { _ in Int64.max }
+            queue.setForeground(true, sceneID: UUID())
+            try queue.start(job, source: nil, service: transport)
+            addTeardownBlock { @MainActor in
+                queue.cancel(job.id)
+                await peers.begin.open()
+                await peers.first.open()
+                await peers.middle.open()
+                await peers.last.open()
+                await reply.open()
+                try await waitUntil { queue.activeID == nil }
+            }
+            try await waitUntil("one hundred files admitted") { peers.started.value == 99 || queue.activeID == nil }
+            await peers.begin.open()
+            try await waitUntil("the denial before any peer completes") {
+                (recorder.requests.contains("held") && transport.live.downloadCheckFailed) || queue.activeID == nil
+            }
+            await peers.first.open()
+            try await waitUntil("the scheduler to see the denial") {
+                peers.backedOff.isSet || peers.started.value > 99 || queue.activeID == nil
+            }
+            XCTAssertTrue(peers.backedOff.isSet)
+            // Keep 30 peers and the failed file charged. Exactly one more fits.
+            // The last 28 files must each wait for the previous file to finish.
+            await peers.middle.open()
+            try await waitUntil("all 28 refills") { peers.completed.value == 97 || queue.activeID == nil }
+            XCTAssertEqual(peers.completedAtRefill.values, Array(69..<97))
+            await peers.last.open()
+            try await waitUntil("all successful peers") { peers.completed.value == 127 || queue.activeID == nil }
+            XCTAssertEqual(queue.activeID, job.id)
+            XCTAssertFalse(peers.returned.isSet)
+            await reply.open()
+            try await waitUntil("the held metadata and channel to drain") { queue.activeID == nil }
+            let result = try XCTUnwrap(queue.items.first)
+            XCTAssertEqual(result.failed, 1)
+            XCTAssertEqual(result.completedFiles, 127)
+            XCTAssertEqual(result.bytes, 127)
+            XCTAssertEqual(recorder.requests.filter { $0 == "close" }.count, phase == .afterOpen ? 1 : 0)
         }
     }
 
@@ -672,7 +726,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
             let keys = await service.trustedHostKeys(for: profile)
             let job = FolderTransfer(profile: profile, name: "fake", remotePath: "/fake", direction: .upload,
                                      trusted: try XCTUnwrap(keys))
-            let transport = PausedPUT(live: FolderSFTPService(job, service))
+            let transport = CheckedFolderService(live: FolderSFTPService(job, service))
             let root = temporaryURL(), source = try temporaryFolder()
             try Data([1]).write(to: source.appendingPathComponent("file"))
             let queue = try FolderTransferManager(directory: root)
@@ -1292,9 +1346,23 @@ private struct LinkUpload: Sendable {
     }
 }
 
-/// Use the real folder PUT and worker journal. Only directory creation is stubbed.
-private struct PausedPUT: FolderTransferService {
+private struct ReadPeers: Sendable {
+    let begin = ListingGate(), first = ListingGate(), middle = ListingGate(), last = ListingGate()
+    let started = LockedCount(), completed = LockedCount(), completedAtRefill = LockedList<Int>()
+    let backedOff = LockedTestFlag(), returned = LockedTestFlag()
+}
+
+/// Real PUT or rejected GET against the scripted server. Control unrelated peers
+/// locally so their completion order does not depend on network or disk timing.
+private struct CheckedFolderService: FolderTransferService, FolderTransferTimingReporting {
     let live: FolderSFTPService
+    var peers: ReadPeers?
+    var folderTiming: FolderTransferTiming { live.folderTiming }
+    var downloadCheckFailed: Bool {
+        guard live.downloadCheckFailed else { return false }
+        _ = peers?.backedOff.setOnce()
+        return true
+    }
     let attempts = LockedList<FolderUploadAttempt>()
     let cancelled = LockedTestFlag()
 
@@ -1323,13 +1391,33 @@ private struct PausedPUT: FolderTransferService {
         }
     }
     func list(_ path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
-        throw FolderTransferFailure.invalid
+        guard peers != nil else { throw FolderTransferFailure.invalid }
+        folderTiming.record(lookup: .milliseconds(150), followUp: .milliseconds(150))
+        let names = ["blocked"] + (1...127).map { "peer-\($0)" }
+        try await receive(names.map { RemoteEntry(name: $0, path: path + "/" + $0, kind: .file, size: 1) })
     }
     func confirm(_ path: String, id: UUID) async throws -> Bool { throw FolderTransferFailure.invalid }
     func release(_ path: String, id: UUID) async throws { throw FolderTransferFailure.invalid }
     func details(_ path: String) async throws -> TransferSourceVersion { throw FolderTransferFailure.invalid }
     func get(_ path: String, into url: URL, size: UInt64?, date: Date?, limit: Int, resume: RemoteFileVersion?,
-             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry { throw FolderTransferFailure.invalid }
+             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        guard let peers else { throw FolderTransferFailure.invalid }
+        if path == "/fake/blocked" {
+            await peers.begin.wait()
+            defer { _ = peers.returned.setOnce() }
+            return try await live.get(path, into: url, size: size, date: date, limit: limit, resume: resume, progress: progress)
+        }
+        switch peers.started.add(1) {
+        case 1: await peers.first.wait()
+        case 2...69: await peers.middle.wait()
+        case 70...99: await peers.last.wait()
+        default: peers.completedAtRefill.add(peers.completed.value)
+        }
+        try Task.checkCancellation()
+        try Data([1]).write(to: url, options: .protectedUnlessOpen)
+        peers.completed.increment()
+        return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file, size: 1, modifiedAt: date)
+    }
     func reconcile(_ members: [FolderMember], in locations: FolderLocal,
                    directories: [Data: UUID]) async throws -> [UUID: FolderPublicationResult] { throw FolderTransferFailure.invalid }
 }

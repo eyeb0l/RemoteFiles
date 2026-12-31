@@ -218,30 +218,55 @@ struct SmallDownloadPacing {
     /// Arrival evidence can only veto a refill. Retain it across CLOSEs so the fastest
     /// sixteen finishes cannot hide a slower tail. Timestamps precede the main-actor hop.
     private mutating func recordArrival(_ sample: Sample, in window: Window) {
-        let index = arrivals.firstIndex { $0.arrival > sample.arrival } ?? arrivals.endIndex
+        // A short local READ cannot qualify. The latency checks on live and pending
+        // grants still see it in reads, without maintaining a rate history on the LAN.
+        guard sample.latency >= window.minimumLatency else { return }
+        let evicting = arrivals.count == window.maximumFiles
+        if evicting { arrivals.removeFirst() }
+        let index = arrivals.lastIndex { $0.arrival <= sample.arrival }.map { $0 + 1 } ?? 0
         arrivals.insert(sample, at: index)
-        if arrivals.count > window.maximumFiles { arrivals.removeFirst() }
         // The initial sixteen get their whole burst to qualify. After that a separate
         // group with enough measured payload can revoke credit before its first CLOSE.
-        guard arrivals.count >= Self.initialFiles, let last = arrivals.last else { return }
-        var latestStart = last.sent, shortest = last.latency, delivered: UInt64 = 0
+        guard arrivals.count >= Self.initialFiles else { return }
+        // Usually just the new endpoint. Replay affected groups for delayed callbacks,
+        // skipping the first fifteen endpoints while the original history is intact.
+        let firstEnd = evicting ? index : max(index, Self.initialFiles - 1)
+        for end in firstEnd..<arrivals.endIndex where arrivals[end].sent < sample.arrival {
+            if slowDelivery(through: end, in: window) { reset(); return }
+        }
+    }
+
+    private func slowDelivery(through end: Int, in window: Window) -> Bool {
+        let last = arrivals[end]
+        var latestStart = last.sent, shortest = last.latency, bytes: UInt64 = 0, count = 0
+        func include(_ read: Sample) {
+            latestStart = max(latestStart, read.sent)
+            shortest = min(shortest, read.latency)
+            bytes += read.bytes
+            count += 1
+        }
         var slow = false
-        for (gaps, first) in arrivals.reversed().enumerated() {
-            // Every READ in the sample must have been in flight together. Never
-            // charge the interval between disjoint waves against the payload rate.
-            latestStart = max(latestStart, first.sent)
-            guard latestStart < first.arrival else { break }
-            shortest = min(shortest, first.latency)
-            let full = gaps + 1 >= Self.initialFiles
+        for index in (0...end).reversed() {
+            let first = arrivals[index]
+            guard last.sent < first.arrival else { break }
+            if latestStart >= first.arrival {
+                // A younger READ overtook the last one. The previous group cannot
+                // grow. Rebuild with only the READs in flight at this earlier reply.
+                if slow { return true }
+                latestStart = first.sent; shortest = first.latency; bytes = 0; count = 0
+                for peer in arrivals[index...end].dropFirst() where peer.sent < first.arrival { include(peer) }
+            }
+            include(first)
+            let delivered = bytes - first.bytes // The first arrival only starts the clock.
+            let full = count >= Self.initialFiles
             let measured = window.rateCheck.map { delivered >= $0.minimumBytes } ?? false
             let span = first.arrival.duration(to: last.arrival)
             slow = (full || measured) && window.tooSlow(delivered: delivered, span: span, shortest: shortest)
             // Prefer a full sample over a few uneven gaps. Check every full suffix
             // so an earlier cluster of fast replies cannot conceal a slowing tail.
-            if full && slow { break }
-            delivered += first.bytes // The first arrival starts the clock and contributes no timed bytes.
+            if full && slow { return true }
         }
-        if slow { reset() }
+        return slow
     }
 
     mutating func completed(_ id: UUID, bytes: UInt64) {
@@ -350,7 +375,8 @@ public final class DownloadManager {
             self.leader = leader; self.service = service; self.batch = batch; self.overlapped = overlapped
         }
         func serves(_ item: ManagedDownload, by other: (any RemoteFileService)?) -> Bool {
-            item.profile == leader.profile && OfflinePin.routeKey(item.profile) == OfflinePin.routeKey(leader.profile)
+            batch?.downloadCheckFailed.isSet != true &&
+                item.profile == leader.profile && OfflinePin.routeKey(item.profile) == OfflinePin.routeKey(leader.profile)
                 && other.map { $0 as AnyObject === service as AnyObject } == true
         }
     }

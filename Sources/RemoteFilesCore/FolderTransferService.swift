@@ -27,6 +27,22 @@ protocol FolderTransferService: Sendable {
 /// larger file window. A restored job may have no directory work left.
 protocol FolderTransferTimingReporting: Sendable {
     var folderTiming: FolderTransferTiming { get }
+    var downloadCheckFailed: Bool { get }
+}
+
+extension FolderTransferTimingReporting {
+    var downloadCheckFailed: Bool { false }
+}
+
+/// An absent marker is a successful cleanup, but supplies no RMDIR timing.
+protocol FolderMarkerRetirementReporting: FolderTransferService {
+    func retireMarkerIfPresent(_ path: String, id: UUID) async throws -> Bool
+}
+
+extension FolderMarkerRetirementReporting {
+    func release(_ path: String, id: UUID) async throws {
+        _ = try await retireMarkerIfPresent(path, id: id)
+    }
 }
 
 struct FolderTransferTiming: Sendable {
@@ -90,11 +106,12 @@ struct FolderMarkerRemoval: Sendable {
     }
 }
 
-struct FolderSFTPService: FolderTransferService, FolderTransferTimingReporting {
+struct FolderSFTPService: FolderMarkerRetirementReporting, FolderTransferTimingReporting {
     let job: FolderTransfer
     let host: SFTPRemoteFileService
     let folderTiming = FolderTransferTiming()
     private let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+    var downloadCheckFailed: Bool { batch.downloadCheckFailed.isSet }
 
     init(_ job: FolderTransfer, _ service: MultiHostFileService) {
         self.job = job
@@ -156,10 +173,12 @@ struct FolderSFTPService: FolderTransferService, FolderTransferTimingReporting {
         try await check(path, id: id, removal: nil)
     }
 
-    func release(_ path: String, id: UUID) async throws {
+    func retireMarkerIfPresent(_ path: String, id: UUID) async throws -> Bool {
+        var removed = false
         try await FolderMarkerRemoval.withDrain(close: { await host.closeSessionPreservingUnlockedIdentities() }) { removal in
-            _ = try await check(path, id: id, removal: removal)
+            removed = try await check(path, id: id, removal: removal)
         }
+        return removed
     }
 
     private func check(_ path: String, id: UUID, removal: FolderMarkerRemoval?) async throws -> Bool {

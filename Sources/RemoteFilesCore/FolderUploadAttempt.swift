@@ -124,14 +124,6 @@ final class FolderUploadAttempt: @unchecked Sendable {
         }
     }
 
-    #if REMOTEFILES_SFTP_BENCHMARK
-    private var observer: FolderPutOccupancy.Observer?
-    var occupancy: FolderPutOccupancy.Observer? {
-        get { lock.withLock { observer } }
-        set { lock.withLock { observer = newValue } }
-    }
-    #endif
-
     /// Do this even when cancelled, before asking about another name or
     /// waiting for a fallback slot. A later RENAME needs its own new intent.
     func publicationFailed(_ error: Error) async throws {

@@ -2,44 +2,6 @@
 import Foundation
 @testable import RemoteFilesCore
 
-extension TransferBenchmarks.Request {
-    func putOccupancyArm(_ value: String?) throws -> FolderPutOccupancy.Arm? {
-        guard let value else { return nil }
-        guard let arm = FolderPutOccupancy.Arm(rawValue: value), mode == "folderput",
-              observe, width == nil, credit == nil, omitListedSizes != true else {
-            throw Failure("PUT occupancy requires A or B with an automatic, request-counted folder upload")
-        }
-        return arm
-    }
-
-    func validatePutOccupancy(arm: FolderPutOccupancy.Arm, settings: [String: Int], metrics: [String: Double],
-                              outstanding: Int?) throws {
-        let engaged = metrics["putStaged"] == 1
-        let ceiling = engaged ? FolderPutOccupancy.total : FolderFileWindow.distantFiles
-        try require(settings["labPutOccupancy"] == (arm == .control ? 1 : 2) && settings["credit"] == 1 << 20 &&
-                    (settings["peakFiles"] ?? Int.max) <= ceiling && metrics["putAdmissions"] == Double(count) &&
-                    metrics["putFinished"] == Double(count) && (1.0...160.0).contains(metrics["putPeakReview"] ?? 0) &&
-                    metrics["putRemainingFiles"] == 0 && metrics["putRemainingWaits"] == 0 &&
-                    metrics["putRemainingRequests"] == 0 && metrics["putRemainingProgressDebt"] == 0 &&
-                    outstanding != nil, "Incomplete or unbounded PUT accounting")
-        guard engaged else {
-            try require(metrics["putStaged"] == 0 && metrics["putAbove100"] == 0, "Unexpected staged admissions")
-            return
-        }
-        func bounded(_ key: String, _ maximum: Int) -> Bool {
-            guard let value = metrics[key] else { return false }
-            return value > 0 && value <= Double(maximum)
-        }
-        // The process-wide Citadel recorder includes the separate browsing connection.
-        try require(arm == .staged && metrics["putTinyACKs"] == Double(count) &&
-                    bounded("putPeakCharged", FolderPutOccupancy.total) && bounded("putPeakBytes", 1 << 20) &&
-                    bounded("putPeakPreflight", FolderPutOccupancy.probes) && bounded("putPeakFront", FolderPutOccupancy.front) &&
-                    bounded("putPeakHandleReservations", FolderPutOccupancy.front) &&
-                    bounded("putPeakRequestReservations", FolderPutOccupancy.requests) &&
-                    (browse || (outstanding ?? Int.max) <= FolderPutOccupancy.requests), "Invalid staged PUT measurements")
-    }
-}
-
 extension TransferBenchmarks {
     /// Construction uses the same host and key checks as the product. For the
     /// warm control only, authenticate the pinned job connection before timing.
@@ -79,14 +41,9 @@ extension TransferBenchmarks {
         }
         let override = setup.request.width.map { ($0, setup.request.credit ?? 1 << 20) }
         let omitSizes = setup.request.omitListedSizes == true
-        let probe = setup.putArm.map { arm in
-            FolderPutOccupancy.Probe(arm: arm) { time.recordPutOccupancy($0) }
-        }
         try FolderTransferWorker.$window.withValue(override) {
             try FolderTransferWorker.$omitListedSizes.withValue(omitSizes) {
-                try FolderTransferWorker.$putOccupancy.withValue(probe) {
-                    try manager.start(job, source: job.direction == .upload ? setup.source : nil, service: task.transport)
-                }
+                try manager.start(job, source: job.direction == .upload ? setup.source : nil, service: task.transport)
             }
         }
         time.mark("enqueuedMS")
@@ -98,18 +55,6 @@ extension TransferBenchmarks {
                     "journalCommits": manager.benchmarkStats.commits, "journalChanges": manager.benchmarkStats.changes,
                     "peakFiles": manager.benchmarkStats.peak, "parentSaves": saves, "parentBytes": encoded]
         if omitSizes { settings["labOmitListedSizes"] = 1 }
-        if let arm = setup.putArm {
-            settings["labPutOccupancy"] = arm == .control ? 1 : 2
-            settings["labPutOccupancyVersion"] = 1
-            if arm == .staged {
-                settings["labPutMaxFilesAndDebt"] = FolderPutOccupancy.total
-                settings["labPutMaxFront"] = FolderPutOccupancy.front
-                settings["labPutMaxProbes"] = FolderPutOccupancy.probes
-                settings["labPutMaxRequests"] = FolderPutOccupancy.requests
-                settings["labPutMinimumFiles"] = FolderPutOccupancy.minimumFiles
-                settings["labPutRequiredCompletions"] = FolderPutOccupancy.qualifyingCompletions
-            }
-        }
         return {
             try require(saves > 0 && manager.persistenceError == nil && completions == setup.request.count &&
                         final.files == setup.request.count && final.completedFiles == final.files &&

@@ -24,16 +24,6 @@ struct FolderFileWindow {
     let activity: Activity
     private(set) var expanded = false
     var trackingTinyReads: Bool { tiny != nil }
-    #if REMOTEFILES_SFTP_BENCHMARK
-    var put: FolderPutOccupancy?
-
-    mutating func configurePut(files count: Int, skipped: Int) {
-        guard put != nil else { return }
-        let width = files, sample = latency, alone = activity.alone, available = capacity
-        put?.configure(files: count, skipped: skipped, width: width, latency: sample,
-                       alone: alone, capacity: available)
-    }
-    #endif
 
     init(fixed: (files: Int, bytes: Int)? = nil, restoring: Bool = false, activity: Activity = .shared,
          clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, capacity: (@Sendable () -> Int)? = nil) {
@@ -93,17 +83,7 @@ struct FolderFileWindow {
                 }
             }
         }
-        #if REMOTEFILES_SFTP_BENCHMARK
-        // Keep the controller's actual width and ACK deadline unchanged.
-        var limit = files
-        if put != nil {
-            let width = files, alone = activity.alone, available = capacity
-            limit = put?.limit(width: width, size: size, resume: resume, alone: alone, capacity: available) ?? width
-        }
-        guard active < limit, active == 0 || (size <= bytes && reserved <= bytes - size) else { return false }
-        #else
         guard active < files, active == 0 || (size <= bytes && reserved <= bytes - size) else { return false }
-        #endif
         // The checked-size reader may issue a one-byte EOF probe alongside
         // each READ. Keep those reservations through CLOSE, even on backoff.
         if expanded, active > 0, reserved + size + UInt64(active + 1) > bytes { return false }
@@ -118,7 +98,7 @@ struct FolderFileWindow {
     }
 
     private enum Report {
-        case opened(ContinuousClock.Instant, deadline: ContinuousClock.Instant)
+        case opened(ContinuousClock.Instant, deadline: ContinuousClock.Instant, group: Int)
         case received(Payload?), confirmed(Payload)
     }
     private var reports: [UUID: Report] = [:]
@@ -132,7 +112,7 @@ struct FolderFileWindow {
     private mutating func overdue(at now: ContinuousClock.Instant) -> Bool {
         guard let earliestDeadline, earliestDeadline < now else { return false }
         self.earliestDeadline = nil
-        for case .opened(_, let deadline) in reports.values {
+        for case .opened(_, let deadline, _) in reports.values {
             if deadline < now { return true }
             self.earliestDeadline = min(self.earliestDeadline ?? deadline, deadline)
         }
@@ -151,35 +131,31 @@ struct FolderFileWindow {
             let delay = latency ?? .zero
             let tolerance = files > Self.distantFiles ? min(.milliseconds(100), delay / 2) : min(.milliseconds(40), delay / 4)
             let deadline = now + delay + tolerance
-            reports[id] = .opened(now, deadline: deadline)
+            reports[id] = .opened(now, deadline: deadline, group: tiny?.opened() ?? 0)
             if tiny != nil { earliestDeadline = min(earliestDeadline ?? deadline, deadline) }
             awaitingPayload += 1
             if let peak = peakDuringDrain { peakDuringDrain = max(peak, awaitingPayload) }
-        case .opened(let start, let deadline)?:
+        case .opened(let start, let deadline, let group)?:
             guard progress.receivedBytes > 0 || progress.isComplete else { stopExpanding(); return }
             reports[id] = .received(nil)
             awaitingPayload -= 1
             if awaitingPayload == 0 { earliestDeadline = nil }
-            #if REMOTEFILES_SFTP_BENCHMARK
-            if size <= 1024, progress.receivedBytes > 0, !progress.isComplete {
-                put?.acknowledged(start.duration(to: now))
-            }
-            #endif
             guard let latency, size <= smallLimit, progress.receivedBytes > 0, !progress.isComplete
             else { stopExpanding(); return }
             // The initial report precedes the READ or WRITE. Back off as soon
             // as its first payload or acknowledgement starts queueing. No
             // outstanding file loses its slot or its reserved bytes.
             if now > deadline || start.duration(to: now) < latency / 2 {
-                #if REMOTEFILES_SFTP_BENCHMARK
-                put?.backedOff()
-                #endif
                 backOff()
             } else if tiny != nil {
                 guard progress.receivedBytes == size, progress.totalBytes == size else { stopExpanding(); return }
-                let read = Payload(opened: start, arrived: now, bytes: size)
+                let read = Payload(opened: start, arrived: now, bytes: size, group: group)
                 reports[id] = .received(read)
-                tiny?.received(read, files: files)
+                // A complete payload sample can lower the limit immediately.
+                // Raising or renewing it still requires publication.
+                if let ceiling = tiny?.received(read, files: files, latency: latency), ceiling < files {
+                    if ceiling < 192 { stopExpanding() } else { files = ceiling }
+                }
             }
         case .received(let payload?)?:
             guard progress.isComplete, progress.totalBytes == size, progress.receivedBytes == size,
@@ -200,7 +176,7 @@ struct FolderFileWindow {
         guard completed, !resume, case .confirmed(let payload)? = report, payload.bytes == size,
               now >= payload.arrived, now <= payload.arrived + latency * 3 else { stopExpanding(); return }
         if let until = tiny?.until, now > until { stopExpanding(); return }
-        guard let offered = tiny?.published(payload, files: files, latency: latency, reports: reports.values, at: now)
+        guard let offered = tiny?.published(payload, reports: reports.values, at: now)
         else { return }
         guard offered >= 192, activity.alone else { stopExpanding(); return }
         // Never spend the same evidence twice. Step up only after a new,
@@ -262,6 +238,7 @@ extension FolderFileWindow {
     private struct Payload {
         let opened, arrived: ContinuousClock.Instant
         let bytes: UInt64
+        let group: Int
     }
 
     private struct TinyReads {
@@ -269,9 +246,10 @@ extension FolderFileWindow {
         var untilCapacityCheck = 0
         var until: ContinuousClock.Instant?
         private var since: ContinuousClock.Instant?
-        private var observed: Burst?
-        private var fresh: Burst?
-        private var publications = 0
+        private var opening = 0
+        private var starts = 0
+        private var groups: [Int: Group] = [:]
+        private var pendingCeiling = Int.max
 
         private struct Burst {
             let first: Payload
@@ -308,36 +286,63 @@ extension FolderFileWindow {
             }
         }
 
-        mutating func received(_ read: Payload, files: Int) {
-            if let sample = observed, read.opened >= sample.first.arrived {
-                // A disjoint read can replace a short burst, but never a
-                // qualifying burst that is still waiting for publication.
-                if (fresh?.count ?? 0) >= max(64, files / 2) { return }
-                observed = nil
-                fresh = nil
-                publications = 0
+        private struct Group {
+            let total, required: Int
+            let since: ContinuousClock.Instant?
+            var observed: Burst?
+            var fresh: Burst?
+            var publications = 0
+            var offer: Int?
+
+            mutating func received(_ read: Payload, latency: Duration) -> Int? {
+                if observed == nil { observed = Burst(read) } else { observed?.add(read) }
+                // Earlier OPENs can veto the rate but cannot earn new credit.
+                if since.map({ read.opened >= $0 }) ?? true {
+                    if fresh == nil { fresh = Burst(read) } else { fresh?.add(read) }
+                }
+                guard let observed, observed.count == total else { return nil }
+                let measured = observed.ceiling(latency: latency)
+                guard let fresh, fresh.count >= required else { return measured }
+                offer = min(measured, fresh.ceiling(latency: latency))
+                return offer
             }
-            if observed == nil { observed = Burst(read) } else { observed?.add(read) }
-            // A READ already open at the last award may overlap the new
-            // sample. It can veto more credit, never help earn it.
-            if let since, read.opened < since { return }
-            if fresh == nil { fresh = Burst(read) } else { fresh?.add(read) }
         }
 
-        mutating func published(_ read: Payload, files: Int, latency: Duration,
-                                reports: Dictionary<UUID, Report>.Values, at now: ContinuousClock.Instant) -> Int? {
-            guard let sample = observed, read.opened < sample.first.arrived, read.arrived >= sample.first.arrived else { return nil }
-            publications += 1
-            guard let confirmed = fresh, confirmed.count >= max(64, files / 2), publications == sample.count else { return nil }
-            // Every earlier READ belongs to the same sample. A fast subset
-            // cannot hide an unreported tail or spend uncommitted bytes.
-            for case .opened(let start, _) in reports where start < sample.first.arrived { return nil }
-            observed = nil
-            fresh = nil
-            publications = 0
+        // The first arrival seals membership. A later OPEN can reply before
+        // this group's tail without replacing it, or while its CLOSEs lag.
+        mutating func opened() -> Int {
+            starts += 1
+            return opening
+        }
+
+        mutating func received(_ read: Payload, files: Int, latency: Duration) -> Int? {
+            if read.group == opening {
+                opening += 1
+                let count = starts
+                starts = 0
+                let required = max(64, files / 2)
+                guard count >= required else { return nil }
+                groups[read.group] = Group(total: count, required: required, since: since)
+            }
+            guard let measured = groups[read.group]?.received(read, latency: latency), listed >= 512 else { return nil }
+            // An older fast group still waiting for publication cannot undo
+            // a lower measured ceiling when its last CLOSE finally arrives.
+            pendingCeiling = min(pendingCeiling, measured)
+            return pendingCeiling
+        }
+
+        mutating func published(_ read: Payload, reports: Dictionary<UUID, Report>.Values,
+                                at now: ContinuousClock.Instant) -> Int? {
+            // Each retained group owns at least one live file slot.
+            guard var group = groups[read.group] else { return nil }
+            group.publications += 1
+            guard group.publications == group.total else { groups[read.group] = group; return nil }
+            groups.removeValue(forKey: read.group)
+            guard listed >= 512, group.since == since, let offer = group.offer, let sample = group.observed else { return nil }
+            for case .opened(let start, _, _) in reports where start < sample.first.arrived { return nil }
             since = now
-            guard listed >= 512 else { return nil }
-            return min(confirmed.ceiling(latency: latency), sample.ceiling(latency: latency))
+            defer { pendingCeiling = .max }
+            return min(offer, pendingCeiling)
         }
     }
 
@@ -458,7 +463,6 @@ actor FolderTransferWorker {
     #if REMOTEFILES_SFTP_BENCHMARK
     @TaskLocal static var window: (files: Int, bytes: Int)?
     @TaskLocal static var omitListedSizes: Bool = false
-    @TaskLocal static var putOccupancy: FolderPutOccupancy.Probe?
     private let omittingListedSizes = FolderTransferWorker.omitListedSizes
     var stats: (width: Int, credit: Int, commits: Int, changes: Int, peak: Int) = (32, 1 << 20, 0, 0, 0)
     #endif
@@ -482,9 +486,6 @@ actor FolderTransferWorker {
             admission = FolderFileWindow(fixed: window)
             stats.width = window.files
             stats.credit = window.bytes
-        } else if job.direction == .upload, !job.prepared, job.requiresExclusivePublication != true,
-                  let probe = Self.putOccupancy {
-            admission.put = FolderPutOccupancy(probe)
         }
         #endif
     }
@@ -495,10 +496,6 @@ actor FolderTransferWorker {
     }
 
     func run(source: URL?, review: FolderUploadReview? = nil) async -> Outcome {
-        #if REMOTEFILES_SFTP_BENCHMARK
-        if review != nil { admission.put = nil }
-        defer { admission.put?.report() }
-        #endif
         var journalFailed = false
         admission.activity.enter()
         defer { admission.activity.leave() }
@@ -644,9 +641,6 @@ actor FolderTransferWorker {
                                  modifiedAt: item.modifiedAt.map { Date(timeIntervalSince1970: $0.timeIntervalSince1970.rounded(.down)) })
                 }
                 try store.apply(inserting: members)
-                #if REMOTEFILES_SFTP_BENCHMARK
-                admission.put?.capture(members)
-                #endif
                 for member in members { capture.append(member) }
             }
             job.uploadCapture = try capture.finish(for: job, bytes: store.totals().listedBytes, skipped: stagedSkips)
@@ -842,6 +836,12 @@ struct FolderUploadDirectoryWindow {
         markers = max(markers, candidate)
     }
 
+    func retirementWidth(after elapsed: Duration? = nil) -> Int {
+        // Scale the four-reply creation budget to the three replies per release.
+        guard let elapsed, elapsed > .zero, elapsed <= trialLimit * 3 / 4 else { return min(16, markers) }
+        return markers
+    }
+
     mutating func backOff() {
         candidate = 0
         creations = min(creations, 8)
@@ -923,8 +923,15 @@ extension FolderTransferWorker {
     /// before allowing a retry to write anything. Once files are all durable,
     /// a checkpoint prevents a lost response to RMDIR from replaying a PUT.
     private func markers(removing: Bool) async throws {
-        let width = directoryWindow.markers
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        var width = removing ? directoryWindow.retirementWidth() : directoryWindow.markers
+        // A fast MKDIR says nothing about a serial RMDIR queue. Only the
+        // original cohort can earn a wider window. Keep refilling at ordinary
+        // width while it runs so a slow marker need not stall later pages.
+        let reporter = removing && directoryWindow.markers > width
+            ? service as? any FolderMarkerRetirementReporting : nil
+        let started = reporter == nil ? nil : await directoryNow()
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            var toSample = reporter == nil ? 0 : width, removed = 0
             var cursor: Int64 = 0, active = 0
             do {
                 while true {
@@ -934,15 +941,25 @@ extension FolderTransferWorker {
                     cursor = last.sequence
                     for row in rows where row.member.state == .complete {
                         if active == width {
-                            _ = try await group.next()
+                            if try await group.next() == true {
+                                removed += 1
+                                if removed == width, let started {
+                                    let end = await directoryNow()
+                                    width = directoryWindow.retirementWidth(after: started.duration(to: end))
+                                }
+                            }
                             active -= 1
                         }
                         try Task.checkCancellation()
+                        let sample = toSample > 0 ? reporter : nil
+                        if toSample > 0 { toSample -= 1 }
                         let path = absolute(row.member), id = row.member.id
                         group.addTask { [service] in
                             try Task.checkCancellation()
+                            if let sample { return try await sample.retireMarkerIfPresent(path, id: id) }
                             if removing { try await service.release(path, id: id) }
                             else if try await !service.confirm(path, id: id) { throw FolderTransferFailure.conflict }
+                            return false
                         }
                         active += 1
                     }
@@ -1267,6 +1284,7 @@ extension FolderTransferWorker {
             var signals = events.stream.makeAsyncIterator()
             var cursor: Int64 = 0
             var ready = ArraySlice<File>()
+            let timing = service as? any FolderTransferTimingReporting
             do {
                 while true {
                     try Task.checkCancellation()
@@ -1292,20 +1310,21 @@ extension FolderTransferWorker {
                     try Task.checkCancellation()
                     if let fatal { throw fatal }
                     if !ready.isEmpty, !admission.configured {
-                        admission.configure((service as? any FolderTransferTimingReporting)?.folderTiming.sample,
-                                            direction: job.direction)
+                        admission.configure(timing?.folderTiming.sample, direction: job.direction)
                         #if REMOTEFILES_SFTP_BENCHMARK
-                        admission.configurePut(files: job.files, skipped: job.skipped)
-                        stats.width = admission.put?.staged == true ? FolderPutOccupancy.total : admission.files
+                        stats.width = admission.files
                         #endif
                     }
+                    // A failed check may still be draining its other replies. Stop wide
+                    // refills now, keeping that file in the active set until it returns.
+                    if job.direction == .download, admission.files > FolderFileWindow.ordinary,
+                       timing?.downloadCheckFailed == true { admission.backOff() }
                     if refused.isEmpty, openingWalks.isEmpty || active.count < FolderFileWindow.distantFiles,
                        let next = ready.first,
                        admission.admit(size: next.credit, resume: next.resume, active: active.count, reserved: credit) {
                         ready.removeFirst()
                         active[next.member.id] = 0
                         #if REMOTEFILES_SFTP_BENCHMARK
-                        admission.put?.admit(next.member.id, bytes: credit + next.credit)
                         stats.width = max(stats.width, admission.files)
                         stats.peak = max(stats.peak, active.count)
                         #endif
@@ -1493,9 +1512,6 @@ extension FolderTransferWorker {
         refused.problem = RemoteUploadError.refused.localizedDescription
         do {
             try database.apply(replacing: [refused])
-            #if REMOTEFILES_SFTP_BENCHMARK
-            admission.put?.refused()
-            #endif
             if current == .publishing { retryingPublication.insert(member.id) }
             uploadPhases[member.id] = phase
         } catch {
@@ -1512,47 +1528,16 @@ extension FolderTransferWorker {
         do {
             if let fatal { throw fatal }
             try database.apply(replacing: waiting.map { $0.0 })
-            #if REMOTEFILES_SFTP_BENCHMARK
-            if admission.put != nil, let pending = try? database.totals().publishing {
-                admission.put?.committed(pending)
-            }
-            #endif
             for (member, continuation) in waiting {
                 retryingPublication.remove(member.id)
                 uploadPhases[member.id] = member.state
-                #if REMOTEFILES_SFTP_BENCHMARK
-                if member.state == .writing { admission.put?.writing(member.id) }
-                #endif
                 continuation.resume()
             }
-            #if REMOTEFILES_SFTP_BENCHMARK
-            if admission.put?.staged == true, waiting.contains(where: { $0.0.state == .writing }) {
-                events.continuation.yield()
-            }
-            #endif
         } catch {
             fatal = fatal ?? error
             for (_, continuation) in waiting { continuation.resume(throwing: error) }
         }
     }
-
-    #if REMOTEFILES_SFTP_BENCHMARK
-    private func putStage(_ point: FolderPutOccupancy.Point, id: UUID, activity: TransferActivity) async throws {
-        switch point {
-        case .closing(let hasLinks):
-            if let waiter = admission.put?.closing(id, hasLinks: hasLinks) {
-                do { try await waiter.wait(activity: activity) }
-                catch {
-                    admission.put?.withdraw(waiter)
-                    throw error
-                }
-            }
-        case .checked:
-            admission.put?.checked(id)
-            if admission.put?.staged == true { events.continuation.yield() }
-        }
-    }
-    #endif
 
     private func send(_ file: File) async {
         var member = file.member
@@ -1565,9 +1550,6 @@ extension FolderTransferWorker {
                              completed: member.state == .complete && member.bytes == file.credit)
             inFlight -= active.removeValue(forKey: id) ?? 0
             credit -= file.credit
-            #if REMOTEFILES_SFTP_BENCHMARK
-            admission.put?.finish(id, completed: member.state == .complete, dirty: dirty.count)
-            #endif
             if let waiting = walkDrain, active.count <= FolderFileWindow.distantFiles {
                 walkDrain = nil
                 waiting.resume()
@@ -1607,13 +1589,6 @@ extension FolderTransferWorker {
                     rejected: { [self] phase in try await recordRefusal(file.member, phase: phase) },
                     checkpoint: { [self] phase in try await checkpoint(file.member, phase: phase) }
                 )
-                #if REMOTEFILES_SFTP_BENCHMARK
-                if let staged = admission.put?.staged {
-                    receipt.occupancy = .init(singleWrite: staged) { [self] point, activity in
-                        try await putStage(point, id: id, activity: activity)
-                    }
-                }
-                #endif
                 attempt = receipt
                 let entry = try await service.put(path, from: locations.file(member), id: id, version: version,
                                                   resume: file.resume, attempt: receipt,
@@ -1712,12 +1687,6 @@ extension FolderTransferWorker {
         guard sample.receivedBytes <= limit, sample.receivedBytes >= previous else { return }
         active[id] = sample.receivedBytes
         inFlight += sample.receivedBytes - previous
-        #if REMOTEFILES_SFTP_BENCHMARK
-        if admission.put != nil {
-            let buffered = dirty.reduce(UInt64(0)) { $0 + ($1.state == .complete ? $1.bytes : 0) }
-            admission.put?.live(inFlight + buffered)
-        }
-        #endif
         // A file in the last packet is still waiting for close and publication.
         if !sample.isComplete && sample.receivedBytes > 0 && sample.receivedBytes < limit {
             do { try await report() } catch { fatal = fatal ?? error }
@@ -1733,9 +1702,6 @@ extension FolderTransferWorker {
         }
         let saved = dirty
         dirty.removeAll(keepingCapacity: true)
-        #if REMOTEFILES_SFTP_BENCHMARK
-        admission.put?.flushed()
-        #endif
         if job.direction == .download {
             for member in saved where member.state == .complete {
                 try locations.releasePartial(member, parent: parent(of: member, in: database))

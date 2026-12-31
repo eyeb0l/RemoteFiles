@@ -1,5 +1,7 @@
 import XCTest
 import CryptoKit
+import NIOCore
+import NIOPosix
 import NIOSSH
 import os
 @testable import Citadel
@@ -1357,6 +1359,70 @@ final class OverlappedDownloadTests: XCTestCase {
             await selection.checkNoExtraStarts(remaining: remaining)
             try await selection.advance(.close, remaining, at: 1_450_000)
             try await checkFreshBurstRecovers(selection)
+        }
+    }
+
+    func testSelectionStillCountsOverlappingReadsWhenLaterRequestsOvertakeThem() async throws {
+        for overtakers in [0, 1, 4] {
+            let selection = try await widenedSelection()
+            try await selection.advance(.start, 16..<32, at: 1_000_000)
+            try await selection.stagger(.payload, 16..<32, from: 1_150_000)
+            // All nine READs are outstanding together at 300 ms. The first eight
+            // return at 310...312.8 ms and the last at 450 ms (64 KiB in 140 ms).
+            try await selection.stagger(.start, 32..<40, from: 1_160_000)
+            try await selection.advance(.start, 40..<41, at: 1_300_000)
+            try await selection.stagger(.payload, 32..<40, from: 1_310_000)
+            let later = 41..<(41 + max(1, overtakers))
+            try await selection.stagger(.start, later, from: 1_314_000)
+            if overtakers > 0 {
+                try await selection.stagger(.payload, later, from: 1_439_000)
+            }
+            try await selection.advance(.payload, 40..<41, at: 1_450_000)
+            try await selection.advance(.close, 16..<32, at: 1_456_000)
+            await selection.checkNoExtraStarts(remaining: 32..<64)
+            if overtakers == 0 {
+                try await selection.advance(.payload, later, at: 1_464_000)
+            }
+            await selection.service.releaseAll()
+            try await idle(selection.manager)
+            try checkBytes(selection.ids, selection.manager, bytes: 8_192)
+        }
+    }
+
+    func testDelayedCallbacksRecheckOnlyReadsThatWereInFlightTogether() {
+        let origin = ContinuousClock.now, bytes: UInt64 = 8_192
+        let ids = (0..<29).map { _ in UUID() }
+        for earlyCount in [4, 5] {
+            var pacing = SmallDownloadPacing()
+            func start(_ rows: Range<Int>, at time: Int) {
+                for row in rows {
+                    pacing.observe(.init(totalBytes: bytes), id: ids[row], listed: bytes, at: origin + .microseconds(time))
+                }
+            }
+            func receive(_ row: Int, at time: Int) {
+                pacing.observe(.init(receivedBytes: bytes, totalBytes: bytes), id: ids[row], listed: bytes,
+                               at: origin + .microseconds(time))
+            }
+            start(0..<16, at: 0)
+            // Even when the earliest callback runs last, judge all sixteen together.
+            // The first eight gaps take 7.2 ms, but the full fifteen take only 8.6 ms.
+            for row in (0..<16).reversed() {
+                let offset = min(row, 8) * 900 + max(0, row - 8) * 200
+                receive(row, at: 150_000 + offset)
+            }
+            let early = 16..<(16 + earlyCount)
+            start(early, at: 160_000)
+            start(21..<25, at: 300_000)
+            for id in ids.prefix(16) { pacing.completed(id, bytes: bytes) }
+            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(306)), .small)
+            for row in early { receive(row, at: 310_000 + 400 * (row - 16)) }
+            // These four later READs never overlapped the early ones. Their callbacks
+            // reach the actor before four older, timestamped payloads in reverse order.
+            start(25..<29, at: 314_000)
+            for row in 25..<29 { receive(row, at: 464_000 + 400 * (row - 25)) }
+            for row in (21..<25).reversed() { receive(row, at: 450_000 + 400 * (row - 21)) }
+            // Only the five-plus-four group has eight gaps (64 KiB of timed bytes).
+            XCTAssertEqual(pacing.claimRefill(at: origin + .milliseconds(466)), earlyCount == 5 ? nil : .small)
         }
     }
 
@@ -2741,6 +2807,60 @@ final class OverlappedDownloadTests: XCTestCase {
         XCTAssertEqual(batches, 2, "As with one file at a time, a failure ends the connection's reuse"); XCTAssertEqual(closes, 2)
     }
 
+    func testRejectedLookupStopsRefillsWhileItsLastReplyAndSlotAreOutstanding() async throws {
+        let loop = MultiThreadedEventLoopGroup.singleton.next()
+        for afterOpen in [false, true] {
+            let (service, manager, _) = try await queue(17)
+            let held = loop.makePromise(of: Void.self), released = LockedTestFlag()
+            let release: @Sendable () -> Void = {
+                if released.setOnce() { held.fail(RemoteFileError.notFound) }
+            }
+            let rejected = path(0), batches = LockedList<SnapshotTransferBatch>()
+            await service.holdAll()
+            await service.checkMetadata { path, batch in
+                guard path == rejected else { return }
+                batches.add(batch)
+                let denied: EventLoopFuture<String> = loop.makeFailedFuture(RemoteFileError.permissionDenied)
+                let checks = SFTPRemoteFileService.DownloadPathRequests(
+                    root: afterOpen ? loop.makeSucceededFuture("/safe") : denied,
+                    target: afterOpen ? denied : held.futureResult.map { path }, failure: batch.downloadCheckFailed)
+                if afterOpen {
+                    _ = try await checks.checkedAttributes(held.futureResult.map { .none }, root: "/safe", path: path)
+                } else { _ = try await checks.resolved() }
+            }
+            addTeardownBlock { @MainActor in
+                release()
+                await service.releaseAll()
+                try await waitUntil { manager.activeID == nil }
+            }
+            let ids = try (0..<17).map { try add($0, to: manager) }
+            try await waitUntil("the first failure with fifteen live peers") {
+                let count = await service.active.count
+                return count == 16 && batches.values.first?.downloadCheckFailed.isSet == true
+            }
+            await service.releaseAll()
+            try await waitUntil("all eligible neighbours to finish") {
+                manager.activeIDs == [ids[0]] && ids[1..<16].allSatisfy { self.state($0, manager) == .completed }
+            }
+            let before = await service.starts, closed = await service.closes
+            XCTAssertEqual(before.count, 16)
+            XCTAssertEqual(closed, 0)
+            XCTAssertEqual(state(ids[0], manager), .downloading)
+            XCTAssertEqual(state(ids[16], manager), .queued)
+            XCTAssertEqual(manager.items[0].receivedBytes, 0)
+            XCTAssertNil(manager.items[0].partialVersion)
+            release()
+            try await idle(manager)
+            XCTAssertEqual(manager.items[0].state, .failed)
+            XCTAssertEqual(manager.items[0].message, RemoteFileError.permissionDenied.localizedDescription)
+            XCTAssertTrue(manager.items.dropFirst().allSatisfy { $0.state == .completed })
+            let count = await service.batches, closes = await service.closes
+            XCTAssertEqual(count, 2)
+            XCTAssertEqual(closes, 2)
+            XCTAssertEqual(batches.values.count, 1)
+        }
+    }
+
     /// Files under way finish in the background; nothing new starts until the app is back.
     func testBackgroundFinishesEveryActiveFileAndStartsNone() async throws {
         let (service, manager, _) = try await queue(20)
@@ -3386,6 +3506,8 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
     private var holding: Int?
     private var reportsReadProgress = false
     func reportReadProgress() { reportsReadProgress = true }
+    private var metadata: (@Sendable (String, SnapshotTransferBatch) async throws -> Void)?
+    func checkMetadata(_ check: @escaping @Sendable (String, SnapshotTransferBatch) async throws -> Void) { metadata = check }
     enum Gate: Equatable, Sendable { case start, payload, close }
     private var gated = false
     private var gates: [String: (Gate, CheckedContinuation<Void, Never>)] = [:]
@@ -3476,6 +3598,7 @@ private actor SharedChannelFixture: FakeFileService, OverlappedRemoteFileDownloa
         }
         active.insert(path); mostActive = max(mostActive, active.count)
         defer { active.remove(path); released.remove(path); dropped.remove(path) }
+        if let batch { try await metadata?(path, batch) }
         guard data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
         if offset == 0 { try Data().write(to: destination) }
         opened += 1; whenOpened?(opened)

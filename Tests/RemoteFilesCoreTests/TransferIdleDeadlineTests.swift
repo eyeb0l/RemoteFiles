@@ -12,7 +12,7 @@ final class TransferIdleDeadlineTests: XCTestCase {
         let loop = MultiThreadedEventLoopGroup.singleton.next()
         for fault in Fault.allCases {
             for stop in Stop.allCases {
-                let clock = ManualTransferClock(), closed = LockedCount(), entered = LockedTestFlag(), left = LockedTestFlag()
+                let clock = ManualTransferClock(), closed = LockedCount(), failed = LockedFlag(), left = LockedTestFlag()
                 let held = loop.makePromise(of: Void.self), released = LockedTestFlag()
                 func release() {
                     if released.setOnce() { held.fail(TestFailure.channelClosed) }
@@ -26,12 +26,11 @@ final class TransferIdleDeadlineTests: XCTestCase {
                 case .moved: target = loop.makeSucceededFuture("/root/other")
                 }
                 let paths = SFTPRemoteFileService.DownloadPathRequests(
-                    root: rootDenied ? denied : loop.makeSucceededFuture("/root"), target: target)
+                    root: rootDenied ? denied : loop.makeSucceededFuture("/root"), target: target, failure: failed)
                 let attributes: EventLoopFuture<SFTPFileAttributes> = rootDenied
                     ? loop.makeSucceededFuture(.none) : held.futureResult.map { .none }
                 let task = Task<Void, Error> {
                     try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) { _ in
-                        _ = entered.setOnce()
                         defer { _ = left.setOnce() }
                         if fault == .beforeOpen {
                             _ = try await paths.resolved()
@@ -41,7 +40,8 @@ final class TransferIdleDeadlineTests: XCTestCase {
                     }
                 }
                 defer { task.cancel(); release() }
-                try await waitUntil(within: .seconds(3)) { entered.isSet && (clock.pendingSleeps > 0 || left.isSet) }
+                try await waitUntil(within: .seconds(3)) { (failed.isSet && clock.pendingSleeps > 0) || left.isSet }
+                XCTAssertTrue(failed.isSet)
                 XCTAssertFalse(left.isSet, "\(fault) released a file slot with an unanswered sibling")
                 switch stop {
                 case .reply: break
