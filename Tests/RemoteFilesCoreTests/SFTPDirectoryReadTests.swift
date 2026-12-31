@@ -202,6 +202,48 @@ final class SFTPDirectoryReadTests: XCTestCase {
         }
     }
 
+    @MainActor func testManagedRetryPreservesAnUnidentifiedPartialThroughCleanupBeforeAndAfterOpen() async throws {
+        let bytes = Data("prefix and the rest".utf8), prefix = Data(bytes.prefix(6))
+        let name = "report.bin"
+        for swap in [false, true] {
+            let state = OSAllocatedUnfairLock(initialState: LinkUpload(link: nil))
+            let (service, profile, _) = try await transferWalk(FakeDirectory(entries: [], upload: state))
+            let local = temporaryURL(), directory = temporaryURL()
+            try bytes.write(to: local)
+            let seed = OverlappingUploadFixture(failures: [name: RemoteFileError.connectionEnded])
+            await seed.releaseAll()
+            let first = try TransferManager(directory: directory)
+            let id = try await first.enqueueUpload(consuming: local, named: name, to: profile, directory: "/fake", service: seed)
+            try await waitUntil { first.activeID == nil }
+            XCTAssertEqual(first.items[0].state, .failed)
+            XCTAssertTrue(first.items[0].partialVersion?.allowsResume == true)
+            XCTAssertEqual(first.items[0].sentBytes, 1)
+            let partial = "/fake/" + UploadRequest.partialName(for: id)
+            state.withLock {
+                $0 = LinkUpload(link: swap ? nil : partial, files: [LinkUpload.target: prefix], omitLinkType: true)
+                if swap { $0.files[partial] = prefix; $0.replaceOnOpen = partial }
+            }
+            let manager = try TransferManager(directory: directory)
+            var failures = [RemoteUploadError]()
+            try manager.retry(id, profiles: [profile], service: service, onFailure: { error, _ in
+                if let refusal = error as? RemoteUploadError { failures.append(refusal) }
+            }, onCompletion: { _ in XCTFail("An unidentified partial was published") })
+            try await waitUntil { manager.activeID == nil }
+            XCTAssertEqual(manager.items[0].state, .failed)
+            XCTAssertNil(manager.items[0].partialVersion)
+            XCTAssertEqual(manager.items[0].sentBytes, 0)
+            XCTAssertEqual(manager.arrivals(on: profile.id, in: "/fake"), 0)
+            XCTAssertEqual(failures, [.refused])
+            let result = state.withLock { $0 }
+            XCTAssertEqual(result.link, partial)
+            XCTAssertEqual(result.openedTarget, swap)
+            XCTAssertEqual(result.files, [LinkUpload.target: prefix])
+            XCTAssertEqual(result.readlinks, 0)
+            XCTAssertEqual(result.removals, [])
+            XCTAssertEqual(result.partialLooks, swap ? 2 : 1, "A failed preflight must not schedule cleanup")
+        }
+    }
+
     func testCancellationBetweenRefillsStopsCallbacksAndDrainsBeforeThrowing() async throws {
         // Cancel before the half-window refill, both on the last name and with another queued.
         for count in [2, 3] {
@@ -876,7 +918,8 @@ private struct LinkUpload: Sendable {
     var omitLinkType = false
     var replaceOnOpen: String?
     var openedTarget = false
-    var readlinks = 0
+    var readlinks = 0, partialLooks = 0
+    var removals = [String]()
     var refusedHardLinks: [String] = []
 
     mutating func reply(to type: UInt8, id: UInt32, payload: ByteBuffer) -> ByteBuffer {
@@ -892,6 +935,7 @@ private struct LinkUpload: Sendable {
         guard let path = packet.readFakeString() else { return status(5) }
         switch type {
         case 7, 17: // LSTAT, STAT
+            if type == 7, UploadRequest.isPartialName(RemotePath.name(of: path)) { partialLooks += 1 }
             let isLink = type == 7 && path == link
             let data = files[path == link ? Self.target : path]
             guard path == "/fake" || isLink || data != nil else { return status(2) }
@@ -931,6 +975,7 @@ private struct LinkUpload: Sendable {
             return status(0)
         case 4, 10: return status(0) // CLOSE, FSETSTAT
         case 13: // REMOVE
+            removals.append(path)
             if path == link { link = nil } else { files[path] = nil }
             return status(0)
         case 18: // RENAME
