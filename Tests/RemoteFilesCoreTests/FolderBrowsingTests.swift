@@ -819,11 +819,20 @@ private actor FolderCheckService: FakeFileService, BackgroundFolderListing {
     var checking: Bool { check != nil }
     private(set) var foregroundReads = 0
     func listDirectoryInBackground(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot? {
-        try await withCheckedThrowingContinuation { check = $0 }
+        guard check == nil else {
+            XCTFail("A second check would overwrite the pending answer")
+            throw CancellationError()
+        }
+        do { return try await withCheckedThrowingContinuation { check = $0 } }
+        catch {
+            XCTAssertFalse(Task.isCancelled, "The failure must reach a live quiet check")
+            throw error
+        }
     }
     func answer(_ result: Result<DirectorySnapshot?, Error>) {
-        check?.resume(with: result)
+        guard let pending = check else { return XCTFail("No quiet check is waiting") }
         check = nil
+        pending.resume(with: result)
     }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         foregroundReads += 1
@@ -1003,9 +1012,22 @@ private actor FolderCheckService: FakeFileService, BackgroundFolderListing {
         XCTAssertNil(element("Retry", in: window))
     }
 
+    private struct Arrival: RemoteFileUploading {
+        func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                        started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+            let version = try await source.describe()
+            await started(version, 0)
+            try await source.send(from: 0, expecting: version) { _ in }
+            return .init(name: request.name, path: request.directory + "/" + request.name, kind: .file, size: version.size)
+        }
+        func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {}
+    }
+
     func testLateQuietFailureCannotCoverANewerSuccessfulPull() async throws {
         let service = FolderCheckService(holdPull: true)
         let model = try AppModel(directory: temporaryURL(), fileService: service)
+        await model.load()
+        let queue = try XCTUnwrap(model.transfers)
         model.cache(FolderListing(saved, loadedAt: date), id: profile.id, requestedPath: "/p")
         model.itemsChanged(on: profile.id, in: ["/p"])
         let window = try show(model)
@@ -1017,21 +1039,26 @@ private actor FolderCheckService: FakeFileService, BackgroundFolderListing {
             !control.isRefreshing && self.element("new, File", in: window) != nil
         }
         let published = try XCTUnwrap(model.cachedListing(profile.id, path: "/p")).loadedAt
-        // The thrown error is released after the catch has run. Then observe a subsequent render
-        // before testing absence, so a queued failure can't pass the test by arriving late.
-        final class Failure: Error {
-            let handled: XCTestExpectation
-            init(_ handled: XCTestExpectation) { self.handled = handled }
-            deinit { handled.fulfill() }
-        }
-        let handled = expectation(description: "quiet failure handled")
-        await service.answer(.failure(Failure(handled)))
-        await fulfillment(of: [handled], timeout: 10)
+        await service.answer(.failure(RemoteFileError.connectionEnded))
+
+        // keepListed processes arrivals serially. Hold the next answer so the first
+        // failure has been handled but a later success cannot have cleared its banner.
+        let file = try temporaryFolder().appendingPathComponent("arrival")
+        try Data("arrival".utf8).write(to: file)
+        try await queue.enqueueUpload(consuming: file, named: "arrival", to: profile, directory: "/p", service: Arrival())
+        try await waitUntil("the next quiet check after the failure") { await service.checking }
         model.connectionStates[profile.id] = "Connecting…"
         try await waitUntil("the next render") { self.element("Connection, Connecting…", in: window) != nil }
-        XCTAssertEqual(model.cachedListing(profile.id, path: "/p")?.loadedAt, published)
+        let cached = try XCTUnwrap(model.cachedListing(profile.id, path: "/p"))
+        XCTAssertEqual(cached.loadedAt, published)
+        XCTAssertEqual(cached.rows.first?.id, "/p/new")
+        XCTAssertNotNil(element("new, File", in: window))
         XCTAssertNil(element("Retry", in: window))
         XCTAssertFalse(elements(window).contains { $0.accessibilityLabel?.contains("Cached listing") == true })
+
+        let arrival = RemoteEntry(name: "arrival", path: "/p/arrival", kind: .file)
+        await service.answer(.success(.init(path: "/p", entries: cached.rows.map(\.entry) + [arrival])))
+        try await waitUntil("the arrival to publish") { self.element("arrival, File", in: window) != nil }
     }
 
     func testFailedQuietCheckPreservesAgeAndRetryReplacesTheCachedRows() async throws {
