@@ -740,15 +740,16 @@ extension XCUIApplication {
         XCTAssertTrue(more.waitForNonExistence(timeout: 10), "All 150 files must be listed")
         group.buttons.firstMatch.tap()
         XCTAssertTrue(group.waitForNonExistence(timeout: 10))
-        let retry = app.buttons["Retry Failed"].firstMatch
+        // The transfers list beneath the results has the same buttons.
+        let results = app.collectionViews["folder-results"], retry = results.buttons["Retry Failed"]
         for _ in 0..<8 where !(retry.exists && retry.isHittable) { app.swipeDown() }
         tap(retry)
-        let status = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Downloading")).firstMatch
+        let status = results.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Downloading")).firstMatch
         XCTAssertTrue(status.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(retry.waitForNonExistence(timeout: 10))
         XCTAssertFalse(app.alerts.firstMatch.exists, "Retry Failed must start the transfer once")
         capture("Folder results after Retry Failed", app)
-        app.buttons["Done"].firstMatch.tap()
+        app.navigationBars["Transfer Results"].buttons["Done"].tap()
         XCTAssertTrue(app.navigationBars["Transfer Results"].waitForNonExistence(timeout: 10))
     }
     func testPublicKeyConfirmationVoiceOverAccountKeyCancelAndResult() throws {
