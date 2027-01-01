@@ -29,6 +29,10 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
         self.init { SFTPRemoteFileService(identityStore: identityStore, trustStore: trustStore, metadataStore: metadataStore) }
     }
 
+    /// A folder has its own session and pins. It must never borrow the connection
+    /// another queue or window may already have authenticated.
+    func newFolderHost() -> SFTPRemoteFileService { make() }
+
     func host(_ profile: ConnectionProfile) -> SFTPRemoteFileService {
         lock.withLock {
             if let existing = hosts[profile.id] { return existing }

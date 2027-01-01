@@ -600,6 +600,8 @@ extension SSHClient {
     ///
     /// - Parameters:
     ///   - logger: A logger to use for logging SFTP operations. Creates a new logger by default.
+    ///   - onInitializeSent: Runs on the event loop after writing INIT. The subsystem
+    ///     can still fail to open. No SFTP requests may use this client until return.
     /// - Returns: An initialized SFTP client
     /// - Throws: SFTPError if connection fails or version is unsupported
     ///
@@ -615,7 +617,8 @@ extension SSHClient {
     /// try await sftp.close()
     /// ```
     public func openSFTP(
-        logger: Logger = .init(label: "nl.orlandos.citadel.sftp")
+        logger: Logger = .init(label: "nl.orlandos.citadel.sftp"),
+        onInitializeSent: (@Sendable () -> Void)? = nil
     ) async throws -> SFTPClient {
         try await eventLoop.flatSubmit { [eventLoop, sshHandler = session.sshHandler] in
             let createChannel = eventLoop.makePromise(of: Channel.self)
@@ -665,6 +668,7 @@ extension SSHClient {
                 //logger.trace("SFTP OUT: \(initializeMessage.debugRawBytesRepresentation)")
 
                 return client.channel.writeAndFlush(initializeMessage).flatMap {
+                    onInitializeSent?()
                     return client.responses.sftpVersion.futureResult
                 }.flatMapThrowing { serverVersion in
                     guard serverVersion.version >= .v3 else {

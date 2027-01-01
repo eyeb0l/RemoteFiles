@@ -158,6 +158,36 @@ final class TransferIdleDeadlineTests: XCTestCase {
         XCTAssertEqual(clock.pendingSleeps, 0)
     }
 
+    func testQueueingExemptsOnlyTheWaitAndCannotReviveAnExpiredOpen() async throws {
+        for late in [false, true] {
+            let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount()
+            let admission = TransferAdmission(clock: clock)
+            let task = Task {
+                try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, admission: admission,
+                                                   close: { closed.increment() }) {
+                    try await transfer.run($0)
+                }
+            }
+            try await waitUntil { await transfer.isWaiting && clock.pendingSleeps > 0 }
+            clock.advance(by: .seconds(late ? 60 : 59))
+            admission.beginWaiting()
+            if !late {
+                clock.advance(by: .seconds(150))
+                try await waitUntil { clock.pendingSleeps > 0 || closed.value > 0 }
+                XCTAssertEqual(closed.value, 0)
+                admission.endWaiting()
+                clock.advance(by: .seconds(59))
+                XCTAssertEqual(closed.value, 0)
+                clock.advance(by: .seconds(1))
+            }
+            try await waitUntil { closed.value == 1 }
+            await transfer.finish(.success(0))
+            do { _ = try await task.value; XCTFail("A silent OPEN must time out") }
+            catch RemoteFileError.timedOut {}
+            XCTAssertEqual(clock.pendingSleeps, 0)
+        }
+    }
+
     func testIdleDeadlineClosesAndWaitsForOperationToDrain() async throws {
         let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount(), returned = LockedCount()
         let task = Task {
@@ -318,6 +348,7 @@ final class TransferIdleDeadlineTests: XCTestCase {
     func testPublicationWaitPreservesOnlyTheRemainingBudgetAndCannotReviveAnExpiredFile() async throws {
         for late in [false, true] {
             let clock = ManualTransferClock(), transfer = ControlledTransfer(), closed = LockedCount()
+            let admission = TransferAdmission(clock: clock)
             let gate = UploadPublicationGate(), hold = ListingGate(), begin = ListingGate()
             let occupied = LockedTestFlag(), ready = LockedTestFlag()
             let owner = Task {
@@ -327,7 +358,7 @@ final class TransferIdleDeadlineTests: XCTestCase {
                 }
             }
             let task = Task {
-                try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, close: { closed.increment() }) { activity in
+                try await TransferIdleDeadline.run(idle: .seconds(60), clock: clock, admission: admission, close: { closed.increment() }) { activity in
                     _ = ready.setOnce()
                     await begin.wait()
                     return try await gate.perform(exclusive: false, activity: activity) { waited in
@@ -338,6 +369,10 @@ final class TransferIdleDeadlineTests: XCTestCase {
             }
             do {
                 try await waitUntil { occupied.isSet && ready.isSet && clock.pendingSleeps > 0 }
+                // An empty file can queue twice without a WRITE in between.
+                admission.beginWaiting()
+                clock.advance(by: .seconds(30))
+                admission.endWaiting()
                 // Leave the timer asleep for the late case. The queue must
                 // reject an expired interval before the timer gets CPU time.
                 clock.advance(by: .seconds(late ? 60 : 50), wake: !late)

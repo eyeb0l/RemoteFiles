@@ -120,6 +120,56 @@ public struct FolderTransfer: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// An in-memory, one-use review of an interrupted upload. Equal content does
+/// not prove who published an object, so only an explicit decision can accept
+/// it. Neither the decision nor the permission to clean up a part is persisted.
+public struct FolderUploadReview: Identifiable, Sendable {
+    public struct Entry: Identifiable, Sendable {
+        public let id: UUID
+        public let path: String
+        public let size: UInt64
+        public let canAcceptFinal: Bool
+        let modifiedAt: Date?
+
+        init(id: UUID, path: String, size: UInt64, modifiedAt: Date? = nil, canAcceptFinal: Bool = true) {
+            self.id = id
+            self.path = path
+            self.size = size
+            self.canAcceptFinal = canAcceptFinal
+            self.modifiedAt = modifiedAt
+        }
+
+        public var temporaryPath: String {
+            let parent = RemotePath.components(of: path).dropLast().joined(separator: "/")
+            return (parent.isEmpty ? "" : parent + "/") + UploadRequest.partialName(for: id)
+        }
+
+        func matches(_ member: FolderMember) -> Bool {
+            member.kind == .file && member.state == (canAcceptFinal ? .publishing : .writing) && member.id == id &&
+                member.path.utf8.elementsEqual(path.utf8) && member.size == size &&
+                member.modifiedAt == modifiedAt && member.versionSize == size && member.versionDate == modifiedAt
+        }
+    }
+
+    public let id: UUID
+    public let jobID: UUID
+    public let entries: [Entry]
+    /// A private write can only require a comparison of the temporary name.
+    /// Publication can require reads of both the final and the temporary name.
+    /// Each comparison probes one byte past the expected end, even for
+    /// empty files. A concurrent append can make that probe return data.
+    /// The job budget bounds sizes and the ledger bounds the name count.
+    public var maximumReadBytes: UInt64 {
+        entries.reduce(0) { $0 + ($1.size + 1) * ($1.canAcceptFinal ? 2 : 1) }
+    }
+
+    init(id: UUID = UUID(), jobID: UUID, entries: [Entry]) {
+        self.id = id
+        self.jobID = jobID
+        self.entries = entries
+    }
+}
+
 enum FolderTransferFailure: LocalizedError {
     case busy, full, space, invalid, changed, unavailable, interrupted, conflict, incomplete, publication, exclusivePublication, save(String)
     var errorDescription: String? {

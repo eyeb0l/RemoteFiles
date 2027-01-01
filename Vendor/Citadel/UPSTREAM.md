@@ -91,6 +91,12 @@ password-offer and rejected-password transitions. This does not change server au
 The synchronized `hasOfferedPassword` flag lets the installer also refuse a connection that
 authenticates using the discovery `none` offer alone, before any remote command is executed.
 
+`SSHClient.openSFTP` in `Sources/Citadel/SFTP/Client/SFTPClient.swift` accepts an optional
+`onInitializeSent` callback. After the directory channel has written `SSH_FXP_INIT`, a private
+folder download can start opening a second channel on that SSH connection. Both opens still
+require a supported `SSH_FXP_VERSION` before returning a client. The callback exposes no channel
+or file handle. `SFTPIntegrationTests` holds back both versions to check overlap and cancellation.
+
 `Sources/Citadel/SFTP/Client/SFTPClient.swift` makes `listDirectory` send `SSH_FXP_CLOSE` for its directory
 handle after the final `readdir` (and best-effort when a `readdir` fails). Upstream leaves the handle open,
 which forced RemoteFiles to open a fresh SFTP channel per operation. With the handle closed, RemoteFiles

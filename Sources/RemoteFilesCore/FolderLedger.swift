@@ -608,6 +608,39 @@ final class FolderLedger {
         return inserted
     }
 
+    /// The saved versions that this listing page contradicts, for files with a partial to resume.
+    /// Rejecting the page rolls back everything it wrote, and a write can fail before reaching them.
+    func changedPartials(in entries: [RemoteEntry], of parent: FolderMember) throws -> [FolderMember] {
+        let db = try connection
+        let query = try Statement(db, """
+            SELECT sequence, \(Self.columns), firstSize, firstModified FROM \(Self.byPath)
+                AND kind='file' AND state IN ('started','failed') AND versionSize IS NOT NULL
+            """)
+        let prefix = parent.path.isEmpty ? "" : parent.path + "/"
+        // Take one read lock for the page, not one for each name.
+        try Self.execute(db, "BEGIN")
+        defer { try? Self.execute(db, "ROLLBACK") }
+        return try entries.compactMap { try query.partial(at: prefix + $0.name, contradicting: $0) }
+    }
+
+    /// Every file below this folder that a Retry would resume.
+    func resumablePartials(under parent: FolderMember) throws -> [FolderMember] {
+        guard let sequence = try row(path: parent.path)?.sequence else { return [] }
+        let query = try Statement(try connection, """
+            WITH RECURSIVE folders(id) AS (
+                SELECT ?1 UNION ALL SELECT child.sequence FROM members AS child
+                JOIN folders ON child.discoveredIn=folders.id WHERE child.kind='directory')
+            SELECT sequence, \(Self.columns) FROM members
+            WHERE discoveredIn IN (SELECT folders.id FROM folders)
+                AND kind='file' AND state IN ('started','failed') AND versionSize IS NOT NULL
+            ORDER BY sequence
+            """)
+        try query.bind(sequence, 1)
+        var result: [FolderMember] = []
+        while try query.step() { result.append(try query.row().member) }
+        return result
+    }
+
     func page(kind: FolderMember.Kind, after: Int64, limit: Int, omitCompleted: Bool = true) throws -> [Row] {
         let db = try connection
         guard limit >= 0 else { throw Failure.limit }
@@ -894,6 +927,18 @@ final class FolderLedger {
             let sequence = sqlite3_column_int64(value, 0)
             try reset()
             return sequence
+        }
+
+        /// changedPartials adds the first listed size and time after the member columns. A link or
+        /// a directory now at this name is a change too, even though the walk skips links.
+        func partial(at path: String, contradicting entry: RemoteEntry) throws -> FolderMember? {
+            try bindPath(path)
+            guard try step() else { try reset(); return nil }
+            let saved = try row().member
+            let size = try number(11), date = try date(12)
+            try reset()
+            let agrees = entry.kind == .file && entry.link == nil && entry.size == size && entry.modifiedAt == date
+            return agrees ? nil : saved
         }
 
         /// restore's join adds the parent's path, kind, state and seal after the member columns.

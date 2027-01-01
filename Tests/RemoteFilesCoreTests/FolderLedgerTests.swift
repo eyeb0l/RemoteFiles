@@ -468,6 +468,31 @@ final class FolderLedgerTests: XCTestCase {
                                                  failed: 1, completedBytes: 6, listedBytes: 14, skipped: 9))
     }
 
+    func testResumablePartialsAreTheUnfinishedFilesWithASavedVersionAtAnyDepth() throws {
+        let ledger = try FolderLedger(directory: directory, create: true)
+        let root = FolderMember(path: "", kind: .directory, state: .started)
+        try ledger.apply(inserting: [root])
+        var nested = FolderMember(path: "nested", kind: .directory)
+        let states: [(String, FolderMember.State, UInt64?)] = [
+            ("started", .started, 4), ("failed", .failed, 4), ("complete", .complete, 4), ("unread", .failed, nil),
+        ]
+        func files(in folder: String) -> [FolderMember] {
+            states.map { FolderMember(path: folder + $0.0, kind: .file, size: 4) }
+        }
+        let top = files(in: ""), deep = files(in: "nested/")
+        try ledger.discover(top + [nested], in: root, pass: UUID())
+        nested.state = .started
+        try ledger.apply(replacing: [nested])
+        try ledger.discover(deep, in: nested, pass: UUID())
+        try ledger.apply(replacing: (top + deep).enumerated().map { index, member in
+            var member = member
+            (_, member.state, member.versionSize) = states[index % states.count]
+            return member
+        })
+        XCTAssertEqual(try ledger.resumablePartials(under: root).map(\.path), ["started", "failed", "nested/started", "nested/failed"])
+        XCTAssertEqual(try ledger.resumablePartials(under: nested).map(\.path), ["nested/started", "nested/failed"])
+    }
+
     func testMissingChildRollsBackFinalPageAndItsReplayMarks() throws {
         let ledger = try FolderLedger(directory: directory, create: true)
         let root = FolderMember(path: "", kind: .directory, state: .started)
