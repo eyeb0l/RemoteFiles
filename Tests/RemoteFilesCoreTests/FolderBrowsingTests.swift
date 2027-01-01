@@ -807,6 +807,14 @@ final class FolderBrowsingTests: XCTestCase {
 
 /// Hold revalidation in flight so the test can inspect the cached rows before the answer.
 private actor FolderCheckService: FakeFileService, BackgroundFolderListing {
+    private let holdPull: Bool
+    private var pull: CheckedContinuation<DirectorySnapshot, Never>?
+    init(holdPull: Bool = false) { self.holdPull = holdPull }
+    var pulling: Bool { pull != nil }
+    func finishPull(_ snapshot: DirectorySnapshot) {
+        pull?.resume(returning: snapshot)
+        pull = nil
+    }
     private var check: CheckedContinuation<DirectorySnapshot?, Error>?
     var checking: Bool { check != nil }
     private(set) var foregroundReads = 0
@@ -819,6 +827,7 @@ private actor FolderCheckService: FakeFileService, BackgroundFolderListing {
     }
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         foregroundReads += 1
+        if holdPull { return await withCheckedContinuation { pull = $0 } }
         return .init(path: path, entries: [.init(name: "new", path: path + "/new", kind: .file)])
     }
 }
@@ -943,6 +952,86 @@ private actor FolderCheckService: FakeFileService, BackgroundFolderListing {
         let disconnect = try XCTUnwrap(choices.first { $0.title == "Disconnect" })
         disconnect.performWithSender(nil, target: nil)
         try await waitUntil("return to Home") { model.routes.isEmpty }
+    }
+
+    private func startPull(in window: UIWindow, service: FolderCheckService) async throws -> UIRefreshControl {
+        try await waitUntil("the folder refresh control") { window.views(UICollectionView.self).first?.refreshControl != nil }
+        let control = try XCTUnwrap(window.views(UICollectionView.self).first?.refreshControl)
+        control.beginRefreshing()
+        control.sendActions(for: .valueChanged)
+        try await waitUntil("the suspended pull") { await service.pulling }
+        return control
+    }
+
+    func testPostEditListingWinsWhenThePreEditPullFinishesLast() async throws {
+        try await checkOverlappingEdit(pullFirst: false)
+    }
+
+    func testPreEditPullCannotPublishWhileThePostEditCheckIsPending() async throws {
+        try await checkOverlappingEdit(pullFirst: true)
+    }
+
+    private func checkOverlappingEdit(pullFirst: Bool) async throws {
+        let service = FolderCheckService(holdPull: true)
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
+        model.cache(FolderListing(saved, loadedAt: date), id: profile.id, requestedPath: "/p")
+        let window = try show(model)
+        defer { window.close() }
+        let control = try await startPull(in: window, service: service)
+        model.itemsChanged(on: profile.id, in: ["/p"])
+        try await waitUntil("the post-edit check") { await service.checking }
+
+        func cached() -> FolderListing? { model.cachedListing(profile.id, path: "/p") }
+        func finishPull() async throws {
+            await service.finishPull(.init(path: "/p", entries: [.init(name: "stale", path: "/p/stale", kind: .file)]))
+            try await waitUntil("pull completion") { !control.isRefreshing }
+        }
+        if pullFirst {
+            try await finishPull()
+            XCTAssertEqual(cached()?.loadedAt, date)
+            XCTAssertEqual(cached()?.rows.first?.id, "/p/old")
+        }
+        await service.answer(.success(.init(path: "/p", entries: [.init(name: "edited", path: "/p/edited", kind: .file)])))
+        try await waitUntil("the edited listing") {
+            cached()?.rows.first?.id == "/p/edited" && self.element("edited, File", in: window) != nil
+        }
+        let published = try XCTUnwrap(cached()).loadedAt
+        if !pullFirst { try await finishPull() }
+        XCTAssertEqual(cached()?.loadedAt, published)
+        XCTAssertEqual(cached()?.rows.first?.id, "/p/edited")
+        XCTAssertNotNil(element("edited, File", in: window))
+        XCTAssertNil(element("Retry", in: window))
+    }
+
+    func testLateQuietFailureCannotCoverANewerSuccessfulPull() async throws {
+        let service = FolderCheckService(holdPull: true)
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
+        model.cache(FolderListing(saved, loadedAt: date), id: profile.id, requestedPath: "/p")
+        model.itemsChanged(on: profile.id, in: ["/p"])
+        let window = try show(model)
+        defer { window.close() }
+        try await waitUntil("the post-edit check") { await service.checking }
+        let control = try await startPull(in: window, service: service)
+        await service.finishPull(.init(path: "/p", entries: [.init(name: "new", path: "/p/new", kind: .file)]))
+        try await waitUntil("the newer pull to publish") {
+            !control.isRefreshing && self.element("new, File", in: window) != nil
+        }
+        let published = try XCTUnwrap(model.cachedListing(profile.id, path: "/p")).loadedAt
+        // The thrown error is released after the catch has run. Then observe a subsequent render
+        // before testing absence, so a queued failure can't pass the test by arriving late.
+        final class Failure: Error {
+            let handled: XCTestExpectation
+            init(_ handled: XCTestExpectation) { self.handled = handled }
+            deinit { handled.fulfill() }
+        }
+        let handled = expectation(description: "quiet failure handled")
+        await service.answer(.failure(Failure(handled)))
+        await fulfillment(of: [handled], timeout: 10)
+        model.connectionStates[profile.id] = "Connecting…"
+        try await waitUntil("the next render") { self.element("Connection, Connecting…", in: window) != nil }
+        XCTAssertEqual(model.cachedListing(profile.id, path: "/p")?.loadedAt, published)
+        XCTAssertNil(element("Retry", in: window))
+        XCTAssertFalse(elements(window).contains { $0.accessibilityLabel?.contains("Cached listing") == true })
     }
 
     func testFailedQuietCheckPreservesAgeAndRetryReplacesTheCachedRows() async throws {
