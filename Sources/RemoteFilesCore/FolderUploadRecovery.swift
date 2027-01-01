@@ -8,21 +8,27 @@ enum FolderPublicationResult: Equatable, Sendable {
 }
 
 /// How many members of a review to check together. A server may answer one
-/// request at a time, and an empty file or a removal sends nothing that renews
-/// its idle limit. Begin with one, then allow as many as would take ten seconds
-/// one after another. Removals get a third of that. Cancelling closes the
-/// connection after five seconds, and no REMOVE may still be queued by then.
+/// request at a time, and a slow route carries one file after another. Each
+/// file has 60 seconds to receive its first byte, so allow only as many as
+/// would take ten seconds in turn. Removals get a third of that. Cancelling
+/// closes the connection after five seconds, and no REMOVE may still be queued
+/// by then. Both limits at most double after a group that proved them, since
+/// files checked earlier can have been far cheaper.
 struct FolderReviewWindow {
     private(set) var width = 1
     private var most = 32
+    private var bytes: UInt64
     private let requests: Int
-    private static let bytes: UInt64 = 1 << 20
 
-    init(removing: Bool) { requests = removing ? 1 : 3 }
+    init(removing: Bool) {
+        // A REMOVE carries no file bytes, so it has none to measure.
+        bytes = removing ? 1 << 20 : 64 << 10
+        requests = removing ? 1 : 3
+    }
 
     /// A file larger than the byte limit has a turn of its own.
     func next(_ waiting: ArraySlice<FolderMember>) -> ArraySlice<FolderMember> {
-        var room = Self.bytes, count = 0
+        var room = bytes, count = 0
         for member in waiting.prefix(width) {
             let size = member.size ?? 0
             guard size <= room else { break }
@@ -32,14 +38,17 @@ struct FolderReviewWindow {
         return waiting.prefix(max(1, count))
     }
 
-    /// Count only checks that ran to the end, and time all of each one. Any of
+    /// Count only files checked to the end, and time all of each check. Any of
     /// its requests may be the slow one, and a check cut short proves nothing.
-    mutating func finished(_ checks: Int, in elapsed: Duration) {
+    /// A file with two names has two checks, one after the other.
+    mutating func finished(files: Int, checks: Int, bytes read: UInt64, in elapsed: Duration) {
         guard checks > 0 else { return }
-        width = min(most, serialProbeLimit(elapsed: elapsed, requests: requests * checks))
+        width = min(most, max(width, 2 * files), serialProbeLimit(elapsed: elapsed, requests: requests * checks))
+        if elapsed > .seconds(10) { bytes = max(1 << 10, bytes / 2) }
+        else if read >= bytes / 2 { bytes = min(1 << 20, 2 * bytes) }
     }
 
-    /// The server may allow fewer open files than this.
+    /// The server or this device may allow fewer open files than this.
     mutating func refused(_ count: Int) {
         most = max(1, count / 2)
         width = min(width, most)
@@ -130,6 +139,13 @@ extension FolderSFTPService {
         }
     }
 
+    /// Too many files were open, here or perhaps on the server. That says
+    /// nothing about this one, and no REMOVE has been sent for it.
+    private static func lacksRoom(_ error: Error) -> Bool {
+        if let local = error as? POSIXError { return local.code == .EMFILE || local.code == .ENFILE }
+        return error is CopyOpenRefused
+    }
+
     /// What one member needs to know of those checked beside it.
     private struct Turn: Sendable {
         let alone: Bool
@@ -150,7 +166,7 @@ extension FolderSFTPService {
             try Task.checkCancellation()
             let group = window.next(waiting), turn = Turn(alone: group.count == 1)
             waiting = waiting.dropFirst(group.count)
-            var checks = 0, refused = [FolderMember](), failure: Error?
+            var files = 0, checks = 0, bytes: UInt64 = 0, refused = [FolderMember](), failure: Error?
             let start = ContinuousClock.now
             await withTaskCancellationHandler {
                 await withTaskGroup(of: (FolderMember, Result<(value: T, checks: Int), Error>).self) { tasks in
@@ -158,7 +174,7 @@ extension FolderSFTPService {
                         tasks.addTask {
                             do { return (member, .success(try await check(member, turn))) }
                             catch {
-                                if !Self.disagrees(error), !(error is CopyOpenRefused) { turn.stop.set() }
+                                if !Self.disagrees(error), turn.alone || !Self.lacksRoom(error) { turn.stop.set() }
                                 return (member, .failure(error))
                             }
                         }
@@ -167,8 +183,11 @@ extension FolderSFTPService {
                         switch result {
                         case .success(let passed):
                             results[member.id] = passed.value
+                            guard passed.checks > 0 else { continue }
+                            files += 1
                             checks += passed.checks
-                        case .failure(is CopyOpenRefused): refused.append(member)
+                            bytes += member.size ?? 0
+                        case .failure(let error) where !turn.alone && Self.lacksRoom(error): refused.append(member)
                         case .failure(let error) where error is Turn.Stopped || Self.disagrees(error): break
                         case .failure(let error): failure = failure ?? error
                         }
@@ -177,10 +196,10 @@ extension FolderSFTPService {
             } onCancel: { turn.stop.set() }
             try Task.checkCancellation()
             if let failure { throw failure }
-            window.finished(checks, in: start.duration(to: .now))
+            window.finished(files: files, checks: checks, bytes: bytes, in: start.duration(to: .now))
             if !refused.isEmpty {
-                // Nothing was read. Ask again with fewer files open, until one
-                // refused on its own ends the review.
+                // Try again with fewer files open, until one refused on its
+                // own ends the review.
                 window.refused(group.count)
                 waiting = refused + waiting
             }
