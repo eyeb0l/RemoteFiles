@@ -1237,6 +1237,60 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         XCTAssertEqual(request.entries.first?.path, entry.path)
     }
 
+    func testDeleteKeepsControlsOnOneLineAndLongExtensionsIntact() {
+        var server = profile
+        server.name = "Demo\nServer"
+        let folder = "/srv/one\u{2028}two"
+        let file = RemoteEntry(name: "a\t\r\nb.txt", path: folder + "/a\t\r\nb.txt", kind: .file)
+        let short = DeleteRequest(entries: [file], profile: server, folder: folder)
+        XCTAssertEqual(short.title, "Delete “a���b.txt”?")
+        XCTAssertTrue(short.message.hasPrefix("On “Demo�Server”\n/srv/one�two/a���b.txt\n\n"))
+        for suffix in [".mobileprovision", ".xcarchive.tar.gz"] {
+            let name = "plan\u{7F}" + String(repeating: "x", count: 180) + suffix
+            let entry = RemoteEntry(name: name, path: folder + "/" + name, kind: .file)
+            let request = DeleteRequest(entries: [entry], profile: server, folder: folder)
+            XCTAssertLessThanOrEqual(request.title.count, 36)
+            XCTAssertTrue(request.title.hasPrefix("Delete “plan�") && request.title.hasSuffix("…\(suffix)”?"))
+            XCTAssertTrue(request.message.contains("/srv/one�two/plan�") && request.message.contains("…\(suffix)\n"))
+            XCTAssertEqual(request.entries.first?.path, entry.path)
+            let several = DeleteRequest(entries: [entry, file], profile: server, folder: folder)
+            XCTAssertTrue(several.message.hasPrefix("On “Demo�Server”\n/srv/one�two\n\n"))
+        }
+    }
+
+    func testDeleteSheetCoversKeyboardCommandsUntilDismissed() async throws {
+        // Focused values are read within the presentation, not from the presenter behind it.
+        struct Probe: View {
+            @FocusedValue(\.keyboardCommandsCovered) var covered
+            let record: (Bool) -> Void
+            var body: some View {
+                Color.clear.onChange(of: covered, initial: true) { _, value in record(value == true) }
+            }
+        }
+        struct Host: View {
+            @State var request: DeleteRequest?
+            let ready: (Binding<DeleteRequest?>) -> Void
+            let record: (Bool) -> Void
+
+            var body: some View {
+                ZStack {
+                    if let request { DeleteConfirmation.Question(target: request, confirm: {}, cancel: {}) }
+                    Probe(record: record)
+                }
+                .onAppear { ready($request) }
+            }
+        }
+        var binding: Binding<DeleteRequest?>?, covered: Bool?
+        let window = try TestWindow.show(Host(ready: { binding = $0 }, record: { covered = $0 }).dynamicTypeSize(.accessibility5))
+        defer { window.close() }
+        try await waitUntil("the uncovered folder") { binding != nil && covered == false }
+        let file = RemoteEntry(name: "a.txt", path: "/srv/a.txt", kind: .file)
+        binding?.wrappedValue = DeleteRequest(entries: [file], profile: profile, folder: "/srv")
+        try await waitUntil("keyboard commands to be covered") { covered == true }
+        binding?.wrappedValue = nil
+        try await waitUntil("keyboard commands to return") { covered == false }
+    }
+
     func testDeleteBoundsLongNamesAndPathsWithoutLosingTheServerStemOrExtension() {
         let folder = "/srv/" + String(repeating: "deep/", count: 80) + "reports"
         let name = "report-" + String(repeating: "x", count: 241) + ".tar.gz"

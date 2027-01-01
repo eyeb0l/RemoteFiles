@@ -91,10 +91,25 @@ struct DeleteRequest: Identifiable {
     /// the folder so a deep path never costs the filename its stem or extension.
     private static let nameLimit = 26
     private static let pathLimit = 52
+    private static func singleLine(_ value: String) -> String {
+        var result = String.UnicodeScalarView()
+        for scalar in RemotePath.displayName(value).unicodeScalars {
+            let unsafe = scalar.properties.generalCategory == .control || CharacterSet.newlines.contains(scalar)
+            result.append(unsafe ? "\u{FFFD}" : scalar)
+        }
+        return String(result)
+    }
     private static func abbreviated(_ value: String, limit: Int) -> String {
-        let text = RemotePath.displayName(value)
+        let text = singleLine(value)
         guard text.count > limit else { return text }
-        return "\(text.prefix(limit / 2))…\(text.suffix((limit - 1) / 2))"
+        // Reserve a leading character and the ellipsis, then keep the longest compound
+        // extension that fits, even when it needs more than half of the available space.
+        var tail = (limit - 1) / 2
+        let ending = text.suffix(limit - 2)
+        if let dot = ending.firstIndex(of: "."), !ending[dot...].contains("/") {
+            tail = max(tail, ending[dot...].count)
+        }
+        return "\(text.prefix(limit - 1 - tail))…\(text.suffix(tail))"
     }
     var title: String {
         entries.count == 1 ? "Delete “\(Self.abbreviated(entries[0].name, limit: Self.nameLimit))”?" : "Delete \(entries.count.formatted()) Items?"
@@ -102,7 +117,8 @@ struct DeleteRequest: Identifiable {
     private var location: String {
         guard entries.count == 1 else { return Self.abbreviated(folder, limit: Self.pathLimit) }
         let entry = entries[0]
-        if entry.path.count <= Self.pathLimit { return RemotePath.displayName(entry.path) }
+        let path = Self.singleLine(entry.path)
+        if path.count <= Self.pathLimit { return path }
         let name = Self.abbreviated(entry.name, limit: Self.nameLimit)
         let prefix = RemotePath.childPrefix(of: folder)
         return Self.abbreviated(prefix, limit: Self.pathLimit - name.count) + name
@@ -123,7 +139,7 @@ struct DeleteRequest: Identifiable {
             scope += "."
             if entries.contains(where: { $0.kind == .symlink }) { scope += " Symbolic links aren’t followed." }
         }
-        return "On “\(RemotePath.displayName(profile.name))”\n\(location)\n\n\(scope) This can’t be undone."
+        return "On “\(Self.singleLine(profile.name))”\n\(location)\n\n\(scope) This can’t be undone."
     }
     var confirm: String { entries.count == 1 ? "Delete" : "Delete \(entries.count.formatted()) Items" }
 }
@@ -191,6 +207,7 @@ struct DeleteConfirmation: ViewModifier {
                 }
             }
             .padding()
+            .coversKeyboardCommands()
         }
     }
 }
