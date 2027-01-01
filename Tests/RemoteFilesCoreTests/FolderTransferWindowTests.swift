@@ -1973,13 +1973,14 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
-    private func list(_ server: WalkServer, pausing: Bool = false,
+    private func list(_ server: WalkServer, pausing: Bool = false, timedOut: Bool? = nil,
                       _ drive: @MainActor () async throws -> Void) async throws -> FolderTransfer {
         let key = try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
         let profile = ConnectionProfile(name: "Folder", host: "folder.invalid", username: "user",
                                         identityID: UUID(), startingDirectory: "/srv")
-        let job = FolderTransfer(profile: profile, name: "Bundle", remotePath: "/srv/Bundle", direction: .download,
+        var job = FolderTransfer(profile: profile, name: "Bundle", remotePath: "/srv/Bundle", direction: .download,
                                  trusted: ServerHostKeys(destination: try HostKeyDetails(publicKey: key)))
+        job.timedOut = timedOut
         let worker = FolderTransferWorker(job: job, locations: FolderLocal(root: try temporaryFolder(), job: job),
                                           service: server, budget: .max, available: { _ in .max }) { _, _ in }
         let task = Task { await worker.run(source: nil) }
@@ -2016,19 +2017,34 @@ final class FolderTransferWindowTests: XCTestCase {
     }
 
     func testPromptDistantFoldersAreListedThirtyTwoAtATime() async throws {
-        for (trip, walks) in [(150, 32), (2, 8)] {
-            let server = WalkServer(folders: 300, holdingWalks: true) { _ in .milliseconds(trip) }
-            let result = try await list(server) {
-                try await waitUntil("every folder") {
-                    await server.releaseWalks(upTo: walks)
-                    return await server.listed.count == 301
-                }
-            }
-            XCTAssertEqual(result.state, .completed, result.message ?? "")
-            let peak = await server.peakWalks
-            XCTAssertEqual(peak, walks, "\(trip) ms")
-        }
+        try await expectWalks(32, trip: 150)
+        try await expectWalks(8, trip: 2)
     }
+
+    func testAServerThatOmitsTypesGetsEightWalks() async throws {
+        try await expectWalks(8, trip: 150, omitsTypes: true)
+    }
+
+    func testEveryRetryAfterATimeoutListsEightFoldersAtATime() async throws {
+        try await expectWalks(8, trip: 150, timedOut: true)
+    }
+
+    private func expectWalks(_ walks: Int, trip: Int, omitsTypes: Bool = false, timedOut: Bool? = nil) async throws {
+        let server = WalkServer(folders: 300, holdingWalks: true) { _ in .milliseconds(trip) }
+        server.folderTiming.omitsTypes = omitsTypes
+        let result = try await list(server, timedOut: timedOut) {
+            try await waitUntil("every folder") {
+                // Folders that finish a few at a time let more open beside the rest.
+                await server.releaseWalks(upTo: 32)
+                return await server.listed.count == 301
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let peak = await server.peakWalks, reads = await server.reads
+        XCTAssertEqual(peak, walks)
+        XCTAssertEqual(reads.contains(2), walks > 8)
+    }
+
 
     func testExtraWalksUseOnlyTheHandlesThatFilesLeaveIdle() async throws {
         let server = WalkServer(folders: 300, files: 400, holdingWalks: true, holdingFiles: true) { _ in .milliseconds(150) }
@@ -2332,20 +2348,7 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(listed.count, 25 + refused.count, "Only a refused folder is asked for again")
     }
 
-    func testAServerThatOmitsTypesGetsEightWalks() async throws {
-        let server = WalkServer(folders: 100, holdingWalks: true) { _ in .milliseconds(150) }
-        server.folderTiming.omitsTypes = true
-        let result = try await list(server) {
-            try await waitUntil("every folder") {
-                await server.releaseWalks()
-                return await server.listed.count == 101
-            }
-        }
-        XCTAssertEqual(result.state, .completed, result.message ?? "")
-        let peak = await server.peakWalks, reads = await server.reads
-        XCTAssertLessThanOrEqual(peak, 8)
-        XCTAssertEqual(reads, [8])
-    }
+
 
     func testPromptRepliesEarnExtraWalksAndLateOnesLoseThem() {
         func most(_ window: FolderWalkWindow, idle: Int = 100, limit: Int = 32) -> Int {
