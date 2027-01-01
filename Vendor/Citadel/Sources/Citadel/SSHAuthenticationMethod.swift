@@ -17,7 +17,6 @@ public final class SSHAuthenticationMethod: NIOSSHClientUserAuthenticationDelega
     private var sessionUsername: String?
     private var passwordProvider: PasswordProvider?
     private var challengeHandler: ChallengeHandler?
-    private var notice: String?
 
     /// Discover the server's methods before asking for a password. If only PAM is
     /// available, use its actual prompts. Never submit a password as an arbitrary response.
@@ -52,17 +51,9 @@ public final class SSHAuthenticationMethod: NIOSSHClientUserAuthenticationDelega
         guard stage == .interactive, let handler = challengeHandler else {
             return promise.fail(SSHClientError.allAuthenticationOptionsFailed)
         }
-        if challenge.prompts.isEmpty {
-            // Acknowledge banners without constructing an empty input form. Carry
-            // at most one notice into the next round, even for repeated banners.
-            notice = [challenge.name, challenge.instruction].filter { !$0.isEmpty }.joined(separator: " ")
-            return promise.succeed([])
-        }
-        let round = NIOSSHKeyboardChallenge(name: challenge.name,
-            instruction: [notice, challenge.instruction].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " "),
-            language: challenge.language, prompts: challenge.prompts)
-        notice = nil
-        promise.completeWithTask { try await handler(round) }
+        // A zero-prompt round may be the last instruction before out-of-band
+        // approval. Present it independently and return the handler's empty reply.
+        promise.completeWithTask { try await handler(challenge) }
     }
 
     public func nextAuthenticationType(availableMethods methods: NIOSSHAvailableUserAuthenticationMethods,

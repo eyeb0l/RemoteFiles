@@ -710,16 +710,17 @@ private extension ByteBuffer {
 /// Exercises the real client, host validator, SSH authentication state machines
 /// and SFTP subsystem without a system account, PAM, or an external SSH server.
 private final class SignInServer: NIOSSHServerUserAuthenticationDelegate, @unchecked Sendable {
-    enum Mode { case password, keyOnly, interactive, keyThenCode, passwordThenCode, acceptNone, rejectedKey }
+    enum Mode { case password, keyOnly, interactive, consecutive, approval, keyThenCode, passwordThenCode, acceptNone, rejectedKey }
     let mode: Mode
     let events = LockedList<String>()
     let rejectPassword = LockedTestFlag()
+    let (approval, releaseApproval) = AsyncStream<Void>.makeStream()
     init(_ mode: Mode) { self.mode = mode }
     var supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods {
         switch mode {
         case .password, .passwordThenCode, .acceptNone: return .password
         case .keyOnly, .keyThenCode: return .publicKey
-        case .interactive: return .keyboardInteractive
+        case .interactive, .consecutive, .approval: return .keyboardInteractive
         case .rejectedKey: return [.publicKey, .keyboardInteractive]
         }
     }
@@ -738,10 +739,23 @@ private final class SignInServer: NIOSSHServerUserAuthenticationDelegate, @unche
             promise.succeed(mode == .keyThenCode ? .partialSuccess(remainingMethods: .keyboardInteractive) : .failure)
         case .keyboardInteractive:
             events.add("interactive")
+            if mode == .approval {
+                return promise.succeed(.challenge(.init(name: "Push", instruction: "Open the app.\r\nApprove.\rWait.\nDone.\u{202e}\u{7}", prompts: [])))
+            }
             promise.succeed(.challenge(.init(name: "Notice", instruction: "Welcome", prompts: [])))
         case .responses(let values):
             if values.isEmpty {
                 events.add("banner")
+                if mode == .approval {
+                    promise.completeWithTask { [approval] in
+                        for await _ in approval { return .success }
+                        return .failure
+                    }
+                    return
+                }
+                if mode == .consecutive, events.values.filter({ $0 == "banner" }).count == 1 {
+                    return promise.succeed(.challenge(.init(name: "Next", instruction: "Get your code", prompts: [])))
+                }
                 promise.succeed(.challenge(.init(name: "PAM\u{202e}", instruction: "Verify",
                     prompts: [.init("Login", echo: true), .init("Code\u{2066}", echo: false)])))
             } else if values == ["reader", "fixture-code"] {
@@ -762,6 +776,8 @@ final class SessionAuthenticationTests: XCTestCase {
         let service: SFTPRemoteFileService
         let profile: ConnectionProfile
         let prompts: LockedList<SSHSignInPrompt>
+        let dismissed: LockedList<UUID>
+        let credentials: SSHSessionCredentials
         let metadataURL: URL
 
         func list() async throws {
@@ -793,15 +809,18 @@ final class SessionAuthenticationTests: XCTestCase {
             try await trust.trustUnknown(endpoint: .destination(of: profile), key: .init(publicKey: hostKey.publicKey))
         }
         let prompts = LockedList<SSHSignInPrompt>()
-        let credentials = SSHSessionCredentials { request in
+        let dismissed = LockedList<UUID>()
+        let credentials = SSHSessionCredentials(dismissNotice: { dismissed.add($0) }) { request in
             prompts.add(request)
+            if request.fields.isEmpty { return [] }
             if let answer { return try await answer(request) }
             if request.isPassword { return ["fixture-password"] }
             return request.fields.count == 2 ? ["reader", "fixture-code"] : ["fixture-pin"]
         }
         let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: store, credentials: credentials)
         addTeardownBlock { await service.disconnect() }
-        return Fixture(server: server, service: service, profile: profile, prompts: prompts, metadataURL: metadataURL)
+        return Fixture(server: server, service: service, profile: profile, prompts: prompts,
+                       dismissed: dismissed, credentials: credentials, metadataURL: metadataURL)
     }
 
     func testPasswordReuseDisconnectAndFailureInvalidation() async throws {
@@ -861,19 +880,56 @@ final class SessionAuthenticationTests: XCTestCase {
             let f = try await fixture(mode, method: method)
             try await f.list()
             XCTAssertEqual(f.server.events.values, prefix + ["interactive", "banner", "code", "final"])
-            let rounds = f.prompts.values.filter { !$0.isPassword }
+            let notices = f.prompts.values.filter { $0.fields.isEmpty }
+            XCTAssertEqual(notices.map(\.instruction), ["Welcome"])
+            let rounds = f.prompts.values.filter { !$0.isPassword && !$0.fields.isEmpty }
             XCTAssertEqual(rounds.count, 2)
             let first = try XCTUnwrap(rounds.first)
             XCTAssertEqual(first.name, "PAM�")
-            XCTAssertTrue(first.instruction.contains("Welcome"))
+            XCTAssertEqual(first.instruction, "Verify")
             XCTAssertEqual(first.fields.map(\.echo), [true, false])
             XCTAssertEqual(first.fields.map(\.label), ["Login", "Code�"])
             XCTAssertEqual(first.endpoint, .destination(of: f.profile))
             XCTAssertFalse(try String(contentsOf: f.metadataURL, encoding: .utf8).contains("fixture-code"))
             await f.service.closeSessionPreservingUnlockedIdentities()
             try await f.list()
-            XCTAssertEqual(f.prompts.values.filter { !$0.isPassword }.count, 4, "Every code must be requested again")
+            XCTAssertEqual(f.prompts.values.filter { !$0.isPassword && !$0.fields.isEmpty }.count, 4, "Every code must be requested again")
             XCTAssertEqual(f.prompts.values.filter(\.isPassword).count, mode == .passwordThenCode ? 1 : 0)
+        }
+    }
+
+    func testConsecutiveNoticesArriveSeparatelyBeforeQuestions() async throws {
+        let f = try await fixture(.consecutive, method: .keyboardInteractive)
+        try await f.list()
+        XCTAssertEqual(f.server.events.values, ["discover", "interactive", "banner", "banner", "code", "final"])
+        XCTAssertEqual(f.prompts.values.map(\.instruction), ["Welcome", "Get your code", "Verify", "Final step"])
+        XCTAssertEqual(f.prompts.values.map { $0.fields.count }, [0, 0, 2, 1])
+    }
+
+    func testTerminalNoticeWaitsForApprovalAndCanBeCancelled() async throws {
+        for cancel in [false, true] {
+            let f = try await fixture(.approval, method: .keyboardInteractive)
+            defer { f.server.releaseApproval.finish() }
+            let operation = Task { try await f.list() }
+            // The server has received the zero-response packet but cannot yet sign us in.
+            try await waitUntil { f.server.events.values.contains("banner") }
+            let notice = try XCTUnwrap(f.prompts.values.first)
+            XCTAssertTrue(notice.fields.isEmpty)
+            XCTAssertEqual(notice.name, "Push")
+            XCTAssertEqual(notice.instruction, "Open the app.\nApprove.\nWait.\nDone.��")
+            XCTAssertTrue(f.dismissed.values.isEmpty)
+            if cancel {
+                f.credentials.cancelNotice(notice)
+                do { try await operation.value; XCTFail("Approval was cancelled") } catch is CancellationError {}
+            } else {
+                f.server.releaseApproval.yield()
+                try await operation.value
+                XCTAssertEqual(f.dismissed.values, [notice.id])
+                f.credentials.cancelNotice(notice) // A stale Cancel cannot close the authenticated session.
+                try await f.list()
+            }
+            XCTAssertEqual(f.server.events.values, ["discover", "interactive", "banner"])
+            XCTAssertEqual(f.prompts.values.count, 1)
         }
     }
 
@@ -881,7 +937,7 @@ final class SessionAuthenticationTests: XCTestCase {
         let wrong = try await fixture(.interactive, method: .keyboardInteractive) { _ in ["reader", "wrong"] }
         do { try await wrong.list(); XCTFail() } catch RemoteFileError.authenticationFailed {}
         XCTAssertEqual(wrong.server.events.values, ["discover", "interactive", "banner", "final"])
-        XCTAssertEqual(wrong.prompts.values.count, 1)
+        XCTAssertEqual(wrong.prompts.values.map { $0.fields.count }, [0, 2])
         let dismissed = try await fixture(.interactive, method: .keyboardInteractive) { _ in throw CancellationError() }
         do { try await dismissed.list(); XCTFail() } catch is CancellationError {}
         XCTAssertEqual(dismissed.server.events.values, ["discover", "interactive", "banner"])
@@ -892,7 +948,7 @@ final class SessionAuthenticationTests: XCTestCase {
             return []
         }
         let operation = Task { try await f.list() }
-        try await waitUntil { !f.prompts.values.isEmpty }
+        try await waitUntil { f.prompts.values.last?.fields.count == 2 }
         operation.cancel()
         do { try await operation.value; XCTFail() } catch is CancellationError {}
         try await waitUntil { cancelled.isSet }

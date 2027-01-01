@@ -53,12 +53,24 @@ private final class DownloadSceneRegistration {
 final class SSHSignInCoordinator {
     var foreground = false
     private(set) var request: SSHSignInPrompt?
+    private(set) var earlierNotices: [SSHSignInPrompt] = []
+    @ObservationIgnored weak var credentials: SSHSessionCredentials?
     @ObservationIgnored private var waiting: CheckedContinuation<[String], Error>?
 
     func ask(_ request: SSHSignInPrompt) async throws -> [String] {
         guard foreground, waiting == nil else { throw CancellationError() }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
+            if let previous = self.request {
+                guard previous.login == request.login, previous.fields.isEmpty else { throw CancellationError() }
+                if previous.endpoint == request.endpoint {
+                    // Keep a bounded history without limiting the number of approval rounds.
+                    if earlierNotices.count == 8 { earlierNotices.removeFirst() }
+                    earlierNotices.append(previous)
+                } else {
+                    earlierNotices.removeAll()
+                }
+            }
             return try await withCheckedThrowingContinuation {
                 waiting = $0
                 self.request = request
@@ -68,10 +80,34 @@ final class SSHSignInCoordinator {
         }
     }
 
+    /// Reply once the notice is visible. Keep it on screen, with Cancel, even
+    /// when the server is waiting for approval and never sends another question.
+    func noticeAppeared(_ id: UUID) {
+        guard let request, request.id == id, request.fields.isEmpty, foreground, let waiting else { return }
+        self.waiting = nil
+        waiting.resume(returning: [])
+    }
+
+    func dismissNotice(_ id: UUID) {
+        guard request?.id == id, request?.fields.isEmpty == true else { return }
+        request = nil
+        earlierNotices.removeAll()
+        let continuation = waiting
+        waiting = nil
+        continuation?.resume(throwing: CancellationError())
+    }
+
     func finish(_ id: UUID, answers: [String]?) {
-        guard request?.id == id, let waiting else { return }
+        guard let current = request, current.id == id else { return }
+        if current.fields.isEmpty {
+            credentials?.cancelNotice(current)
+            dismissNotice(id)
+            return
+        }
+        guard let waiting else { return }
         self.waiting = nil
         request = nil
+        earlierNotices.removeAll()
         if let answers, foreground { waiting.resume(returning: answers) }
         else { waiting.resume(throwing: CancellationError()) }
     }
@@ -352,11 +388,14 @@ final class AppModel {
         let signIn = SSHSignInCoordinator()
         signIn.foreground = initiallyForeground
         self.signIn = signIn
-        let credentials = SSHSessionCredentials { [weak signIn] request in
+        let credentials = SSHSessionCredentials(dismissNotice: { [weak signIn] id in
+            Task { @MainActor in signIn?.dismissNotice(id) }
+        }) { [weak signIn] request in
             guard let signIn else { throw CancellationError() }
             return try await signIn.ask(request)
         }
         self.credentials = credentials
+        signIn.credentials = credentials
         self.isForeground = initiallyForeground
         searchIndexDirectory = directory.appendingPathComponent("SearchIndexes-v1", isDirectory: true)
         sortStore = FolderSortStore.shared(directory: directory, preferences: preferences)

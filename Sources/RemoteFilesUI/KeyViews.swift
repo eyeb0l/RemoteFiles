@@ -447,6 +447,9 @@ private struct SSHSignInView: View {
                 Section {
                     if !request.name.isEmpty { Text(verbatim: request.name).font(.headline) }
                     if !request.instruction.isEmpty { Text(verbatim: request.instruction) }
+                    if request.fields.isEmpty {
+                        ProgressView("Waiting for the server…")
+                    }
                     ForEach(request.fields.indices, id: \.self) { index in
                         let field = request.fields[index]
                         let label = field.label.isEmpty ? "Response \(index + 1)" : field.label
@@ -463,6 +466,14 @@ private struct SSHSignInView: View {
                 } header: { Text("Challenge from server") } footer: {
                     Text("The server supplies these instructions and chooses which responses are visible. Responses are never saved or reused.")
                 }
+                if !coordinator.earlierNotices.isEmpty {
+                    Section("Earlier notices") {
+                        ForEach(coordinator.earlierNotices) { round in
+                            if !round.name.isEmpty { Text(verbatim: round.name).font(.headline) }
+                            if !round.instruction.isEmpty { Text(verbatim: round.instruction) }
+                        }
+                    }
+                }
             }
             if oversized { Text("Each response must fit in 2,048 UTF-8 bytes.").foregroundStyle(.red) }
         }
@@ -471,11 +482,14 @@ private struct SSHSignInView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { finish(nil) } }
-            ToolbarItem(placement: .confirmationAction) {
-                Button(request.isPassword ? "Sign In" : "Continue") { finish(answers) }
-                    .disabled(oversized || (request.isPassword && answers[0].isEmpty))
+            if !request.fields.isEmpty {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(request.isPassword ? "Sign In" : "Continue") { finish(answers) }
+                        .disabled(oversized || (request.isPassword && answers[0].isEmpty))
+                }
             }
         }
+        .onAppear { coordinator.noticeAppeared(request.id) }
         .onDisappear { finish(nil) }
         .onChange(of: phase) { _, phase in if phase == .background { finish(nil) } }
     }

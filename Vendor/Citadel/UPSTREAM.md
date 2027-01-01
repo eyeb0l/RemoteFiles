@@ -47,7 +47,8 @@ channel when there is none.
 `SSHAuthenticationMethod.swift` adds asynchronous session password and keyboard-interactive
 providers. It discovers methods with `none`, refuses success on discovery and offers a password
 only once. A partially accepted public key or password can continue with keyboard-interactive.
-A zero-field notice is acknowledged immediately and shown with the next question. The separate
+The handler receives each zero-prompt notice as its own round and returns an empty response
+after presentation, including when the server waits for out-of-band approval. The separate
 `loginTimeout` in `ClientSession.swift` allows a bounded time for input without changing TCP
 connection timeouts. Covered by `SessionAuthenticationTests` in RemoteFiles.
 

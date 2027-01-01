@@ -41,7 +41,7 @@ Choose **Settings → SSH Keys → Import Key**, then choose a file or use the n
 
 The [authentication picker](CONNECTIONS.md#choose-authentication) also supports SSH password login and RFC 4256 keyboard-interactive challenges. Host-key verification and any required hybrid exchange precede account authentication on each hop. A partially accepted key or password can be followed by keyboard-interactive verification. The app never retries a rejected password or code automatically.
 
-Only the sign-in method is added to the saved profile. An accepted password lives in memory for that connection, account and verified route in one foreground window. Disconnect, backgrounding, changes to the connection or trust, and login failure discard it. Server questions are bounded and displayed as plain text with control and direction characters replaced. Answers to those questions are never cached. As with a typed passphrase, Swift strings and framework copies cannot be reliably wiped.
+Only the sign-in method is added to the saved profile. An accepted password lives in memory for that connection, account and verified route in one foreground window. Disconnect, backgrounding, changes to the connection or trust, and login failure discard it. Server questions and notices are bounded and displayed as plain text. Instructions preserve line breaks. Other control characters and direction overrides are replaced. Answers to those questions are never cached. As with a typed passphrase, Swift strings and framework copies cannot be reliably wiped.
 
 ## Secret lifecycle
 

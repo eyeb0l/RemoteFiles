@@ -904,7 +904,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let destinationExchange = AgreedKeyExchange(), jumpExchange = profile.jumpHost == nil ? nil : AgreedKeyExchange()
         let arrivals = ConnectionArrivals()
         let credentials = self.credentials
-        let login = credentials.begin(profile.id)
+        let login = credentials.begin(profile.id, cancel: { control.close() })
         let connecting = Task<LiveSession, Error> {
             var accepted = false
             defer { credentials.finish(login, success: accepted) }
@@ -926,7 +926,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                         if profile.requiresPostQuantumKeyExchange, exchange?.value.map(KeyExchangeAlgorithm.isPostQuantum) != true {
                             throw RemoteFileError.securityFailure(Self.noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
                         }
-                        let request = SSHSignInPrompt(profile: profile, endpoint: trusted, username: username, challenge: challenge)
+                        let request = SSHSignInPrompt(profile: profile, endpoint: trusted, username: username, challenge: challenge, login: login)
                         let keys = ServerHostKeys(destination: hostKey, jumpHost: jumpHostKey?.value)
                         let answers = try await credentials.answer(request, attempt: login, keys: keys)
                         guard !control.isCancelled, verified?.value == hostKey else { throw CancellationError() }
@@ -966,6 +966,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                         let jump = try await SSHClient.connect(to: settings(host: hop.host, port: hop.port, username: hop.username, key: jumpKey,
                                                                             trusted: HostEndpoint(host: hop.host, port: hop.port), verified: jumpHostKey,
                                                                             exchange: jumpExchange))
+                        try credentials.endNotice(login)
                         bastion = jump
                         try Task.checkCancellation()
                         client = try await jump.jump(to: destination)
@@ -979,11 +980,14 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                        !hops.allSatisfy({ $0.value.map(KeyExchangeAlgorithm.isPostQuantum) ?? false }) {
                         throw RemoteFileError.securityFailure(Self.noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
                     }
+                    try credentials.endNotice(login)
+                    guard !control.isCancelled else { throw CancellationError() }
                     arrivals.connected()
                     return LiveSession(profile: profile, client: client, control: control, bastion: bastion, arrivals: arrivals,
                                        destinationKey: destinationKey, jumpHostKey: jumpHostKey,
                                        destinationExchange: destinationExchange, jumpExchange: jumpExchange)
                 } catch {
+                    if control.isCancelled { throw CancellationError() }
                     control.close()
                     throw error
                 }
@@ -3411,6 +3415,7 @@ public struct SSHSignInPrompt: Identifiable, Sendable {
         public let echo: Bool
     }
     public let id = UUID()
+    public let login: UUID
     public let profile: ConnectionProfile
     public let endpoint: HostEndpoint
     public let username: String
@@ -3420,27 +3425,32 @@ public struct SSHSignInPrompt: Identifiable, Sendable {
     public let instruction: String
     public let fields: [Field]
 
-    init(profile: ConnectionProfile, endpoint: HostEndpoint, username: String, challenge: NIOSSHKeyboardChallenge?) {
+    init(profile: ConnectionProfile, endpoint: HostEndpoint, username: String, challenge: NIOSSHKeyboardChallenge?, login: UUID = UUID()) {
+        self.login = login
         self.profile = profile
         self.endpoint = endpoint
         self.username = Self.safe(username)
         isJumpHost = endpoint == HostEndpoint.jumpHost(of: profile)
         isPassword = challenge == nil
         name = Self.safe(challenge?.name ?? "")
-        instruction = Self.safe(challenge?.instruction ?? "")
+        let lines = (challenge?.instruction ?? "").replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        instruction = Self.safe(lines, multiline: true)
         fields = challenge?.prompts.map { Field(label: Self.safe($0.text), echo: $0.echo) }
             ?? [Field(label: "Account password", echo: false)]
     }
 
-    private static func safe(_ value: String) -> String {
+    private static func safe(_ value: String, multiline: Bool = false) -> String {
+        let limit = multiline ? 2048 : 512
         var result = String.UnicodeScalarView()
-        for scalar in value.unicodeScalars.prefix(512) {
+        for scalar in value.unicodeScalars.prefix(limit) {
+            if multiline && scalar == "\n" { result.append(scalar); continue }
             switch scalar.properties.generalCategory {
             case .control, .format, .lineSeparator, .paragraphSeparator: result.append("�")
             default: result.append(scalar)
             }
         }
-        if value.unicodeScalars.count > 512 { result.append("…") }
+        if value.unicodeScalars.count > limit { result.append("…") }
         return String(result)
     }
 }
@@ -3451,6 +3461,7 @@ public struct SSHSignInPrompt: Identifiable, Sendable {
 public final class SSHSessionCredentials: @unchecked Sendable {
     public typealias Prompt = @Sendable (SSHSignInPrompt) async throws -> [String]
     private let prompt: Prompt
+    private let dismissNotice: @Sendable (UUID) -> Void
     private let lock = NSLock()
     private struct Password {
         let profile: ConnectionProfile
@@ -3459,6 +3470,9 @@ public final class SSHSessionCredentials: @unchecked Sendable {
     }
     private struct Pending {
         let connection: UUID
+        let cancel: @Sendable () -> Void
+        // During a handoff either the old or the incoming sheet can still be visible.
+        var notices: Set<UUID> = []
         var task: Task<[String], Error>?
         var password: Password?
         var started: ContinuousClock.Instant?
@@ -3467,33 +3481,67 @@ public final class SSHSessionCredentials: @unchecked Sendable {
     private var attempts: [UUID: Pending] = [:]
     private var passwords: [UUID: Password] = [:]
 
-    public init(prompt: @escaping Prompt = { _ in throw RemoteFileError.authenticationFailed }) {
+    public init(dismissNotice: @escaping @Sendable (UUID) -> Void = { _ in },
+                prompt: @escaping Prompt = { _ in throw RemoteFileError.authenticationFailed }) {
+        self.dismissNotice = dismissNotice
         self.prompt = prompt
     }
 
     public func clear(connection: UUID? = nil) {
-        let tasks = lock.withLock {
+        let cleared = lock.withLock {
             if let connection { passwords[connection] = nil } else { passwords.removeAll() }
             let ids = attempts.keys.filter { connection == nil || attempts[$0]?.connection == connection }
-            return ids.compactMap { attempts.removeValue(forKey: $0)?.task }
+            return ids.compactMap { attempts.removeValue(forKey: $0) }
         }
-        for task in tasks { task.cancel() }
+        for pending in cleared {
+            pending.task?.cancel()
+            if !pending.notices.isEmpty { pending.cancel() }
+            pending.notices.forEach(dismissNotice)
+        }
     }
 
-    func begin(_ connection: UUID) -> UUID {
+    func begin(_ connection: UUID, cancel: @escaping @Sendable () -> Void = {}) -> UUID {
         let id = UUID()
-        lock.withLock { attempts[id] = Pending(connection: connection) }
+        lock.withLock { attempts[id] = Pending(connection: connection, cancel: cancel) }
         return id
     }
 
+    /// Once the empty response is on its way there is no prompt task left to
+    /// cancel. Close only the socket still waiting on this particular notice.
+    public func cancelNotice(_ request: SSHSignInPrompt) {
+        let pending = lock.withLock { () -> Pending? in
+            guard attempts[request.login]?.notices.contains(request.id) == true else { return nil }
+            passwords[request.profile.id] = nil
+            return attempts.removeValue(forKey: request.login)
+        }
+        pending?.task?.cancel()
+        pending?.cancel()
+    }
+
+    /// Approval is scoped to a single hop. Never display a jump host notice
+    /// during the destination handshake.
+    func endNotice(_ id: UUID) throws {
+        let notices = try lock.withLock { () -> Set<UUID> in
+            guard var pending = attempts[id] else { throw CancellationError() }
+            let notices = pending.notices
+            pending.notices.removeAll()
+            pending.elapsed += pending.started?.duration(to: .now) ?? .zero
+            pending.started = nil
+            attempts[id] = pending
+            return notices
+        }
+        notices.forEach(dismissNotice)
+    }
+
     func finish(_ id: UUID, success: Bool) {
-        let task = lock.withLock { () -> Task<[String], Error>? in
+        let finished = lock.withLock { () -> Pending? in
             guard let pending = attempts.removeValue(forKey: id) else { return nil }
             if !success { passwords[pending.connection] = nil }
             else if let password = pending.password { passwords[pending.connection] = password }
-            return pending.task
+            return pending
         }
-        task?.cancel()
+        finished?.task?.cancel()
+        finished?.notices.forEach(dismissNotice)
     }
 
     /// Count only time actually spent waiting for input, up to two minutes in total.
@@ -3519,7 +3567,8 @@ public final class SSHSessionCredentials: @unchecked Sendable {
                 return try await prompt(request)
             }
             pending.task = task
-            pending.started = .now
+            if request.fields.isEmpty { pending.notices.insert(request.id) }
+            if pending.started == nil { pending.started = .now }
             attempts[attempt] = pending
             return task
         }
@@ -3533,8 +3582,11 @@ public final class SSHSessionCredentials: @unchecked Sendable {
                 pending.password = Password(profile: request.profile, keys: keys, value: result[0])
             }
             pending.task = nil
-            pending.elapsed += pending.started?.duration(to: .now) ?? .zero
-            pending.started = nil
+            pending.notices = request.fields.isEmpty ? [request.id] : []
+            if pending.notices.isEmpty {
+                pending.elapsed += pending.started?.duration(to: .now) ?? .zero
+                pending.started = nil
+            }
             attempts[attempt] = pending
             return result
         }

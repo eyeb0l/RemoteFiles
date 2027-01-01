@@ -48,7 +48,7 @@ Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.
 
 - **SSH Key** uses a generated or imported identity. Existing connections keep this setting. Unlock an encrypted private key with its **private-key passphrase**. If the server accepts the key and asks for another factor, answer the separate interactive challenge.
 - **Password** asks for your **account password** after host verification and only if the server offers password login. If it offers only keyboard-interactive login, you see its actual questions instead. A rejected password ends the attempt.
-- **Interactive (2FA)** follows the server’s sign-in questions, including PAM and one-time codes. The server chooses whether each answer is visible. Check the account and server before answering. Never give a server your private-key passphrase.
+- **Interactive (2FA)** follows the server’s sign-in questions, including PAM and one-time codes. If a notice asks you to approve a sign-in on another device, follow its instructions. The notice stays visible while the server waits. You can cancel at any time. The server chooses whether each answer is visible. Check the account and server before answering. Never give a server your private-key passphrase.
 
 An accepted account password can be reused in the same foreground window for the same connection. Interactive answers are used once. Neither is saved. Disconnecting, backgrounding that window, editing or removing the connection, or resetting host trust clears the password and cancels outstanding questions. Failed sign-ins clear the password too. A jump host still needs its own SSH key and can request a second factor. Its challenge is labelled **Jump Host**.
 

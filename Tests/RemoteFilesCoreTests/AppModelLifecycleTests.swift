@@ -2,6 +2,7 @@
 import XCTest
 import Foundation
 import UIKit
+import SwiftUI
 import UniformTypeIdentifiers
 import Crypto
 import NIOSSH
@@ -253,7 +254,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         let model = try AppModel(directory: temporaryURL())
         let hop = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
         let profile = ConnectionProfile(name: "Remote", host: "files.invalid", username: "reader", authMethod: .password, jumpHost: hop)
-        let challenge = NIOSSHKeyboardChallenge(name: "Verify", instruction: String(repeating: "x", count: 1024),
+        let challenge = NIOSSHKeyboardChallenge(name: "Verify", instruction: String(repeating: "x", count: 2049),
                                                 prompts: [.init("Code", echo: false)])
         func round() -> SSHSignInPrompt {
             .init(profile: profile, endpoint: HostEndpoint(host: hop.host), username: hop.username, challenge: challenge)
@@ -262,7 +263,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertTrue(first.isJumpHost)
         XCTAssertFalse(first.isPassword)
         XCTAssertEqual(first.username, "hop")
-        XCTAssertEqual(first.instruction.count, 513)
+        XCTAssertEqual(first.instruction, String(repeating: "x", count: 2048) + "…")
         let response = Task { try await model.signIn.ask(first) }
         try await waitUntil { model.signIn.request?.id == first.id }
         model.signIn.finish(first.id, answers: ["one"])
@@ -274,6 +275,88 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         await model.background()
         do { _ = try await pending.value; XCTFail() } catch is CancellationError {}
         XCTAssertNil(model.signIn.request)
+    }
+
+    func testApprovalSheetAcknowledgesEachNoticeOnAppearance() async throws {
+        let model = try AppModel(directory: temporaryURL())
+        let profile = ConnectionProfile(name: "Files", host: "files.invalid", username: "reader", authMethod: .keyboardInteractive)
+        let window = try TestWindow.show(Color.clear.signInSheet(model.signIn))
+        let login = model.credentials.begin(profile.id)
+        defer {
+            model.clearCredentials()
+            window.close()
+        }
+        for instruction in ["Open the app.", "Approve the sign-in."] {
+            let notice = SSHSignInPrompt(profile: profile, endpoint: .destination(of: profile), username: profile.username,
+                challenge: .init(name: "Push", instruction: instruction, prompts: []), login: login)
+            let finished = LockedTestFlag()
+            let response = Task {
+                defer { _ = finished.setOnce() }
+                return try await model.credentials.answer(notice, attempt: login, keys: nil)
+            }
+            // Only the real sheet's onAppear can release this response.
+            try await waitUntil("The approval sheet did not acknowledge its notice") { finished.isSet }
+            let answers = try await response.value
+            XCTAssertTrue(answers.isEmpty)
+            XCTAssertEqual(model.signIn.request?.id, notice.id)
+            XCTAssertNotNil(window.rootViewController?.presentedViewController)
+        }
+        XCTAssertEqual(model.signIn.earlierNotices.map(\.instruction), ["Open the app."])
+        try model.credentials.endNotice(login)
+        try await waitUntil { model.signIn.request == nil && window.rootViewController?.presentedViewController == nil }
+        model.credentials.finish(login, success: true)
+    }
+
+    func testApprovalNoticesStayVisibleUntilAnotherRoundOrSignInEnds() async throws {
+        let model = try AppModel(directory: temporaryURL())
+        let profile = ConnectionProfile(name: "Remote", host: "files.invalid", username: "reader", authMethod: .keyboardInteractive)
+        let signIn = model.signIn
+        for outcome in ["question", "approved", "cancelled", "background"] {
+            let closed = LockedTestFlag()
+            let login = model.credentials.begin(profile.id, cancel: { _ = closed.setOnce() })
+            func request(_ text: String, questions: [NIOSSHKeyboardChallenge.Prompt] = []) -> SSHSignInPrompt {
+                .init(profile: profile, endpoint: .destination(of: profile), username: profile.username,
+                      challenge: .init(name: "Approval", instruction: text, prompts: questions), login: login)
+            }
+            func show(_ notice: SSHSignInPrompt) async throws {
+                let response = Task { try await model.credentials.answer(notice, attempt: login, keys: nil) }
+                try await waitUntil { signIn.request?.id == notice.id }
+                signIn.noticeAppeared(notice.id)
+                let acknowledged = try await response.value
+                XCTAssertTrue(acknowledged.isEmpty)
+                XCTAssertEqual(signIn.request?.id, notice.id)
+            }
+            let first = request("Check your phone.")
+            try await show(first)
+            XCTAssertTrue(signIn.earlierNotices.isEmpty)
+            let second = request("Open the app.\r\nApprove the request.")
+            try await show(second)
+            signIn.finish(first.id, answers: nil)
+            XCTAssertEqual(signIn.request?.instruction, "Open the app.\nApprove the request.")
+            XCTAssertEqual(signIn.earlierNotices.map(\.id), [first.id])
+            XCTAssertFalse(closed.isSet)
+            switch outcome {
+            case "question":
+                let question = request("Enter the code.", questions: [.init("Code", echo: false)])
+                let answer = Task { try await model.credentials.answer(question, attempt: login, keys: nil) }
+                try await waitUntil { signIn.request?.id == question.id }
+                XCTAssertEqual(signIn.earlierNotices.map(\.id), [first.id, second.id])
+                signIn.finish(question.id, answers: ["example"])
+                _ = try await answer.value
+            case "approved":
+                try model.credentials.endNotice(login)
+                try await waitUntil { signIn.request == nil }
+                signIn.finish(second.id, answers: nil)
+            case "cancelled":
+                signIn.finish(second.id, answers: nil)
+            default:
+                await model.background()
+            }
+            XCTAssertEqual(closed.isSet, outcome == "cancelled" || outcome == "background")
+            XCTAssertNil(signIn.request)
+            XCTAssertTrue(signIn.earlierNotices.isEmpty)
+            model.credentials.finish(login, success: !closed.isSet)
+        }
     }
 
     func testSessionAuthenticationClearsOnCloseAndCancelsLateAnswers() async throws {
