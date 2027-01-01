@@ -63,6 +63,18 @@ extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
 
     /// RemoteFiles: the same file as bytes that are wiped when released. A `String` can't be.
     public func makeSSHRepresentationData(comment: String = "") -> Data {
+        OpenSSH.unencryptedFile(algorithm: "ssh-ed25519", comment: comment) { buffer in
+            buffer.writeSSHString(publicKey.rawRepresentation)
+        } writePrivate: { buffer in
+            write(to: &buffer)
+        }
+    }
+}
+
+private extension OpenSSH {
+    static func unencryptedFile(algorithm: String, comment: String = "",
+                                writePublic: (inout ByteBuffer) -> Void,
+                                writePrivate: (inout ByteBuffer) -> Void) -> Data {
         let allocator = ByteBufferAllocator()
         
         // Room for everything from the start: growing would free the smaller allocation unwiped.
@@ -79,13 +91,11 @@ extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
         buffer.writeInteger(1 as UInt32)
         
         var publicKeyBuffer = allocator.buffer(capacity: Int(UInt8.max))
-        publicKeyBuffer.writeSSHString("ssh-ed25519")
-        publicKeyBuffer.writeCompositeSSHString { buffer in
-            publicKey.write(to: &buffer)
-        }
+        publicKeyBuffer.writeSSHString(algorithm)
+        writePublic(&publicKeyBuffer)
         buffer.writeSSHString(&publicKeyBuffer)
         
-        var privateKeyBuffer = allocator.buffer(capacity: Int(UInt8.max) + comment.utf8.count)
+        var privateKeyBuffer = allocator.buffer(capacity: 8192 + comment.utf8.count)
         defer { privateKeyBuffer.wipeStorage() }
         
         // checksum
@@ -93,8 +103,8 @@ extension Curve25519.Signing.PrivateKey: ByteBufferConvertible {
         privateKeyBuffer.writeInteger(checksum)
         privateKeyBuffer.writeInteger(checksum)
         
-        privateKeyBuffer.writeSSHString("ssh-ed25519")
-        write(to: &privateKeyBuffer)
+        privateKeyBuffer.writeSSHString(algorithm)
+        writePrivate(&privateKeyBuffer)
         privateKeyBuffer.writeSSHString(comment) // comment
         let neededBytes = UInt8(OpenSSH.Cipher.none.blockSize - (privateKeyBuffer.writerIndex % OpenSSH.Cipher.none.blockSize))
         if neededBytes > 0 {
@@ -431,12 +441,12 @@ extension OpenSSH.KDF {
             
             self = .none
         case .bcrypt:
-            // RemoteFiles: 1 to 32 rounds, where upstream took 0 to 31. OpenSSH 10.6p2 writes 32 by
-            // default; zero is an error to bcrypt_pbkdf and is refused here instead.
+            // Bound work before bcrypt_pbkdf, including for callers outside IdentityStore.
             guard
                 let salt = options.readSSHBuffer(),
                 let rounds: UInt32 = options.readInteger(),
-                (1...32).contains(rounds)
+                !salt.readableBytesView.isEmpty, options.readableBytes == 0,
+                (1...128).contains(rounds)
             else {
                 throw InvalidOpenSSHKey.invalidOrUnsupportedBCryptConfig
             }
@@ -455,5 +465,155 @@ extension OpenSSH.KeyType {
             throw InvalidOpenSSHKey.unsupportedFeature(.unsupportedPublicKeyType)
         }
         self = keyType
+    }
+}
+
+/// RemoteFiles: convert one unencrypted PEM key into the same wiped OpenSSH file used for export.
+/// BoringSSL's CBS cursors borrow the decoded DER for the duration of withUnsafeBytes. In particular
+/// the seed, scalar and RSA components never go through ordinary arrays or strings.
+public enum PEMPrivateKeyFormat: String, CaseIterable, Sendable {
+    case pkcs8 = "PRIVATE KEY"
+    case pkcs1 = "RSA PRIVATE KEY"
+    case sec1 = "EC PRIVATE KEY"
+
+    public func openSSHRepresentation(der: Data) throws -> Data {
+        // A two-prime 8192-bit RSA key is under 5 KiB. Bound the work of validating its components.
+        guard !der.isEmpty, der.count <= 8192 else { throw InvalidOpenSSHKey.invalidLayout }
+        return try der.withUnsafeBytes { bytes in
+            var input = CBS(data: bytes.bindMemory(to: UInt8.self).baseAddress, len: bytes.count)
+            switch self {
+            case .pkcs1: return try Self.rsa(input)
+            case .sec1: return try Self.ec(input, outerCurve: nil)
+            case .pkcs8:
+                var info = try input.only(CBS_ASN1_SEQUENCE)
+                try info.version(0)
+                var algorithm = try info.read(CBS_ASN1_SEQUENCE)
+                let oid = try algorithm.read(CBS_ASN1_OBJECT).bytes
+                var key = try info.only(CBS_ASN1_OCTETSTRING)
+                if oid.elementsEqual([0x2b, 0x65, 0x70]) { // id-Ed25519 (RFC 8410), absent parameters
+                    guard algorithm.len == 0 else { throw InvalidOpenSSHKey.invalidLayout }
+                    let seed = try key.only(CBS_ASN1_OCTETSTRING)
+                    return try Curve25519.Signing.PrivateKey(rawRepresentation: seed.bytes).makeSSHRepresentationData()
+                }
+                if oid.elementsEqual([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]) { // rsaEncryption
+                    if algorithm.len != 0 {
+                        guard try algorithm.only(CBS_ASN1_NULL).len == 0 else { throw InvalidOpenSSHKey.invalidLayout }
+                    }
+                    return try Self.rsa(key)
+                }
+                if oid.elementsEqual([0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1]) { // id-ecPublicKey
+                    return try Self.ec(key, outerCurve: algorithm.curveID())
+                }
+                throw InvalidOpenSSHKey.invalidLayout
+            }
+        }
+    }
+
+    private static func rsa(_ input: CBS) throws -> Data {
+        var der = input
+        var fields = try der.only(CBS_ASN1_SEQUENCE)
+        try fields.version(0)
+        let n = try fields.read(CBS_ASN1_INTEGER), e = try fields.read(CBS_ASN1_INTEGER)
+        let d = try fields.read(CBS_ASN1_INTEGER), p = try fields.read(CBS_ASN1_INTEGER), q = try fields.read(CBS_ASN1_INTEGER)
+        let dp = try fields.read(CBS_ASN1_INTEGER), dq = try fields.read(CBS_ASN1_INTEGER)
+        let coefficient = try fields.only(CBS_ASN1_INTEGER)
+        // RSA_private_key_from_bytes checks DER integers and all CRT components, including dp and dq
+        // which OpenSSH does not store. Check the actual modulus bit count, not its rounded byte size.
+        guard e.len <= 5, [n, d, p, q, dp, dq, coefficient].allSatisfy({ $0.len <= 1025 }),
+              let rsa = CCryptoBoringSSL_RSA_private_key_from_bytes(input.data, input.len) else {
+            throw InvalidOpenSSHKey.invalidLayout
+        }
+        defer { CCryptoBoringSSL_RSA_free(rsa) }
+        guard (2048...8192).contains(CCryptoBoringSSL_RSA_bits(rsa)) else { throw InvalidOpenSSHKey.invalidLayout }
+        // Positive DER INTEGER contents already use SSH's canonical signed mpint encoding.
+        return OpenSSH.unencryptedFile(algorithm: "ssh-rsa") { buffer in
+            buffer.writeSSHString(e.bytes)
+            buffer.writeSSHString(n.bytes)
+        } writePrivate: { buffer in
+            for field in [n, e, d, coefficient, p, q] { buffer.writeSSHString(field.bytes) }
+        }
+    }
+
+    private static func ec(_ input: CBS, outerCurve: Int32?) throws -> Data {
+        var der = input
+        var fields = try der.only(CBS_ASN1_SEQUENCE)
+        try fields.version(1)
+        let scalar = try fields.read(CBS_ASN1_OCTETSTRING)
+        let explicit = CBS_ASN1_CONTEXT_SPECIFIC | CBS_ASN1_CONSTRUCTED
+        var curve = outerCurve
+        if CCryptoBoringSSL_CBS_peek_asn1_tag(&fields, explicit) == 1 {
+            var parameters = try fields.read(explicit)
+            let inner = try parameters.curveID()
+            if let curve, curve != inner { throw InvalidOpenSSHKey.invalidLayout }
+            curve = inner
+        }
+        guard let curve else { throw InvalidOpenSSHKey.invalidLayout }
+        // LibreSSL may omit leading zero octets, commonly the first byte of a P-521 scalar.
+        // Restore the curve width for CryptoKit without truncating an oversized input.
+        func paddedScalar(_ width: Int) throws -> Data {
+            guard scalar.len <= width, scalar.bytes.contains(where: { $0 != 0 }) else { throw InvalidOpenSSHKey.invalidLayout }
+            return SecretMemory.data(count: width) {
+                UnsafeMutableRawBufferPointer(rebasing: $0[(width - scalar.len)...]).copyBytes(from: scalar.bytes)
+            }
+        }
+        let name: String, point: Data
+        switch curve {
+        case NID_X9_62_prime256v1:
+            name = "nistp256"
+            point = try P256.Signing.PrivateKey(rawRepresentation: paddedScalar(32)).publicKey.x963Representation
+        case NID_secp384r1:
+            name = "nistp384"
+            point = try P384.Signing.PrivateKey(rawRepresentation: paddedScalar(48)).publicKey.x963Representation
+        case NID_secp521r1:
+            name = "nistp521"
+            point = try P521.Signing.PrivateKey(rawRepresentation: paddedScalar(66)).publicKey.x963Representation
+        default:
+            throw InvalidOpenSSHKey.invalidLayout
+        }
+        if fields.len != 0 {
+            var supplied = try fields.only(explicit | 1)
+            let bits = try supplied.only(CBS_ASN1_BITSTRING).bytes
+            guard bits.first == 0, bits.dropFirst().elementsEqual(point) else { throw InvalidOpenSSHKey.invalidLayout }
+        }
+        return OpenSSH.unencryptedFile(algorithm: "ecdsa-sha2-" + name) { buffer in
+            buffer.writeSSHString(name)
+            buffer.writeSSHString(point)
+        } writePrivate: { buffer in
+            buffer.writeSSHString(name)
+            buffer.writeSSHString(point)
+            buffer.writePositiveMPInt(scalar.bytes)
+        }
+    }
+}
+
+private extension CBS {
+    var bytes: UnsafeBufferPointer<UInt8> { UnsafeBufferPointer(start: data, count: len) }
+
+    mutating func read(_ tag: UInt32) throws -> CBS {
+        var value = CBS()
+        guard CCryptoBoringSSL_CBS_get_asn1(&self, &value, tag) == 1 else { throw InvalidOpenSSHKey.invalidLayout }
+        return value
+    }
+
+    mutating func only(_ tag: UInt32) throws -> CBS {
+        let value = try read(tag)
+        guard len == 0 else { throw InvalidOpenSSHKey.invalidLayout }
+        return value
+    }
+
+    /// Some ssh-keygen versions emit explicit parameters. BoringSSL matches those against its
+    /// built-in groups instead of constructing a curve from untrusted input.
+    mutating func curveID() throws -> Int32 {
+        guard let group = CCryptoBoringSSL_EC_KEY_parse_parameters(&self) else { throw InvalidOpenSSHKey.invalidLayout }
+        defer { CCryptoBoringSSL_EC_GROUP_free(group) }
+        guard len == 0 else { throw InvalidOpenSSHKey.invalidLayout }
+        return CCryptoBoringSSL_EC_GROUP_get_curve_name(group)
+    }
+
+    mutating func version(_ expected: UInt64) throws {
+        var value: UInt64 = 0
+        guard CCryptoBoringSSL_CBS_get_asn1_uint64(&self, &value) == 1, value == expected else {
+            throw InvalidOpenSSHKey.invalidLayout
+        }
     }
 }
