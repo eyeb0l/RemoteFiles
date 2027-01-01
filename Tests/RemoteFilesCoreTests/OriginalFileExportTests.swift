@@ -114,12 +114,10 @@ final class OriginalFileExportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: result.url), Data([1, 2]))
         #if os(iOS)
         let protection = try FileManager.default.attributesOfItem(atPath: result.url.path)[.protectionKey]
-        #if targetEnvironment(simulator)
         // Simulator can omit the Data Protection class even when the write succeeds.
-        if let protection { XCTAssertEqual(protection as? FileProtectionType, .complete) }
-        #else
-        XCTAssertEqual(protection as? FileProtectionType, .complete)
-        #endif
+        if protection != nil || ProcessInfo.processInfo.environment["SIMULATOR_UDID"] == nil {
+            XCTAssertEqual(protection as? FileProtectionType, .complete)
+        }
         #endif
         await exporter.release(result.id)
     }
