@@ -244,6 +244,10 @@ public struct SavedLocation: Identifiable, Codable, Hashable, Sendable {
 }
 
 public protocol RemoteFileService: Sendable {
+    /// Interactive listings can report the stage reached without changing the typed errors
+    /// relied on by searches, transfers and other callers of listDirectory.
+    func browseDirectory(profile: ConnectionProfile, path: String,
+                         partial: (@Sendable (DirectorySnapshot) -> Void)?) async throws -> DirectorySnapshot
     func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot
     func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data
     func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry
@@ -266,6 +270,14 @@ public protocol RemoteFileService: Sendable {
 }
 
 public extension RemoteFileService {
+    func browseDirectory(profile: ConnectionProfile, path: String,
+                         partial: (@Sendable (DirectorySnapshot) -> Void)?) async throws -> DirectorySnapshot {
+        if let partial, let progressive = self as? any ProgressiveFolderListing {
+            return try await progressive.listDirectory(profile: profile, path: path, partial: partial)
+        }
+        return try await listDirectory(profile: profile, path: path)
+    }
+
     /// Indexed results must recheck the original canonical boundary, including on refresh.
     /// Ordinary navigation keeps its existing conditional-read and document-link behavior.
     func readFileIfChanged(profile: ConnectionProfile, entry: RemoteEntry, limit: Int,
@@ -340,6 +352,106 @@ public extension RemoteFileService {
     }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         throw RemoteFileError.unsupportedFile
+    }
+}
+
+/// The last step reached by this request, independent of any other open connection.
+public enum ConnectionStage: String, Sendable {
+    case connecting, hostKeyVerification, authenticating, openingSFTP, listingDirectory
+
+    public var signedIn: Bool { self == .openingSFTP || self == .listingDirectory }
+}
+
+/// Retain the typed cause for trust, unlock and disconnect handling. Only the allowlisted
+/// fields below go to the pasteboard, never an error description, identity or account.
+public struct FolderListingFailure: LocalizedError {
+    public let stage: ConnectionStage
+    public let underlying: Error
+    public let canOpenHome: Bool
+    public let errorDescription: String?
+    public let diagnostics: String
+
+    init(profile: ConnectionProfile, path: String, stage: ConnectionStage, underlying: Error,
+         destinationKEX: String? = nil, jumpKEX: String? = nil) {
+        self.stage = stage
+        self.underlying = underlying
+        let home = ["", ".", "./", "~", "~/"].contains(path)
+        canOpenHome = stage.signedIn && !home
+        let server = Self.displayField(profile.name.isEmpty ? profile.host : profile.name)
+        let folder = path.isEmpty ? "home" : Self.displayField(path)
+        let summary: String
+        switch underlying {
+        case RemoteFileError.permissionDenied: summary = "Permission denied."
+        case RemoteFileError.notFound: summary = "Folder not found."
+        case RemoteFileError.timedOut: summary = "The request timed out."
+        case RemoteFileError.connectionEnded: summary = "The SSH connection ended."
+        case RemoteFileError.listingTooLarge: summary = RemoteFileError.listingTooLarge.localizedDescription
+        case RemoteFileError.invalidPath: summary = "Invalid path. Use ~ or ~/folder for your home directory."
+        case RemoteFileError.unavailable: summary = "The server or channel is unavailable."
+        case RemoteFileError.securityFailure: summary = "SSH security check failed."
+        case HostTrustError.changed: summary = "The host key changed."
+        case HostTrustError.unknown: summary = "Host key verification required."
+        case is HostTrustError: summary = "Host key verification failed."
+        case is IdentityError, is ConnectionIdentityUnlockRequired: summary = "Could not use the SSH identity."
+        case RemoteFileError.authenticationFailed where !stage.signedIn: summary = "SSH authentication failed."
+        default: summary = "The server could not complete the request."
+        }
+        switch stage {
+        case .openingSFTP:
+            errorDescription = "Signed in to \(server). Could not open SFTP: \(summary) Check that SFTP is enabled."
+        case .listingDirectory:
+            errorDescription = "Signed in to \(server). Could not list \(home ? "the home directory" : folder): \(summary)"
+        case .connecting, .hostKeyVerification, .authenticating:
+            // Keep the app's specific network, algorithm, trust and key recovery instructions.
+            let detail: String
+            switch underlying {
+            case IdentityError.unsupportedFormat: detail = summary
+            case is RemoteFileError:
+                let message = underlying.localizedDescription
+                detail = Self.displayField(message) == message ? message : summary
+            case is HostTrustError, is IdentityError, is ConnectionIdentityUnlockRequired:
+                detail = underlying.localizedDescription
+            default: detail = summary
+            }
+            switch stage {
+            case .hostKeyVerification: errorDescription = "Could not verify \(server). \(detail)"
+            case .authenticating: errorDescription = "Could not sign in to \(server). \(detail)"
+            default: errorDescription = "Could not connect to \(server). \(detail)"
+            }
+        }
+
+        // Build the export separately from the on-screen message. A name or a single
+        // path component can itself be a credential, regardless of how it is spelt.
+        func endpoint(_ host: String, _ port: Int) -> String {
+            guard ConnectionProfile.isValidSSHHost(host), (1...65535).contains(port) else { return "[redacted]" }
+            return (host.contains(":") ? "[\(host)]" : host) + ":\(port)"
+        }
+        let shape: String
+        if home { shape = "home" }
+        else if RemotePath.isAbsolute(path) { shape = "absolute" }
+        else if path.utf8.starts(with: "~/".utf8) { shape = "home-relative" }
+        else { shape = "relative" }
+        var lines = ["Host: \(endpoint(profile.host, profile.port))"]
+        if let jump = profile.jumpHost { lines.append("Jump host: \(endpoint(jump.host, jump.port))") }
+        lines += ["Requested path: \(shape)", "Stage: \(stage.rawValue)"]
+        if let destinationKEX, Self.knownExchanges.contains(destinationKEX) { lines.append("KEX: \(destinationKEX)") }
+        if let jumpKEX, Self.knownExchanges.contains(jumpKEX) { lines.append("Jump KEX: \(jumpKEX)") }
+        lines.append("Error: \(summary)")
+        diagnostics = lines.joined(separator: "\n")
+    }
+
+    private static let knownExchanges = KeyExchangeAlgorithm.postQuantumNames.union([
+        "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521"
+    ])
+
+    /// For the local failure view only. Never export this free text.
+    private static func displayField(_ value: String) -> String {
+        let lower = value.lowercased()
+        guard !RemotePath.hasControlCharacter(value), !RemotePath.hasDirectionControl(value),
+              value.rangeOfCharacter(from: .newlines) == nil,
+              !["private key", "openssh-key-v1", "password", "passphrase", "://", "token=", "secret="].contains(where: lower.contains),
+              !(value.contains("@") && value.contains(":")) else { return "[redacted]" }
+        return value
     }
 }
 
