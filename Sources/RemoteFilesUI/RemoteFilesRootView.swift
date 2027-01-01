@@ -711,20 +711,16 @@ struct HomeView: View {
             if !Task.isCancelled { ReaderWarmUp.start() }
         }
         .navigationTitle("RemoteFiles")
-        .confirmationDialog("Delete “\(connectionToDelete?.profile.name ?? "")”?", item: $connectionToDelete,
-                            titleVisibility: .visible) { question in
-            if question.hasDownloads {
-                Button("Delete Connection and Its Downloads", role: .destructive) {
-                    Task { await model.removeConnection(question, removingDownloads: true) }
-                }
-                Button(question.hasFolderUploads ? "Delete Connection and Keep Downloads" : "Delete Connection Only", role: .destructive) {
-                    Task { await model.removeConnection(question) }
-                }
-            } else {
-                Button("Delete Connection", role: .destructive) { Task { await model.removeConnection(question) } }
+        .prompt($connectionToDelete, asDialog: true, title: { "Delete “\($0.profile.name)”?" }, message: \.message) { question in
+            let keep = question.hasFolderUploads ? "Delete Connection and Keep Downloads" : "Delete Connection Only"
+            let delete = PromptAnswer(title: question.hasDownloads ? keep : "Delete Connection", role: .destructive) {
+                Task { await model.removeConnection(question) }
             }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text($0.message) }
+            let deleteAll = PromptAnswer(title: "Delete Connection and Its Downloads", role: .destructive) {
+                Task { await model.removeConnection(question, removingDownloads: true) }
+            }
+            return (question.hasDownloads ? [deleteAll] : []) + [delete, PromptAnswer(title: "Cancel", role: .cancel)]
+        }
         .navigationSubtitle(model.demo ? "Demo workspace · sample files" : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

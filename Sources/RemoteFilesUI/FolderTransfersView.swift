@@ -165,8 +165,8 @@ struct FolderTransfersView: View {
         .navigationTitle("Folder Transfers")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-        .alert(confirmation?.title ?? "", item: $confirmation) { question in
-            Button(question.removing ? "Remove" : "Cancel Transfer", role: .destructive) {
+        .prompt($confirmation, title: \.title, message: \.message) { question in
+            [PromptAnswer(title: question.removing ? "Remove" : "Cancel Transfer", role: .destructive) {
                 guard let queue = model.folderTransfers else { return }
                 if question.removing {
                     guard queue.activeID != question.id, queue.items.contains(where: question.item.matchesRecord) else {
@@ -177,9 +177,8 @@ struct FolderTransfersView: View {
                 } else if let current = queue.activeItem, current.id == question.id, current.transferring {
                     queue.cancel(question.id)
                 }
-            }
-            Button(question.removing ? "Cancel" : "Keep Transferring", role: .cancel) {}
-        } message: { Text($0.message) }
+            }, PromptAnswer(title: question.removing ? "Cancel" : "Keep Transferring", role: .cancel)]
+        }
         .sheet(item: $saving, onDismiss: { model.exportingFolder = nil }) { file in
             SaveToFilesPicker(url: file.url).ignoresSafeArea().presentationSizing(.page).coversKeyboardCommands()
         }

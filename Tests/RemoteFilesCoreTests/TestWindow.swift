@@ -30,7 +30,31 @@ import XCTest
     }
 }
 
+extension XCTestCase {
+    /// SwiftUI describes its views only once something asks as a UI test does. It stops again after this test.
+    @MainActor func describeViews() throws {
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
+            ?? dlopen((ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? "") + "/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let get = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSAutomationEnabled")), to: (@convention(c) () -> Int32).self)
+        let set = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSSetAutomationEnabled")), to: (@convention(c) (Int32) -> Void).self)
+        let before = get()
+        set(1)
+        addTeardownBlock { set(before) }
+    }
+}
+
 extension UIView {
+    /// What VoiceOver can reach in the view.
+    var spoken: [NSObject] {
+        func reach(_ object: NSObject, _ depth: Int) -> [NSObject] {
+            if object.isAccessibilityElement { return [object] }
+            guard depth < 50 else { return [] }
+            let elements = (object.accessibilityElements ?? []).compactMap { $0 as? NSObject }
+            return (elements + ((object as? UIView)?.subviews ?? [])).flatMap { reach($0, depth + 1) }
+        }
+        return reach(self, 0)
+    }
+
     /// This view and all those below it, depth first.
     var subtree: [UIView] { [self] + subviews.flatMap(\.subtree) }
 

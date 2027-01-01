@@ -577,6 +577,159 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         }
     }
 
+    func testFolderPromptsKeepTheirAnswersInReachAtAX5() async throws {
+        let long = Array(repeating: "Every word of this has to be readable.", count: 12).joined(separator: " ")
+        let few = ["Cancel Transfer"], many = ["Delete Connection and Its Downloads", "Delete Connection and Keep Downloads"]
+        for (titles, pinned) in [(few, true), (many, false)] {
+            var buttons: [UUID: (ButtonRole?, CGRect)] = [:]
+            let answers = titles.map { PromptAnswer(title: $0, role: .destructive) } + [PromptAnswer(title: "Cancel", role: .cancel)]
+            let host = UIHostingController(rootView: PromptQuestion(title: "Cancel “" + String(repeating: "W", count: 251) + "”?",
+                                                                    message: long, answers: answers, choose: { _ in })
+                .buttonStyle(MeasureButtons { buttons[$0] = ($1, $2) })
+                .dynamicTypeSize(.accessibility5))
+            let window = try TestWindow.show(host, width: 375, height: 647)
+            defer { window.close() }
+            window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+            try await waitUntil("the question and its answers") { buttons.count == answers.count }
+            let scroll = try XCTUnwrap(host.view.views(UIScrollView.self).first)
+            XCTAssertGreaterThan(scroll.contentSize.height, scroll.bounds.height)
+            if !pinned {
+                // These answers need most of the screen, so they come after the question in one scroll view.
+                scroll.setContentOffset(CGPoint(x: 0, y: scroll.contentSize.height - scroll.bounds.height), animated: false)
+                try await waitUntil("the last answer") { buttons.values.contains { $0.0 == .cancel && $0.1.maxY <= window.bounds.maxY } }
+            }
+            let reachable = pinned ? Array(buttons.values) : buttons.values.filter { $0.0 == .cancel }
+            for (_, frame) in reachable {
+                XCTAssertGreaterThanOrEqual(frame.height, 44)
+                XCTAssertTrue(window.bounds.contains(frame), "\(frame) outside \(window.bounds)")
+            }
+            if pinned { XCTAssertGreaterThanOrEqual(scroll.bounds.height, 120) }
+        }
+    }
+
+    func testFolderPromptsAreSheetsOnlyAtAccessibilitySizes() async throws {
+        struct Asked: Identifiable { let id = UUID() }
+        struct Presenter: View {
+            let asDialog: Bool
+            @State private var asked: Asked?
+            var body: some View {
+                Color.clear
+                    .prompt($asked, asDialog: asDialog, title: { _ in "Remove?" }, message: { _ in "It goes." }) { _ in
+                        [PromptAnswer(title: "Remove", role: .destructive), PromptAnswer(title: "Cancel", role: .cancel)]
+                    }
+                    .onAppear { asked = Asked() }
+            }
+        }
+        for size in [DynamicTypeSize.large, .accessibility1] {
+            for asDialog in [false, true] {
+                let host = UIHostingController(rootView: Presenter(asDialog: asDialog).dynamicTypeSize(size))
+                let window = try TestWindow.show(host, width: 375, height: 667)
+                defer { window.close() }
+                try await waitUntil("the prompt to finish presenting") {
+                    guard let presented = host.presentedViewController else { return false }
+                    return presented.view.window != nil && !presented.isBeingPresented && presented.transitionCoordinator == nil
+                }
+                let presented = try XCTUnwrap(host.presentedViewController)
+                if size.isAccessibilitySize {
+                    XCTAssertFalse(presented is UIAlertController)
+                    XCTAssertFalse(presented.view.views(UIScrollView.self).isEmpty)
+                } else {
+                    let alert = try XCTUnwrap(presented as? UIAlertController)
+                    XCTAssertEqual(alert.preferredStyle, asDialog ? .actionSheet : .alert)
+                    XCTAssertEqual(alert.actions.compactMap(\.title), ["Remove", "Cancel"])
+                    XCTAssertEqual(alert.actions.map(\.style), [.destructive, .cancel])
+                }
+                await withCheckedContinuation { continuation in presented.dismiss(animated: false) { continuation.resume() } }
+            }
+        }
+    }
+
+    @Observable final class PromptState {
+        struct Asked: Identifiable { let id = UUID() }
+        var asked: Asked?
+        var size = DynamicTypeSize.accessibility1
+        @ObservationIgnored var ran: [String] = []
+    }
+
+    private struct PromptPresenter: View {
+        @Bindable var state: PromptState
+        let asDialog: Bool
+        var onAnswer: () -> Void = {}
+        var body: some View {
+            Color.clear
+                .prompt($state.asked, asDialog: asDialog, title: { _ in "Remove?" }, message: { _ in "It goes." }) { _ in
+                    [PromptAnswer(title: "Remove", role: .destructive) { state.ran.append("Remove"); onAnswer() },
+                     PromptAnswer(title: "Cancel", role: .cancel) { state.ran.append("Cancel"); onAnswer() }]
+                }
+                .dynamicTypeSize(state.size)
+        }
+    }
+
+    private func presentedPrompt(_ host: UIViewController, sheet: Bool) async throws -> UIViewController {
+        try await waitUntil(sheet ? "the sheet" : "the alert") {
+            guard let presented = host.presentedViewController, (presented is UIAlertController) != sheet else { return false }
+            return presented.view.window != nil && !presented.isBeingPresented && !presented.isBeingDismissed
+                && presented.transitionCoordinator == nil
+        }
+        return try XCTUnwrap(host.presentedViewController)
+    }
+
+    func testAPromptSheetRunsOnlyItsFirstAnswerOnceItHasGone() async throws {
+        try describeViews()
+        let state = PromptState()
+        var showing: [Bool] = []
+        weak var root: UIViewController?
+        let host = UIHostingController(rootView: PromptPresenter(state: state, asDialog: false) {
+            showing.append(root?.presentedViewController != nil)
+        })
+        root = host
+        let window = try TestWindow.show(host, width: 375, height: 667)
+        defer { window.close() }
+
+        for (taps, expected) in [(["Remove"], ["Remove"]), (["Cancel", "Remove"], ["Cancel"])] {
+            state.ran = []
+            state.asked = .init()
+            let sheet = try await presentedPrompt(host, sheet: true)
+            let buttons = try taps.map { title in
+                try XCTUnwrap(sheet.view.spoken.first { $0.accessibilityLabel == title }, "No \(title)")
+            }
+            for button in buttons { XCTAssertTrue(button.accessibilityActivate()) }
+            XCTAssertEqual(state.ran, [], "An answer must wait for its sheet to close")
+            try await waitUntil("the answer") { !state.ran.isEmpty && host.presentedViewController == nil }
+            XCTAssertEqual(state.ran, expected)
+        }
+        XCTAssertEqual(showing, [false, false])
+
+        state.ran = []
+        state.asked = .init()
+        let sheet = try await presentedPrompt(host, sheet: true)
+        sheet.dismiss(animated: true)
+        try await waitUntil("the sheet to close") { host.presentedViewController == nil }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(state.ran, [], "Closing the sheet without an answer runs nothing")
+    }
+
+    func testAnOpenPromptSurvivesATextSizeChange() async throws {
+        for asDialog in [false, true] {
+            let state = PromptState()
+            let host = UIHostingController(rootView: PromptPresenter(state: state, asDialog: asDialog))
+            let window = try TestWindow.show(host, width: 375, height: 667)
+            defer { window.close() }
+            for (size, other) in [(DynamicTypeSize.large, DynamicTypeSize.accessibility1), (.accessibility1, .large), (.large, .accessibility1)] {
+                state.size = size
+                state.asked = .init()
+                let prompt = try await presentedPrompt(host, sheet: size.isAccessibilitySize)
+                state.size = other
+                try await Task.sleep(for: .milliseconds(700))
+                XCTAssertNotNil(state.asked, "The question went away")
+                XCTAssertTrue(host.presentedViewController === prompt, "The prompt was replaced")
+                XCTAssertEqual(state.ran, [])
+                state.asked = nil
+                try await waitUntil("the prompt to close", within: .seconds(10)) { host.presentedViewController == nil }
+            }
+        }
+    }
+
     func testLongRenameAndSingleConflictPromptsBoundOnlyTheDisplayedName() {
         let name = "backup-\u{202E}" + String(repeating: "x", count: 236) + "ab.tar.gz"
         XCTAssertEqual(name.utf8.count, 255)
