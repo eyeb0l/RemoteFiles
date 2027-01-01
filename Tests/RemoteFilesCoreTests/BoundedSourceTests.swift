@@ -192,6 +192,14 @@ import RemoteFilesCore
     }
     func testSVGContentViewLoadsDOMAndVisiblePixelsWithinItsDeadline() async throws {
         let source = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" fill=\"#5a28dc\"/></svg>"
+        // All web views share one WebKit networking process, which has taken 19 seconds to start
+        // on a loaded CI simulator. Start it under a cold-start bound (docs/CI.md), so that the
+        // preview has all of its own fifteen seconds.
+        var started = false
+        let warmUp = try TestWindow.show(StaticSVGWebView(svg: "<svg xmlns=\"http://www.w3.org/2000/svg\"/>", revision: UUID(),
+            rules: try await SVGResourceBlocker.rules(), filename: "warm-up.svg", onFinish: { started = true }, onFailure: { _ in }))
+        defer { warmUp.close() }
+        try await waitUntil("WebKit to start", within: .seconds(60)) { started }
         let window = try TestWindow.show(SVGContentView(text: source, filename: "fixture.svg"))
         defer { window.close() }
         let deadline = ContinuousClock.now + .seconds(15)
