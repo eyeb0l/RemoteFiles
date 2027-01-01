@@ -874,7 +874,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
             defer { try? ledger.close() }
             let blocked = try XCTUnwrap(ledger.member(path: "blocked"))
             XCTAssertEqual(blocked.state, .failed)
-            XCTAssertEqual(blocked.problem, phase == .changedSize ? RemoteResourceError.changed.localizedDescription
+            XCTAssertEqual(blocked.problem, phase == .changedSize ? FolderTransferWorker.changedSource
                                                                   : RemoteFileError.permissionDenied.localizedDescription)
         }
     }
@@ -1227,7 +1227,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
             XCTAssertEqual(peer.versionDate, script.date)
             XCTAssertEqual(try Data(contentsOf: locations.partial(peer)), script.original)
         case .expire: XCTAssertEqual(file.problem, RemoteFileError.timedOut.localizedDescription)
-        case .reject: XCTAssertEqual(file.problem, RemoteResourceError.changed.localizedDescription)
+        case .reject: XCTAssertEqual(file.problem, FolderTransferWorker.changedSource)
         case .finalDate: XCTAssertEqual(file.problem, RemoteFileError.permissionDenied.localizedDescription)
         default: break
         }

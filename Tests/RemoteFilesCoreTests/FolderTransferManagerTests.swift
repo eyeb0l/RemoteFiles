@@ -1107,7 +1107,7 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(failed.completedFiles, 1)
         let revoked = try member("a", in: locations)
         XCTAssertEqual(revoked.state, .failed)
-        XCTAssertEqual(revoked.problem, RemoteResourceError.changed.localizedDescription)
+        XCTAssertEqual(revoked.problem, FolderTransferWorker.changedSource)
         XCTAssertNil(revoked.versionSize)
         XCTAssertNil(revoked.versionDate)
         XCTAssertFalse(files.fileExists(atPath: published.path))

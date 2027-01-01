@@ -840,12 +840,14 @@ actor FolderTransferWorker {
         return try ledger?.results(in: group, after: after, limit: limit, stagedSkips: stagedSkips, live: live)
     }
 
+    /// Retry keeps to the listed size and date, so it can't accept the new version.
+    static let changedSource = "This file changed on the server after the folder was listed. Start a new folder transfer to get the current version."
+
     private func note(_ error: Error, for member: FolderMember) -> String {
         let reason: String
         switch error {
         case RemoteResourceError.changed where job.direction == .download:
-            // Retry keeps to the listed size and date, so it can't accept the new version.
-            reason = "This file changed on the server after the folder was listed. Start a new folder transfer to get the current version."
+            reason = Self.changedSource
         case RemoteUploadError.destinationExists, RemoteUploadError.destinationIsFolder:
             reason = "This name is already in use. The existing item was left untouched. Resolve the conflict on the server, then retry."
         default: reason = Self.diagnostic(error.localizedDescription, limit: 1024)
