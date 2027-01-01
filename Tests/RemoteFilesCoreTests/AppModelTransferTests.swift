@@ -377,6 +377,147 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         }
     }
 
+    // Install the probe inside the sheet. A style on the presenting view doesn't cross that boundary.
+    private struct MeasureButtons: ButtonStyle {
+        let record: (UUID, ButtonRole?, CGRect) -> Void
+        struct Label: View {
+            let configuration: ButtonStyleConfiguration
+            let record: (UUID, ButtonRole?, CGRect) -> Void
+            @State private var id = UUID()
+            var body: some View {
+                configuration.label.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                    record(id, configuration.role, $0)
+                }
+            }
+        }
+        func makeBody(configuration: Configuration) -> some View {
+            Label(configuration: configuration, record: record)
+        }
+    }
+
+    func testPromptButtonsStayVisibleAtAX5() async throws {
+        let names = ["a", "b", "c"].map { $0 + String(repeating: "W", count: 250) + ".txt" }
+        for count in [1, 3, 0] {
+            var buttons: [UUID: (ButtonRole?, CGRect)] = [:]
+            var checked: String?
+            let question: AnyView
+            if count == 0 {
+                let item = RemoteEntry(name: names[0], path: "/" + names[0], kind: .file)
+                question = AnyView(RenamePrompt.Question(target: item, taken: { checked = $0; return true },
+                                                         confirm: { _ in }, cancel: {}))
+            } else {
+                let prompt = TransferConflictPrompt(names: Array(names.prefix(count)), total: count + 1, resolve: { _ in }, cancel: {})
+                question = AnyView(TransferConflictDialog.Question(prompt: prompt, answer: { $0() }))
+            }
+            let root = UIViewController()
+            let window = try TestWindow.show(root, width: 375, height: 667)
+            defer { window.close() }
+            window.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+            let sheet = UIHostingController(rootView: question
+                .buttonStyle(MeasureButtons { buttons[$0] = ($1, $2) })
+                .dynamicTypeSize(.accessibility5))
+            sheet.modalPresentationStyle = .pageSheet
+            await withCheckedContinuation { continuation in
+                root.present(sheet, animated: false) { continuation.resume() }
+            }
+            try await waitUntil("the presented question and its actions") {
+                sheet.view.window != nil && buttons.count == (count == 0 ? 2 : 4)
+            }
+            let scroll = try XCTUnwrap(sheet.view.views(UIScrollView.self).first)
+            if count == 0 {
+                let field = try XCTUnwrap(sheet.view.views(UITextField.self).first)
+                XCTAssertEqual(field.text, names[0])
+                try await waitUntil("the focused rename field and software keyboard") {
+                    field.isFirstResponder && sheet.view.keyboardLayoutGuide.layoutFrame.height > 100
+                }
+                field.text = names[1]
+                field.sendActions(for: .editingChanged)
+                try await waitUntil("the name-taken warning above the keyboard") {
+                    checked == names[1] && scroll.contentSize.height > scroll.bounds.height
+                }
+            }
+            let frames = buttons.values.map { $0.1 }.sorted { $0.minY < $1.minY }
+            XCTAssertTrue(buttons.values.contains { $0.0 == .cancel })
+            XCTAssertEqual(buttons.values.contains { $0.0 == .destructive }, count > 0)
+            XCTAssertGreaterThan(scroll.contentSize.height, scroll.bounds.height)
+            XCTAssertGreaterThan(scroll.bounds.height, 44)
+            // SwiftUI's global frames are in window coordinates. Convert UIKit's local rectangles once.
+            let keyboard = sheet.view.convert(sheet.view.keyboardLayoutGuide.layoutFrame, to: window)
+            let visible = sheet.view.convert(sheet.view.bounds, to: window).intersection(window.bounds)
+            var bottom = scroll.convert(scroll.bounds, to: window).maxY
+            if count == 0 {
+                let field = try XCTUnwrap(sheet.view.views(UITextField.self).first)
+                let frame = field.convert(field.bounds, to: window)
+                XCTAssertTrue(visible.contains(frame))
+                XCTAssertGreaterThanOrEqual(frame.minY, bottom)
+                bottom = frame.maxY
+            }
+            print("AX5 prompt with \(count) conflicts, visible \(visible), keyboard \(keyboard), buttons \(frames)")
+            for frame in frames {
+                XCTAssertGreaterThanOrEqual(frame.minY, bottom)
+                XCTAssertGreaterThanOrEqual(frame.height, 44)
+                XCTAssertTrue(visible.contains(frame), "\(frame) outside \(visible)")
+                XCTAssertLessThanOrEqual(frame.maxY, keyboard.minY)
+                let hit = try XCTUnwrap(window.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil))
+                XCTAssertTrue(hit.isDescendant(of: sheet.view))
+                bottom = frame.maxY
+            }
+            await withCheckedContinuation { continuation in
+                sheet.dismiss(animated: false) { continuation.resume() }
+            }
+        }
+    }
+
+    func testPromptPresentationChoosesSheetsOnlyAtAccessibilitySizes() async throws {
+        struct Presenter: View {
+            let name: String
+            let rename: Bool
+            @State private var entry: RemoteEntry?
+            @State private var prompt: TransferConflictPrompt?
+            var body: some View {
+                Color.clear
+                    .renamePrompt($entry, taken: { _ in true }, rename: { _, _ in })
+                    .transferConflictDialog($prompt)
+                    .onAppear {
+                        if rename { entry = .init(name: name, path: "/" + name, kind: .file) }
+                        else { prompt = .init(names: [name], total: 2, resolve: { _ in }, cancel: {}) }
+                    }
+            }
+        }
+        let name = String(repeating: "W", count: 251) + ".txt"
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            for rename in [false, true] {
+                let host = UIHostingController(rootView: Presenter(name: name, rename: rename).dynamicTypeSize(size))
+                let window = try TestWindow.show(host, width: 375, height: 667)
+                defer { window.close() }
+                window.traitOverrides.preferredContentSizeCategory = size.isAccessibilitySize ? .accessibilityExtraExtraExtraLarge : .large
+                try await waitUntil("the prompt to finish presenting") {
+                    guard let presented = host.presentedViewController else { return false }
+                    return presented.view.window != nil && !presented.isBeingPresented && presented.transitionCoordinator == nil
+                }
+                let presented = try XCTUnwrap(host.presentedViewController)
+                if size.isAccessibilitySize {
+                    XCTAssertFalse(presented is UIAlertController)
+                    XCTAssertFalse(presented.view.views(UIScrollView.self).isEmpty)
+                    if rename {
+                        let field = try XCTUnwrap(presented.view.views(UITextField.self).first)
+                        try await waitUntil("the full name with the stem selected") {
+                            guard field.isFirstResponder, let selection = field.selectedTextRange else { return false }
+                            return field.text == name && field.text(in: selection) == String(name.dropLast(4))
+                        }
+                    }
+                } else {
+                    let alert = try XCTUnwrap(presented as? UIAlertController)
+                    XCTAssertEqual(alert.actions.compactMap(\.title), rename ? ["Rename", "Cancel"] : ["Replace", "Keep Both", "Skip This File", "Cancel"])
+                    if rename { XCTAssertEqual(alert.textFields?.first?.text, name) }
+                }
+                await withCheckedContinuation { continuation in
+                    presented.dismiss(animated: false) { continuation.resume() }
+                }
+            }
+        }
+    }
+
     func testLongRenameAndSingleConflictPromptsBoundOnlyTheDisplayedName() {
         let name = "backup-\u{202E}" + String(repeating: "x", count: 236) + "ab.tar.gz"
         XCTAssertEqual(name.utf8.count, 255)
@@ -408,6 +549,7 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         XCTAssertLessThanOrEqual(large.count, 105)
 
         prompt.moving = true
+        XCTAssertTrue(prompt.message(at: .accessibility5).contains("files or symbolic links"))
         prompt.canReplace = false
         XCTAssertEqual(prompt.title(at: .accessibility5), "3 items already exist")
         let move = prompt.message(at: .accessibility5)

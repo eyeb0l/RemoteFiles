@@ -442,6 +442,12 @@ struct TransferConflictPrompt: Identifiable {
     /// another's place.
     var canReplace = true
 
+    var skipTitle: String? {
+        guard total > names.count else { return nil }
+        let noun = moving ? "Item" : "File"
+        return names.count == 1 ? "Skip This \(noun)" : "Skip These \(noun)s"
+    }
+
     func title(at size: DynamicTypeSize) -> String {
         if names.count == 1 {
             let name = RemotePath.compactDisplayName(names[0], maxCharacters: size.isAccessibilitySize ? 16 : 24)
@@ -463,18 +469,21 @@ struct TransferConflictPrompt: Identifiable {
             summary += ". "
         }
         if !canReplace { return summary + "Folders can’t replace other items or be replaced. Keep Both adds a number." }
+        if moving { return summary + "Replace deletes existing files or symbolic links. Keep Both adds a number." }
         return summary + "Replace overwrites existing files. Keep Both adds a number to the name."
     }
 }
 
-private struct TransferConflictDialog: ViewModifier {
+struct TransferConflictDialog: ViewModifier {
     @Binding var prompt: TransferConflictPrompt?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// Kept while the dialog closes, when the binding is already nil.
     @State private var shown: TransferConflictPrompt?
     @State private var answered = false
+    @State private var afterDismiss: (() -> Void)?
     func body(content: Content) -> some View {
-        let title = (prompt ?? shown)?.title(at: dynamicTypeSize) ?? ""
+        let large = dynamicTypeSize.isAccessibilitySize
+        let current = prompt ?? shown
         content
             .onChange(of: prompt?.id) { old, _ in
                 guard let asked = prompt else { return }
@@ -491,27 +500,76 @@ private struct TransferConflictDialog: ViewModifier {
                 }
                 shown = asked; answered = false
             }
-            .confirmationDialog(title, isPresented: Binding(get: { prompt != nil }, set: { presented in
-                guard !presented else { return }
-                // Closed without choosing counts as Cancel.
-                if !answered { answered = true; (prompt ?? shown)?.cancel() }
-                prompt = nil
-            }), titleVisibility: .visible) {
-                if (prompt ?? shown)?.canReplace != false {
-                    Button("Replace", role: .destructive) { answer { $0.resolve(.replace) } }
+            .confirmationDialog(current?.title(at: dynamicTypeSize) ?? "",
+                                isPresented: presented(!large), titleVisibility: .visible) {
+                if let current {
+                    if current.canReplace {
+                        Button("Replace", role: .destructive) { answer { current.resolve(.replace) } }
+                    }
+                    Button("Keep Both") { answer { current.resolve(.keepBoth) } }
+                    if let skip = current.skipTitle { Button(skip) { answer { current.resolve(nil) } } }
+                    Button("Cancel", role: .cancel) { answer(current.cancel) }
                 }
-                Button("Keep Both") { answer { $0.resolve(.keepBoth) } }
-                if let shown = prompt ?? shown, shown.total > shown.names.count {
-                    let noun = shown.moving ? "Item" : "File"
-                    Button(shown.names.count == 1 ? "Skip This \(noun)" : "Skip These \(noun)s") { answer { $0.resolve(nil) } }
+            } message: { Text(current?.message(at: dynamicTypeSize) ?? "") }
+            // A system action sheet can omit the visible Cancel button. Only the question scrolls here.
+            .sheet(isPresented: presented(large), onDismiss: {
+                // A copy can dismiss the enclosing picker or present an error of its own.
+                let action = afterDismiss
+                afterDismiss = nil
+                action?()
+            }) {
+                if let current = prompt ?? shown {
+                    Question(prompt: current, answer: answer).coversKeyboardCommands()
                 }
-                Button("Cancel", role: .cancel) { answer { $0.cancel() } }
-            } message: { Text((prompt ?? shown)?.message(at: dynamicTypeSize) ?? "") }
+            }
     }
-    private func answer(_ act: (TransferConflictPrompt) -> Void) {
-        guard !answered, let current = prompt ?? shown else { return }
+    private func presented(_ enabled: Bool) -> Binding<Bool> {
+        Binding(get: { enabled && prompt != nil }, set: { presented in
+            guard !presented else { return }
+            // Closed without choosing counts as Cancel, including a swipe down on the sheet.
+            if !answered { answered = true; (prompt ?? shown)?.cancel() }
+            prompt = nil
+        })
+    }
+    private func answer(_ action: @escaping () -> Void) {
+        guard !answered else { return }
         answered = true
-        act(current)
+        if dynamicTypeSize.isAccessibilitySize {
+            afterDismiss = action
+            prompt = nil
+        } else {
+            action()
+        }
+    }
+
+    struct Question: View {
+        let prompt: TransferConflictPrompt
+        let answer: (@escaping () -> Void) -> Void
+        @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+        var body: some View {
+            VStack(spacing: 8) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(prompt.title(at: dynamicTypeSize)).font(.headline).accessibilityAddTraits(.isHeader)
+                        Text(prompt.message(at: dynamicTypeSize))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Divider()
+                if prompt.canReplace {
+                    choice("Replace", role: .destructive) { prompt.resolve(.replace) }
+                }
+                choice("Keep Both") { prompt.resolve(.keepBoth) }
+                if let skip = prompt.skipTitle { choice(skip) { prompt.resolve(nil) } }
+                choice("Cancel", role: .cancel, action: prompt.cancel)
+            }
+            .padding()
+        }
+        private func choice(_ title: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
+            Button(role: role) { answer(action) } label: {
+                Text(title).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+            }
+        }
     }
 }
 
