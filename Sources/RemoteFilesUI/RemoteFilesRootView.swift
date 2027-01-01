@@ -299,7 +299,7 @@ struct AppNavigation: View {
                 }
             }
             .tint(RemoteFilesStyle.accent)
-            .signInSheet(model.signIn)
+            .signInSheet(model.signIn, active: !model.folderResultsCover)
             .modifier(WindowErrorAlert(model: model, onSheet: true))
         }
         // Said once nothing is in front of it: an editor covering the window would hide it, and it waits.
@@ -330,9 +330,12 @@ struct AppNavigation: View {
 struct WindowErrorAlert: ViewModifier {
     let model: AppModel
     let onSheet: Bool
+    var onResults = false
+    private var isFrontmost: Bool {
+        !model.editorCovers && (model.sheet != nil) == onSheet && model.folderResultsCover == onResults
+    }
     var presented: Binding<Bool> {
-        Binding(get: { model.errorMessage != nil && !model.editorCovers && (model.sheet != nil) == onSheet },
-                set: { if !$0, !model.editorCovers, (model.sheet != nil) == onSheet { model.errorMessage = nil } })
+        Binding(get: { model.errorMessage != nil && isFrontmost }, set: { if !$0, isFrontmost { model.errorMessage = nil } })
     }
     func body(content: Content) -> some View {
         content.alert("Something went wrong", isPresented: presented) {

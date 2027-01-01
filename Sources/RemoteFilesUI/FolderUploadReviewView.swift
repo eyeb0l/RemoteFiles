@@ -53,6 +53,38 @@ extension FolderUploadReview.Entry {
     }
 }
 
+extension View {
+    /// The list and the results can both ask for a review. Only the one on top can present it.
+    func folderUploadReview(in model: AppModel, isOnTop: Bool) -> some View {
+        let requestID = model.folderUploadReview?.request.id
+        let value = Binding(get: { isOnTop ? model.folderUploadReview?.confirmation : nil }, set: { value in
+            if isOnTop, value == nil, let requestID { model.cancelFolderUploadReview(requestID) }
+        })
+        return sheet(item: value) { value in
+            FolderUploadReviewView(model: model, value: value)
+                .id(value.id).presentationSizing(.page).coversKeyboardCommands()
+        }
+    }
+}
+
+struct FolderReviewControls: View {
+    let model: AppModel
+    let item: FolderTransfer
+    var body: some View {
+        if case .reading(let request, _) = model.folderUploadReview, request.item.id == item.id {
+            ProgressView("Reading unconfirmed file names…")
+            Button("Cancel Review", role: .cancel) { model.cancelFolderUploadReview(request.id) }
+        } else if model.canReviewFolderUpload(item) {
+            Button("Review Unconfirmed Files…", systemImage: "doc.text.magnifyingglass") {
+                Task.immediate { await model.reviewFolderUpload(item) }
+            }
+            .accessibilityLabel(item.uploadReviewLabel)
+            .accessibilityHint("Shows the file names and read limit before any server checks or changes.")
+            .disabled(model.folderUploadReview != nil)
+        }
+    }
+}
+
 /// The sheet belongs to one review nonce. Never retain a selection for
 /// another review of the same folder, even when the names have not changed.
 struct FolderUploadReviewView: View {

@@ -40,7 +40,7 @@ public struct FolderTransferResults: Sendable {
     }
 
     public let counts: Counts
-    public internal(set) var rows: [FolderTransferResult]
+    public var rows: [FolderTransferResult]
     /// Where the next rows start. Nil at the end of the folder.
     public let next: Int64?
     /// Read from a running transfer.

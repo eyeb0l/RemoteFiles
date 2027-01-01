@@ -491,6 +491,8 @@ final class AppModel {
     var editorDrafts: EditorDraftStore? { demo ? demoDraftStore : draftStore }
     /// An editor covers this window. It asks about a key or a host itself, since nothing beneath it can.
     var editorCovers = false
+    /// Folder results cover the transfers sheet, so they present its alerts and sign-in.
+    var folderResultsCover = false
     /// The last keeping or removing of a draft asked for, which the next waits for. It outlives the editor.
     @ObservationIgnored var draftWork: Task<Void, Never>?
     let offlineDirectory: URL

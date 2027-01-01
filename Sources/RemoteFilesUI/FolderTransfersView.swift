@@ -109,12 +109,8 @@ struct FolderTransfersView: View {
     @State private var confirmation: Confirmation?
 
     private struct Export: Identifiable { let id: UUID, url: URL }
-    private var uploadReview: Binding<FolderUploadConfirmation?> {
-        let requestID = model.folderUploadReview?.request.id
-        return Binding(get: { model.folderUploadReview?.confirmation }, set: { value in
-            if value == nil, let requestID { model.cancelFolderUploadReview(requestID) }
-        })
-    }
+    private struct Results: Identifiable { let id: UUID }
+    @State private var results: Results?
     private struct Confirmation: Identifiable {
         let item: FolderTransfer
         let removing: Bool
@@ -147,7 +143,8 @@ struct FolderTransfersView: View {
                 } else {
                     Section {
                         ForEach(queue.items) { item in
-                            FolderTransferRow(model: model, item: item, queue: queue, save: { save(item) },
+                            FolderTransferRow(model: model, item: item, queue: queue,
+                                showResults: { results = Results(id: item.id) }, save: { save(item) },
                                 cancel: { confirmation = .init(item: item, removing: false) },
                                 remove: { confirmation = .init(item: item, removing: true) })
                         }
@@ -183,10 +180,12 @@ struct FolderTransfersView: View {
         .sheet(item: $saving, onDismiss: { model.exportingFolder = nil }) { file in
             SaveToFilesPicker(url: file.url).ignoresSafeArea().presentationSizing(.page).coversKeyboardCommands()
         }
-        .sheet(item: uploadReview) { value in
-            FolderUploadReviewView(model: model, value: value)
-                .id(value.id).presentationSizing(.page).coversKeyboardCommands()
+        .sheet(item: $results) { shown in
+            if let queue = model.folderTransfers {
+                FolderResultsView(model: model, queue: queue, id: shown.id).presentationSizing(.page).coversKeyboardCommands()
+            }
         }
+        .folderUploadReview(in: model, isOnTop: results == nil)
         .onDisappear {
             if case .reading(let request, _) = model.folderUploadReview { model.cancelFolderUploadReview(request.id) }
         }
@@ -208,6 +207,7 @@ private struct FolderTransferRow: View {
     let model: AppModel
     let item: FolderTransfer
     let queue: any FolderTransferQueue
+    let showResults: () -> Void
     let save: () -> Void
     let cancel: () -> Void
     let remove: () -> Void
@@ -217,16 +217,18 @@ private struct FolderTransferRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
-                Label(RemotePath.displayName(item.name), systemImage: item.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
-                    .font(.headline)
-                Text("\(item.directionLabel) · \(RemotePath.displayName(item.profile.name))")
-                Text(RemotePath.displayName(item.remotePath)).foregroundStyle(.secondary)
-                Text(item.stateLabel).fontWeight(.medium)
-                Text(item.progressLabel).monospacedDigit()
-                if item.transferring { ThinProgress(fraction: item.fileFraction).accessibilityHidden(true) }
-            }
-            .accessibilityElement(children: .combine)
+            if item.hasResults {
+                Button(action: showResults) {
+                    HStack {
+                        summary.frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.forward").foregroundStyle(.tertiary).accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Shows the result for each file.")
+                .accessibilityIdentifier("folder-transfer-results")
+            } else { summary.accessibilityElement(children: .combine) }
             if item.skipped > 0 {
                 Label("Links and special files are skipped.", systemImage: "exclamationmark.triangle")
             }
@@ -238,17 +240,7 @@ private struct FolderTransferRow: View {
             }
             if action == .resume || action == .retry {
                 if let problem = model.folderTransferProblem(for: item.profile) { Text(problem) }
-                if case .reading(let request, _) = model.folderUploadReview, request.item.id == item.id {
-                    ProgressView("Reading unconfirmed file names…")
-                    Button("Cancel Review", role: .cancel) { model.cancelFolderUploadReview(request.id) }
-                } else if model.canReviewFolderUpload(item) {
-                    Button("Review Unconfirmed Files…", systemImage: "doc.text.magnifyingglass") {
-                        Task.immediate { await model.reviewFolderUpload(item) }
-                    }
-                    .accessibilityLabel(item.uploadReviewLabel)
-                    .accessibilityHint("Shows the file names and read limit before any server checks or changes.")
-                    .disabled(model.folderUploadReview != nil)
-                }
+                FolderReviewControls(model: model, item: item)
                 if FolderTransferTarget.matches(item.profile, model.profile(item.profile.id)),
                    model.connectionStates[item.profile.id] != "Connected" || model.foldersAwaitingListing.contains(item.profile.id)
                     || item.state == .failed || item.state == .interrupted {
@@ -268,6 +260,21 @@ private struct FolderTransferRow: View {
         .buttonStyle(.borderless)
     }
 
+    /// The results show both names in full.
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(RemotePath.displayName(item.name), systemImage: item.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
+                .font(.headline)
+                .lineLimit(typeSize.isAccessibilitySize ? 4 : 2).truncationMode(.middle)
+            Text("\(item.directionLabel) · \(RemotePath.displayName(item.profile.name))")
+            Text(RemotePath.displayName(item.remotePath)).foregroundStyle(.secondary)
+                .lineLimit(typeSize.isAccessibilitySize ? 3 : 2).truncationMode(.middle)
+            Text(item.stateLabel).fontWeight(.medium)
+            Text(item.progressLabel).monospacedDigit()
+            if item.transferring { ThinProgress(fraction: item.fileFraction).accessibilityHidden(true) }
+        }
+    }
+
     private var controls: some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 20))
         return layout {
@@ -276,7 +283,7 @@ private struct FolderTransferRow: View {
                 if action == .stop { Button("Pause", systemImage: "pause.circle") { queue.pause(item.id) } }
                 Button("Cancel", systemImage: "xmark.circle", role: .destructive, action: cancel)
             case .resume, .retry:
-                Button(action == .resume ? "Resume" : "Retry", systemImage: action == .resume ? "play.circle" : "arrow.clockwise") {
+                Button(action == .resume ? "Resume" : item.canRetryFailed ? "Retry Failed" : "Retry", systemImage: action == .resume ? "play.circle" : "arrow.clockwise") {
                     let target = model.folderTransferTarget(item.profile)
                     Task { await model.startFolderTransfer(.retry(item.id), to: target) }
                 }
