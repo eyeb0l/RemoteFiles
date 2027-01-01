@@ -240,3 +240,31 @@ extension ManagedPath {
         return destination
     }
 }
+
+// MARK: - Permissions
+
+/// A separate capability so read-only transports and managers without chmod never offer Save.
+public protocol RemotePermissionChanging: RemoteFileManaging {
+    /// Change only the nine access bits of this exact listing entry, preserving any special bits.
+    /// Files and directories only. A symlink or a redirected parent must be refused.
+    func setPermissions(profile: ConnectionProfile, entry: RemoteEntry, permissions: UInt32) async throws
+}
+
+extension RemoteEntry {
+    func permissionTarget() throws -> ManagedPath {
+        guard let target = ManagedPath(path), target.name.utf8.elementsEqual(name.utf8),
+              kind == .file || kind == .directory, exportFilename == nil, canonicalRoot == nil, navigationRoot == nil
+        else { throw RemoteFileError.invalidPath }
+        return target
+    }
+
+    /// A v3 listing supplies no inode. Check all available identity signals before changing a mode.
+    func checkedPermissions(_ requested: UInt32, current: RemoteEntry) throws -> UInt32 {
+        guard current.path.utf8.elementsEqual(path.utf8), current.kind == kind,
+              let mode = current.permissions, mode == permissions,
+              size == nil || size == current.size, modifiedAt == nil || modifiedAt == current.modifiedAt else {
+            throw RemoteFileError.operationFailed("This item has changed. Refresh the folder and check its permissions again.")
+        }
+        return (mode & 0o7000) | (requested & 0o777)
+    }
+}

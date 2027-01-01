@@ -686,7 +686,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 let entry = entries[index]
                 if let link {
                     resolved[index] = RemoteEntry(name: entry.name, path: entry.path, kind: entry.kind, size: entry.size,
-                                                  modifiedAt: entry.modifiedAt, link: link)
+                                                  modifiedAt: entry.modifiedAt, link: link, permissions: entry.permissions)
                 }
                 startNext()
             }
@@ -1289,7 +1289,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
             try Task.checkCancellation()
             return RemoteEntry(name: entry.name, path: entry.path, kind: entry.kind, size: entry.size,
-                               modifiedAt: entry.modifiedAt, navigationRoot: root, exportFilename: RemotePath.name(of: requested))
+                               modifiedAt: entry.modifiedAt, navigationRoot: root, exportFilename: RemotePath.name(of: requested),
+                               permissions: entry.permissions)
         }
     }
 
@@ -2778,7 +2779,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     nonisolated static func entry(name: String, path: String, attributes: SFTPFileAttributes) -> RemoteEntry {
         return RemoteEntry(name: name, path: path, kind: entryKind(attributes) ?? .other, size: attributes.size,
-                           modifiedAt: attributes.accessModificationTime?.modificationTime)
+                           modifiedAt: attributes.accessModificationTime?.modificationTime, permissions: attributes.permissions)
     }
 
     /// Runs `operation` in its own task so a cancelled caller need not wait for a request the

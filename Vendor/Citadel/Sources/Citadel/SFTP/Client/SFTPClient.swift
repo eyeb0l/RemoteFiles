@@ -335,6 +335,11 @@ public final class SFTPClient: Sendable {
         }
     }
 
+    /// RemoteFiles: SETSTAT follows links. The caller must check the canonical path and LSTAT first.
+    public func setAttributes(at path: String, to attributes: SFTPFileAttributes) async throws {
+        try Self.requireOK(try await sendRequest(.setstat(.init(requestId: allocateRequestId(), path: path, attributes: attributes))))
+    }
+
     /// RemoteFiles: queues REMOVE at once and returns without waiting, so many removals share a round trip.
     public func sendRemove(at filePath: String) -> EventLoopFuture<Void> {
         sendRequestFuture(.remove(.init(requestId: allocateRequestId(), filename: filePath)))

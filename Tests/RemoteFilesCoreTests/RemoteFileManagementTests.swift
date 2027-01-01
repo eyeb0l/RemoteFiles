@@ -401,3 +401,22 @@ private final class Kept: @unchecked Sendable {
     var values: [Int: RemoteMoveResult] { lock.withLock { held } }
     func record(_ index: Int, _ result: RemoteMoveResult) { lock.withLock { held[index] = result } }
 }
+
+extension RemoteFileManagementTests {
+    func testDemoChmodPreservesContentsRefusesLinksAndStaleModes() async throws {
+        let listing = try await service.listDirectory(profile: profile, path: "/Projects")
+        let entry = try XCTUnwrap(listing.entries.first { $0.name == "Example.swift" })
+        XCTAssertEqual(entry.permissions, 0o644)
+        let original = try await service.readFile(profile: profile, path: entry.path, limit: 8192)
+        try await service.setPermissions(profile: profile, entry: entry, permissions: 0o107600)
+        let updated = try await service.resolveEntry(profile: profile, path: entry.path)
+        XCTAssertEqual(updated.permissions, 0o600)
+        let bytes = try await service.readFile(profile: profile, path: entry.path, limit: 8192)
+        XCTAssertEqual(original, bytes)
+        do { try await service.setPermissions(profile: profile, entry: entry, permissions: 0o777); XCTFail("Stale mode") }
+        catch RemoteFileError.operationFailed {}
+        let link = try XCTUnwrap(listing.entries.first { $0.kind == .symlink })
+        do { try await service.setPermissions(profile: profile, entry: link, permissions: 0o777); XCTFail("Changed link") }
+        catch RemoteFileError.invalidPath {}
+    }
+}

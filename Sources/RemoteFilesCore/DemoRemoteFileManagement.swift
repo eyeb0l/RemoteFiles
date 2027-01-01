@@ -65,9 +65,10 @@ extension DemoRemoteFileService: RemoteFileManaging, RemoteFileEditing {
         } else {
             // A link moves as a link; a file takes its bytes with it, so that it still opens under a new name.
             let bytes = entry.kind == .file ? try? await readFile(profile: profile, path: move.source, limit: DemoUploads.keptBytes) : nil
-            let moved = RemoteEntry(name: name, path: destination, kind: entry.kind, size: entry.size, modifiedAt: entry.modifiedAt, link: entry.link)
+            let moved = RemoteEntry(name: name, path: destination, kind: entry.kind, size: entry.size, modifiedAt: entry.modifiedAt, link: entry.link, permissions: entry.permissions)
             await DemoUploads.shared.remove(move.source)
             await DemoUploads.shared.store(moved, bytes: bytes)
+            if let mode = entry.permissions { await DemoUploads.shared.setMode(mode, at: destination) }
         }
         return .moved(path: destination)
     }
@@ -118,5 +119,21 @@ extension DemoRemoteFileService: RemoteFolderCreating {
         guard !parent.entries.contains(where: { $0.path.utf8.elementsEqual(path.utf8) }) else { throw RemoteMoveError.refused }
         try Task.checkCancellation()
         try await DemoUploads.shared.createFolder(path)
+    }
+}
+
+extension DemoRemoteFileService: RemotePermissionChanging {
+    public func setPermissions(profile: ConnectionProfile, entry: RemoteEntry, permissions: UInt32) async throws {
+        let target = try entry.permissionTarget()
+        // Walk the real Demo hierarchy so a sample path through a link can't name another folder.
+        let parent = try await resolveEntry(profile: profile, path: target.directory)
+        guard parent.kind == .directory, parent.path.utf8.elementsEqual(target.directory.utf8) else { throw RemoteMoveError.locationMoved }
+        let listing = try await listDirectory(profile: profile, path: target.directory)
+        guard let current = listing.entries.first(where: { $0.path.utf8.elementsEqual(target.path.utf8) }) else {
+            throw RemoteFileError.notFound
+        }
+        let mode = try entry.checkedPermissions(permissions, current: current)
+        try Task.checkCancellation()
+        await DemoUploads.shared.setMode(mode, at: target.path)
     }
 }

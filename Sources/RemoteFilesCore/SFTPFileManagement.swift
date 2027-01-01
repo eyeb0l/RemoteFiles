@@ -1066,3 +1066,21 @@ extension SFTPRemoteFileService: RemoteFolderCreating {
         }
     }
 }
+
+extension SFTPRemoteFileService: RemotePermissionChanging {
+    public func setPermissions(profile: ConnectionProfile, entry: RemoteEntry, permissions: UInt32) async throws {
+        let target = try entry.permissionTarget()
+        try await manage(profile: profile) { sftp in
+            // SETSTAT follows the final link. Check both paths byte for byte and use LSTAT as the
+            // last check. As with rename, v3 cannot protect against a swap during the final request.
+            guard try await sftp.sendRealPath(atPath: target.directory).get().utf8.elementsEqual(target.directory.utf8),
+                  try await sftp.sendRealPath(atPath: target.path).get().utf8.elementsEqual(target.path.utf8)
+            else { throw RemoteMoveError.locationMoved }
+            let current = Self.entry(name: target.name, path: target.path, attributes: try await sftp.sendLinkAttributes(at: target.path).get())
+            var change = SFTPFileAttributes.none
+            change.permissions = try entry.checkedPermissions(permissions, current: current)
+            try Task.checkCancellation()
+            try await sftp.setAttributes(at: target.path, to: change)
+        }
+    }
+}

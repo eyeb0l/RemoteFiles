@@ -147,3 +147,120 @@ private struct ExternalModeFixture: View {
     }
 }
 #endif
+
+#if os(iOS)
+@MainActor final class ReaderAndFileInfoHostedTests: XCTestCase {
+    private let profile = ConnectionProfile(name: "sensitive-label", host: "203.0.113.5", username: "private-account",
+                                            authMethod: .password, startingDirectory: "/sensitive-path")
+    private let service = DemoRemoteFileService(delayNanoseconds: 0)
+
+    private func makeModel() throws -> AppModel {
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
+        model.metadata.connections = [profile]
+        model.markConnected(profile.id)
+        // As in PlaybackTests, request SwiftUI's automation tree only for this hosted test.
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
+            ?? dlopen((ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? "") + "/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let get = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSAutomationEnabled")), to: (@convention(c) () -> Int32).self)
+        let set = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSSetAutomationEnabled")), to: (@convention(c) (Int32) -> Void).self)
+        let before = get()
+        set(1)
+        addTeardownBlock { set(before) }
+        return model
+    }
+
+    private func elements(in window: UIWindow) -> [NSObject] {
+        var visited = Set<ObjectIdentifier>()
+        func walk(_ object: NSObject, _ depth: Int) -> [NSObject] {
+            guard depth < 50, visited.insert(ObjectIdentifier(object)).inserted else { return [] }
+            var children = (object.accessibilityElements ?? []).compactMap { $0 as? NSObject }
+            let count = object.accessibilityElementCount()
+            if children.isEmpty, count > 0, count < 500 {
+                children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+            }
+            if let view = object as? UIView { children += view.subviews }
+            return [object] + children.flatMap { walk($0, depth + 1) }
+        }
+        return walk(window, 0)
+    }
+
+    private func element(_ label: String, in window: UIWindow) async throws -> NSObject {
+        var found: NSObject?
+        try await waitUntil("Missing \(label) among \(elements(in: window).compactMap(\.accessibilityLabel))", within: .seconds(15)) {
+            found = self.elements(in: window).first { $0.accessibilityLabel == label && !$0.accessibilityTraits.contains(.notEnabled) }
+            return found != nil
+        }
+        return try XCTUnwrap(found)
+    }
+
+    private func press(_ label: String, in window: UIWindow) async throws {
+        let control = try await element(label, in: window)
+        XCTAssertTrue(control.accessibilityActivate(), label)
+    }
+
+    func testOpenAsTextThenChooseLegacyEncoding() async throws {
+        let model = try makeModel()
+        let path = "/Projects/" + UUID().uuidString + ".custom"
+        _ = try await service.saveFile(profile: profile, path: path, contents: Data([99, 97, 102, 233]), expecting: .absent, limit: 4)
+        let entry = try await service.resolveEntry(profile: profile, path: path)
+        let window = try TestWindow.show(NavigationStack { ReaderView(model: model, profile: profile, entry: entry) })
+        defer { window.close() }
+        try await press("Open as Text", in: window)
+        try await press("Open with Encoding…", in: window)
+        try await press("Windows-1252", in: window)
+        try await waitUntil("decoded text", within: .seconds(15)) {
+            window.views(SourceTextView.self).contains { $0.text == "café" }
+        }
+        _ = try await element("Windows-1252 · Read-only. Editing requires UTF-8.", in: window)
+        XCTAssertFalse(elements(in: window).contains { $0.accessibilityLabel == "Edit" })
+        XCTAssertNil(model.cachedDocument(profile.id, path: path))
+        _ = try await service.deleteItems(profile: profile, items: [.init(path: path, kind: .file)]) { _ in }
+    }
+
+    func testGetInfoChmodOnlyChangesModeOnSave() async throws {
+        XCTAssertEqual(FileInfoView.modeDescription(0o644), "rw-r--r-- (0644)")
+        XCTAssertEqual(FileInfoView.modeDescription(0o7754), "rwsr-sr-T (7754)")
+        let model = try makeModel()
+        let path = "/Projects/" + UUID().uuidString + ".txt"
+        _ = try await service.saveFile(profile: profile, path: path, contents: Data(), expecting: .absent, limit: 1)
+        let entry = try await service.resolveEntry(profile: profile, path: path)
+        let window = try TestWindow.show(FileInfoView(model: model, profile: profile, entry: entry))
+        defer { window.close() }
+        try await press("Change Permissions (chmod)", in: window)
+        try await press("Owner Execute", in: window)
+        _ = try await element("rwxr--r-- (0744)", in: window)
+        let before = try await service.resolveEntry(profile: profile, path: path)
+        XCTAssertEqual(before.permissions, 0o644)
+        try await press("Save", in: window)
+        try await waitUntil("saved permissions", within: .seconds(15)) {
+            try await self.service.resolveEntry(profile: self.profile, path: path).permissions == 0o744
+        }
+        _ = try await service.deleteItems(profile: profile, items: [.init(path: path, kind: .file)]) { _ in }
+    }
+
+    func testSettingsHelpAndRedactedExpiringDiagnostics() async throws {
+        let model = try makeModel()
+        model.handle(RemoteFileError.operationFailed("secret password, PIN, key and /private/path"), profile: profile)
+        let window = try TestWindow.show(NavigationStack { SettingsView(model: model) })
+        defer { window.close() }
+        try await press("Help & Diagnostics", in: window)
+        _ = try await element("Copy Diagnostics", in: window)
+        let help = HelpAndDiagnosticsView(model: model, version: "1.2 (3)")
+        let clipboard = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: clipboard.name) }
+        help.copyDiagnostics(to: clipboard)
+        let report = try XCTUnwrap(clipboard.string)
+        XCTAssertTrue(report.contains("RemoteFiles 1.2 (3)"))
+        XCTAssertTrue(report.contains("iOS "))
+        XCTAssertTrue(report.contains("Connections: 1"))
+        XCTAssertTrue(report.contains("Password: 1"))
+        XCTAssertTrue(report.contains("Last error: File operation"))
+        for secret in [profile.name, profile.host, profile.username, profile.startingDirectory, "secret", "PIN", "/private/path"] {
+            XCTAssertFalse(report.contains(secret))
+        }
+        XCTAssertEqual(SourceClipboard.lifetime, 600)
+        help.copyDiagnostics(to: clipboard, now: Date().addingTimeInterval(-605))
+        XCTAssertFalse(clipboard.hasStrings)
+    }
+}
+#endif

@@ -237,3 +237,76 @@ final class DocumentPolicyTests: XCTestCase {
         XCTAssertTrue(String(prepared.characters).contains("<script>"))
     }
 }
+
+final class ReaderEncodingAndChmodTests: XCTestCase {
+    func testTextExtensionsAndExplicitFallbackKeepTheSameSafetyChecks() {
+        for suffix in "service timer socket mount plist hcl tf tfvars nix org zig ex exs caddy dockerfile containerfile editorconfig gitattributes gitignore dockerignore npmrc yarnrc prettierrc eslintrc".split(separator: " ") {
+            XCTAssertEqual(DocumentPolicy.kind(filename: "x.\(suffix)"), .plainText)
+        }
+        let bytes = Data("hello".utf8)
+        XCTAssertEqual(DocumentPolicy.decode(bytes, filename: "a.xyz"), .unsupportedFileType)
+        XCTAssertEqual(DocumentPolicy.decode(bytes, filename: "a.xyz", openAsText: true), .text("hello", markdown: false))
+        XCTAssertEqual(DocumentPolicy.decode(bytes, filename: "a.xyz", maxBytes: 4, openAsText: true), .tooLarge)
+        for name in ["x.pem", "x.pfx", "x.pdf", "x.mp3", "x.png"] {
+            XCTAssertEqual(DocumentPolicy.decode(bytes, filename: name, openAsText: true), .unsupportedFileType)
+        }
+        for binary in [Data([65, 0, 66]), Data([65, 27, 66]), Data([0, 0, 0, 0]), Data([0, 1, 2, 3]), Data("bplist00".utf8)] {
+            for encoding in ReaderEncoding.allCases {
+                XCTAssertEqual(DocumentPolicy.decode(binary, filename: "x.xyz", encoding: encoding, openAsText: true),
+                               .unsupportedEncodingOrBinary, encoding.rawValue)
+            }
+        }
+    }
+
+    func testLegacyDecodingIsExplicitAndReadOnly() throws {
+        let cases: [(ReaderEncoding, Data, String)] = [
+            (.utf16, Data([0xff, 0xfe, 65, 0]), "A"), (.utf16, Data([0xfe, 0xff, 0, 65]), "A"),
+            (.utf16LE, Data([65, 0, 0xe9, 0]), "Aé"), (.utf16BE, Data([0, 65, 0, 0xe9]), "Aé"),
+            (.windows1252, Data([0x93, 0x80, 0x94]), "“€”"), (.latin1, Data([99, 97, 102, 233]), "café"),
+            (.shiftJIS, Data([0x93, 0xfa, 0x96, 0x7b]), "日本")
+        ]
+        XCTAssertTrue(ReaderEncoding.utf8.allowsEditing)
+        for (encoding, bytes, text) in cases {
+            XCTAssertEqual(DocumentPolicy.decode(bytes, filename: "a.txt"), .unsupportedEncodingOrBinary)
+            XCTAssertFalse(encoding.allowsEditing)
+            XCTAssertEqual(DocumentPolicy.decode(bytes, filename: "a.txt", encoding: encoding), .text(text, markdown: false))
+            XCTAssertEqual(DocumentPolicy.decode(bytes, filename: "a.xyz", maxBytes: 1, encoding: encoding, openAsText: true), .tooLarge)
+        }
+        for bytes in [[0xff, 0xfe, 0], [0xff, 0xfe, 0, 0], [0xff, 0xfe, 27, 0], [0xfe, 0xff, 0, 65], [0, 0xd8]] as [[UInt8]] {
+            XCTAssertEqual(DocumentPolicy.decode(Data(bytes), filename: "a.txt", encoding: .utf16LE), .unsupportedEncodingOrBinary)
+        }
+    }
+
+    func testOpenAsTextHidesKeysBeforeDisplayAndCaching() throws {
+        let unknown = SyntheticKey.begin("UNKNOWN") + "\n" + String(repeating: "A", count: 64) + "\n" + SyntheticKey.end("UNKNOWN")
+        XCTAssertEqual(DocumentPolicy.decode(Data(unknown.utf8), filename: "x.xyz", openAsText: true), .privateKey)
+        let key = SyntheticKey.pem()
+        let wrongOrder = try XCTUnwrap(key.data(using: .utf16LittleEndian))
+        XCTAssertEqual(DocumentPolicy.decode(wrongOrder, filename: "x.xyz", encoding: .utf16BE, openAsText: true),
+                       .unsupportedEncodingOrBinary)
+        for (encoding, codec) in [(ReaderEncoding.utf8, String.Encoding.utf8), (.utf16LE, .utf16LittleEndian),
+                                   (.utf16BE, .utf16BigEndian), (.windows1252, .windowsCP1252), (.latin1, .isoLatin1), (.shiftJIS, .shiftJIS)] {
+            let bytes = try XCTUnwrap(key.data(using: codec))
+            XCTAssertEqual(DocumentPolicy.decode(bytes, filename: "x.xyz", encoding: encoding, openAsText: true), .privateKey)
+            let mixed = try XCTUnwrap(("notes\n" + key).data(using: codec))
+            let preview = DocumentPolicy.decode(mixed, filename: "x.xyz", encoding: encoding, openAsText: true)
+            guard case .text(let text, false, 1) = preview else { return XCTFail("Expected redaction for \(encoding)") }
+            XCTAssertTrue(text.hasPrefix("notes"))
+            for fragment in SyntheticKey.fragments(of: key) { XCTAssertFalse(text.contains(fragment)) }
+            XCTAssertFalse(preview.allowsKeepingOriginalBytes)
+        }
+    }
+
+    func testPermissionsRoundTripAndOldListing() throws {
+        let old = try JSONDecoder().decode(RemoteEntry.self, from: Data(#"{"name":"x","path":"/x","kind":"file"}"#.utf8))
+        XCTAssertNil(old.permissions)
+        let item = RemoteEntry(name: "x", path: "/x", kind: .file, permissions: 0o104644)
+        XCTAssertEqual(item.permissions, 0o4644)
+        XCTAssertEqual(try item.checkedPermissions(0o177755, current: item), 0o4755)
+        let routed = item.selectedForTransfer.openingPage(2)
+        XCTAssertEqual(routed.permissions, item.permissions)
+        XCTAssertEqual(try JSONDecoder().decode(RemoteEntry.self, from: JSONEncoder().encode(routed)), routed)
+        XCTAssertThrowsError(try routed.permissionTarget())
+        XCTAssertLessThanOrEqual(MemoryLayout<RemoteEntry>.stride, 80)
+    }
+}

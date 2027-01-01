@@ -761,13 +761,15 @@ struct FolderView: View {
         // On iPad the folder column's cells run on under the floating library, so the system's
         // preview of the whole cell, used without this shape, spread across both columns.
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12))
-        .contextMenu {
+        .modifier(FileInfoMenu(model: model, profile: profile, entry: entry,
+                               readOnly: !manageable || displayedListingGeneration != model.listingGeneration(profile.id)) { showInfo in
             if !marking {
+                Button("Get Info", systemImage: "info.circle", action: showInfo)
                 folderDownloadAction(entry)
                 if let destination { OfflinePinActions(model: model, profile: profile, entry: destination, includeHidden: showHidden) }
                 if manageable { manageActions(for: entry) }
             }
-        }
+        })
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             // Not a destructive role: that takes the row away before the question has been answered.
             if manageable, !selecting, canManage, model.files.deletion == nil {
