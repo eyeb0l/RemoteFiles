@@ -27,7 +27,7 @@ public struct ManagedTransfer: Identifiable, Codable, Equatable, Sendable {
     public var state: ManagedTransferState
     /// Bytes the server has confirmed writing.
     public var sentBytes: UInt64
-    /// Missing for older manifests, local uploads and copies with no payload.
+    /// Missing for local uploads, empty copies and copies with an unknown prefix and no known relay.
     public internal(set) var copyRoute: CopyRoute?
     public var message: String?
     /// The source's size and modification time when the server's partial copy was written. Nil means
@@ -1077,7 +1077,16 @@ public final class TransferManager {
         guard group?.attempts[id] === attempt, !attempt.returned, let index = index(id) else { return }
         // A small cross-server copy can read the source before it opens the destination.
         attempt.route = route
-        if items[index].copyRoute != .relayedThroughDevice { items[index].copyRoute = route }
+        // A direct suffix proves nothing about a resumed prefix. Any relay, however, rules out
+        // an entirely server-side copy, even when the original manifest had no route.
+        if route == .relayedThroughDevice {
+            let wasDirect = items[index].copyRoute == .directOnServer
+            items[index].copyRoute = route
+            // Retire the old direct claim before streaming, in case the app stops before the next progress save.
+            if wasDirect { persist() }
+        } else if items[index].sentBytes == 0, items[index].copyRoute == nil {
+            items[index].copyRoute = route
+        }
     }
 
     /// Persist which source version the server's partial copy holds before any of its bytes are sent,
