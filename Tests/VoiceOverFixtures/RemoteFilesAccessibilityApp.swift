@@ -1,6 +1,6 @@
 import SwiftUI
 import UIKit
-import RemoteFilesCore
+@testable import RemoteFilesCore
 import Crypto
 import NIOSSH
 @testable import RemoteFilesUI
@@ -208,6 +208,7 @@ private extension UIApplication {
     var body: some Scene {
         WindowGroup {
             if ProcessInfo.processInfo.arguments.contains("--small-features-fixture") { SmallFeatureFixture() }
+            else if ProcessInfo.processInfo.arguments.contains("--folder-results-fixture") { FolderResultsFixture() }
             else if ProcessInfo.processInfo.arguments.contains("--missing-image-fixture") { MissingImageFixture() }
             else if ProcessInfo.processInfo.arguments.contains("--voiceover-image-fixture") { ImageFixture() }
             else if ProcessInfo.processInfo.arguments.contains("--voiceover-stale-fixture") { StaleReaderFixture() }
@@ -219,6 +220,86 @@ private extension UIApplication {
                 }
             }
             else { RemoteFilesRootView() }
+        }
+    }
+}
+
+/// A stopped download with 150 failed files. Nothing here reaches a server or a ledger.
+@MainActor @Observable private final class FolderResultsQueue: FolderTransferQueue {
+    private(set) var items: [FolderTransfer]
+    private(set) var activeID: UUID?
+    let persistenceError: String? = nil
+    let isForeground = true
+    @ObservationIgnored private var submitted = false
+    /// 255 bytes, the longest name a transfer accepts.
+    static let longName = "Open-" + String(repeating: "long-name-", count: 24) + "-finish.md"
+
+    init(profile: ConnectionProfile, trusted: ServerHostKeys) {
+        items = [FolderTransfer(profile: profile, name: Self.longName, remotePath: "/Projects/" + Self.longName, direction: .download,
+                                state: .failed, files: 351, completedFiles: 200, skipped: 3, failed: 150, bytes: 200, totalBytes: 351,
+                                discoveryComplete: true, prepared: true, trusted: trusted)]
+    }
+    func submit() throws {
+        guard !submitted else { throw FolderTransferFailure.busy }
+        submitted = true
+        activeID = items[0].id
+        items[0].state = .running
+        items[0].failed = 0
+    }
+    func results(_ id: UUID, in group: FolderTransferResult.Group?, after: Int64) async throws -> FolderTransferResults {
+        let live = activeID != nil
+        let counts = FolderTransferResults.Counts(failed: live ? 0 : 150, skipped: 3, notFinished: live ? 151 : 1, completed: 200)
+        guard let group, group != .skipped else { return .init(counts: counts, isLive: live) }
+        let end = min(Int(after) + 100, counts[group])
+        return .init(counts: counts, rows: (Int(after)..<max(Int(after), end)).map { index in
+            .init(id: UUID(uuidString: String(format: "F4000000-0000-0000-0000-%012d", index))!,
+                  path: index == 0 ? Self.longName : "Notes/File \(index + 1).md", isFolder: false, size: 1,
+                  reason: group == .failed ? "Permission denied." : nil, inFlight: live && index == 0)
+        }, next: end < counts[group] ? Int64(end) : nil, isLive: live)
+    }
+    func closeResults(_ id: UUID) {}
+    func setForeground(_ foreground: Bool, sceneID: UUID) {}
+    func removeScene(_ sceneID: UUID) {}
+    func finishLocalWork() {}
+    func pause(_ id: UUID) {}
+    func cancel(_ id: UUID) {}
+    func interrupt(reason: String) async {}
+    func remove(_ id: UUID) throws {}
+    func remove(_ ids: Set<UUID>) throws {}
+    func drainUploadInspection(for jobs: Set<UUID>) async {}
+    func completedURL(_ id: UUID) throws -> URL { throw FolderTransferFailure.unavailable }
+    func reviewUpload(_ id: UUID) async throws -> FolderUploadReview { throw FolderTransferFailure.unavailable }
+    func discardUploadReview(_ jobID: UUID, reviewID: UUID?) {}
+    func changes(on connection: UUID, in directory: String) -> Int { 0 }
+}
+
+private struct FolderResultsFixture: View {
+    @State private var model: AppModel?
+    var body: some View {
+        Group {
+            if let model { AppNavigation(model: model) }
+            else { ProgressView("Preparing folder results fixture…") }
+        }
+        .task {
+            guard model == nil else { return }
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("FolderResults-" + UUID().uuidString)
+            try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let key = try! HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
+            let identity = IdentityMetadata(id: UUID(), name: "Fixture", publicKey: key.publicKey, fingerprint: key.fingerprint,
+                                            requiresPassphrase: false, keychainReference: "never-read")
+            let profile = ConnectionProfile(name: "Fixture Mac", host: "fixture.invalid", username: "fixture",
+                                            identityID: identity.id, startingDirectory: "/Projects")
+            var metadata = AppMetadata(); metadata.connections = [profile]; metadata.identities = [identity]
+            let trust = try! HostTrustStore.shared(fileURL: directory.appendingPathComponent("known-hosts-v1.json"))
+            for endpoint in HostEndpoint.all(of: profile) { try! await trust.trustUnknown(endpoint: endpoint, key: key) }
+            let queue = FolderResultsQueue(profile: profile, trusted: await trust.trustedKeys(for: profile)!)
+            let value = try! AppModel(directory: directory, fileService: DemoRemoteFileService(delayNanoseconds: 0),
+                                      folderSession: FolderTransferSession(queue: queue) { _, _, _ in try queue.submit() })
+            try! await value.metadataStore.save(metadata)
+            await value.load()
+            value.markConnected(profile.id)
+            value.sheet = .folderTransfers
+            model = value
         }
     }
 }

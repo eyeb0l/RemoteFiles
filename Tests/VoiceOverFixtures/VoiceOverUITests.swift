@@ -706,6 +706,51 @@ extension XCUIApplication {
             capture("VoiceOver nested Disconnect", app)
         }
     }
+    func testFolderResultsShowMoreAndRetryFailedOnce() throws { checkFolderResults(at: []) }
+    func testFolderResultsStayReachableAtTheLargestTextSize() throws {
+        checkFolderResults(at: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+    }
+    /// The fixture's folder and first file have 255-byte names, and it refuses a second Retry Failed.
+    private func checkFolderResults(at textSize: [String]) {
+        let app = XCUIApplication.underTest(); app.launchArguments = ["--folder-results-fixture"] + textSize; app.launch()
+        func tap(_ button: XCUIElement) {
+            for _ in 0..<100 where !(button.exists && button.isHittable) { app.swipeUp(velocity: .fast) }
+            XCTAssertTrue(button.exists && button.isHittable, app.debugDescription)
+            button.tap()
+        }
+        let row = app.buttons["folder-transfer-results"]
+        XCTAssertTrue(row.waitForExistence(timeout: 30), app.debugDescription)
+        for name in ["Remove", "Retry Failed"] {
+            let button = app.buttons[name].firstMatch
+            for _ in 0..<8 where !(button.exists && button.isHittable) { app.swipeUp() }
+            XCTAssertTrue(button.exists && button.isHittable, "\(name) must be reachable from the row. " + app.debugDescription)
+        }
+        for _ in 0..<8 where !row.isHittable { app.swipeDown() }
+        row.tap()
+        XCTAssertTrue(app.navigationBars["Transfer Results"].waitForExistence(timeout: 10), app.debugDescription)
+        capture("Folder results", app)
+        tap(app.buttons["folder-group-failed"])
+        let group = app.navigationBars["Failed"]
+        XCTAssertTrue(group.waitForExistence(timeout: 10), app.debugDescription)
+        let first = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "-finish.md")).firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 10), "The whole name must be readable. " + app.debugDescription)
+        capture("Folder results, failed files", app)
+        let more = app.buttons["folder-results-more"]
+        tap(more)
+        XCTAssertTrue(more.waitForNonExistence(timeout: 10), "All 150 files must be listed")
+        group.buttons.firstMatch.tap()
+        XCTAssertTrue(group.waitForNonExistence(timeout: 10))
+        let retry = app.buttons["Retry Failed"].firstMatch
+        for _ in 0..<8 where !(retry.exists && retry.isHittable) { app.swipeDown() }
+        tap(retry)
+        let status = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Downloading")).firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(retry.waitForNonExistence(timeout: 10))
+        XCTAssertFalse(app.alerts.firstMatch.exists, "Retry Failed must start the transfer once")
+        capture("Folder results after Retry Failed", app)
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Transfer Results"].waitForNonExistence(timeout: 10))
+    }
     func testPublicKeyConfirmationVoiceOverAccountKeyCancelAndResult() throws {
         let app = XCUIApplication.underTest(); app.launchArguments = ["--small-features-fixture", "--feature-case=vo-key-install"]; app.launch()
         XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 15))
