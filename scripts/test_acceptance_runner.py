@@ -473,6 +473,33 @@ class LogResultTests(unittest.TestCase):
                     log.write_text(line[:offset] + diagnostic + diagnostic + line[offset:])
                     self.assertEqual(acceptance.log_tests(log), {"PlaybackTests/testCodec": outcome})
 
+    def test_a_result_inside_a_diagnostic_survives_an_earlier_interruption(self):
+        # Shortened from simulator-core.log of run 53074087983, attempt 1.
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "test.log"
+            log.write_text(
+                "XCTest2027-01-01 02:24:01.295330+0000 RemoteFilesTestHost[5748:23478] [hapi]        CHHapticPattern.mm:509   Failed\n"
+                "OutputBarrier2027-01-01 02:24:01.302357+0000 RemoteFilesTestHost[5748:23478] [UIKBFeedbackGenerator] <_UIKBFeedbackGenerator: 0x1>\n"
+                "2027-01-01 02:24:01.330602+0000 RemoteFilesTestHost[5748:23478] [UIKBFeedbackGenerator] <_UIK"
+                "Test Case '-[RemoteFilesTests.AppModelTransferTests testReveal]' passed (0.038 seconds).\n"
+                "BFeedbackGenerator: 0x1464fab80>: Error creating CHHapticPattern\n"
+                "Test Case '-[RemoteFilesTests.AppModelTransferTests testNext]' failed (0.001 seconds).\n")
+            self.assertEqual(acceptance.log_tests(log), {"AppModelTransferTests/testReveal": "passed",
+                                                         "AppModelTransferTests/testNext": "failed"})
+
+    def test_a_result_at_any_offset_of_a_diagnostic_preserves_every_outcome(self):
+        diagnostic = "2026-10-21 01:23:18.442121+0000 TestHost[1:2] [player] diagnostic\n"
+        for outcome in ("passed", "failed", "skipped"):
+            # The result may itself be interrupted once more.
+            for result in (f"Test Case '-[ExampleTests testOne]' {outcome} (0.001 seconds).\n",
+                           f"Test Case '-[Exam{diagnostic}pleTests testOne]' {outcome} (0.001 seconds).\n"):
+                for before in ("", "XCTest", "XCTest" + diagnostic):
+                    for offset in range(len(diagnostic)):
+                        with self.subTest(result=result, before=before, offset=offset), tempfile.TemporaryDirectory() as directory:
+                            log = Path(directory) / "test.log"
+                            log.write_text(before + diagnostic[:offset] + result + diagnostic[offset:])
+                            self.assertEqual(acceptance.log_tests(log), {"ExampleTests/testOne": outcome})
+
     def test_an_interruption_that_is_not_a_complete_spliced_record_creates_no_result(self):
         # Only a complete record that begins mid-line was spliced in. A line break of XCTest's own
         # leaves the result ambiguous, whatever follows it.
