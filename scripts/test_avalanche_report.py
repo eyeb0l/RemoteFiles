@@ -67,17 +67,58 @@ def folder_fixture(mode, shape, width=32):
     return row
 
 
-def paired():
+def paired(spec="selection:2:64:wide:0:cold"):
     # Median of paired changes is zero, while subtracting arm medians gives -100.
     walls = {"base": [100, 400, 300], "trial": [200, 100, 300]}
     rows = []
     for run, order in enumerate((("base", "trial"), ("trial", "base"), ("base", "trial")), 1):
         for position, arm in enumerate(order, 1):
-            row = fixture(arm, run, position, walls[arm][run - 1])
+            row = fixture(arm, run, position, walls[arm][run - 1], spec)
             if arm == "trial":
                 row["settings"].update(width=4, credit=512, adaptive=1)
                 row["resources"].update(cpuMS=60, processPeakFootprintBytes=12 << 20)
             rows.append(row)
+    return rows
+
+
+def guest_campaign(loss=1):
+    from qemu_sftp_fixture import IMAGE_SHA256
+
+    packages = sorted(json.loads((bench.ROOT / "Package.resolved").read_bytes())["pins"], key=lambda p: p["identity"])
+    digest = hashlib.sha256(json.dumps(packages, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    cases = [mode + ":100:8192:wide:40:cold" for mode in ("download", "upload")]
+    rows = []
+    for spec in cases:
+        for row in paired(spec):
+            row.update(campaign=f"private-guest-{loss}", guestVerifyMS=2.5, requestsPerFile=3,
+                       payloadUtilisation=row["payloadMbit"] / 20)
+            row["environment"].update(guestImageSHA256=IMAGE_SHA256, packagesSHA256=digest, qemu="private-version")
+            row["link"].update(mbit=20, seed=19, transport="qemuGuestTCP", lossPercent=loss,
+                               lossObserved=bool(loss), guestFileCache="uncontrolled", guestInodeEvidence=False,
+                               relayRTTMS=0, packetScope="wholeClientProcess", streamScope="readyToSettled")
+            counts = dict(matched_frames=1000, queued_frames=0,
+                          dropped_frames=10 * loss, dropped_bytes=8000 * loss,
+                          dropped_data_frames=7 * loss, repeated_data_ranges=5 * loss)
+            row["requests"]["total"] = 300
+            operations = row["requests"]["operations"]
+            for op in operations.values():
+                op.update(count=100, latencyHistogram=[0, 100])
+            # The first impaired download and upload in guest-relay14 have
+            # these encrypted stream and forwarded frame sizes. Counts are synthetic.
+            if spec.startswith("upload"):
+                row["settings"].pop("adaptive")
+                row["persistence"]["transfers"] = row["persistence"]["downloads"].copy()
+                operations["WRITE"] = operations.pop("READ")
+                sent, received, to_guest, from_guest = 983145, 96551, 1093577, 157407
+            else:
+                sent, received, to_guest, from_guest = 94042, 937978, 167428, 991988
+            row["network"].update(client_to_server_bytes=sent, server_to_client_bytes=received)
+            row["overheadBytes"] = sent + received - row["payloadBytes"]
+            row["guestPackets"] = dict(seed=19, loss_percent=loss, rtt_ms=40, observedLossPercent=float(loss),
+                                       to_guest=dict(counts, matched_bytes=to_guest + counts["dropped_bytes"]),
+                                       from_guest=dict(counts, matched_bytes=from_guest + counts["dropped_bytes"]))
+            rows.append(row)
+    rows[0]["guestPlan"] = dict(cases=cases, labels=["base", "trial"], runs=3)
     return rows
 
 
@@ -146,6 +187,145 @@ class ReportTests(unittest.TestCase):
         self.assertIn("| Peak MiB | 11.000 [11.000, 11.000] | 12.000 [12.000, 12.000] | 1.000", text)
         self.assertEqual([int(r["run"]) for r in csv.DictReader(report.extract([path], PINS).splitlines())],
                          [3, 1, 2, 1, 3, 2])
+
+    def test_guest_reports_keep_applied_profile_frame_totals_verification_and_shutdown(self):
+        control = self.write(guest_campaign(0), "control")
+        rows = guest_campaign()
+        rows[0]["network"]["teardownErrors"] = 2
+        rows[0]["guestPackets"]["to_guest"].update(dropped_frames=11, repeated_data_ranges=4)
+        rows[0]["guestPackets"]["from_guest"].update(dropped_frames=9, repeated_data_ranges=6)
+        loss = self.write(rows, "loss")
+        with redirect_stdout(io.StringIO()) as out:
+            report.main(["csv", "--guest", "--runs", "3", str(control), str(loss)])
+        data = list(csv.DictReader(io.StringIO(out.getvalue())))
+        self.assertEqual(len(data), 24)
+        self.assertEqual(list(data[0])[:len(HEADER)], HEADER)
+        self.assertEqual((data[0]["lossObserved"], data[0]["droppedFrames"]), ("0", "0"))
+        self.assertEqual([data[12][k] for k in ("transport", "packetScope", "streamScope", "seed", "rttMS",
+                         "lossPercent", "observedLossPercent", "lossObserved", "guestVerifyMS", "matchedFrames",
+                         "droppedFrames", "droppedDataFrames", "repeatedDataRanges", "toGuestDroppedFrames",
+                         "fromGuestDroppedFrames", "fromGuestRepeatedDataRanges", "shutdownErrors")],
+                         ["qemuGuestTCP", "wholeClientProcess", "readyToSettled", "19", "40", "1", "1.0",
+                          "1", "2.5", "2000", "20", "14", "10", "11", "9", "6", "2"])
+        text = report.summary(loss, PINS, guest=True)
+        self.assertNotIn("private", text + out.getvalue())
+        for phrase in ("qemuGuestTCP", "wholeClientProcess", "readyToSettled", "Applied seed 19", "target loss 1%",
+                       "Dropped 240 of 24000 matched frames", "Repeated data ranges 120",
+                       "| Guest verification ms | 2.500", "| Teardown errors | 2 | 0 |",
+                       "| Dropped frames (total) | 60 | 60 |", "| Repeated data ranges (total) | 30 | 30 |",
+                       "| Observed frame loss | 1.0000% | 1.0000% |", "Wins/ties/losses 1/1/1"):
+            self.assertIn(phrase, text)
+
+    def test_guest_requires_whole_plan_two_arms_and_explicit_format(self):
+        rows = guest_campaign()
+        single = [dict(r, position=1) for r in rows if r["label"] == "base"]
+        single[0]["guestPlan"] = dict(rows[0]["guestPlan"], labels=["base"])
+        for bad in (rows[:-1], rows[:6], [r for r in rows if r["run"] < 3], single,
+                    [dict(rows[0], guestPlan=None)] + rows[1:],
+                    [dict(rows[0], guestPlan=dict(rows[0]["guestPlan"], labels=["trial", "base"]))] + rows[1:],
+                    rows[:1] + [dict(rows[1], guestPlan=rows[0]["guestPlan"])] + rows[2:]):
+            with self.subTest(length=len(bad)), self.assertRaises(report.Invalid):
+                report.summary(self.write(bad), PINS, guest=True)
+        path = self.write(rows)
+        with self.assertRaises(report.Invalid):
+            report.summary(path, PINS)
+        with self.assertRaises(report.Invalid):
+            report.extract([path], PINS, runs=2, guest=True)
+        with self.assertRaises(report.Invalid):
+            report.extract([path, self.write(paired(), "ordinary")], PINS, guest=True)
+
+    def test_guest_rejects_crossed_download_and_upload_packets(self):
+        rows = guest_campaign()
+        download, upload = rows[0], rows[6]
+        report.extract([self.write(rows)], PINS, guest=True)
+        download["guestPackets"], upload["guestPackets"] = upload["guestPackets"], download["guestPackets"]
+        with self.assertRaisesRegex(report.Invalid, "insufficient forwarded from_guest"):
+            report.extract([self.write(rows)], PINS, guest=True)
+        download["guestPackets"] = upload["guestPackets"]  # Isolate the crossed upload.
+        with self.assertRaisesRegex(report.Invalid, "insufficient forwarded to_guest"):
+            report.summary(self.write(rows), PINS, guest=True)
+
+    def test_guest_bounds_both_encrypted_streams_after_drops_and_headers(self):
+        for direction, stream in (("to_guest", "client_to_server_bytes"), ("from_guest", "server_to_client_bytes")):
+            rows = guest_campaign()
+            packets = rows[0]["guestPackets"][direction]
+            # The 990 forwarded frames need at least 53,460 header bytes.
+            packets["matched_bytes"] = rows[0]["network"][stream] + 53460 + packets["dropped_bytes"]
+            report.extract([self.write(rows)], PINS, guest=True)
+            packets["matched_bytes"] -= 1
+            with self.subTest(direction=direction), self.assertRaisesRegex(report.Invalid, "insufficient forwarded"):
+                report.extract([self.write(rows)], PINS, guest=True)
+
+    def test_guest_connection_evidence_is_paired_and_campaign_wide(self):
+        rows = guest_campaign()
+        self.assertIn("lacks independent guest and relay lifetime connection counts",
+                      report.summary(self.write(rows), PINS, guest=True))
+        for row in rows:
+            row["case"] = row["case"].replace("cold", "warm")
+            row["guestPackets"]["initial_connections"] = 2
+            row["network"].update(lifetimeConnections=2, connections=0)
+        rows[0]["guestPlan"]["cases"] = list(dict.fromkeys(r["case"] for r in rows))
+        self.assertIn("24 initial guest connections", report.summary(self.write(rows), PINS, guest=True))
+        del rows[-1]["guestPackets"]["initial_connections"]
+        del rows[-1]["network"]["lifetimeConnections"]
+        with self.assertRaisesRegex(report.Invalid, "mixed guest connection evidence"):
+            report.extract([self.write(rows)], PINS, guest=True)
+
+    def test_guest_rejects_missing_impossible_or_mismatched_connection_counts(self):
+        for initial, lifetime, window in ((None, 1, 1), (1, None, 1), (0, 0, 0), (2, 1, 1), (1, 2, 1),
+                                          (1, 1, 2), (1, 1, -1), (1, 1, True), (True, 1, 1), (1, 1.0, 1)):
+            rows = guest_campaign()
+            for row in rows:
+                if initial is not None:
+                    row["guestPackets"]["initial_connections"] = initial
+                if lifetime is not None:
+                    row["network"]["lifetimeConnections"] = lifetime
+                row["network"]["connections"] = window
+            with self.subTest(counts=(initial, lifetime, window)), self.assertRaises(report.Invalid):
+                report.extract([self.write(rows)], PINS, guest=True)
+
+    def test_guest_rejects_unmarked_or_impossible_observations(self):
+        changes = [
+            ("guestVerifyMS", 0), ("guestVerifyMS", 4), ("guestVerifyMS", None),
+            ("settings.labOmitListedSizes", 1), ("link.transport", "unknown"), ("link.lossObserved", 1),
+            ("link.packetScope", "partial"), ("link.streamScope", "unknown"), ("link.guestInodeEvidence", True),
+            ("link.guestFileCache", "cold"), ("link.relayRTTMS", 40), ("link.experimental", "/private/host"),
+            ("guestPackets.seed", 20), ("guestPackets.rtt_ms", 0), ("guestPackets.loss_percent", 2),
+            ("guestPackets.observedLossPercent", float("nan")), ("guestPackets.observedLossPercent", 2),
+            ("guestPackets.to_guest.queued_frames", 1), ("guestPackets.to_guest.matched_frames", 0),
+            ("guestPackets.from_guest.matched_bytes", 8100), ("guestPackets.to_guest.dropped_bytes", 100),
+            ("guestPackets.to_guest.dropped_frames", -1), ("guestPackets.to_guest.dropped_bytes", 0),
+            ("guestPackets.from_guest.dropped_data_frames", 11), ("guestPackets.from_guest.repeated_data_ranges", 8),
+            ("guestPackets.from_guest.repeated_data_ranges", True), ("guestPackets.to_guest", None),
+            ("environment.qemu", ""), ("environment.guestImageSHA256", "0" * 64),
+            ("environment.packagesSHA256", "0" * 64),
+        ]
+        for key, value in changes:
+            with self.subTest(key=key), self.assertRaises(report.Invalid):
+                rows = guest_campaign()
+                for row in rows:
+                    target = row
+                    *parts, name = key.split(".")
+                    for part in parts:
+                        target = target[part]
+                    target[name] = value
+                report.extract([self.write(rows)], PINS, guest=True)
+
+    def test_guest_missing_loss_evidence_never_becomes_a_control(self):
+        for target in (0, 1):
+            rows = guest_campaign(1 - target)
+            for row in rows:
+                row["link"]["lossPercent"] = row["guestPackets"]["loss_percent"] = target
+            with self.subTest(target=target), self.assertRaises(report.Invalid):
+                report.summary(self.write(rows), PINS, guest=True)
+        rows = guest_campaign()
+        for row in rows:
+            for direction in ("to_guest", "from_guest"):
+                row["guestPackets"][direction].update(dropped_data_frames=0, repeated_data_ranges=0)
+        self.assertIn("| Dropped data frames (total) | 0 | 0 |", report.summary(self.write(rows), PINS, guest=True))
+        del rows[-1]["guestPackets"]["to_guest"]["repeated_data_ranges"]
+        with self.assertRaises(report.Invalid):
+            report.summary(self.write(rows), PINS, guest=True)
 
     def test_multiple_cases_keep_arms_and_settings_separate(self):
         rows = []
