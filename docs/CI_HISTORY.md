@@ -21,6 +21,7 @@ say: those causes were never shown directly.
 | `[Errno 5] Input/output error` in a local lane | [23 November](#23-november-2026-a-lane-that-stopped-with-an-io-error-and-four-reader-tests-on-a-loaded-mac) |
 | The macOS suite stops with no failing test named | [Fixture teardown](#14-november-2026-an-integration-suite-hang-was-a-fixture-teardown-not-the-transport-change) |
 | `NIOSSHError.channelSetupRejected` on a one-channel server | [A refused download](#17-november-2026-a-download-after-a-failed-preview-was-refused-once-and-not-asked-again) |
+| "The server refused an SSH channel" on a one-channel server | [A refused search](#31-december-2026-a-search-on-a-one-channel-server-was-refused-just-after-its-helpers-channel-closed) |
 | `InvalidTransition { phase: idle … }` | [Beside hosted failures](#invalidtransition-beside-hosted-failures) |
 | `App animations complete notification not received`, or a 60-second idle wait | [One animation started twice](#29-december-2026-idle-waits-one-animation-started-twice), [After Find closes](#idle-waits-after-find-closes), [with a menu open](#19-november-2026-an-open-menu-holds-xctests-idle-wait-twice) |
 | Typed text is missing, or a button pressed after typing does nothing | [29 December](#29-december-2026-tests-acted-before-typed-text-arrived) |
@@ -40,6 +41,17 @@ say: those causes were never shown directly.
 To reproduce a starved runner, pause a process of a dedicated simulator with `SIGSTOP` for part of every 200 ms: the
 app for lost taps, `vot` for lost speech, `com.apple.WebKit.WebContent` for slow pages. Loading the Mac itself
 reproduced almost none of these.
+
+## 31 December 2026: a search on a one-channel server was refused just after its helper's channel closed
+
+`testOneChannelServerLendsBrowsingToTransfersOnOneConnection` failed once with "The server refused an SSH channel".
+
+**Cause, inferred.** The [17 November race](#17-november-2026-a-download-after-a-failed-preview-was-refused-once-and-not-asked-again)
+on browsing's side. The SFTP search that replaces a helper that can't run was refused, and the helper's channel closed
+before the refusal was handled, so browsing saw nothing to wait for.
+
+**Fix.** Browsing also asks once more when a channel closed within `slotReleaseAllowance`.
+`testOneChannelSearchRefusedAfterItsHelperClosedAsksAgain` forces the order.
 
 ## 29 December 2026: XCTest stuck before launch
 
