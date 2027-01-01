@@ -4044,3 +4044,126 @@ extension FolderTransferManagerTests {
         }
     }
 }
+
+// MARK: Releasing the copy of a finished upload
+
+extension FolderTransferManagerTests {
+    /// A finished upload saved by a build that kept its copy. Only the row claims `bytes`.
+    private func finishedUpload(in directory: URL, bytes: UInt64 = 1) throws -> (FolderTransfer, FolderLocal) {
+        var item = try job(.upload)
+        item.prepared = true
+        item.state = .completed
+        item.discoveryComplete = true
+        item.sealing = true
+        item.files = 1
+        item.completedFiles = 1
+        item.totalBytes = bytes
+        item.bytes = bytes
+        item.reservation = bytes
+        let locations = FolderLocal(root: directory, job: item)
+        try locations.create()
+        try files.createDirectory(at: locations.payload.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try Data([7]).write(to: locations.payload.appendingPathComponent("sub/file"))
+        let store = try FolderLedger(directory: locations.ledger, create: true)
+        try store.apply(inserting: [.init(path: "", kind: .directory), .init(path: "sub", kind: .directory),
+                                    .init(path: "sub/file", kind: .file, size: 1, modifiedAt: memberDate)])
+        try store.close()
+        return (item, locations)
+    }
+
+    private func waitForRelease(_ locations: FolderLocal, file: StaticString = #filePath, line: UInt = #line) async throws {
+        try await waitUntil("the finished upload's copy to go", within: .seconds(20), file: file, line: line) {
+            !files.fileExists(atPath: locations.contents.path) && !files.fileExists(atPath: locations.partials.path)
+        }
+    }
+
+    /// 64 levels, each with a file, whose deepest relative path is about 4,000 bytes. PATH_MAX is 1,024.
+    private func plantDeepTree(in locations: FolderLocal) throws {
+        func check(_ result: Int32) throws -> Int32 {
+            guard result >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            return result
+        }
+        var folder = try check(open(locations.payload.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+        defer { close(folder) }
+        for _ in 0..<64 {
+            let name = String(repeating: "d", count: 60)
+            _ = try check(mkdirat(folder, name, 0o700))
+            let next = try check(openat(folder, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+            close(folder)
+            folder = next
+            close(try check(openat(folder, "leaf", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)))
+        }
+    }
+
+    func testAConfirmedUploadLosesItsLocalCopyAndKeepsItsResult() async throws {
+        let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+        try files.createDirectory(at: source.appendingPathComponent("sub/empty"), withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: source.appendingPathComponent("sub/file"))
+        try Data().write(to: source.appendingPathComponent("zero"))
+        // Links were never in the copy, so skipping one is no reason to keep it.
+        try files.createSymbolicLink(atPath: source.appendingPathComponent("link").path, withDestinationPath: "zero")
+        let locations = FolderLocal(root: directory, job: item), server = FolderServer(locations)
+        let queue = try manager(directory)
+        try start(item, source: source, in: queue, service: server)
+        let completed = try await drained(queue, item.id)
+        XCTAssertEqual(completed.state, .completed, completed.message ?? "")
+        try await waitForRelease(locations)
+        let list = directory.appendingPathComponent("folders.json")
+        try await waitUntil("the release to be saved", within: .seconds(20)) {
+            try String(contentsOf: list, encoding: .utf8).contains(#""releasedCopy":true"#)
+        }
+        let receipt = try XCTUnwrap(queue.items.first)
+        XCTAssertNoThrow(try receipt.validate())
+        XCTAssertEqual(receipt.state, .completed)
+        XCTAssertNil(receipt.message)
+        XCTAssertEqual([receipt.files, receipt.completedFiles, receipt.skipped, receipt.failed], [2, 2, 1, 0])
+        XCTAssertEqual([receipt.bytes, receipt.totalBytes, receipt.reservation], [3, 3, 3])
+        XCTAssertEqual(try member("sub/file", in: locations).state, .complete)
+        try FolderLedger(directory: locations.ledger, restoring: receipt).close()
+        XCTAssertEqual(try FolderTransferManager(directory: directory).items, [receipt])
+        XCTAssertEqual(try files.contentsOfDirectory(atPath: source.path).sorted(), ["link", "sub", "zero"])
+        XCTAssertEqual(try Data(contentsOf: source.appendingPathComponent("sub/file")), Data([1, 2, 3]))
+        let uploaded = await server.uploaded
+        XCTAssertEqual(uploaded, ["sub/file": Data([1, 2, 3]), "zero": Data()])
+        try await remove(item.id, from: queue)
+        XCTAssertFalse(files.fileExists(atPath: locations.directory.path))
+    }
+
+    func testAnotherUploadFitsOnceTheFirstCopyHasGone() async throws {
+        let directory = try temporaryFolder(), source = try temporaryFolder(), next = try job(.upload)
+        let (finished, locations) = try finishedUpload(in: directory, bytes: UInt64(DownloadManager.maximumStoredBytes) - 2)
+        try save([finished], in: directory)
+        try Data([1, 2, 3]).write(to: source.appendingPathComponent("a"))
+        let queue = try manager(directory)
+        try await waitForRelease(locations)
+        let server = FolderServer(FolderLocal(root: directory, job: next))
+        try start(next, source: source, in: queue, service: server)
+        let accepted = try await drained(queue, next.id)
+        XCTAssertEqual(accepted.state, .completed, accepted.message ?? "")
+    }
+
+    func testReceiptsDoNotCountTowardsTheStorageLimitWhenReopened() throws {
+        let directory = try temporaryFolder()
+        let rows = try (0..<2).map { _ in
+            try finishedUpload(in: directory, bytes: UInt64(DownloadManager.maximumStoredBytes)).0
+        }
+        try save(rows, in: directory)
+        XCTAssertThrowsError(try FolderTransferManager(directory: directory))
+        let receipts = try rows.map { row in
+            let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(row))
+            var fields = try XCTUnwrap(object as? [String: Any])
+            fields["releasedCopy"] = true
+            return fields
+        }
+        try JSONSerialization.data(withJSONObject: ["revision": 1, "items": receipts])
+            .write(to: directory.appendingPathComponent("folders.json"), options: [.atomic, .protected])
+        XCTAssertEqual(try FolderTransferManager(directory: directory).items.map(\.id), rows.map(\.id))
+    }
+
+    func testRemoveDeletesACopyDeeperThanPATHMAX() throws {
+        let locations = try finishedUpload(in: try temporaryFolder()).1
+        try plantDeepTree(in: locations)
+        XCTAssertNoThrow(try locations.remove())
+        XCTAssertFalse(files.fileExists(atPath: locations.directory.path))
+    }
+}

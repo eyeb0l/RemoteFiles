@@ -105,10 +105,15 @@ final class FolderTransferIntegrationTests: XCTestCase {
         let outside = server.root.appendingPathComponent("outside")
         try Data([24]).write(to: outside)
         try addSkippedItems(to: source, outside: outside)
-        let manager = try foregroundManager()
+        let store = temporaryURL(), manager = try foregroundManager(reopening: store)
         let upload = try server.upload(source, as: name, using: manager)
         let sent = try await drained(manager, upload, expecting: .completed)
         let remote = server.root.appendingPathComponent(name)
+        try expected.check(remote, row: sent, skipped: 5)
+        // The server's files, never the copy they came from, are what a finished upload leaves.
+        let local = FolderLocal(root: store, job: sent)
+        try await waitUntil("the finished upload's copy to go", within: .seconds(20)) { !files.fileExists(atPath: local.contents.path) }
+        XCTAssertTrue(files.fileExists(atPath: local.ledger.path))
         try expected.check(remote, row: sent, skipped: 5)
         XCTAssertEqual(sent.trusted, server.keys)
         XCTAssertEqual(Set(try files.contentsOfDirectory(atPath: server.root.path)), [name, "outside"])
