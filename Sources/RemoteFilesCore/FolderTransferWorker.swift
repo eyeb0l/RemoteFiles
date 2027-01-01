@@ -37,7 +37,7 @@ struct FolderFileWindow {
     /// The attempt before may have failed because its window was too wide for the server.
     private let restoring: Bool
 
-    init(fixed: (files: Int, bytes: Int)? = nil, restoring: Bool = false, activity: Activity = .shared,
+    init(fixed: (files: Int, bytes: Int)? = nil, restoring: Bool = false, grows: Bool = true, activity: Activity = .shared,
          clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, capacity: (@Sendable () -> Int)? = nil) {
         self.clock = clock
         self.restoring = restoring
@@ -48,7 +48,7 @@ struct FolderFileWindow {
             files = fixed.files
             bytes = UInt64(fixed.bytes)
             configured = true
-        } else {
+        } else if grows {
             queueing = Queueing()
         }
     }
@@ -492,6 +492,7 @@ actor FolderTransferWorker {
     private let restored: Bool
     /// Files saved by earlier attempts do not count towards a large folder.
     private var finishedBefore = 0
+    private var fileTimedOut = false
     private var unrecordedDownloadChanges = Set<UUID>()
     private var intents: [(FolderMember, CheckedContinuation<Void, Error>)] = []
     private var intentTimer: Task<Void, Never>?
@@ -540,10 +541,10 @@ actor FolderTransferWorker {
         let sampling = service is FolderSFTPService ? nil : Self.sampling
         draining = sampling?.draining
         if let sampling {
-            admission = FolderFileWindow(restoring: job.prepared, activity: .init(), clock: sampling.clock,
-                                         capacity: sampling.capacity)
+            admission = FolderFileWindow(restoring: job.prepared, grows: job.timedOut != true, activity: .init(),
+                                         clock: sampling.clock, capacity: sampling.capacity)
         } else {
-            admission = FolderFileWindow(restoring: job.prepared)
+            admission = FolderFileWindow(restoring: job.prepared, grows: job.timedOut != true)
         }
         #if REMOTEFILES_SFTP_BENCHMARK
         if let window = Self.window {
@@ -590,7 +591,8 @@ actor FolderTransferWorker {
                 }
                 finishedBefore = job.completedFiles
                 admission.discovered(files: job.files - finishedBefore)
-                try await transfer()
+                // `transfer` returns or throws only once every file has settled.
+                do { defer { job.timedOut = fileTimedOut ? true : nil }; try await transfer() }
                 try snapshot()
                 if job.direction == .upload, job.discoveryComplete, job.files == job.completedFiles, job.failed == 0 {
                     job.sealing = true
@@ -1926,6 +1928,7 @@ extension FolderTransferWorker {
             member.state = .complete
         } catch {
             retryingPublication.remove(id)
+            if case RemoteFileError.timedOut = error { fileTimedOut = true }
             // With no other handle open, a refusal says nothing about their limit.
             let alone = active.count == 1 && !discoveryStarted
             if downloading, !Self.stopsJob(error) {

@@ -1704,6 +1704,41 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(resumed, restored ? 128 : 0)
     }
 
+    /// Some servers open the first files at once and later ones slowly, which no window can foresee.
+    func testARetryAfterATimeoutKeepsTheOrdinaryWindowOnce() async throws {
+        let directory = temporaryURL(), first = WindowServer(count: 900, bytes: 1024, timeline: WindowTimeline())
+        let (manager, _) = try start(first, directory: directory)
+        // Each attempt but the last ends in the fault after it.
+        for (fault, width) in [(WindowServer.Fault.timedOut, 100), (.connectionEnded, 32), (.timedOut, 64), (nil, 32)] {
+            var server = first
+            if width != 100 {
+                server = WindowServer(count: 900, bytes: 1024, handles: 512, timeline: WindowTimeline())
+                try run(XCTUnwrap(manager.items.first), on: server, using: manager)
+            }
+            if let fault {
+                // By now a window that may widen has done so.
+                try await releaseWaves(server, "the width before \(fault)") {
+                    let held = await server.held, attempts = await server.attempts.count
+                    return held > 0 && attempts >= (width == 100 ? 100 : 180)
+                }
+                await server.releaseFault(fault)
+                try await waitUntil("the failed file") { await server.failedIndex != nil }
+                try await waitUntil("the other files stopped") { server.timeline?.cancelled == true }
+                await server.releaseAll()
+            } else {
+                try await releaseWaves(server, "every file in turn") { manager.activeID == nil }
+            }
+            try await waitUntil { manager.activeID == nil }
+            let job = try XCTUnwrap(manager.items.first), most = await server.mostHeld
+            if width == 64 { XCTAssertGreaterThanOrEqual(most, 64) } else { XCTAssertEqual(most, width, "before \(String(describing: fault))") }
+            XCTAssertEqual(job.state, fault == nil ? .completed : .failed, job.message ?? "")
+            XCTAssertEqual(job.timedOut, fault == .timedOut ? true : nil)
+            let saved = try JSONDecoder().decode(FolderTransfer.self, from: JSONEncoder().encode(job))
+            XCTAssertEqual(saved.timedOut, job.timedOut)
+        }
+        XCTAssertEqual(manager.items.first?.completedFiles, 900)
+    }
+
     func testARestoredUploadWithoutATimedMarkerKeepsTheOrdinaryWindow() async throws {
         let (manager, job, folder) = try await pausedUpload(200)
         let server = WindowServer(count: 200, bytes: 1024, timeline: WindowTimeline(), holding: folder, timesRequests: false)
@@ -2197,7 +2232,7 @@ private final class WindowTimeline: Sendable {
 /// Hold each accepted file until the test releases it. The worker owns real
 /// local files, reservations, journal commits and progress on both paths.
 private actor WindowServer: FolderTransferService, FolderTransferTimingReporting, FolderUploadDirectoryClock {
-    enum Fault: Sendable { case changedSize, descriptors, failedCheck }
+    enum Fault: Sendable { case changedSize, descriptors, failedCheck, timedOut, connectionEnded }
     private var nextFault: Fault?
     private(set) var failedIndex: Int?
     nonisolated let folderTiming = FolderTransferTiming()
@@ -2466,6 +2501,8 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
             nextFault = nil
             failedIndex = index
             if fault == .descriptors { throw POSIXError(.EMFILE) }
+            if fault == .timedOut { throw RemoteFileError.timedOut }
+            if fault == .connectionEnded { throw RemoteFileError.connectionEnded }
             if fault == .failedCheck {
                 checkFailed.withLock { $0 = true }
                 if holding { await withCheckedContinuation { checkDrain = $0 } }
