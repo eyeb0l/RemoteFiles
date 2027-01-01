@@ -167,9 +167,10 @@ fixture remains below both defaults.
 
 `listDirectory` takes two more optional arguments, both off by default, so upstream behaviour is unchanged
 without them. `onBatch` receives each batch as it arrives, which lets a caller show rows early and release
-attributes and longnames as it goes; only filenames stay, for the post-EOF de-duplication above. `deferringClose`
-hands over the `CLOSE` as a future and returns as soon as the listing is complete, saving a round trip; a failed
-close must still make the caller retire the channel. A window is now topped up only once half of it has been
+attributes and longnames as it goes; only filenames stay, for the post-EOF de-duplication above. If the first
+answer is EOF it receives one empty batch before the `CLOSE` is answered, so a caller always hears that the
+folder has opened. `deferringClose` hands over the `CLOSE` as a future and returns as soon as the listing is
+complete, saving a round trip; a failed close must still make the caller retire the channel. A window is now topped up only once half of it has been
 answered: every read still outstanding at EOF must be drained, so one sent just before EOF would cost a round
 trip for nothing, and half a window keeps the server busy. RemoteFiles passes 16 for browsing and 8 for walks.
 A `NAME` answer that carries no names fails the listing with `invalidResponse`: the protocol answers EOF when

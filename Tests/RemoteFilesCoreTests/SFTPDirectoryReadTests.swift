@@ -1600,6 +1600,116 @@ final class SFTPDirectoryReadTests: XCTestCase {
         XCTAssertEqual(metrics.directoryOperations, 1)
     }
 
+    func testAFolderDownloadReadsWithinItsAllowanceAndTimesEachFolderOnce() async throws {
+        let (folder, recorder) = try await folderDownload(FakeDirectory(
+            entries: thousand, holdMilliseconds: 20, defaultMode: 0o100600, children: ["/fake/sub": ["member"]]))
+        try await folder.list("/fake/sub", reads: 2) { _ in }
+        XCTAssertNil(folder.folderTiming.sample, "Only the root gives a restored job its first window")
+        XCTAssertEqual(folder.folderTiming.takeLookups().count, 1)
+        for reads in [2, 8] {
+            let received = LockedList<String>()
+            try await folder.list("/fake", reads: reads) { page in
+                for entry in page { received.add(entry.name) }
+            }
+            XCTAssertEqual(received.values, thousand)
+            XCTAssertEqual(recorder.maxHeld, reads)
+            XCTAssertNotNil(folder.folderTiming.sample)
+            XCTAssertEqual(folder.folderTiming.takeLookups().count, 1, "Once for a folder, not for each page")
+        }
+        XCTAssertFalse(folder.folderTiming.omitsTypes)
+    }
+
+    /// The last of them waits for longer than the limit, but the server never falls silent for that long.
+    func testManyFoldersListedTogetherOutlastTheLimitOnAServerThatAnswersInTurn() async throws {
+        let paths = (0..<32).map { "/fake/\($0)" }
+        let (folder, _) = try await folderDownload(FakeDirectory(
+            entries: [], turnMilliseconds: 50, defaultMode: 0o100600,
+            children: Dictionary(uniqueKeysWithValues: paths.map { ($0, ["member"]) })), timeout: 4)
+        let received = LockedList<String>()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for path in paths {
+                group.addTask { try await folder.list(path, reads: 2) { page in for entry in page { received.add(entry.path) } } }
+            }
+            // A size check waits behind them on the same channel. This server answers it with a refusal.
+            try await Task.sleep(for: .milliseconds(100))
+            do {
+                _ = try await folder.details("/fake/0/member")
+                XCTFail("The server refuses every STAT")
+            } catch RemoteFileError.timedOut { XCTFail("The size check must outlast the limit too") } catch {}
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(Set(received.values), Set(paths.map { $0 + "/member" }))
+    }
+
+    private func folderDownload(_ directory: FakeDirectory, timeout: UInt64 = 15) async throws -> (FolderSFTPService, FakeRecorder) {
+        let (service, profile, recorder) = try await transferWalk(directory, timeout: timeout)
+        let keys = await service.trustedHostKeys(for: profile)
+        let job = FolderTransfer(profile: profile, name: "fake", remotePath: "/fake", direction: .download, trusted: keys)
+        let folder = FolderSFTPService(job, service)
+        addTeardownBlock { await folder.finish() }
+        try await folder.prepare(job)
+        return (folder, recorder)
+    }
+
+    func testAFolderDownloadTellsARefusedListingFromOneThatFailedPartWay() async throws {
+        let generic: UInt32 = 4, denied: UInt32 = 3
+        for (opening, reading, refused) in [(generic, nil, true), (nil, (0, generic), true), (nil, (1, generic), false),
+                                            (denied, nil, false), (nil, (0, denied), false)] as [(UInt32?, (Int, UInt32)?, Bool)] {
+            var directory = FakeDirectory(entries: ["one", "two"], batch: 1, defaultMode: 0o100600)
+            directory.openingStatus = opening
+            directory.failingReaddir = reading?.0
+            directory.failureCode = reading?.1 ?? generic
+            let (folder, _) = try await folderDownload(directory)
+            do {
+                try await folder.list("/fake") { _ in }
+                XCTFail("The listing must fail")
+            } catch {
+                XCTAssertEqual(error is SFTPRemoteFileService.ReadOpenRefusal, refused, "\(error)")
+            }
+        }
+        // Nothing else that lists a folder knows how many handles are open.
+        let (service, profile, _) = try await transferWalk(FakeDirectory(entries: [], openingStatus: generic))
+        do {
+            try await service.enumerateForTransfer(profile: profile, path: "/fake", canonicalRoot: "/fake") { _ in }
+            XCTFail("The listing must fail")
+        } catch RemoteFileError.operationFailed {}
+    }
+
+    func testAFolderDownloadHearsOnceThatAnEmptyFolderHasOpened() async throws {
+        let (folder, _) = try await folderDownload(FakeDirectory(
+            entries: [".", "..", "one", "two"], batch: 2, defaultMode: 0o100600,
+            children: ["/fake/empty": [".", ".."], "/fake/bare": []]))
+        for (path, counts) in [("/fake/empty", [0]), ("/fake/bare", [0]), ("/fake", [0, 2])] {
+            let pages = LockedList<Int>()
+            try await folder.list(path) { pages.add($0.count) }
+            XCTAssertEqual(pages.values, counts, path)
+        }
+    }
+
+    /// Some servers leave out "." and "..", so an empty folder has no first page.
+    func testAFolderDownloadHearsOfABareFolderWhileItsHandleIsOpen() async throws {
+        let (folder, recorder) = try await folderDownload(FakeDirectory(entries: [], stallClose: true))
+        let pages = LockedList<Int>()
+        let listing = Task { try await folder.list("/fake") { pages.add($0.count) } }
+        addTeardownBlock { listing.cancel() }
+        try await waitUntil("CLOSE, which is never answered") { recorder.requests.last == "close" }
+        try await waitUntil("the folder", within: .seconds(5)) { !pages.values.isEmpty }
+        listing.cancel()
+        do { try await listing.value; XCTFail("Nothing may seal a folder before its CLOSE") } catch is CancellationError {}
+        XCTAssertEqual(pages.values, [0])
+    }
+
+    func testAFolderDownloadLooksUpTypesWithinTheReadsOfItsListing() async throws {
+        let names = Array(thousand.prefix(20))
+        let (folder, recorder) = try await folderDownload(FakeDirectory(entries: names, deniedLstat: "/fake/" + names[0]))
+        do {
+            try await folder.list("/fake", reads: 2) { _ in XCTFail("The first name has no type") }
+            XCTFail("The directory must not be sealed")
+        } catch RemoteFileError.permissionDenied {}
+        XCTAssertEqual(recorder.requests.filter { $0.hasPrefix("lstat ") }.count, 2)
+        XCTAssertTrue(folder.folderTiming.omitsTypes)
+    }
+
     func testTransferWalkLooksUpOnlyUncertainKindsAndCanDescendIntoTheResult() async throws {
         let names = ["sub", "empty", "unknown-size", "link", "pipe", "sized", "ambiguous",
                      "known", "known-link", "known-pipe", "device", "socket"]
@@ -2284,9 +2394,12 @@ private struct FakeDirectory: Sendable {
     var rawFilenames: [Int: [UInt8]] = [:]
     /// Zero answers each READDIR on arrival; otherwise requests are held this long, then answered together.
     var holdMilliseconds: Int64 = 0
+    /// The time each request takes, one after another. Zero answers on arrival.
+    var turnMilliseconds: Int64 = 0
     var reverseHeld = false
     var rewindAfterEOF = false
     var statusAfterEOF: UInt32?
+    var openingStatus: UInt32?
     var failingReaddir: Int?
     var failureCode: UInt32 = 4
     var invalidReaddir: Int?
@@ -2498,6 +2611,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
     private var closed = false
     private var readdirCount = 0
     private var held: [Held] = []
+    private var turns: [ByteBuffer] = []
     private var children: [String: ArraySlice<String>] = [:]
     private var heldTypes: [UInt32] = []
     private var lookups = 0
@@ -2524,7 +2638,19 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
               buffer.readableBytes >= 4 + Int(length) {
             buffer.moveReaderIndex(forwardBy: 4)
             var packet = buffer.readSlice(length: Int(length))!
-            handle(&packet, context: context)
+            if directory.turnMilliseconds > 0 {
+                turns.append(packet)
+                if turns.count == 1 { takeTurn(context: context) }
+            } else { handle(&packet, context: context) }
+        }
+    }
+
+    private func takeTurn(context: ChannelHandlerContext) {
+        context.eventLoop.assumeIsolated().scheduleTask(in: .milliseconds(directory.turnMilliseconds)) {
+            var packet = self.turns[0]
+            self.handle(&packet, context: context)
+            self.turns.removeFirst()
+            if !self.turns.isEmpty { self.takeTurn(context: context) }
         }
     }
 
@@ -2686,6 +2812,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                 }
             } else { answerRealPath(id, path: path, context: context) }
         case 11: // OPENDIR
+            if let code = directory.openingStatus { return status(id, code: code, context: context) }
             if let path = packet.readFakeString(), let entries = directory.children[path] {
                 recorder.record("opendir " + path)
                 for request in heldTypes {

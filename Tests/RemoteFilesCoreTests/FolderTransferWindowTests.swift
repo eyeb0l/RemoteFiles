@@ -1418,9 +1418,9 @@ final class FolderTransferWindowTests: XCTestCase {
             let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline, child: true)
             let directory = temporaryURL()
             let (manager, job) = try start(server, directory: directory)
-            try await waitUntil("root CLOSE reply held") {
-                let held = await server.held, closing = await server.rootClosing
-                return closing && held == 100
+            try await waitUntil("last root page held") {
+                let held = await server.held, paused = await server.rootPaused
+                return paused && held == 100
             }
             await server.releaseHeld()
             try await waitUntil("extra slots available during root enumeration") { await server.held == 192 }
@@ -1537,9 +1537,9 @@ final class FolderTransferWindowTests: XCTestCase {
         let timeline = WindowTimeline()
         let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline, child: true, denyChild: true)
         let (manager, _) = try start(server)
-        try await waitUntil("root CLOSE reply held") {
-            let held = await server.held, closing = await server.rootClosing
-            return closing && held == 100
+        try await waitUntil("last root page held") {
+            let held = await server.held, paused = await server.rootPaused
+            return paused && held == 100
         }
         await server.releaseRoot()
         try await waitUntil("the denied OPENDIR") { await server.childOpens == [100] }
@@ -1972,6 +1972,555 @@ final class FolderTransferWindowTests: XCTestCase {
             XCTAssertEqual(remaining, errors ? established : nil)
         }
     }
+
+    private func list(_ server: WalkServer, pausing: Bool = false, timedOut: Bool? = nil,
+                      retrying saved: FolderTransfer? = nil, in root: URL? = nil,
+                      _ drive: @MainActor () async throws -> Void) async throws -> FolderTransfer {
+        let key = try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
+        let profile = ConnectionProfile(name: "Folder", host: "folder.invalid", username: "user",
+                                        identityID: UUID(), startingDirectory: "/srv")
+        var job = try saved ?? FolderTransfer(profile: profile, name: "Bundle", remotePath: "/srv/Bundle", direction: .download,
+                                              trusted: ServerHostKeys(destination: HostKeyDetails(publicKey: key)))
+        job.timedOut = timedOut
+        let worker = FolderTransferWorker(job: job, locations: FolderLocal(root: try root ?? temporaryFolder(), job: job),
+                                          service: server, budget: .max, available: { _ in .max }) { _, _ in }
+        let task = Task { await worker.run(source: nil) }
+        do { try await drive() } catch {
+            task.cancel()
+            await server.releaseAll()
+            _ = await task.value
+            throw error
+        }
+        if pausing { task.cancel() }
+        await server.releaseAll()
+        let outcome = await task.value
+        XCTAssertFalse(outcome.journalFailed)
+        return outcome.job
+    }
+
+    func testOneSlowFolderDoesNotHoldBackTheOthers() async throws {
+        let server = WalkServer(folders: 24, holding: ["/srv/Bundle/folder-0"]) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("every other folder", within: .seconds(10)) { await server.listed.count == 25 }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let listed = await server.listed
+        XCTAssertEqual(Set(listed).count, listed.count, "No folder is listed twice")
+    }
+
+    func testAFolderIsListedBeforeItsParentHasClosed() async throws {
+        let server = WalkServer(folders: 1, holdingClose: true) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("the child", within: .seconds(10)) { await server.listed.count == 2 }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertTrue(result.discoveryComplete)
+    }
+
+    func testPromptDistantFoldersAreListedThirtyTwoAtATime() async throws {
+        try await expectWalks(32, trip: 150)
+        try await expectWalks(8, trip: 2)
+    }
+
+    func testAServerThatOmitsTypesGetsEightWalks() async throws {
+        try await expectWalks(8, trip: 150, omitsTypes: true)
+    }
+
+    func testEveryRetryAfterATimeoutListsEightFoldersAtATime() async throws {
+        try await expectWalks(8, trip: 150, timedOut: true)
+    }
+
+    func testFilesFromAnEarlierAttemptDoNotHoldBackExtraWalks() async throws {
+        for unfinished in [0, 20] { try await expectExtraWalks(unfinished: unfinished) }
+    }
+
+    private func expectExtraWalks(unfinished: Int) async throws {
+        let root = try temporaryFolder()
+        let first = WalkServer(folders: 300, files: 200, holdingWalks: true, holdingFiles: true, holdingClose: true) { _ in .milliseconds(150) }
+        let paused = try await list(first, pausing: true, in: root) {
+            try await waitUntil("every other file") {
+                let left = await first.unopened, reading = await first.reading, listed = await first.listed.count
+                await first.releaseFiles(max(0, left + reading - unfinished))
+                return listed > 1 && left == 0 && reading == unfinished
+            }
+            // Give the files that arrived time to be saved. The rest are fetched again.
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        XCTAssertGreaterThan(paused.completedFiles, 100)
+        XCTAssertLessThanOrEqual(paused.completedFiles, 200 - unfinished)
+        let server = WalkServer(folders: 300, files: 200, holdingWalks: true) { _ in .milliseconds(150) }
+        let result = try await list(server, retrying: paused, in: root) {
+            try await waitUntil("every folder") {
+                await server.releaseWalks(upTo: 32)
+                return await server.finished.count == 301
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.completedFiles, 200)
+        let peak = await server.peakWalks
+        // The first file that a retry fetches can hold it to 16.
+        XCTAssertGreaterThan(peak, 8, "\(paused.completedFiles) files finished earlier")
+    }
+
+    private func expectWalks(_ walks: Int, trip: Int, omitsTypes: Bool = false, timedOut: Bool? = nil) async throws {
+        let server = WalkServer(folders: 300, holdingWalks: true) { _ in .milliseconds(trip) }
+        server.folderTiming.omitsTypes = omitsTypes
+        let result = try await list(server, timedOut: timedOut) {
+            try await waitUntil("every folder") {
+                // Folders that finish a few at a time let more open beside the rest.
+                await server.releaseWalks(upTo: 32)
+                return await server.listed.count == 301
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let peak = await server.peakWalks, reads = await server.reads
+        XCTAssertEqual(peak, walks)
+        XCTAssertEqual(reads.contains(2), walks > 8)
+    }
+
+
+    func testExtraWalksUseOnlyTheHandlesThatFilesLeaveIdle() async throws {
+        let server = WalkServer(folders: 300, files: 400, holdingWalks: true, holdingFiles: true) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("a full file window") { await server.reading == 100 }
+            try await waitUntil("a hundred folders beside it") {
+                await server.releaseWalks()
+                return await server.listed.count > 100
+            }
+            let beside = await server.peakWalks
+            XCTAssertEqual(beside, 8)
+            try await waitUntil("every folder and file") {
+                await server.releaseWalks()
+                await server.releaseFiles()
+                return await server.listed.count == 301
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.completedFiles, 400)
+        let handles = await server.peakHandles
+        XCTAssertLessThanOrEqual(handles, 108, "A hundred files and eight folders, as ever")
+    }
+
+    func testAWaveFinishesFirstWhileFilesWaitOrTheServerIsNear() async throws {
+        for (trip, each) in [(150, 120), (2, 0)] {
+            let server = WalkServer(folders: 40, each: each, holding: ["/srv/Bundle/folder-0"],
+                                    holdingFiles: true) { _ in .milliseconds(trip) }
+            let result = try await list(server) {
+                // The root may be one of the first eight, and earns one more.
+                try await waitUntil("the others of the first eight") { await server.finished.count >= 7 }
+                try await Task.sleep(for: .milliseconds(200))
+                let listed = await server.listed.count
+                XCTAssertLessThanOrEqual(listed, 10, "\(trip) ms")
+            }
+            XCTAssertEqual(result.state, .completed, result.message ?? "")
+            XCTAssertEqual(result.completedFiles, 40 * each)
+        }
+    }
+
+    func testFilesTakeFreedHandlesBeforeExtraWalksDo() async throws {
+        let server = WalkServer(folders: 80, each: 10, holdingWalks: true, holdingFiles: true) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            for round in 0..<10 {
+                try await waitUntil("a full window with more files listed, round \(round)", within: .seconds(10)) {
+                    let unopened = await server.unopened, walks = await server.walks, reading = await server.reading
+                    // Before the window first fills, an extra walk may hold a handle.
+                    if unopened < 24 || round == 0 && reading < 100 { await server.releaseWalks() }
+                    return reading == 100 && unopened >= 24 && walks > 0
+                }
+                await server.releaseFiles(24)
+            }
+            try await waitUntil("every folder") {
+                await server.releaseWalks()
+                await server.releaseFiles()
+                return await server.listed.count == 81
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.completedFiles, 800)
+    }
+
+    func testAServerWithTwentyHandlesStillGivesACompleteFolder() async throws {
+        let server = WalkServer(folders: 100, handles: 20, holdingWalks: true) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("a refused folder") {
+                await server.releaseWalks(4)
+                return await !server.refused.isEmpty
+            }
+            try await waitUntil("every folder", within: .seconds(20)) {
+                await server.releaseWalks()
+                return await server.finished.count == 101
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.failed, 0)
+        let finished = await server.finished, refused = await server.refused, after = await server.peakWalks
+        XCTAssertEqual(Set(finished).count, finished.count, "No folder is listed twice")
+        XCTAssertEqual(Set(refused).count, refused.count, "A refused folder is asked for once more")
+        let askedAgain = await server.askedAgain
+        XCTAssertTrue(askedAgain)
+        XCTAssertLessThanOrEqual(after, 8)
+    }
+
+    /// Three hundred small folders on a server with 36 handles, which eight
+    /// walks never use up. Each case starts with about 28 walks open.
+    private func listSmallFolders(each: Int, _ drive: @MainActor (WalkServer) async throws -> Void) async throws {
+        let server = WalkServer(folders: 300, each: each, handles: 36, holdingWalks: true,
+                                holdingFiles: true) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("many walks") {
+                await server.releaseFiles()
+                let walks = await server.walks, refused = await server.refused
+                if walks >= 28 || !refused.isEmpty { return true }
+                await server.releaseWalks(2)
+                return false
+            }
+            try await drive(server)
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.failed, 0)
+        XCTAssertEqual(result.completedFiles, 300 * each)
+        let finished = await server.finished, refused = await server.refused
+        XCTAssertEqual(finished.count, 301)
+        XCTAssertEqual(Set(finished).count, 301, "No folder is listed twice")
+        XCTAssertFalse(refused.isEmpty)
+        XCTAssertEqual(Set(refused).count, refused.count, "A refused folder or file is asked for once more")
+    }
+
+    func testNoFolderFailsWhileFilesHoldThirtySixHandles() async throws {
+        try await listSmallFolders(each: 3) { server in
+            try await waitUntil("files in place of every walk") {
+                await server.releaseWalks()
+                let walks = await server.walks, refused = await server.refused
+                return walks == 0 && !refused.isEmpty
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+    }
+
+    func testTheFileWindowRecoversOnAServerWithThirtySixHandles() async throws {
+        try await listSmallFolders(each: 2) { server in
+            try await waitUntil("a refused file") {
+                await server.releaseWalks(10)
+                return await !server.refused.isEmpty
+            }
+            try await waitUntil("many files at once after every handle has closed", within: .seconds(5)) {
+                await server.releaseWalks()
+                await server.releaseFiles()
+                let askedAgain = await server.askedAgain, reading = await server.peakReading
+                return askedAgain && reading >= 12
+            }
+        }
+    }
+
+    /// While files wait, folders open only in whole waves of eight.
+    func testNoFolderFailsBesideManyFilesOnAServerWithSixtyHandles() async throws {
+        let server = WalkServer(folders: 300, files: 600, handles: 60, holdingWalks: true, holdingFiles: true,
+                                holdingClose: true) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("a handle for every file but the root's") {
+                let reading = await server.reading, refused = await server.refused
+                return reading == 59 && refused.count == 41
+            }
+            // The root closes, and leaves one handle for the first eight folders.
+            await server.releaseWalks()
+            try await waitUntil("the refused folders") {
+                await server.refused.filter { $0.contains("/folder-") }.count == 7
+            }
+            await server.releaseWalks()
+            try await Task.sleep(for: .milliseconds(200))
+            let listed = await server.listed.count
+            XCTAssertEqual(listed, 9, "Nothing opens before the files have closed")
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.failed, 0)
+        XCTAssertEqual(result.completedFiles, 600)
+        let finished = await server.finished, refused = await server.refused
+        XCTAssertEqual(finished.count, 301)
+        XCTAssertEqual(Set(finished).count, 301, "No folder is listed twice")
+        XCTAssertEqual(Set(refused).count, refused.count, "A refused folder or file is asked for once more")
+    }
+
+    func testARefusedFolderWaitsForTheFilesThatHoldTheHandles() async throws {
+        // Forty files leave room for eight folders, but not for many more.
+        let server = WalkServer(folders: 100, files: 40, handles: 52, holdingWalks: true,
+                                holdingFiles: true) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("a refused folder") {
+                await server.releaseWalks(4)
+                return await !server.refused.isEmpty
+            }
+            try await waitUntil("the other walks") {
+                await server.releaseWalks()
+                return await server.walks == 0
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            let walks = await server.walks, finished = await server.finished.count
+            XCTAssertEqual(walks, 0)
+            XCTAssertLessThan(finished, 101, "Nothing opens before the files have closed")
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.completedFiles, 40)
+        let refused = await server.refused
+        XCTAssertEqual(Set(refused).count, refused.count)
+    }
+
+    /// Some servers give the same answer for a folder that can never be opened.
+    func testFoldersThatNeverOpenDoNotHoldBackTheOthers() async throws {
+        let broken = Set((0..<400).filter { $0 % 20 == 10 }.map { "/srv/Bundle/folder-\($0)" })
+        let server = WalkServer(folders: 400, broken: broken, holdingWalks: true) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("most folders") {
+                await server.releaseWalks()
+                return await server.finished.count > 300
+            }
+            await server.forgetPeaks()
+            try await waitUntil("every folder") {
+                await server.releaseWalks()
+                return await server.finished.count == 381
+            }
+        }
+        XCTAssertEqual(result.failed, 20)
+        let peak = await server.peakWalks
+        XCTAssertGreaterThan(peak, 16, "The handles never ran out")
+    }
+
+    func testPausingWhileARefusedFolderWaitsCountsNoFailure() async throws {
+        let server = WalkServer(folders: 100, handles: 20, holdingWalks: true) { _ in .milliseconds(150) }
+        let result = try await list(server, pausing: true) {
+            try await waitUntil("a refused folder") {
+                let refused = await server.refused.count, walks = await server.walks
+                if refused == 0 { await server.releaseWalks(4) }
+                return refused > 0 && walks > 0
+            }
+        }
+        XCTAssertEqual(result.state, .interrupted)
+        XCTAssertEqual(result.failed, 0)
+        XCTAssertFalse(result.discoveryComplete)
+    }
+
+    func testPausingBeforeTheWorkerHearsOfARefusalCountsNoFailure() async throws {
+        let server = WalkServer(folders: 300, each: 3, handles: 36, holdingWalks: true, holdingFiles: true,
+                                holdingRefusals: true) { _ in .milliseconds(150) }
+        let result = try await list(server, pausing: true) {
+            try await waitUntil("more than eight walks") {
+                await server.releaseFiles()
+                // Held refusals keep their walks, so twenty may never be open.
+                let walks = await server.walks, refused = await server.refused
+                if walks >= 20 || !refused.isEmpty { return true }
+                await server.releaseWalks(2)
+                return false
+            }
+            try await waitUntil("refused files") {
+                await server.releaseWalks()
+                return await server.refused.contains { $0.split(separator: "/").count == 4 }
+            }
+        }
+        XCTAssertEqual(result.state, .interrupted)
+        XCTAssertEqual(result.failed, 0)
+    }
+
+    /// A failed listing retires its channel, and the others there keep it open.
+    func testNoFolderOpensBesideTheLastOnesOfAFailedListingsChannel() async throws {
+        let server = WalkServer(folders: 200, holding: ["/srv/Bundle/folder-5"],
+                                denied: ["/srv/Bundle/folder-0"]) { _ in .milliseconds(150) }
+        let result = try await list(server) {
+            try await waitUntil("one folder left") {
+                let denials = await server.denials, walks = await server.walks
+                return denials == 1 && walks == 1
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            let walks = await server.walks, listed = await server.listed.count
+            XCTAssertEqual(walks, 1)
+            XCTAssertLessThan(listed, 100)
+        }
+        XCTAssertEqual(result.failed, 1)
+        let listed = await server.listed
+        XCTAssertEqual(listed.count, 201)
+        XCTAssertEqual(Set(listed).count, 201, "A denied folder is not asked for again")
+    }
+
+    func testAServerThatFallsBehindGetsEightWalksAgain() async throws {
+        let server = WalkServer(folders: 400, holdingWalks: true) { $0 < 150 ? .milliseconds(40) : .milliseconds(90) }
+        let result = try await list(server) {
+            try await waitUntil("the slower replies") {
+                await server.releaseWalks(upTo: 32)
+                return await server.listed.count > 300
+            }
+            let before = await server.peakWalks
+            XCTAssertEqual(before, 32)
+            try await waitUntil("the last wide walk") {
+                await server.releaseWalks()
+                return await server.walks <= 8
+            }
+            await server.forgetPeaks()
+            try await waitUntil("every folder") {
+                await server.releaseWalks()
+                return await server.listed.count == 401
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let after = await server.peakWalks
+        XCTAssertLessThanOrEqual(after, 8)
+    }
+
+    func testARefusedFolderIsAskedForOnceMoreWithoutExtraWalks() async throws {
+        // Without a known round trip there are only ever eight walks.
+        let server = WalkServer(folders: 24, handles: 4, holdingWalks: true)
+        let result = try await list(server) {
+            try await waitUntil("half of the first eight") { await server.refused.count == 4 }
+            try await waitUntil("every folder") {
+                await server.releaseWalks()
+                return await server.finished.count == 25
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.failed, 0)
+        let refused = await server.refused, listed = await server.listed
+        XCTAssertEqual(refused.count, 4, "The job keeps to the four handles that it has had")
+        XCTAssertEqual(Set(refused).count, refused.count)
+        XCTAssertEqual(listed.count, 25 + refused.count, "Only a refused folder is asked for again")
+    }
+
+
+
+    func testPromptRepliesEarnExtraWalksAndLateOnesLoseThem() {
+        func most(_ window: FolderWalkWindow, idle: Int = 100, limit: Int = 32) -> Int {
+            window.count + window.free(idle: idle, limit: limit).walks
+        }
+        var window = FolderWalkWindow()
+        func reply(_ delay: Int, _ count: Int = 1, beside walks: Int = 5) {
+            let ids = (0..<walks).map { _ in UUID() }
+            window.start(ids, reads: 2)
+            window.answered(Array(repeating: .milliseconds(delay), count: count), trip: .milliseconds(40))
+            for id in ids { window.finish(id, files: 0) }
+        }
+        reply(40, 50, beside: 4)
+        XCTAssertEqual(most(window), 8, "A few at a time say nothing about eight")
+        reply(60, 3)
+        XCTAssertEqual(most(window), 11)
+        reply(45, 50)
+        XCTAssertEqual(most(window), 32)
+        XCTAssertEqual(most(window, idle: 5), 13, "Files come first")
+        XCTAssertEqual(most(window, idle: -3), 8)
+        XCTAssertEqual(most(window, limit: 2), 2, "A slow server may be allowed less")
+        reply(61)
+        XCTAssertEqual(most(window), 20)
+        reply(61, 4)
+        XCTAssertEqual(most(window), 8)
+        // A longer route's allowance stops at 40 ms.
+        var distant = FolderWalkWindow()
+        distant.start((0..<5).map { _ in UUID() }, reads: 2)
+        distant.answered([.milliseconds(340), .milliseconds(340)], trip: .milliseconds(300))
+        XCTAssertEqual(most(distant), 10)
+        distant.answered([.milliseconds(341)], trip: .milliseconds(300))
+        XCTAssertEqual(most(distant), 9)
+    }
+
+    /// Opens this many folders, is refused one more, and closes them all.
+    private func refuse(_ refused: UUID, beside count: Int, in window: inout FolderWalkWindow) {
+        let ids = (0..<count).map { _ in UUID() }
+        window.start(ids, reads: 2)
+        for id in ids { window.opened(id) }
+        window.start([refused], reads: 2)
+        XCTAssertTrue(window.refuse(refused))
+        for id in ids + [refused] {
+            XCTAssertEqual(window.files(listing: true), 0)
+            XCTAssertEqual(window.free(idle: 100, limit: 32).walks, 0)
+            window.finish(id, files: 1)
+        }
+        XCTAssertTrue(window.recovering, "A file is still open")
+        window.finish(UUID(), files: 0)
+        XCTAssertFalse(window.recovering)
+    }
+
+    func testARefusalKeepsAJobWithinTheHandlesItHasHad() {
+        // (had, then files and folders together while it asks again, then afterwards)
+        for (count, again, after) in [(20, (2, 8), (12, 8)), (3, (1, 1), (1, 2)), (1, (1, 1), (1, 1))] {
+            let refused = UUID()
+            var window = FolderWalkWindow()
+            XCTAssertEqual(window.files(listing: true), .max)
+            refuse(refused, beside: count, in: &window)
+            XCTAssertEqual(window.files(listing: true), again.0)
+            XCTAssertEqual(window.free(idle: 100, limit: 32).walks, again.1)
+            window.start([refused], reads: 8)
+            window.opened(refused)
+            window.finish(refused, files: 0)
+            XCTAssertEqual(window.files(listing: true), after.0)
+            XCTAssertEqual(window.free(idle: 100, limit: 32).walks, after.1)
+            XCTAssertEqual(window.files(listing: false), count, "No folder needs one any more")
+        }
+    }
+
+    func testWholeWavesOfEightLeaveRefusedFilesToTheFileWindow() {
+        for beside in [0, 1] {
+            var window = FolderWalkWindow()
+            let wave = (0..<8).map { _ in UUID() }
+            window.start(wave, reads: 8)
+            // The last of the first wave overlaps the next folder.
+            for id in wave.dropLast(beside) { window.finish(id, files: 0) }
+            let folder = UUID()
+            window.start([folder], reads: 8)
+            XCTAssertEqual(window.refuse(UUID()), beside == 1, "A file")
+            XCTAssertEqual(window.recovering, beside == 1)
+            XCTAssertTrue(window.refuse(folder))
+            XCTAssertTrue(window.recovering)
+        }
+    }
+
+    func testARefusalSetsALimitOnlyIfAskingAgainHelps() {
+        var window = FolderWalkWindow()
+        func again(_ id: UUID, opens: Bool) {
+            window.start([id], reads: 8)
+            if opens { window.opened(id) } else { XCTAssertFalse(window.refuse(id)) }
+            window.finish(id, files: 0)
+        }
+        let broken = UUID(), refused = UUID()
+        refuse(broken, beside: 20, in: &window)
+        again(broken, opens: false)
+        XCTAssertEqual(window.files(listing: true), .max, "That folder was at fault")
+        refuse(refused, beside: 16, in: &window)
+        again(refused, opens: true)
+        XCTAssertEqual(window.files(listing: false), 20)
+        refuse(broken, beside: 16, in: &window)
+        again(broken, opens: false)
+        XCTAssertEqual(window.files(listing: false), 20)
+        refuse(refused, beside: 16, in: &window)
+        again(refused, opens: true)
+        XCTAssertEqual(window.files(listing: false), 18, "The server allows fewer than it did")
+    }
+
+    func testNoWalkOpensUntilTheOthersOfAFailedOneHaveFinished() {
+        var window = FolderWalkWindow()
+        let ids = (0..<3).map { _ in UUID() }
+        window.start(ids, reads: 8)
+        XCTAssertEqual(window.free(idle: 0, limit: 8).walks, 5)
+        window.failed()
+        for id in ids {
+            XCTAssertEqual(window.free(idle: 0, limit: 8).walks, 0)
+            window.finish(id, files: 0)
+        }
+        XCTAssertEqual(window.free(idle: 0, limit: 8).walks, 8)
+    }
+
+    func testWalksReserveAtMostSixtyFourReadsBetweenThem() {
+        var window = FolderWalkWindow(), open: [(id: UUID, reads: Int)] = [], widest = 0
+        for round in 0..<600 {
+            // Files come and go, and so do the extra walks.
+            let next = window.free(idle: round / 50 % 2 == 0 ? 24 : 0, limit: 32)
+            for _ in 0..<next.walks {
+                let id = UUID()
+                window.start([id], reads: next.reads)
+                open.append((id, next.reads))
+            }
+            widest = max(widest, open.count)
+            XCTAssertLessThanOrEqual(open.reduce(0) { $0 + $1.reads }, 64)
+            window.answered([.milliseconds(40)], trip: .milliseconds(40))
+            for _ in 0..<min(open.count, 1 + round % 7) {
+                window.finish(open.remove(at: round % open.count).id, files: 0)
+            }
+        }
+        XCTAssertEqual(widest, 32)
+    }
 }
 
 /// Each finished file admits the next. Every download takes five round trips
@@ -2254,12 +2803,12 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     private let listingFailure: RemoteFileError?
     private var holding = true
     private var waiting: [CheckedContinuation<Void, Never>] = []
-    private var rootClose, childOpen: CheckedContinuation<Void, Never>?
+    private var rootPage, childOpen: CheckedContinuation<Void, Never>?
     private var active = Set<Int>(), draining = Set<Int>()
     private(set) var peak = 0
     private(set) var rootOpens = 0
     private(set) var childOpens: [Int] = []
-    var rootClosing: Bool { rootClose != nil }
+    var rootPaused: Bool { rootPage != nil }
     var open: Int { active.count }
     private(set) var attempts: [Int: Int] = [:]
     private(set) var refusals = 0
@@ -2339,7 +2888,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         timeline?.advance()
         for _ in 0..<(count ?? waiting.count) { releaseOne() }
     }
-    func releaseRoot() { rootClose?.resume(); rootClose = nil }
+    func releaseRoot() { rootPage?.resume(); rootPage = nil }
     func releaseChild() { childOpen?.resume(); childOpen = nil }
     func releaseAll() {
         holding = false
@@ -2394,11 +2943,11 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         }
         if let listingFailure { throw listingFailure }
         if child {
-            try await receive([RemoteEntry(name: "child", path: path + "/child", kind: .directory)])
-            // The server has freed this handle. Delay the CLOSE reply so the
-            // next directory can race a full wave of already accepted GETs.
-            if holding { await withCheckedContinuation { rootClose = $0 } }
+            // Delay the last page so that the next directory can race a full
+            // wave of already accepted GETs.
+            if holding { await withCheckedContinuation { rootPage = $0 } }
             try Task.checkCancellation()
+            try await receive([RemoteEntry(name: "child", path: path + "/child", kind: .directory)])
         }
     }
     func create(_ path: String) async throws { XCTAssertEqual(path, "/srv/Bundle") }
@@ -2448,7 +2997,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         XCTAssertEqual(open, 0)
         XCTAssertTrue(waiting.isEmpty)
         XCTAssertTrue(pendingWalks.isEmpty)
-        XCTAssertNil(rootClose)
+        XCTAssertNil(rootPage)
         XCTAssertNil(childOpen)
     }
 
@@ -2581,4 +3130,178 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file,
                            size: version.size, modifiedAt: version.modifiedAt)
     }
+}
+
+/// One folder of small folders. Each listing can wait for the test, and
+/// `trip` gives the delay its first request saw.
+private actor WalkServer: FolderTransferService, FolderTransferTimingReporting {
+    nonisolated let folderTiming = FolderTransferTiming()
+    private let folders: Int
+    private let files: Int
+    private let each: Int
+    private let handles: Int
+    private let denied: Set<String>
+    private let broken: Set<String>
+    private let trip: (@Sendable (_ listing: Int) -> Duration)?
+    private var holding: Set<String>
+    private var holdingWalks: Bool
+    private var holdingFiles: Bool
+    private var holdingClose: Bool
+    private var holdingRefusals: Bool
+    private var waitingWalks: [CheckedContinuation<Void, Never>] = []
+    private var waitingFiles: [CheckedContinuation<Void, Never>] = []
+    private var waitingRefusals: [CheckedContinuation<Void, Never>] = []
+    private(set) var listed: [String] = []
+    private(set) var finished: [String] = []
+    private(set) var refused: [String] = []
+    private(set) var denials = 0
+    private(set) var reads = Set<Int>()
+    /// Files listed and not yet asked for.
+    private(set) var unopened = 0
+    private(set) var walks = 0
+    private(set) var reading = 0
+    private(set) var peakWalks = 0
+    private(set) var peakReading = 0
+    private(set) var peakHandles = 0
+    /// A refused path has been asked for again, so the worker has seen every handle close.
+    /// The peaks start again then. `walks` can reach zero with other listings still on their way.
+    private(set) var askedAgain = false
+
+    init(folders: Int, files: Int = 0, each: Int = 0, handles: Int = .max, holding: Set<String> = [],
+         denied: Set<String> = [], broken: Set<String> = [], holdingWalks: Bool = false, holdingFiles: Bool = false,
+         holdingClose: Bool = false, holdingRefusals: Bool = false, trip: (@Sendable (_ listing: Int) -> Duration)? = nil) {
+        self.folders = folders
+        self.files = files
+        self.each = each
+        self.handles = handles
+        self.denied = denied
+        self.broken = broken
+        self.holding = holding
+        self.holdingWalks = holdingWalks
+        self.holdingFiles = holdingFiles
+        self.holdingClose = holdingClose
+        self.holdingRefusals = holdingRefusals
+        self.trip = trip
+    }
+
+    func releaseWalks(_ count: Int = .max) {
+        for walk in waitingWalks.prefix(count) { walk.resume() }
+        waitingWalks.removeFirst(min(count, waitingWalks.count))
+    }
+    /// Only a few at a time until `width` were open together, as some may still be on their way.
+    func releaseWalks(upTo width: Int) { releaseWalks(peakWalks < width ? 2 : .max) }
+    func releaseFiles(_ count: Int = .max) {
+        for file in waitingFiles.prefix(count) { file.resume() }
+        waitingFiles.removeFirst(min(count, waitingFiles.count))
+    }
+    func releaseAll() {
+        holding.removeAll()
+        holdingWalks = false
+        holdingFiles = false
+        holdingClose = false
+        holdingRefusals = false
+        for refusal in waitingRefusals { refusal.resume() }
+        waitingRefusals.removeAll()
+        releaseWalks()
+        releaseFiles()
+    }
+    func forgetPeaks() {
+        peakWalks = walks
+        peakReading = reading
+        peakHandles = walks + reading
+    }
+    private func opened() {
+        peakWalks = max(peakWalks, walks)
+        peakReading = max(peakReading, reading)
+        peakHandles = max(peakHandles, walks + reading)
+    }
+    private func asked(_ path: String) {
+        guard !askedAgain, refused.contains(path) else { return }
+        askedAgain = true
+        forgetPeaks()
+    }
+    private func refuse(_ path: String) async throws -> Never {
+        let status = SFTPMessage.Status(requestId: 1, errorCode: .failure, message: "", languageTag: "")
+        // Once the job is being paused, the transport gives only the cancellation.
+        guard let refusal = SFTPRemoteFileService.ReadOpenRefusal(status) else { throw CancellationError() }
+        refused.append(path)
+        if holdingRefusals { await withCheckedContinuation { waitingRefusals.append($0) } }
+        throw refusal
+    }
+
+    func list(_ path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        try await list(path, reads: 8, receive: receive)
+    }
+    func list(_ path: String, reads: Int, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        self.reads.insert(reads)
+        asked(path)
+        listed.append(path)
+        let refusing = broken.contains(path) || walks + reading >= handles
+        if !refusing {
+            walks += 1
+            opened()
+        }
+        defer { if !refusing { walks -= 1 } }
+        if let trip {
+            let delay = trip(listed.count)
+            folderTiming.record(lookup: delay, followUp: delay)
+        }
+        if denied.contains(path) {
+            denials += 1
+            throw RemoteFileError.permissionDenied
+        }
+        if refusing { try await refuse(path) }
+        guard path == "/srv/Bundle" else {
+            // A first page of "." and "..", for jobs that count their handles.
+            if handles < .max || !broken.isEmpty { try await receive([]) }
+            if holdingWalks || holding.contains(path) {
+                await withCheckedContinuation { waitingWalks.append($0) }
+            }
+            try Task.checkCancellation()
+            if each > 0 {
+                unopened += each
+                try await receive((0..<each).map { RemoteEntry(name: "\($0)", path: path + "/\($0)", kind: .file, size: 1) })
+            }
+            finished.append(path)
+            return
+        }
+        unopened += files
+        try await receive((0..<files).map { RemoteEntry(name: "file-\($0)", path: path + "/file-\($0)", kind: .file, size: 1) }
+            + (0..<folders).map { RemoteEntry(name: "folder-\($0)", path: path + "/folder-\($0)", kind: .directory) })
+        if holdingClose { await withCheckedContinuation { waitingWalks.append($0) } }
+        try Task.checkCancellation()
+        finished.append(path)
+    }
+    func get(_ path: String, into url: URL, size: UInt64?, date: Date?, limit: Int, resume: RemoteFileVersion?,
+             attempt: FolderDownloadAttempt?,
+             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        asked(path)
+        guard walks + reading < handles else { try await refuse(path) }
+        reading += 1
+        unopened -= 1
+        opened()
+        defer { reading -= 1 }
+        // A retry has no root listing to time before its first file.
+        if let trip, folderTiming.sample == nil {
+            let delay = trip(listed.count)
+            folderTiming.record(lookup: delay, followUp: delay)
+        }
+        await progress(DownloadProgress(receivedBytes: 0, totalBytes: 1, isComplete: false))
+        if holdingFiles { await withCheckedContinuation { waitingFiles.append($0) } }
+        try Task.checkCancellation()
+        try Data([1]).write(to: url, options: .protectedUnlessOpen)
+        return RemoteEntry(name: RemotePath.name(of: path), path: path, kind: .file, size: 1, modifiedAt: date)
+    }
+    func prepare(_ job: FolderTransfer) async throws {}
+    func finish() async { XCTAssertEqual(walks + reading, 0) }
+    func create(_ path: String) async throws { throw FolderTransferFailure.invalid }
+    func establish(_ path: String, id: UUID) async throws { throw FolderTransferFailure.invalid }
+    func confirm(_ path: String, id: UUID) async throws -> Bool { throw FolderTransferFailure.invalid }
+    func release(_ path: String, id: UUID) async throws { throw FolderTransferFailure.invalid }
+    func details(_ path: String) async throws -> TransferSourceVersion { throw FolderTransferFailure.invalid }
+    func put(_ path: String, from url: URL, id: UUID, version: TransferSourceVersion, resume: Bool,
+             attempt: FolderUploadAttempt,
+             progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry { throw FolderTransferFailure.invalid }
+    func reconcile(_ members: [FolderMember], in locations: FolderLocal,
+                   directories: [Data: UUID]) async throws -> [UUID: FolderPublicationResult] { throw FolderTransferFailure.invalid }
 }
