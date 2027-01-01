@@ -714,7 +714,7 @@ extension XCUIApplication {
     private func checkFolderResults(at textSize: [String]) {
         let app = XCUIApplication.underTest(); app.launchArguments = ["--folder-results-fixture"] + textSize; app.launch()
         func tap(_ button: XCUIElement) {
-            for _ in 0..<100 where !(button.exists && button.isHittable) { app.swipeUp(velocity: .fast) }
+            for _ in 0..<100 { if button.exists && button.isHittable { break }; app.swipeUp(velocity: .fast) }
             XCTAssertTrue(button.exists && button.isHittable, app.debugDescription)
             button.tap()
         }
@@ -722,10 +722,10 @@ extension XCUIApplication {
         XCTAssertTrue(row.waitForExistence(timeout: 30), app.debugDescription)
         for name in ["Remove", "Retry Failed"] {
             let button = app.buttons[name].firstMatch
-            for _ in 0..<8 where !(button.exists && button.isHittable) { app.swipeUp() }
+            for _ in 0..<8 { if button.exists && button.isHittable { break }; app.swipeUp() }
             XCTAssertTrue(button.exists && button.isHittable, "\(name) must be reachable from the row. " + app.debugDescription)
         }
-        for _ in 0..<8 where !row.isHittable { app.swipeDown() }
+        for _ in 0..<8 { if row.isHittable { break }; app.swipeDown() }
         row.tap()
         XCTAssertTrue(app.navigationBars["Transfer Results"].waitForExistence(timeout: 10), app.debugDescription)
         capture("Folder results", app)
@@ -742,7 +742,7 @@ extension XCUIApplication {
         XCTAssertTrue(group.waitForNonExistence(timeout: 10))
         // The transfers list beneath the results has the same buttons.
         let results = app.collectionViews["folder-results"], retry = results.buttons["Retry Failed"]
-        for _ in 0..<8 where !(retry.exists && retry.isHittable) { app.swipeDown() }
+        for _ in 0..<8 { if retry.exists && retry.isHittable { break }; app.swipeDown() }
         tap(retry)
         let status = results.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Downloading")).firstMatch
         XCTAssertTrue(status.waitForExistence(timeout: 10), app.debugDescription)
