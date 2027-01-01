@@ -277,6 +277,94 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertNil(model.signIn.request)
     }
 
+    func testIndependentSignInsQueueAcrossFactorsAndCancelOnlyTheirOwnWaiter() async throws {
+        let model = try AppModel(directory: temporaryURL())
+        defer { model.clearCredentials() }
+        let first = ConnectionProfile(name: "A", host: "a.invalid", username: "reader", authMethod: .password)
+        let second = ConnectionProfile(name: "B", host: "b.invalid", username: "reader", authMethod: .password)
+        let credentials = model.credentials, signIn = model.signIn
+        let a = credentials.begin(first.id), b = credentials.begin(second.id), cancelled = credentials.begin(second.id)
+        func ask(_ profile: ConnectionProfile, _ login: UUID, challenge: NIOSSHKeyboardChallenge? = nil) -> Task<[String], Error> {
+            let prompt = SSHSignInPrompt(profile: profile, endpoint: .destination(of: profile),
+                                         username: profile.username, challenge: challenge, login: login)
+            return Task { try await credentials.answer(prompt, attempt: login, keys: nil) }
+        }
+
+        let password = ask(first, a)
+        try await waitUntil { signIn.request?.login == a }
+        let active = try XCTUnwrap(signIn.request)
+        let withdrawn = ask(second, cancelled)
+        try await waitUntil { signIn.queuedCount == 1 }
+        let download = ask(second, b)
+        try await waitUntil { signIn.queuedCount == 2 }
+        withdrawn.cancel()
+        try await waitUntil { signIn.queuedCount == 1 }
+        do { _ = try await withdrawn.value; XCTFail("Queued cancellation must return immediately") }
+        catch is CancellationError {}
+        credentials.finish(cancelled, success: false)
+        XCTAssertEqual(signIn.request?.id, active.id)
+
+        signIn.finish(active.id, answers: ["first"])
+        let submitted = try await password.value
+        XCTAssertEqual(submitted, ["first"])
+        XCTAssertNil(signIn.request)
+        XCTAssertEqual(signIn.queuedCount, 1)
+        let code = ask(first, a, challenge: .init(name: "Verify", instruction: "", prompts: [.init("Code", echo: false)]))
+        try await waitUntil { signIn.request?.login == a }
+        signIn.finish(try XCTUnwrap(signIn.request).id, answers: ["code"])
+        let verified = try await code.value
+        XCTAssertEqual(verified, ["code"])
+        credentials.finish(a, success: true)
+
+        try await waitUntil { signIn.request?.login == b }
+        XCTAssertEqual(signIn.queuedCount, 0)
+        signIn.finish(active.id, answers: nil) // Late dismissal of the first sheet.
+        signIn.finish(try XCTUnwrap(signIn.request).id, answers: ["second"])
+        let received = try await download.value
+        XCTAssertEqual(received, ["second"])
+        credentials.finish(b, success: true)
+        XCTAssertNil(signIn.request)
+    }
+
+    func testQueuedSignInWaitsForApprovalAndClearsWithWindow() async throws {
+        let model = try AppModel(directory: temporaryURL())
+        defer { model.clearCredentials() }
+        let profile = ConnectionProfile(name: "Files", host: "files.invalid", username: "reader", authMethod: .keyboardInteractive)
+        let signIn = model.signIn
+        for action in ["approved", "cancelled", "disconnect", "background"] {
+            let login = model.credentials.begin(profile.id)
+            let notice = SSHSignInPrompt(profile: profile, endpoint: .destination(of: profile), username: profile.username,
+                                         challenge: .init(name: "Approve", instruction: "Check phone", prompts: []), login: login)
+            let showing = Task { try await model.credentials.answer(notice, attempt: login, keys: nil) }
+            try await waitUntil { signIn.request?.id == notice.id }
+            signIn.noticeAppeared(notice.id)
+            _ = try await showing.value
+            let next = SSHSignInPrompt(profile: profile, endpoint: .destination(of: profile), username: profile.username,
+                                       challenge: .init(name: "Verify", instruction: "", prompts: [.init("Code", echo: false)]))
+            let queued = Task { try await signIn.ask(next) }
+            try await waitUntil { signIn.queuedCount == 1 }
+            XCTAssertEqual(signIn.request?.id, notice.id)
+            switch action {
+            case "approved": model.credentials.finish(login, success: true)
+            case "cancelled": signIn.finish(notice.id, answers: nil)
+            case "disconnect": await model.disconnect()
+            default: await model.background()
+            }
+            if action == "approved" || action == "cancelled" {
+                try await waitUntil { signIn.request?.id == next.id }
+                XCTAssertTrue(signIn.earlierNotices.isEmpty)
+                signIn.finish(next.id, answers: ["second"])
+                let received = try await queued.value
+                XCTAssertEqual(received, ["second"])
+            } else {
+                do { _ = try await queued.value; XCTFail("The queued request must be cleared") }
+                catch is CancellationError {}
+            }
+            XCTAssertNil(signIn.request)
+            XCTAssertEqual(signIn.queuedCount, 0)
+        }
+    }
+
     func testApprovalSheetAcknowledgesEachNoticeOnAppearance() async throws {
         let model = try AppModel(directory: temporaryURL())
         let profile = ConnectionProfile(name: "Files", host: "files.invalid", username: "reader", authMethod: .keyboardInteractive)

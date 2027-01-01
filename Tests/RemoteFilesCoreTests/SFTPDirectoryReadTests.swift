@@ -773,6 +773,7 @@ private final class SignInServer: NIOSSHServerUserAuthenticationDelegate, @unche
 final class SessionAuthenticationTests: XCTestCase {
     private struct Fixture {
         let server: SignInServer
+        let network: ChangingNetwork?
         let service: SFTPRemoteFileService
         let profile: ConnectionProfile
         let prompts: LockedList<SSHSignInPrompt>
@@ -787,7 +788,7 @@ final class SessionAuthenticationTests: XCTestCase {
     }
 
     private func fixture(_ mode: SignInServer.Mode, method: ConnectionAuthMethod = .password,
-                         trusted: Bool = true, requirePQ: Bool = false,
+                         trusted: Bool = true, requirePQ: Bool = false, reconnect: Bool = false,
                          answer: SSHSessionCredentials.Prompt? = nil) async throws -> Fixture {
         let directory = temporaryURL()
         let metadataURL = directory.appendingPathComponent("metadata.json")
@@ -799,9 +800,11 @@ final class SessionAuthenticationTests: XCTestCase {
         let listener = try await FakeSFTPServer.start(.init(entries: ["file.txt"]), hostKey: hostKey,
                                                        authentication: server, classicalOnly: requirePQ)
         addTeardownBlock { try await listener.stop() }
+        let network = reconnect ? try await ChangingNetwork.start(target: listener.port) : nil
+        if let network { addTeardownBlock { await network.stop() } }
         var library = AppMetadata()
         if method == .sshKey { library.identities = [try await identities.generate(name: "Test Key")] }
-        let profile = ConnectionProfile(name: "Files", host: "127.0.0.1", port: listener.port, username: "reader",
+        let profile = ConnectionProfile(name: "Files", host: "127.0.0.1", port: network?.port ?? listener.port, username: "reader",
                                         identityID: library.identities.first?.id, authMethod: method, requiresPostQuantumKeyExchange: requirePQ)
         library.connections = [profile]
         try await store.save(library)
@@ -810,17 +813,64 @@ final class SessionAuthenticationTests: XCTestCase {
         }
         let prompts = LockedList<SSHSignInPrompt>()
         let dismissed = LockedList<UUID>()
-        let credentials = SSHSessionCredentials(dismissNotice: { dismissed.add($0) }) { request in
+        let credentials = SSHSessionCredentials(dismissNotice: { dismissed.add($0) }, prompt: { request in
             prompts.add(request)
             if request.fields.isEmpty { return [] }
             if let answer { return try await answer(request) }
             if request.isPassword { return ["fixture-password"] }
             return request.fields.count == 2 ? ["reader", "fixture-code"] : ["fixture-pin"]
-        }
-        let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: store, credentials: credentials)
+        })
+        let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: store,
+                                            timeoutSeconds: reconnect ? 1 : 15, credentials: credentials)
         addTeardownBlock { await service.disconnect() }
-        return Fixture(server: server, service: service, profile: profile, prompts: prompts,
+        return Fixture(server: server, network: network, service: service, profile: profile, prompts: prompts,
                        dismissed: dismissed, credentials: credentials, metadataURL: metadataURL)
+    }
+
+    func testDroppedReadCanWaitForReplacementSignInPastItsDeadline() async throws {
+        try await checkReplacementSignIn(silent: false)
+    }
+
+    func testSilentReadCanWaitForReplacementSignInPastItsDeadline() async throws {
+        try await checkReplacementSignIn(silent: true)
+    }
+
+    private func checkReplacementSignIn(silent: Bool) async throws {
+        let times = LockedList<ContinuousClock.Instant>()
+        let codes = LockedCount()
+        let f = try await fixture(.interactive, method: .keyboardInteractive, reconnect: true) { request in
+            guard request.fields.count == 2 else { return ["fixture-pin"] }
+            if codes.add(1) == 2 {
+                // Simulate typing a second factor for longer than the one-second read budget.
+                times.add(.now)
+                try await Task.sleep(for: .milliseconds(1400))
+                times.add(.now)
+            }
+            return ["reader", "fixture-code"]
+        }
+        let network = try XCTUnwrap(f.network)
+        try await f.list()
+        // Drain the first listing's deferred close before dropping the next request unanswered.
+        _ = try await f.service.listDirectoryInBackground(profile: f.profile, path: "/")
+        if silent {
+            await f.service.setSilenceLimits(beforeProbe: .milliseconds(50), afterProbe: .milliseconds(50))
+            network.forgetConnections()
+        } else {
+            network.endForgottenConnections()
+        }
+        let started = ContinuousClock.now
+        do { try await f.list() } catch {
+            let inputs = times.values.map { started.duration(to: $0) }
+            XCTFail("Read failed after \(started.duration(to: .now)), input start/end \(inputs), connections \(network.accepted), events \(f.server.events.values), error \(error)")
+            return
+        }
+        XCTAssertEqual(times.values.count, 2)
+        if let start = times.values.first, let end = times.values.last {
+            XCTAssertGreaterThan(start.duration(to: end), .seconds(1))
+        }
+        XCTAssertEqual(codes.value, 2)
+        XCTAssertEqual(network.accepted, 2)
+        XCTAssertEqual(f.server.events.values.filter { $0 == "final" }.count, 2)
     }
 
     func testPasswordReuseDisconnectAndFailureInvalidation() async throws {

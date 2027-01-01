@@ -47,8 +47,8 @@ private final class DownloadSceneRegistration {
     }
 }
 
-/// Keep a continuation only while the corresponding sheet is on screen. A stale
-/// dismissal must never cancel the next round, even if the server replies immediately.
+/// One sheet per window. Keep a login's rounds together, then offer the
+/// next waiting transport its turn. Each cancellation belongs to one request.
 @MainActor @Observable
 final class SSHSignInCoordinator {
     var foreground = false
@@ -57,27 +57,52 @@ final class SSHSignInCoordinator {
     @ObservationIgnored weak var credentials: SSHSessionCredentials?
     @ObservationIgnored private var waiting: CheckedContinuation<[String], Error>?
 
+    private struct Waiter {
+        let prompt: SSHSignInPrompt
+        let continuation: CheckedContinuation<[String], Error>
+    }
+    @ObservationIgnored private var queue: [Waiter] = []
+    @ObservationIgnored private var owner: (login: UUID, connection: UUID)?
+    var queuedCount: Int { queue.count }
+
     func ask(_ request: SSHSignInPrompt) async throws -> [String] {
-        guard foreground, waiting == nil else { throw CancellationError() }
+        guard foreground else { throw CancellationError() }
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            if let previous = self.request {
-                guard previous.login == request.login, previous.fields.isEmpty else { throw CancellationError() }
-                if previous.endpoint == request.endpoint {
-                    // Keep a bounded history without limiting the number of approval rounds.
-                    if earlierNotices.count == 8 { earlierNotices.removeFirst() }
-                    earlierNotices.append(previous)
-                } else {
-                    earlierNotices.removeAll()
-                }
-            }
             return try await withCheckedThrowingContinuation {
-                waiting = $0
-                self.request = request
+                let waiter = Waiter(prompt: request, continuation: $0)
+                if waiting == nil, (self.request?.login ?? owner?.login ?? request.login) == request.login {
+                    present(waiter)
+                } else {
+                    queue.append(waiter)
+                }
             }
         } onCancel: {
             Task { @MainActor in self.finish(request.id, answers: nil) }
         }
+    }
+
+    private func present(_ waiter: Waiter) {
+        let prompt = waiter.prompt
+        if let previous = request, previous.endpoint == prompt.endpoint {
+            if earlierNotices.count == 8 { earlierNotices.removeFirst() }
+            earlierNotices.append(previous)
+        } else {
+            earlierNotices.removeAll()
+        }
+        waiting = waiter.continuation
+        request = prompt
+    }
+
+    private func presentNext() {
+        guard foreground, request == nil, owner == nil, !queue.isEmpty else { return }
+        present(queue.removeFirst())
+    }
+
+    func loginEnded(_ id: UUID) {
+        guard owner?.login == id else { return }
+        owner = nil
+        presentNext()
     }
 
     /// Reply once the notice is visible. Keep it on screen, with Cancel, even
@@ -95,11 +120,17 @@ final class SSHSignInCoordinator {
         let continuation = waiting
         waiting = nil
         continuation?.resume(throwing: CancellationError())
+        presentNext()
     }
 
     func finish(_ id: UUID, answers: [String]?) {
+        if let index = queue.firstIndex(where: { $0.prompt.id == id }) {
+            queue.remove(at: index).continuation.resume(throwing: CancellationError())
+            return
+        }
         guard let current = request, current.id == id else { return }
         if current.fields.isEmpty {
+            owner = nil
             credentials?.cancelNotice(current)
             dismissNotice(id)
             return
@@ -108,13 +139,31 @@ final class SSHSignInCoordinator {
         self.waiting = nil
         request = nil
         earlierNotices.removeAll()
-        if let answers, foreground { waiting.resume(returning: answers) }
-        else { waiting.resume(throwing: CancellationError()) }
+        if let answers, foreground {
+            // A submitted password can be followed immediately by another factor.
+            if credentials?.isSigningIn(current.login) == true {
+                owner = (current.login, current.profile.id)
+            }
+            waiting.resume(returning: answers)
+        } else {
+            owner = nil
+            waiting.resume(throwing: CancellationError())
+        }
+        presentNext()
     }
 
     func cancel(connection: UUID? = nil) {
-        guard let request, connection == nil || connection == request.profile.id else { return }
-        finish(request.id, answers: nil)
+        queue.removeAll { waiter in
+            guard connection == nil || waiter.prompt.profile.id == connection else { return false }
+            waiter.continuation.resume(throwing: CancellationError())
+            return true
+        }
+        if connection == nil || owner?.connection == connection { owner = nil }
+        if let request, connection == nil || connection == request.profile.id {
+            finish(request.id, answers: nil)
+        } else {
+            presentNext()
+        }
     }
 }
 
@@ -390,6 +439,8 @@ final class AppModel {
         self.signIn = signIn
         let credentials = SSHSessionCredentials(dismissNotice: { [weak signIn] id in
             Task { @MainActor in signIn?.dismissNotice(id) }
+        }, loginEnded: { [weak signIn] id in
+            Task { @MainActor in signIn?.loginEnded(id) }
         }) { [weak signIn] request in
             guard let signIn else { throw CancellationError() }
             return try await signIn.ask(request)
