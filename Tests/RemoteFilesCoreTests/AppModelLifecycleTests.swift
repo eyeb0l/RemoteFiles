@@ -175,6 +175,241 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
 }
 
+private actor EditorTestService: FakeFileService, KeyExchangeReporting, RemoteFileSessionClosing {
+    private var errors: [Error]
+    private let hold: Bool
+    private var waiter: CheckedContinuation<Void, Never>?
+    private(set) var profiles: [ConnectionProfile] = []
+    private(set) var closes = 0
+    private(set) var disconnects = 0
+    var waiting: Bool { waiter != nil }
+
+    init(errors: [Error] = [], hold: Bool = false) { self.errors = errors; self.hold = hold }
+
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
+        XCTAssertEqual(path, profile.startingDirectory)
+        profiles.append(profile)
+        if !errors.isEmpty { throw errors.removeFirst() }
+        // A late success, even after cancellation, must never reach the form.
+        if hold { await withCheckedContinuation { waiter = $0 } }
+        return DirectorySnapshot(path: "/canonical", entries: [.init(name: "file", path: "/canonical/file", kind: .file)])
+    }
+
+    func keyExchange(of connectionID: UUID) -> ConnectionKeyExchange? {
+        guard disconnects == 0, profiles.last?.id == connectionID else { return nil }
+        return ConnectionKeyExchange(destination: "mlkem768x25519-sha256", jumpHost: "curve25519-sha256")
+    }
+
+    func closeSessionPreservingUnlockedIdentities() { closes += 1 }
+    func disconnect() async {
+        disconnects += 1
+        waiter?.resume(); waiter = nil
+    }
+}
+
+@MainActor final class ConnectionEditorTests: XCTestCase {
+    private func setup() async throws -> (AppModel, ConnectionProfile) {
+        let model = try AppModel(directory: temporaryURL(), identities: EncryptedKeyFixture.makeStore())
+        let key = try await EncryptedKeyFixture.importKey(into: model.identities)
+        try await model.addIdentity(key)
+        model.sheet = .connection(nil)
+        let profile = ConnectionProfile(name: "Private label", host: "private.invalid", port: 23456, username: "alice",
+                                        identityID: key.id, startingDirectory: "/private/docs",
+                                        jumpHost: JumpHost(host: "jump.invalid", username: "bob", identityID: key.id))
+        return (model, profile)
+    }
+
+    private func assertUnsaved(_ model: AppModel) async {
+        let saved = await model.metadataStore.snapshot()
+        XCTAssertTrue(saved.connections.isEmpty)
+        XCTAssertTrue(model.metadata.connections.isEmpty)
+        XCTAssertTrue(model.connectionStates.isEmpty)
+        XCTAssertEqual(model.sheet?.id, "connection")
+        XCTAssertEqual(model.sessionRevision, 0)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testOpenSSHVerifiesThenListsUnsavedDraftWithoutReusingTheBrowsingSession() async throws {
+        let fixture = try OpenSSHFixture()
+        let secrets = FixtureIdentitySecrets()
+        let model = try AppModel(directory: temporaryURL(), identities: IdentityStore(secretStore: secrets))
+        let key = try await model.identities.generate(name: "Test Connection")
+        try fixture.authorize(key.publicKey)
+        try await model.addIdentity(key)
+        model.sheet = .connection(nil)
+        let profile = ConnectionProfile(name: "Unsaved", host: fixture.endpoint.host, port: fixture.port,
+            username: fixture.username, identityID: key.id, startingDirectory: fixture.directory + "/root-alias")
+        let test = ConnectionTest(profile: profile, model: model, identities: IdentityStore(secretStore: secrets))
+        test.start()
+        await test.operation?.value
+        guard case .trust(let endpoint, let presented) = test.prompt else {
+            return XCTFail(test.failure?.message ?? "Expected verification before listing")
+        }
+        let hostKey = try String(contentsOfFile: fixture.directory + "/host.pub", encoding: .utf8)
+        let expected = try HostKeyDetails(publicKey: NIOSSHPublicKey(openSSHPublicKey: hostKey))
+        guard endpoint == fixture.endpoint, presented == expected else { return XCTFail("Unexpected fixture host key") }
+        try await model.trust.trustUnknown(endpoint: endpoint, key: expected)
+        test.resolvedPrompt()
+        test.promptDismissed()
+        await test.operation?.value
+        let result = try XCTUnwrap(test.success, test.failure?.message ?? "No listing")
+        XCTAssertEqual(result.path, fixture.files)
+        XCTAssertGreaterThan(result.count, 0)
+        XCTAssertNotNil(result.exchange)
+        XCTAssertFalse(test.running)
+        await assertUnsaved(model)
+    }
+
+    func testListsDraftAndReportsCanonicalPathAndNegotiationBeforeClosing() async throws {
+        let (model, profile) = try await setup()
+        let service = EditorTestService()
+        let test = ConnectionTest(profile: profile, model: model, service: service)
+        test.start()
+        await test.operation?.value
+        let profiles = await service.profiles, disconnects = await service.disconnects
+        XCTAssertEqual(profiles, [profile])
+        XCTAssertEqual(test.success?.path, "/canonical")
+        XCTAssertEqual(test.success?.count, 1)
+        XCTAssertEqual(test.success?.exchange?.isPostQuantum, false)
+        XCTAssertFalse(test.running)
+        XCTAssertEqual(disconnects, 1)
+        await assertUnsaved(model)
+    }
+
+    func testFailedCheckStillAllowsSavingAnUnverifiedHost() async throws {
+        let (model, profile) = try await setup()
+        let service = EditorTestService(errors: [RemoteFileError.timedOut])
+        let test = ConnectionTest(profile: profile, model: model, service: service)
+        test.start()
+        await test.operation?.value
+        XCTAssertFalse(test.running)
+        XCTAssertTrue(try XCTUnwrap(test.failure).message.contains("timed out"))
+        let disconnects = await service.disconnects
+        XCTAssertEqual(disconnects, 1)
+        await assertUnsaved(model)
+        let saved = await ConnectionEditor.save(profile, in: model)
+        let library = await model.metadataStore.snapshot(), trust = await model.trust.trustedKeys(for: profile)
+        XCTAssertTrue(saved)
+        XCTAssertEqual(library.connections, [profile])
+        XCTAssertNil(trust)
+    }
+
+    func testCancellationClosesBlockedListingAndRejectsItsLateResult() async throws {
+        let (model, profile) = try await setup()
+        let service = EditorTestService(hold: true)
+        let test = ConnectionTest(profile: profile, model: model, service: service)
+        test.start()
+        let listing = test.operation
+        try await waitUntil { await service.waiting }
+        XCTAssertTrue(test.running)
+        test.cancel()
+        await test.operation?.value
+        await listing?.value
+        let disconnects = await service.disconnects
+        XCTAssertEqual(disconnects, 1)
+        XCTAssertNil(test.success)
+        XCTAssertNil(test.failure)
+        XCTAssertFalse(test.running)
+        await assertUnsaved(model)
+    }
+
+    func testVerificationRetriesOnlyAfterChildDismissalAndKeepsTheEditor() async throws {
+        let (model, profile) = try await setup()
+        let endpoint = HostEndpoint.destination(of: profile)
+        let old = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
+        let key = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
+        let service = EditorTestService(errors: [
+            HostTrustError.changed(endpoint: endpoint, previous: old, current: key),
+            HostTrustError.unknown(endpoint: endpoint, key: key)
+        ])
+        let test = ConnectionTest(profile: profile, model: model, service: service)
+        test.start()
+        for (index, expected) in ["changed", "trust"].enumerated() {
+            await test.operation?.value
+            XCTAssertEqual(test.prompt?.id, expected)
+            XCTAssertTrue(test.running)
+            await assertUnsaved(model)
+            test.resolvedPrompt()
+            XCTAssertNil(test.prompt)
+            let attempts = await service.profiles
+            XCTAssertEqual(attempts.count, index + 1)
+            test.promptDismissed()
+        }
+        await test.operation?.value
+        XCTAssertNotNil(test.success)
+        let attempts = await service.profiles, closes = await service.closes, disconnects = await service.disconnects
+        XCTAssertEqual(attempts, [profile, profile, profile])
+        XCTAssertEqual(closes, 2)
+        XCTAssertEqual(disconnects, 1)
+        await assertUnsaved(model)
+    }
+
+    func testRealTransportRequestsLockedJumpIdentityAndSwipeDismissalStopsTest() async throws {
+        let (model, profile) = try await setup()
+        let store = EncryptedKeyFixture.makeStore()
+        let jumpKey = try await EncryptedKeyFixture.importKey(into: store)
+        try await model.addIdentity(jumpKey)
+        var draft = profile
+        draft.jumpHost?.identityID = jumpKey.id
+        let test = ConnectionTest(profile: draft, model: model, identities: store)
+        test.start()
+        await test.operation?.value
+        guard case .unlock(let key) = test.prompt else { return XCTFail("Missing child unlock prompt") }
+        XCTAssertEqual(key.id, jumpKey.id)
+        try await EncryptedKeyFixture.unlock(key, in: store)
+        test.prompt = nil
+        test.promptDismissed()
+        await test.operation?.value
+        let unlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+        XCTAssertFalse(unlocked)
+        XCTAssertFalse(test.running)
+        await assertUnsaved(model)
+    }
+
+    func testNewIdentityPreservesAllFieldsAndNeverReplacesASelection() throws {
+        var draft = ConnectionDraft()
+        draft.name = " Files "; draft.host = "server.invalid"; draft.port = "2222"
+        draft.username = "account"; draft.directory = "~/My Folder"
+        draft.useJumpHost = true; draft.jumpHost = "jump.invalid"; draft.jumpUsername = "proxy"
+        draft.jumpPort = "2223"; draft.requirePostQuantum = true
+        let key = IdentityMetadata(name: "Created", publicKey: "fixture", fingerprint: "fixture",
+                                   requiresPassphrase: true, keychainReference: "fixture")
+        var expected = draft
+        expected.identityID = key.id; expected.jumpIdentityID = key.id
+        draft.createdKey(key)
+        XCTAssertEqual(draft, expected)
+        draft.createdKey(IdentityMetadata(name: "Other", publicKey: "other", fingerprint: "other",
+                                          requiresPassphrase: true, keychainReference: "other"))
+        XCTAssertEqual(draft, expected)
+        for (typed, path) in [("", "."), ("/srv/files", "/srv/files"), ("~/My Folder", "./My Folder"), ("~//x", ".//x")] {
+            draft.directory = typed
+            XCTAssertEqual(draft.connection?.startingDirectory, path)
+        }
+        draft.directory = "bad\0path"
+        XCTAssertFalse(ConnectionEditor.valid(try XCTUnwrap(draft.connection), identities: [key]))
+        let problems = ConnectionEditor.problems(name: draft.name, host: draft.host, username: draft.username, identityID: key.id,
+            port: draft.port, useJumpHost: false, jumpHost: "", jumpUsername: "", jumpIdentityID: nil, jumpPort: "",
+            identities: [key], directory: draft.directory)
+        XCTAssertEqual(Set(problems.keys), [.directory])
+    }
+
+    func testDiagnosticsOnlyContainSafeCategories() async throws {
+        let (model, profile) = try await setup()
+        let secret = "password=secret data"
+        for (error, reason) in [(RemoteFileError.authenticationFailed, "SSH authentication"),
+                                (.unavailable(secret), "Network"), (.permissionDenied, "Starting directory"),
+                                (.operationFailed(secret), "SFTP"), (.securityFailure(secret), "SSH verification")] {
+            let failure = ConnectionTest.Failure(error, profile: profile)
+            XCTAssertTrue(failure.message.contains(reason))
+            XCTAssertTrue(failure.diagnostics.contains(reason))
+            for value in [profile.name, profile.host, profile.username, String(profile.port), profile.startingDirectory,
+                          "jump.invalid", "bob", secret, model.metadata.identities[0].keychainReference, profile.identityID.uuidString] {
+                XCTAssertFalse(failure.diagnostics.contains(value))
+            }
+        }
+    }
+}
+
 @MainActor final class AppModelLifecycleTests: XCTestCase {
     /// A model that has fetched one media file, which is still cached.
     private func loadedMedia() async throws
