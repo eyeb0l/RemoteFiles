@@ -446,10 +446,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private nonisolated static func snapshot(_ path: String, sftp: SFTPClient, readWindow: Int, metadataLimit: Int,
                                              progress: DeadlineExtension?, closes: DeferredCloses?,
                                              partial: (@Sendable (DirectorySnapshot) -> Void)?, resolvesLinks: Bool) async throws -> DirectorySnapshot {
-        let requested = try await directoryPath(path, sftp: sftp)
-        // The server resolves both requests from the same path. If REALPATH fails, the listing still
+        // REALPATH and OPENDIR use the same path. If REALPATH fails, the listing still
         // drains and closes its handle.
-        let resolved = sftp.sendRealPath(atPath: requested)
+        let (requested, resolved) = try await directoryPath(path, sftp: sftp)
         let collected = CollectedEntries(nameLimit: directoryNameLimit, retainedLimit: metadataLimit)
         let listed: Result<Void, Error>
         do {
@@ -845,7 +844,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         return try await performRead(session: session) { sftp, _, _ in
             // Two round trips: the root and the document are asked for together, then the target and what it is.
             // Each answer is judged in the order that makes it safe, the boundary first.
-            let rootPath = sftp.sendRealPath(atPath: try await Self.directoryPath(profile.startingDirectory, sftp: sftp))
+            let (_, rootPath) = try await Self.directoryPath(profile.startingDirectory, sftp: sftp)
             let documentCanonical = sftp.sendRealPath(atPath: try Self.validated(documentPath))
             let root = try await rootPath.get()
             let document = try await documentCanonical.get()
@@ -941,7 +940,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let connecting = Task<LiveSession, Error> {
             // Unlock both keys before opening sockets. Each error carries the identity needing UI.
             func key(_ id: UUID) async throws -> IdentityPrivateKey {
-                let metadata = try await metadataStore.identity(id: id)
+                let metadata: IdentityMetadata
+                do { metadata = try await metadataStore.identity(id: id) }
+                catch {
+                    // The saved identity can be missing before either socket opens.
+                    progress.stage.set(.authenticating)
+                    throw error
+                }
                 do { return try await identityStore.unlock(metadata) }
                 catch IdentityError.missingPassphrase { throw ConnectionIdentityUnlockRequired(identity: metadata) }
             }
@@ -1845,18 +1850,27 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     /// Only the remote SFTP working directory defines home. Split on separator bytes
     /// so a combining mark next to a slash cannot hide a parent component.
-    private nonisolated static func directoryPath(_ path: String, sftp: SFTPClient) async throws -> String {
+    private nonisolated static func directoryPath(_ path: String, sftp: SFTPClient) async throws
+        -> (requested: String, resolved: EventLoopFuture<String>) {
         let requested = try validated(path)
-        guard requested.utf8.first == 0x7E else { return requested }
+        guard requested.utf8.first == 0x7E else { return (requested, sftp.sendRealPath(atPath: requested)) }
         let names = RemotePath.components(of: requested)
-        guard names.first == "~", !RemotePath.hasDoubledSeparator(requested),
+        guard names.first == "~", !hasHomePathControl(requested), !RemotePath.hasDoubledSeparator(requested),
               !names.dropFirst().contains(where: RemotePath.isDotName) else { throw RemoteFileError.invalidPath }
-        // For bare ~ the caller can issue REALPATH "." alongside OPENDIR or the document lookup.
-        if names.count == 1 { return "." }
-        let home = try await sftp.sendRealPath(atPath: ".").get()
-        guard RemotePath.isAbsolute(home), !home.utf8.contains(0), !RemotePath.hasDoubledSeparator(home),
-              !RemotePath.components(of: home).contains(where: RemotePath.isDotName) else { throw RemoteFileError.invalidPath }
-        return RemotePath.appending(names.dropFirst().joined(separator: "/"), to: home)
+        // Validate the result even for bare ~, while still sending OPENDIR "." in parallel.
+        let home = sftp.sendRealPath(atPath: ".").flatMapThrowing { value in
+            guard RemotePath.isAbsolute(value), !hasHomePathControl(value), !RemotePath.hasDoubledSeparator(value),
+                  !RemotePath.components(of: value).contains(where: RemotePath.isDotName) else { throw RemoteFileError.invalidPath }
+            return value
+        }
+        if names.count == 1 { return (".", home) }
+        let expanded = RemotePath.appending(names.dropFirst().joined(separator: "/"), to: try await home.get())
+        return (expanded, sftp.sendRealPath(atPath: expanded))
+    }
+
+    private nonisolated static func hasHomePathControl(_ path: String) -> Bool {
+        // C1 controls are Unicode scalars, not individual UTF-8 continuation bytes.
+        RemotePath.hasControlCharacter(path) || path.unicodeScalars.contains { (0x80...0x9F).contains($0.value) }
     }
 
     nonisolated static func validated(_ path: String) throws -> String {

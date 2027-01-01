@@ -377,8 +377,8 @@ public struct FolderListingFailure: LocalizedError {
         self.underlying = underlying
         let home = ["", ".", "./", "~", "~/"].contains(path)
         canOpenHome = stage.signedIn && !home
-        let server = Self.field(profile.name.isEmpty ? profile.host : profile.name)
-        let folder = path.isEmpty ? "home" : Self.field(path)
+        let server = Self.displayField(profile.name.isEmpty ? profile.host : profile.name)
+        let folder = path.isEmpty ? "home" : Self.displayField(path)
         let summary: String
         switch underlying {
         case RemoteFileError.permissionDenied: summary = "Permission denied."
@@ -408,7 +408,7 @@ public struct FolderListingFailure: LocalizedError {
             case IdentityError.unsupportedFormat: detail = summary
             case is RemoteFileError:
                 let message = underlying.localizedDescription
-                detail = Self.field(message) == message ? message : summary
+                detail = Self.displayField(message) == message ? message : summary
             case is HostTrustError, is IdentityError, is ConnectionIdentityUnlockRequired:
                 detail = underlying.localizedDescription
             default: detail = summary
@@ -420,22 +420,32 @@ public struct FolderListingFailure: LocalizedError {
             }
         }
 
+        // Build the export separately from the on-screen message. A name or a single
+        // path component can itself be a credential, regardless of how it is spelt.
         func endpoint(_ host: String, _ port: Int) -> String {
-            guard ConnectionProfile.isValidSSHHost(host) else { return "[redacted]" }
+            guard ConnectionProfile.isValidSSHHost(host), (1...65535).contains(port) else { return "[redacted]" }
             return (host.contains(":") ? "[\(host)]" : host) + ":\(port)"
         }
-        var lines = ["Server: \(server)", "Host: \(endpoint(profile.host, profile.port))"]
+        let shape: String
+        if home { shape = "home" }
+        else if RemotePath.isAbsolute(path) { shape = "absolute" }
+        else if path.utf8.starts(with: "~/".utf8) { shape = "home-relative" }
+        else { shape = "relative" }
+        var lines = ["Host: \(endpoint(profile.host, profile.port))"]
         if let jump = profile.jumpHost { lines.append("Jump host: \(endpoint(jump.host, jump.port))") }
-        lines += ["Requested path: \(folder)", "Stage: \(stage.rawValue)"]
-        if let destinationKEX { lines.append("KEX: \(Self.field(destinationKEX))") }
-        if let jumpKEX { lines.append("Jump KEX: \(Self.field(jumpKEX))") }
+        lines += ["Requested path: \(shape)", "Stage: \(stage.rawValue)"]
+        if let destinationKEX, Self.knownExchanges.contains(destinationKEX) { lines.append("KEX: \(destinationKEX)") }
+        if let jumpKEX, Self.knownExchanges.contains(jumpKEX) { lines.append("Jump KEX: \(jumpKEX)") }
         lines.append("Error: \(summary)")
         diagnostics = lines.joined(separator: "\n")
     }
 
-    /// Names and paths are free text. Reject injected lines, pasted credentials and URLs
-    /// with embedded account details instead of attempting to extract their safe parts.
-    private static func field(_ value: String) -> String {
+    private static let knownExchanges = KeyExchangeAlgorithm.postQuantumNames.union([
+        "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521"
+    ])
+
+    /// For the local failure view only. Never export this free text.
+    private static func displayField(_ value: String) -> String {
         let lower = value.lowercased()
         guard !RemotePath.hasControlCharacter(value), !RemotePath.hasDirectionControl(value),
               value.rangeOfCharacter(from: .newlines) == nil,

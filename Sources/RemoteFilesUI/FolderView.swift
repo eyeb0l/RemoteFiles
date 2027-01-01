@@ -284,7 +284,7 @@ struct FolderView: View {
                         }
                         if !model.demo { Button("Edit Connection") { model.sheet = .connection(profile.id) } }
                         if let diagnostics = recovery?.diagnostics {
-                            Button("Copy Diagnostics") { UIPasteboard.general.string = diagnostics }
+                            Button("Copy Diagnostics") { SourceClipboard.copy(diagnostics) }
                         }
                     }.buttonStyle(.bordered)
                 }

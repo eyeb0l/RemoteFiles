@@ -38,10 +38,9 @@ final class SFTPErrorTests: XCTestCase {
         let failure = FolderListingFailure(profile: server, path: "~/Projects", stage: .listingDirectory,
             underlying: RemoteFileError.operationFailed(secret), destinationKEX: "curve25519-sha256", jumpKEX: "mlkem768x25519-sha256")
         XCTAssertEqual(failure.diagnostics, """
-        Server: Files
         Host: files.invalid:22
         Jump host: [2001:db8::2]:2200
-        Requested path: ~/Projects
+        Requested path: home-relative
         Stage: listingDirectory
         KEX: curve25519-sha256
         Jump KEX: mlkem768x25519-sha256
@@ -57,12 +56,35 @@ final class SFTPErrorTests: XCTestCase {
                                                underlying: error)
             let text = failure.diagnostics
             XCTAssertFalse(failure.localizedDescription.contains("hunter2"))
-            XCTAssertEqual(text.split(separator: "\n").count, 5)
-            XCTAssertTrue(text.hasPrefix("Server: [redacted]\nHost: [redacted]\nRequested path: [redacted]\nStage: connecting\n"))
+            XCTAssertEqual(text.split(separator: "\n").count, 4)
+            XCTAssertTrue(text.hasPrefix("Host: [redacted]\nRequested path: absolute\nStage: connecting\n"))
             for privateValue in ["forged", "hunter2", "secret", "PRIVATE KEY", "destination-account", "KEX:", "Jump host:"] {
                 XCTAssertFalse(text.contains(privateValue))
             }
         }
+    }
+
+    func testDiagnosticsNeverCopyFreeTextEvenWithoutRecognisableSecretMarkers() {
+        var server = profile
+        server.name = "api_key=arbitraryValue"
+        server.startingDirectory = "/private/anything"
+        let paths = [("", "home"), ("~", "home"), ("~/api_key=arbitraryValue", "home-relative"),
+                     ("/private/anything", "absolute"), ("opaqueCredential", "relative")]
+        for (path, shape) in paths {
+            let failure = FolderListingFailure(profile: server, path: path, stage: .listingDirectory,
+                underlying: RemoteFileError.operationFailed("api_key=opaqueCredential"),
+                destinationKEX: "arbitraryValue", jumpKEX: "curve25519-sha256\nforged")
+            XCTAssertEqual(failure.diagnostics, """
+            Host: files.invalid:22
+            Requested path: \(shape)
+            Stage: listingDirectory
+            Error: The server could not complete the request.
+            """)
+        }
+        server.port = 0
+        server.jumpHost = JumpHost(host: "user:credential@jump.invalid", username: "jump", identityID: UUID())
+        let invalid = FolderListingFailure(profile: server, path: "~", stage: .connecting, underlying: RemoteFileError.timedOut)
+        XCTAssertTrue(invalid.diagnostics.hasPrefix("Host: [redacted]\nJump host: [redacted]\n"))
     }
 
     private func status(_ code: SFTPStatusCode) -> SFTPMessage.Status {
@@ -154,6 +176,18 @@ final class SFTPErrorTests: XCTestCase {
         } catch RemoteFileError.securityFailure(let message) {
             XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(RemoteFileError.securityFailure(message)))
         }
+        let service = SFTPRemoteFileService(identityStore: IdentityStore(), trustStore: try HostTrustStore(fileURL: temporaryURL()),
+                                            metadataStore: library)
+        do {
+            _ = try await service.browseDirectory(profile: profile, path: "/projects", partial: nil)
+            XCTFail("A missing identity must fail before connecting")
+        } catch let failure as FolderListingFailure {
+            XCTAssertEqual(failure.stage, .authenticating)
+            XCTAssertFalse(failure.canOpenHome)
+            guard case RemoteFileError.securityFailure = failure.underlying else { return XCTFail("Lost the security failure") }
+        }
+        let connections = await service.metrics().connections
+        XCTAssertEqual(connections, 0)
     }
 
     func testSilentSSHPeerUsesConfiguredLoginTimeout() async throws {

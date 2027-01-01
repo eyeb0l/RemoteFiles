@@ -133,11 +133,38 @@ final class SFTPIntegrationTests: XCTestCase {
             XCTFail("The home-relative starting folder must still bound document links")
         } catch RemoteDocumentLinkError.outsideConnection {}
         for path in ["~other", "~other/docs", "~//docs", "~/./docs", "~/../files", "~/docs/..",
-                     "~/a\u{600}/../docs", "~/docs\0extra"] {
+                     "~/a\u{600}/../docs", "~/docs\0extra", "~/line\nbreak", "~/tab\tname", "~/\u{7F}",
+                     "~/\u{80}name", "~/name\u{85}", "~/\u{9F}/docs"] {
             do {
                 _ = try await service.listDirectory(profile: profile, path: path)
                 XCTFail("Rejected home path was accepted: \(path)")
             } catch RemoteFileError.invalidPath {}
+        }
+    }
+
+    func testBrowsingRejectsControlsInTheHomeReturnedByOpenSSH() async throws {
+        let fixture = try OpenSSHFixture()
+        for control in ["\t", "\u{85}"] {
+            // Keep sshd_config free of control characters. REALPATH "." follows the
+            // alias and returns the actual working directory with the offending scalar.
+            let alias = fixture.directory + "/" + UUID().uuidString
+            let home = alias + control + "home"
+            try FileManager.default.createDirectory(atPath: home + "/docs", withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: home)
+            let server = try await limitedServer(sessions: 2, options: ["ForceCommand=/usr/libexec/sftp-server -d " + alias])
+            let actual = try await server.service.listDirectory(profile: server.profile, path: ".")
+            XCTAssertEqual(actual.path, home)
+            for path in ["~", "~/", "~/docs"] {
+                do {
+                    _ = try await server.service.browseDirectory(profile: server.profile, path: path) { _ in
+                        XCTFail("Invalid home must not publish partial rows")
+                    }
+                    XCTFail("Accepted a control character in the server's home")
+                } catch let failure as FolderListingFailure {
+                    XCTAssertEqual(failure.stage, .listingDirectory)
+                    guard case RemoteFileError.invalidPath = failure.underlying else { return XCTFail("Expected invalidPath") }
+                }
+            }
         }
     }
 
