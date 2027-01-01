@@ -2799,6 +2799,7 @@ private actor FolderControlService: FolderTransferService {
               items[index].state == .preparing || items[index].state == .running else { return }
         items[index].recordStop(.interrupted, reason: reason)
     }
+    func finishLocalWork() {}
     func pause(_ id: UUID) { XCTFail("Unexpected pause") }
     func cancel(_ id: UUID) { XCTFail("Unexpected cancellation") }
     func interrupt(reason: String) async {
@@ -4208,6 +4209,7 @@ private actor FolderControlService: FolderTransferService {
                 let fresh = model.connectionRemoval(for: server)
                 XCTAssertFalse(fresh.hasFolderUploads || fresh.requiresConfirmation)
                 XCTAssertFalse(fresh.message.contains("staged"))
+                XCTAssertTrue(fresh.message.contains("folder upload history"), "Its row still goes")
             }
             await model.removeConnection(question)
             XCTAssertNil(model.errorMessage)
@@ -4216,6 +4218,30 @@ private actor FolderControlService: FolderTransferService {
             try await waitUntil("the finished upload to leave with its connection") { queue.items.isEmpty }
             XCTAssertFalse(FileManager.default.fileExists(atPath: local.directory.path))
         }
+    }
+
+    func testUnlockingFinishesAReleaseRefusedWhileTheDeviceWasLocked() async throws {
+        let directory = try temporaryFolder(), root = try temporaryFolder(), refuse = LockedTestFlag()
+        let trusted = try await connect(try AppModel(directory: directory, fileService: FolderTransferBrowser()), to: server)
+        var upload = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .upload,
+                                    state: .completed, discoveryComplete: true, prepared: true, trusted: trusted)
+        upload.sealing = true
+        try FolderLocal(root: root, job: upload).create()
+        try JSONEncoder().encode(SavedQueue(revision: 1, items: [upload]))
+            .write(to: root.appendingPathComponent("folders.json"), options: [.atomic, .protected])
+        let queue = try FolderTransferManager(directory: root, willDelete: { _ in
+            if refuse.setOnce() { throw CocoaError(.fileWriteNoPermission) }
+        })
+        try await waitUntil("the refused release") { queue.items.first?.message == FolderTransfer.releaseFailure }
+        let session = FolderTransferSession(queue: queue) { _, _, _ in XCTFail("Unexpected folder submission") }
+        // Without a foreground window, only the unlock can start it again.
+        let model = try AppModel(directory: directory, fileService: FolderTransferBrowser(), initiallyForeground: false, folderSession: session)
+        await model.load()
+        XCTAssertEqual(queue.items.first?.holdsLocalCopy, true)
+        NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        try await waitUntil("the release to be recorded") { queue.items.first?.holdsLocalCopy == false }
+        XCTAssertNil(queue.items.first?.message)
+        withExtendedLifetime(model) {}
     }
 
     func testARealChangeToAFinishedUploadStillInvalidatesAnOpenQuestion() async throws {

@@ -4429,6 +4429,93 @@ extension FolderTransferManagerTests {
         XCTAssertTrue(try FolderTransferManager(directory: directory).items.isEmpty)
     }
 
+    func testReturningToTheAppSavesAReleaseThatCouldNotBeSaved() async throws {
+        let directory = try temporaryFolder(), rows = try (0..<2).map { _ in try finishedUpload(in: directory) }
+        try save(rows.map(\.0), in: directory)
+        let queue = try manager(directory), write = queue.writeList
+        let list = directory.appendingPathComponent("folders.json"), before = try Data(contentsOf: list)
+        queue.writeList = { _, _ in throw CocoaError(.fileWriteNoPermission) }
+        try await waitUntil("the refused save") { queue.persistenceError != nil }
+        try await waitForRelease(rows[0].1)
+        queue.setForeground(true, sceneID: UUID())
+        XCTAssertNotNil(queue.persistenceError, "Still refused")
+        XCTAssertEqual(try Data(contentsOf: list), before)
+
+        queue.writeList = write
+        queue.setForeground(true, sceneID: UUID())
+        XCTAssertNil(queue.persistenceError)
+        for row in rows { _ = try await released(row.0.id, in: queue) }
+        XCTAssertNil(queue.persistenceError)
+        XCTAssertFalse(files.fileExists(atPath: rows[1].1.contents.path))
+        XCTAssertEqual(try FolderTransferManager(directory: directory).items, queue.items)
+    }
+
+    func testACompletionPromotedByAnotherDeletionLosesItsCopyToo() async throws {
+        for removing in [false, true] {
+            let directory = try temporaryFolder(), source = try temporaryFolder(), next = try job(.upload)
+            var (first, _) = try finishedUpload(in: directory)
+            if removing { first.state = .interrupted }
+            try save([first], in: directory)
+            try Data([5]).write(to: source.appendingPathComponent("a"))
+            let gate = heldDeletion(), held = first.id.uuidString
+            let queue = try manager(directory) { if $0.directory.lastPathComponent == held { for await _ in gate.stream {} } }
+            if removing { try queue.remove(first.id) }
+            let write = queue.writeList
+            queue.writeList = { bytes, url in
+                let saved = try JSONDecoder().decode(SavedQueue<FolderTransfer>.self, from: bytes)
+                if saved.items.contains(where: { $0.id == next.id && $0.state == .completed }) { throw CocoaError(.fileWriteOutOfSpace) }
+                try write(bytes, url)
+            }
+            let locations = FolderLocal(root: directory, job: next)
+            try start(next, source: source, in: queue, service: FolderServer(locations))
+            let failed = try await drained(queue, next.id)
+            XCTAssertEqual(failed.state, .failed)
+            XCTAssertTrue(files.fileExists(atPath: locations.payload.path))
+            queue.writeList = write
+            // No window returns and nothing else starts. The first deletion's own save promotes the result.
+            gate.continuation.finish()
+            let receipt = try await released(next.id, in: queue)
+            XCTAssertEqual(receipt.state, .completed)
+            XCTAssertFalse(files.fileExists(atPath: locations.contents.path))
+        }
+    }
+
+    func testRemoveWaitsForOneReleaseAndNotForEveryCopy() async throws {
+        let directory = try temporaryFolder(), rows = try (0..<4).map { _ in try finishedUpload(in: directory).0 }
+        var unwanted = rows[3]
+        unwanted.state = .interrupted
+        try save(Array(rows.dropLast()) + [unwanted], in: directory)
+        let gate = heldDeletion(), turns = LockedList<String>()
+        let queue = try manager(directory) { paths in
+            turns.add(paths.directory.lastPathComponent)
+            for await _ in gate.stream {}
+        }
+        try await waitUntil("the first release to start") { turns.values.count == 1 }
+        try queue.remove(unwanted.id)
+        gate.continuation.finish()
+        for row in rows.dropLast() { _ = try await released(row.id, in: queue) }
+        XCTAssertEqual(turns.values, [rows[0], unwanted, rows[1], rows[2]].map(\.id.uuidString))
+        XCTAssertEqual(queue.items.map(\.id), rows.dropLast().map(\.id))
+    }
+
+    func testARefusedReleaseNeitherRepeatsItselfNorHoldsBackTheOthers() async throws {
+        let directory = try temporaryFolder(), rows = try (0..<3).map { _ in try finishedUpload(in: directory).0 }
+        try save(rows, in: directory)
+        let turns = LockedList<String>(), refused = rows[0].id.uuidString, allow = LockedTestFlag()
+        let queue = try manager(directory) { paths in
+            turns.add(paths.directory.lastPathComponent)
+            if paths.directory.lastPathComponent == refused, !allow.isSet { throw CocoaError(.fileWriteNoPermission) }
+        }
+        for row in rows.dropFirst() { _ = try await released(row.id, in: queue) }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(turns.values, rows.map(\.id.uuidString))
+        XCTAssertEqual(queue.items.first?.message, FolderTransfer.releaseFailure)
+        _ = allow.setOnce()
+        queue.setForeground(true, sceneID: UUID())
+        _ = try await released(rows[0].id, in: queue)
+        XCTAssertEqual(turns.values, rows.map(\.id.uuidString) + [refused])
+    }
+
     func testOnlyAFinishedOrRetiringUploadCanSayItsCopyHasGone() throws {
         var finished = try finishedUpload(in: try temporaryFolder()).0
         XCTAssertNil(finished.releasedCopy)
