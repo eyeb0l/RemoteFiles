@@ -55,6 +55,7 @@ final class FolderTransferIntegrationTests: XCTestCase {
         // REALPATH, drain its STAT and continue on the same private login.
         let changed = members[7], alias = remote.appendingPathComponent(changed.path)
         let bytes = try Data(contentsOf: alias)
+        let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: alias.path)[.modificationDate] as? Date)
         try FileManager.default.removeItem(at: alias)
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: remote.appendingPathComponent(members[6].path))
         let manager = try foregroundManager(reopening: store)
@@ -77,6 +78,7 @@ final class FolderTransferIntegrationTests: XCTestCase {
 
         try FileManager.default.removeItem(at: alias)
         try bytes.write(to: alias)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: alias.path)
         try server.retry(job.id, using: manager)
         let row = try await drained(manager, job.id, expecting: .completed)
         try expected.check(manager.completedURL(job.id), row: row)
@@ -94,6 +96,10 @@ final class FolderTransferIntegrationTests: XCTestCase {
         try Data("日本語".utf8).write(to: source.appendingPathComponent("other/\u{301}Cafe\u{301} 🦊 #1 %2F [*]?.txt"))
         for index in 0..<35 {
             try Data("member \(index)".utf8).write(to: source.appendingPathComponent("item \(index)"))
+        }
+        for (index, path) in [".zero", ".hidden/deep/same.bin", "other/same.bin", "item 0", "item 34"].enumerated() {
+            let date = Date(timeIntervalSince1970: 1_000_000_000 + Double(index) * 86_401)
+            try files.setAttributes([.modificationDate: date], ofItemAtPath: source.appendingPathComponent(path).path)
         }
         let expected = try Tree(source)
         let outside = server.root.appendingPathComponent("outside")
@@ -232,8 +238,11 @@ final class FolderTransferIntegrationTests: XCTestCase {
         let good = root.appendingPathComponent("good"), blocked = root.appendingPathComponent("blocked")
         try Data([1, 2, 3]).write(to: good)
         try Data([4, 5]).write(to: blocked)
-        let original = try Tree(root), date = Date(timeIntervalSince1970: 1_700_000_000)
-        try files.setAttributes([.modificationDate: date, .posixPermissions: 0], ofItemAtPath: blocked.path)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try files.setAttributes([.modificationDate: date.addingTimeInterval(-60)], ofItemAtPath: good.path)
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: blocked.path)
+        let original = try Tree(root)
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: blocked.path)
         let store = temporaryURL(), manager = try foregroundManager(reopening: store)
         let id = try await server.download("reports", using: manager)
         let first = try await drained(manager, id, expecting: .failed)
@@ -454,6 +463,8 @@ final class FolderTransferIntegrationTests: XCTestCase {
     private struct Tree: Equatable {
         var directories: Set<Data> = []
         var hashes: [Data: SHA256.Digest] = [:]
+        /// SFTP v3 carries whole seconds.
+        var dates: [Data: Int] = [:]
         var bytes: UInt64 = 0
 
         init(_ root: URL) throws { try visit(root, relative: "") }
@@ -485,6 +496,7 @@ final class FolderTransferIntegrationTests: XCTestCase {
                 XCTAssertEqual(info.st_nlink, 1, relative)
                 let data = try Data(contentsOf: url)
                 hashes[key] = SHA256.hash(data: data)
+                dates[key] = info.st_mtimespec.tv_sec
                 bytes += UInt64(data.count)
             } else {
                 XCTFail("Unexpected entry at \(relative)")
@@ -504,6 +516,7 @@ final class FolderTransferIntegrationTests: XCTestCase {
             XCTAssertEqual(copied.hashes.count, hashes.count, file: file, line: line)
             for (path, digest) in hashes {
                 XCTAssertEqual(copied.hashes[path], digest, String(decoding: path, as: UTF8.self), file: file, line: line)
+                XCTAssertEqual(copied.dates[path], dates[path], "Date of " + String(decoding: path, as: UTF8.self), file: file, line: line)
             }
             XCTAssertTrue(row.discoveryComplete, file: file, line: line)
             XCTAssertEqual(row.files, hashes.count, file: file, line: line)
