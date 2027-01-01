@@ -68,25 +68,40 @@ public enum SecretMemory {
 
     /// `fill` writes base64 without white space, and returns its length.
     private static func decoded(capacity: Int, _ fill: (UnsafeMutableRawBufferPointer) -> Int) -> Data? {
-        var length = 0
-        let encoded = data(count: capacity) { length = fill($0) }
-        let symbols = encoded.prefix(length)
-        // Foundation frees what it had decoded, unwiped, when it meets a bad character. BoringSSL decodes
-        // into memory of ours, but is stricter about padding. So it takes all but the last whole group
-        // before any padding, and Foundation the few characters left, which keeps Foundation's answer.
-        let body = symbols.prefix(max(0, (symbols.firstIndex(of: UInt8(ascii: "=")) ?? symbols.endIndex) - symbols.startIndex - 4) / 4 * 4)
-        guard let tail = Data(base64Encoded: symbols.dropFirst(body.count)) else { return nil }
-        var decodes = true
-        let decoded = data(count: body.count / 4 * 3 + tail.count) { bytes in
-            tail.copyBytes(to: UnsafeMutableRawBufferPointer(rebasing: bytes[(body.count / 4 * 3)...]))
-            guard !body.isEmpty else { return }
-            var written = 0
-            decodes = body.withUnsafeBytes {
-                CCryptoBoringSSL_EVP_DecodeBase64(bytes.bindMemory(to: UInt8.self).baseAddress, &written, body.count / 4 * 3,
-                                                  $0.bindMemory(to: UInt8.self).baseAddress, body.count)
-            } == 1
+        var length = 0, required = 0
+        var splitPadding = false
+        let encoded = data(count: capacity) { bytes in
+            length = fill(bytes)
+            // Foundation ignores surplus trailing padding, but requires the last quartet to be complete.
+            var end = length
+            while end > 0, bytes[end - 1] == UInt8(ascii: "=") { end -= 1 }
+            required = (end + 3) / 4 * 4
+            // Foundation also accepts a final "ab=c", yielding the first byte and the value of c.
+            // Decode "abAc" in place of it and discard the middle output byte below.
+            if end >= 4, end == required, bytes[end - 2] == UInt8(ascii: "=") {
+                bytes[end - 2] = UInt8(ascii: "A")
+                splitPadding = true
+            }
         }
-        return decodes ? decoded : nil
+        if length == 0 { return Data() }
+        guard length >= 4, required <= length else { return nil }
+        if required == 0 { return data(count: 1) { _ in } } // Foundation decodes "====" as one zero.
+
+        // Decode every quartet directly into the same wiped allocation, even when the final group
+        // contains only one private byte. A failed decode can leave a partial result here too.
+        var written = 0, success = false
+        let decoded = data(count: required / 4 * 3) { bytes in
+            success = encoded.withUnsafeBytes {
+                CCryptoBoringSSL_EVP_DecodeBase64(bytes.bindMemory(to: UInt8.self).baseAddress, &written, bytes.count,
+                                                  $0.bindMemory(to: UInt8.self).baseAddress, required)
+            } == 1
+            if success, splitPadding {
+                bytes[written - 2] = bytes[written - 1]
+                bytes[written - 1] = 0
+                written -= 1
+            }
+        }
+        return success ? decoded.prefix(written) : nil
     }
 
     /// `text` without white space at either end, sharing its storage. `trimmingCharacters(in:)` copies.
