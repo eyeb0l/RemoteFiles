@@ -27,6 +27,8 @@ public struct ManagedTransfer: Identifiable, Codable, Equatable, Sendable {
     public var state: ManagedTransferState
     /// Bytes the server has confirmed writing.
     public var sentBytes: UInt64
+    /// Missing for local uploads, empty copies and copies with an unknown prefix and no known relay.
+    public internal(set) var copyRoute: CopyRoute?
     public var message: String?
     /// The source's size and modification time when the server's partial copy was written. Nil means
     /// no partial copy is kept there and Retry starts at byte zero.
@@ -42,6 +44,7 @@ public struct ManagedTransfer: Identifiable, Codable, Equatable, Sendable {
     /// when this row is retried, even after a successful cancellation.
     mutating func abandonPartial() {
         if mayHaveBackup { pendingRestoration = true }
+        copyRoute = nil
         partialID = UUID()
         partialVersion = nil
         sentBytes = 0
@@ -180,6 +183,7 @@ public final class TransferManager {
     public private(set) var activeID: UUID?
     public private(set) var activeIDs = Set<UUID>()
     public func isActive(_ id: UUID) -> Bool { activeIDs.contains(id) }
+    public func telemetry(for id: UUID) -> TransferTelemetry? { group?.attempts[id]?.telemetry }
     /// The background coordinator can see the previous result even after a removal or eviction.
     public func group(startedBy id: UUID) -> [ManagedTransfer] {
         if activeID == id { return items.filter { isActive($0.id) } }
@@ -216,6 +220,8 @@ public final class TransferManager {
 
     @MainActor private final class Attempt {
         let handle = UploadHandleState()
+        var telemetry: TransferTelemetry?
+        var route: CopyRoute?
         var task: Task<Void, Never>?
         var returned = false
         var opened = false
@@ -927,6 +933,10 @@ public final class TransferManager {
             var remote = RemoteFileTransferSource(service: streaming, profile: profile, path: path, canonicalRoot: canonicalRoot)
             remote.sameConnection = profile == item.destination
             remote.batch = group.channels?.read
+            remote.reportRoute = { [weak self, weak attempt] route in
+                guard let attempt else { return }
+                await self?.recordRoute(route, id: item.id, attempt: attempt)
+            }
             source = remote
         }
         var request = UploadRequest(directory: item.directory, name: item.filename, conflict: item.conflict,
@@ -1063,6 +1073,22 @@ public final class TransferManager {
         else { await (service as? any RemoteFileService)?.disconnect() }
     }
 
+    private func recordRoute(_ route: CopyRoute, id: UUID, attempt: Attempt) {
+        guard group?.attempts[id] === attempt, !attempt.returned, let index = index(id) else { return }
+        // A small cross-server copy can read the source before it opens the destination.
+        attempt.route = route
+        // A direct suffix proves nothing about a resumed prefix. Any relay, however, rules out
+        // an entirely server-side copy, even when the original manifest had no route.
+        if route == .relayedThroughDevice {
+            let wasDirect = items[index].copyRoute == .directOnServer
+            items[index].copyRoute = route
+            // Retire the old direct claim before streaming, in case the app stops before the next progress save.
+            if wasDirect { persist() }
+        } else if items[index].sentBytes == 0, items[index].copyRoute == nil {
+            items[index].copyRoute = route
+        }
+    }
+
     /// Persist which source version the server's partial copy holds before any of its bytes are sent,
     /// so bytes kept after an interruption are never attributed to a different version.
     private func recordStart(version: TransferSourceVersion, offset: UInt64, id: UUID, attempt: Attempt) {
@@ -1072,6 +1098,9 @@ public final class TransferManager {
         // Kept even for a source that can't be continued from: it marks that the server holds a partial
         // copy, which a cancellation or removal then asks it to drop.
         if items[index].pendingRestoration == false { items[index].pendingRestoration = nil }
+        // A restart discards the old route. A resumed or rename-only job retains any relayed prefix.
+        if offset == 0 { items[index].copyRoute = attempt.route }
+        attempt.telemetry = TransferTelemetry(.init(receivedBytes: offset, totalBytes: version.size))
         items[index].partialVersion = version
         items[index].sentBytes = offset
         // What is being sent is this version. A size read from a folder's list some time ago may not be its.
@@ -1089,6 +1118,7 @@ public final class TransferManager {
     }
     private func updateProgress(_ progress: DownloadProgress, id: UUID, attempt: Attempt) {
         guard group?.attempts[id] === attempt, !attempt.returned, let index = index(id), items[index].state == .transferring else { return }
+        attempt.telemetry?.record(progress)
         items[index].sentBytes = progress.receivedBytes
         // The partial copy is on the server, so after the app is closed mid-transfer the saved count is all
         // the list has to show for it. It is saved every couple of seconds, not for every confirmation, and

@@ -55,7 +55,8 @@ struct TransfersView: View {
                 }
                 Section {
                     ForEach(queue.items) { item in
-                        TransferRow(item: item, isActive: queue.isActive(item.id), canRetry: model.canTransfer,
+                        TransferRow(item: item, telemetry: queue.telemetry(for: item.id),
+                                    isActive: queue.isActive(item.id), canRetry: model.canTransfer,
                                     pause: { model.pauseTransfer(item.id) },
                                     cancel: { queue.cancel(item.id) },
                                     retry: { model.retryTransfer(item, conflict: $0) },
@@ -99,19 +100,57 @@ struct TransfersView: View {
     }
 }
 
-private struct TransferRow: View {
+/// Only visible, active rows need a clock. Expire stale estimates even when the transport falls silent.
+struct TransferTelemetryView: View {
+    let telemetry: TransferTelemetry
+    @Environment(\.dynamicTypeSize) private var typeSize
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let labels = telemetry.snapshot().labels()
+            if !labels.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    if !typeSize.isAccessibilitySize {
+                        Text(labels.joined(separator: " · ")).fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(labels.indices, id: \.self) { Text(labels[$0]) }
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+extension ManagedTransfer {
+    func copyRouteLabel(idiom: UIUserInterfaceIdiom) -> String? {
+        guard isCopy, let copyRoute, state == .transferring || state == .completed else { return nil }
+        switch copyRoute {
+        case .directOnServer:
+            return state == .completed ? "Copied directly on server" : "Copying directly on server"
+        case .relayedThroughDevice:
+            let device = idiom == .pad ? "iPad" : "iPhone"
+            return (state == .completed ? "Relayed" : "Relaying") + " through this " + device
+        }
+    }
+}
+
+struct TransferRow: View {
     @ScaledMetric(relativeTo: .body) private var iconColumn = RemoteFilesStyle.iconColumn
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let item: ManagedTransfer
+    let telemetry: TransferTelemetry?
     let isActive: Bool
     let canRetry: Bool
     let pause: () -> Void
     let cancel: () -> Void
     let retry: (UploadConflictPolicy?) -> Void
     let remove: () -> Void
+    private var progress: DownloadProgress { telemetry?.progress ?? item.progress }
     private var stateText: String {
         switch item.state {
-        case .transferring: return item.progress.transferLabel()
+        case .transferring: return progress.transferLabel()
         case .completed: return item.isCopy ? "Copied" : "Uploaded"
         case .failed where item.nameTaken: return "Name Taken"
         default: return item.state.rawValue.capitalized
@@ -151,7 +190,7 @@ private struct TransferRow: View {
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 2).truncationMode(.middle)
                     Text("\(stateText) · \(route)")
                         .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize || item.state == .transferring ? nil : 1)
                     if let origin {
                         Text(origin).font(.footnote).foregroundStyle(.secondary)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1).truncationMode(.middle)
@@ -166,7 +205,14 @@ private struct TransferRow: View {
                 HStack(spacing: 12) { trailingAction }
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            if item.state == .transferring { ThinProgress(fraction: item.progress.fraction) }
+            if item.state == .transferring {
+                ThinProgress(fraction: progress.fraction)
+                if let telemetry { TransferTelemetryView(telemetry: telemetry) }
+            }
+            if let disclosure = item.copyRouteLabel(idiom: UIDevice.current.userInterfaceIdiom) {
+                Text(disclosure).font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if item.keepsPartialBytes, !item.nameTaken {
                 Text(item.state == .paused ? item.progress.transferLabel() : "\(item.progress.transferLabel()). Retry continues from there.")
                     .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)

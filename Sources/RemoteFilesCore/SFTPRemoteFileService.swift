@@ -3109,6 +3109,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                     if !serverCopy { copyDataRejected.set() }
                 }
                 if !serverCopy, start < version.size {
+                    // Same-channel streaming bypasses RemoteFileTransferSource.send.
+                    await within?.reportRoute?(.relayedThroughDevice)
                     let writer = PipelinedWriter(file: file, offset: start, total: version.size, activity: activity,
                                                  reportInterval: reportInterval, progress: progress)
                     defer { submitted = writer.offset }
@@ -3273,6 +3275,8 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                     // branch handles servers that return SSH_FX_EOF directly.
                     throw RemoteUploadError.sourceChanged
                 }
+                // An advertised extension may still be refused on the first request.
+                if offset == start { await source.reportRoute?(.directOnServer) }
                 offset += length
                 activity.receivedBytes(Int(length))
                 let now = ContinuousClock.now

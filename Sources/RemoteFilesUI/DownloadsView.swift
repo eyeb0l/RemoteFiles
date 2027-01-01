@@ -22,7 +22,8 @@ struct DownloadsView: View {
                 }
                 Section {
                     ForEach(manager.items) { item in
-                        DownloadRow(item: item, isActive: manager.isActive(item.id), canRetry: model.isForeground,
+                        DownloadRow(item: item, telemetry: manager.telemetry(for: item.id),
+                                    isActive: manager.isActive(item.id), canRetry: model.isForeground,
                                     save: {
                                         do { saving = .init(url: try manager.completedURL(item.id)) }
                                         catch { model.errorMessage = error.localizedDescription }
@@ -76,10 +77,11 @@ struct DownloadsView: View {
         }
     }
 }
-private struct DownloadRow: View {
+struct DownloadRow: View {
     @ScaledMetric(relativeTo: .body) private var iconColumn = RemoteFilesStyle.iconColumn
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let item: ManagedDownload
+    let telemetry: TransferTelemetry?
     let isActive: Bool
     let canRetry: Bool
     let save: () -> Void
@@ -88,9 +90,10 @@ private struct DownloadRow: View {
     let cancel: () -> Void
     let retry: () -> Void
     let remove: () -> Void
+    private var progress: DownloadProgress { telemetry?.progress ?? item.progress }
     private var stateText: String {
         switch item.state {
-        case .downloading: return item.progress.sizeLabel()
+        case .downloading: return progress.sizeLabel()
         case .pendingFinalization: return "Waiting for Unlock"
         default: return item.state.rawValue.capitalized
         }
@@ -122,12 +125,21 @@ private struct DownloadRow: View {
                     Text(RemotePath.displayName(item.filename)).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     Text("\(stateText) · \(item.profile.name)")
                         .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize || item.state == .downloading ? nil : 1)
                 }
-                Spacer(minLength: 8)
-                trailingAction
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer(minLength: 8)
+                    trailingAction
+                }
             }
-            if item.state == .downloading { ThinProgress(fraction: item.progress.fraction) }
+            if dynamicTypeSize.isAccessibilitySize {
+                HStack(spacing: 12) { trailingAction }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            if item.state == .downloading {
+                ThinProgress(fraction: progress.fraction)
+                if let telemetry { TransferTelemetryView(telemetry: telemetry) }
+            }
             if item.keepsPartialBytes {
                 let kept = item.progress.sizeLabel(done: "downloaded and") + " kept."
                 Text(item.state == .paused ? kept : kept + " Retry continues from there.")
