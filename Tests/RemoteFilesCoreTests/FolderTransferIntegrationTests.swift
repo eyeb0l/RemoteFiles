@@ -271,6 +271,30 @@ final class FolderTransferIntegrationTests: XCTestCase {
         try original.check(restored.completedURL(id), row: finished)
     }
 
+    func testOnlyAnOpenedFileTimesTheRouteForARestoredDownload() async throws {
+        let server = try await server(), root = server.root.appendingPathComponent("reports")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        for name in ["good", "blocked"] { try Data([1, 2, 3]).write(to: root.appendingPathComponent(name)) }
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: root.appendingPathComponent("blocked").path)
+        let job = FolderTransfer(profile: server.profile, name: "reports", remotePath: root.path, direction: .download,
+                                 trusted: server.keys)
+        let transport = FolderSFTPService(job, server.service), local = try temporaryFolder()
+        addTeardownBlock { await transport.finish() }
+        try await transport.prepare(job)
+        for name in ["missing", "blocked", "good"] {
+            do {
+                _ = try await transport.get(root.path + "/" + name, into: local.appendingPathComponent(name), size: 3, date: nil,
+                                            limit: 3, resume: nil, progress: { _ in })
+                XCTAssertEqual(name, "good")
+            } catch {
+                XCTAssertNotEqual(name, "good", "\(error)")
+                XCTAssertNil(transport.folderTiming.sample, "\(name) was never opened")
+            }
+        }
+        let sample = try XCTUnwrap(transport.folderTiming.sample)
+        XCTAssertGreaterThan(min(sample.lookup, sample.followUp), .zero)
+    }
+
     func testExistingUploadRootIsNeverMergedOrOverwrittenEvenOnRetry() async throws {
         let server = try await server(), manager = try foregroundManager()
         let source = try temporaryFolder(), root = server.root.appendingPathComponent("taken")

@@ -984,6 +984,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     func downloadFolderMember(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL,
                               limit: Int, expectedSize: UInt64?, expectedDate: Date?, resumeVersion: RemoteFileVersion?,
                               batch: SnapshotTransferBatch, attempt: FolderDownloadAttempt? = nil,
+                              timing: FolderTransferTiming? = nil,
                               progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try Task.checkCancellation()
         guard OfflineFolderPin.validPath(canonicalRoot), OfflineFolderPin.validPath(path), destination.isFileURL else {
@@ -1004,7 +1005,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         return try await download(profile: profile, path: path, allowedRoot: canonicalRoot, destination: destination,
                                   limit: limit, progress: progress, canonicalPaths: true, managed: true,
                                   resumeVersion: recorded == nil ? nil : resumeVersion, batch: batch, overlapped: true,
-                                  folderMember: (expectedSize, expectedDate, attempt)).entry
+                                  folderMember: (expectedSize, expectedDate, attempt), timing: timing).entry
     }
 
     private func download(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL,
@@ -1012,7 +1013,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                           managed: Bool = false, resumeVersion: RemoteFileVersion? = nil,
                           started: @escaping ManagedDownloadStartHandler = { _, _ in },
                           batch: SnapshotTransferBatch? = nil, overlapped: Bool = false,
-                          folderMember: FolderDownloadCheck? = nil) async throws
+                          folderMember: FolderDownloadCheck? = nil, timing: FolderTransferTiming? = nil) async throws
         -> (entry: RemoteEntry, hostKeys: ServerHostKeys?) {
         // An extra slot for an empty managed file has no write allowance. The bounded
         // reader still probes for EOF, so even one byte of growth gets a solo retry.
@@ -1032,9 +1033,11 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             defer { batch?.fileEnded() }
             // Validate both arguments before either request can escape.
             let rootPath = try Self.validated(allowedRoot), targetPath = try Self.validated(path)
+            let sent = timing.map { _ in ContinuousClock.now }
             let paths = DownloadPathRequests(root: sftp.sendRealPath(atPath: rootPath),
                                              target: sftp.sendRealPath(atPath: targetPath), failure: check)
             let (root, canonical) = try await paths.resolved()
+            let resolved = timing.map { _ in ContinuousClock.now }
             try Task.checkCancellation()
             if canonicalPaths {
                 guard root.utf8.elementsEqual(allowedRoot.utf8), canonical.utf8.elementsEqual(path.utf8) else {
@@ -1049,6 +1052,8 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 if managed, overlapped, let refusal = ReadOpenRefusal(error) { throw refusal }
                 throw error
             }
+            // Login and channel setup come before the first request here.
+            if let sent, let resolved { timing?.record(lookup: sent.duration(to: resolved), followUp: resolved.duration(to: .now)) }
             do {
                 // This post-OPEN stability check catches durable path replacement before
                 // publication. Atomic confinement still requires a server-side jail or helper.

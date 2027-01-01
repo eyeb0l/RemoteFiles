@@ -517,6 +517,20 @@ final class FolderUploadRecoveryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fixture.part(member)), Data([1]))
     }
 
+    func testOnlyAConfirmedMarkerTimesTheRouteForARestoredUpload() async throws {
+        let fixture = try await fixture(), root = Data()
+        let restored = FolderSFTPService(fixture.service.job, fixture.hosts)
+        addTeardownBlock { await restored.finish() }
+        try await restored.prepare(fixture.service.job)
+        let missing = try await restored.confirm(fixture.remote.path, id: UUID())
+        XCTAssertFalse(missing)
+        XCTAssertNil(restored.folderTiming.sample)
+        let confirmed = try await restored.confirm(fixture.remote.path, id: XCTUnwrap(fixture.directories[root]))
+        XCTAssertTrue(confirmed)
+        let sample = try XCTUnwrap(restored.folderTiming.sample)
+        XCTAssertGreaterThan(min(sample.lookup, sample.followUp), .zero)
+    }
+
     func testInvalidAndOversizedCohortsFailBeforeAnyListing() async throws {
         let fixture = try await fixture()
         let member = try fixture.member("member", Data())

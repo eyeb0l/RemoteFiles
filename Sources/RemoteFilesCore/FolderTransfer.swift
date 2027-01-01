@@ -57,6 +57,9 @@ public struct FolderTransfer: Identifiable, Codable, Equatable, Sendable {
         state = stopped
         message = removalGuidance ?? reason
     }
+    /// True once a file or listing has timed out. The window may have been too wide for the
+    /// server, so every later attempt keeps to the ordinary one.
+    var timedOut: Bool?
     /// Once true the only remaining remote actions are retiring ownership
     /// markers. A retry must never start new files after this point.
     var sealing = false
