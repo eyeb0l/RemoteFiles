@@ -2799,6 +2799,7 @@ private actor FolderControlService: FolderTransferService {
               items[index].state == .preparing || items[index].state == .running else { return }
         items[index].recordStop(.interrupted, reason: reason)
     }
+    func finishLocalWork() {}
     func pause(_ id: UUID) { XCTFail("Unexpected pause") }
     func cancel(_ id: UUID) { XCTFail("Unexpected cancellation") }
     func interrupt(reason: String) async {
@@ -4175,6 +4176,90 @@ private actor FolderControlService: FolderTransferService {
         model.exportingFolder = nil
         model.removeFolderTransfer(download.id)
         XCTAssertTrue(queue.items.isEmpty)
+    }
+
+    func testReleasingAFinishedUploadDoesNotInvalidateAnOpenQuestion() async throws {
+        for releasedFirst in [true, false] {
+            let directory = try temporaryFolder(), root = try temporaryFolder()
+            let setup = try AppModel(directory: directory, fileService: FolderTransferBrowser())
+            let trusted = try await connect(setup, to: server)
+            var upload = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .upload,
+                                        state: .completed, files: 1, completedFiles: 1, bytes: 1, totalBytes: 1,
+                                        discoveryComplete: true, prepared: true, trusted: trusted)
+            upload.reservation = 1
+            upload.sealing = true
+            let local = FolderLocal(root: root, job: upload)
+            try local.create()
+            try JSONEncoder().encode(SavedQueue(revision: 1, items: [upload]))
+                .write(to: root.appendingPathComponent("folders.json"), options: [.atomic, .protected])
+            let gate = AsyncStream<Void>.makeStream()
+            defer { gate.continuation.finish() }
+            let queue = try FolderTransferManager(directory: root, willDelete: { _ in for await _ in gate.stream {} })
+            let model = try managedWindow(queue, directory: directory)
+            await model.load()
+            let question = model.connectionRemoval(for: server), asked = try XCTUnwrap(queue.items.first)
+            XCTAssertTrue(question.requiresConfirmation && question.hasFolderUploads)
+            XCTAssertTrue(question.message.contains("staged folder uploads"))
+            if releasedFirst {
+                gate.continuation.finish()
+                try await waitUntil("the release to be recorded") { queue.items.first?.holdsLocalCopy == false }
+                XCTAssertNotEqual(queue.items.first, asked)
+                XCTAssertEqual(queue.items.first.map(asked.matchesRecord), true)
+                // Nothing on this device is left to lose, so the same connection needs no warning now.
+                let fresh = model.connectionRemoval(for: server)
+                XCTAssertFalse(fresh.hasFolderUploads || fresh.requiresConfirmation)
+                XCTAssertFalse(fresh.message.contains("staged"))
+                XCTAssertTrue(fresh.message.contains("folder upload history"), "Its row still goes")
+            }
+            await model.removeConnection(question)
+            XCTAssertNil(model.errorMessage)
+            XCTAssertNil(model.profile(server.id))
+            gate.continuation.finish()
+            try await waitUntil("the finished upload to leave with its connection") { queue.items.isEmpty }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: local.directory.path))
+        }
+    }
+
+    func testUnlockingFinishesAReleaseRefusedWhileTheDeviceWasLocked() async throws {
+        let directory = try temporaryFolder(), root = try temporaryFolder(), refuse = LockedTestFlag()
+        let trusted = try await connect(try AppModel(directory: directory, fileService: FolderTransferBrowser()), to: server)
+        var upload = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .upload,
+                                    state: .completed, discoveryComplete: true, prepared: true, trusted: trusted)
+        upload.sealing = true
+        try FolderLocal(root: root, job: upload).create()
+        try JSONEncoder().encode(SavedQueue(revision: 1, items: [upload]))
+            .write(to: root.appendingPathComponent("folders.json"), options: [.atomic, .protected])
+        let queue = try FolderTransferManager(directory: root, willDelete: { _ in
+            if refuse.setOnce() { throw CocoaError(.fileWriteNoPermission) }
+        })
+        try await waitUntil("the refused release") { queue.items.first?.message == FolderTransfer.releaseFailure }
+        let session = FolderTransferSession(queue: queue) { _, _, _ in XCTFail("Unexpected folder submission") }
+        // Without a foreground window, only the unlock can start it again.
+        let model = try AppModel(directory: directory, fileService: FolderTransferBrowser(), initiallyForeground: false, folderSession: session)
+        await model.load()
+        XCTAssertEqual(queue.items.first?.holdsLocalCopy, true)
+        NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        try await waitUntil("the release to be recorded") { queue.items.first?.holdsLocalCopy == false }
+        XCTAssertNil(queue.items.first?.message)
+        withExtendedLifetime(model) {}
+    }
+
+    func testARealChangeToAFinishedUploadStillInvalidatesAnOpenQuestion() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        try await connect(model, to: server)
+        var upload = FolderTransfer(profile: server, name: "Scan", remotePath: "/srv/Scan", direction: .upload, state: .completed,
+                                    discoveryComplete: true, prepared: true)
+        upload.sealing = true
+        queue.items = [upload]
+        let question = model.connectionRemoval(for: server)
+        var changed = upload
+        changed.releasedCopy = true
+        changed.skipped = 1
+        queue.items = [changed]
+        await model.removeConnection(question)
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(queue.items, [changed])
+        XCTAssertEqual(model.profile(server.id), server)
     }
 
     func testFailedLocalRemovalNotifiesSharingWindowsAfterConnectionDeletionAndAnotherRemove() async throws {

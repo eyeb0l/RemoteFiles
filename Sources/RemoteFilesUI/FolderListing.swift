@@ -127,7 +127,7 @@ struct FolderListing: Sendable {
         guard let old = rows.first(where: { $0.id.utf8.elementsEqual(source.utf8) })?.entry else { return self }
         var entries = rows.map(\.entry).filter { !$0.path.utf8.elementsEqual(source.utf8) && !$0.path.utf8.elementsEqual(destination.utf8) }
         entries.append(RemoteEntry(name: RemotePath.name(of: destination), path: destination, kind: old.kind, size: old.size,
-                                   modifiedAt: old.modifiedAt, link: old.link))
+                                   modifiedAt: old.modifiedAt, link: old.link, permissions: old.permissions))
         return FolderListing(DirectorySnapshot(path: path, entries: entries), loadedAt: loadedAt)
     }
     func destinationFolders(showHidden: Bool) -> [FolderRow] {

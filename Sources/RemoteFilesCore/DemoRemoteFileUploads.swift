@@ -7,13 +7,22 @@ actor DemoUploads {
     /// Bytes kept for one uploaded file. A larger one is listed with its size and opens as too large.
     static let keptBytes = 8 * 1024 * 1024
     private var files: [RemotePathKey: (entry: RemoteEntry, bytes: Data?)] = [:]
+    /// Modes of sample and uploaded entries. Keep these separate so chmod never replaces file bytes.
+    private var modes: [RemotePathKey: UInt32] = [:]
+    func setMode(_ mode: UInt32, at path: String) { modes[RemotePathKey(path)] = mode }
+    private func withMode(_ entry: RemoteEntry) -> RemoteEntry {
+        var entry = entry
+        entry.permissions = modes[RemotePathKey(entry.path)] ?? entry.permissions
+            ?? (entry.kind == .directory ? 0o755 : entry.kind == .symlink ? 0o777 : 0o644)
+        return entry
+    }
     /// Names taken away, by deleting them or moving them elsewhere.
     private var removed: Set<RemotePathKey> = []
     /// Folders given a new place or name, and the sample folder each still shows.
     private var folders: [RemotePathKey: String] = [:]
 
     /// Puts the sample server back as it started. For tests, which share this one server.
-    func reset() { files = [:]; removed = []; folders = [:] }
+    func reset() { files = [:]; removed = []; folders = [:]; modes = [:] }
 
     func store(_ entry: RemoteEntry, bytes: Data?) {
         let key = RemotePathKey(entry.path)
@@ -29,9 +38,11 @@ actor DemoUploads {
         let here: (String) -> Bool = { RemotePath.parent(of: $0).utf8.elementsEqual(snapshot.path.utf8) }
         let added = files.values.map(\.entry).filter { here($0.path) }
             + folders.keys.filter { here($0.path) }.map { RemoteEntry(name: RemotePath.name(of: $0.path), path: $0.path, kind: .directory) }
-        guard !added.isEmpty || !removed.isEmpty else { return snapshot }
+        guard !added.isEmpty || !removed.isEmpty else {
+            return DirectorySnapshot(path: snapshot.path, entries: snapshot.entries.map(withMode))
+        }
         let replaced = Set(added.map { RemotePathKey($0.path) }).union(removed)
-        return DirectorySnapshot(path: snapshot.path, entries: snapshot.entries.filter { !replaced.contains(RemotePathKey($0.path)) } + added)
+        return DirectorySnapshot(path: snapshot.path, entries: (snapshot.entries.filter { !replaced.contains(RemotePathKey($0.path)) } + added).map(withMode))
     }
 
     /// Whether this path, or a folder it is in, was deleted or moved away.
@@ -70,6 +81,7 @@ actor DemoUploads {
     func remove(_ path: String) {
         let prefix = RemotePath.childPrefix(of: path).utf8
         let inside: (RemotePathKey) -> Bool = { $0.path.utf8.elementsEqual(path.utf8) || $0.path.utf8.starts(with: prefix) }
+        for key in modes.keys where inside(key) { modes[key] = nil }
         for key in files.keys where inside(key) { files[key] = nil }
         for key in folders.keys where inside(key) { folders[key] = nil }
         removed = removed.filter { !inside($0) }
@@ -83,9 +95,13 @@ actor DemoUploads {
         let kept = files.compactMap { key, value in rebased(key.path).map { (key, $0, value) } }
         let gone = removed.compactMap { key in rebased(key.path).map { (key, $0) } }
         let nested = folders.compactMap { key, value in rebased(key.path).map { (key, $0, value) } }
+        let permissions = modes.compactMap { key, value in
+            (key == RemotePathKey(source) ? destination : rebased(key.path)).map { ($0, value) }
+        }
         remove(source)
+        for (path, mode) in permissions { setMode(mode, at: path) }
         for (_, path, value) in kept {
-            let entry = RemoteEntry(name: value.entry.name, path: path, kind: value.entry.kind, size: value.entry.size, modifiedAt: value.entry.modifiedAt)
+            let entry = RemoteEntry(name: value.entry.name, path: path, kind: value.entry.kind, size: value.entry.size, modifiedAt: value.entry.modifiedAt, permissions: value.entry.permissions)
             files[RemotePathKey(path)] = (entry, value.bytes)
         }
         for (_, path) in gone { removed.insert(RemotePathKey(path)) }

@@ -14,11 +14,18 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         await server.service.setProgressInterval(.zero)
         for enabled in [true, false] {
             await server.service.setUsesServerCopyData(enabled)
+            let routes = LockedList<CopyRoute>()
+            source.reportRoute = { routes.add($0) }
             let before = await server.service.metrics(), progress = ProgressRecorder()
             let copy = try await server.service.uploadFile(profile: server.profile,
                 request: .init(directory: server.folder, name: "copy-\(enabled).bin", conflict: .fail,
                                partialName: UploadRequest.partialName(for: UUID()), limit: UInt64(bytes.count)),
-                source: source, started: { _, _ in }, progress: { await progress.record($0) })
+                source: source, started: { _, _ in }, progress: { update in
+                    if update.receivedBytes > 0 {
+                        XCTAssertEqual(routes.values, [enabled ? .directOnServer : .relayedThroughDevice])
+                    }
+                    await progress.record(update)
+                })
             let after = await server.service.metrics(), reports = await progress.values
             XCTAssertEqual(after.serverSideCopies - before.serverSideCopies, enabled ? 1 : 0)
             XCTAssertEqual(after.bytesSent - before.bytesSent, enabled ? 0 : bytes.count)
@@ -27,6 +34,66 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             XCTAssertEqual(reports.last?.isComplete, true)
             if enabled { XCTAssertEqual(reports.map(\.receivedBytes), [0, 8 * 1024 * 1024, UInt64(bytes.count), UInt64(bytes.count)]) }
         }
+    }
+
+    @MainActor func testDirectSuffixPreservesTheRouteOrUnknownOriginOfAResumedPrefix() async throws {
+        try await checkResumedCopyRoute(prefixRoute: nil, useCopyData: true, expected: nil)
+        try await checkResumedCopyRoute(prefixRoute: .directOnServer, useCopyData: true, expected: .directOnServer)
+        try await checkResumedCopyRoute(prefixRoute: .relayedThroughDevice, useCopyData: true, expected: .relayedThroughDevice)
+    }
+
+    @MainActor func testResumingADirectOrLegacyCopyByStreamingRecordsTheRelay() async throws {
+        try await checkResumedCopyRoute(prefixRoute: .directOnServer, useCopyData: false, expected: .relayedThroughDevice)
+        try await checkResumedCopyRoute(prefixRoute: nil, useCopyData: false, expected: .relayedThroughDevice)
+    }
+
+    @MainActor private func checkResumedCopyRoute(prefixRoute: CopyRoute?, useCopyData: Bool, expected: CopyRoute?) async throws {
+        let server = try await connected(name: "Resumed copy")
+        let profile = server.profile, service = server.service
+        let path = server.folder + "/source.bin"
+        let bytes = Self.pattern(128 * 1024), prefix = bytes.prefix(32 * 1024)
+        try bytes.write(to: URL(fileURLWithPath: path))
+        let version = try await service.transferVersion(profile: profile, path: path, canonicalRoot: server.folder)
+        let row = ManagedTransfer(id: UUID(), destination: profile, directory: server.folder, filename: "copy.bin",
+                                  source: .remote(profile: profile, path: path, canonicalRoot: server.folder),
+                                  expectedBytes: version.size, conflict: .fail, state: .transferring,
+                                  sentBytes: UInt64(prefix.count), copyRoute: prefixRoute, partialVersion: version, nameTaken: false)
+        let partial = URL(fileURLWithPath: server.folder + "/" + row.partialName)
+        try prefix.write(to: partial)
+        let directory = try temporaryFolder()
+        let manifest = try JSONEncoder().encode(SavedQueue(revision: 1, items: [row]))
+        if prefixRoute == nil { XCTAssertFalse(String(decoding: manifest, as: UTF8.self).contains("\"copyRoute\"")) }
+        try manifest.write(to: directory.appendingPathComponent(TransferManager.listName))
+        let manager = try TransferManager(directory: directory)
+        XCTAssertEqual(manager.items.first?.state, .interrupted)
+        manager.progressSaveInterval = .seconds(3_600)
+        var offsets: [UInt64] = []
+        manager.didChange = { [weak manager] in
+            guard let manager, let item = manager.items.first, item.state == .transferring,
+                  manager.telemetry(for: item.id) != nil else { return }
+            offsets.append(item.sentBytes)
+            guard item.sentBytes > row.sentBytes else { return }
+            XCTAssertEqual(item.copyRoute, expected)
+            if prefixRoute == .directOnServer, !useCopyData {
+                // A second interruption must not resurrect the old direct claim.
+                let saved = try? TransferManager.files(in: directory).open()
+                XCTAssertEqual(saved?.items.first?.copyRoute, .relayedThroughDevice)
+            }
+        }
+        await service.setUsesServerCopyData(useCopyData)
+        let before = await service.metrics()
+        try manager.retry(row.id, profiles: [profile], service: service)
+        try await waitUntil { manager.activeID == nil }
+        let after = await service.metrics()
+        XCTAssertEqual(offsets.first, row.sentBytes)
+        XCTAssertEqual(offsets.last, version.size)
+        XCTAssertEqual(after.serverSideCopies - before.serverSideCopies, useCopyData ? 1 : 0)
+        XCTAssertEqual(after.bytesSent - before.bytesSent, useCopyData ? 0 : bytes.count - prefix.count)
+        XCTAssertEqual(manager.items.first?.state, .completed)
+        XCTAssertEqual(manager.items.first?.copyRoute, expected)
+        XCTAssertEqual(try TransferManager(directory: directory).items.first?.copyRoute, expected)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: server.folder + "/" + row.filename)), bytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
     }
 
     func testServerCopyRechecksSourceVersionBeforePublishing() async throws {
@@ -2104,6 +2171,9 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(metrics.connections, 1)
         if withoutRemove { XCTAssertEqual(metrics.linkedPublishes, 0) }
         let serverCopy = copyData && !copyDataDenied
+        for index in copied {
+            XCTAssertEqual(manager.items[index].copyRoute, serverCopy ? .directOnServer : .relayedThroughDevice)
+        }
         XCTAssertEqual(metrics.serverSideCopies, serverCopy ? copied.count : 0)
         let streamed = serverCopy ? 0 : copied.reduce(0) { $0 + data[$1].count }
         XCTAssertEqual(metrics.bytesSent, streamed)
@@ -2436,6 +2506,10 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             XCTAssertEqual(written.connections, 1)
             XCTAssertGreaterThanOrEqual(read.foregroundLoans, 1)
             XCTAssertEqual(written.serverSideCopies, copyData ? count - 1 : 0)
+            for item in manager.items {
+                let expectedRoute: CopyRoute? = item.sentBytes == 0 ? nil : (copyData ? .directOnServer : .relayedThroughDevice)
+                XCTAssertEqual(item.copyRoute, expectedRoute)
+            }
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), expected.keys.sorted())
             for (name, bytes) in expected {
                 XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + name)), bytes)

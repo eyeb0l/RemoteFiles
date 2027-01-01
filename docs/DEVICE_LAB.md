@@ -44,6 +44,47 @@ Evidence for each run goes to `~/Library/Logs/RemoteFilesDeviceLab/<time>-<comma
 `.xcresult`, screenshots, crash reports and `summary.json` (device, build stamp and source, per-look results,
 markers the tests printed, what the lab did). Nothing goes to `/private/tmp`, which a reboot clears.
 
+### Direct routes and foreground queue measurements
+
+For `--require-direct` or `--queue-guest`, set `REMOTEFILES_LAB_PEER_UDID` to the selected device's UDID and
+`REMOTEFILES_LAB_PEER` to its unique iOS peer name, preferably the full MagicDNS name. Confirm that mapping
+before the run. An ordinary `doctor` can infer a device type for diagnostics. A direct check requires the explicit
+mapping. Guest runs require the same online, directly connected node ID before and after the test. These two
+observations cannot exclude a temporary route change in between.
+
+On an idle, reserved device, start with `scripts/device-lab.py --device "$UDID" doctor`. For the local component
+on a dedicated simulator, substitute `--simulator "$UDID"` in the commands below and omit the physical check.
+
+```sh
+scripts/device-lab.py --device "$UDID" build --scheme RemoteFilesCoreCI --configuration Release --no-provisioning-updates
+scripts/device-lab.py --device "$UDID" test --queue-screen download
+scripts/device-lab.py --device "$UDID" test --queue-screen upload
+```
+
+Each test runs one direction in the separate lab test host. The lab requires a fresh build and one newly
+generated plan. Before launch it checks the recorded SHA-256 of the plan and of both Release executables
+(`RemoteFilesTestHost` and `RemoteFilesTests`). Rebuild once if the queue receipt lacks these hashes. A busy
+lab lock or locked device stops the sample. The default `component` transport runs real managed queues and scrolling
+lists with immediate local file operations. Its downloads use the serial fallback. For `sftp` on a physical device,
+add `--queue-guest ROOT TAILNET_IP:PORT` only for an assigned, isolated `rfbench` fixture on this Mac. Its owner
+stages the synthetic files, verifies the result and retires the output. See [the fixture contract](../Tests/DeviceAcceptance/QueueScreenTests.swift).
+
+Compare only like versions, platforms and transports. In both versions `elapsedMS` runs from admission of
+100 preselected 8 KiB files to observed queue idle, polled every 5 ms. Listing, file preparation and byte
+verification are outside it. `firstVisibleMS` is the first callback observing multiple visible cells during
+active work. `frames` counts main-run-loop callback intervals. `gapsOverTwiceIdle` counts those longer than
+twice the idle median plus 1 ms, once per gap.
+
+Unversioned samples (v1) ended when a 10 ms poll observed a callback after drain, potentially including extra
+callbacks. Version 2 ends on the first such callback. For each display timestamp interval, divide by the preceding
+effective period (`targetTimestamp - timestamp`), round to the nearest whole slot and count slots beyond the first
+as `estimatedMissedRefreshes`. Exclude unusable pairs and period changes exceeding 5% of the shorter period.
+`estimatedMissedRefreshShare` divides the estimate by the sum of estimated misses and eligible intervals
+(`estimatedRefreshGaps`). These measurements describe scheduling and cannot establish rendered frame rate.
+The lab rejects samples whose callback gap ranks and long-gap count contradict each other or cannot cover
+the elapsed window. On hardware it also compares the reported OS with the refreshed device record when
+available, treating trailing zero version components as equivalent.
+
 ## Suites
 
 - **channel** — `DeviceChannelAcceptanceTests`: cancelling a download, a folder save and a content search;
@@ -91,7 +132,9 @@ effect (for example by polling the server), because the lab acts after the line 
 
 Locks in `~/Library/Developer/RemoteFilesDeviceLab/locks` name their holder. A build is exclusive of installs
 and tests reading its products, and removes the previous build's manifest before it changes them, so nothing
-installs half-built products. One run at a time uses a device, and one uses the fixture's faults and files.
+installs half-built products. The builder fingerprints inputs after acquiring the lock, verifies the snapshot
+against the checkout before generation and takes the acceptance tests from that snapshot.
+One run at a time uses a device, and one uses the fixture's faults and files.
 The lab only installs its own app; it has no way to build or install over the owner's RemoteFiles.
 
 The fixture's daemons listen on loopback and are reached through the proxy on the tailnet address, so a peer

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 #if REMOTEFILES_SFTP_BENCHMARK
 import os
@@ -72,6 +73,22 @@ struct SavedQueueFiles<Item: Codable & Sendable>: Sendable {
         guard bytes.count <= limit else { throw tooLarge }
         if let saved = try? JSONDecoder().decode(SavedQueue<Item>.self, from: bytes) { return saved }
         return .init(revision: 0, items: try JSONDecoder().decode([Item].self, from: bytes))
+    }
+
+    /// Force the saved list to storage before deleting something only it says is finished with.
+    /// The copy beside it comes first: a save that removes it has already replaced the list.
+    func flush() throws {
+        func sync(_ url: URL) throws {
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(fd) }
+            guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        var beside = false
+        do { try sync(unsaved); beside = true } catch let error as POSIXError where error.code == .ENOENT {}
+        // The first save of all may have reached only the copy.
+        do { try sync(list) } catch let error as POSIXError where error.code == .ENOENT && beside {}
+        try sync(list.deletingLastPathComponent())
     }
 
     /// Returns what went wrong, or nil once the list is saved.

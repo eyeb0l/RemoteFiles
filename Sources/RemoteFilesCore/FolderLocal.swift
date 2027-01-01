@@ -43,13 +43,73 @@ struct FolderLocal: Sendable {
     }
 
     func remove() throws {
+        if try Self.holdsDirectory(directory) { try Self.removeTree(directory) }
+    }
+
+    /// Delete a finished upload's staged files. The ledger stays with the row until Remove.
+    func releaseCopy() throws {
+        guard try Self.holdsDirectory(directory) else { return }
+        for part in [contents, partials] where try Self.holdsDirectory(part) { try Self.removeTree(part) }
+    }
+
+    /// False if an earlier attempt already removed it. Anything but a real directory is refused.
+    private static func holdsDirectory(_ url: URL) throws -> Bool {
         var info = stat()
-        if lstat(directory.path, &info) != 0 {
-            if errno == ENOENT { return }
-            throw Self.systemFailure()
+        if lstat(url.path, &info) != 0 {
+            if errno == ENOENT { return false }
+            throw systemFailure()
         }
         guard info.st_mode & S_IFMT == S_IFDIR else { throw FolderTransferFailure.invalid }
-        try FileManager.default.removeItem(at: directory)
+        return true
+    }
+
+    /// Foundation refuses paths beyond PATH_MAX, which a staged copy can have. Work from open
+    /// folders and never follow a link. Nested folders move up to the top and are emptied there,
+    /// so a deep copy can't use up the open files a running transfer needs.
+    private static func removeTree(_ url: URL) throws {
+        let top = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard top >= 0 else { throw systemFailure() }
+        defer { close(top) }
+        try removeEntries(of: top) { name in
+            let folder = openat(top, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard folder >= 0 else { throw systemFailure() }
+            defer { close(folder) }
+            try removeEntries(of: folder) { nested in
+                guard renameatx_np(folder, nested, top, UUID().uuidString, UInt32(RENAME_EXCL)) == 0 else { throw systemFailure() }
+            }
+            guard unlinkat(top, name, AT_REMOVEDIR) == 0 else { throw systemFailure() }
+        }
+        guard rmdir(url.path) == 0 else { throw systemFailure() }
+    }
+
+    /// Unlink every file and link. `folder` must take each folder away.
+    private static func removeEntries(of directory: Int32, folder: (UnsafePointer<CChar>) throws -> Void) throws {
+        let fd = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw systemFailure() }
+        guard let stream = fdopendir(fd) else {
+            let error = systemFailure()
+            close(fd)
+            throw error
+        }
+        defer { closedir(stream) }
+        // Removing names while reading can hide others. Read again until none are left.
+        var found = true
+        while found {
+            found = false
+            rewinddir(stream)
+            while true {
+                errno = 0
+                guard let item = readdir(stream) else {
+                    if errno != 0 { throw systemFailure() }
+                    break
+                }
+                let name = UnsafeRawPointer(item.pointer(to: \.d_name)!).assumingMemoryBound(to: CChar.self)
+                if strcmp(name, ".") == 0 || strcmp(name, "..") == 0 { continue }
+                found = true
+                if item.pointee.d_type == UInt8(DT_DIR) { try folder(name) }
+                else if unlinkat(directory, name, 0) != 0 { throw systemFailure() }
+            }
+        }
     }
 
     func file(_ member: FolderMember) -> URL {
@@ -265,11 +325,22 @@ struct FolderLocal: Sendable {
         }
     }
 
+    /// SFTP v3 dates are whole seconds in a UInt32. Servers without a usable time send zero
+    /// or all ones, so keep the time of saving for those, as for no date at all.
+    private static func setModificationDate(_ date: Date?, on file: URL) throws {
+        guard let date, let seconds = UInt32(exactly: date.timeIntervalSince1970),
+              seconds > 0, seconds < .max else { return }
+        let times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: Int(seconds), tv_nsec: 0)]
+        guard utimensat(AT_FDCWD, file.path, times, AT_SYMLINK_NOFOLLOW) == 0 else { throw systemFailure() }
+    }
+
     /// linkat is an exclusive, atomic publication on the same private volume.
     /// The private name survives until the ledger commits. After a crash, only
     /// the exact same inode under *both* names proves an earlier publication.
     /// The private alias is removed before export, never returned to the user.
-    func published(_ member: FolderMember, publish: Bool, parent expected: DownloadParent) throws -> UInt64? {
+    /// Both names share the date, so the final one never exists without it.
+    func published(_ member: FolderMember, publish: Bool, date: Date? = nil,
+                   parent expected: DownloadParent) throws -> UInt64? {
         let temporary = partial(member)
         return try withParent(of: member, checking: expected) { parent, name in
             var saved = stat()
@@ -283,6 +354,7 @@ struct FolderLocal: Sendable {
             if publish {
                 guard saved.st_nlink == 1, member.size == nil || member.size == size else { throw FolderTransferFailure.conflict }
                 try FileManager.default.protect(temporary)
+                try Self.setModificationDate(date, on: temporary)
                 guard linkat(AT_FDCWD, temporary.path, parent, name, 0) == 0 else { throw Self.systemFailure() }
                 return size
             }

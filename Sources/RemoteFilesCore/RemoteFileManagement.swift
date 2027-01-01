@@ -240,3 +240,48 @@ extension ManagedPath {
         return destination
     }
 }
+
+// MARK: - Permissions
+
+/// A separate capability so read-only transports and managers without chmod never offer Save.
+public protocol RemotePermissionChanging: RemoteFileManaging {
+    /// Change only the nine access bits of this exact listing entry, preserving any special bits.
+    /// Files and directories only. Refuse symlinks and redirected parents at preflight.
+    /// In SFTP v3, LSTAT and path-based SETSTAT are not atomic. A concurrent swap after
+    /// LSTAT can redirect the write. Read the mode back before reporting success, and
+    /// never repeat the write automatically if verification fails.
+    func setPermissions(profile: ConnectionProfile, entry: RemoteEntry, permissions: UInt32) async throws
+}
+
+/// SETSTAT succeeded, but the server did not confirm the requested mode.
+public struct PermissionVerificationError: LocalizedError, Equatable, Sendable {
+    public let expected: UInt32
+    public let actual: UInt32?
+
+    public var errorDescription: String? {
+        if let actual {
+            let modes = String(format: "%04o instead of %04o", actual, expected)
+            return "The server accepted the change but reported permissions of \(modes). Refresh the folder before making another change."
+        }
+        return "The server accepted the change, but the new permissions couldn’t be verified. Refresh the folder before making another change."
+    }
+}
+
+extension RemoteEntry {
+    func permissionTarget() throws -> ManagedPath {
+        guard let target = ManagedPath(path), target.name.utf8.elementsEqual(name.utf8),
+              kind == .file || kind == .directory, exportFilename == nil, canonicalRoot == nil, navigationRoot == nil
+        else { throw RemoteFileError.invalidPath }
+        return target
+    }
+
+    /// A v3 listing supplies no inode. Check all available identity signals before changing a mode.
+    func checkedPermissions(_ requested: UInt32, current: RemoteEntry) throws -> UInt32 {
+        guard current.path.utf8.elementsEqual(path.utf8), current.kind == kind,
+              let mode = current.permissions, mode == permissions,
+              size == nil || size == current.size, modifiedAt == nil || modifiedAt == current.modifiedAt else {
+            throw RemoteFileError.operationFailed("This item has changed. Refresh the folder and check its permissions again.")
+        }
+        return (mode & 0o7000) | (requested & 0o777)
+    }
+}

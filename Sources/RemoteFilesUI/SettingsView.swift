@@ -28,6 +28,13 @@ struct SettingsView: View {
             } footer: {
                 Text(model.demo ? "Return to your own connections." : "Try RemoteFiles with sample files, without connecting to a server.")
             }
+            Section {
+                NavigationLink {
+                    HelpAndDiagnosticsView(model: model, version: version)
+                } label: {
+                    Label("Help & Diagnostics", systemImage: "questionmark.circle")
+                }
+            }
             Section("About") {
                 LabeledContent("Version", value: version)
             }

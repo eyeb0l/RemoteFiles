@@ -108,7 +108,7 @@ public struct Passage: Hashable, Sendable {
 }
 
 public struct RemoteEntry: Identifiable, Hashable, Sendable {
-    public enum Kind: String, Sendable { case directory, file, symlink, other }
+    public enum Kind: String, Codable, Sendable { case directory, file, symlink, other }
     public var id: String { path }
     /// The bytes of the name and of the path, which holds the name again.
     public var nameBytes: Int { name.utf8.count + path.utf8.count }
@@ -116,6 +116,8 @@ public struct RemoteEntry: Identifiable, Hashable, Sendable {
     public let path: String
     public let size: UInt64?
     public let kind: Kind
+    /// POSIX permissions, including special bits but never the file type. Absent on older listings.
+    public internal(set) var permissions: UInt32?
     public let modifiedAt: Date?
     /// What only a few entries have, kept apart so that a folder's rows stay small to hold and to sort.
     private let rare: Rare?
@@ -137,8 +139,9 @@ public struct RemoteEntry: Identifiable, Hashable, Sendable {
     /// For a symbolic link resolved while listing; nil when it was not resolved.
     public var link: LinkResolution? { rare?.link }
     public init(name: String, path: String, kind: Kind, size: UInt64? = nil, modifiedAt: Date? = nil, navigationRoot: String? = nil,
-                exportFilename: String? = nil, link: LinkResolution? = nil, canonicalRoot: String? = nil) {
+                exportFilename: String? = nil, link: LinkResolution? = nil, canonicalRoot: String? = nil, permissions: UInt32? = nil) {
         self.name = name; self.path = path; self.kind = kind; self.size = size; self.modifiedAt = modifiedAt
+        self.permissions = permissions.map { $0 & 0o7777 }
         rare = Rare(navigationRoot: navigationRoot, canonicalRoot: canonicalRoot, exportFilename: exportFilename,
                     headingFragment: nil, openingPage: nil, link: link)
     }
@@ -152,6 +155,7 @@ public struct RemoteEntry: Identifiable, Hashable, Sendable {
     }
     private init(copying entry: RemoteEntry, headingFragment: String?, openingPage: Int?, canonicalRoot: String?, passage: Passage? = nil) {
         name = entry.name; path = entry.path; kind = entry.kind; size = entry.size; modifiedAt = entry.modifiedAt
+        permissions = entry.permissions
         rare = Rare(navigationRoot: entry.navigationRoot, canonicalRoot: canonicalRoot, exportFilename: entry.exportFilename,
                     headingFragment: headingFragment, openingPage: openingPage, link: entry.link, passage: passage ?? entry.passage)
     }
@@ -201,13 +205,51 @@ public struct RemoteEntry: Identifiable, Hashable, Sendable {
     public func followingLink() -> RemoteEntry? {
         guard let target = linkTarget else { return nil }
         return RemoteEntry(name: target.name, path: target.path, kind: target.kind, size: target.size,
-                           modifiedAt: target.modifiedAt, exportFilename: name)
+                           modifiedAt: target.modifiedAt, exportFilename: name, permissions: target.permissions)
+    }
+}
+
+/// Persist listing metadata and confinement. A search passage is transient reader state and
+/// must never put document contents in a listing.
+extension RemoteEntry: Codable {
+    private enum CodingKeys: CodingKey {
+        case name, path, kind, size, modifiedAt, permissions, navigationRoot, exportFilename, link, canonicalRoot, headingFragment, openingPage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let entry = try RemoteEntry(name: values.decode(String.self, forKey: .name), path: values.decode(String.self, forKey: .path),
+                                    kind: values.decode(Kind.self, forKey: .kind), size: values.decodeIfPresent(UInt64.self, forKey: .size),
+                                    modifiedAt: values.decodeIfPresent(Date.self, forKey: .modifiedAt),
+                                    navigationRoot: values.decodeIfPresent(String.self, forKey: .navigationRoot),
+                                    exportFilename: values.decodeIfPresent(String.self, forKey: .exportFilename),
+                                    link: values.decodeIfPresent(LinkResolution.self, forKey: .link),
+                                    canonicalRoot: values.decodeIfPresent(String.self, forKey: .canonicalRoot),
+                                    permissions: values.decodeIfPresent(UInt32.self, forKey: .permissions))
+        let heading = try values.decodeIfPresent(String.self, forKey: .headingFragment)
+        self = try (heading.map(entry.openingHeading) ?? entry).openingPage(values.decodeIfPresent(Int.self, forKey: .openingPage))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(name, forKey: .name)
+        try values.encode(path, forKey: .path)
+        try values.encode(kind, forKey: .kind)
+        try values.encodeIfPresent(size, forKey: .size)
+        try values.encodeIfPresent(modifiedAt, forKey: .modifiedAt)
+        try values.encodeIfPresent(permissions, forKey: .permissions)
+        try values.encodeIfPresent(navigationRoot, forKey: .navigationRoot)
+        try values.encodeIfPresent(exportFilename, forKey: .exportFilename)
+        try values.encodeIfPresent(link, forKey: .link)
+        try values.encodeIfPresent(canonicalRoot, forKey: .canonicalRoot)
+        try values.encodeIfPresent(headingFragment, forKey: .headingFragment)
+        try values.encodeIfPresent(openingPage, forKey: .openingPage)
     }
 }
 
 /// What a symbolic link pointed to when its folder was listed. Like the listing itself, it can be
 /// stale; opening the target reads the server again.
-public indirect enum LinkResolution: Hashable, Sendable {
+public indirect enum LinkResolution: Hashable, Codable, Sendable {
     /// The canonical target, with its own kind, size and modification time.
     case target(RemoteEntry)
     /// The target is missing, or the link is part of a loop.

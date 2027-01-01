@@ -186,6 +186,11 @@ public struct LocalFileTransferSource: TransferSource {
     }
 }
 
+/// How a remote copy's file contents travelled. A same-connection copy can use either route.
+public enum CopyRoute: String, Codable, Sendable {
+    case directOnServer, relayedThroughDevice
+}
+
 /// A file on a server, read over that server's own connection while another connection writes it.
 public struct RemoteFileTransferSource: TransferSource {
     public let service: any RemoteFileStreaming
@@ -197,6 +202,7 @@ public struct RemoteFileTransferSource: TransferSource {
     /// The file is on the server it is being copied to, over the same connection. A transport that can
     /// reads it over the channel it writes on, so the copy needs no second channel.
     var sameConnection = false
+    var reportRoute: (@Sendable (CopyRoute) async -> Void)?
     public init(service: any RemoteFileStreaming, profile: ConnectionProfile, path: String, canonicalRoot: String) {
         self.service = service; self.profile = profile; self.path = path; self.canonicalRoot = canonicalRoot
     }
@@ -208,6 +214,7 @@ public struct RemoteFileTransferSource: TransferSource {
     }
     public func send(from offset: UInt64, expecting version: TransferSourceVersion,
                      to sink: @escaping @Sendable (Data) async throws -> Void) async throws {
+        if offset < version.size { await reportRoute?(.relayedThroughDevice) }
         if let batch, let batched = service as? any BatchedTransferring {
             try await batched.streamFile(profile: profile, path: path, canonicalRoot: canonicalRoot, from: offset,
                                          expecting: version, batch: batch, consume: sink)

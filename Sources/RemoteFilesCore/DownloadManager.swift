@@ -443,6 +443,7 @@ public final class DownloadManager {
         /// Each file until its run has returned, and what it may still write to storage, until it has stopped writing.
         var runs: [UUID: Task<Void, Never>] = [:]
         var reserved: [UUID: Int] = [:]
+        var telemetry: [UUID: TransferTelemetry] = [:]
         var pacing = SmallDownloadPacing()
         var takesMore = true
         /// OPENs can race. Any of the participants in a wider window could be the one refused by the server.
@@ -472,6 +473,9 @@ public final class DownloadManager {
             }
         }
     }
+    /// Live samples follow the running job, independent of the listed size used to reserve storage.
+    public func telemetry(for id: UUID) -> TransferTelemetry? { lane?.telemetry[id] }
+
     private var lastGroup: (leader: UUID, members: Set<UUID>)?
     // iOS can ask how a group ended as soon as the last running row stops, even before
     // the lane drains. Only clean, still-queued deferrals belong to the next group.
@@ -1110,6 +1114,7 @@ public final class DownloadManager {
     /// Save each completion before yielding, handing off or waiting for a close that could outlive
     /// our background time. Return true when the last worker must close the lane.
     private func finish(_ item: ManagedDownload, in lane: Lane) -> Bool {
+        lane.telemetry.removeValue(forKey: item.id)
         lane.reserved.removeValue(forKey: item.id)
         let finished = items.first { $0.id == item.id }
         let state = finished?.state
@@ -1259,6 +1264,9 @@ public final class DownloadManager {
         let beforeRead = arrival != nil && !progress.isComplete && progress.receivedBytes == 0
             && progress.totalBytes == listed && SmallDownloadPacing.Window(listed) != nil
         if let arrival, !beforeRead { lane?.pacing.observe(progress, id: id, listed: listed, at: arrival) }
+        if let lane {
+            lane.telemetry[id, default: TransferTelemetry(progress)].record(progress)
+        }
         items[index].receivedBytes = progress.receivedBytes
         // Keep progress out of disk writes: persist at state transitions only.
         didChange?()

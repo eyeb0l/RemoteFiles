@@ -232,8 +232,11 @@ final class DownloadManagerTests: XCTestCase {
         let next = try manager.enqueue(profile: profile, entry: entry("next.bin"))
         manager.pause(queued)
         try await waitUntil { manager.items.first?.receivedBytes == 3 }
+        XCTAssertNil(manager.items.first?.expectedBytes)
+        XCTAssertEqual(manager.telemetry(for: active)?.snapshot().remainingBytes, 3)
         manager.pause(active)
         try await waitUntil { manager.activeID == nil }
+        XCTAssertNil(manager.telemetry(for: active))
         XCTAssertEqual(manager.items.map(\.state), [.paused, .paused, .completed])
         XCTAssertTrue(manager.items[0].keepsPartialBytes)
         XCTAssertFalse(manager.items[0].isPending)

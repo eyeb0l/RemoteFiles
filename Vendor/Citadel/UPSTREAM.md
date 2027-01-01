@@ -186,6 +186,17 @@ object if a pathname is concurrently replaced. This is defense in depth for path
 no portable handle-relative open operation and this change alone does not make canonicalize-then-open
 atomic.
 
+### Opt-in SFTP benchmark instrumentation
+
+Only builds with `-Xswiftc -DREMOTEFILES_SFTP_BENCHMARK` include `SFTPRequestMetrics`.
+`SFTPClient.sendRequestFuture` records each numbered request at submission and observes the
+same future the caller awaits, including failed writes and channel closure. Counts include
+speculative reads and expected error statuses. INIT/VERSION and SSH negotiation are separate
+from numbered requests. The process-wide sample retains only aggregates by operation,
+without paths, handles, request contents or individual timings. Its latency bins include
+local queuing at the channel, server work and reply processing, so they do not measure
+network round trips alone. Use `start()` and `stop()` around one isolated scenario at a time.
+
 ## RSA and ECDSA identity imports
 
 `ModernIdentityKeys.swift` adds import-only OpenSSH ECDSA P-256/P-384/P-521 parsers
@@ -317,6 +328,11 @@ version 1. The OpenSSH integration tests exercise multi-request copies, resume a
 upload to one slice per round trip. RemoteFiles keeps a window of writes in flight and sizes each one
 itself (32 KiB of data). `SFTPFile.sendSetAttributes(to:)` queues `SSH_FXP_FSETSTAT` the same way, so the
 modification time goes out with the `CLOSE` that follows it. Both fail unless the status is `ok`.
+
+`SFTPClient.setAttributes(at:to:)` exposes the existing path-based `SSH_FXP_SETSTAT` request
+for an explicit permissions change and requires an OK status. RemoteFiles checks the canonical
+parent, full path and link attributes before asking. SFTP v3 cannot make those checks and the
+path-based change atomic.
 
 `SFTPClient.sendPosixRename(at:to:)` sends `posix-rename@openssh.com` and `SFTPClient.hardLink(at:to:)` sends
 `hardlink@openssh.com`, both `SSH_FXP_EXTENDED` requests naming two paths, through a new

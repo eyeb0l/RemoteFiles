@@ -9,12 +9,14 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -356,6 +358,7 @@ class DeviceTests(unittest.TestCase):
         unreachable = dict(device, tunnel="unavailable")
         self.assertIn("not reachable", lab.readiness(unreachable)[0][0])
 
+    @patch.dict(os.environ, REMOTEFILES_LAB_PEER="", REMOTEFILES_LAB_PEER_UDID="")
     def test_tailnet_peer_matches_the_magicdns_name_ios_reports(self):
         status = {"Peer": {"a": {"HostName": "localhost", "DNSName": "test-iphone.example.ts.net.", "OS": "iOS"},
                            "b": {"HostName": "test-ipad", "DNSName": "test-ipad.example.ts.net.", "OS": "iOS"}}}
@@ -749,6 +752,528 @@ class FixtureFileTests(unittest.TestCase):
         (self.server / "files/manifest.sha256").symlink_to(self.canary)
         with self.assertRaises(lab.LabError):
             lab.fixture_text("manifest.sha256")
+
+
+class QueueScreenTests(unittest.TestCase):
+    """Only mock launchers and synthetic strings. No device, simulator, keys or network."""
+    simulator = "11111111-2222-3333-4444-555555555555"
+    sample = {"measurementVersion": 2, "direction": "download", "transport": "component", "platform": "simulator",
+              "verifiedFiles": 100, "bytesPerFile": 8192, "frames": 10, "activeFrames": 9, "visibleFrames": 8, "scrollFrames": 7,
+              "elapsedMS": 200, "enqueueMS": 25, "firstVisibleMS": 35, "maxGapMS": 40.5, "p95GapMS": 40.5,
+              "medianGapMS": 17, "idleMedianMS": 16.6, "gapsOverTwiceIdle": 1, "estimatedRefreshGaps": 9,
+              "excludedRefreshGaps": 1, "estimatedMissedRefreshes": 3, "estimatedMissedRefreshShare": 0.25,
+              "thermalStart": 0, "thermalEnd": 1, "lowPower": False, "systemVersion": "27.2"}
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.device = dict(lab.physical_devices(LISTING)[0], type="iPad", name="Test iPad")
+        self.peer = {"OS": "iOS", "HostName": "localhost", "DNSName": "test-ipad.example.ts.net.", "ID": "node-1",
+                     "Online": True, "CurAddr": "192.0.2.1:5555"}
+        self.route = {"Peer": {"a": self.peer}}
+        stack.enter_context(patch.dict(os.environ, REMOTEFILES_LAB_PEER="test-ipad", REMOTEFILES_LAB_PEER_UDID=self.device["udid"]))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        for name in ("HOME", "LOGS", "GUEST_PARENT"):
+            stack.enter_context(patch.object(lab, name, self.home))
+        for name in ("run", "running_fixture", "authorize", "proxy", "apply_look", "crash_reports", "stream"):
+            stack.enter_context(patch.object(lab, name, side_effect=AssertionError("Unexpected " + name)))
+        self.read_identity = lab.source_identity
+        stack.enter_context(patch.object(lab, "source_identity", return_value={"inputs": "same"}))
+        stack.enter_context(patch.object(lab, "resolve_device", return_value=self.device))
+        stack.enter_context(patch.object(lab, "wait_ready", return_value=self.device))
+        stack.enter_context(patch.object(lab, "devicectl"))
+        stack.enter_context(patch.object(lab, "tailscale_status", return_value=self.route))
+        stack.enter_context(patch.object(lab, "tailnet_address", return_value="100.64.0.1"))
+        stack.enter_context(patch.object(lab, "matching_profiles", return_value=[{}]))
+
+    def write_plan(self, products, sdk, *, overrides=None, v2=False):
+        host = products / f"Release-{sdk}/RemoteFilesTestHost.app"
+        bundle = host / "PlugIns/RemoteFilesTests.xctest"
+        bundle.mkdir(parents=True, exist_ok=True)
+        self.executables = (host / "RemoteFilesTestHost", bundle / "RemoteFilesTests")
+        for binary in self.executables:
+            binary.write_bytes(binary.name.encode())
+        self.source = products / f"RemoteFilesCoreCI_{sdk}27.3-arm64.xctestrun"
+        target = {"BlueprintName": "RemoteFilesTests", "TestHostBundleIdentifier": lab.LAB_BUNDLE + "TestHost",
+                  "TestHostPath": f"__TESTROOT__/Release-{sdk}/RemoteFilesTestHost.app",
+                  "TestBundlePath": "__TESTHOST__/PlugIns/RemoteFilesTests.xctest", **(overrides or {})}
+        self.plan = ({"__xctestrun_metadata__": {"FormatVersion": 2}, "TestConfigurations": [{"TestTargets": [target]}]}
+                     if v2 else {"RemoteFilesTests": target})
+        self.source.write_bytes(plistlib.dumps(self.plan))
+
+    def manifest(self, simulator=True, *, overrides=None, v2=False, **changes):
+        folder = self.home / ("build-simulator" if simulator else "build")
+        sdk = "iphonesimulator" if simulator else "iphoneos"
+        self.write_plan(folder / "DerivedData/Build/Products", sdk, overrides=overrides, v2=v2)
+        details = dict(inputs="same", scheme="RemoteFilesCoreCI", configuration="Release", bundle=lab.LAB_BUNDLE,
+                       packages_sha256="a" * 64, package_resolved_sha256="b" * 64,
+                       queue_executables_sha256={p.name: lab.hashlib.sha256(p.read_bytes()).hexdigest() for p in self.executables},
+                       sdk=sdk, xctestrun=str(self.source), xctestrun_sha256=lab.hashlib.sha256(self.source.read_bytes()).hexdigest())
+        (folder / "manifest.json").write_text(json.dumps({**details, **changes}))
+
+    def run_sample(self, command, log, timeout, on_line):
+        self.assertEqual(command[1], "test-without-building")
+        plan = Path(command[command.index("-xctestrun") + 1])
+        self.assertEqual(plan.stat().st_mode & 0o777, 0o600)
+        target = plistlib.loads(plan.read_bytes())["RemoteFilesTests"]
+        self.environment = target["EnvironmentVariables"]
+        self.assertTrue(lab.lock_holders("build"))
+        self.assertTrue(lab.lock_holders("device-" + (self.simulator if self.record["platform"] == "simulator" else self.device["udid"])))
+        self.assertEqual(bool(lab.lock_holders("fixture")), self.record["transport"] == "sftp")
+        on_line("REMOTEFILES_PUBLIC_KEY=ssh-ed25519 ignored")
+        method = "test" + self.record["direction"].capitalize() + "s"
+        self.assertIn("-only-testing:RemoteFilesTests/QueueScreenTests/" + method, command)
+        log.write_text("DEVICE_QUEUE_SCREEN " + json.dumps(self.record) + "\n"
+                       f"Test Case '-[RemoteFilesTests.QueueScreenTests {method}]' passed (0.3 seconds).\n")
+        return 0, False
+
+    def mock_build(self, sim, existing_only=False, *, count=1, overrides=None, on_lock=None, during_copy=None):
+        # Only the underlying commands are fake. Exercise input enumeration, pin sync and manifest selection.
+        repo = self.home / "repo"
+        overlay = repo / "Tests/DeviceAcceptance/QueueScreenTests.swift"
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text("// mock")
+        (repo / "Tests/RemoteFilesCoreTests").mkdir(parents=True, exist_ok=True)
+        (repo / "Package.resolved").write_text('{"pins":[]}')
+        sdk = "iphonesimulator" if sim else "iphoneos"
+        home = self.home / ("build-simulator" if sim else "build")
+        source = home / "source"
+        products = home / "DerivedData/Build/Products"
+        debug = {"TestHostPath": f"__TESTROOT__/Debug-{sdk}/RemoteFilesTestHost.app"}
+        self.write_plan(products, sdk, overrides=debug)
+        stale = self.source.rename(products / f"RemoteFilesCoreCI_{sdk}27.2-arm64.xctestrun")
+        os.utime(stale, (time.time() + 3600,) * 2)
+        unrelated = products / f"RemoteFiles_{sdk}27.3-arm64.xctestrun"
+        unrelated.touch()
+
+        exclusive = lab.exclusive
+
+        @contextlib.contextmanager
+        def locked(name, **kwargs):
+            with exclusive(name, **kwargs):
+                if on_lock:
+                    on_lock(overlay)
+                yield
+
+        def run(command, **kwargs):
+            if command[0] == "rsync":
+                self.assertTrue(lab.lock_holders("build"))
+                shutil.rmtree(source)
+                shutil.copytree(repo, source)
+                if during_copy:
+                    during_copy(source / overlay.relative_to(repo))
+            elif command[0] == "python3":
+                self.assertEqual(command[2], "scripts/generate-project.py")
+            elif command[:2] == ["git", "hash-object"]:
+                blobs = [lab.hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in kwargs["input"].splitlines()]
+                return SimpleNamespace(stdout="\n".join(blobs))
+            elif command[0] == "git" and command[2] == "ls-files":
+                tree = Path(command[1].removeprefix("--work-tree="))
+                return SimpleNamespace(stdout="\0".join(str(p.relative_to(tree)) for p in tree.rglob("*") if p.is_file()))
+            else:
+                self.fail(f"Unexpected command: {command}")
+
+        def produce(*args, **kwargs):
+            self.assertTrue(lab.lock_holders("build"))
+            self.assertFalse(stale.exists())
+            self.assertTrue(unrelated.exists())
+            if count:
+                self.write_plan(products, sdk, overrides=overrides, v2=sim)
+            if count > 1:
+                stale.write_bytes(self.source.read_bytes())
+            return 0, False
+
+        lab.stream.side_effect = produce
+        lab.run.side_effect = run
+        destination = ["--simulator", self.simulator] if sim else ["--device", "iPad"]
+        with patch.object(lab, "ROOT", repo), patch.object(lab, "modern_python", return_value="python3"), \
+                patch.object(lab, "exclusive", locked), patch.object(lab, "git", side_effect=lambda cmd, *args: "" if cmd == "status" else "test-sha"), \
+                patch.object(lab, "lab_rewrites", return_value=[]), patch.object(lab, "add_lab_idle_timer", return_value=[]):
+            args = destination + ["build", "--scheme", "RemoteFilesCoreCI", "--configuration", "Release", "--jobs", "1"]
+            lab.source_identity.return_value.update(self.read_identity())  # The original checkout when testing this receipt.
+            with patch.object(lab, "source_identity", self.read_identity):
+                return lab.main(args + (["--no-provisioning-updates"] if existing_only else []))
+
+    def test_build_keeps_device_products_separate_and_records_the_pins(self):
+        for sim, existing_only in ((True, False), (False, True), (False, False)):
+            sdk = "iphonesimulator" if sim else "iphoneos"
+            self.assertEqual(self.mock_build(sim, existing_only), 0)
+            command = lab.stream.call_args[0][0]
+            self.assertEqual(command[command.index("-jobs") + 1], "1")
+            self.assertIn("-onlyUsePackageVersionsFromResolvedFile", command)
+            self.assertIn("ENABLE_TESTABILITY=YES", command)
+            self.assertEqual("-allowProvisioningUpdates" in command, not sim and not existing_only)
+            self.assertEqual("CODE_SIGN_IDENTITY=-" in command, sim)
+            manifest, fresh = lab.lab_manifest(False, simulator=sim)
+            self.assertTrue(fresh)
+            self.assertEqual((manifest["sdk"], manifest["xctestrun"]), (sdk, str(self.source)))
+            self.assertEqual(manifest["xctestrun_sha256"], lab.hashlib.sha256(self.source.read_bytes()).hexdigest())
+            self.assertEqual(manifest["queue_executables_sha256"],
+                             {p.name: lab.hashlib.sha256(p.read_bytes()).hexdigest() for p in self.executables})
+            self.assertEqual(manifest["packages_sha256"], lab.hashlib.sha256(b"[]").hexdigest())
+            self.assertEqual(manifest["package_resolved_sha256"], lab.hashlib.sha256(b'{"pins":[]}').hexdigest())
+            self.assertEqual(manifest["suites"], ["QueueScreenTests.swift"])
+        self.assertEqual([call.args for call in lab.resolve_device.call_args_list], [("iPad",), ("iPad",)])
+
+    def test_build_captures_queued_changes_and_uses_only_the_verified_overlay(self):
+        live = self.home / "repo/Tests/DeviceAcceptance/QueueScreenTests.swift"
+        copied = self.home / "build-simulator/source/Tests/RemoteFilesCoreTests/QueueScreenTests.swift"
+        copy = shutil.copy2
+
+        def edit_before_overlay(suite, target):
+            if target == copied.parent:
+                live.write_text("// edited after verification")
+            return copy(suite, target)
+
+        with patch.object(shutil, "copy2", edit_before_overlay):
+            self.assertEqual(self.mock_build(True, on_lock=lambda suite: suite.write_text("// edited while queued")), 0)
+        self.assertEqual(live.read_text(), "// edited after verification")
+        self.assertEqual(copied.read_text(), "// edited while queued")
+        with self.assertRaisesRegex(lab.LabError, "sources differ"):
+            lab.lab_manifest(False, simulator=True)  # A second checkout with the pre-lock contents.
+
+    def test_build_rejects_mixed_or_extra_snapshot_inputs_before_generation(self):
+        home = self.home / "build-simulator"
+        home.mkdir()
+        for edit in (lambda suite: suite.write_text("// changed during copy"),
+                     lambda suite: suite.with_name("Extra.swift").write_text("// new untracked input"),
+                     lambda suite: suite.unlink()):
+            (home / "manifest.json").write_text("{}")
+            lab.run.reset_mock()
+            self.assertNotEqual(self.mock_build(True, during_copy=edit), 0)
+            self.assertFalse((home / "manifest.json").exists())
+            self.assertFalse(any(call.args[0][0] == "python3" for call in lab.run.call_args_list))
+            lab.stream.assert_not_called()
+
+    def test_build_refuses_missing_ambiguous_and_debug_plans(self):
+        for options in ({"count": 0}, {"count": 2}, {"overrides": {"TestHostPath": "__TESTROOT__/Debug-iphonesimulator/RemoteFilesTestHost.app"}}):
+            with self.subTest(options=options):
+                self.assertNotEqual(self.mock_build(True, **options), 0)
+                self.assertFalse((self.home / "build-simulator/manifest.json").exists())
+
+    def test_simulator_uses_its_own_snapshot_and_never_calls_physical_tools(self):
+        self.manifest()
+        self.record = self.sample
+        lab.stream.side_effect = self.run_sample
+        self.assertEqual(lab.main(["--simulator", self.simulator, "test", "--queue-screen", "download"]), 0)
+        self.assertIn("platform=iOS Simulator,id=" + self.simulator, lab.stream.call_args[0][0])
+        for mock in (lab.resolve_device, lab.wait_ready, lab.devicectl, lab.matching_profiles, lab.tailscale_status):
+            mock.assert_not_called()
+        self.assertEqual(self.environment, {lab.QUEUE_SCREEN: "component"})
+        summary = json.loads(next(self.home.glob("*/summary.json")).read_bytes())
+        self.assertEqual(summary["runs"][0]["queue_screen"], self.sample)
+        self.assertEqual(plistlib.loads(self.source.read_bytes()), self.plan)
+        self.assertFalse(list(self.source.parent.glob(".lab-*")))
+
+    def test_guest_passes_only_the_disposable_data_key_under_all_three_locks(self):
+        self.manifest(simulator=False)
+        self.record = dict(self.sample, direction="upload", platform="device", transport="sftp", systemVersion=self.device["os"])
+        lab.stream.side_effect = self.run_sample
+        with tempfile.TemporaryDirectory(prefix="remotefiles-openssh.", dir=self.home) as root:
+            self.keys(Path(root))
+            self.assertEqual(lab.main(["--device", "iPad", "test", "--queue-screen", "upload",
+                                       "--queue-guest", root, "100.64.0.1:2048"]), 0)
+        lab.wait_ready.assert_called_once_with(self.device, 0)
+        lab.matching_profiles.assert_called_once_with(self.device["udid"], lab.LAB_BUNDLE + "TestHost")
+        self.assertEqual(lab.tailscale_status.call_count, 2)
+        self.assertEqual(self.environment[lab.QUEUE_SCREEN], "sftp")
+        self.assertIn("TEST ONLY", self.environment[lab.QUEUE_SCREEN + "_KEY"])
+        self.assertFalse(any(k.startswith("DEVICE_") for k in self.environment))
+        self.assertNotIn("TEST ONLY", str(lab.stream.call_args))
+        self.assertNotIn("TEST ONLY", next(self.home.glob("*/summary.json")).read_text())
+        self.assertFalse(list(self.source.parent.glob(".lab-*")))
+        self.assertIsNone(lab.lock_holders("fixture"))
+
+    def test_physical_measurement_uses_the_refreshed_os_with_only_trailing_zeroes_ignored(self):
+        self.manifest(simulator=False)
+        args = ["--device", "iPad", "test", "--queue-screen", "download"]
+        lab.stream.side_effect = self.run_sample
+        for refreshed, reported, valid in (("27.2.1", "27.2", False), ("27.2", "27.2.1", False),
+                                         ("27.2.0", "27.2", True), ("27.2", "27.2.0", True), ("27.0.0", "27.0", True)):
+            with self.subTest(refreshed=refreshed, reported=reported):
+                before = set(self.home.glob("*/summary.json"))
+                lab.wait_ready.return_value = dict(self.device, os=refreshed)
+                self.record = dict(self.sample, platform="device", systemVersion=reported)
+                self.assertEqual(lab.main(args) == 0, valid)
+                evidence, = set(self.home.glob("*/summary.json")) - before
+                summary = json.loads(evidence.read_bytes())
+                self.assertEqual(summary["device"]["os"], refreshed)
+                self.assertEqual(summary["runs"][0]["queue_screen"], self.record if valid else None)
+
+    def test_guest_refuses_a_missing_host_profile_and_rejects_a_relay_before_or_after_the_run(self):
+        self.manifest(simulator=False)
+        self.record = dict(self.sample, transport="sftp", platform="device", systemVersion=self.device["os"])
+        with tempfile.TemporaryDirectory(prefix="remotefiles-openssh.", dir=self.home) as root:
+            self.keys(Path(root))
+            args = ["--device", "iPad", "test", "--queue-screen", "download", "--queue-guest", root, "100.64.0.1:2048"]
+            lab.matching_profiles.return_value = []
+            self.assertNotEqual(lab.main(args), 0)
+            lab.matching_profiles.return_value = [{}]
+            relay = {"Peer": {"a": dict(self.peer, CurAddr="", Relay="lhr")}}
+            lab.tailscale_status.return_value = relay
+            self.assertNotEqual(lab.main(args), 0)
+            lab.stream.assert_not_called()
+            lab.stream.side_effect = self.run_sample
+            lab.tailscale_status.side_effect = [self.route, relay]
+            self.assertNotEqual(lab.main(args), 0)
+            lab.stream.assert_called_once()
+            samples = [run for p in self.home.glob("*/summary.json") for run in json.loads(p.read_bytes())["runs"]]
+            self.assertEqual([run["status"] for run in samples], ["failed"])
+            self.assertIsNone(samples[0]["queue_screen"])
+
+    def test_direct_requires_a_unique_mapping_to_the_selected_udid(self):
+        def doctor_route():
+            with patch.object(lab, "matching_profiles", return_value=[]), patch.object(lab, "readiness", return_value=[("locked", True)]):
+                checks = lab.device_checks(self.device, self.route, require_direct=True)
+                return next(c["status"] for c in checks if c["check"] == "tailnet")
+
+        self.assertEqual(doctor_route(), "ok")
+        for udid, name in (("", "test-ipad"), ("other", "test-ipad"), (self.device["udid"], ""),
+                           (self.device["udid"], "localhost")):
+            with patch.dict(os.environ, REMOTEFILES_LAB_PEER_UDID=udid, REMOTEFILES_LAB_PEER=name):
+                self.assertEqual(doctor_route(), "fail")
+                with self.assertRaisesRegex(lab.LabError, "no unique mapped peer"):
+                    lab.assert_direct_tailnet(self.device)
+        for invalid in (dict(self.peer, ID=None), dict(self.peer, OS="macOS")):
+            lab.tailscale_status.return_value = {"Peer": {"a": invalid}}
+            with self.assertRaisesRegex(lab.LabError, "no unique mapped peer"):
+                lab.assert_direct_tailnet(self.device)
+        other = dict(self.peer, ID="node-2", DNSName="test-ipad.other.ts.net.")
+        lab.tailscale_status.return_value = {"Peer": {"a": self.peer, "b": other}}
+        with self.assertRaisesRegex(lab.LabError, "no unique mapped peer"):
+            lab.assert_direct_tailnet(self.device)
+        with patch.dict(os.environ, REMOTEFILES_LAB_PEER="TEST-IPAD.EXAMPLE.TS.NET"):
+            self.assertEqual(lab.assert_direct_tailnet(self.device), "node-1")
+        for invalid in (dict(self.peer, Online=False), dict(self.peer, CurAddr=" "), dict(self.peer, Online="false")):
+            lab.tailscale_status.return_value = {"Peer": {"a": invalid}}
+            with self.assertRaisesRegex(lab.LabError, "not direct"):
+                lab.assert_direct_tailnet(self.device)
+
+    def test_guest_rejects_a_different_direct_ipad_in_both_orders_and_a_replaced_peer(self):
+        self.manifest(simulator=False)
+        self.record = dict(self.sample, transport="sftp", platform="device", systemVersion=self.device["os"])
+        other = dict(self.peer, ID="node-2", DNSName="other-ipad.example.ts.net.")
+        relay = dict(self.peer, CurAddr="", Relay="lhr")
+        with tempfile.TemporaryDirectory(prefix="remotefiles-openssh.", dir=self.home) as root:
+            self.keys(Path(root))
+            args = ["--device", "iPad", "test", "--queue-screen", "download", "--queue-guest", root, "100.64.0.1:2048"]
+            for peers in ({"b": other, "a": relay}, {"a": relay, "b": other}):
+                lab.tailscale_status.return_value = {"Peer": peers}
+                self.assertNotEqual(lab.main(args), 0)
+                with patch.dict(os.environ, REMOTEFILES_LAB_PEER="", REMOTEFILES_LAB_PEER_UDID=""):
+                    self.assertNotEqual(lab.main(args), 0)
+            lab.stream.assert_not_called()
+            lab.stream.side_effect = self.run_sample
+            lab.tailscale_status.side_effect = [self.route, {"Peer": {"b": dict(self.peer, ID="new-node")}}]
+            self.assertNotEqual(lab.main(args), 0)
+            lab.stream.assert_called_once()
+            runs = [r for p in self.home.glob("*/summary.json") for r in json.loads(p.read_bytes())["runs"]]
+            self.assertEqual([(r["status"], r["queue_screen"]) for r in runs], [("failed", None)])
+
+    def test_occupied_queue_locks_are_never_waited_out(self):
+        self.manifest(simulator=False)
+        args = ["--device", "iPad", "test", "--queue-screen", "download", "--queue-guest", "unused", "100.64.0.1:2048"]
+        for name in ("build", "fixture", "device-" + self.device["udid"]):
+            with lab.exclusive(name), patch.object(lab.time, "sleep", side_effect=AssertionError("unattended retry")):
+                self.assertNotEqual(lab.main(args), 0)
+        lab.wait_ready.assert_not_called()
+        lab.stream.assert_not_called()
+
+    @staticmethod
+    def keys(root):
+        for name in ("host.pub", "plain.pub"):
+            (root / name).write_text("ssh-ed25519 AAAA disposable\n")
+        (root / "plain").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nTEST ONLY\n-----END OPENSSH PRIVATE KEY-----\n")
+        (root / "plain").chmod(0o600)
+
+    def test_guest_refuses_unsafe_endpoints_files_and_links(self):
+        address = "100.64.0.1:2048"
+        with tempfile.TemporaryDirectory(prefix="remotefiles-openssh.", dir=self.home) as root:
+            folder = Path(root)
+            self.keys(folder)
+            for endpoint in ("localhost:2048", "127.0.0.1:2048", "192.168.1.1:2048", "8.8.8.8:2048",
+                             "100.64.0.2:2048", "100.64.0.1:22", "100.64.0.1:65536", "100.64.0.1:2048/user"):
+                with self.assertRaises(lab.LabError):
+                    lab.queue_guest_environment(root, endpoint)
+            for unsafe in (root + "/..", root + "/.", str(self.home)):
+                with self.assertRaises(lab.LabError):
+                    lab.queue_guest_environment(unsafe, address)
+            key = folder / "plain"
+            key.chmod(0o644)
+            with self.assertRaises(lab.LabError):
+                lab.queue_guest_environment(root, address)
+            key.rename(folder / "other")
+            (folder / "other").chmod(0o600)
+            key.symlink_to("other")
+            with self.assertRaises(lab.LabError):
+                lab.queue_guest_environment(root, address)
+
+    def test_screen_options_cannot_enable_other_actions_or_even_an_implicit_device(self):
+        measure = ["test", "--queue-screen", "download"]
+        sim = ["--simulator", self.simulator]
+        for argv in (measure, sim + ["install"], sim + ["test", "--suite", "ui"], sim + ["build"], sim + measure + ["--require-direct"],
+                     sim + measure + ["--queue-guest", "x", "100.64.0.1:2048"],
+                     ["--simulator", "fake"] + measure, ["test", "--queue-guest", "x", "x", "--suite", "ui"],
+                     ["test", "--only", "Hosted", "--env", lab.QUEUE_SCREEN + "_KEY=bad"],
+                     *[["--device", "iPad"] + measure + option for option in
+                       (["--allow-stale"], ["--env", "OTHER=x"], ["--look", "dark"], ["--suite", "channel"], ["--only", "T"])]):
+            with self.subTest(argv=argv):
+                self.assertNotEqual(lab.main(argv), 0)
+        lab.resolve_device.assert_not_called()
+
+    def test_debug_wrong_platform_and_wrong_host_never_launch(self):
+        args = ["--simulator", self.simulator, "test", "--queue-screen", "download"]
+        for invalid in ({"configuration": "Debug"}, {"sdk": "iphoneos"}, {"scheme": "RemoteFiles"},
+                        {"packages_sha256": None}, {"packages_sha256": "stale"}, {"package_resolved_sha256": None},
+                        {"xctestrun_sha256": None}, {"queue_executables_sha256": None}, {"queue_executables_sha256": {}}):
+            self.manifest(**invalid)
+            self.assertNotEqual(lab.main(args), 0)
+        for overrides in ({"TestHostBundleIdentifier": lab.PRODUCTION_BUNDLE},
+                          {"TestHostPath": "__TESTROOT__/Debug-iphonesimulator/RemoteFilesTestHost.app"},
+                          {"TestHostPath": "__TESTROOT__/Release-iphoneos/RemoteFilesTestHost.app"},
+                          {"TestBundlePath": "__TESTROOT__/Debug-iphonesimulator/RemoteFilesTestHost.app/PlugIns/RemoteFilesTests.xctest"},
+                          {"TestBundlePath": "__TESTHOST__/PlugIns/Different.xctest"}, {"IsUITestBundle": True},
+                          {"UseDestinationArtifacts": True}):
+            for v2 in (False, True):
+                with self.subTest(overrides=overrides, v2=v2):
+                    self.manifest(overrides=overrides, v2=v2)
+                    self.assertNotEqual(lab.main(args), 0)
+        lab.stream.assert_not_called()
+
+    def test_queue_revalidates_the_plan_receipt_location_and_products_at_launch(self):
+        args = ["--simulator", self.simulator, "test", "--queue-screen", "download"]
+        self.manifest()
+        self.source.write_bytes(plistlib.dumps(self.plan, fmt=plistlib.FMT_BINARY))
+        self.assertNotEqual(lab.main(args), 0, "different plan bytes after the build")
+        self.manifest()
+        elsewhere = self.home / self.source.name
+        elsewhere.write_bytes(self.source.read_bytes())
+        self.manifest(xctestrun=str(elsewhere))
+        self.assertNotEqual(lab.main(args), 0, "matching plan outside this build")
+        self.manifest()
+        extra = self.source.with_name("RemoteFilesCoreCI_iphonesimulator27.2-arm64.xctestrun")
+        extra.write_bytes(self.source.read_bytes())
+        self.assertNotEqual(lab.main(args), 0, "ambiguous plans")
+        extra.unlink()
+        for binary in self.executables:
+            with self.subTest(replaced=binary.name):
+                replacement = self.home / binary.name
+                replacement.write_bytes(b"other build")
+                replacement.replace(binary)
+                self.assertNotEqual(lab.main(args), 0, "regular executable replaced at the same path")
+                self.manifest()
+        binary = self.executables[1]
+        binary.unlink()
+        self.assertNotEqual(lab.main(args), 0, "missing test bundle executable")
+        debug = self.home / "Debug"
+        debug.touch()
+        binary.symlink_to(debug)
+        self.assertNotEqual(lab.main(args), 0, "redirected test bundle executable")
+        lab.stream.assert_not_called()
+        self.assertFalse(list(self.source.parent.glob(".lab-*")))
+
+    def test_v2_plan_is_configured_only_for_the_receipted_target(self):
+        self.manifest(v2=True)
+        manifest, _ = lab.lab_manifest(False, simulator=True)
+        with lab.configured_xctestrun(self.source, {lab.QUEUE_SCREEN: "component"}, "sample", queue_manifest=manifest) as plan:
+            target = plistlib.loads(plan.read_bytes())["TestConfigurations"][0]["TestTargets"][0]
+            self.assertEqual(target["EnvironmentVariables"], {lab.QUEUE_SCREEN: "component"})
+        self.assertFalse(plan.exists())
+        self.manifest()
+        with self.assertRaises(lab.LabError), lab.configured_xctestrun(self.source, {lab.QUEUE_SCREEN: "component"}, "sample"):
+            self.fail("unreceipted plan")
+
+    def test_callback_context_and_estimates_are_required_and_consistent(self):
+        def parsed(record):
+            args = SimpleNamespace(queue_screen="download", queue_guest=None, simulator=self.simulator)
+            return lab.queue_screen_result("DEVICE_QUEUE_SCREEN " + json.dumps(record), args)
+
+        self.assertEqual(parsed(self.sample), self.sample)
+        for key in self.sample:
+            record = self.sample.copy()
+            del record[key]
+            with self.subTest(missing=key):
+                self.assertIsNone(parsed(record))
+        for key, values in {
+            "measurementVersion": (1, 2.0), "verifiedFiles": (100.0,), "activeFrames": (10,),
+            "firstVisibleMS": (0, -1, 201, float("nan"), float("inf"), True),
+            "elapsedMS": (246, 1000), "p95GapMS": (39,),
+            "gapsOverTwiceIdle": (-1, 0, True, 1.5, 5, 10, 11), "lowPower": ("false", 0),
+            "thermalStart": (-1, 4, False), "thermalEnd": (1.0, "nominal"), "systemVersion": (None, " ", 27.2),
+            "estimatedRefreshGaps": (False, 0, 8, 10), "excludedRefreshGaps": (-1, True, 2),
+            "estimatedMissedRefreshes": (-1, 2, 3.0), "estimatedMissedRefreshShare": (0.3, 1, False, float("nan")),
+        }.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertIsNone(parsed({**self.sample, key: value}))
+        smooth = dict(self.sample, p95GapMS=25, maxGapMS=25, gapsOverTwiceIdle=0, estimatedMissedRefreshes=0,
+                      estimatedMissedRefreshShare=0, estimatedRefreshGaps=10, excludedRefreshGaps=0)
+        self.assertEqual(parsed(smooth), smooth)
+        # Several missed opportunities can occur in a single callback gap.
+        stall = dict(self.sample, estimatedMissedRefreshes=27, estimatedMissedRefreshShare=0.75)
+        self.assertEqual(parsed(stall), stall)
+
+    def test_timing_window_bounds_use_the_swift_quantile_ranks_and_strict_threshold(self):
+        args = SimpleNamespace(queue_screen="download", queue_guest=None, simulator=self.simulator)
+
+        def check(valid, **changes):
+            record = dict(self.sample, **changes)
+            self.assertEqual(lab.queue_screen_result("DEVICE_QUEUE_SCREEN " + json.dumps(record), args), record if valid else None)
+
+        # Ten gaps: at most six times 17, three times 34.2 and one time 40.5.
+        check(True, elapsedMS=245.1 + 1e-8)
+        check(False, elapsedMS=245.1 + 1e-4)
+        check(True, gapsOverTwiceIdle=4)
+        # With twenty gaps, ranks 11 and 19 are the upper median and p95. Exactly 34 ms is short.
+        twenty = dict(frames=20, idleMedianMS=16.5, estimatedRefreshGaps=19, estimatedMissedRefreshShare=3 / 22)
+        check(True, **twenty, p95GapMS=34, gapsOverTwiceIdle=1)
+        check(False, **twenty, p95GapMS=34, gapsOverTwiceIdle=2)
+        check(False, **twenty, p95GapMS=35, gapsOverTwiceIdle=1)
+        check(True, **twenty, p95GapMS=35, gapsOverTwiceIdle=2)
+        for median, long_count, wrong_count in ((34, 9, 10), (35, 10, 9)):
+            # At least eight of the ten gaps at or above the median are wholly inside the timer.
+            check(False, **twenty, elapsedMS=200, medianGapMS=median, gapsOverTwiceIdle=long_count)
+            check(True, **twenty, elapsedMS=540, medianGapMS=median, gapsOverTwiceIdle=long_count)
+            check(False, **twenty, elapsedMS=540, medianGapMS=median, gapsOverTwiceIdle=wrong_count)
+
+        # The shortest 58 of 60 gaps include ranks 31–40 at >=17, 41–56 above 34 and 57–58
+        # at >=40.5. Their infimum is 795 ms. Apply the same rounding tolerance as at the top.
+        sixty = dict(frames=60, idleMedianMS=16.5, gapsOverTwiceIdle=20, estimatedRefreshGaps=59,
+                     estimatedMissedRefreshShare=3 / 62)
+        check(True, **sixty, elapsedMS=795 - 1e-8)
+        check(False, **sixty, elapsedMS=795 - 1e-4)
+
+    def test_queue_window_allows_both_endpoints_to_cut_through_the_longest_gaps(self):
+        for count in (2, 3, 19, 20, 21, 40, 61, 120):
+            # A late callback across synchronous admission and another just after drain.
+            gaps = [85.5] + [1000 / (60 if i % 2 else 120) for i in range(count - 2)] + [67.25]
+            ordered = sorted(gaps)
+            record = dict(frames=count, idleMedianMS=16.5, gapsOverTwiceIdle=2,
+                          medianGapMS=ordered[count // 2], p95GapMS=ordered[(count * 95 - 1) // 100],
+                          maxGapMS=ordered[-1], elapsedMS=sum(gaps[1:-1]) + 0.01)
+            with self.subTest(count=count):
+                self.assertTrue(lab.consistent_queue_window(record))
+
+    def test_missing_duplicate_or_mislabelled_evidence_fails_even_when_xctest_passes(self):
+        self.manifest()
+        args = ["--simulator", self.simulator, "test", "--queue-screen", "download"]
+        for record in (None, dict(self.sample, verifiedFiles=99), dict(self.sample, transport="sftp"),
+                       dict(self.sample, visibleFrames=0), dict(self.sample, scrollFrames=0), dict(self.sample, frames=2),
+                       dict(self.sample, maxGapMS=0), dict(self.sample, platform="device"), dict(self.sample, activeFrames=9.5),
+                       dict(self.sample, medianGapMS=45), dict(self.sample, enqueueMS=201), dict(self.sample, firstVisibleMS=201),
+                       dict(self.sample, measurementVersion=1), dict(self.sample, estimatedMissedRefreshShare=0),
+                       dict(self.sample, elapsedMS=1000), dict(self.sample, gapsOverTwiceIdle=10),
+                       "duplicate"):
+            def run(command, log, *_, **kwargs):
+                line = "DEVICE_QUEUE_SCREEN " + json.dumps(self.sample if record == "duplicate" else record) + "\n"
+                log.write_text((line * 2 if record == "duplicate" else line if record else "") +
+                               "Test Case '-[RemoteFilesTests.QueueScreenTests testDownloads]' passed (0.3 seconds).\n")
+                return 0, False
+            lab.stream.side_effect = run
+            with self.subTest(record=record):
+                self.assertNotEqual(lab.main(args), 0)
 
 
 class StartAndRunTests(unittest.TestCase):

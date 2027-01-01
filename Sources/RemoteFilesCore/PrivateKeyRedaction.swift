@@ -6,7 +6,7 @@ import Foundation
 /// in any file: an extensionless `id_rsa`, a `.txt` or a log.
 ///
 /// A marker alone hides nothing, since documentation, tests and this repository's source mention
-/// them: a key needs base64 after it. Everything is one forward pass, so hostile input stays linear.
+/// them. A key needs base64 after its marker. Each format is scanned in a forward pass.
 /// This recognizes the formats below, and is not a general secret scanner.
 /// See docs/PRIVATE_KEYS_IN_TEXT.md for the rule and what it misses.
 public enum PrivateKeyRedaction {
@@ -15,20 +15,33 @@ public enum PrivateKeyRedaction {
         public let hiddenKeys: Int
         /// There's nothing in the file but keys, so nothing is left worth showing.
         public let isOnlyKeys: Bool
+        /// The preview must refuse the document because a marker could not be accounted for.
+        let hasUnresolvedMarker: Bool
     }
 
     public static func redact(_ text: String) -> Result {
+        redact(text, refuseBareMarkers: false)
+    }
+
+    /// Fallback previews refuse even a bare marker. Once any key is found, every preview
+    /// must account for the remaining markers, including those of a second, truncated key.
+    static func redact(_ text: String, refuseBareMarkers: Bool) -> Result {
+        func unchanged() -> Result {
+            Result(text: text, hiddenKeys: 0, isOnlyKeys: false,
+                   hasUnresolvedMarker: refuseBareMarkers && (hasKeyMarker(text) || hasPuTTYPrivateField(text)))
+        }
         let bytes = Array(text.utf8)
         guard namesAKey(bytes) || needles.contains(where: { first($0, in: bytes, range: bytes.indices) != nil }) else {
-            return Result(text: text, hiddenKeys: 0, isOnlyKeys: false)
+            return unchanged()
         }
         var finder = Finder(bytes: bytes)
         finder.findPEMBlocks()
         finder.findSSH2Blocks()
         finder.findPuTTYFiles()
         finder.findWrappedKeys()
-        guard finder.keys > 0 else { return Result(text: text, hiddenKeys: 0, isOnlyKeys: false) }
-        return Result(text: finder.maskedText(), hiddenKeys: finder.keys, isOnlyKeys: finder.isOnlyKeys())
+        guard finder.keys > 0 else { return unchanged() }
+        return Result(text: finder.maskedText(), hiddenKeys: finder.keys, isOnlyKeys: finder.isOnlyKeys(),
+                      hasUnresolvedMarker: finder.hasUnresolvedMarker())
     }
 
     /// Whether a line names a private key beside a run of dashes, as every line that opens or closes one does.
@@ -309,6 +322,18 @@ public enum PrivateKeyRedaction {
         /// What a key occupies, markers included. What's outside decides if a file is only keys.
         var spans: [Range<Int>] = []
         var keys = 0
+        var matchedMarkers: [Range<Int>] = []
+
+        // Recognized headers and footers stay visible in maskedText(). Exclude just their
+        // labels from this check, never a whole line or block that could hold another marker.
+        func hasUnresolvedMarker() -> Bool {
+            var remaining = bytes
+            for marker in matchedMarkers {
+                for index in marker { remaining[index] = 0x20 }
+            }
+            let text = String(decoding: remaining, as: UTF8.self)
+            return PrivateKeyRedaction.hasKeyMarker(text) || PrivateKeyRedaction.hasPuTTYPrivateField(text)
+        }
 
         init(bytes: [UInt8]) { self.bytes = bytes }
 
@@ -319,7 +344,10 @@ public enum PrivateKeyRedaction {
                 guard let body = walk(block.body, isTerminated: block.isTerminated) else { continue }
                 let beginLength = "-----BEGIN ".utf8.count + block.label.utf8.count + PrivateKeyRedaction.pemDashes.count
                 let end = block.isTerminated ? endOfMarker(at: block.body.upperBound) : body.last!.upperBound
-                add(body, span: (block.body.lowerBound - beginLength)..<end)
+                let start = block.body.lowerBound - beginLength
+                matchedMarkers.append(start..<block.body.lowerBound)
+                if block.isTerminated { matchedMarkers.append(block.body.upperBound..<end) }
+                add(body, span: start..<end)
             }
         }
 
@@ -337,7 +365,9 @@ public enum PrivateKeyRedaction {
                 var finish = body.last!.upperBound
                 if let end, let closing = PrivateKeyRedaction.first(PrivateKeyRedaction.ssh2Dashes, in: bytes, range: end..<min(bytes.count, end + 80)) {
                     finish = closing + PrivateKeyRedaction.ssh2Dashes.count
+                    matchedMarkers.append(end..<finish)
                 }
+                matchedMarkers.append(begin..<start)
                 add(body, span: begin..<finish)
             }
         }
@@ -348,6 +378,7 @@ public enum PrivateKeyRedaction {
             var position = 0
             while let marker = PrivateKeyRedaction.first(PrivateKeyRedaction.puttyMarker, in: bytes, range: position..<bytes.count) {
                 var privateMasks: [Range<Int>] = [], remainingPrivate: Int?, trailer = 0, seen = 0, end = marker
+                var fields: [Range<Int>] = []
                 PrivateKeyRedaction.forEachLine(in: bytes, range: marker..<bytes.count) { line in
                     seen += 1
                     end = line.range.upperBound
@@ -359,13 +390,13 @@ public enum PrivateKeyRedaction {
                     }
                     if remainingPrivate != nil {
                         trailer += 1
-                        if let value = field(in: line, named: "Private-MAC:") ?? field(in: line, named: "Private-Hash:") {
+                        if let value = field(in: line, named: "Private-MAC:", markers: &fields) ?? field(in: line, named: "Private-Hash:", markers: &fields) {
                             privateMasks.append(value)
                             return false
                         }
                         return trailer < PrivateKeyRedaction.puttyTrailerLines
                     }
-                    if let value = field(in: line, named: "Private-Lines:") {
+                    if let value = field(in: line, named: "Private-Lines:", markers: &fields) {
                         remainingPrivate = count(in: value)
                         return remainingPrivate != nil
                     }
@@ -375,6 +406,7 @@ public enum PrivateKeyRedaction {
                 position = max(end, marker + PrivateKeyRedaction.puttyMarker.count)
                 // A file cut short still has a secret in it, and what follows the last field isn't the key's.
                 guard let last = privateMasks.last else { continue }
+                matchedMarkers += fields
                 add(privateMasks, span: marker..<last.upperBound)
             }
         }
@@ -510,13 +542,15 @@ public enum PrivateKeyRedaction {
             return hidden
         }
 
-        private func field(in line: Line, named name: String) -> Range<Int>? {
+        private func field(in line: Line, named name: String, markers: inout [Range<Int>]) -> Range<Int>? {
             guard let found = PrivateKeyRedaction.first(Array(name.utf8), in: bytes, range: line.range) else { return nil }
             var start = found + name.utf8.count
             while start < line.range.upperBound, bytes[start] == 0x20 { start += 1 }
             var end = start
             while end < line.range.upperBound, PrivateKeyRedaction.isBase64(bytes[end]) { end += 1 }
-            return end > start ? start..<end : nil
+            guard end > start else { return nil }
+            markers.append(found..<(found + name.utf8.count))
+            return start..<end
         }
 
         private func count(in range: Range<Int>) -> Int? {

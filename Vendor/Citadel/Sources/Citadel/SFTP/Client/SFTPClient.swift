@@ -131,9 +131,18 @@ public final class SFTPClient: Sendable {
             //logger.trace("SFTP OUT: \(message.debugRawBytesRepresentation)")
 
             self.responses.responses[requestId] = promise
-            return self.channel.writeAndFlush(request.makeMessage()).flatMap {
+            #if REMOTEFILES_SFTP_BENCHMARK
+            let observation = SFTPRequestMetrics.begin(request)
+            #endif
+            let response = self.channel.writeAndFlush(request.makeMessage()).flatMap {
                 promise.futureResult
             }
+            #if REMOTEFILES_SFTP_BENCHMARK
+            if let observation {
+                response.whenComplete { SFTPRequestMetrics.finish(observation, $0) }
+            }
+            #endif
+            return response
         }
     }
     
@@ -333,6 +342,11 @@ public final class SFTPClient: Sendable {
             guard case .attributes(let attributes) = response else { throw SFTPError.invalidResponse }
             return attributes.attributes
         }
+    }
+
+    /// RemoteFiles: SETSTAT follows links. The caller must check the canonical path and LSTAT first.
+    public func setAttributes(at path: String, to attributes: SFTPFileAttributes) async throws {
+        try Self.requireOK(try await sendRequest(.setstat(.init(requestId: allocateRequestId(), path: path, attributes: attributes))))
     }
 
     /// RemoteFiles: queues REMOVE at once and returns without waiting, so many removals share a round trip.

@@ -205,6 +205,7 @@ struct DeleteConfirmation: ViewModifier {
                 Button(role: .cancel) { cancel() } label: {
                     Text("Cancel").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }
+                .keyboardShortcut(.cancelAction)
             }
             .padding()
             .coversKeyboardCommands()
@@ -325,10 +326,12 @@ struct RenamePrompt: ViewModifier {
                 Button { confirm(name) } label: {
                     Text("Rename").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }
+                .keyboardShortcut(.defaultAction)
                 .disabled(name.isEmpty || name == target.name || error != nil)
                 Button(role: .cancel, action: cancel) {
                     Text("Cancel").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
                 }
+                .keyboardShortcut(.cancelAction)
             }
             .padding()
         }

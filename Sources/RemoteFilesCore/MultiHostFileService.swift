@@ -279,3 +279,9 @@ extension MultiHostFileService: ArrivingMediaDownloading {
                                                       destination: destination, limit: limit, opened: opened, progress: progress)
     }
 }
+
+extension MultiHostFileService: RemotePermissionChanging {
+    public func setPermissions(profile: ConnectionProfile, entry: RemoteEntry, permissions: UInt32) async throws {
+        try await host(profile).setPermissions(profile: profile, entry: entry, permissions: permissions)
+    }
+}

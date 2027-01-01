@@ -460,4 +460,333 @@ import RemoteFilesCore
                              moveSelection: move ? { _ in } : nil, openSelection: open ? {} : nil)
     }
 }
+
+@MainActor final class KeyboardFileManagementTests: XCTestCase {
+    private struct Probe: View {
+        @FocusedValue(\.folderCommands) var folder
+        @FocusedValue(\.keyboardCommandsCovered) var covered
+        let keys: PlainKeyCommands
+        var body: some View {
+            Color.clear.onChange(of: keys.frontmostFolder(folder, covered: covered), initial: true) { _, value in
+                keys.folder = value
+            }
+        }
+    }
+    private let keys = PlainKeyCommands()
+    private let profile = ConnectionProfile(name: "Files", host: "files.invalid", username: "files", identityID: UUID())
+
+    private func show(_ path: String, service: any RemoteFileService = DemoRemoteFileService(delayNanoseconds: 0)) async throws
+        -> (AppModel, TestWindow) {
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
+        model.metadata.connections = [profile]
+        try await model.saveAndLoad()
+        model.routes = [.folder(profile.id, path)]
+        let profile = profile
+        let window = try TestWindow.show(NavigationStack {
+            FolderView(model: model, profile: profile, requestedPath: path)
+        }.background { Probe(keys: keys) })
+        do {
+            keys.attach(try XCTUnwrap(window.rootViewController))
+            try await waitUntil("the current folder's commands") { self.keys.canPerformFileCommand(.copyPath) }
+            return (model, window)
+        } catch {
+            window.close()
+            throw error
+        }
+    }
+
+    private func presentedAlert(in window: UIWindow) async throws -> UIAlertController {
+        try await waitUntil("the question to finish presenting") {
+            guard let alert = window.rootViewController?.presentedViewController as? UIAlertController else { return false }
+            return alert.viewIfLoaded?.window != nil && !alert.isBeingPresented && alert.transitionCoordinator == nil
+        }
+        return try XCTUnwrap(window.rootViewController?.presentedViewController as? UIAlertController)
+    }
+    private func dismiss(_ alert: UIAlertController) async {
+        await withCheckedContinuation { continuation in
+            alert.dismiss(animated: false) { continuation.resume() }
+        }
+    }
+
+    func testEveryCommandYieldsToCoveredContentOfflineFilesEditingAndTabFocus() async throws {
+        struct Host: View {
+            let folder: FolderCommandActions, keys: PlainKeyCommands
+            let covered: Bool
+            var body: some View {
+                ZStack {
+                    Color.clear.focusedSceneValue(\.folderCommands, folder)
+                    if covered { Color.clear.coversKeyboardCommands() }
+                    Probe(keys: keys)
+                }
+            }
+        }
+        let commands = FolderFileCommand.allCases
+        var ran: [FolderFileCommand] = []
+        let folder = FolderCommandActions(context: "folder", refresh: {}, search: {}, toggleHidden: {}, showsHidden: false,
+                                          fileCommands: Set(commands), performFileCommand: { ran.append($0) })
+        let root = UIHostingController(rootView: Host(folder: folder, keys: keys, covered: false))
+        let window = try TestWindow.show(root)
+        defer { window.close() }
+        keys.attach(root)
+        func check(_ enabled: Bool, line: UInt = #line) {
+            ran.removeAll()
+            for command in commands {
+                XCTAssertEqual(keys.canPerformFileCommand(command), enabled, "\(command)", line: line)
+                keys.performFileCommand(command)
+            }
+            XCTAssertEqual(ran, enabled ? commands : [], line: line)
+        }
+        try await waitUntil("the published commands") { self.keys.folder != nil }
+        check(true)
+        root.rootView = Host(folder: folder, keys: keys, covered: true)
+        try await waitUntil("the cover to suppress the commands") { self.keys.folder == nil }
+        check(false)
+        root.rootView = Host(folder: folder, keys: keys, covered: false)
+        try await waitUntil("the cover to leave") { self.keys.folder != nil }
+        check(true)
+        for field in [UITextField(), UISearchTextField(), UITextView()] as [UIView] {
+            let textView = field is UITextView
+            NotificationCenter.default.post(name: textView ? UITextView.textDidBeginEditingNotification : UITextField.textDidBeginEditingNotification, object: field)
+            check(false)
+            NotificationCenter.default.post(name: textView ? UITextView.textDidEndEditingNotification : UITextField.textDidEndEditingNotification, object: field)
+            check(true)
+        }
+        keys.tabPressed(); keys.focusMoved(to: true)
+        check(false)
+        keys.focusMoved(to: false)
+        let scope = UUID()
+        keys.attachOfflineFiles(root, in: scope)
+        check(false)
+        keys.removeOfflineFiles(scope)
+        check(true)
+    }
+
+    func testSystemSelectAllAndEscapeRespectTheSearchResponder() throws {
+        let root = UIViewController(), window = try TestWindow.show(root)
+        defer { window.close() }
+        let keys = PlainKeyCommands.shared, delegate = RemoteFilesAppDelegate()
+        keys.attach(root)
+        let previous = keys.folder, close = keys.closeFind
+        defer { keys.folder = previous; keys.closeFind = close }
+        var selected = false
+        keys.closeFind = nil
+        keys.folder = FolderCommandActions(context: "folder", refresh: {}, search: {}, toggleHidden: {}, showsHidden: false,
+                                           cancelSelection: { selected = false }, fileCommands: [.selectAll],
+                                           performFileCommand: { selected = $0 == .selectAll })
+        let action = #selector(UIResponder.selectAll(_:))
+        XCTAssertTrue(delegate.responds(to: action))
+        delegate.selectAll(nil)
+        XCTAssertTrue(selected)
+        delegate.closeReaderFind(nil)
+        XCTAssertFalse(selected)
+        let search = UISearchTextField()
+        root.view.addSubview(search)
+        XCTAssertTrue(search.becomeFirstResponder())
+        XCTAssertFalse(delegate.responds(to: action))
+        delegate.selectAll(nil)
+        XCTAssertFalse(selected)
+        XCTAssertNil(keys.frontmostCloseFind)
+        search.resignFirstResponder()
+        keys.folder?.fileCommands = []
+        XCTAssertFalse(delegate.responds(to: action))
+    }
+
+    func testDeleteUsesTheCurrentCursorAndLeavesConfirmationInCharge() async throws {
+        let (model, window) = try await show("/Projects/Reports")
+        defer { window.close() }
+        let move = try XCTUnwrap(keys.folder?.moveSelection)
+        move(1)
+        try await waitUntil("a focused directory") { self.keys.canPerformFileCommand(.rename) }
+        XCTAssertFalse(keys.canPerformFileCommand(.download))
+        move(1)
+        try await waitUntil("a focused file") { self.keys.canPerformFileCommand(.download) }
+        let retained = try XCTUnwrap(keys.folder?.performFileCommand)
+        move(1)
+        retained(.delete)
+        retained(.transfers)
+        let alert = try await presentedAlert(in: window)
+        XCTAssertTrue(alert.message?.contains("/Projects/Reports/Linked notes.md") == true)
+        XCTAssertEqual(alert.actions.map(\.style), [.destructive, .cancel])
+        XCTAssertNotEqual(alert.preferredAction?.style, .destructive)
+        XCTAssertFalse(keys.canPerform(try XCTUnwrap(keys.open.action)))
+        XCTAssertFalse(keys.canPerform(try XCTUnwrap(keys.escape.action)))
+        XCTAssertFalse(RemoteFilesAppDelegate().responds(to: #selector(RemoteFilesAppDelegate.noticeTab(_:))))
+        for command in FolderFileCommand.allCases { XCTAssertFalse(keys.canPerformFileCommand(command)) }
+        await dismiss(alert)
+        XCTAssertNil(model.files.deletion)
+        XCTAssertNil(model.sheet)
+    }
+
+    func testSelectAllReplacesHiddenMarksAndOnlyQueuesMatchingFiles() async throws {
+        let (model, window) = try await show("/Projects")
+        defer { window.close() }
+        keys.performFileCommand(.selectAll)
+        try await waitUntil("multiple marks") { self.keys.canPerformFileCommand(.delete) && !self.keys.canPerformFileCommand(.copyPath) }
+        let bar = try XCTUnwrap(window.views(UISearchBar.self).first)
+        func filter(_ text: String) {
+            bar.text = text
+            bar.delegate?.searchBar?(bar, textDidChange: text)
+        }
+        filter(".config")
+        try await waitUntil("the hidden file to be excluded") { !self.keys.canPerformFileCommand(.selectAll) && self.keys.canPerformFileCommand(.delete) }
+        keys.folder?.toggleHidden()
+        try await waitUntil("the hidden file to become visible") { self.keys.canPerformFileCommand(.selectAll) }
+        keys.performFileCommand(.selectAll)
+        try await waitUntil("only the visible file to remain marked and downloadable") {
+            self.keys.canPerformFileCommand(.rename) && self.keys.canPerformFileCommand(.download)
+        }
+        keys.performFileCommand(.download)
+        try await waitUntil("the marked file to be queued") { model.downloads?.items.count == 1 }
+        XCTAssertEqual(model.downloads?.items.map(\.path), ["/Projects/.config"])
+        try await waitUntil("selection mode to end") { self.keys.folder?.cancelSelection == nil }
+    }
+
+    func testFolderOnlyMarksDisableDownloadAndSurviveARetainedCommand() async throws {
+        let (model, window) = try await show("/Projects/Reports")
+        defer { window.close() }
+        keys.performFileCommand(.selectAll)
+        try await waitUntil("the original mixed selection to allow Download") { self.keys.canPerformFileCommand(.download) }
+        let retained = try XCTUnwrap(keys.folder?.performFileCommand)
+
+        let bar = try XCTUnwrap(window.views(UISearchBar.self).first)
+        bar.text = "2026"
+        bar.delegate?.searchBar?(bar, textDidChange: "2026")
+        try await waitUntil("only the 2026 directory visible, with the marked files hidden") {
+            self.keys.canPerformFileCommand(.selectAll) && self.keys.canPerformFileCommand(.download)
+                && window.views(UICollectionView.self).contains { list in
+                    list.focusGroupIdentifier == "dev.iris.RemoteFiles.folder-rows"
+                        && (0..<list.numberOfSections).reduce(0) { $0 + list.numberOfItems(inSection: $1) } == 1
+                }
+        }
+        keys.performFileCommand(.selectAll)
+        try await waitUntil("only the directory marked") { self.keys.canPerformFileCommand(.rename) }
+        XCTAssertFalse(keys.canPerformFileCommand(.download))
+        keys.performFileCommand(.download)
+        retained(.download)
+
+        // Select All clears the cursor. Rename can only get this name from the surviving mark.
+        keys.performFileCommand(.rename)
+        let alert = try await presentedAlert(in: window)
+        XCTAssertEqual(alert.title, "Rename")
+        XCTAssertEqual(alert.textFields?.first?.text, "2026")
+        XCTAssertTrue(try XCTUnwrap(model.downloads).items.isEmpty)
+        await dismiss(alert)
+    }
+
+    func testDownloadSkipsDirectoriesAndKeepsTheCanonicalFolderForEachFile() async throws {
+        let (model, window) = try await show("/Projects/Reports")
+        defer { window.close() }
+        keys.performFileCommand(.selectAll)
+        try await waitUntil("the marked rows") { self.keys.canPerformFileCommand(.download) }
+        keys.performFileCommand(.download)
+        try await waitUntil("the eligible files") { model.downloads?.items.count == 3 }
+        let items = try XCTUnwrap(model.downloads?.items)
+        XCTAssertEqual(Set(items.map(\.filename)), ["Heading notes.md", "Linked notes.md", "Weekly review.md"])
+        XCTAssertTrue(items.allSatisfy { $0.canonicalRoot == "/Projects/Reports" })
+    }
+
+    func testNewFolderOpensAnEmptyPromptAndBlocksOtherCommands() async throws {
+        let (model, window) = try await show("/Projects/Reports")
+        defer { window.close() }
+        keys.performFileCommand(.newFolder)
+        let alert = try await presentedAlert(in: window)
+        XCTAssertEqual(alert.title, "New Folder")
+        XCTAssertEqual(alert.textFields?.first?.text, "")
+        XCTAssertEqual(alert.actions.map(\.style), [.default, .cancel])
+        XCTAssertFalse(try XCTUnwrap(alert.actions.first).isEnabled)
+        for action in FolderFileCommand.allCases { XCTAssertFalse(keys.canPerformFileCommand(action)) }
+        await dismiss(alert)
+        XCTAssertNil(model.sheet)
+    }
+
+    func testRenameStartsWithTheFocusedNameAndBlocksOtherCommands() async throws {
+        let (model, window) = try await show("/Projects/Reports")
+        defer { window.close() }
+        try XCTUnwrap(keys.folder?.moveSelection)(1)
+        try await waitUntil("a row to rename") { self.keys.canPerformFileCommand(.rename) }
+        keys.performFileCommand(.rename)
+        let alert = try await presentedAlert(in: window)
+        XCTAssertEqual(alert.title, "Rename")
+        XCTAssertEqual(alert.textFields?.first?.text, "2026")
+        XCTAssertEqual(alert.actions.map(\.style), [.default, .cancel])
+        XCTAssertFalse(try XCTUnwrap(alert.actions.first).isEnabled)
+        for action in FolderFileCommand.allCases { XCTAssertFalse(keys.canPerformFileCommand(action)) }
+        await dismiss(alert)
+        XCTAssertNil(model.sheet)
+    }
+
+    func testSelectionDeleteAsksAboutEveryMarkedRowBeforeDoingAnyWork() async throws {
+        let (model, window) = try await show("/Projects/Reports")
+        defer { window.close() }
+        keys.performFileCommand(.selectAll)
+        try await waitUntil("the marked rows") { self.keys.canPerformFileCommand(.delete) }
+        XCTAssertFalse(keys.canPerformFileCommand(.rename))
+        keys.performFileCommand(.delete)
+        let alert = try await presentedAlert(in: window)
+        XCTAssertEqual(alert.title, "Delete 4 Items?")
+        XCTAssertEqual(alert.actions.map(\.style), [.destructive, .cancel])
+        await dismiss(alert)
+        XCTAssertNil(model.files.deletion)
+    }
+
+    func testEmptyFolderAllowsCreationAndTransfersButDisconnectedCommandsAreInert() async throws {
+        let (model, window) = try await show("/Projects/Empty")
+        defer { window.close() }
+        XCTAssertEqual(keys.folder?.fileCommands, [.newFolder, .upload, .copyPath, .transfers])
+        let retained = try XCTUnwrap(keys.folder?.performFileCommand)
+        model.connectionStates[profile.id] = "Disconnected"
+        retained(.transfers)
+        XCTAssertNil(model.sheet)
+        try await waitUntil("the disconnected folder") { self.keys.folder?.fileCommands.isEmpty == true }
+        model.markConnected(profile.id)
+        try await waitUntil("the reconnected folder") { self.keys.canPerformFileCommand(.transfers) }
+        keys.performFileCommand(.transfers)
+        guard case .transfers = model.sheet else { return XCTFail("Expected the Transfers sheet") }
+    }
+
+    func testConflictLeavesCancelTabAndConfirmationWithTheDialog() async throws {
+        struct Host: View {
+            @State var prompt: TransferConflictPrompt?
+            var body: some View {
+                Color.clear.transferConflictDialog($prompt).onAppear {
+                    prompt = .init(names: ["report.txt"], total: 2, resolve: { _ in XCTFail("No choice was made") }, cancel: {})
+                }
+            }
+        }
+        let root = UIHostingController(rootView: Host())
+        let window = try TestWindow.show(root)
+        defer { window.close() }
+        keys.attach(root)
+        keys.folder = FolderCommandActions(context: "folder", refresh: {}, search: {}, toggleHidden: {}, showsHidden: false,
+                                           moveSelection: { _ in }, openSelection: {}, cancelSelection: {},
+                                           fileCommands: Set(FolderFileCommand.allCases), performFileCommand: { _ in XCTFail() })
+        let alert = try await presentedAlert(in: window)
+        XCTAssertEqual(alert.actions.map(\.style), [.destructive, .default, .default, .cancel])
+        XCTAssertNotEqual(alert.preferredAction?.style, .destructive)
+        for key in [keys.open, keys.escape, keys.next, keys.previous] + keys.tabs {
+            XCTAssertFalse(keys.canPerform(try XCTUnwrap(key.action)))
+        }
+        for command in FolderFileCommand.allCases {
+            XCTAssertFalse(keys.canPerformFileCommand(command))
+            keys.performFileCommand(command)
+        }
+        await dismiss(alert)
+    }
+
+    func testReadOnlyServiceCannotOfferWrites() async throws {
+        struct ReadOnly: FakeFileService {
+            func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
+                .init(path: "/canonical", entries: [.init(name: "a", path: "/canonical/a", kind: .file)])
+            }
+            func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
+                throw RemoteFileError.unsupportedFile
+            }
+        }
+        let (_, window) = try await show(".", service: ReadOnly())
+        defer { window.close() }
+        keys.folder?.moveSelection?(1)
+        try await waitUntil("the read-only file") { self.keys.canPerformFileCommand(.download) }
+        XCTAssertEqual(keys.folder?.fileCommands, [.copyPath, .download])
+    }
+}
 #endif

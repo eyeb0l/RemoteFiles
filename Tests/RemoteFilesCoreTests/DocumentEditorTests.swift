@@ -1161,7 +1161,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         let listing = FolderListing(DirectorySnapshot(path: "/docs", entries: [
             RemoteEntry(name: RemotePath.name(of: composed), path: composed, kind: .file, size: 1),
             RemoteEntry(name: RemotePath.name(of: decomposed), path: decomposed, kind: .file, size: 2),
-            RemoteEntry(name: "other.txt", path: "/docs/other.txt", kind: .file),
+            RemoteEntry(name: "other.txt", path: "/docs/other.txt", kind: .file, permissions: 0o640),
         ]))
         let without = listing.removing([RemotePathKey(composed)])
         XCTAssertEqual(without.rows.count, 2)
@@ -1172,6 +1172,7 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
         let renamed = listing.renaming("/docs/other.txt", to: "/docs/a first.txt")
         XCTAssertEqual(renamed.rows.count, 3)
         XCTAssertEqual(renamed.rows.first?.entry.name, "a first.txt")
+        XCTAssertEqual(renamed.rows.first?.entry.permissions, 0o640)
         XCTAssertFalse(renamed.rows.contains { $0.entry.name == "other.txt" })
         XCTAssertEqual(listing.renaming("/docs/missing", to: "/docs/x").rows.count, 3)
     }

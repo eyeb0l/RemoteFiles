@@ -121,6 +121,9 @@ struct FolderTransfersView: View {
         var id: UUID { item.id }
         var title: String { "\(removing ? "Remove" : "Cancel") “\(RemotePath.displayName(item.name))”?" }
         var message: String {
+            if removing, !item.holdsLocalCopy {
+                return "This removes the transfer and its history from this device. Uploaded files will stay on the server."
+            }
             if removing {
                 return item.direction == .upload
                     ? "This removes the transfer and any staged files from this device. Uploaded files, partial files and hidden recovery markers on the server will stay there."
