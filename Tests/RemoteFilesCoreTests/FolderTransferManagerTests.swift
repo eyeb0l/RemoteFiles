@@ -4295,12 +4295,14 @@ extension FolderTransferManagerTests {
             XCTAssertEqual(try Data(contentsOf: locations.payload.appendingPathComponent("a")), Data([5]))
             XCTAssertTrue(files.fileExists(atPath: locations.ledger.path))
             XCTAssertEqual(deleted.value, 0)
+            // Coming back saves the failed row where nothing recorded the completion. Otherwise it's still refused.
+            XCTAssertEqual(queue.persistenceError == nil, recovery == .retryWithoutFallback)
+            XCTAssertEqual(files.fileExists(atPath: fallback.path), recovery != .retryWithoutFallback)
 
             if recovery == .relaunch {
                 let receipt = try await released(item.id, in: try manager(directory))
                 XCTAssertEqual(receipt.state, .completed)
             } else {
-                if recovery == .retryWithoutFallback { try files.removeItem(at: fallback) }
                 queue.writeList = write
                 try start(failed, in: queue, service: server)
                 let receipt = try await released(item.id, in: queue)
@@ -4510,10 +4512,14 @@ extension FolderTransferManagerTests {
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(turns.values, rows.map(\.id.uuidString))
         XCTAssertEqual(queue.items.first?.message, FolderTransfer.releaseFailure)
+        try queue.remove(rows[2].id)
+        try await waitUntil("the removal") { queue.items.count == 2 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(turns.values, (rows + [rows[2]]).map(\.id.uuidString), "Removing another doesn’t repeat it either")
         _ = allow.setOnce()
         queue.setForeground(true, sceneID: UUID())
         _ = try await released(rows[0].id, in: queue)
-        XCTAssertEqual(turns.values, rows.map(\.id.uuidString) + [refused])
+        XCTAssertEqual(turns.values, (rows + [rows[2], rows[0]]).map(\.id.uuidString))
     }
 
     func testOnlyAFinishedOrRetiringUploadCanSayItsCopyHasGone() throws {

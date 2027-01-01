@@ -18,15 +18,16 @@ private final class DownloadSceneRegistration {
     /// The queue of uploads and copies, which this window is counted in as it is in the downloads'.
     let transfers: TransferManager?
     private let protectedDataObserver: NSObjectProtocol
-    init(manager: DownloadManager, transfers: TransferManager?) {
+    init(manager: DownloadManager, transfers: TransferManager?, folders: (any FolderTransferQueue)?) {
         self.manager = manager; self.transfers = transfers
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
-        ) { [weak manager, weak transfers] _ in
+        ) { [weak manager, weak transfers, weak folders] _ in
             Task { @MainActor in
                 manager?.finalizePendingDownloads()
                 manager?.saveIfUnsaved()
                 transfers?.saveIfUnsaved()
+                folders?.finishLocalWork()
             }
         }
     }
@@ -195,16 +196,20 @@ struct ConnectionRemoval: Identifiable, Sendable {
     var hasDownloads: Bool { !downloads.isEmpty || folderDownloads > 0 }
     /// A finished upload without its copy leaves with the connection too, but there is nothing to recover.
     var hasFolderUploads: Bool { folders.contains { $0.direction == .upload && $0.holdsLocalCopy } }
+    private var releasedUploads: Bool { folders.contains { $0.direction == .upload && !$0.holdsLocalCopy } }
     var requiresConfirmation: Bool { hasDownloads || hasFolderUploads }
     var message: String {
         let count = downloads.count, folders = folderDownloads
-        let explanation: String
+        var explanation: String
         if folders > 0 {
             explanation = "Downloads for this connection include \(folders) \(folders == 1 ? "folder" : "folders") and \(count) individual \(count == 1 ? "file" : "files"). Keeping them lets you save completed copies to Files."
         } else if count > 0 {
             explanation = "\(count) \(count == 1 ? "file" : "files") downloaded from it \(count == 1 ? "is" : "are") on this device."
         } else {
             explanation = "This removes the saved connection, its reading history, search indexes and unsaved drafts."
+        }
+        if releasedUploads, folders == 0 || hasFolderUploads {
+            explanation += " The connection’s folder upload history is removed from this device."
         }
         if hasFolderUploads {
             return explanation + " Deleting the connection removes staged folder uploads from this device. You can’t recover them afterwards. Uploaded files, partial files and hidden recovery markers stay on the server."
@@ -917,7 +922,7 @@ final class AppModel {
                 coordinator.update(manager)
             }
             if downloadSceneRegistration?.manager !== manager || downloadSceneRegistration?.transfers !== queue {
-                downloadSceneRegistration = DownloadSceneRegistration(manager: manager, transfers: queue)
+                downloadSceneRegistration = DownloadSceneRegistration(manager: manager, transfers: queue, folders: folderSession?.queue)
             }
             manager.setForeground(isForeground, sceneID: downloadSceneRegistration?.id)
             queue?.setForeground(isForeground, sceneID: downloadSceneRegistration?.id)

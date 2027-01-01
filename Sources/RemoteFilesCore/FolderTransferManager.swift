@@ -114,6 +114,13 @@ public final class FolderTransferManager {
     public func setForeground(_ foreground: Bool, sceneID: UUID) {
         guard foreground else { return removeScene(sceneID) }
         scenes.insert(sceneID)
+        finishLocalWork()
+    }
+
+    /// The list and the copies can't be reached while the device is locked. This saves and deletes what had to
+    /// wait: when the app comes to the front, and when iOS says they can be reached, which can be the later of the two.
+    public func finishLocalWork() {
+        if persistenceError != nil { try? persist() }
         releaseCopies()
     }
 
@@ -253,6 +260,7 @@ public final class FolderTransferManager {
             // fallback with a running row or repeat the transfer.
             if let fallbackResult, fallbackResult.saved.state == .completed, fallbackResult.displayed == job {
                 try commitPrimary(items)
+                releaseCopies()
                 return
             }
             next.state = .running
@@ -428,37 +436,45 @@ public final class FolderTransferManager {
         }
     }
 
+    @ObservationIgnored private var releasing: UUID?
+    /// Copies that couldn't be deleted since the last `releaseCopies`, so that a pass tries each once.
+    @ObservationIgnored private var refusedReleases: Set<UUID> = []
+
     /// Delete the staged copies of finished uploads. The saved rows are the only record of the
     /// decision, so a launch finishes whatever a termination left and nothing asks the server.
     private func releaseCopies() {
+        refusedReleases = []
+        releaseNext()
+    }
+
+    /// Each release starts the next, so that Remove waits for one copy and not for all of them.
+    private func releaseNext() {
         // A fallback or a failed save leaves unknown which rows would survive a relaunch.
-        guard worker == nil, fallbackResult == nil, persistenceError == nil else { return }
-        let pending = items.filter {
-            $0.releasesCopy && $0.holdsLocalCopy && !removing.contains($0.id) && !releasing.contains($0.id)
-        }.map { ($0.id, FolderLocal(root: directory, job: $0)) }
-        guard !pending.isEmpty else { return }
-        releasing.formUnion(pending.map(\.0))
+        guard releasing == nil, worker == nil, fallbackResult == nil, persistenceError == nil,
+              let job = items.first(where: {
+                  $0.releasesCopy && $0.holdsLocalCopy && !removing.contains($0.id) && !refusedReleases.contains($0.id)
+              }) else { return }
+        releasing = job.id
+        let paths = FolderLocal(root: directory, job: job)
         deleteInTurn { [self] in
-            // A power failure must not keep the deletion and lose the completed row. Retry needs the copy.
-            let flushed = Result { try flushList(files) }
-            for (id, paths) in pending {
-                do {
-                    try flushed.get()
-                    try await willDelete(paths)
-                    try paths.releaseCopy()
-                    await finishRelease(id, succeeded: true)
-                } catch { await finishRelease(id, succeeded: false) }
-            }
+            do {
+                // A power failure must not keep the deletion and lose the completed row. Retry needs the copy.
+                try flushList(files)
+                try await willDelete(paths)
+                try paths.releaseCopy()
+                await finishRelease(job.id, succeeded: true)
+            } catch { await finishRelease(job.id, succeeded: false) }
         }
     }
 
-    @ObservationIgnored private var releasing: Set<UUID> = []
     private func finishRelease(_ id: UUID, succeeded: Bool) {
-        releasing.remove(id)
+        releasing = nil
+        defer { releaseNext() }
+        // Nothing changed on disk after a failure. The next foreground, transfer or launch tries again.
+        if !succeeded { refusedReleases.insert(id) }
         // Remove may have retired the row in the meantime. Its own deletion comes next.
         guard let index = items.firstIndex(where: { $0.id == id }), items[index].releasesCopy else { return }
         items[index].message = succeeded ? nil : FolderTransfer.releaseFailure
-        // Nothing changed on disk after a failure. The next foreground, transfer or launch tries again.
         guard succeeded else { return }
         items[index].releasedCopy = true
         try? persist()
@@ -473,6 +489,8 @@ public final class FolderTransferManager {
             items[index].message = "Couldn’t remove local files. " + error
         } else { items.remove(at: index) }
         try? persist()
+        // That save can have promoted a finished upload from the fallback. A refused copy waits for its next pass.
+        releaseNext()
     }
 
     private func nextSnapshot(_ rows: [FolderTransfer]) throws -> SavedQueue<FolderTransfer> {
@@ -508,7 +526,6 @@ public final class FolderTransferManager {
         persistenceError = nil
         fallbackResult = nil
         items = snapshot.items
-        releaseCopies()
     }
 
     private func writeSnapshot() throws -> (error: String?, stored: Bool) {

@@ -13,6 +13,7 @@ import RemoteFilesCore
     var isForeground: Bool { get }
     func setForeground(_ foreground: Bool, sceneID: UUID)
     func removeScene(_ sceneID: UUID)
+    func finishLocalWork()
     func pause(_ id: UUID)
     func cancel(_ id: UUID)
     func interrupt(reason: String) async
