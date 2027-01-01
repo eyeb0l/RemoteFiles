@@ -579,6 +579,7 @@ final class AppModel {
         }
     }
     var errorMessage: String?
+    private(set) var lastDiagnosticCategory: DiagnosticCategory?
     var sessionRevision = 0 {
         didSet { if oldValue != sessionRevision { folderUploadReview = nil } }
     }
@@ -1677,6 +1678,7 @@ final class AppModel {
         }
     }
     func handle(_ error: Error, profile: ConnectionProfile) {
+        if !isDisconnecting, !(error is CancellationError) { lastDiagnosticCategory = DiagnosticCategory(error) }
         // A file refusal, including a link outside its allowed root, says nothing about
         // the SSH session. It must not invalidate another read or reset a declined prompt.
         guard !isDisconnecting, isConnectionSecurityError(error) || SFTPRemoteFileService.isTransportFailure(error) else { return }

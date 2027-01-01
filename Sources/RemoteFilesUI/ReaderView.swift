@@ -14,6 +14,10 @@ struct ReaderView: View {
     let profile: ConnectionProfile
     let entry: RemoteEntry
     @State private var preview: DocumentPreview?
+    @State private var openAsText = false
+    @State private var encoding: ReaderEncoding = .utf8
+    @State private var choosingEncoding = false
+    @State private var showingInfo = false
     @State private var source = false
     @State private var viewingLog = false
     @AppStorage("readerWrapLines") private var wrapLines = true
@@ -81,9 +85,9 @@ struct ReaderView: View {
         let format: TextFileFormat
         let refusal: DocumentEditing.Refusal?
     }
-    private static func decode(_ bytes: Data, filename: String) async -> Decoded {
+    private static func decode(_ bytes: Data, filename: String, encoding: ReaderEncoding, openAsText: Bool) async -> Decoded {
         await Task.detached(priority: .userInitiated) {
-            let preview = DocumentPolicy.decode(bytes, filename: filename)
+            let preview = DocumentPolicy.decode(bytes, filename: filename, encoding: encoding, openAsText: openAsText)
             return Decoded(preview: preview, format: TextFileFormat(data: bytes), refusal: DocumentEditing.refusal(for: preview))
         }.value
     }
@@ -114,6 +118,10 @@ struct ReaderView: View {
             } else if let preview, model.isForeground {
                 switch preview {
                 case .text(let text, let markdown, let hiddenKeys):
+                    if let readOnlyReason {
+                        Text(readOnlyReason)
+                            .font(.footnote).foregroundStyle(.secondary).padding(.vertical, 4)
+                    }
                     if hiddenKeys > 0 { HiddenPrivateKeyNotice(count: hiddenKeys, saveAction: "Save Original to Files") }
                     DirectionCharacterNotice(text: text)
                     DocumentContentView(text: text, markdown: markdown, source: source, filename: entry.name, location: .init(profile: profile, path: entry.path, canonicalRoot: entry.canonicalRoot), resolver: model.resources, readingPosition: readingPosition, openDocumentLink: openLink, wrapLines: wrapLines, navigation: navigation).id(ContentIdentity(revision: contentRevision, images: imageVersion))
@@ -121,8 +129,22 @@ struct ReaderView: View {
                     .transition(.opacity)
                 case .privateKey: PrivateKeyFileView(filename: entry.name, saveAction: "Save Original to Files")
                 case .empty: ContentUnavailableView("This file is empty", systemImage: "doc", description: Text("Refresh after it has been updated on the server."))
-                case .unsupportedFileType: infoView("Preview not available", detail: "This file type is not supported for preview.")
-                case .unsupportedEncodingOrBinary: infoView("Can’t display this file", detail: "This file contains binary data or text that is not UTF-8.")
+                case .unsupportedFileType:
+                    ContentUnavailableView {
+                        Label("Preview not available", systemImage: "doc")
+                    } description: {
+                        Text("This file type has no preview. Try reading it as plain text up to 2 MiB.")
+                    } actions: {
+                        Button("Open as Text") { reopen(as: .utf8) }.buttonStyle(.borderedProminent)
+                    }
+                case .unsupportedEncodingOrBinary:
+                    ContentUnavailableView {
+                        Label("Can’t display this file", systemImage: "doc")
+                    } description: {
+                        Text("This file contains binary data or isn’t valid \(encoding.rawValue) text.")
+                    } actions: {
+                        encodingButton.buttonStyle(.bordered)
+                    }
                 case .tooLarge:
                     if LogWindow.canRead(entry) {
                         ContentUnavailableView {
@@ -186,6 +208,25 @@ struct ReaderView: View {
             }
         }
         .background(Color(uiColor: .systemBackground))
+        .sheet(isPresented: $showingInfo) {
+            FileInfoView(model: model, profile: profile, entry: entry, readOnly: error != nil || readOnlyReason != nil)
+        }
+        .sheet(isPresented: $choosingEncoding) {
+            NavigationStack {
+                List {
+                    Section {
+                        ForEach(ReaderEncoding.allCases, id: \.self) { choice in
+                            Button(choice.rawValue) { choosingEncoding = false; reopen(as: choice) }
+                        }
+                    } footer: {
+                        Text(openAsText ? "Open as Text is read-only in every encoding." : "Other encodings open read-only. Editing requires UTF-8.")
+                    }
+                }
+                .navigationTitle("Open with Encoding")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { choosingEncoding = false } } }
+            }.coversKeyboardCommands()
+        }
         .sheet(isPresented: $viewingLog) {
             LogViewer(model: model, profile: profile, entry: entry).coversKeyboardCommands()
         }
@@ -214,6 +255,8 @@ struct ReaderView: View {
                         EnterFullScreenButton(isOn: fullScreenBinding).accessibilityIdentifier("reader-full-screen")
                     }
                     Section {
+                        Button("Get Info", systemImage: "info.circle") { showingInfo = true }
+                        if showsText { encodingButton }
                         Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                         if model.canReveal(profile, entry: entry) {
                             Button("Show in Folder", systemImage: "folder") { model.reveal(profile, entry: entry) }
@@ -272,7 +315,7 @@ struct ReaderView: View {
             Button("OK", role: .cancel) {}
         } message: { Text($0) }
         .onChange(of: model.lastSave?.id) { _, _ in
-            guard let save = model.lastSave, save.file == file else { return }
+            guard readOnlyReason == nil, let save = model.lastSave, save.file == file else { return }
             Task { await showSaved(save.bytes, version: save.version) }
         }
         .alert("Restore unsaved changes?", item: $recovery) { found in
@@ -353,14 +396,19 @@ struct ReaderView: View {
         if canEdit, model.canEditFiles, !preparingEdit { actions.edit = { beginEditing() } }
         return actions
     }
-    /// Text the reader shows in full can be edited: not media, not a file whose keys it hides, and not one
-    /// with lines so long a text view can't keep up.
+    /// A manual preview has no matching editor conflict-comparison route.
+    private var readOnlyReason: String? {
+        if !encoding.allowsEditing { return "\(encoding.rawValue) · Read-only. Editing requires UTF-8." }
+        if openAsText { return "Open as Text is read-only. Editing requires a supported text file." }
+        return nil
+    }
     private var canEdit: Bool { showsEditableText && editObstacle == nil }
     private var showsEditableText: Bool { model.fileEditor != nil && !loadsOwnContent && showsText }
     /// Why text on screen can't be edited from here, for the menu to say. A save is checked against the
     /// version that was read, so text is edited only when the server has just given it with one.
     private var editObstacle: String? {
         guard showsEditableText else { return nil }
+        if let readOnlyReason { return readOnlyReason }
         return Self.editObstacle(refusal: editRefusal, fromSavedSearch: entry.canonicalRoot != nil, stale: error != nil, version: displayedVersion)
     }
     static func editObstacle(refusal: DocumentEditing.Refusal?, fromSavedSearch: Bool, stale: Bool, version: RemoteFileVersion?) -> String? {
@@ -408,7 +456,7 @@ struct ReaderView: View {
         // A read still under way began before the save, so what it brings is older than this; and so
         // is an earlier save still being prepared when this one lands, which must not be shown over it.
         let token = UUID(); requestID = token
-        let saved = await Self.decode(bytes, filename: entry.name)
+        let saved = await Self.decode(bytes, filename: entry.name, encoding: .utf8, openAsText: openAsText)
         guard token == requestID else { return }
         await prepareReading(saved.preview)
         guard token == requestID else { return }
@@ -463,7 +511,20 @@ struct ReaderView: View {
     private var showsLoadingPlaceholder: Bool {
         !loadsOwnContent && loading && (preview == nil || !model.isForeground)
     }
-    private var kind: DocumentKind { DocumentPolicy.kind(filename: entry.name) }
+    private var kind: DocumentKind { openAsText ? .plainText : DocumentPolicy.kind(filename: entry.name) }
+    private var encodingButton: some View {
+        Button("Open with Encoding…", systemImage: "character.book.closed") { choosingEncoding = true }
+            .disabled(preparingEdit || loading)
+    }
+    private func reopen(as choice: ReaderEncoding) {
+        // Invalidate the old request, text, index and version together. Switching back to UTF-8 must
+        // never make the previous legacy preview editable, even when the new read fails.
+        releaseInactiveContent()
+        openAsText = DocumentPolicy.kind(filename: entry.name) == .unsupported
+        encoding = choice
+        loading = true; error = nil; copied = false
+        refreshID += 1
+    }
     private var isMedia: Bool { [.image, .pdf, .video, .audio].contains(kind) }
     /// Media and certificates read their own bytes. A certificate file's never reach `preview`, the
     /// document cache, Find or Copy Source, because it can hold a private key.
@@ -584,7 +645,11 @@ struct ReaderView: View {
             if preview == nil { error = "Connection paused while the app is in the background." }
             return
         }
-        guard kind != .unsupported else { preview = .unsupportedFileType; loading = false; return }
+        guard kind != .unsupported else {
+            preview = (entry.size ?? 0) > UInt64(DocumentPolicy.previewByteLimit) ? .tooLarge : .unsupportedFileType
+            loading = false
+            return
+        }
         model.noteForegroundConnection(profile.id)
         // Opening, returning to the foreground and unlocking revalidate; an explicit Refresh always reads.
         let explicitRefresh = lastRefreshID >= 0 && lastRefreshID != refreshID
@@ -605,9 +670,9 @@ struct ReaderView: View {
             contentRevision = navigation.revision
         }
         var knownVersion = preview == nil ? nil : displayedVersion
-        if entry.navigationRoot == nil, entry.canonicalRoot == nil, preview == nil, let bytes = model.cachedDocument(profile.id, path: entry.path) {
+        if encoding == .utf8, !explicitRefresh, entry.navigationRoot == nil, entry.canonicalRoot == nil, preview == nil, let bytes = model.cachedDocument(profile.id, path: entry.path) {
             let version = model.cachedDocumentVersion(profile.id, path: entry.path)
-            let kept = await Self.decode(bytes, filename: entry.name)
+            let kept = await Self.decode(bytes, filename: entry.name, encoding: encoding, openAsText: openAsText)
             let cached = kept.preview
             await prepareReading(cached)
             guard !Task.isCancelled, isCurrent() else {
@@ -633,7 +698,7 @@ struct ReaderView: View {
                 if token == requestID { loading = false }
                 return
             }
-            let fresh = await Self.decode(bytes, filename: entry.name)
+            let fresh = await Self.decode(bytes, filename: entry.name, encoding: encoding, openAsText: openAsText)
             let decoded = fresh.preview
             try Task.checkCancellation()
             guard isCurrent() else { return }
@@ -664,7 +729,9 @@ struct ReaderView: View {
                     preview = decoded; contentRevision = navigation.revision; loadedAt = .now; copied = false
                     textFormat = fresh.format; editRefusal = fresh.refusal
                     displayedVersion = version
-                    model.cache(bytes, decodedAs: decoded, version: version, id: profile.id, path: entry.path)
+                    // Other readers assume cached bytes are UTF-8. Evict any previous copy on a legacy read.
+                    model.cache(bytes, decodedAs: encoding == .utf8 ? decoded : .unsupportedEncodingOrBinary,
+                                version: version, id: profile.id, path: entry.path)
                     model.markConnected(profile.id)
                     await model.recordRecent(profile: profile, entry: entry)
                 })

@@ -16,7 +16,7 @@ public enum DocumentKind: Equatable, Sendable {
 public enum DocumentPreview: Equatable, Sendable {
     /// `hiddenKeys` counts the private keys `PrivateKeyRedaction` hid in the text.
     case text(String, markdown: Bool, hiddenKeys: Int = 0)
-    /// The file is nothing but private keys, so none of its text is kept.
+    /// Only private keys or a marker that could not be safely masked. Keep no text.
     case privateKey
     case empty
     case unsupportedFileType
@@ -34,6 +34,50 @@ public enum DocumentPreview: Equatable, Sendable {
     }
 }
 
+/// Explicit reader choices. Search, editing and automatic preview always use UTF-8.
+public enum ReaderEncoding: String, CaseIterable, Sendable {
+    case utf8 = "UTF-8"
+    case utf16 = "UTF-16 (with BOM)"
+    case utf16LE = "UTF-16 LE"
+    case utf16BE = "UTF-16 BE"
+    case windows1252 = "Windows-1252"
+    case latin1 = "ISO-8859-1 (Latin-1)"
+    case shiftJIS = "Shift-JIS"
+
+    public var allowsEditing: Bool { self == .utf8 }
+
+    fileprivate func text(_ data: Data) -> String? {
+        let little = data.starts(with: [0xff, 0xfe]), big = data.starts(with: [0xfe, 0xff])
+        let encoding: String.Encoding
+        switch self {
+        case .utf8: encoding = .utf8
+        case .windows1252: encoding = .windowsCP1252
+        case .latin1: encoding = .isoLatin1
+        case .shiftJIS: encoding = .shiftJIS
+        case .utf16, .utf16LE, .utf16BE:
+            guard data.count.isMultiple(of: 2), self != .utf16 || little || big,
+                  !(little && self == .utf16BE), !(big && self == .utf16LE) else { return nil }
+            encoding = little || self == .utf16LE ? .utf16LittleEndian : .utf16BigEndian
+            // Validate decoded scalars. In Cyrillic, for example, both bytes of a
+            // printable code unit can look like ASCII control characters.
+            guard let decoded = String(data: data.dropFirst(little || big ? 2 : 0), encoding: encoding),
+                  !decoded.unicodeScalars.contains("\u{fffd}") else { return nil }
+            if !little && !big {
+                // A wrong byte order must not turn a key into reversible gibberish.
+                let envelope = String(decoding: data.filter { $0 != 0 }, as: UTF8.self)
+                if PrivateKeyRedaction.hasKeyMarker(envelope) || PrivateKeyRedaction.hasPuTTYPrivateField(envelope)
+                    || PrivateKeyRedaction.redact(envelope).hiddenKeys > 0 {
+                    guard PrivateKeyRedaction.hasKeyMarker(decoded) || PrivateKeyRedaction.hasPuTTYPrivateField(decoded)
+                            || PrivateKeyRedaction.redact(decoded).hiddenKeys > 0 else { return nil }
+                }
+            }
+            return decoded
+        }
+        guard !little, !big else { return nil }
+        return String(data: data, encoding: encoding)
+    }
+}
+
 /// The reader's local policy. The transport must also enforce the limit while receiving bytes.
 public enum DocumentPolicy {
     public static let previewByteLimit = 2 * 1_024 * 1_024
@@ -45,6 +89,8 @@ public enum DocumentPolicy {
         "kts", "js", "jsx", "ts", "tsx", "sh", "bash", "zsh", "fish", "ps1", "r", "lua", "dart",
         "vue", "svelte", "graphql", "gql", "gitignore", "gitattributes", "editorconfig", "lock",
         "rst", "adoc", "diff", "patch", "ipynb", "proto", "tf", "tfvars", "cfg", "bat", "mk",
+        "service", "timer", "socket", "mount", "plist", "hcl", "nix", "org", "zig", "ex", "exs",
+        "caddy", "dockerfile", "containerfile", "dockerignore", "npmrc", "yarnrc", "prettierrc", "eslintrc",
     ]
 
     static let searchExcludedExtensions: Set<String> = [
@@ -81,20 +127,30 @@ public enum DocumentPolicy {
         return .unsupported
     }
 
-    public static func decode(_ data: Data, filename: String, maxBytes: Int = previewByteLimit) -> DocumentPreview {
+    public static func decode(_ data: Data, filename: String, maxBytes: Int = previewByteLimit,
+                              encoding: ReaderEncoding = .utf8, openAsText: Bool = false) -> DocumentPreview {
         guard data.count <= max(0, maxBytes) else { return .tooLarge }
-        guard !data.isEmpty else { return .empty }
         let kind = kind(filename: filename)
-        guard kind == .plainText || kind == .markdown || kind == .html || kind == .svg else { return .unsupportedFileType }
-        // NUL and other non-whitespace C0 controls are a deliberate binary signal even in valid UTF-8.
-        guard !data.contains(where: { ($0 < 0x20 && ![0x09, 0x0A, 0x0D].contains($0)) || $0 == 0x7F }),
-              var text = String(data: data, encoding: .utf8) else { return .unsupportedEncodingOrBinary }
+        guard kind == .plainText || kind.hasRenderedMode || (openAsText && kind == .unsupported) else { return .unsupportedFileType }
+        guard !data.isEmpty else { return .empty }
+        // Check Unicode scalars, not raw bytes: ASCII characters in UTF-16 contain a zero byte.
+        // A binary plist or archive may otherwise look like printable pairs of UTF-16 bytes.
+        guard !data.starts(with: "bplist00".utf8), !data.starts(with: [0x50, 0x4b, 3, 4]),
+              !data.starts(with: [0x89, 0x50, 0x4e, 0x47]), !data.starts(with: [0x7f, 0x45, 0x4c, 0x46]),
+              var text = encoding.text(data),
+              !text.unicodeScalars.contains(where: { scalar in
+                  switch scalar.value {
+                  case 9, 10, 13: false
+                  case 0...31, 127...159, 0xfffe, 0xffff: true
+                  default: false
+                  }
+              }) else { return .unsupportedEncodingOrBinary }
         if text.first == "\u{FEFF}" { text.removeFirst() }
         guard !text.isEmpty else { return .empty }
         // Every text route comes through here, so a key is gone before any view, cache or index
         // sees it, and before a search clips the text to its budget.
-        let redacted = PrivateKeyRedaction.redact(text)
-        if redacted.isOnlyKeys { return .privateKey }
+        let redacted = PrivateKeyRedaction.redact(text, refuseBareMarkers: openAsText || encoding != .utf8)
+        if redacted.isOnlyKeys || redacted.hasUnresolvedMarker { return .privateKey }
         return .text(redacted.text, markdown: kind == .markdown, hiddenKeys: redacted.hiddenKeys)
     }
 

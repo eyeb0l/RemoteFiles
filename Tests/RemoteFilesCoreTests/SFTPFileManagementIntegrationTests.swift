@@ -635,3 +635,49 @@ final class SFTPFileManagementIntegrationTests: XCTestCase {
         return Connected(service: service, profile: profile, folder: folder)
     }
 }
+
+extension SFTPFileManagementIntegrationTests {
+    func testChmodUsesSetstatAndRefusesLinksAndRedirectedParents() async throws {
+        let (fixture, service, profile) = try await connectedToOpenSSH(name: "Permissions")
+        let root = fixture.files + "/" + UUID().uuidString
+        try files.createDirectory(atPath: root, withIntermediateDirectories: false)
+        let directory = root + "/folder", path = directory + "/file"
+        try files.createDirectory(atPath: directory, withIntermediateDirectories: false)
+        try Data("keep me".utf8).write(to: URL(fileURLWithPath: path))
+        try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
+        func mode(_ path: String) throws -> UInt32 {
+            try XCTUnwrap(files.attributesOfItem(atPath: path)[.posixPermissions] as? NSNumber).uint32Value
+        }
+        let listing = try await service.listDirectory(profile: profile, path: directory)
+        let entry = try XCTUnwrap(listing.entries.first)
+        XCTAssertEqual(entry.permissions, 0o644)
+        let multi = MultiHostFileService { service }
+        try await multi.setPermissions(profile: profile, entry: entry, permissions: 0o10600)
+        XCTAssertEqual(try mode(path), 0o600)
+        let current = try await service.resolveEntry(profile: profile, path: path)
+        XCTAssertEqual(current.permissions, 0o600)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Data("keep me".utf8))
+        let folder = try await service.resolveEntry(profile: profile, path: directory)
+        try await service.setPermissions(profile: profile, entry: folder, permissions: 0o750)
+        XCTAssertEqual(try mode(directory), 0o750)
+        let outside = root + "/outside"
+        try files.moveItem(atPath: path, toPath: outside)
+        try files.createSymbolicLink(atPath: path, withDestinationPath: outside)
+        let links = try await service.listDirectory(profile: profile, path: directory)
+        let link = try XCTUnwrap(links.entries.first)
+        XCTAssertEqual(link.kind, .symlink)
+        XCTAssertNotNil(link.permissions)
+        do { try await service.setPermissions(profile: profile, entry: link, permissions: 0o777); XCTFail("Followed a link") }
+        catch RemoteFileError.invalidPath {}
+        do { try await service.setPermissions(profile: profile, entry: current, permissions: 0o777); XCTFail("Followed a replacement link") }
+        catch RemoteMoveError.locationMoved {}
+        XCTAssertEqual(try mode(outside), 0o600)
+        try files.removeItem(atPath: path)
+        try files.moveItem(atPath: outside, toPath: path)
+        try files.moveItem(atPath: directory, toPath: outside)
+        try files.createSymbolicLink(atPath: directory, withDestinationPath: outside)
+        do { try await service.setPermissions(profile: profile, entry: current, permissions: 0o777); XCTFail("Followed a replaced folder") }
+        catch RemoteMoveError.locationMoved {}
+        XCTAssertEqual(try mode(outside + "/file"), 0o600)
+    }
+}

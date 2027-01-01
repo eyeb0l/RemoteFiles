@@ -1066,3 +1066,39 @@ extension SFTPRemoteFileService: RemoteFolderCreating {
         }
     }
 }
+
+extension SFTPRemoteFileService: RemotePermissionChanging {
+    /// SETSTAT follows links. SFTP v3 has no atomic no-follow SETSTAT, so a swap
+    /// between the final LSTAT and SETSTAT can redirect the write. Reading back the
+    /// mode confirms what the path reports afterwards, not which inode was changed.
+    public func setPermissions(profile: ConnectionProfile, entry: RemoteEntry, permissions: UInt32) async throws {
+        let target = try entry.permissionTarget()
+        try await manage(profile: profile) { sftp in
+            guard try await sftp.sendRealPath(atPath: target.directory).get().utf8.elementsEqual(target.directory.utf8),
+                  try await sftp.sendRealPath(atPath: target.path).get().utf8.elementsEqual(target.path.utf8)
+            else { throw RemoteMoveError.locationMoved }
+            try await Self.changePermissions(of: entry, to: permissions) { mode in
+                var change = SFTPFileAttributes.none
+                change.permissions = mode
+                try await sftp.setAttributes(at: target.path, to: change)
+            } lstat: {
+                let attributes = try await sftp.sendLinkAttributes(at: target.path).get()
+                return Self.entry(name: target.name, path: target.path, attributes: attributes)
+            }
+        }
+    }
+
+    static func changePermissions(of entry: RemoteEntry, to permissions: UInt32,
+                                  setstat: (UInt32) async throws -> Void, lstat: () async throws -> RemoteEntry) async throws {
+        let mode = try await entry.checkedPermissions(permissions, current: lstat())
+        try Task.checkCancellation()
+        try await setstat(mode)
+        // Even a successful SETSTAT may silently clear setuid/setgid or ignore access bits.
+        guard let after = try? await lstat(), after.kind == entry.kind, after.path.utf8.elementsEqual(entry.path.utf8) else {
+            throw PermissionVerificationError(expected: mode, actual: nil)
+        }
+        guard after.permissions == mode else {
+            throw PermissionVerificationError(expected: mode, actual: after.permissions)
+        }
+    }
+}

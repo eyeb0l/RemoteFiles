@@ -329,6 +329,11 @@ upload to one slice per round trip. RemoteFiles keeps a window of writes in flig
 itself (32 KiB of data). `SFTPFile.sendSetAttributes(to:)` queues `SSH_FXP_FSETSTAT` the same way, so the
 modification time goes out with the `CLOSE` that follows it. Both fail unless the status is `ok`.
 
+`SFTPClient.setAttributes(at:to:)` exposes the existing path-based `SSH_FXP_SETSTAT` request
+for an explicit permissions change and requires an OK status. RemoteFiles checks the canonical
+parent, full path and link attributes before asking. SFTP v3 cannot make those checks and the
+path-based change atomic.
+
 `SFTPClient.sendPosixRename(at:to:)` sends `posix-rename@openssh.com` and `SFTPClient.hardLink(at:to:)` sends
 `hardlink@openssh.com`, both `SSH_FXP_EXTENDED` requests naming two paths, through a new
 `SFTPMessage.PosixRename` (whose `request` says which) and its serializer case. RemoteFiles names
