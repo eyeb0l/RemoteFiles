@@ -347,7 +347,7 @@ extension FolderSFTPService {
         // probe even at size zero, and CLOSE. Compare with the remote version
         // observed in this pass, since setting upload times is only best effort.
         try await host.streamFile(profile: job.profile, path: path, canonicalRoot: job.remotePath,
-                                  from: 0, expecting: observed.version) { bytes in
+                                  from: 0, expecting: observed.version, batch: batch) { bytes in
             try await reader.accept(bytes)
         }
         try await reader.finish(stamp, compared: observed.version.size)
@@ -374,9 +374,9 @@ extension FolderSFTPService {
             expected.append(marker)
         }
         let paths = [final, temporary] + chain
-        // Unlike a browsing request, a cancelled mutation must drain its
-        // channel before the caller can start a new attempt.
-        try await host.manageOnOwnChannel(profile: job.profile) { [expected] sftp, _ in
+        // Unlike a browsing request, a cancelled mutation must drain before
+        // the caller can start a new attempt.
+        try await host.manage(profile: job.profile, batch: batch) { [expected] sftp in
             try Task.checkCancellation()
             let canonical = try await sftp.sendRealPath(atPath: temporary).get()
             guard canonical.utf8.elementsEqual(temporary.utf8) else { throw Mismatch.changed }

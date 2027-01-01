@@ -1668,3 +1668,229 @@ extension FolderUploadRecoveryTests {
     }
     #endif
 }
+
+// Review a whole cohort, as after a folder upload that stopped with many files in doubt.
+extension FolderUploadRecoveryTests {
+    private enum State: CaseIterable { case final, part, both, absent }
+
+    /// Small files in every state. Returns what a review must report for each.
+    private func cohort(_ count: Int, in fixture: Fixture, states: [State] = State.allCases,
+                        bytes: Int = 3) throws -> (members: [FolderMember], expected: [UUID: FolderPublicationResult]) {
+        var members = [FolderMember](), expected = [UUID: FolderPublicationResult]()
+        for index in 0..<count {
+            let state = states[index % states.count], data = Data(repeating: UInt8(index), count: bytes)
+            let member = try fixture.member("file \(index)", data)
+            if state == .final || state == .both { try data.write(to: fixture.final(member)) }
+            if state == .part || state == .both { try data.write(to: fixture.part(member)) }
+            members.append(member)
+            expected[member.id] = state == .final || state == .both ? .identical : .absent
+        }
+        return (members, expected)
+    }
+
+    private func parts(_ members: [FolderMember], in fixture: Fixture) -> Set<UUID> {
+        Set(members.filter { FileManager.default.fileExists(atPath: fixture.part($0).path) }.map(\.id))
+    }
+
+    func testReviewReadsAndRemovesEveryNameOnOneFileChannel() async throws {
+        let fixture = try await fixture(), (members, expected) = try cohort(40, in: fixture)
+        let before = await fixture.service.host.metrics()
+        let result = try await fixture.reconcile(members)
+        let after = await fixture.service.host.metrics()
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+        XCTAssertEqual(after.sftpChannels - before.sftpChannels, 1)
+        XCTAssertEqual(after.connections, 1)
+    }
+
+    #if os(macOS)
+    private func checkReview(sessions: Int) async throws {
+        let (port, _) = try await startLimitedSSHD(sessions: sessions)
+        let fixture = try await fixture(port: port), (members, expected) = try cohort(24, in: fixture)
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+        // The channel must also serve the uploads that follow a review.
+        let member = try XCTUnwrap(members.last), trace = UploadTrace(fixture.part(member), reviewed: true)
+        XCTAssertEqual(expected[member.id], .absent)
+        _ = try await fixture.put(member, resume: false, trace: trace)
+        trace.check(.publication, after: [.writing, .publishing], completed: true)
+        let connections = await fixture.service.host.metrics().connections
+        XCTAssertEqual(connections, 1)
+    }
+
+    func testReviewOfManyFilesOnAServerWithOneChannel() async throws { try await checkReview(sessions: 1) }
+    func testReviewOfManyFilesOnAServerWithTwoChannels() async throws { try await checkReview(sessions: 2) }
+
+    /// An SFTP server that takes one request at a time, in order, and records each as it does.
+    private struct SerialServer {
+        enum Kind: UInt8 { case open = 3, close = 4, read = 5, opendir = 11, remove = 13 }
+        let port: Int, directory: URL
+        private var log: URL { directory.appendingPathComponent("requests") }
+        var paused: Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent("paused").path) }
+        func resume() { _ = FileManager.default.createFile(atPath: directory.appendingPathComponent("go").path, contents: nil) }
+
+        /// Each row is the server process, one for a channel, and the request.
+        func requests() throws -> [(channel: Substring, kind: UInt8)] {
+            try String(contentsOf: log, encoding: .utf8).split(separator: "\n").compactMap { line in
+                let fields = line.split(separator: " ")
+                return fields.count == 2 ? UInt8(fields[1]).map { (fields[0], $0) } : nil
+            }
+        }
+        func count(_ kind: Kind) throws -> Int { try requests().filter { $0.kind == kind.rawValue }.count }
+    }
+
+    /// `onRemove` is Perl, run with $n as the number of this REMOVE on any channel, counted from 1.
+    private func startSerialServer(delaying kind: SerialServer.Kind? = nil, by delay: Double = 0,
+                                   onRemove: String = "", setup: String = "") async throws -> SerialServer {
+        let directory = URL(fileURLWithPath: try OpenSSHFixture().directory)
+            .appendingPathComponent("serial-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let filter = directory.appendingPathComponent("filter.pl"), script = directory.appendingPathComponent("sftp")
+        try """
+        use strict; use Time::HiRes "sleep";
+        my $dir = "\(directory.path)";
+        $SIG{PIPE} = "IGNORE";
+        open(my $log, ">>", "$dir/requests") or die; select($log); $| = 1;
+        open(my $server, "|-", "/usr/libexec/sftp-server") or die; binmode $server; binmode STDIN;
+        select($server); $| = 1;
+        sub take { my ($want, $data) = (shift, "");
+          while (length($data) < $want) { sysread(STDIN, $data, $want - length($data), length($data)) or exit; }
+          return $data; }
+        while (1) {
+          my $head = take(4); my $body = take(unpack("N", $head)); my $kind = ord($body);
+          print $log "$$ $kind\\n";
+          sleep(\(delay)) if $kind == \(kind?.rawValue ?? 0);
+          if ($kind == 13) { open(my $seen, "<", "$dir/requests"); my $n = grep { / 13$/ } <$seen>; \(onRemove) }
+          print $server $head . $body;
+        }
+        """.write(to: filter, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n\(setup)\nexec /usr/bin/perl '\(filter.path)'\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let (port, _) = try await startLimitedSSHD(sessions: 10, options: ["ForceCommand=" + script.path])
+        return SerialServer(port: port, directory: directory)
+    }
+
+    func testReviewSucceedsWhenTheServerAllowsFewOpenFiles() async throws {
+        // Three standard descriptors and the log leave room for a few handles.
+        let server = try await startSerialServer(delaying: .open, by: 0.002, setup: "ulimit -n 9")
+        let fixture = try await fixture(port: server.port), (members, expected) = try cohort(40, in: fixture)
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    func testOneUnreadableFileAmongManyPreventsEveryRemoval() async throws {
+        let server = try await startSerialServer()
+        let fixture = try await fixture(port: server.port), (members, expected) = try cohort(40, in: fixture, states: [.both])
+        let unreadable = fixture.final(members[20]), all = Set(members.map(\.id))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+        do {
+            _ = try await fixture.reconcile(members)
+            XCTFail("A file that could not be compared was accepted")
+        } catch RemoteFileError.permissionDenied {}
+        XCTAssertEqual(try server.count(.remove), 0)
+        XCTAssertEqual(parts(members, in: fixture), all)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path)
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    func testARefusedRemovalAmongManyCommitsNothingAndASecondReviewSucceeds() async throws {
+        let fixture = try await fixture(folders: ["locked"])
+        var (members, expected) = try cohort(20, in: fixture, states: [.both])
+        let locked = try fixture.member("locked/file", Data([1])), folder = fixture.final(locked).deletingLastPathComponent()
+        try Data([1]).write(to: fixture.part(locked))
+        members.insert(locked, at: 10)
+        expected[locked.id] = .absent
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        do {
+            _ = try await fixture.reconcile(members)
+            XCTFail("A refused REMOVE must not leave an acknowledged match")
+        } catch RemoteFileError.permissionDenied {}
+        XCTAssertTrue(parts(members, in: fixture).contains(locked.id))
+        for member in members where member.id != locked.id {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.final(member).path))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    func testAChannelLostDuringRemovalsCommitsNothingAndASecondReviewSucceeds() async throws {
+        let server = try await startSerialServer(onRemove: #"exit if $n == 5 && mkdir("$dir/lost");"#)
+        let fixture = try await fixture(port: server.port), (members, expected) = try cohort(20, in: fixture, states: [.both])
+        do {
+            _ = try await fixture.reconcile(members)
+            XCTFail("A lost REMOVE must not leave an acknowledged match")
+        } catch is CancellationError { XCTFail("Nobody cancelled this review") } catch {}
+        XCTAssertEqual(try server.count(.remove), 5)
+        XCTAssertFalse(parts(members, in: fixture).isEmpty)
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    /// The last look has passed for every file when the first REMOVE is sent.
+    func testNamesReplacedDuringRemovalsAreKeptAsConflicts() async throws {
+        let server = try await startSerialServer(onRemove: #"""
+            if ($n == 1 && mkdir("$dir/paused")) { sleep(0.02) until -e "$dir/go"; }
+            """#)
+        let fixture = try await fixture(folders: ["moved"], port: server.port), files = FileManager.default
+        var (members, expected) = try cohort(20, in: fixture, states: [.both])
+        let final = members[7], part = members[13], nested = try fixture.member("moved/file", Data([1]))
+        try Data([1]).write(to: fixture.part(nested))
+        members.append(nested)
+        for member in [final, part, nested] { expected[member.id] = .conflict }
+        let marker = try fixture.marker("moved"), members_ = members
+        let review = Task { try await fixture.reconcile(members_) }
+        defer { server.resume(); review.cancel() }
+        try await waitUntil("the first REMOVE", within: .seconds(20)) { server.paused }
+        XCTAssertEqual(parts(members, in: fixture).count, members.count)
+        let other = Data([9, 9, 9])
+        for url in [fixture.final(final), fixture.part(part)] {
+            try files.removeItem(at: url)
+            try other.write(to: url)
+            // SFTP v3 gives whole seconds, and this one may not have passed yet.
+            try files.setAttributes([.modificationDate: Fixture.date], ofItemAtPath: url.path)
+        }
+        try files.moveItem(at: marker, to: marker.appendingPathExtension("moved"))
+        server.resume()
+        let result = try await review.value
+        // A missing marker puts the folder's ownership in doubt, so nothing is accepted.
+        XCTAssertEqual(result, Dictionary(uniqueKeysWithValues: members.map { ($0.id, .conflict) }))
+        XCTAssertEqual(try Data(contentsOf: fixture.final(final)), other)
+        XCTAssertEqual(try Data(contentsOf: fixture.part(part)), other)
+        XCTAssertEqual(parts(members, in: fixture), [final.id, part.id, nested.id])
+
+        // With the marker back, only the replaced names stay in conflict.
+        try files.moveItem(at: marker.appendingPathExtension("moved"), to: marker)
+        expected[nested.id] = .absent
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+        XCTAssertEqual(parts(members, in: fixture), [final.id, part.id])
+    }
+
+    /// A late REMOVE could take away the temporary file of the next attempt.
+    func testCancellingDuringRemovalsReturnsOnlyOnceTheyHaveSettled() async throws {
+        let server = try await startSerialServer(delaying: .remove, by: 0.15)
+        let fixture = try await fixture(port: server.port), (members, _) = try cohort(12, in: fixture, states: [.both])
+        let review = Task { try await fixture.reconcile(members) }
+        defer { review.cancel() }
+        try await waitUntil("the second REMOVE", within: .seconds(20)) { ((try? server.count(.remove)) ?? 0) >= 2 }
+        review.cancel()
+        do {
+            _ = try await review.value
+            XCTFail("Cancellation must not return an accepted cohort")
+        } catch is CancellationError {}
+        let left = parts(members, in: fixture)
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(parts(members, in: fixture), left, "A REMOVE ran after the cancelled review returned")
+        XCTAssertEqual(members.filter { FileManager.default.fileExists(atPath: fixture.final($0).path) }.count, 12)
+    }
+    #endif
+}

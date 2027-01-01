@@ -141,7 +141,7 @@ struct FolderSFTPService: FolderMarkerRetirementReporting, FolderTransferTimingR
     let job: FolderTransfer
     let host: SFTPRemoteFileService
     let folderTiming = FolderTransferTiming()
-    private let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+    let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
     var downloadCheckFailed: Bool { batch.drainsFailedCheck }
 
     init(_ job: FolderTransfer, _ service: MultiHostFileService) {

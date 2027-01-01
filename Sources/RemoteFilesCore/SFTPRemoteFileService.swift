@@ -3820,6 +3820,19 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         return value
     }
 
+    /// As `manageOnOwnChannel`, for the short changes of a folder review, on the channel its files use. A server
+    /// that allows two channels has no room for a third. A cancelled caller returns once every reply has arrived
+    /// or the channel has closed.
+    func manage<T: Sendable>(profile: ConnectionProfile, batch: SnapshotTransferBatch,
+                             operation: @escaping @Sendable (SFTPClient) async throws -> T) async throws -> T {
+        let session = try await session(for: profile)
+        let value = try await performOnBatchChannel(session: session, batch: batch, settleReplies: true) { sftp, _ in
+            try await operation(sftp)
+        }
+        measurements.directoryOperations += 1
+        return value
+    }
+
     /// See `ArrivingMediaDownloading`. Playing may take longer than a preview's 180 seconds, so this ends only
     /// after `managedTransferIdle` without a byte. The window starts and stays smaller than a transfer's: what it
     /// has in flight is what a jump to another part of the file waits behind.
