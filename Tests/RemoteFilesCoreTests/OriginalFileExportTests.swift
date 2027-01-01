@@ -80,6 +80,39 @@ final class OriginalFileExportTests: XCTestCase {
         }
     }
 
+    func testExportPrefersReturnedModificationDateThenListingWithoutChangingVersion() async throws {
+        let listed = Date(timeIntervalSince1970: 1_600_000_000)
+        let selected = RemoteEntry(name: "a.txt", path: "/fixture/a.txt", kind: .file, modifiedAt: listed)
+        for returned in [Date(timeIntervalSince1970: 1_700_000_000), nil] {
+            let service = OriginalExportTransportMock(bytes: Data([1]), modifiedAt: returned)
+            let exporter = RemoteOriginalExporter(service: service, directory: temporaryURL())
+            let result = try await exporter.prepare(profile: profile, entry: selected, allowedRoot: "/fixture")
+            let values = try result.url.resourceValues(forKeys: [.contentModificationDateKey])
+            XCTAssertEqual(values.contentModificationDate, returned ?? listed)
+            XCTAssertNil(result.version, "A timestamp cannot supply the opened file's missing size")
+            await exporter.release(result.id)
+        }
+    }
+
+    func testModificationDateFailureStillExportsOriginalBytes() async throws {
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        let service = OriginalExportTransportMock(bytes: Data([1, 2]), modifiedAt: modified)
+        let attempted = expectation(description: "Tried to preserve the timestamp")
+        let exporter = RemoteOriginalExporter(service: service, directory: temporaryURL()) { date, file in
+            XCTAssertEqual(date, modified)
+            XCTAssertEqual(try Data(contentsOf: file), Data([1, 2]))
+            attempted.fulfill()
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let result = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture")
+        await fulfillment(of: [attempted], timeout: 1)
+        XCTAssertEqual(try Data(contentsOf: result.url), Data([1, 2]))
+        #if os(iOS)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: result.url.path)[.protectionKey] as? FileProtectionType, .complete)
+        #endif
+        await exporter.release(result.id)
+    }
+
     func testCanonicalReaderEntryRetainsTappedAliasFilenameForExport() async throws {
         let dir = temporaryURL()
         let bytes = Data("original alias bytes\r\n".utf8)
@@ -96,7 +129,9 @@ final class OriginalFileExportTests: XCTestCase {
     func testEmptyFileWithoutSizeMetadataIsExported() async throws {
         let dir = temporaryURL()
         let service = OriginalExportTransportMock(bytes: Data())
-        let exporter = RemoteOriginalExporter(service: service, directory: dir, fileLimit: 8)
+        let exporter = RemoteOriginalExporter(service: service, directory: dir, fileLimit: 8) { _, _ in
+            XCTFail("Missing dates must leave the local timestamp alone")
+        }
         let result = try await exporter.prepare(profile: profile, entry: entry("Empty.bin"), allowedRoot: "/fixture")
         XCTAssertEqual(try Data(contentsOf: result.url), Data())
         await exporter.release(result.id)
@@ -437,6 +472,7 @@ private actor ManagedTransportMock: FakeFileService, ManagedRemoteFileDownloadin
 private actor OriginalExportTransportMock: FakeFileService {
     struct Request: Sendable { let path: String; let root: String; let limit: Int }
     private let bytes: Data
+    private let modifiedAt: Date?
     private let canonicalName: String
     private let resultKind: RemoteEntry.Kind
     private let failure: Error?
@@ -447,7 +483,8 @@ private actor OriginalExportTransportMock: FakeFileService {
     private(set) var maximumConcurrent = 0
     private(set) var requests: [Request] = []
     init(bytes: Data, canonicalName: String = "canonical.bin", resultKind: RemoteEntry.Kind = .file,
-         failure: Error? = nil, enforceLimit: Bool = true, holdFirstTransfer: Bool = false) {
+         failure: Error? = nil, enforceLimit: Bool = true, holdFirstTransfer: Bool = false, modifiedAt: Date? = nil) {
+        self.modifiedAt = modifiedAt
         self.bytes = bytes; self.canonicalName = canonicalName; self.resultKind = resultKind
         self.failure = failure; self.enforceLimit = enforceLimit; self.holdFirstTransfer = holdFirstTransfer
     }
@@ -467,7 +504,7 @@ private actor OriginalExportTransportMock: FakeFileService {
             throw RemoteFileError.tooLarge(limit)
         }
         try bytes.write(to: destination)
-        return .init(name: canonicalName, path: "/fixture/" + canonicalName, kind: resultKind)
+        return .init(name: canonicalName, path: "/fixture/" + canonicalName, kind: resultKind, modifiedAt: modifiedAt)
     }
     func resume() { let continuation = held; held = nil; continuation?.resume() }
     func disconnect() {}

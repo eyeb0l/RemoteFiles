@@ -1432,6 +1432,8 @@ final class SFTPIntegrationTests: XCTestCase {
             try fm.createDirectory(atPath: tree + "/" + folder, withIntermediateDirectories: true)
             try Data(folder.utf8).write(to: URL(fileURLWithPath: tree + "/" + folder + "/report.bin"))
         }
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        try fm.setAttributes([.modificationDate: modified], ofItemAtPath: tree + "/private/report.bin")
         try fm.createSymbolicLink(atPath: alias, withDestinationPath: tree + "/projects")
         profile.startingDirectory = alias
         let root = try await managed.resolveEntry(profile: profile, path: tree).path
@@ -1448,7 +1450,9 @@ final class SFTPIntegrationTests: XCTestCase {
             for canonicalRoot in [root, root + "/private"] {
                 let outside = RemoteEntry(name: "report.bin", path: root + "/private/report.bin", kind: .file, canonicalRoot: canonicalRoot)
                 let id = try await run(outside)
-                XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data("private".utf8))
+                let url = try manager.completedURL(id)
+                XCTAssertEqual(try Data(contentsOf: url), Data("private".utf8))
+                XCTAssertEqual(try fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date, modified)
             }
             // The index root still bounds its results.
             let escaped = RemoteEntry(name: "report.bin", path: root + "/projects/report.bin", kind: .file, canonicalRoot: root + "/private")
@@ -1478,6 +1482,8 @@ final class SFTPIntegrationTests: XCTestCase {
             try fm.createDirectory(atPath: tree + "/" + folder, withIntermediateDirectories: true)
             try Data(folder.utf8).write(to: URL(fileURLWithPath: tree + "/" + folder + "/report.txt"))
         }
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        try fm.setAttributes([.modificationDate: modified], ofItemAtPath: tree + "/private/report.txt")
         try fm.createSymbolicLink(atPath: alias, withDestinationPath: tree + "/projects")
         profile.startingDirectory = alias
         let root = try await service.resolveEntry(profile: profile, path: tree).path
@@ -1491,6 +1497,7 @@ final class SFTPIntegrationTests: XCTestCase {
         for entry in [listed, saved] {
             let result = try await exporter.prepare(profile: profile, entry: entry, allowedRoot: entry.selectionRoot)
             XCTAssertEqual(try Data(contentsOf: result.url), Data("private".utf8))
+            XCTAssertEqual(try fm.attributesOfItem(atPath: result.url.path)[.modificationDate] as? Date, modified)
             await exporter.release(result.id)
         }
         let offline = try OfflineFileStore(directory: local.appendingPathComponent("offline"))
