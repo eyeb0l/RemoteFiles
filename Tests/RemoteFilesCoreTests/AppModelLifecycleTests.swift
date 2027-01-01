@@ -1,6 +1,7 @@
 #if os(iOS)
 import XCTest
 import Foundation
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import Crypto
@@ -381,31 +382,102 @@ private actor EditorTestService: FakeFileService, KeyExchangeReporting, RemoteFi
         draft.createdKey(IdentityMetadata(name: "Other", publicKey: "other", fingerprint: "other",
                                           requiresPassphrase: true, keychainReference: "other"))
         XCTAssertEqual(draft, expected)
-        for (typed, path) in [("", "."), ("/srv/files", "/srv/files"), ("~/My Folder", "./My Folder"), ("~//x", ".//x")] {
-            draft.directory = typed
+        XCTAssertEqual(draft.connection?.startingDirectory, "~/My Folder")
+    }
+
+    func testStartingDirectoryPreservesHomeSyntaxForTestingAndSaving() async throws {
+        let (model, profile) = try await setup()
+        var draft = ConnectionDraft(existing: profile)
+        for path in ["", "/srv/files", "~", "~/", "~/My Folder", "~/docs/", "~/\u{301}file", "~/東京"] {
+            draft.directory = "  \(path)  "
             XCTAssertEqual(draft.connection?.startingDirectory, path)
         }
-        draft.directory = "bad\0path"
-        XCTAssertFalse(ConnectionEditor.valid(try XCTUnwrap(draft.connection), identities: [key]))
-        let problems = ConnectionEditor.problems(name: draft.name, host: draft.host, username: draft.username, identityID: key.id,
-            port: draft.port, useJumpHost: false, jumpHost: "", jumpUsername: "", jumpIdentityID: nil, jumpPort: "",
-            identities: [key], directory: draft.directory)
-        XCTAssertEqual(Set(problems.keys), [.directory])
+        draft.directory = " ~/My Folder "
+        let value = try XCTUnwrap(draft.connection)
+        let service = EditorTestService()
+        let test = ConnectionTest(profile: value, model: model, service: service)
+        test.start()
+        await test.operation?.value
+        let requests = await service.profiles
+        XCTAssertEqual(requests.map(\.startingDirectory), ["~/My Folder"])
+        await assertUnsaved(model)
+        let saved = await ConnectionEditor.save(value, in: model)
+        let library = await model.metadataStore.snapshot()
+        XCTAssertTrue(saved)
+        XCTAssertEqual(library.connections.map(\.startingDirectory), ["~/My Folder"])
+    }
+
+    func testMalformedHomePathsAreRejectedBeforeTestingOrSaving() async throws {
+        let (model, profile) = try await setup()
+        var draft = ConnectionDraft(existing: profile)
+        let keys = model.metadata.identities
+        for path in ["~other", "~other/docs", "~//x", "~/./docs", "~/../files", "~/docs/..",
+                     "  ~/../files ", "~/a\u{600}/../docs", "~/docs\0extra", "/bad\tpath", "~/docs\n",
+                     "~/docs\u{7f}", "~/\u{80}name", "~/name\u{85}", "~/\u{9f}/docs", "~/a\u{301}//b"] {
+            draft.directory = path
+            XCTAssertNil(draft.connection, path)
+            var malformed = profile
+            malformed.startingDirectory = path
+            XCTAssertFalse(ConnectionEditor.valid(malformed, identities: keys), path)
+            let problems = ConnectionEditor.problems(name: draft.name, host: draft.host, username: draft.username,
+                identityID: draft.identityID, port: draft.port, useJumpHost: false, jumpHost: "", jumpUsername: "",
+                jumpIdentityID: nil, jumpPort: "", identities: keys, directory: path)
+            XCTAssertEqual(Set(problems.keys), [.directory], path)
+            let saved = await ConnectionEditor.save(malformed, in: model)
+            XCTAssertFalse(saved)
+            XCTAssertEqual(model.errorMessage, problems[.directory])
+        }
+        let library = await model.metadataStore.snapshot()
+        XCTAssertTrue(library.connections.isEmpty)
+    }
+
+    private struct KeyboardCoverProbe: View {
+        @FocusedValue(\.keyboardCommandsCovered) var covered
+        let record: (Bool?) -> Void
+        var body: some View {
+            Color.clear.onChange(of: covered, initial: true) { _, value in record(value) }
+        }
+    }
+
+    func testEveryChildPromptCoversUnderlyingKeyboardCommands() async throws {
+        let (model, profile) = try await setup()
+        let test = ConnectionTest(profile: profile, model: model, identities: EncryptedKeyFixture.makeStore())
+        let endpoint = HostEndpoint.destination(of: profile)
+        let old = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
+        let key = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
+        let identity = try XCTUnwrap(model.metadata.identities.first)
+        let prompts: [AppModel.Sheet] = [.trust(endpoint, key), .changed(endpoint, old, key), .unlock(identity)]
+        for prompt in prompts {
+            var covered: Bool?
+            let window = try TestWindow.show(ConnectionTestPrompt(model: model, test: test, prompt: prompt)
+                .background { KeyboardCoverProbe { covered = $0 } })
+            defer { window.close() }
+            try await waitUntil("keyboard commands covered by \(prompt.id)") { covered == true }
+            XCTAssertEqual(model.sheet?.id, "connection")
+        }
     }
 
     func testDiagnosticsOnlyContainSafeCategories() async throws {
         let (model, profile) = try await setup()
-        let secret = "password=secret data"
+        let secret = "password=secret data\nError: forged server response"
+        let clipboard = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: clipboard.name) }
         for (error, reason) in [(RemoteFileError.authenticationFailed, "SSH authentication"),
                                 (.unavailable(secret), "Network"), (.permissionDenied, "Starting directory"),
                                 (.operationFailed(secret), "SFTP"), (.securityFailure(secret), "SSH verification")] {
             let failure = ConnectionTest.Failure(error, profile: profile)
             XCTAssertTrue(failure.message.contains(reason))
             XCTAssertTrue(failure.diagnostics.contains(reason))
+            failure.copyDiagnostics(to: clipboard)
+            let copied = try XCTUnwrap(clipboard.string)
+            XCTAssertEqual(copied, failure.diagnostics)
+            XCTAssertEqual(copied.split(separator: "\n").count, 6)
             for value in [profile.name, profile.host, profile.username, String(profile.port), profile.startingDirectory,
-                          "jump.invalid", "bob", secret, model.metadata.identities[0].keychainReference, profile.identityID.uuidString] {
-                XCTAssertFalse(failure.diagnostics.contains(value))
+                          "jump.invalid", "bob", "secret", "forged", model.metadata.identities[0].keychainReference, profile.identityID.uuidString] {
+                XCTAssertFalse(copied.contains(value))
             }
+            failure.copyDiagnostics(to: clipboard, now: Date().addingTimeInterval(-SourceClipboard.lifetime - 5))
+            XCTAssertFalse(clipboard.hasStrings)
         }
     }
 }

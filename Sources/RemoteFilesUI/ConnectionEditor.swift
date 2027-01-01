@@ -32,26 +32,38 @@ struct ConnectionDraft: Equatable {
         if jumpIdentityID == nil { jumpIdentityID = key.id }
     }
 
-    // SFTP resolves relative paths from home but doesn't expand a shell tilde.
-    var startingDirectory: String {
-        if directory.isEmpty || directory == "~" { return "." }
-        if directory.utf8.starts(with: "~/".utf8) { return "." + String(decoding: directory.utf8.dropFirst(), as: UTF8.self) }
-        return directory
+    static func directoryProblem(_ input: String) -> String? {
+        if RemotePath.hasControlCharacter(input) || input.unicodeScalars.contains(where: { (0x80...0x9F).contains($0.value) }) {
+            return "Remove control characters from the starting directory."
+        }
+        let path = input.trimmingCharacters(in: .whitespaces)
+        guard path.utf8.first == 0x7E else { return nil }
+        // Match the transport's byte-wise component checks, including slashes next to combining marks.
+        let names = RemotePath.components(of: path)
+        guard names.first == "~" else { return "Use ~ or ~/folder for the account’s home directory." }
+        if RemotePath.hasDoubledSeparator(path) || names.dropFirst().contains(where: RemotePath.isDotName) {
+            return "Use a path such as ~/files without //, . or .. components."
+        }
+        return nil
     }
 
     var connection: ConnectionProfile? {
-        guard let identityID, let targetPort = Int(port) else { return nil }
+        guard let identityID, let targetPort = Int(port), Self.directoryProblem(directory) == nil else { return nil }
         let hop: JumpHost?
         if useJumpHost {
             guard let jumpIdentityID, let hopPort = Int(jumpPort) else { return nil }
             hop = JumpHost(host: jumpHost.trimmingCharacters(in: .whitespacesAndNewlines), port: hopPort,
                            username: jumpUsername.trimmingCharacters(in: .whitespacesAndNewlines), identityID: jumpIdentityID)
         } else { hop = nil }
-        return ConnectionProfile(id: id, name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+        var profile = ConnectionProfile(id: id, name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                                  host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: targetPort,
                                  username: username.trimmingCharacters(in: .whitespacesAndNewlines), identityID: identityID,
-                                 startingDirectory: startingDirectory, usesTailscale: tailscale, jumpHost: hop,
+                                 usesTailscale: tailscale, jumpHost: hop,
                                  requiresPostQuantumKeyExchange: requirePostQuantum)
+        // The initializer turns blank into ".". Keep the draft spelling for both Test and Save.
+        // Only the remote SFTP server can resolve the account's home directory.
+        profile.startingDirectory = directory.trimmingCharacters(in: .whitespaces)
+        return profile
     }
 }
 
@@ -95,7 +107,7 @@ struct ConnectionEditor: View {
     }
     static func valid(_ connection: ConnectionProfile, identities: [IdentityMetadata]) -> Bool {
         !connection.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !connection.startingDirectory.utf8.contains(0) && connection.hasValidSSHEndpoints &&
+        ConnectionDraft.directoryProblem(connection.startingDirectory) == nil && connection.hasValidSSHEndpoints &&
         connection.identityIDs.isSubset(of: identities.map(\.id))
     }
 
@@ -120,7 +132,7 @@ struct ConnectionEditor: View {
                          jumpPort: String, identities: [IdentityMetadata], directory: String = "") -> [Field: String] {
         var result: [Field: String] = [:]
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result[.name] = "Enter a display name." }
-        if directory.utf8.contains(0) { result[.directory] = "Remove the null character from the starting directory." }
+        result[.directory] = ConnectionDraft.directoryProblem(directory)
         func endpoint(_ host: String, _ username: String, _ identity: UUID?, _ port: String, jump: Bool) {
             result[jump ? .jumpHost : .host] = hostProblem(host, jump: jump)
             if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || username.contains("\0") {
@@ -278,19 +290,7 @@ struct ConnectionEditor: View {
         }
         .sheet(item: Binding(get: { test?.prompt }, set: { test?.prompt = $0 }),
                onDismiss: { test?.promptDismissed() }) { prompt in
-            if let test {
-                NavigationStack {
-                    switch prompt {
-                    case .trust(let endpoint, let key):
-                        TrustView(model: model, endpoint: endpoint, key: key, connectionTest: test)
-                    case .changed(let endpoint, let previous, let current):
-                        ChangedHostView(model: model, endpoint: endpoint, previous: previous, current: current, connectionTest: test)
-                    case .unlock(let identity):
-                        UnlockKeyView(model: model, identity: identity, connectionTest: test)
-                    default: EmptyView()
-                    }
-                }
-            }
+            if let test { ConnectionTestPrompt(model: model, test: test, prompt: prompt) }
         }
         .sheet(item: $installation, onDismiss: {
             if let profile = pendingInstallSave {
@@ -373,6 +373,10 @@ struct ConnectionEditor: View {
     }
 
     static func save(_ value: ConnectionProfile, in model: AppModel) async -> Bool {
+        if let problem = ConnectionDraft.directoryProblem(value.startingDirectory) {
+            model.errorMessage = problem
+            return false
+        }
         // The key may have gone away while the installation sheet was up.
         guard valid(value, identities: model.metadata.identities) else {
             model.errorMessage = "Choose an available SSH key for each server."
@@ -380,6 +384,27 @@ struct ConnectionEditor: View {
         }
         model.errorMessage = nil
         return await model.saveConnection(value)
+    }
+}
+
+struct ConnectionTestPrompt: View {
+    let model: AppModel
+    let test: ConnectionTest
+    let prompt: AppModel.Sheet
+
+    var body: some View {
+        NavigationStack {
+            switch prompt {
+            case .trust(let endpoint, let key):
+                TrustView(model: model, endpoint: endpoint, key: key, connectionTest: test)
+            case .changed(let endpoint, let previous, let current):
+                ChangedHostView(model: model, endpoint: endpoint, previous: previous, current: current, connectionTest: test)
+            case .unlock(let identity):
+                UnlockKeyView(model: model, identity: identity, connectionTest: test)
+            default: EmptyView()
+            }
+        }
+        .coversKeyboardCommands()
     }
 }
 
@@ -487,7 +512,7 @@ struct ConnectionEditor: View {
             let detail = error.localizedDescription
             message = detail.hasPrefix(reason) ? detail : reason + ". " + detail
             let jump = profile.jumpHost == nil ? "none" : "[redacted]"
-            let directory = profile.startingDirectory == "." ? "home" : "[redacted]"
+            let directory = ["", ".", "./", "~", "~/"].contains(profile.startingDirectory) ? "home" : "[redacted]"
             diagnostics = """
             RemoteFiles connection test
             Host: [redacted]
@@ -496,6 +521,10 @@ struct ConnectionEditor: View {
             Starting directory: \(directory)
             Error: \(reason)
             """
+        }
+
+        @MainActor func copyDiagnostics(to clipboard: UIPasteboard = .general, now: Date = Date()) {
+            SourceClipboard.copy(diagnostics, to: clipboard, now: now)
         }
     }
 }
@@ -525,7 +554,7 @@ private struct ConnectionTestStatus: View {
                 .accessibilityFocused($statusFocused)
                 .onAppear { statusFocused = true }
             Button(copied ? "Diagnostics Copied" : "Copy Diagnostics", systemImage: "doc.on.doc") {
-                SourceClipboard.copy(failure.diagnostics)
+                failure.copyDiagnostics()
                 copied = true
             }
         }
