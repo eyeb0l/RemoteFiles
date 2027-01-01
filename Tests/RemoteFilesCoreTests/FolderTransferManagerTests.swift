@@ -57,6 +57,7 @@ private actor FolderServer: FolderTransferService {
     private var root = remoteFolder
     private let pages: [String: [[RemoteEntry]]]
     private let files: [String: Data]
+    private let dates: [String: Date?]
     private var holds: Set<Call>
     private var waiting: [Call: XCTestExpectation] = [:]
     private var cancellation: [Call: XCTestExpectation] = [:]
@@ -96,11 +97,12 @@ private actor FolderServer: FolderTransferService {
     private(set) var uploaded: [String: Data] = [:]
 
     init(_ locations: FolderLocal, pages: [String: [[RemoteEntry]]] = [:], files: [String: Data] = [:],
-         holding: Set<Call> = [], refusing: Set<Call> = [], existingDirectories: Set<String> = [],
+         dates: [String: Date?] = [:], holding: Set<Call> = [], refusing: Set<Call> = [], existingDirectories: Set<String> = [],
          changedDuringRead: Set<String> = []) {
         self.locations = locations
         self.pages = pages
         self.files = files
+        self.dates = dates
         self.holds = holding
         self.refusals = refusing
         self.directories = existingDirectories
@@ -220,8 +222,11 @@ private actor FolderServer: FolderTransferService {
         try await check(.details(key))
         if let override = sizeOverrides[key] { return try override.get() }
         guard let data = files[key] else { throw RemoteFileError.notFound }
-        return TransferSourceVersion(size: UInt64(data.count), modifiedAt: memberDate)
+        return TransferSourceVersion(size: UInt64(data.count), modifiedAt: reportedDate(key))
     }
+
+    /// What the server reports beside the bytes, even if the listing left it out.
+    private func reportedDate(_ key: String) -> Date? { dates[key] ?? memberDate }
 
     private func requireParent(of path: String) throws {
         let parent = try relative(RemotePath.parent(of: path))
@@ -245,8 +250,8 @@ private actor FolderServer: FolderTransferService {
         }
         let count = UInt64(data.count)
         guard data.count <= limit else { throw RemoteFileError.tooLarge(limit) }
-        guard size == nil || size == count, date == nil || date == memberDate else { throw RemoteFileError.invalidPath }
-        if let resume { XCTAssertEqual(resume, RemoteFileVersion(size: count, modifiedAt: memberDate)) }
+        guard size == nil || size == count, date == nil || date == reportedDate(key) else { throw RemoteFileError.invalidPath }
+        if let resume { XCTAssertEqual(resume, RemoteFileVersion(size: count, modifiedAt: reportedDate(key))) }
         if FileManager.default.fileExists(atPath: url.path) {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             guard attributes[.type] as? FileAttributeType == .typeRegular,
@@ -266,7 +271,7 @@ private actor FolderServer: FolderTransferService {
         await progress(.init(receivedBytes: count, totalBytes: count, isComplete: true))
         try await check(.received(key))
         if changedDuringRead.remove(key) != nil { throw RemoteResourceError.changed }
-        return listed(key, size: count)
+        return listed(key, size: count, date: reportedDate(key))
     }
 
     func put(_ path: String, from url: URL, id: UUID, version: TransferSourceVersion, resume: Bool,
@@ -483,6 +488,168 @@ final class FolderTransferManagerTests: XCTestCase {
             XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o700, file: file, line: line)
         }
     }
+
+    private func modificationTime(of url: URL) throws -> timespec {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return info.st_mtimespec
+    }
+
+    private func assertDated(_ url: URL, _ date: Date = memberDate, file: StaticString = #filePath, line: UInt = #line) throws {
+        let time = try modificationTime(of: url)
+        XCTAssertEqual(time.tv_sec, Int(date.timeIntervalSince1970), url.lastPathComponent, file: file, line: line)
+        XCTAssertEqual(time.tv_nsec, 0, url.lastPathComponent, file: file, line: line)
+    }
+
+    // MARK: Modification dates
+
+    func testADownloadedFileKeepsTheServersModificationDate() async throws {
+        let directory = temporaryURL(), item = try job()
+        let locations = FolderLocal(root: directory, job: item)
+        let server = FolderServer(locations, pages: ["": [[listed("sub", kind: .directory), listed("empty", size: 0)]],
+                                                     "sub": [[listed("sub/old", size: 3)]]],
+                                  files: ["empty": Data(), "sub/old": Data([1, 2, 3])])
+        let queue = try manager(directory)
+        try start(item, in: queue, service: server)
+        let result = try await drained(queue, item.id)
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let root = try queue.completedURL(item.id)
+        for (path, data) in [("empty", Data()), ("sub/old", Data([1, 2, 3]))] {
+            let url = root.appendingPathComponent(path)
+            try assertDated(url)
+            XCTAssertEqual(try Data(contentsOf: url), data)
+            XCTAssertEqual((try files.attributesOfItem(atPath: url.path)[.referenceCount] as? NSNumber)?.intValue, 1)
+            try assertProtected(url)
+        }
+    }
+
+    func testADateMissingFromTheListingComesFromTheRead() async throws {
+        let directory = temporaryURL(), item = try job()
+        let locations = FolderLocal(root: directory, job: item)
+        let server = FolderServer(locations, pages: ["": [[listed("a", size: 2, date: nil)]]], files: ["a": Data([1, 2])])
+        let queue = try manager(directory)
+        try start(item, in: queue, service: server)
+        let result = try await drained(queue, item.id)
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let reads = await server.reads
+        XCTAssertEqual(reads.count, 1)
+        XCTAssertNil(reads.first?.date)
+        try assertDated(queue.completedURL(item.id).appendingPathComponent("a"))
+    }
+
+    func testOnlyAnUnusableDateLeavesTheTimeTheFileWasSaved() async throws {
+        let unusable: [String: Date?] = ["none": nil, "zero": Date(timeIntervalSince1970: 0),
+                                         "ones": Date(timeIntervalSince1970: Double(UInt32.max))]
+        let exact = ["first": Date(timeIntervalSince1970: 1), "after 2038": Date(timeIntervalSince1970: 2_200_000_000),
+                     "last": Date(timeIntervalSince1970: Double(UInt32.max - 1))]
+        let dates = unusable.merging(exact.mapValues { $0 }) { $1 }
+        let directory = temporaryURL(), item = try job()
+        let locations = FolderLocal(root: directory, job: item)
+        let server = FolderServer(locations, pages: ["": [dates.map { listed($0.key, size: 1, date: $0.value) }]],
+                                  files: dates.mapValues { _ in Data([7]) }, dates: dates)
+        let queue = try manager(directory)
+        let started = Int(Date().timeIntervalSince1970) - 1
+        try start(item, in: queue, service: server)
+        let result = try await drained(queue, item.id)
+        let ended = Int(Date().timeIntervalSince1970) + 1
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let root = try queue.completedURL(item.id)
+        for name in unusable.keys {
+            let time = try modificationTime(of: root.appendingPathComponent(name))
+            XCTAssertTrue((started...ended).contains(time.tv_sec), "\(name): \(time.tv_sec)")
+        }
+        for (name, date) in exact { try assertDated(root.appendingPathComponent(name), date) }
+    }
+
+    func testAResumedDownloadGetsItsDateAndAZeroDateStillResumes() async throws {
+        for date in [memberDate, Date(timeIntervalSince1970: 0)] {
+            let directory = temporaryURL(), item = try job()
+            let locations = FolderLocal(root: directory, job: item)
+            let data = Data([1, 2, 3, 4])
+            let server = FolderServer(locations, pages: ["": [[listed("a", size: 4, date: date)]]], files: ["a": data],
+                                      dates: ["a": date], holding: [.partial("a")])
+            let queue = try manager(directory)
+            try start(item, in: queue, service: server)
+            try await waitFor(.partial("a"), on: server, in: queue)
+            queue.pause(item.id)
+            await server.unblock(.partial("a"))
+            let paused = try await drained(queue, item.id)
+            XCTAssertEqual(paused.state, .paused)
+            let started = Int(Date().timeIntervalSince1970) - 1
+            try start(paused, in: queue, service: server)
+            let result = try await drained(queue, item.id)
+            XCTAssertEqual(result.state, .completed, result.message ?? "")
+            let reads = await server.reads
+            XCTAssertEqual(reads.count, 2)
+            XCTAssertEqual(reads.last?.resume, RemoteFileVersion(size: 4, modifiedAt: date))
+            let final = try queue.completedURL(item.id).appendingPathComponent("a")
+            XCTAssertEqual(try Data(contentsOf: final), data)
+            if date == memberDate { try assertDated(final) }
+            else { XCTAssertGreaterThanOrEqual(try modificationTime(of: final).tv_sec, started) }
+        }
+    }
+
+    func testAFullPartialThatWasNeverLinkedIsPublishedWithItsDate() async throws {
+        let directory = try temporaryFolder()
+        let (checkpoint, locations) = try downloadCheckpoint(in: directory)
+        var item = checkpoint
+        item.completedFiles = 0
+        item.bytes = 0
+        try editLedger(locations, "UPDATE members SET state='started', bytes='0' WHERE path='file'")
+        let file = try member("file", in: locations)
+        try files.removeItem(at: locations.file(file))
+        try assertDated(locations.partial(file))
+        let server = FolderServer(locations, files: ["file": Data([1, 2, 3])])
+        let (queue, result) = try await restart(item, in: directory, using: server)
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let reads = await server.reads
+        XCTAssertEqual(reads.map(\.resume), [RemoteFileVersion(size: 3, modifiedAt: memberDate)])
+        let final = try queue.completedURL(item.id).appendingPathComponent("file")
+        XCTAssertEqual(try Data(contentsOf: final), Data([1, 2, 3]))
+        try assertDated(final)
+        XCTAssertFalse(files.fileExists(atPath: locations.partial(file).path))
+    }
+
+    #if os(macOS)
+    func testAFileWhoseDateCannotBeSetHasNoFinalNameAndCanBeRetried() async throws {
+        func chmod(_ arguments: String..., at url: URL) throws {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            process.arguments = arguments + [url.path]
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        let directory = temporaryURL(), item = try job()
+        let locations = FolderLocal(root: directory, job: item)
+        let server = FolderServer(locations, pages: ["": [[listed("a", size: 2)]]], files: ["a": Data([1, 2])],
+                                  holding: [.received("a")])
+        let queue = try manager(directory)
+        try start(item, in: queue, service: server)
+        try await waitFor(.received("a"), on: server, in: queue)
+        let reads = await server.reads
+        let partial = try XCTUnwrap(reads.first?.destination)
+        // This refuses the date, but not a hard link to the same file.
+        try chmod("+a", "\(NSUserName()) deny writeattr", at: partial)
+        await server.unblock(.received("a"))
+        let failed = try await drained(queue, item.id)
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertEqual(failed.completedFiles, 0)
+        XCTAssertThrowsError(try queue.completedURL(item.id))
+        let file = try member("a", in: locations)
+        XCTAssertEqual(file.state, .failed)
+        XCTAssertFalse(files.fileExists(atPath: locations.file(file).path))
+        XCTAssertEqual(try Data(contentsOf: partial), Data([1, 2]))
+
+        try chmod("-N", at: partial)
+        try start(failed, in: queue, service: server)
+        let result = try await drained(queue, item.id)
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let final = try queue.completedURL(item.id).appendingPathComponent("a")
+        XCTAssertEqual(try Data(contentsOf: final), Data([1, 2]))
+        try assertDated(final)
+    }
+    #endif
 
     // MARK: Foreground ownership and stopping
 
@@ -3301,7 +3468,8 @@ extension FolderTransferManagerTests {
             if fileState == .complete {
                 try Data([1, 2, 3]).write(to: locations.partial(file), options: [.protected])
                 let proof = try locations.downloadParent(of: file, in: store)
-                XCTAssertEqual(try locations.published(file, publish: true, parent: proof), 3)
+                XCTAssertEqual(try locations.published(file, publish: true, date: file.modifiedAt, parent: proof), 3)
+                try assertDated(locations.file(file))
                 file.state = .complete
                 file.bytes = 3
                 file.versionSize = file.size
@@ -3545,6 +3713,7 @@ extension FolderTransferManagerTests {
                 XCTAssertEqual(result.bytes, 3)
                 XCTAssertEqual(try member("file", in: locations).state, .complete)
                 XCTAssertEqual(try inode(of: final), held)
+                try assertDated(final)
                 XCTAssertEqual(try Data(contentsOf: final), Data([1, 2, 3]))
                 XCTAssertFalse(files.fileExists(atPath: partial.path))
                 let attributes = try files.attributesOfItem(atPath: final.path)
@@ -3866,6 +4035,7 @@ extension FolderTransferManagerTests {
             let root = try queue.completedURL(item.id)
             XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("file")), Data([1, 2, 3]))
             XCTAssertEqual(try inode(of: final), identity)
+            try assertDated(final)
             let attributes = try files.attributesOfItem(atPath: final.path)
             XCTAssertEqual((attributes[.referenceCount] as? NSNumber)?.intValue, 1)
             XCTAssertFalse(files.fileExists(atPath: scratch.path))

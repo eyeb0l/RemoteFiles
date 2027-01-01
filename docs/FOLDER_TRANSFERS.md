@@ -12,7 +12,7 @@ Track either transfer in **Folder actions → Folder Transfers** or **Downloads 
 2. Check the server and path, then tap **Download Folder**.
 3. When the row in **Folders** says **Downloaded**, tap **Save to Files** and choose where to save a copy.
 
-RemoteFiles keeps its protected copy. For offline reading in the app, use [Keep Folder Offline](OFFLINE_FILES.md).
+RemoteFiles keeps its protected copy. Files there keep the modification date reported by the server, to the second. If the server doesn’t report a usable date, a file has the date it was saved. Folders always do. For offline reading in the app, use [Keep Folder Offline](OFFLINE_FILES.md).
 
 ## Upload a folder
 
