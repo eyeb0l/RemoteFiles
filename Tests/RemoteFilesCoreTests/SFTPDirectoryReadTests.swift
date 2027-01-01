@@ -608,7 +608,13 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
             }
         case 17: // STAT
             recorder.record("stat")
-            status(id, code: 4, context: context)
+            guard packet.readInteger(as: UInt32.self) == 1, packet.readString(length: 1) == "/" else {
+                return status(id, code: 4, context: context)
+            }
+            send(context) {
+                $0.writeInteger(UInt8(105)); $0.writeInteger(id)
+                $0.writeInteger(UInt32(4)); $0.writeInteger(UInt32(0o040755)) // ATTR_PERMISSIONS, directory
+            }
         case 11: // OPENDIR
             // A second listing on a reused channel gets a fresh directory handle.
             cursor = 0
@@ -849,9 +855,11 @@ final class SessionAuthenticationTests: XCTestCase {
             return ["reader", "fixture-code"]
         }
         let network = try XCTUnwrap(f.network)
-        try await f.list()
-        // Drain the first listing's deferred close before dropping the next request unanswered.
-        _ = try await f.service.listDirectoryInBackground(profile: f.profile, path: "/")
+        // REALPATH and STAT both finish before resolveEntry returns. A listing leaves a deferred
+        // CLOSE reply that can arrive during the next read and break connection-wide silence.
+        let root = try await f.service.resolveEntry(profile: f.profile, path: "/")
+        XCTAssertEqual(root.kind, .directory)
+        XCTAssertEqual(network.accepted, 1)
         if silent {
             await f.service.setSilenceLimits(beforeProbe: .milliseconds(50), afterProbe: .milliseconds(50))
             network.forgetConnections()
