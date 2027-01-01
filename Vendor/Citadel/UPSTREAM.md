@@ -186,6 +186,17 @@ object if a pathname is concurrently replaced. This is defense in depth for path
 no portable handle-relative open operation and this change alone does not make canonicalize-then-open
 atomic.
 
+### Opt-in SFTP benchmark instrumentation
+
+Only builds with `-Xswiftc -DREMOTEFILES_SFTP_BENCHMARK` include `SFTPRequestMetrics`.
+`SFTPClient.sendRequestFuture` records each numbered request at submission and observes the
+same future the caller awaits, including failed writes and channel closure. Counts include
+speculative reads and expected error statuses. INIT/VERSION and SSH negotiation are separate
+from numbered requests. The process-wide sample retains only aggregates by operation,
+without paths, handles, request contents or individual timings. Its latency bins include
+local queuing at the channel, server work and reply processing, so they do not measure
+network round trips alone. Use `start()` and `stop()` around one isolated scenario at a time.
+
 ## RSA and ECDSA identity imports
 
 `ModernIdentityKeys.swift` adds import-only OpenSSH ECDSA P-256/P-384/P-521 parsers
