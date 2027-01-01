@@ -97,20 +97,46 @@ final class OriginalFileExportTests: XCTestCase {
     func testModificationDateFailureStillExportsOriginalBytes() async throws {
         let modified = Date(timeIntervalSince1970: 1_700_000_000)
         let service = OriginalExportTransportMock(bytes: Data([1, 2]), modifiedAt: modified)
-        let attempted = expectation(description: "Tried to preserve the timestamp")
-        let exporter = RemoteOriginalExporter(service: service, directory: temporaryURL()) { date, file in
+        let attempted = LockedList<URL>(), protected = LockedList<URL>()
+        let exporter = RemoteOriginalExporter(service: service, directory: temporaryURL(), protectFile: { file, protection in
+            XCTAssertEqual(attempted.values, [file])
+            XCTAssertEqual(protection, .complete)
+            try FileManager.default.protect(file, as: protection)
+            protected.add(file)
+        }) { date, file in
             XCTAssertEqual(date, modified)
             XCTAssertEqual(try Data(contentsOf: file), Data([1, 2]))
-            attempted.fulfill()
+            attempted.add(file)
             throw CocoaError(.fileWriteNoPermission)
         }
         let result = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture")
-        await fulfillment(of: [attempted], timeout: 1)
+        XCTAssertEqual(protected.values, [result.url])
         XCTAssertEqual(try Data(contentsOf: result.url), Data([1, 2]))
         #if os(iOS)
-        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: result.url.path)[.protectionKey] as? FileProtectionType, .complete)
+        let protection = try FileManager.default.attributesOfItem(atPath: result.url.path)[.protectionKey]
+        #if targetEnvironment(simulator)
+        // Simulator can omit the Data Protection class even when the write succeeds.
+        if let protection { XCTAssertEqual(protection as? FileProtectionType, .complete) }
+        #else
+        XCTAssertEqual(protection as? FileProtectionType, .complete)
+        #endif
         #endif
         await exporter.release(result.id)
+    }
+
+    func testProtectionFailureAfterTimestampFailureRejectsAndRemovesExport() async throws {
+        let directory = temporaryURL()
+        let service = OriginalExportTransportMock(bytes: Data([1]), modifiedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let exporter = RemoteOriginalExporter(service: service, directory: directory, protectFile: { _, _ in
+            throw CocoaError(.fileWriteNoPermission)
+        }) { _, _ in throw CocoaError(.fileWriteUnknown) }
+        do {
+            _ = try await exporter.prepare(profile: profile, entry: entry(), allowedRoot: "/fixture")
+            XCTFail("An unprotected export must not be published")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .fileWriteNoPermission)
+        }
+        XCTAssertTrue(children(directory).isEmpty)
     }
 
     func testCanonicalReaderEntryRetainsTappedAliasFilenameForExport() async throws {

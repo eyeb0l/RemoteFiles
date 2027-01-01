@@ -55,6 +55,7 @@ public actor RemoteOriginalExporter {
     private let timeoutSeconds: TimeInterval
     private let idleTimeout: Bool
     private let setModificationDate: @Sendable (Date, URL) throws -> Void
+    private let protectFile: @Sendable (URL, FileProtectionType) throws -> Void
     private var transfer: Transfer?
     private var prepared: PreparedOriginalFile?
     private var expiry: Task<Void, Never>?
@@ -74,7 +75,9 @@ public actor RemoteOriginalExporter {
 
     init(service: any RemoteFileService, directory: URL, fileLimit: Int = maximumFileBytes,
          retentionSeconds: TimeInterval = maximumRetentionSeconds, timeoutSeconds: TimeInterval = 180,
-         idleTimeout: Bool = false, setModificationDate: @escaping @Sendable (Date, URL) throws -> Void) {
+         idleTimeout: Bool = false,
+         protectFile: @escaping @Sendable (URL, FileProtectionType) throws -> Void = { try FileManager.default.protect($0, as: $1) },
+         setModificationDate: @escaping @Sendable (Date, URL) throws -> Void) {
         self.service = service
         self.directory = directory
         self.fileLimit = min(max(1, fileLimit), Self.maximumFileBytes)
@@ -82,6 +85,7 @@ public actor RemoteOriginalExporter {
         self.timeoutSeconds = min(max(0.01, timeoutSeconds), 180)
         self.idleTimeout = idleTimeout
         self.setModificationDate = setModificationDate
+        self.protectFile = protectFile
     }
 
     deinit {
@@ -261,7 +265,7 @@ public actor RemoteOriginalExporter {
             // Reading fileSizeKey for progress can also cache the pre-update modification date.
             file.removeCachedResourceValue(forKey: .contentModificationDateKey)
         }
-        try fm.protect(file)
+        try protectFile(file, .complete)
         let version = RemoteFileVersion(size: remote.size, modifiedAt: remote.modifiedAt)
         return PreparedOriginalFile(id: id, url: file, filename: entry.exportFilename ?? entry.name, sourceFilename: remote.name,
                                     version: version?.size == count.uint64Value ? version : nil, expiresAt: Date().addingTimeInterval(retentionSeconds))
