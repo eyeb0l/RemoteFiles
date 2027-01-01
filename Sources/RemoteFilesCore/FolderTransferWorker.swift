@@ -6,6 +6,7 @@ import os
 /// job may start wide on a distant one, and a retry always starts at the
 /// ordinary width. Both then follow the delay of their own small READs or
 /// WRITEs: wider while they come straight back and narrower once they queue.
+/// Neither grows past the files that would all start well within the idle limit.
 struct FolderFileWindow {
     static let ordinary = 32
     // At most 128 active publication intents and one file fewer than a
@@ -117,13 +118,19 @@ struct FolderFileWindow {
 
     private enum Report {
         /// `active` is nil for a READ that says nothing about the window.
-        case opened(ContinuousClock.Instant, active: Int?)
+        case opened(ContinuousClock.Instant, active: Int?, wait: Duration)
         case received(ContinuousClock.Instant)
     }
     private var reports: [UUID: Report] = [:]
+    private var starts: [UUID: ContinuousClock.Instant] = [:]
     private var awaitingPayload = 0
     private var mostOpen = 0
     private var peakDuringDrain: Int?
+
+    /// Call once the file is admitted. The delay of a READ leaves out the time its OPEN took.
+    mutating func started(_ id: UUID, at instant: ContinuousClock.Instant? = nil) {
+        if adaptive { starts[id] = instant ?? clock() }
+    }
 
     mutating func observe(_ progress: DownloadProgress, id: UUID, size: UInt64, at instant: ContinuousClock.Instant? = nil) {
         let now = instant ?? clock()
@@ -137,11 +144,11 @@ struct FolderFileWindow {
             // window still draining to a new width tells us about the old one.
             var active = queueing?.active
             if size > smallLimit || ordinaryOnly > 0 || active ?? 0 > limit { active = nil }
-            reports[id] = .opened(now, active: active)
+            reports[id] = .opened(now, active: active, wait: starts[id]?.duration(to: now) ?? .zero)
             awaitingPayload += 1
             mostOpen = max(mostOpen, awaitingPayload)
             if let peak = peakDuringDrain { peakDuringDrain = max(peak, awaitingPayload) }
-        case .opened(let start, let active)?:
+        case .opened(let start, let active, let wait)?:
             guard progress.receivedBytes > 0 || progress.isComplete else { return }
             reports[id] = .received(now)
             awaitingPayload -= 1
@@ -151,7 +158,7 @@ struct FolderFileWindow {
             let delay = start.duration(to: now)
             if adaptive {
                 guard let active, progress.receivedBytes == size else { return }
-                if queueing?.add(delay, active: active, opened: start) == true { decide(at: now) }
+                if queueing?.add(delay, active: active, opened: start, wait: wait) == true { decide(at: now) }
             } else if uploading, peakDuringDrain != nil {
                 // The window that was too wide says nothing about the next one.
             } else if delay > latency + min(.milliseconds(40), latency / 4) || delay < latency / 2 {
@@ -169,7 +176,7 @@ struct FolderFileWindow {
         // An unanswered READ has already waited this long. One stuck file
         // cannot move the median, but a silent server can.
         let unanswered = reports.values.compactMap { report -> Duration? in
-            guard case .opened(let start, .some) = report, start.duration(to: now) > late else { return nil }
+            guard case .opened(let start, .some, _) = report, start.duration(to: now) > late else { return nil }
             return start.duration(to: now)
         }
         let before = files
@@ -181,6 +188,7 @@ struct FolderFileWindow {
     }
 
     mutating func finish(_ id: UUID, size: UInt64, resume: Bool) {
+        starts.removeValue(forKey: id)
         if case .opened? = reports.removeValue(forKey: id) { awaitingPayload -= 1 }
         if latency != nil && (resume || size > smallLimit) { ordinaryOnly -= 1 }
         if let active = queueing?.active { queueing?.active = max(0, active - 1) }
@@ -263,6 +271,8 @@ extension FolderFileWindow {
         var base = Duration.zero
         private var since: ContinuousClock.Instant?
         private var delays: [Duration] = []
+        /// From each of those files' admission to its READ or WRITE.
+        private var waits: [Duration] = []
         private var used = 0
         private var doubling = true
         private var unseen = 0
@@ -285,9 +295,10 @@ extension FolderFileWindow {
         private let mostSpread = Duration.milliseconds(80)
 
         /// True once there are enough replies for a decision.
-        mutating func add(_ delay: Duration, active: Int, opened: ContinuousClock.Instant) -> Bool {
+        mutating func add(_ delay: Duration, active: Int, opened: ContinuousClock.Instant, wait: Duration) -> Bool {
             if let since, opened < since { return false }
             delays.append(delay)
+            waits.append(wait)
             used += active
             return delays.count >= max(16, self.active / 2)
         }
@@ -301,6 +312,9 @@ extension FolderFileWindow {
 
         mutating func decide(files: Int, unanswered: [Duration], at now: ContinuousClock.Instant) -> Int {
             let width = used / delays.count
+            waits.sort()
+            let wait = waits[waits.count / 2]
+            waits.removeAll(keepingCapacity: true)
             delays += unanswered
             delays.sort()
             let fastest = delays[0], middle = delays[delays.count / 2]
@@ -352,7 +366,11 @@ extension FolderFileWindow {
             // Growth needs evidence from the width itself.
             guard slowPublication != nil, width * 4 >= files * 3 else { return files }
             defer { doubling = clear }
-            return clear && doubling ? files * 2 : Int((Double(files) * (late / median)).rounded(.up))
+            let wider = clear && doubling ? files * 2 : Int((Double(files) * (late / median)).rounded(.up))
+            // A server slow only to open files answers each READ at once. Its
+            // queue of OPENs grows with the width, and no byte arrives meanwhile.
+            guard wait > .zero else { return wider }
+            return min(wider, max(files, Int(min(10_000, Double(width) * (.seconds(20) / wait)))))
         }
     }
 
@@ -1534,15 +1552,16 @@ extension FolderTransferWorker {
                     if job.direction == .download { admission.holdRefills(timing?.downloadCheckFailed == true) }
                     // Allow the normal file policy on fast service. A slow
                     // observation bounds simultaneous six-request OPENs to
-                    // about 20 s of work before their 60 s byte-idle limit. Past the
-                    // ordinary window, the delay of the files themselves decides.
+                    // about 20 s of work before their 60 s byte-idle limit. A retry
+                    // starts no wider than thirty-two, and its own files time the rest.
                     let width = measuredDownloadWidth ?? (qualifying ? 1 : .max)
                     if refused.isEmpty, openingWalks.isEmpty || active.count < FolderFileWindow.distantFiles,
-                       width >= FolderFileWindow.ordinary || active.count < width,
+                       width > FolderFileWindow.ordinary || (restored && width == FolderFileWindow.ordinary) || active.count < width,
                        let next = ready.first,
                        admission.admit(size: next.credit, resume: next.continues, active: active.count, reserved: credit) {
                         ready.removeFirst()
                         active[next.member.id] = 0
+                        admission.started(next.member.id)
                         if qualifying { first = next }
                         #if REMOTEFILES_SFTP_BENCHMARK
                         stats.width = max(stats.width, admission.files)

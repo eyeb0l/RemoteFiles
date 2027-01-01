@@ -431,6 +431,24 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
+    func testAServerSlowOnlyToOpenFilesIsNotGivenMoreThanItCanStartInTime() {
+        // Each READ comes straight back, but no byte of a file arrives until every OPEN before it is done.
+        for restoring in [false, true] {
+            for direction in [FolderTransfer.Direction.download, .upload] {
+                for (trip, opening) in [(40, 0.13), (40, 0.25), (40, 0.48), (150, 0.13), (150, 0.48)] {
+                    let label = "\(restoring ? "retried " : "")\(direction), \(trip) ms, \(opening) s"
+                    var window = candidate(restoring: restoring, direction: direction, trip: trip)
+                    var server = RollingServer(upload: direction == .upload, trip: { _ in Double(trip) / 1000 })
+                    server.opening = opening
+                    let run = server.run(&window, files: 2000)
+                    XCTAssertEqual(run.finished, 2000, label)
+                    XCTAssertLessThan(run.starts.map(\.seconds).max() ?? 0, 55, label)
+                    XCTAssertLessThan(run.seconds, 2000 * opening * 1.3, "The server is still kept busy. " + label)
+                }
+            }
+        }
+    }
+
     func testEightKibibyteFilesFillTheByteBudgetAtFortyMilliseconds() {
         var window = candidate(trip: 40)
         let run = RollingServer(trip: { _ in 0.04 }, rate: { _ in 20_000 }, size: { _ in 8192 }).run(&window, files: 5_000)
@@ -1929,6 +1947,8 @@ private struct RollingServer {
     var seed: UInt64 = 0
     /// Seconds a HARDLINK holds up every later request on the channel.
     var publication = 0.0
+    /// Seconds an OPEN holds up every later request on the channel.
+    var opening = 0.0
     /// Seconds a HARDLINK takes on a server that answers others meanwhile.
     var publicationDelay = 0.0
     /// Files an upload may have open at once. The server refuses the next OPEN.
@@ -1948,13 +1968,15 @@ private struct RollingServer {
         var waits: [(at: Double, seconds: Double)] = []
         /// From each file's WRITE reply to its last one.
         var publications: [(at: Double, seconds: Double)] = []
+        /// From each file's admission to its first payload reply.
+        var starts: [(at: Double, seconds: Double)] = []
     }
 
     func run(_ window: inout FolderFileWindow, files: Int) -> Run {
         let start = ContinuousClock.now
         let ids = (0..<files).map { _ in UUID() }
         let trips = upload ? 8 : 5, payload = upload ? 2 : 3
-        var written = [Double](repeating: 0, count: files)
+        var written = [Double](repeating: 0, count: files), admitted = written
         var result = Run(), replies: [(at: Double, file: Int, trip: Int)] = []
         var next = 0, active = 0, reserved: UInt64 = 0, busiest = 0, idle = 0.0, now = 0.0, width = window.files
         var reached = 0.0, returned = 0.0
@@ -1977,7 +1999,7 @@ private struct RollingServer {
             let publishing = upload && leg == 5
             // A READ or WRITE carries the file, so a larger one holds the link.
             idle = max(idle, arrival) + (leg == payload ? Double(size(file)) / 1024 : 1) / rate(now) / Double(trips)
-                + (publishing ? publication : 0)
+                + (publishing ? publication : leg == 1 ? opening : 0)
             guard let extra = leg == payload ? extra(file) : publishing ? publicationDelay : 0 else { return }
             returned = max(returned, idle + trip(now) / 2 + vary(1 << 32))
             let reply = (at: returned + extra, file: file, trip: leg)
@@ -1994,6 +2016,8 @@ private struct RollingServer {
                 if retries.popFirst() == nil { next += 1 }
                 active += 1
                 reserved += size(file)
+                admitted[file] = now
+                window.started(ids[file], at: instant())
                 send(file, 0)
             }
             busiest = max(busiest, active)
@@ -2022,6 +2046,7 @@ private struct RollingServer {
             case payload - 1: window.observe(.init(totalBytes: bytes), id: id, size: bytes, at: instant())
             case payload:
                 written[reply.file] = now
+                result.starts.append((now, now - admitted[reply.file]))
                 window.observe(.init(receivedBytes: bytes, totalBytes: bytes), id: id, size: bytes, at: instant())
             case trips - 1:
                 window.observe(.init(receivedBytes: bytes, totalBytes: bytes, isComplete: true), id: id, size: bytes, at: instant())
