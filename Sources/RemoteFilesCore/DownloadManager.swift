@@ -47,6 +47,7 @@ extension SavedQueueEncoder where Item == ManagedDownload {
         // Compare every mutable field, including the exact spelling of a new message.
         try encode(queue) { old, new in
             old.state == new.state && old.receivedBytes == new.receivedBytes && old.partialVersion == new.partialVersion
+                && old.remoteModifiedAt == new.remoteModifiedAt
                 && old.message.map(RemotePathKey.init) == new.message.map(RemotePathKey.init)
         }
     }
