@@ -34,6 +34,8 @@ Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.
 
 4. **Enter connection details.** Enter a display name, the hostname or IP address alone, the account username and an SSH key. Leave out URL schemes and `user@`. Set the SSH port (1–65535) and any jump host under **Advanced**. If **Save** is unavailable, check the hints beside the fields and below **Advanced**. The optional starting directory takes an absolute path. An empty starting directory uses the server's default directory; literal `~` is not expanded locally.
 
+   RemoteFiles resolves `~` and `~/` on the server to open its default directory. For `~/Projects`, RemoteFiles asks the SFTP server for the account's home with `REALPATH "."` and opens `Projects` there. It rejects other accounts’ names such as `~alex`, doubled slashes and `.` or `..` components in a home-relative path. It also rejects control characters in the home-relative path or in the home directory returned by the server.
+
 5. **Verify the host.** Compare the displayed server SHA-256 fingerprint through a trusted channel before accepting it. For example, on an OpenSSH server:
 
    ```sh
@@ -53,6 +55,10 @@ If the app says it and the server have no secure connection method in common, as
 If a host key changes, stop and verify the new fingerprint through a trusted channel before resetting trust. A changed key can be legitimate, but can also mean you reached a different server.
 
 If the connection requires a post-quantum key exchange and the server, or its jump host, has none, the message says so and names the OpenSSH versions that have one (9.9 for `mlkem768x25519-sha256`, 8.5 for `sntrup761x25519-sha512`). Update the server, or turn off **Require Post-Quantum Key Exchange** under **Advanced**.
+
+The folder screen distinguishes connecting, checking the host key, signing in, opening SFTP and listing a folder. If sign-in succeeded but the starting folder is missing or unreadable, **Open Home** opens the server's default directory without changing the saved path. Use **Edit Connection** to change that path or **Try Again** to repeat the request.
+
+**Copy Diagnostics** copies the host and port, any jump host and port, the type of path requested, the failed stage, known key exchange algorithms and a short error summary. Check the hostnames before sharing. The report omits connection names, path components, account fields, credentials, key material and raw server messages. The copy stays on this device and expires after ten minutes.
 
 ## Keys and trust
 

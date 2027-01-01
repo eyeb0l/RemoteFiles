@@ -499,6 +499,39 @@ final class FolderBrowsingTests: XCTestCase {
         XCTAssertTrue(state.rows.isEmpty); XCTAssertFalse(state.progress.isFinished)
     }
 
+    @MainActor func testFolderRecoveryOffersHomeOnTheSameServerAndPreservesConnectionState() throws {
+        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        let profile = ConnectionProfile(name: "Studio", host: "studio.invalid", username: "reader", identityID: UUID())
+        model.connectionStates[profile.id] = "Connecting…"
+        let refused = FolderListingFailure(profile: profile, path: "/restricted", stage: .listingDirectory,
+                                           underlying: RemoteFileError.permissionDenied)
+        let recovery = FolderView.Recovery(refused, model: model, profile: profile)
+        XCTAssertEqual(recovery.home, .folder(profile.id, ""))
+        XCTAssertEqual(recovery.diagnostics, refused.diagnostics)
+        XCTAssertEqual(model.connectionStates[profile.id], "Connected")
+        XCTAssertNil(model.sheet)
+        let timeout = FolderListingFailure(profile: profile, path: "", stage: .listingDirectory, underlying: RemoteFileError.timedOut)
+        let home = FolderView.Recovery(timeout, model: model, profile: profile)
+        XCTAssertNil(home.home)
+        XCTAssertEqual(model.connectionStates[profile.id], "Disconnected")
+    }
+
+    @MainActor func testFolderRecoveryPreservesTrustPromptAndDoesNotOfferHomeBeforeSignIn() throws {
+        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        let profile = ConnectionProfile(name: "Studio", host: "studio.invalid", username: "reader", identityID: UUID())
+        let endpoint = HostEndpoint.destination(of: profile)
+        let key = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
+        let failure = FolderListingFailure(profile: profile, path: "/projects", stage: .hostKeyVerification,
+                                           underlying: HostTrustError.unknown(endpoint: endpoint, key: key))
+        let recovery = FolderView.Recovery(failure, model: model, profile: profile)
+        XCTAssertNil(recovery.home)
+        XCTAssertFalse(recovery.diagnostics.contains(key.publicKey))
+        XCTAssertEqual(model.connectionStates[profile.id], "Disconnected")
+        guard case .trust(let shown, let offered) = model.sheet else { return XCTFail("Expected host verification") }
+        XCTAssertEqual(shown, endpoint)
+        XCTAssertEqual(offered, key)
+    }
+
     @MainActor func testCancellingASearchNeverCancelsTheSameFolderOpenedMeanwhile() async throws {
         let directory = temporaryURL()
         let tree = TreeService(["/r": [RemoteEntry(name: "a", path: "/r/a", kind: .directory)],

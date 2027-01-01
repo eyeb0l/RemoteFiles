@@ -72,6 +72,11 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
 
     // MARK: Browsing and reading
 
+    public func browseDirectory(profile: ConnectionProfile, path: String,
+                                partial: (@Sendable (DirectorySnapshot) -> Void)?) async throws -> DirectorySnapshot {
+        try await host(profile).browseDirectory(profile: profile, path: path, partial: partial)
+    }
+
     public func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         try await host(profile).listDirectory(profile: profile, path: path)
     }
