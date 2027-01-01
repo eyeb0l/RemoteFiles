@@ -193,7 +193,8 @@ struct ConnectionRemoval: Identifiable, Sendable {
     var profile: ConnectionProfile { target.profile }
     private var folderDownloads: Int { folders.filter { $0.direction == .download }.count }
     var hasDownloads: Bool { !downloads.isEmpty || folderDownloads > 0 }
-    var hasFolderUploads: Bool { folders.contains { $0.direction == .upload } }
+    /// A finished upload without its copy leaves with the connection too, but there is nothing to recover.
+    var hasFolderUploads: Bool { folders.contains { $0.direction == .upload && $0.holdsLocalCopy } }
     var requiresConfirmation: Bool { hasDownloads || hasFolderUploads }
     var message: String {
         let count = downloads.count, folders = folderDownloads

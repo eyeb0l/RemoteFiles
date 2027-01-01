@@ -60,6 +60,26 @@ public struct FolderTransfer: Identifiable, Codable, Equatable, Sendable {
     /// Once true the only remaining remote actions are retiring ownership
     /// markers. A retry must never start new files after this point.
     var sealing = false
+    /// Saved only after a finished upload's staged files have gone. A missing key means that
+    /// they may still be here. The ledger and `reservation` stay as they were.
+    var releasedCopy: Bool?
+    public var holdsLocalCopy: Bool { releasedCopy != true }
+    /// What this row can still occupy of the shared storage limit.
+    var heldBytes: UInt64 { holdsLocalCopy ? reservation : 0 }
+    /// Once such a row is saved, nothing reads the staged files again. Skipped items were never among them.
+    var releasesCopy: Bool {
+        direction == .upload && state == .completed && prepared && sealing && discoveryComplete &&
+            completedFiles == files && failed == 0 && awaitingConfirmation == 0
+    }
+    static let releaseFailure = "Every file was uploaded, but the copy on this device couldn’t be removed. RemoteFiles will try again. You can also choose Remove."
+    /// A finished upload's copy can go while a question about the row is open. That changes nothing it asked.
+    public func hasSameResult(as other: FolderTransfer) -> Bool {
+        guard releasesCopy, other.releasesCopy else { return self == other }
+        var current = other
+        current.releasedCopy = releasedCopy
+        current.message = message
+        return self == current
+    }
     public var canRetry: Bool {
         !isRetiring && prepared && [.paused, .cancelled, .interrupted, .failed].contains(state)
     }
@@ -114,6 +134,7 @@ public struct FolderTransfer: Identifiable, Codable, Equatable, Sendable {
               !isRetiring || (!prepared && (state == .cancelled || state == .failed)),
               !sealing || (prepared && direction == .upload && discoveryComplete &&
                            failed == 0 && completedFiles == files && bytes == totalBytes),
+              releasedCopy == nil || releasesCopy || (isRetiring && direction == .upload),
               state != .running || prepared,
               state != .completed || (prepared && discoveryComplete && failed == 0 && completedFiles == files && bytes == totalBytes)
         else { throw FolderTransferFailure.invalid }

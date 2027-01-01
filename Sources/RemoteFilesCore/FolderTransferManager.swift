@@ -58,7 +58,14 @@ public final class FolderTransferManager {
         })?.sequence ?? revisionFloor
     }
 
-    init(directory: URL) throws {
+    /// Tests can hold or refuse the flush and each deletion, including those a launch starts.
+    private let flushList: @Sendable (SavedQueueFiles<FolderTransfer>) throws -> Void
+    private let willDelete: @Sendable (FolderLocal) async throws -> Void
+
+    init(directory: URL, flushList: @escaping @Sendable (SavedQueueFiles<FolderTransfer>) throws -> Void = { try $0.flush() },
+         willDelete: @escaping @Sendable (FolderLocal) async throws -> Void = { _ in }) throws {
+        self.flushList = flushList
+        self.willDelete = willDelete
         try FileManager.default.createTransferDirectory(at: directory)
         try FolderLocal.requireDirectory(directory)
         self.directory = directory
@@ -75,8 +82,8 @@ public final class FolderTransferManager {
         for index in restored.indices {
             var job = restored[index]
             try job.validate()
-            guard job.reservation <= remaining else { throw FolderTransferFailure.invalid }
-            remaining -= job.reservation
+            guard job.heldBytes <= remaining else { throw FolderTransferFailure.invalid }
+            remaining -= job.heldBytes
             // Older removals cleared prepared without clearing acknowledged
             // progress. An unfinished capture cannot have sent a file.
             if job.retiring == nil, !job.prepared, job.state == .cancelled || job.state == .failed,
@@ -101,11 +108,13 @@ public final class FolderTransferManager {
         revision = saved.revision
         // No implicit reconnect or retry. In particular, never reconstruct a
         // security-scoped Files selection from a saved path.
+        releaseCopies()
     }
 
     public func setForeground(_ foreground: Bool, sceneID: UUID) {
-        if foreground { scenes.insert(sceneID) }
-        else { removeScene(sceneID) }
+        guard foreground else { return removeScene(sceneID) }
+        scenes.insert(sceneID)
+        releaseCopies()
     }
 
     public func removeScene(_ sceneID: UUID) {
@@ -256,7 +265,7 @@ public final class FolderTransferManager {
             items.insert(next, at: 0)
         }
         let budget = items.lazy.filter { $0.id != job.id }.reduce(UInt64(DownloadManager.maximumStoredBytes)) {
-            $0 - $1.reservation
+            $0 - $1.heldBytes
         }
         // A terminated process might leave any part of a capture. Reserve the
         // possible allocation until the worker commits the exact staged size.
@@ -338,6 +347,7 @@ public final class FolderTransferManager {
         stop = nil
         worker = nil
         activeID = nil
+        releaseCopies()
     }
 
     public func pause(_ id: UUID) { requestStop(id, state: .paused, reason: nil) }
@@ -397,14 +407,61 @@ public final class FolderTransferManager {
             items[index].message = nil
             return (job.id, FolderLocal(root: directory, job: job))
         }
-        Task.detached(priority: .utility) { [self] in
+        deleteInTurn { [self] in
             for (id, paths) in pending {
                 do {
+                    try await willDelete(paths)
                     try paths.remove()
                     await finishRemoval(id, error: nil)
                 } catch { await finishRemoval(id, error: error.localizedDescription) }
             }
         }
+    }
+
+    /// One local deletion at a time, so that Remove never walks a tree a release is still deleting.
+    @ObservationIgnored private var deletion: Task<Void, Never>?
+    private func deleteInTurn(_ work: @escaping @Sendable () async -> Void) {
+        let previous = deletion
+        deletion = Task.detached(priority: .utility) {
+            await previous?.value
+            await work()
+        }
+    }
+
+    /// Delete the staged copies of finished uploads. The saved rows are the only record of the
+    /// decision, so a launch finishes whatever a termination left and nothing asks the server.
+    private func releaseCopies() {
+        // A fallback or a failed save leaves unknown which rows would survive a relaunch.
+        guard worker == nil, fallbackResult == nil, persistenceError == nil else { return }
+        let pending = items.filter {
+            $0.releasesCopy && $0.holdsLocalCopy && !removing.contains($0.id) && !releasing.contains($0.id)
+        }.map { ($0.id, FolderLocal(root: directory, job: $0)) }
+        guard !pending.isEmpty else { return }
+        releasing.formUnion(pending.map(\.0))
+        deleteInTurn { [self] in
+            // A power failure must not keep the deletion and lose the completed row. Retry needs the copy.
+            let flushed = Result { try flushList(files) }
+            for (id, paths) in pending {
+                do {
+                    try flushed.get()
+                    try await willDelete(paths)
+                    try paths.releaseCopy()
+                    await finishRelease(id, succeeded: true)
+                } catch { await finishRelease(id, succeeded: false) }
+            }
+        }
+    }
+
+    @ObservationIgnored private var releasing: Set<UUID> = []
+    private func finishRelease(_ id: UUID, succeeded: Bool) {
+        releasing.remove(id)
+        // Remove may have retired the row in the meantime. Its own deletion comes next.
+        guard let index = items.firstIndex(where: { $0.id == id }), items[index].releasesCopy else { return }
+        items[index].message = succeeded ? nil : FolderTransfer.releaseFailure
+        // Nothing changed on disk after a failure. The next foreground, transfer or launch tries again.
+        guard succeeded else { return }
+        items[index].releasedCopy = true
+        try? persist()
     }
 
     @ObservationIgnored private var removing: Set<UUID> = []
@@ -451,6 +508,7 @@ public final class FolderTransferManager {
         persistenceError = nil
         fallbackResult = nil
         items = snapshot.items
+        releaseCopies()
     }
 
     private func writeSnapshot() throws -> (error: String?, stored: Bool) {

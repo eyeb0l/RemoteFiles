@@ -112,7 +112,7 @@ extension FolderTransfer {
     /// Synthesised equality includes progress, trust and capture evidence, but
     /// Swift strings can compare equal while naming different server files.
     func matchesRecord(_ other: FolderTransfer) -> Bool {
-        self == other && remotePath.utf8.elementsEqual(other.remotePath.utf8)
+        hasSameResult(as: other) && remotePath.utf8.elementsEqual(other.remotePath.utf8)
             && name.utf8.elementsEqual(other.name.utf8) && FolderTransferTarget.matches(profile, other.profile)
     }
 

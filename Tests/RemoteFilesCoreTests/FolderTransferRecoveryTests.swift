@@ -66,8 +66,9 @@ private actor RecoveryUploadService: FolderTransferService {
         return FolderTransfer(profile: profile, name: "Notes", remotePath: "/srv/Notes", direction: .upload,
                               trusted: ServerHostKeys(destination: try HostKeyDetails(publicKey: key)))
     }
-    private func manager(_ directory: URL) throws -> FolderTransferManager {
-        let queue = try FolderTransferManager(directory: directory)
+    private func manager(_ directory: URL, willDelete: @escaping @Sendable (FolderLocal) async throws -> Void = { _ in }) throws
+        -> FolderTransferManager {
+        let queue = try FolderTransferManager(directory: directory, willDelete: willDelete)
         queue.availableBytes = { _ in Int64.max }
         queue.setForeground(true, sceneID: UUID())
         return queue
@@ -185,8 +186,11 @@ private actor RecoveryUploadService: FolderTransferService {
     }
 
     func testRetiringAnAcknowledgedUploadKeepsCountsThroughRelaunchAndFailedRemoval() async throws {
-        let directory = temporaryURL(), queue = try manager(directory), server = RecoveryUploadService()
+        let directory = temporaryURL(), server = RecoveryUploadService(), release = LockedTestFlag()
+        // Only Remove may delete here. Refuse the release that follows the upload.
+        let queue = try manager(directory) { _ in if release.setOnce() { throw CocoaError(.fileWriteNoPermission) } }
         let uploaded = try await uploadOneByte(on: queue, using: server)
+        try await waitUntil("the refused release") { queue.items.first?.message == FolderTransfer.releaseFailure }
         let files = FileManager.default, held = temporaryURL()
         let owned = FolderLocal(root: directory, job: uploaded).directory
         // A regular file at the UUID path makes FolderLocal refuse deletion.
