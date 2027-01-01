@@ -380,4 +380,32 @@ enum QuietDate {
         return date.formatted(date: .abbreviated, time: .omitted)
     }
 }
+
+extension View {
+    /// For a title in a toolbar's `.principal` slot. A swipe back that is let go leaves the title at its
+    /// full width inside a slot that is still the right size, so a long one runs under the bar's buttons.
+    /// Seen on iOS 27.3, with a plain `Text` too; the system's own titles are unaffected.
+    func fitsToolbarSlot() -> some View { background { ToolbarSlotFit() } }
+}
+
+private struct ToolbarSlotFit: UIViewRepresentable {
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.isUserInteractionEnabled = false
+        return probe
+    }
+    func updateUIView(_ probe: Probe, context: Context) {}
+    /// As wide as the title, so it is laid out whenever the title's width changes.
+    final class Probe: UIView {
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            var view: UIView = self
+            while let parent = view.superview, !(parent is UINavigationBar) {
+                // The slot sizes the title correctly when it is laid out again.
+                if view.frame.width > parent.bounds.width + 0.5 { parent.setNeedsLayout() }
+                view = parent
+            }
+        }
+    }
+}
 #endif

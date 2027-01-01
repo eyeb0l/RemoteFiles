@@ -1,5 +1,9 @@
 import Foundation
 
+let setDownloadedModificationDate: @Sendable (Date, URL) throws -> Void = { modifiedAt, file in
+    try FileManager.default.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: file.path)
+}
+
 /// An unmodified remote file owned by one export presentation. The URL is temporary:
 /// consumers must release it after the system picker finishes or is dismissed.
 public struct PreparedOriginalFile: Identifiable, Sendable {
@@ -50,6 +54,8 @@ public actor RemoteOriginalExporter {
     private let retentionSeconds: TimeInterval
     private let timeoutSeconds: TimeInterval
     private let idleTimeout: Bool
+    private let setModificationDate: @Sendable (Date, URL) throws -> Void
+    private let protectFile: @Sendable (URL, FileProtectionType) throws -> Void
     private var transfer: Transfer?
     private var prepared: PreparedOriginalFile?
     private var expiry: Task<Void, Never>?
@@ -63,12 +69,23 @@ public actor RemoteOriginalExporter {
                 fileLimit: Int = maximumFileBytes,
                 retentionSeconds: TimeInterval = maximumRetentionSeconds,
                 timeoutSeconds: TimeInterval = 180, idleTimeout: Bool = false) {
+        self.init(service: service, directory: directory, fileLimit: fileLimit, retentionSeconds: retentionSeconds,
+                  timeoutSeconds: timeoutSeconds, idleTimeout: idleTimeout, setModificationDate: setDownloadedModificationDate)
+    }
+
+    init(service: any RemoteFileService, directory: URL, fileLimit: Int = maximumFileBytes,
+         retentionSeconds: TimeInterval = maximumRetentionSeconds, timeoutSeconds: TimeInterval = 180,
+         idleTimeout: Bool = false,
+         protectFile: @escaping @Sendable (URL, FileProtectionType) throws -> Void = { try FileManager.default.protect($0, as: $1) },
+         setModificationDate: @escaping @Sendable (Date, URL) throws -> Void) {
         self.service = service
         self.directory = directory
         self.fileLimit = min(max(1, fileLimit), Self.maximumFileBytes)
         self.retentionSeconds = min(max(0.01, retentionSeconds), Self.maximumRetentionSeconds)
         self.timeoutSeconds = min(max(0.01, timeoutSeconds), 180)
         self.idleTimeout = idleTimeout
+        self.setModificationDate = setModificationDate
+        self.protectFile = protectFile
     }
 
     deinit {
@@ -206,7 +223,7 @@ public actor RemoteOriginalExporter {
                                attributes: [.posixPermissions: 0o700])
         try temporaryDirectory.excludeFromBackup()
         try fm.protect(temporaryDirectory)
-        let file = temporaryDirectory.appendingPathComponent(entry.exportFilename ?? entry.name, isDirectory: false)
+        var file = temporaryDirectory.appendingPathComponent(entry.exportFilename ?? entry.name, isDirectory: false)
         let managed = idleTimeout ? service as? any ManagedRemoteFileDownloading : nil
         let remote: RemoteEntry
         if let root = entry.canonicalRoot {
@@ -243,7 +260,12 @@ public actor RemoteOriginalExporter {
         guard let count = attributes[.size] as? NSNumber, count.uint64Value <= UInt64(fileLimit) else {
             throw OriginalFileExportError.tooLarge(fileLimit)
         }
-        try fm.protect(file)
+        if let modifiedAt = remote.modifiedAt ?? entry.modifiedAt {
+            try? setModificationDate(modifiedAt, file)
+            // Reading fileSizeKey for progress can also cache the pre-update modification date.
+            file.removeCachedResourceValue(forKey: .contentModificationDateKey)
+        }
+        try protectFile(file, .complete)
         let version = RemoteFileVersion(size: remote.size, modifiedAt: remote.modifiedAt)
         return PreparedOriginalFile(id: id, url: file, filename: entry.exportFilename ?? entry.name, sourceFilename: remote.name,
                                     version: version?.size == count.uint64Value ? version : nil, expiresAt: Date().addingTimeInterval(retentionSeconds))

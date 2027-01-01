@@ -12,7 +12,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+import CCryptoBoringSSL
 import Crypto
+import Foundation
 import NIOCore
 
 /// The result of a round of key exchange.
@@ -93,5 +95,48 @@ public struct ExpectedKeySizes {
         self.ivSize = ivSize
         self.encryptionKeySize = encryptionKeySize
         self.macKeySize = macKeySize
+    }
+}
+
+extension NIOSSHSessionKeys {
+    /// RFC 4253 §7.2. The caller has hashed its exchange-specific encoding of K followed by H.
+    /// ChaCha20 needs 64 bytes per direction, more than one SHA-256 or SHA-384 digest.
+    static func derive<H: HashFunction>(base: H, sessionID: ByteBuffer, role: SSHConnectionRole,
+                                        sizes: ExpectedKeySizes) -> NIOSSHSessionKeys {
+        func derive(_ letter: UInt8, count: Int) -> SymmetricKey {
+            guard count > 0 else { return SymmetricKey(data: [UInt8]()) }
+            return withUnsafeTemporaryAllocation(byteCount: count, alignment: 1) { bytes in
+                defer { CCryptoBoringSSL_OPENSSL_cleanse(bytes.baseAddress, count) }
+                var written = 0
+                while written < count {
+                    var hasher = base
+                    if written == 0 {
+                        hasher.update(data: [letter])
+                        hasher.update(data: sessionID.readableBytesView)
+                    } else {
+                        // Each extension hashes all key bytes so far, without the letter or session ID.
+                        hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: bytes.prefix(written)))
+                    }
+                    hasher.finalize().withUnsafeBytes { digest in
+                        let size = min(digest.count, count - written)
+                        bytes.baseAddress!.advanced(by: written).copyMemory(from: digest.baseAddress!, byteCount: size)
+                        written += size
+                    }
+                }
+                return SymmetricKey(data: UnsafeRawBufferPointer(bytes))
+            }
+        }
+
+        func iv(_ letter: UInt8) -> [UInt8] {
+            derive(letter, count: sizes.ivSize).withUnsafeBytes { Array($0) }
+        }
+        let client = (iv: iv(UInt8(ascii: "A")), encryption: derive(UInt8(ascii: "C"), count: sizes.encryptionKeySize),
+                      mac: derive(UInt8(ascii: "E"), count: sizes.macKeySize))
+        let server = (iv: iv(UInt8(ascii: "B")), encryption: derive(UInt8(ascii: "D"), count: sizes.encryptionKeySize),
+                      mac: derive(UInt8(ascii: "F"), count: sizes.macKeySize))
+        let (inbound, outbound) = role.isClient ? (server, client) : (client, server)
+        return NIOSSHSessionKeys(initialInboundIV: inbound.iv, initialOutboundIV: outbound.iv,
+                                 inboundEncryptionKey: inbound.encryption, outboundEncryptionKey: outbound.encryption,
+                                 inboundMACKey: inbound.mac, outboundMACKey: outbound.mac)
     }
 }

@@ -206,10 +206,7 @@ struct SSHPacketParser {
             return nil
         }
 
-        try protection.decryptFirstBlock(&self.buffer)
-
-        // This force unwrap is safe because we must have a block size, and a block size is always going to be more than 4 bytes.
-        let packetLength = self.buffer.getInteger(at: self.buffer.readerIndex, as: UInt32.self)!
+        let packetLength = try protection.decryptFirstBlock(&self.buffer, sequenceNumber: self.sequenceNumber)
         return try Self.validatedEncryptedPacketLength(
             packetLength: packetLength,
             macBytes: protection.macBytes,

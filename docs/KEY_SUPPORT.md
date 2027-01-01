@@ -146,11 +146,14 @@ On 1 December 2026 an iPhone 17 Pro signed in with each, to two OpenSSH 10.2 ser
 
 **Connection Details**, in a folder's actions menu beside **Disconnect**, shows the key exchange of the open connection, as **Post-quantum** or **Classical**, by its readable and its SSH name. Behind a jump host it shows both hops. A classical jump hop exposes only the outer tunnel, because the server's session inside it has its own key exchange, but it is still shown as classical. The name is the one the SSH stack agreed with the server, recorded for each hop when the connection was set up, and again at any later re-key.
 
-**Require Post-Quantum Key Exchange**, under **Advanced** in the connection form, makes that connection offer only the hybrids, to the server and to its jump host. A server with neither is refused before anything is signed, with a message naming the OpenSSH versions that have them. A server refused for another reason, such as no AES-GCM cipher, gets the usual message, because the SSH stack now says when negotiation failed on the key exchange specifically. **Install Public Key on Server** follows the setting of the connection it was opened for while its server is the target, so the account password is never sent over a classical exchange. The setting is off by default: RemoteFiles always prefers a hybrid, and turning it on only refuses servers that have none.
+**Require Post-Quantum Key Exchange**, under **Advanced** in the connection form, makes that connection offer only the hybrids, to the server and to its jump host. A server with neither is refused before anything is signed, with a message naming the OpenSSH versions that have them. A server refused for another reason, such as no shared cipher, gets the usual message, because the SSH stack now says when negotiation failed on the key exchange specifically. **Install Public Key on Server** follows the setting of the connection it was opened for while its server is the target, so the account password is never sent over a classical exchange. The setting is off by default: RemoteFiles always prefers a hybrid, and turning it on only refuses servers that have none.
 
 RemoteFiles advertises both strict key exchange marker families from the
 [IETF draft](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-strict-kex-03#section-3).
 With a matching peer it checks initial packet order and resets the packet sequence after each
-direction's `NEWKEYS`, including on rekey. The AES-GCM policy applies to every peer.
+direction's `NEWKEYS`, including on rekey. RemoteFiles prefers AES-256-GCM, then AES-128-GCM,
+then `chacha20-poly1305@openssh.com`. ChaCha20-Poly1305 relies on the SSH packet sequence for
+authentication, so RemoteFiles requires strict key exchange for that cipher to prevent prefix
+truncation. Peers without strict key exchange can still use AES-GCM.
 
 ML-KEM-1024 hybrids such as the draft's `mlkem1024nistp384-sha384` give a higher security level, but OpenSSH 10.6 doesn't offer one, so a server would rarely agree.

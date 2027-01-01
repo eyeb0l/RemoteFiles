@@ -185,9 +185,6 @@ extension HybridKeyExchange {
         return Result(sessionID: sessionID, exchangeHash: exchangeHash, keys: keys)
     }
 
-    /// RFC 4253, section 7.2: each key is `HASH(K || H || letter || session_id)`, truncated. `K` is
-    /// encoded as above. AES-GCM needs at most 32 bytes, within one output of either hash, so no
-    /// extension is needed.
     static func deriveKeys(sharedSecret: SymmetricKey, exchangeHash: KEM.Hasher.Digest, sessionID: ByteBuffer,
                            role: SSHConnectionRole, expectedKeySizes: ExpectedKeySizes) -> NIOSSHSessionKeys
     {
@@ -195,23 +192,6 @@ extension HybridKeyExchange {
         Self.update(&base, withEncoded: sharedSecret)
         exchangeHash.withUnsafeBytes { base.update(bufferPointer: $0) }
 
-        func derive(_ letter: Character, _ length: Int) -> KEM.Hasher.Digest {
-            precondition(length <= KEM.Hasher.Digest.byteCount, "Key longer than one hash output")
-            var hasher = base
-            hasher.update(data: [letter.asciiValue!])
-            hasher.update(data: sessionID.readableBytesView)
-            return hasher.finalize()
-        }
-        func iv(_ letter: Character) -> [UInt8] { Array(derive(letter, expectedKeySizes.ivSize).prefix(expectedKeySizes.ivSize)) }
-        func key(_ letter: Character, _ length: Int) -> SymmetricKey {
-            derive(letter, length).withUnsafeBytes { SymmetricKey(data: UnsafeRawBufferPointer(rebasing: $0.prefix(length))) }
-        }
-
-        let clientToServer = (iv: iv("A"), encryption: key("C", expectedKeySizes.encryptionKeySize), mac: key("E", expectedKeySizes.macKeySize))
-        let serverToClient = (iv: iv("B"), encryption: key("D", expectedKeySizes.encryptionKeySize), mac: key("F", expectedKeySizes.macKeySize))
-        let (inbound, outbound) = role.isClient ? (serverToClient, clientToServer) : (clientToServer, serverToClient)
-        return NIOSSHSessionKeys(initialInboundIV: inbound.iv, initialOutboundIV: outbound.iv,
-                                 inboundEncryptionKey: inbound.encryption, outboundEncryptionKey: outbound.encryption,
-                                 inboundMACKey: inbound.mac, outboundMACKey: outbound.mac)
+        return NIOSSHSessionKeys.derive(base: base, sessionID: sessionID, role: role, sizes: expectedKeySizes)
     }
 }

@@ -135,7 +135,7 @@ struct SSHKeyExchangeStateMachine {
         )
     }
 
-    mutating func handle(keyExchange message: SSHMessage.KeyExchangeMessage) throws -> SSHMultiMessage? {
+    mutating func handle(keyExchange message: SSHMessage.KeyExchangeMessage, strictKeyExchange: Bool) throws -> SSHMultiMessage? {
         switch self.state {
         case .keyExchangeSent(message: let ourMessage):
             switch self.role {
@@ -143,7 +143,7 @@ struct SSHKeyExchangeStateMachine {
                 self.addKeyExchangeInitMessagesToExchangeBytes(clientsMessage: ourMessage, serversMessage: message)
 
                 // verify algorithms
-                let negotiated = try self.negotiatedAlgorithms(message)
+                let negotiated = try self.negotiatedAlgorithms(message, strictKeyExchange: strictKeyExchange)
                 let exchanger = try self.exchangerForAlgorithm(negotiated.negotiatedKeyExchangeAlgorithm)
 
                 // Ok, we need to send the key exchange message.
@@ -155,7 +155,7 @@ struct SSHKeyExchangeStateMachine {
                 // Write their message in first, then ours.
                 self.addKeyExchangeInitMessagesToExchangeBytes(clientsMessage: message, serversMessage: ourMessage)
 
-                let negotiated = try self.negotiatedAlgorithms(message)
+                let negotiated = try self.negotiatedAlgorithms(message, strictKeyExchange: strictKeyExchange)
                 let exchanger = try self.exchangerForAlgorithm(negotiated.negotiatedKeyExchangeAlgorithm)
 
                 self.state = .awaitingKeyExchangeInit(exchange: exchanger, negotiated: negotiated)
@@ -173,7 +173,7 @@ struct SSHKeyExchangeStateMachine {
                 self.addKeyExchangeInitMessagesToExchangeBytes(clientsMessage: message, serversMessage: ourMessage)
             }
 
-            let negotiated = try self.negotiatedAlgorithms(message)
+            let negotiated = try self.negotiatedAlgorithms(message, strictKeyExchange: strictKeyExchange)
             let exchanger = try self.exchangerForAlgorithm(negotiated.negotiatedKeyExchangeAlgorithm)
 
             let result: SSHMultiMessage
@@ -351,7 +351,7 @@ struct SSHKeyExchangeStateMachine {
         }
     }
 
-    private func negotiatedAlgorithms(_ message: SSHMessage.KeyExchangeMessage) throws -> NegotiationResult {
+    private func negotiatedAlgorithms(_ message: SSHMessage.KeyExchangeMessage, strictKeyExchange: Bool) throws -> NegotiationResult {
         let (keyExchange, hostKey) = try self.negotiatedKeyExchangeAlgorithm(peerKeyExchangeAlgorithms: message.keyExchangeAlgorithms,
                                                                              peerHostKeyAlgorithms: message.serverHostKeyAlgorithms)
         let (clientEncryption, clientMAC) = try self.negotiatedTransportProtection(peerEncryptionAlgorithms: message.encryptionAlgorithmsClientToServer, peerMacAlgorithms: message.macAlgorithmsClientToServer)
@@ -362,8 +362,17 @@ struct SSHKeyExchangeStateMachine {
             throw NIOSSHError.keyExchangeNegotiationFailure
         }
 
-        // Ok, now we need to find the right transport protection scheme. This can technically fail.
-        guard let scheme = self.transportProtectionSchemes.first(where: { $0.cipherName == clientEncryption && ($0.macNames.isEmpty || $0.macNames.contains(String(clientMAC))) }) else {
+        // Sequence-based ChaCha20 requires strict KEX to prevent prefix truncation. The parser
+        // retains the original agreement through rekeys, whose offers omit the strict markers.
+        if clientEncryption == ChaCha20Poly1305OpenSSHTransportProtection.cipherName && !strictKeyExchange {
+            throw NIOSSHError.keyExchangeNegotiationFailure
+        }
+
+        guard let scheme = self.transportProtectionSchemes.first(where: { scheme in
+            guard scheme.cipherName == clientEncryption else { return false }
+            guard let clientMAC else { return scheme.macNames.isEmpty }
+            return scheme.macNames.contains(String(clientMAC))
+        }) else {
             throw NIOSSHError.keyExchangeNegotiationFailure
         }
 
@@ -440,7 +449,7 @@ struct SSHKeyExchangeStateMachine {
         throw sharesKeyExchange ? NIOSSHError.keyExchangeNegotiationFailure : NIOSSHError.noCommonKeyExchangeAlgorithm
     }
 
-    private func negotiatedTransportProtection(peerEncryptionAlgorithms: [Substring], peerMacAlgorithms: [Substring]) throws -> (encryption: Substring, mac: Substring) {
+    private func negotiatedTransportProtection(peerEncryptionAlgorithms: [Substring], peerMacAlgorithms: [Substring]) throws -> (encryption: Substring, mac: Substring?) {
         // Ok, rephrase as client and server instead of us and them.
         let clientEncryptionAlgorithms: [Substring]
         let serverEncryptionAlgorithms: [Substring]
@@ -464,6 +473,11 @@ struct SSHKeyExchangeStateMachine {
         // is in the server's list as well.
         guard let encryption = clientEncryptionAlgorithms.first(where: { serverEncryptionAlgorithms.contains($0) }) else {
             throw NIOSSHError.keyExchangeNegotiationFailure
+        }
+
+        // OpenSSH AEAD schemes authenticate packets themselves, even with disjoint MAC lists.
+        if self.transportProtectionSchemes.contains(where: { $0.cipherName == encryption && $0.macNames.isEmpty }) {
+            return (encryption, nil)
         }
 
         // Ok great, now work out what we negotiated as a MAC.

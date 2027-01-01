@@ -194,6 +194,7 @@ struct ReaderView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 ReaderTitle(text: RemotePath.displayName(entry.name), landing: titleLanding, isActive: isFrontmost && model.isForeground)
+                    .fitsToolbarSlot()
             }
             if showsText, horizontalSizeClass == .regular {
                 ToolbarItem(placement: .topBarLeading) {

@@ -53,7 +53,7 @@ uv run --no-project --python 3.14 --with asyncssh==2.24.1 --with paramiko==5.1.0
 | `openssh82-chroot`, `openssh82-chroot-1` | OpenSSH 8.2p1, `ChrootDirectory` + `ForceCommand internal-sftp -R`, `MaxSessions` 10 or 1 | NAS firmware's chrooted SFTP-only accounts on an older OpenSSH |
 | `proftpd-10` | ProFTPD 1.3.8 `mod_sftp`, `DefaultRoot` | An SSH stack independent of OpenSSH, used by hosting and some appliances |
 | `sftpgo-default` | SFTPGo 2.6.6, virtual root `/`, list/download only | A Go SSH stack with a virtual file system, offered in NAS app catalogues |
-| `proftpd-1`, `dropbear-default` | ProFTPD with `SFTPMaxChannels 1`; Dropbear 2024.85 with OpenSSH's `sftp-server` | Known incompatibilities, run only when named; see [server compatibility](../../docs/SERVER_COMPATIBILITY.md#nas-stand-ins-9-november-2026) |
+| `proftpd-1`, `dropbear-default` | ProFTPD with `SFTPMaxChannels 1`; Dropbear 2024.85 with OpenSSH's `sftp-server` | Run only when named. ProFTPD drops the connection at the channel limit and Dropbear awaits a rerun with ChaCha20-Poly1305. See [server compatibility](../../docs/SERVER_COMPATIBILITY.md#nas-stand-ins-9-november-2026) |
 
 These are stand-ins: real vendor firmware, its patches and its configuration can still differ.
 

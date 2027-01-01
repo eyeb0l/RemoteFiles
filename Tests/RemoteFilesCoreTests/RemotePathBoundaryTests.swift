@@ -79,6 +79,52 @@ final class RemotePathBoundaryTests: XCTestCase {
         }
     }
 
+    func testCompactDisplayNameKeepsShortNamesAndBoundsEveryBudget() {
+        for name in ["", ".gitignore", "README", "notes.md", "e\u{301}.txt", "👨‍👩‍👧.png", String(repeating: "x", count: 24)] {
+            XCTAssertEqual(Array(RemotePath.compactDisplayName(name).utf8), Array(name.utf8))
+        }
+        let name = String(repeating: "long", count: 20)
+        for limit in -1...25 {
+            let shown = RemotePath.compactDisplayName(name, maxCharacters: limit)
+            XCTAssertEqual(shown.count, max(0, limit))
+            if limit > 0 { XCTAssertTrue(shown.contains("…")) }
+            if limit >= 3 { XCTAssertTrue(shown.hasPrefix("l") && shown.hasSuffix("g")) }
+        }
+    }
+
+    func testCompactDisplayNamePreservesBothEndsOfLongNames() {
+        let name = "backup-" + String(repeating: "f", count: 237) + "9f8a.tar.gz"
+        XCTAssertEqual(name.utf8.count, 255)
+        XCTAssertEqual(RemotePath.compactDisplayName(name), "backup-ffff…f9f8a.tar.gz")
+        let stem = String(repeating: "a", count: 80)
+        XCTAssertEqual(RemotePath.compactDisplayName(stem + ".swiftinterface", maxCharacters: 20), "aaaa….swiftinterface")
+        XCTAssertEqual(RemotePath.compactDisplayName("." + stem + "config", maxCharacters: 13), ".aaaaa…config")
+        XCTAssertEqual(RemotePath.compactDisplayName(stem + "123456", maxCharacters: 13), "aaaaaa…123456")
+    }
+
+    func testCompactDisplayNameCutsOnlyBetweenExtendedGraphemeClusters() {
+        let name = String(repeating: "üe\u{301}👩‍💻", count: 15) + "👩‍💻.pdf"
+        XCTAssertEqual(name.utf8.count, 255)
+        for limit in 15...24 {
+            let shown = RemotePath.compactDisplayName(name, maxCharacters: limit)
+            XCTAssertEqual(shown.count, limit)
+            let ends = shown.components(separatedBy: "…")
+            guard ends.count == 2 else { return XCTFail("Expected one ellipsis in \(shown)") }
+            XCTAssertEqual(Array(ends[0].utf8), Array(name.prefix(ends[0].count).utf8))
+            XCTAssertEqual(Array(ends[1].utf8), Array(name.suffix(ends[1].count).utf8))
+            XCTAssertTrue(shown.hasSuffix("👩‍💻.pdf"))
+        }
+    }
+
+    func testCompactDisplayNameNeutralisesDirectionControlsAndForcedLines() {
+        XCTAssertEqual(RemotePath.compactDisplayName("a\u{202E}fdp.html"), "a\u{FFFD}fdp.html")
+        let name = "a\u{2066}" + String(repeating: "x", count: 200) + "\u{202E}fdp.html"
+        let shown = RemotePath.compactDisplayName(name)
+        XCTAssertFalse(RemotePath.hasDirectionControl(shown))
+        XCTAssertTrue(shown.hasPrefix("a\u{FFFD}") && shown.hasSuffix("\u{FFFD}fdp.html"))
+        XCTAssertEqual(RemotePath.compactDisplayName("a\r\nb\u{2028}c\u{2029}d"), "a\u{FFFD}b\u{FFFD}c\u{FFFD}d")
+    }
+
     /// `String` equality folds canonically equivalent names together; a server's file system does not.
     func testPathKeysTellApartNamesThatDifferOnlyInNormalisation() {
         let composed = "/r/caf\u{E9}.txt", decomposed = "/r/cafe\u{301}.txt"
