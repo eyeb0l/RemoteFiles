@@ -40,9 +40,9 @@ struct ConnectionDraft: Equatable {
         guard path.utf8.first == 0x7E else { return nil }
         // Match the transport's byte-wise component checks, including slashes next to combining marks.
         let names = RemotePath.components(of: path)
-        guard names.first == "~" else { return "Use ~ or ~/folder for the account’s home directory." }
+        guard names.first == "~" else { return "Leave the directory blank for home, or enter a full path such as /srv/files." }
         if RemotePath.hasDoubledSeparator(path) || names.dropFirst().contains(where: RemotePath.isDotName) {
-            return "Use a path such as ~/files without //, . or .. components."
+            return "Remove doubled slashes and any . or .. components from the path."
         }
         return nil
     }
@@ -184,7 +184,7 @@ struct ConnectionEditor: View {
                     .accessibilityHint(problems[.directory] ?? "")
                 hint(problems[.directory])
             } header: { Text("Server") } footer: {
-                Text("Leave blank for the account’s home folder. Use /srv/files for an absolute path or ~/files for a folder inside home.")
+                Text("Leave the directory blank to start in the account’s home folder, or enter a full path such as /srv/files.")
             }
             .disabled(testing)
             Section("SSH identity") {
