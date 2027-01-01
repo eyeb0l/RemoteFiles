@@ -1802,7 +1802,8 @@ extension FolderTransferWorker {
         refused.problem = RemoteUploadError.refused.localizedDescription
         do {
             try database.apply(replacing: [refused])
-            if current == .publishing || phase == .failed { retryingPublication.insert(member.id) }
+            // A file still being written counts as unconfirmed, and never as failed.
+            if phase == .failed { retryingPublication.insert(member.id) }
             uploadPhases[member.id] = phase
         } catch {
             fatal = fatal ?? error

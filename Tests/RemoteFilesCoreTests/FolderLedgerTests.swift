@@ -129,6 +129,18 @@ final class FolderLedgerTests: XCTestCase {
         XCTAssertEqual(next.changes, 1)
     }
 
+    func testATemporaryUploadWithAReasonIsUnconfirmedAndNotAlsoFailed() throws {
+        let ledger = try FolderLedger(directory: directory, create: true)
+        var file = FolderMember(path: "sent", kind: .file, size: 2, state: .writing, problem: "Refused", versionSize: 2)
+        try ledger.apply(inserting: [file])
+        XCTAssertEqual(try ledger.totals().failed, 0)
+        XCTAssertEqual(try ledger.totals().publishing, 1)
+        file.state = .failed
+        try ledger.apply(replacing: [file])
+        XCTAssertEqual(try ledger.totals().failed, 1)
+        XCTAssertEqual(try ledger.totals().publishing, 0)
+    }
+
     func testPagingUsesStableInsertionOrderWithIndependentKindAndCompletionFilters() throws {
         let ledger = try FolderLedger(directory: directory, create: true)
         let entries = (0..<513).map { index in

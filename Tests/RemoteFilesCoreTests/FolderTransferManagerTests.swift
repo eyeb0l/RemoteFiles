@@ -1601,7 +1601,7 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(stopped.state, .failed)
         XCTAssertEqual(stopped.completedFiles, 2)
         XCTAssertEqual(stopped.bytes, 4)
-        XCTAssertEqual(stopped.failed, 1)
+        XCTAssertEqual(stopped.failed, 0)
         XCTAssertEqual(stopped.awaitingConfirmation, 1)
         let reopened = try manager(directory)
         XCTAssertEqual(reopened.items.first, stopped)
@@ -1769,7 +1769,7 @@ final class FolderTransferManagerTests: XCTestCase {
             let reopened = try XCTUnwrap(restored.items.first)
             for snapshot in [stopped, reopened] {
                 XCTAssertEqual(snapshot.state, .paused)
-                XCTAssertEqual(snapshot.failed, refused ? 1 : 0)
+                XCTAssertEqual(snapshot.failed, 0)
                 XCTAssertEqual(snapshot.awaitingConfirmation, 1)
                 XCTAssertEqual(snapshot.completedFiles, 0)
                 XCTAssertEqual(snapshot.bytes, 0)
@@ -1817,7 +1817,7 @@ final class FolderTransferManagerTests: XCTestCase {
             try store.close()
             XCTAssertEqual(row.state, .writing)
             XCTAssertEqual(row.problem, refused ? RemoteUploadError.refused.localizedDescription : nil)
-            XCTAssertEqual(totals.failed, refused ? 1 : 0)
+            XCTAssertEqual(totals.failed, 0)
             XCTAssertEqual(totals.publishing, 1)
             XCTAssertEqual(totals.completedFiles, 0)
             XCTAssertEqual(totals.completedBytes, 0)
@@ -1954,6 +1954,48 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(result.awaitingConfirmation, 0)
     }
 
+    func testARefusedRequestHeldBesideFinishedFilesNeitherStopsTheUploadNorCountsAsFailed() async throws {
+        for (phase, call) in [(FolderServer.Interruption.fallback, FolderServer.Call.fallback("refused")),
+                              (.pipelinedWrite(refused: true, beforeDrain: true), .writesQueued("refused"))] {
+            let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+            let locations = FolderLocal(root: directory, job: item)
+            let queue = try manager(directory)
+            let server = FolderServer(locations, holding: [call, .put("first"), .put("second")])
+            for name in ["refused", "first", "second"] { try Data([1, 2]).write(to: source.appendingPathComponent(name)) }
+            await server.interruptOnce("refused", at: phase)
+            try start(item, source: source, in: queue, service: server)
+            for held in [call, .put("first"), .put("second")] { try await waitFor(held, on: server, in: queue) }
+            // The refusal is saved, but not yet followed by another intent. The first completion is always reported.
+            let refusal = try await saved("refused", in: locations)
+            XCTAssertEqual(refusal.state, .writing)
+            XCTAssertNotNil(refusal.problem)
+            await server.unblock(.put("first"))
+            try await waitUntil { queue.items.first?.completedFiles == 1 || queue.activeID == nil }
+            let running = try XCTUnwrap(queue.items.first)
+            XCTAssertEqual(queue.activeID, item.id, running.message ?? "")
+            XCTAssertEqual(running.state, .running)
+            XCTAssertEqual(running.completedFiles, 1)
+            XCTAssertEqual(running.failed, 0)
+
+            queue.pause(item.id)
+            await server.releaseAll()
+            let stopped = try await drained(queue, item.id)
+            XCTAssertEqual(stopped.state, .paused, stopped.message ?? "")
+            XCTAssertEqual([stopped.files, stopped.completedFiles, stopped.failed, stopped.awaitingConfirmation], [3, 1, 0, 1])
+            XCTAssertEqual(try manager(directory).items, [stopped])
+            XCTAssertEqual(try member("refused", in: locations).state, .writing)
+        }
+    }
+
+    /// Reads a copy, and leaves the running worker's journal alone.
+    private func saved(_ path: String, in locations: FolderLocal) async throws -> FolderMember {
+        let snapshot = temporaryURL()
+        try files.copyItem(at: locations.ledger, to: snapshot)
+        let store = try FolderLedger(directory: snapshot, create: false)
+        defer { try? store.close() }
+        return try XCTUnwrap(store.member(path: path))
+    }
+
     func testCorrelatedBadMessageIsADefiniteRefusalUnlikeAConnectionFailure() async throws {
         let events = LockedList<FolderMember.State>()
         let attempt = FolderUploadAttempt(requiresExclusivePublication: false,
@@ -2020,7 +2062,7 @@ final class FolderTransferManagerTests: XCTestCase {
             let stopped = try await drained(queue, item.id)
             XCTAssertEqual(stopped.awaitingConfirmation, 1)
             XCTAssertEqual(stopped.completedFiles, 0)
-            if phase != .lostOpen { XCTAssertEqual(stopped.failed, 1) }
+            XCTAssertEqual(stopped.failed, 0)
             XCTAssertEqual(try member("sent", in: locations).state, .writing)
             let restored = try manager(directory)
             let review = try await restored.reviewUpload(item.id)

@@ -1445,7 +1445,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
             XCTAssertEqual(restored.items.first, row)
             XCTAssertEqual(row.state, .paused)
             XCTAssertTrue(row.canRetry)
-            XCTAssertEqual(row.failed, refused ? 1 : 0)
+            XCTAssertEqual(row.failed, 0, "An unconfirmed file isn't also a failed one")
             XCTAssertEqual(row.awaitingConfirmation, 1)
             XCTAssertEqual(row.completedFiles, 0)
             XCTAssertEqual(row.bytes, 0)
@@ -1545,7 +1545,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
         XCTAssertEqual(restored.items.first, row)
         XCTAssertEqual(row.state, .failed)
         XCTAssertTrue(row.canRetry)
-        XCTAssertEqual(row.failed, 1)
+        XCTAssertEqual(row.failed, closing ? 0 : 1)
         XCTAssertEqual(row.awaitingConfirmation, closing ? 1 : 0)
         XCTAssertEqual(row.completedFiles, 0)
         XCTAssertEqual(row.bytes, 0)
@@ -1567,7 +1567,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
                              : RemoteFileError.timedOut.localizedDescription
         XCTAssertEqual(member.problem, reason)
         XCTAssertEqual(row.message, member.path + " — " + reason)
-        XCTAssertEqual(try ledger.totals().failed, 1)
+        XCTAssertEqual(try ledger.totals().failed, closing ? 0 : 1)
         try ledger.close()
         if closing {
             restored.setForeground(true, sceneID: UUID())

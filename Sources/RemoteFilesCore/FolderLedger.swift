@@ -180,7 +180,7 @@ final class FolderLedger {
                         directories: directories + (file ? 0 : delta),
                         completedFiles: completedFiles + (file && complete ? delta : 0),
                         completedDirectories: completedDirectories + (!file && complete ? delta : 0),
-                        failed: failed + (member.state == .failed || (member.state == .writing && member.problem != nil) ? delta : 0),
+                        failed: failed + (member.state == .failed ? delta : 0),
                         completedBytes: try adjust(completedBytes, by: file && complete ? member.bytes : 0),
                         listedBytes: try adjust(listedBytes, by: file ? member.size ?? 0 : 0),
                         skipped: Int(omitted),
