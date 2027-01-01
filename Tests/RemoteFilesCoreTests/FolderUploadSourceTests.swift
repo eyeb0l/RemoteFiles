@@ -239,6 +239,27 @@ final class FolderUploadSourceTests: XCTestCase {
         }
     }
 
+    #if os(macOS)
+    /// The file may be intact, so this is not evidence about it.
+    func testTooManyOpenFilesIsReportedAsSuchAtEveryOpen() throws {
+        let root = try temporaryFolder(), file = try Staged(in: root, bytes: Data([42])), folder = try FolderUploadPath(root)
+        var original = rlimit()
+        XCTAssertEqual(getrlimit(RLIMIT_NOFILE, &original), 0)
+        var limits = original
+        limits.rlim_cur = 3
+        XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &limits), 0)
+        let errors = [{ _ = try FolderUploadSource(url: file.url, version: file.version) },
+                      { try file.source.validate() }, { close(try folder.openDirectory()) }].map { open in
+            Result { try open() }
+        }
+        XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &original), 0)
+        for result in errors {
+            XCTAssertThrowsError(try result.get()) { XCTAssertEqual(($0 as? POSIXError)?.code, .EMFILE) }
+        }
+        XCTAssertNoThrow(try file.source.validate())
+    }
+    #endif
+
     func testInitialOpenRejectsLeafLinksHardLinksDirectoriesAndRemoteURLs() throws {
         let root = try temporaryFolder()
         let file = try Staged(in: root, bytes: Data())
