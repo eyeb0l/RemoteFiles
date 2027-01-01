@@ -833,9 +833,19 @@ actor FolderTransferWorker {
         try await update(current, false)
     }
 
+    /// Nil before the ledger opens and after it closes.
+    func results(in group: FolderTransferResult.Group?, after: Int64, limit: Int) throws -> FolderTransferResults? {
+        // A finished file stays in flight until its commit.
+        let live = FolderLiveFiles(inFlight: Set(active.keys).union(dirty.map(\.id)), retrying: retryingPublication)
+        return try ledger?.results(in: group, after: after, limit: limit, stagedSkips: stagedSkips, live: live)
+    }
+
     private func note(_ error: Error, for member: FolderMember) -> String {
         let reason: String
         switch error {
+        case RemoteResourceError.changed where job.direction == .download:
+            // Retry keeps to the listed size and date, so it can't accept the new version.
+            reason = "This file changed on the server after the folder was listed. Start a new folder transfer to get the current version."
         case RemoteUploadError.destinationExists, RemoteUploadError.destinationIsFolder:
             reason = "This name is already in use. The existing item was left untouched. Resolve the conflict on the server, then retry."
         default: reason = Self.diagnostic(error.localizedDescription, limit: 1024)

@@ -33,6 +33,7 @@ public final class FolderTransferManager {
     // primary save blocks export here even if the fallback recorded success.
     @ObservationIgnored private var fallbackResult: (saved: FolderTransfer, displayed: FolderTransfer)?
     @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored private var engine: FolderTransferWorker?
     @ObservationIgnored private var inspecting: (job: UUID, nonce: UUID, task: Task<FolderUploadReview, Error>)?
     @ObservationIgnored private var reviewID: UUID?
     @ObservationIgnored private var reviewedJob: UUID?
@@ -127,6 +128,7 @@ public final class FolderTransferManager {
     public func removeScene(_ sceneID: UUID) {
         guard scenes.remove(sceneID) != nil, scenes.isEmpty else { return }
         if let reviewedJob { discardUploadReview(reviewedJob) }
+        if let reading { takeReader(of: [reading.job]) }
         if let id = activeID {
             requestStop(id, state: .interrupted, reason: FolderTransferFailure.interrupted.localizedDescription)
         }
@@ -181,7 +183,9 @@ public final class FolderTransferManager {
             if inspecting?.nonce == nonce { inspecting = nil }
             if !delivered { discardUploadReview(id, reviewID: nonce) }
         }
-        let inspection = Task.detached(priority: .userInitiated) {
+        takeReader(of: [id])
+        let inspection = Task.detached(priority: .userInitiated) { [closingReader] in
+            await closingReader?.value
             try Task.checkCancellation()
             try paths.validateContainer()
             let store = try FolderLedger(directory: paths.ledger, restoring: job)
@@ -229,6 +233,87 @@ public final class FolderTransferManager {
         _ = await pending.task.result
         // Either waiter can resume first. Never clear a newer inspection.
         if inspecting?.nonce == pending.nonce { inspecting = nil }
+    }
+
+    /// Up to 100 rows of a group, or only the counts. Keeps a stopped job's ledger open until `closeResults`,
+    /// other work on that job, another job's results or the last window leaving the foreground.
+    public func results(_ id: UUID, in group: FolderTransferResult.Group? = nil, after: Int64 = 0) async throws -> FolderTransferResults {
+        var page = try await readResults(id, in: group, after: after, limit: FolderTransferResults.pageLength)
+        while page.rows.count < FolderTransferResults.pageLength, let next = page.next {
+            var more = try await readResults(id, in: group, after: next, limit: FolderTransferResults.pageLength - page.rows.count)
+            // The groups mean something else once the transfer starts or stops.
+            guard more.isLive == page.isLive else { return try await results(id, in: group, after: after) }
+            more.rows.insert(contentsOf: page.rows, at: 0)
+            page = more
+        }
+        return page
+    }
+
+    private func readResults(_ id: UUID, in group: FolderTransferResult.Group?, after: Int64, limit: Int) async throws
+        -> FolderTransferResults {
+        while true {
+            try Task.checkCancellation()
+            guard isForeground else { throw FolderTransferFailure.unavailable }
+            guard let job = items.first(where: { $0.id == id }), job.hasResults else { throw FolderTransferFailure.invalid }
+            if activeID == id {
+                if let page = try await engine?.results(in: group, after: after, limit: limit) { return page }
+                // It's still connecting, or has closed its ledger and is about to finish.
+                try await Task.sleep(for: .milliseconds(50))
+                continue
+            }
+            if let inspecting, inspecting.job == id {
+                _ = await inspecting.task.result
+                if self.inspecting?.nonce == inspecting.nonce { self.inspecting = nil }
+                continue
+            }
+            let reader = openReader(for: job)
+            do { return try await reader.opening.value.results(in: group, after: after, limit: limit) }
+            catch {
+                // Whatever took the reader comes first. Then read from what it left.
+                guard reading?.nonce == reader.nonce else { continue }
+                takeReader(of: [id])
+                throw error
+            }
+        }
+    }
+
+    public func closeResults(_ id: UUID) { takeReader(of: [id]) }
+
+    private typealias Reading = (job: UUID, nonce: UUID, opening: Task<FolderResultsReader, Error>)
+    @ObservationIgnored private var reading: Reading?
+    /// A ledger has one owner at a time, so everything that opens or deletes one waits for this first.
+    @ObservationIgnored private var closingReader: Task<Void, Never>?
+    /// Tests can hold a reader that has the ledger open but isn't ready yet.
+    @ObservationIgnored var didOpenResults: (@Sendable () async -> Void)?
+    var openResults: (job: UUID, nonce: UUID)? { reading.map { ($0.job, $0.nonce) } }
+
+    private func openReader(for job: FolderTransfer) -> Reading {
+        if let reading {
+            if reading.job == job.id { return reading }
+            takeReader(of: [reading.job])
+        }
+        let paths = FolderLocal(root: directory, job: job)
+        let opening = Task.detached(priority: .userInitiated) { [closingReader, didOpenResults] in
+            await closingReader?.value
+            try Task.checkCancellation()
+            let reader = try FolderResultsReader(job, in: paths)
+            if let didOpenResults { await didOpenResults() }
+            return reader
+        }
+        let opened: Reading = (job.id, UUID(), opening)
+        reading = opened
+        return opened
+    }
+
+    /// Nobody can read through it again. `closingReader` says when it has let go of the ledger.
+    private func takeReader(of jobs: Set<UUID>) {
+        guard let reading, jobs.contains(reading.job) else { return }
+        self.reading = nil
+        reading.opening.cancel()
+        closingReader = Task.detached(priority: .userInitiated) { [closingReader] in
+            await closingReader?.value
+            if let reader = try? await reading.opening.value { await reader.close() }
+        }
     }
 
     public func recover(_ review: FolderUploadReview, profile: ConnectionProfile, trusted: ServerHostKeys,
@@ -297,7 +382,10 @@ public final class FolderTransferManager {
                                           available: availableBytes) { [self] update, save in
             try await receive(update, save: save)
         }
-        worker = Task.detached(priority: .userInitiated) { [self] in
+        self.engine = engine
+        takeReader(of: [job.id])
+        worker = Task.detached(priority: .userInitiated) { [self, closingReader] in
+            await closingReader?.value
             let result = await engine.run(source: source, review: review)
             #if REMOTEFILES_SFTP_BENCHMARK
             await record(engine)
@@ -354,6 +442,7 @@ public final class FolderTransferManager {
         }
         stop = nil
         worker = nil
+        engine = nil
         activeID = nil
         releaseCopies()
     }
@@ -415,7 +504,9 @@ public final class FolderTransferManager {
             items[index].message = nil
             return (job.id, FolderLocal(root: directory, job: job))
         }
-        deleteInTurn { [self] in
+        takeReader(of: ids)
+        deleteInTurn { [self, closingReader] in
+            await closingReader?.value
             for (id, paths) in pending {
                 do {
                     try await willDelete(paths)

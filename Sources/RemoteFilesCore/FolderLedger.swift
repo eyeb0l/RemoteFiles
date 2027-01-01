@@ -676,6 +676,43 @@ final class FolderLedger {
         return result
     }
 
+    /// The next rows of a group, from one short range of the folder, and every group's count. There can
+    /// be more even if this returns none. Without a group it reads only the counts, which need no query.
+    func results(in group: FolderTransferResult.Group?, after: Int64, limit: Int = FolderTransferResults.pageLength,
+                 stagedSkips: Int, live: FolderLiveFiles? = nil) throws -> FolderTransferResults {
+        let db = try connection
+        let failed = counts.failed - (live?.retrying.count ?? 0), unconfirmed = live == nil ? counts.publishing : 0
+        let members = counts.files + counts.directories
+        let all = FolderTransferResults.Counts(
+            failed: failed, unconfirmed: unconfirmed, skipped: counts.skipped + stagedSkips,
+            notFinished: members - counts.completedFiles - counts.completedDirectories - failed - unconfirmed,
+            completed: counts.completedFiles)
+        let filter: String
+        switch group {
+        case nil, .skipped: return FolderTransferResults(counts: all, isLive: live != nil)
+        case .failed: filter = "state='failed'"
+        case .unconfirmed: filter = "state IN ('writing','publishing')"
+        case .notFinished: filter = "state NOT IN ('complete','confirmed')"
+        case .completed: filter = "kind='file' AND state IN ('complete','confirmed')"
+        }
+        let query = try Statement(db, """
+            SELECT sequence, \(Self.columns) FROM members NOT INDEXED
+            WHERE sequence>?1 AND sequence<=?2 AND \(filter) ORDER BY sequence
+            """)
+        var end = min(after + FolderTransferResults.span, Int64(members))
+        try query.bind(after, 1)
+        try query.bind(end, 2)
+        var rows: [FolderTransferResult] = []
+        while try query.step() {
+            let row = try query.row(), member = row.member
+            guard member.group(live: live) == group else { continue }
+            rows.append(FolderTransferResult(id: member.id, path: member.path, isFolder: member.kind == .directory, size: member.size,
+                                             reason: member.problem, inFlight: live?.inFlight.contains(member.id) == true))
+            if rows.count >= limit { end = row.sequence; break }
+        }
+        return FolderTransferResults(counts: all, rows: rows, next: end < Int64(members) ? end : nil, isLive: live != nil)
+    }
+
     private func row(path: String) throws -> Row? {
         let db = try connection
         try FolderMember.validate(path, kind: path.isEmpty ? .directory : .file)

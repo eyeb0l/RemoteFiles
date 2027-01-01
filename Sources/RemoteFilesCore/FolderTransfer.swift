@@ -87,6 +87,11 @@ public struct FolderTransfer: Identifiable, Codable, Equatable, Sendable {
         !isRetiring && prepared && [.paused, .cancelled, .interrupted, .failed].contains(state)
     }
 
+    /// Preparation writes the ledger in batches, and removal deletes it.
+    public var hasResults: Bool { prepared && !isRetiring }
+    /// Nothing else can be sent while a file is unconfirmed.
+    public var canRetryFailed: Bool { canRetry && failed > 0 && awaitingConfirmation == 0 }
+
     init(id: UUID = UUID(), profile: ConnectionProfile, name: String, remotePath: String, direction: Direction,
          state: State = .preparing, files: Int = 0, completedFiles: Int = 0, skipped: Int = 0, failed: Int = 0,
          bytes: UInt64 = 0, totalBytes: UInt64 = 0, discoveryComplete: Bool = false, message: String? = nil,
