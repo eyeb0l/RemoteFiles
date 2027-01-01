@@ -1196,16 +1196,127 @@ private func median(_ durations: [Duration]) -> Duration { durations.isEmpty ? .
     }
 
     func testDeleteIsAskedInWordsThatSayWhatGoes() {
-        let file = RemoteEntry(name: "a.txt", path: "/a.txt", kind: .file), folder = RemoteEntry(name: "site", path: "/site", kind: .directory)
-        let link = RemoteEntry(name: "current", path: "/current", kind: .symlink)
-        XCTAssertEqual(DeleteRequest(entries: [file]).title, "Delete “a.txt”?")
-        XCTAssertTrue(DeleteRequest(entries: [folder]).message.contains("everything in it"))
-        XCTAssertTrue(DeleteRequest(entries: [link]).message.contains("not what it leads to"))
-        let several = DeleteRequest(entries: [file, folder, link])
-        XCTAssertEqual(several.title, "Delete 3 Items?")
-        XCTAssertEqual(several.confirm, "Delete 3 Items")
-        XCTAssertTrue(several.message.contains("everything in the folders") && several.message.contains("A link is deleted as a link"))
-        XCTAssertTrue(DeleteRequest(entries: [file]).message.hasSuffix("This can’t be undone."))
+        let folder = "/srv/site"
+        for (name, kind, warning) in [
+            ("a.txt", RemoteEntry.Kind.file, "This file will be deleted."),
+            ("assets", .directory, "This folder and everything in it will be deleted."),
+            ("current", .symlink, "Only this symbolic link will be deleted. Its target stays.")
+        ] {
+            let entry = RemoteEntry(name: name, path: folder + "/" + name, kind: kind)
+            let request = DeleteRequest(entries: [entry], profile: profile, folder: folder)
+            XCTAssertEqual(request.title, "Delete “\(name)”?")
+            XCTAssertEqual(request.confirm, "Delete")
+            XCTAssertEqual(request.message, "On “Demo”\n/srv/site/\(name)\n\n\(warning) This can’t be undone.")
+        }
+    }
+
+    func testDeleteCountsOnlyRealFoldersAndExplainsLinksInAMixedSelection() {
+        let file = RemoteEntry(name: "a.txt", path: "/srv/a.txt", kind: .file)
+        let site = RemoteEntry(name: "site", path: "/srv/site", kind: .directory)
+        let other = RemoteEntry(name: "other", path: "/srv/other", kind: .directory)
+        let link = RemoteEntry(name: "current", path: "/srv/current", kind: .symlink, link: .target(site))
+        let several = DeleteRequest(entries: [file, site, other, link], profile: profile, folder: "/srv")
+        XCTAssertEqual(several.title, "Delete 4 Items?")
+        XCTAssertEqual(several.confirm, "Delete 4 Items")
+        XCTAssertEqual(several.message, "On “Demo”\n/srv\n\n4 items will be deleted, including 2 folders and everything in them. Symbolic links aren’t followed. This can’t be undone.")
+        let one = DeleteRequest(entries: [file, site], profile: profile, folder: "/srv")
+        XCTAssertTrue(one.message.contains("including 1 folder and everything in it."))
+        XCTAssertFalse(one.message.contains("link"))
+        let none = DeleteRequest(entries: [file, link], profile: profile, folder: "/srv")
+        XCTAssertFalse(none.message.contains("folder"))
+        XCTAssertTrue(none.message.contains("Symbolic links aren’t followed."))
+    }
+
+    func testDeleteSanitisesServerFolderAndNameOnlyForDisplay() {
+        var server = profile
+        server.name = "Test\u{202E}Server"
+        let entry = RemoteEntry(name: "a\u{202E}.txt", path: "/s\u{2066}rv/a\u{202E}.txt", kind: .file)
+        let request = DeleteRequest(entries: [entry], profile: server, folder: "/s\u{2066}rv")
+        XCTAssertEqual(request.title, "Delete “a�.txt”?")
+        XCTAssertTrue(request.message.hasPrefix("On “Test�Server”\n/s�rv/a�.txt\n"))
+        XCTAssertEqual(request.entries.first?.path, entry.path)
+    }
+
+    func testDeleteBoundsLongNamesAndPathsWithoutLosingTheServerStemOrExtension() {
+        let folder = "/srv/" + String(repeating: "deep/", count: 80) + "reports"
+        let name = "report-" + String(repeating: "x", count: 241) + ".tar.gz"
+        XCTAssertEqual(name.utf8.count, 255)
+        let file = RemoteEntry(name: name, path: folder + "/" + name, kind: .file)
+        let request = DeleteRequest(entries: [file], profile: profile, folder: folder)
+        XCTAssertLessThanOrEqual(request.title.count, 36)
+        XCTAssertTrue(request.title.hasPrefix("Delete “report-") && request.title.contains("…") && request.title.hasSuffix(".tar.gz”?"))
+        XCTAssertTrue(request.message.hasPrefix("On “Demo”\n/srv/"))
+        XCTAssertTrue(request.message.contains("reports/report-") && request.message.contains(".tar.gz\n"))
+        XCTAssertLessThanOrEqual(request.message.split(separator: "\n").dropFirst().first?.count ?? .max, 52)
+        XCTAssertEqual(request.entries.first?.path, file.path)
+        let link = RemoteEntry(name: "link", path: folder + "/link", kind: .symlink)
+        let several = DeleteRequest(entries: [file, link], profile: profile, folder: folder)
+        XCTAssertTrue(several.message.hasPrefix("On “Demo”\n/srv/") && several.message.contains("…") && several.message.contains("/reports\n"))
+        XCTAssertLessThanOrEqual(several.message.split(separator: "\n").dropFirst().first?.count ?? .max, 52)
+    }
+
+    func testDeleteButtonsStayOnScreenAtTheLargestTextSize() async throws {
+        let folder = "/srv/" + String(repeating: "deep/", count: 80) + "reports"
+        let name = String(repeating: "W", count: 251) + ".txt"
+        let entry = RemoteEntry(name: name, path: folder + "/" + name, kind: .file)
+        let subfolder = RemoteEntry(name: "archive", path: folder + "/archive", kind: .directory)
+        let link = RemoteEntry(name: "current", path: folder + "/current", kind: .symlink)
+        struct MeasureButtons: ButtonStyle {
+            let record: (ButtonRole?, CGRect) -> Void
+            func makeBody(configuration: Configuration) -> some View {
+                configuration.label.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                    record(configuration.role, $0)
+                }
+            }
+        }
+        for entries in [[entry], [entry, subfolder, link]] {
+            let request = DeleteRequest(entries: entries, profile: profile, folder: folder)
+            var cancel: CGRect?, delete: CGRect?
+            // Apply the probe inside the presentation boundary, where the buttons are drawn.
+            let question = DeleteConfirmation.Question(target: request, confirm: {}, cancel: {})
+                .buttonStyle(MeasureButtons { role, frame in
+                    if role == .cancel { cancel = frame }
+                    if role == .destructive { delete = frame }
+                })
+                .dynamicTypeSize(.accessibility5)
+            let window = try TestWindow.show(question, width: 375, height: 500)
+            defer { window.close() }
+            try await waitUntil("both answers at the largest text size") { cancel != nil && delete != nil }
+            let scroll = try XCTUnwrap(window.views(UIScrollView.self).first)
+            XCTAssertGreaterThan(scroll.contentSize.height, scroll.bounds.height)
+            for frame in [try XCTUnwrap(cancel), try XCTUnwrap(delete)] {
+                XCTAssertGreaterThanOrEqual(frame.height, 44)
+                XCTAssertTrue(window.bounds.contains(frame), "\(frame) outside \(window.bounds) for \(entries.count) items")
+                XCTAssertGreaterThanOrEqual(frame.minY, scroll.convert(scroll.bounds, to: window).maxY)
+            }
+            XCTAssertFalse(try XCTUnwrap(cancel).intersects(XCTUnwrap(delete)))
+        }
+    }
+
+    func testDeleteChecksEveryOriginalPathAndKindInTheCurrentListing() {
+        let file = RemoteEntry(name: "café", path: "/srv/café", kind: .file)
+        let hidden = RemoteEntry(name: ".hidden", path: "/srv/.hidden", kind: .directory)
+        let replacement = RemoteEntry(name: file.name, path: file.path, kind: .directory)
+        let differentBytes = RemoteEntry(name: "cafe\u{301}", path: "/srv/cafe\u{301}", kind: .file)
+        let link = RemoteEntry(name: hidden.name, path: hidden.path, kind: .symlink, link: .target(hidden))
+        func listing(_ entries: [RemoteEntry], folder: String = "/srv") -> FolderListing {
+            FolderListing(DirectorySnapshot(path: folder, entries: entries))
+        }
+        let single = DeleteRequest(entries: [file], profile: profile, folder: "/srv")
+        XCTAssertTrue(single.matches(listing([file]), on: profile))
+        XCTAssertTrue(single.matches(listing([hidden, file]), on: profile))
+        XCTAssertFalse(single.matches(listing([hidden]), on: profile))
+        XCTAssertFalse(single.matches(listing([replacement]), on: profile))
+        XCTAssertFalse(single.matches(listing([differentBytes]), on: profile))
+        XCTAssertFalse(single.matches(listing([file], folder: "/elsewhere"), on: profile))
+        var otherServer = profile
+        otherServer.id = UUID()
+        XCTAssertFalse(single.matches(listing([file]), on: otherServer))
+        let both = DeleteRequest(entries: [file, hidden], profile: profile, folder: "/srv")
+        XCTAssertTrue(both.matches(listing([hidden, file]), on: profile))
+        XCTAssertFalse(both.matches(listing([file]), on: profile))
+        XCTAssertFalse(both.matches(listing([file, link]), on: profile))
+        XCTAssertFalse(both.matches(listing([differentBytes, hidden]), on: profile))
     }
 
     func testAListingCanLeaveOutRowsBeingDeletedAndAMoveOpensOnTheWayToItsFolder() async throws {
