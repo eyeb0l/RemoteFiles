@@ -101,6 +101,10 @@ extension FolderTransferResult {
 private extension View {
     func following(_ loader: FolderResultsLoader) -> some View {
         task(id: loader.trigger) { if loader.trigger.isForeground { await loader.follow() } }
+            // After an unlock, the app can reach the front before its files can be read.
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                loader.tryAgain()
+            }
     }
 }
 

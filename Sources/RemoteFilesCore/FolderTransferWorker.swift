@@ -799,18 +799,9 @@ actor FolderTransferWorker {
     private func snapshot() throws {
         let totals = try database.totals()
         guard totals.listedBytes <= budget else { throw FolderTransferFailure.space }
-        var summary = job
-        summary.files = totals.files
-        summary.completedFiles = totals.completedFiles
-        summary.unacknowledged = totals.publishing == 0 ? nil : totals.publishing
-        summary.matching = totals.confirmed == 0 ? nil : totals.confirmed
-        summary.bytes = totals.completedBytes
-        summary.totalBytes = totals.listedBytes
         guard totals.failed >= retryingPublication.count else { throw FolderTransferFailure.invalid }
-        summary.failed = totals.failed - retryingPublication.count
-        summary.skipped = totals.skipped + stagedSkips
-        summary.discoveryComplete = job.direction == .upload || (totals.directories > 0 && totals.completedDirectories == totals.directories)
-        try summary.validate()
+        var summary = try job.counting(totals, stagedSkips: stagedSkips)
+        summary.failed -= retryingPublication.count
         job = summary
     }
 
@@ -840,8 +831,8 @@ actor FolderTransferWorker {
         return try ledger?.results(in: group, after: after, limit: limit, stagedSkips: stagedSkips, live: live)
     }
 
-    /// Retry keeps to the listed size and date, so it can't accept the new version.
-    static let changedSource = "This file changed on the server after the folder was listed. Start a new folder transfer to get the current version."
+    /// Retry keeps to the listed size and date, so it only works if those are still the same.
+    static let changedSource = "This file changed on the server after the folder was listed. If Retry doesn’t work, start a new folder transfer to get the current version."
 
     private func note(_ error: Error, for member: FolderMember) -> String {
         let reason: String

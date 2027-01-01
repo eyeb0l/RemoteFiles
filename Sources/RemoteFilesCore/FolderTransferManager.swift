@@ -128,7 +128,7 @@ public final class FolderTransferManager {
     public func removeScene(_ sceneID: UUID) {
         guard scenes.remove(sceneID) != nil, scenes.isEmpty else { return }
         if let reviewedJob { discardUploadReview(reviewedJob) }
-        if let reading { takeReader(of: [reading.job]) }
+        takeReader(of: Set(readings.keys))
         if let id = activeID {
             requestStop(id, state: .interrupted, reason: FolderTransferFailure.interrupted.localizedDescription)
         }
@@ -236,7 +236,7 @@ public final class FolderTransferManager {
     }
 
     /// Up to 100 rows of a group, or only the counts. Keeps a stopped job's ledger open until `closeResults`,
-    /// other work on that job, another job's results or the last window leaving the foreground.
+    /// other work on that job or the last window leaving the foreground.
     public func results(_ id: UUID, in group: FolderTransferResult.Group? = nil, after: Int64 = 0) async throws -> FolderTransferResults {
         var page = try await readResults(id, in: group, after: after, limit: FolderTransferResults.pageLength)
         while page.rows.count < FolderTransferResults.pageLength, let next = page.next {
@@ -267,10 +267,14 @@ public final class FolderTransferManager {
                 continue
             }
             let reader = openReader(for: job)
-            do { return try await reader.opening.value.results(in: group, after: after, limit: limit) }
-            catch {
+            do {
+                let opened = try await reader.opening.value
+                let page = try await opened.results(in: group, after: after, limit: limit)
+                if readings[id]?.nonce == reader.nonce { correct(job, to: opened.recorded) }
+                return page
+            } catch {
                 // Whatever took the reader comes first. Then read from what it left.
-                guard reading?.nonce == reader.nonce else { continue }
+                guard readings[id]?.nonce == reader.nonce else { continue }
                 takeReader(of: [id])
                 throw error
             }
@@ -279,19 +283,23 @@ public final class FolderTransferManager {
 
     public func closeResults(_ id: UUID) { takeReader(of: [id]) }
 
-    private typealias Reading = (job: UUID, nonce: UUID, opening: Task<FolderResultsReader, Error>)
-    @ObservationIgnored private var reading: Reading?
+    /// The row decides what comes next, so it can't say less than the results beside it.
+    private func correct(_ job: FolderTransfer, to recorded: FolderTransfer?) {
+        guard let recorded, recorded != job, job.canRetry, fallbackResult == nil, let index = items.firstIndex(of: job) else { return }
+        items[index] = recorded
+    }
+
+    private typealias Reading = (nonce: UUID, opening: Task<FolderResultsReader, Error>)
+    /// One for each job whose results are open. Two windows can show different jobs.
+    @ObservationIgnored private var readings: [UUID: Reading] = [:]
     /// A ledger has one owner at a time, so everything that opens or deletes one waits for this first.
     @ObservationIgnored private var closingReader: Task<Void, Never>?
     /// Tests can hold a reader that has the ledger open but isn't ready yet.
     @ObservationIgnored var didOpenResults: (@Sendable () async -> Void)?
-    var openResults: (job: UUID, nonce: UUID)? { reading.map { ($0.job, $0.nonce) } }
+    var openResults: [UUID: UUID] { readings.mapValues(\.nonce) }
 
     private func openReader(for job: FolderTransfer) -> Reading {
-        if let reading {
-            if reading.job == job.id { return reading }
-            takeReader(of: [reading.job])
-        }
+        if let reading = readings[job.id] { return reading }
         let paths = FolderLocal(root: directory, job: job)
         let opening = Task.detached(priority: .userInitiated) { [closingReader, didOpenResults] in
             await closingReader?.value
@@ -300,19 +308,21 @@ public final class FolderTransferManager {
             if let didOpenResults { await didOpenResults() }
             return reader
         }
-        let opened: Reading = (job.id, UUID(), opening)
-        reading = opened
+        let opened: Reading = (UUID(), opening)
+        readings[job.id] = opened
         return opened
     }
 
     /// Nobody can read through it again. `closingReader` says when it has let go of the ledger.
     private func takeReader(of jobs: Set<UUID>) {
-        guard let reading, jobs.contains(reading.job) else { return }
-        self.reading = nil
-        reading.opening.cancel()
+        let taken = jobs.compactMap { readings.removeValue(forKey: $0)?.opening }
+        guard !taken.isEmpty else { return }
+        for opening in taken { opening.cancel() }
         closingReader = Task.detached(priority: .userInitiated) { [closingReader] in
             await closingReader?.value
-            if let reader = try? await reading.opening.value { await reader.close() }
+            for opening in taken {
+                if let reader = try? await opening.value { await reader.close() }
+            }
         }
     }
 

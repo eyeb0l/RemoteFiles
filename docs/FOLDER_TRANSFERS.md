@@ -31,7 +31,7 @@ One folder runs at a time across windows. Keep a RemoteFiles window in the foreg
 - **Cancel → Cancel Transfer** stops work and keeps downloaded files. Uploaded files, partial files and hidden recovery markers can remain on the server. Leave the markers in place for retry.
 - Once stopped, use **Open Connection** if needed, then **Retry** when offered. A change to the saved connection, server key or jump host key requires a new transfer.
 - Check the failed and skipped counts. **Retry** or **Retry Failed** keeps completed files and tries failed and unfinished work again. Skipped items don’t prevent export. Failed or unfinished downloads stay private.
-- If a file changed on the server after the folder was listed, retrying can’t download it. Start a new folder transfer to get the current version.
+- If a file changed on the server after the folder was listed, retrying usually can’t download it. Start a new folder transfer to get the current version.
 
 ## See what happened to each file
 
