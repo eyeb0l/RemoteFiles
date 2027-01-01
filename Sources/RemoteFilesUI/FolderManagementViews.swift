@@ -668,13 +668,17 @@ struct NewFolderPrompt: ViewModifier {
     }
 }
 
-enum SelectionAction: Sendable { case review, visible, move, delete, download, copy }
+enum SelectionAction: Sendable { case review, visible, move, delete, download, downloadFolder, copy }
 
 struct SelectionReview: Identifiable, Sendable {
     let id = UUID()
     let entries: [RemoteEntry], downloads: [RemoteEntry], copies: [RemoteEntry], visibleMarks: FolderMarks
     let hidden: Set<RemotePathKey>
     let revision: Int, generation: Int
+    var singleFolder: RemoteEntry? {
+        guard entries.count == 1, let entry = entries.first, entry.isTransferFolder else { return nil }
+        return entry
+    }
     init(marks: FolderMarks, rows: [FolderRow], visible: [FolderRow], revision: Int, generation: Int) {
         self.revision = revision; self.generation = generation
         entries = marks.entries(in: marks.hidden == 0 ? visible : rows)
@@ -690,6 +694,7 @@ struct SelectionReview: Identifiable, Sendable {
 struct SelectionReviewView: View {
     let value: SelectionReview
     let downloadSlots: Int, copySlots: Int
+    let supportsFolderTransfers: Bool
     let perform: (SelectionAction) -> Void
     @Environment(\.dismiss) private var dismiss
     var body: some View {
@@ -701,14 +706,21 @@ struct SelectionReviewView: View {
                     }
                 }
                 Section {
-                    Button("Download Selected (\(value.downloads.count))") { perform(.download) }
-                        .disabled(value.downloads.isEmpty || value.downloads.count > downloadSlots)
-                    Button("Copy Selected to Server… (\(value.copies.count))") { perform(.copy) }
-                        .disabled(value.copies.isEmpty || value.copies.count > copySlots)
+                    if supportsFolderTransfers, value.singleFolder != nil {
+                        Button("Download Folder…", systemImage: "arrow.down.circle") { perform(.downloadFolder) }
+                            .accessibilityIdentifier("download-selected-folder")
+                    } else {
+                        Button("Download Selected (\(value.downloads.count))") { perform(.download) }
+                            .disabled(value.downloads.isEmpty || value.downloads.count > downloadSlots)
+                        Button("Copy Selected to Server… (\(value.copies.count))") { perform(.copy) }
+                            .disabled(value.copies.isEmpty || value.copies.count > copySlots)
+                    }
                 } footer: {
                     if value.downloads.count > downloadSlots { Text("Space for \(downloadSlots) more downloads. Select fewer files or clear downloads.") }
                     if value.copies.count > copySlots { Text("Space for \(copySlots) more copies. Select fewer files or clear transfers.") }
-                    if value.downloads.count < value.entries.count || value.copies.count < value.entries.count {
+                    if supportsFolderTransfers, value.singleFolder != nil {
+                        Text("Includes hidden files and subfolders. Links and special files are skipped.")
+                    } else if value.downloads.count < value.entries.count || value.copies.count < value.entries.count {
                         Text("Only eligible regular files are queued. Check the list below for exclusions.")
                     }
                 }
@@ -721,7 +733,9 @@ struct SelectionReviewView: View {
                         VStack(alignment: .leading) {
                             Text(RemotePath.displayName(entry.name))
                             if value.hidden.contains(entry.selectionID) { Text("Hidden by filter").foregroundStyle(.secondary) }
-                            if entry.kind != .file { Text("Move or delete only").font(.caption) }
+                            if entry.isTransferFolder, supportsFolderTransfers {
+                                if value.singleFolder == nil { Text("Select just this folder to download it.").font(.caption) }
+                            } else if entry.kind != .file { Text("Move or delete only").font(.caption) }
                             else {
                                 if !DownloadManager.acceptsSelection(entry) { Text("Not eligible for download").font(.caption) }
                                 if !entry.canCopySelection { Text("Not eligible for copy").font(.caption) }

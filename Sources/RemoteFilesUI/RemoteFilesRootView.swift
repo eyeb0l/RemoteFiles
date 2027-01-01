@@ -14,17 +14,24 @@ import UIKit
 @MainActor final class ScenePhaseRelay {
     private var changes = 0
     private var leaving: Task<Void, Never>?
+    private weak var lastBackgroundModel: AppModel?
+    /// The model already participates in the shared queues during load().
+    /// The root keeps presenting its loading view until attachment.
+    weak var loadingModel: AppModel?
     private(set) var latestPhase: ScenePhase?
     nonisolated init() {}
     /// The task that carries this change out, where there is one.
     @discardableResult func changed(to phase: ScenePhase, model: AppModel?) -> Task<Void, Never>? {
         latestPhase = phase
-        guard let model else { return nil }
+        guard let model = model ?? loadingModel else { return nil }
+        if phase == .background { lastBackgroundModel = model }
         return changed(to: phase, leave: { model.isForeground = false }, close: { await model.background() }, arrive: { model.sceneBecameActive() })
     }
     /// Reconciles the latest observed phase once `model` has finished loading, so a phase change
     /// that arrived while `model` was nil is neither lost nor overwritten by a stale task capture.
     @discardableResult func attach(_ model: AppModel, fallbackPhase: ScenePhase) -> Task<Void, Never>? {
+        let wasLoading = loadingModel === model
+        if wasLoading { loadingModel = nil }
         let phase = latestPhase ?? fallbackPhase
         latestPhase = phase
         switch phase {
@@ -35,7 +42,13 @@ import UIKit
             model.sceneBecameActive()
             return nil
         case .background:
+            // The relay may have already closed this model while it loaded.
+            if lastBackgroundModel === model { return leaving }
             return changed(to: .background, model: model)
+        case .inactive where wasLoading:
+            // Control Centre can cover an active window while it loads. Keep
+            // its registration, or stay out if it never activated or already left.
+            return nil
         default:
             model.isForeground = false
             return nil
@@ -84,11 +97,12 @@ public struct RemoteFilesRootView: View {
         .focusedSceneValue(\.keyboardWindow, keyboardWindow)
         .privacySensitive()
         .task {
-            guard model == nil, startupError == nil else { return }
+            guard model == nil, lifecycle.loadingModel == nil, startupError == nil else { return }
             do {
                 let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent("RemoteFiles", isDirectory: true)
                 let initialPhase = lifecycle.latestPhase ?? scenePhase
                 let loaded = try AppModel(directory: directory, initiallyForeground: initialPhase == .active)
+                lifecycle.loadingModel = loaded
                 await loaded.load()
                 let arguments = ProcessInfo.processInfo.arguments
                 if arguments.contains("--demo") {
@@ -267,8 +281,9 @@ struct AppNavigation: View {
                         case .settings: SettingsView(model: model)
                         case .quickOpen: QuickOpenView(model: model)
                         case .offlineDocument, .offlineFiles: EmptyView()
-                        case .downloads: TransferActivityView(model: model, downloads: true)
-                        case .transfers: TransferActivityView(model: model, downloads: false)
+                        case .downloads: TransferActivityView(model: model, selection: .downloads)
+                        case .transfers: TransferActivityView(model: model, selection: .transfers)
+                        case .folderTransfers: TransferActivityView(model: model, selection: .folders)
                         case .copy, .move: EmptyView()
                         case .trust(let endpoint, let key): TrustView(model: model, endpoint: endpoint, key: key)
                         case .changed(let endpoint, let previous, let current): ChangedHostView(model: model, endpoint: endpoint, previous: previous, current: current)
@@ -559,8 +574,7 @@ private struct DownloadsBarButton: View {
 struct HomeView: View {
     @Bindable var model: AppModel
     var inSidebar = false
-    /// A connection being deleted that still has downloads, which are kept or removed by choice.
-    @State private var connectionToDelete: ConnectionProfile?
+    @State private var connectionToDelete: ConnectionRemoval?
     /// Connection names only help tell servers apart when there's more than one.
     private var showsConnectionNames: Bool { model.metadata.connections.count > 1 }
     /// Servers with a connection open or opening.
@@ -575,11 +589,12 @@ struct HomeView: View {
             Button("Edit Connection", systemImage: "pencil") { model.sheet = .connection(profile.id) }
             if confirmDelete {
                 // Not a destructive role on swipe: that takes the row away before the dialog is answered.
-                Button("Delete Connection", systemImage: "trash") { connectionToDelete = profile }.tint(.red)
+                Button("Delete Connection", systemImage: "trash") { connectionToDelete = model.connectionRemoval(for: profile) }.tint(.red)
             } else {
                 Button("Delete Connection", systemImage: "trash", role: .destructive) {
-                    if model.downloads(from: profile).isEmpty { Task { await model.removeConnection(profile) } }
-                    else { connectionToDelete = profile }
+                    let question = model.connectionRemoval(for: profile)
+                    if question.requiresConfirmation { connectionToDelete = question }
+                    else { Task { await model.removeConnection(question) } }
                 }
             }
         }
@@ -696,26 +711,20 @@ struct HomeView: View {
             if !Task.isCancelled { ReaderWarmUp.start() }
         }
         .navigationTitle("RemoteFiles")
-        .confirmationDialog("Delete “\(connectionToDelete?.name ?? "")”?", item: $connectionToDelete,
-                            titleVisibility: .visible) { profile in
-            let count = model.downloads(from: profile).count
-            if count > 0 {
+        .confirmationDialog("Delete “\(connectionToDelete?.profile.name ?? "")”?", item: $connectionToDelete,
+                            titleVisibility: .visible) { question in
+            if question.hasDownloads {
                 Button("Delete Connection and Its Downloads", role: .destructive) {
-                    Task { await model.removeConnection(profile, removingDownloads: true) }
+                    Task { await model.removeConnection(question, removingDownloads: true) }
                 }
-                Button("Delete Connection Only", role: .destructive) { Task { await model.removeConnection(profile) } }
+                Button(question.hasFolderUploads ? "Delete Connection and Keep Downloads" : "Delete Connection Only", role: .destructive) {
+                    Task { await model.removeConnection(question) }
+                }
             } else {
-                Button("Delete Connection", role: .destructive) { Task { await model.removeConnection(profile) } }
+                Button("Delete Connection", role: .destructive) { Task { await model.removeConnection(question) } }
             }
             Button("Cancel", role: .cancel) {}
-        } message: { profile in
-            let count = model.downloads(from: profile).count
-            if count > 0 {
-                Text("\(count) \(count == 1 ? "file" : "files") downloaded from it \(count == 1 ? "is" : "are") on this device.")
-            } else {
-                Text("This removes the saved connection, its reading history, search indexes and unsaved drafts. Files on the server are unchanged.")
-            }
-        }
+        } message: { Text($0.message) }
         .navigationSubtitle(model.demo ? "Demo workspace · sample files" : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

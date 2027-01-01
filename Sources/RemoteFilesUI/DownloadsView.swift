@@ -64,12 +64,16 @@ struct DownloadsView: View {
         } message: {
             Text("This removes completed and cancelled downloads and their local files from this app. Copies saved to Files are unchanged.")
         }
-        .modifier(DeleteAllLocalFilesAction(title: "Delete all downloads?",
-            message: "This cancels queued and active downloads and removes all download files and history from this app. Copies saved to Files are unchanged.",
+        .modifier(deleteAllAction)
+        .sheet(item: $saving) { value in SaveToFilesPicker(url: value.url) }
+    }
+    var deleteAllAction: DeleteAllLocalFilesAction {
+        let folders = model.supportsFolderTransfers ? " Folder downloads stay in Folders, where you can remove them separately." : ""
+        return DeleteAllLocalFilesAction(title: "Delete all individual downloads?",
+            message: "This cancels downloads and removes files and history in this list only. Copies saved to Files are unchanged." + folders,
             isAvailable: model.downloads?.items.isEmpty == false) { [store = model.downloads] in
             try store?.removeAll()
-        })
-        .sheet(item: $saving) { value in SaveToFilesPicker(url: value.url) }
+        }
     }
 }
 private struct DownloadRow: View {

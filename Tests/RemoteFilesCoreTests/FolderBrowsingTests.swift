@@ -709,6 +709,7 @@ final class FolderBrowsingTests: XCTestCase {
         let profile = ConnectionProfile(name: "Studio", host: "studio", username: "reader", identityID: UUID())
         let other = UUID()
         model.metadata.connections = [profile]
+        try await model.metadataStore.save(model.metadata)
 
         XCTAssertEqual(model.folderSortOrder(profile.id, path: "/Projects"), .name)
         model.setFolderSortOrder(.size, id: profile.id, path: "/Projects")
