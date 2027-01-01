@@ -1914,7 +1914,11 @@ extension FolderUploadRecoveryTests {
           receive(); exit if !@queue;
           my $request = shift(@queue); my $kind = ord(substr($request, 4));
           print $log "$$ $kind\\n";
-          receive(time() + \(delay)) if $kind == \(kind?.rawValue ?? 0);
+          if ($kind == \(kind?.rawValue ?? 0)) {
+            my $until = time() + \(delay); receive($until);
+            # A closed channel ends the wait for requests, not the server's work on this one.
+            my $left = $until - time(); sleep($left) if $left > 0;
+          }
           if ($kind == 13) {
             open(my $seen, "<", "$dir/requests"); my $n = grep { / 13$/ } <$seen>;
             my $behind = grep { ord(substr($_, 4)) == 13 } @queue;
