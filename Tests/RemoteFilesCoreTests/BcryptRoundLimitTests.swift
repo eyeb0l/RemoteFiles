@@ -359,6 +359,62 @@ extension SecretWipingTests {
         func contains(_ data: Data) -> Bool { lock.withLock { buffers.contains { $0.range(of: data) != nil } } }
     }
 
+    func testBase64WipesTheEntireOutputAllocationForEveryTailLength() throws {
+        let der = ed25519PKCS8(Curve25519.Signing.PrivateKey().rawRepresentation)
+        XCTAssertEqual(der.count, 48) // The last quartet holds three bytes of the seed.
+        for length in [46, 47, 48] {
+            let input = der.prefix(length), encoded = input.base64EncodedData()
+            let wipes = PEMWipes()
+            SecretMemory.observer = { wipes.record($0, $1) }
+            defer { SecretMemory.observer = nil }
+            var decoded = SecretMemory.data(base64Encoded: encoded)
+            XCTAssertTrue(decoded == input)
+            XCTAssertFalse(wipes.contains(input))
+            decoded = nil
+            // BoringSSL needs room for all three bytes even with padding. Wipe the entire allocation.
+            XCTAssertTrue(wipes.contains(input + Data(repeating: 0, count: 48 - length)))
+        }
+    }
+
+    private struct NoSaveStore: IdentitySecretStore {
+        func save(_ data: Data, reference: String) throws { XCTFail("A failed import must not save a key") }
+        func load(reference: String) throws -> Data { throw IdentityError.missingSecret }
+        func delete(reference: String) throws { XCTFail("Import must not delete a key") }
+    }
+
+    func testMalformedPEMFinalQuartetWipesThePartiallyDecodedSeed() async throws {
+        let der = ed25519PKCS8(Curve25519.Signing.PrivateKey().rawRepresentation)
+        let damaged = der.base64EncodedString().dropLast() + "!"
+        let text = "-----BEGIN PRIVATE KEY-----\n\(damaged)\n-----END PRIVATE KEY-----\n"
+        let store = IdentityStore(secretStore: NoSaveStore())
+        let wipes = PEMWipes()
+        SecretMemory.observer = { wipes.record($0, $1) }
+        defer { SecretMemory.observer = nil }
+        do {
+            _ = try await store.importKey(name: "Damaged", openSSH: text)
+            XCTFail("A bad final quartet must be refused")
+        } catch IdentityError.unsupportedFormat {}
+        XCTAssertTrue(wipes.contains(Data(damaged.utf8)))
+        XCTAssertTrue(wipes.contains(der.dropLast(3) + Data(repeating: 0, count: 3)))
+    }
+
+    func testCancelledPEMImportWipesTheSeedAndConvertedFileWithoutSaving() async throws {
+        let der = ed25519PKCS8(Curve25519.Signing.PrivateKey().rawRepresentation)
+        let store = IdentityStore(secretStore: NoSaveStore())
+        let wipes = PEMWipes()
+        SecretMemory.observer = { wipes.record($0, $1) }
+        defer { SecretMemory.observer = nil }
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await store.importKey(name: "Cancelled", openSSH: pem(der))
+        }
+        do { _ = try await task.value; XCTFail("A cancelled import must not succeed") }
+        catch is CancellationError {}
+        XCTAssertTrue(wipes.contains(der.base64EncodedData()))
+        XCTAssertTrue(wipes.contains(der))
+        XCTAssertTrue(wipes.contains(Data("-----BEGIN OPENSSH PRIVATE KEY-----".utf8)))
+    }
+
     func testP521WithOmittedLeadingZeroMatchesFullWidthAndWipesThePaddedScalar() throws {
         let short = Data([1]) + P521.Signing.PrivateKey().rawRepresentation.suffix(64)
         let padded = Data([0]) + short
