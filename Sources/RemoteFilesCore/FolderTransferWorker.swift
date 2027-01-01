@@ -317,10 +317,12 @@ extension FolderFileWindow {
     private static func localCapacity() -> Int {
         let process = ProcessInfo.processInfo
         guard !process.isLowPowerModeEnabled, process.thermalState == .nominal else { return 0 }
+        return spareFiles()
+    }
+
+    static func spareFiles() -> Int {
         var limits = rlimit()
         guard getrlimit(RLIMIT_NOFILE, &limits) == 0 else { return 0 }
-        var limit = min(Int(clamping: limits.rlim_cur), sysconf(Int32(_SC_OPEN_MAX)))
-        #if os(macOS)
         func kernel(_ name: String) -> Int? {
             var value: Int32 = 0
             var length = MemoryLayout.size(ofValue: value)
@@ -328,7 +330,14 @@ extension FolderFileWindow {
                   length == MemoryLayout<Int32>.size, value > 0 else { return nil }
             return Int(value)
         }
-        guard let processLimit = kernel("kern.maxfilesperproc"), let systemLimit = kernel("kern.maxfiles"),
+        let perProcess = kernel("kern.maxfilesperproc")
+        let raised = openFileLimit(limits, processLimit: perProcess) { wanted in
+            var wanted = wanted
+            return setrlimit(RLIMIT_NOFILE, &wanted) == 0
+        }
+        var limit = min(raised, sysconf(Int32(_SC_OPEN_MAX)))
+        #if os(macOS)
+        guard let processLimit = perProcess, let systemLimit = kernel("kern.maxfiles"),
               let systemUsed = kernel("kern.num_files") else { return 0 }
         limit = min(limit, processLimit, systemLimit - systemUsed)
         let mobileHeadroom: Int? = nil
@@ -338,6 +347,15 @@ extension FolderFileWindow {
         return capacity(limit: limit, mobileHeadroom: mobileHeadroom) { descriptor in
             fcntl(descriptor, F_GETFD) == -1 && errno == EBADF
         }
+    }
+
+    /// An app can start with a soft limit of 256, too few for a wide window.
+    /// Stop at 1024, as select() cannot take a descriptor beyond that.
+    static func openFileLimit(_ limits: rlimit, processLimit: Int?, raise: (rlimit) -> Bool) -> Int {
+        var wanted = limits
+        wanted.rlim_cur = min(1024, limits.rlim_max, rlim_t(processLimit ?? 0))
+        guard wanted.rlim_cur > limits.rlim_cur, raise(wanted) else { return Int(clamping: limits.rlim_cur) }
+        return Int(wanted.rlim_cur)
     }
 
     static func capacity(limit: Int, mobileHeadroom: Int?, unused: (Int32) -> Bool) -> Int {
