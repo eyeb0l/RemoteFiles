@@ -831,17 +831,12 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
-    // Stop after sealing the root. A previous attempt may have charged the
-    // whole file page already, but the new worker has no root RTT sample.
-    private func restoredSizes(_ queue: SizeProbeQueue, count: Int = 33, budget: UInt64 = 33,
-                               children: Int = 0, readWidth: Int? = nil,
-                               drive: (@MainActor (WindowServer) async throws -> Void)? = nil) async throws
-        -> (FolderTransfer, SizeProbeQueue, FolderLocal) {
+    private func savedDownload(files: Int, listed: Bool) throws -> (FolderTransfer, FolderLocal, FolderLedger, root: FolderMember) {
         let key = try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
         let profile = ConnectionProfile(name: "Folder", host: "folder.invalid", username: "user",
                                         identityID: UUID(), startingDirectory: "/srv")
-        var job = FolderTransfer(profile: profile, name: "Bundle", remotePath: "/srv/Bundle", direction: .download,
-                                 state: .paused, files: count, discoveryComplete: children == 0, prepared: true,
+        let job = FolderTransfer(profile: profile, name: "Bundle", remotePath: "/srv/Bundle", direction: .download,
+                                 state: .paused, files: files, discoveryComplete: listed, prepared: true,
                                  trusted: ServerHostKeys(destination: try HostKeyDetails(publicKey: key)))
         let local = FolderLocal(root: try temporaryFolder(), job: job)
         try local.create()
@@ -852,6 +847,17 @@ final class FolderTransferWindowTests: XCTestCase {
         root.state = .started
         try ledger.apply(replacing: [root])
         try local.publishDirectory(root, parent: local.downloadParent(of: root, in: ledger))
+        return (job, local, ledger, root)
+    }
+
+    // Stop after sealing the root. A previous attempt may have charged the
+    // whole file page already, but the new worker has no root RTT sample.
+    private func restoredSizes(_ queue: SizeProbeQueue, count: Int = 33, budget: UInt64 = 33,
+                               children: Int = 0, readWidth: Int? = nil, timed: Bool = false,
+                               drive: (@MainActor (WindowServer) async throws -> Void)? = nil) async throws
+        -> (FolderTransfer, SizeProbeQueue, FolderLocal) {
+        let (saved, local, ledger, root) = try savedDownload(files: count, listed: children == 0)
+        var job = saved
         let members = (0..<count).map { FolderMember(path: "file-\($0)", kind: .file) }
         let folders = (0..<children).map { FolderMember(path: "child-\($0)", kind: .directory) }
         try ledger.discover(members + folders, in: root, pass: UUID(), finishing: true)
@@ -868,7 +874,7 @@ final class FolderTransferWindowTests: XCTestCase {
         }
         try ledger.close()
 
-        let server = WindowServer(count: count, bytes: 1, sizeQueue: queue)
+        let server = WindowServer(count: count, bytes: 1, sizeQueue: queue, timesRequests: timed)
         if readWidth == nil, drive == nil { await server.releaseAll() }
         let worker = FolderTransferWorker(job: job, locations: local, service: server, budget: budget,
                                           available: { _ in .max }) { row, durable in
@@ -1019,6 +1025,112 @@ final class FolderTransferWindowTests: XCTestCase {
         }
         XCTAssertEqual(result.failed, 1)
         XCTAssertEqual(result.completedFiles, 99)
+    }
+
+    /// A download with dates, stopped with `done` files saved and the next `started` interrupted.
+    private struct Stop {
+        var left = 900, done = 0, started = 128, listed = true, capacity = 192, widest = 192
+    }
+
+    func testARestoredDownloadEarnsItsWindowFromItsFirstFile() async throws {
+        for stop in [Stop(), Stop(listed: false), Stop(started: 0), Stop(capacity: 0, widest: 100),
+                     Stop(left: 511, done: 400, widest: 100), Stop(left: 511, done: 400, listed: false, widest: 100)] {
+            try await checkRestoredDownload(stop)
+        }
+    }
+
+    private func checkRestoredDownload(_ stop: Stop) async throws {
+        let count = stop.done + stop.left, bytes = 1024, date = Date(timeIntervalSince1970: 1_700_000_000)
+        let (saved, local, ledger, root) = try savedDownload(files: count, listed: stop.listed)
+        var job = saved
+        var members = (0..<count).map { FolderMember(path: "file-\($0)", kind: .file, size: UInt64(bytes), modifiedAt: date) }
+        try ledger.discover(members, in: root, pass: UUID(), finishing: stop.listed)
+        for index in 0..<(stop.done + stop.started) {
+            members[index].state = .started
+            members[index].versionSize = UInt64(bytes)
+            members[index].versionDate = date
+        }
+        try ledger.apply(replacing: Array(members.prefix(stop.done + stop.started)))
+        for index in 0..<stop.done {
+            members[index].state = .complete
+            members[index].bytes = UInt64(bytes)
+            try WindowServer.payload(index, count: bytes).write(to: local.file(members[index]))
+        }
+        try ledger.apply(replacing: Array(members.prefix(stop.done)))
+        try ledger.close()
+        job.completedFiles = stop.done
+        job.bytes = UInt64(stop.done * bytes)
+        job.totalBytes = UInt64(count * bytes)
+        job.reservation = job.totalBytes
+
+        // At 150 ms the first GET measures exactly thirty-two files.
+        let timeline = WindowTimeline(capacity: stop.capacity)
+        let server = WindowServer(count: count, bytes: bytes, handles: 192, timeline: timeline,
+                                  sizeQueue: .init(milliseconds: 150, serial: false, charged: true), date: date)
+        await server.holdFirstOpen()
+        let worker = FolderTransferWorker.$sampling.withValue(timeline.sampling) {
+            FolderTransferWorker(job: job, locations: local, service: server, budget: job.totalBytes,
+                                 available: { _ in .max }) { row, durable in
+                if durable { await server.recordReservation(row.reservation) }
+            }
+        }
+        let task = Task { await worker.run(source: nil) }
+        do {
+            try await waitUntil("the first OPEN") { await server.firstOpenHeld }
+            try await Task.sleep(for: .milliseconds(20))
+            let alone = await server.attempts.count
+            XCTAssertEqual(alone, 1, "\(stop)")
+            await server.releaseFirstOpen()
+            try await waitUntil("every file in turn. \(stop)") {
+                let held = await server.held, finished = await server.attempts.count - server.open
+                guard finished < stop.left else { return true }
+                // Files that a Retry may resume stay within the ordinary window.
+                let width = finished < stop.started ? 32 : await server.peak > 100 ? stop.widest : 100
+                if held >= min(width, stop.left - finished) { await server.releaseHeld() }
+                return false
+            }
+        } catch {
+            task.cancel()
+            await server.releaseAll()
+            let message = await task.value.job.message
+            XCTFail("\(stop): \(message ?? "")")
+            throw error
+        }
+        let outcome = await task.value, peak = await server.peak, attempts = await server.attempts, resumed = await server.resumed
+        XCTAssertEqual(outcome.job.state, .completed, outcome.job.message ?? "")
+        XCTAssertEqual(outcome.job.completedFiles, count)
+        XCTAssertEqual(peak, stop.widest, "\(stop)")
+        XCTAssertEqual(attempts.count, stop.left)
+        XCTAssertTrue(attempts.values.allSatisfy { $0 == 1 })
+        XCTAssertEqual(resumed, stop.started)
+        let listings = await server.rootOpens
+        XCTAssertEqual(listings, stop.listed ? 0 : 1)
+    }
+
+    /// The first file's own replies now decide the width, so check the slow servers with them too.
+    func testATimedFirstFileStillRespectsTheSerialReadBudget() async throws {
+        for (cost, setup, serial, width) in [(100, 0, true, 32), (600, 0, true, 4), (600, 1800, true, 4), (5100, 1800, true, 1),
+                                             (150, 0, false, 33)] {
+            let (result, queue, _) = try await restoredSizes(.init(milliseconds: cost, serial: serial, setup: setup, charged: true),
+                                                            readWidth: width, timed: true)
+            XCTAssertEqual(result.state, .completed, result.message ?? "")
+            XCTAssertEqual(result.completedFiles, 33)
+            XCTAssertLessThan(queue.slowestOpen, .seconds(60))
+        }
+    }
+
+    func testARefusedFirstFileLeavesARestoredDownloadAtTheOrdinaryWindow() async throws {
+        let (result, _, _) = try await restoredSizes(.init(milliseconds: 150, serial: false, charged: true, denied: 1),
+                                                    count: 200, budget: 200, timed: true) { server in
+            try await waitUntil("every file in turn") {
+                await server.releaseHeld()
+                return await server.attempts.count == 200
+            }
+            let peak = await server.peak
+            XCTAssertLessThanOrEqual(peak, 32)
+        }
+        XCTAssertEqual(result.failed, 1)
+        XCTAssertEqual(result.completedFiles, 199)
     }
 
     func testRestoredMissingSizesFitTheSerialDeadlineBeforeChargingThePage() async throws {
@@ -1870,6 +1982,11 @@ private struct SizeProbeQueue: Sendable {
         self.recall = recall
     }
 
+    /// The two REALPATHs of a file go together, and its OPEN after them.
+    var route: (lookup: Duration, followUp: Duration) {
+        (.milliseconds(milliseconds * (serial ? 2 : 1)), .milliseconds(milliseconds + recall))
+    }
+
     mutating func startWalk(_ path: String) {
         walks.append(path)
         // Each empty walk has two REALPATHs, OPENDIR, eight READDIRs
@@ -1934,6 +2051,8 @@ private final class WindowTimeline: Sendable {
     var waitingForWalk: Bool { drains.withLock { $0.walk } }
     var deferred: Int { drains.withLock { $0.refused } }
     var cancelled: Bool { drains.withLock { $0.cancelled } }
+    private let capacity: Int
+    init(capacity: Int = 192) { self.capacity = capacity }
     func cancel() { drains.withLock { $0.cancelled = true } }
     func advance() { instant.withLock { $0 += .milliseconds(150) } }
     var sampling: FolderTransferWorker.Sampling {
@@ -1942,7 +2061,7 @@ private final class WindowTimeline: Sendable {
                 now += .microseconds(10)
                 return now
             }
-        }, capacity: { 192 }, draining: { [drains] event in
+        }, capacity: { [capacity] in capacity }, draining: { [drains] event in
             drains.withLock { state in
                 switch event {
                 case .directories: state.walk = true
@@ -1989,6 +2108,10 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     private(set) var resumed = 0
     private(set) var reconciled = 0
     private var holdingOpens = false
+    private let date: Date?
+    private var holdingFirstOpen = false
+    private var firstOpen: CheckedContinuation<Void, Never>?
+    var firstOpenHeld: Bool { firstOpen != nil }
     private(set) var sizeQueue: SizeProbeQueue?
     private var pendingWalks: [CheckedContinuation<Void, Never>] = []
     private var reservation: UInt64 = 0
@@ -2010,7 +2133,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     init(count: Int, bytes: Int, handles: Int = 100, errors: Bool = false, timeline: WindowTimeline? = nil,
          child: Bool = false, denyChild: Bool = false, failListing: Bool = false, sizeQueue: SizeProbeQueue? = nil,
          refusing: [Int: SFTPStatusCode] = [:], leavesNames: Bool = false, holding folder: Folder? = nil,
-         timesRequests: Bool = true) {
+         timesRequests: Bool = true, date: Date? = nil) {
         self.count = count
         self.bytes = bytes
         self.handles = handles
@@ -2023,6 +2146,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         self.refusing = refusing
         self.leavesNames = leavesNames
         self.timesRequests = timesRequests
+        self.date = date
         restored = folder != nil
         marker = folder?.marker
         published = folder?.published ?? []
@@ -2057,10 +2181,13 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         releaseRoot()
         releaseChild()
         releaseCheck()
+        releaseFirstOpen()
         releaseRefusals()
     }
     /// Hold each upload before it asks to create its file, not at its WRITE.
     func holdOpens() { holdingOpens = true }
+    func holdFirstOpen() { holdingFirstOpen = true }
+    func releaseFirstOpen() { firstOpen?.resume(); firstOpen = nil; holdingFirstOpen = false }
     func holdRefusals() { holdingRefusals = true }
     func releaseRefusals() {
         holdingRefusals = false
@@ -2089,7 +2216,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         rootOpens += 1
         folderTiming.record(lookup: .milliseconds(150), followUp: .milliseconds(170))
         let entries = (0..<count).map { index in
-            RemoteEntry(name: "file-\(index)", path: path + "/file-\(index)", kind: .file, size: UInt64(bytes))
+            RemoteEntry(name: "file-\(index)", path: path + "/file-\(index)", kind: .file, size: UInt64(bytes), modifiedAt: date)
         }
         // Expose all candidates at once for the refusal test. For unrestricted
         // GETs exercise the 98 + 2 split of an OpenSSH listing with dot entries.
@@ -2178,7 +2305,8 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
              attempt: FolderDownloadAttempt?,
              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         let index = try begin(path)
-        XCTAssertNil(resume)
+        XCTAssertTrue(resume == nil || self.date != nil)
+        if resume != nil { resumed += 1 }
         XCTAssertEqual(limit, bytes)
         XCTAssertEqual(size, UInt64(bytes))
         if attempts[index] != 1 && !draining.isEmpty { overlappedRetry = true }
@@ -2200,7 +2328,12 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
             if queue.generic { throw try refusal() }
             throw RemoteFileError.permissionDenied
         }
+        if holdingFirstOpen, attempts.count == 1 { await withCheckedContinuation { firstOpen = $0 } }
         try sizeQueue?.opened(open)
+        if timesRequests {
+            let route = sizeQueue?.route ?? (.milliseconds(150), .milliseconds(155))
+            folderTiming.record(lookup: route.lookup, followUp: route.followUp)
+        }
         await progress(.init(totalBytes: size))
         if errors && index == 1 { throw try refusal() }
         try await withTaskCancellationHandler {
