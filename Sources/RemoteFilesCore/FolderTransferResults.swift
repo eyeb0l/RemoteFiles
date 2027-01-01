@@ -82,16 +82,17 @@ extension FolderMember {
 actor FolderResultsReader {
     private let ledger: FolderLedger
     private let stagedSkips: Int
-    /// The job's row can be older than its ledger, such as when iOS ended the app during a transfer.
-    nonisolated let recorded: FolderTransfer?
+    private let totals: FolderLedger.Totals
 
     init(_ job: FolderTransfer, in locations: FolderLocal) throws {
         ledger = try FolderLedger(directory: locations.ledger, restoring: job)
         stagedSkips = job.direction == .upload ? job.skipped : 0
-        let totals = try ledger.totals()
+        totals = try ledger.totals()
         guard totals.files >= job.files, totals.completedFiles >= job.completedFiles else { throw FolderTransferFailure.invalid }
-        recorded = try? job.counting(totals, stagedSkips: stagedSkips)
     }
+
+    /// The job's row can be older than its ledger, such as when iOS ended the app during a transfer.
+    nonisolated func corrected(_ job: FolderTransfer) -> FolderTransfer? { try? job.counting(totals, stagedSkips: stagedSkips) }
 
     func results(in group: FolderTransferResult.Group?, after: Int64, limit: Int) throws -> FolderTransferResults {
         try ledger.results(in: group, after: after, limit: limit, stagedSkips: stagedSkips)

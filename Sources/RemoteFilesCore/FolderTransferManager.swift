@@ -270,7 +270,7 @@ public final class FolderTransferManager {
             do {
                 let opened = try await reader.opening.value
                 let page = try await opened.results(in: group, after: after, limit: limit)
-                if readings[id]?.nonce == reader.nonce { correct(job, to: opened.recorded) }
+                if readings[id]?.nonce == reader.nonce { correct(id, from: opened) }
                 return page
             } catch {
                 // Whatever took the reader comes first. Then read from what it left.
@@ -284,9 +284,11 @@ public final class FolderTransferManager {
     public func closeResults(_ id: UUID) { takeReader(of: [id]) }
 
     /// The row decides what comes next, so it can't say less than the results beside it.
-    private func correct(_ job: FolderTransfer, to recorded: FolderTransfer?) {
-        guard let recorded, recorded != job, job.canRetry, fallbackResult == nil, let index = items.firstIndex(of: job) else { return }
-        items[index] = recorded
+    private func correct(_ id: UUID, from reader: FolderResultsReader) {
+        // Its state and message can have changed since the reader opened. Only the counts come from there.
+        guard fallbackResult == nil, let index = items.firstIndex(where: { $0.id == id }), items[index].canRetry,
+              let corrected = reader.corrected(items[index]), corrected != items[index] else { return }
+        items[index] = corrected
     }
 
     private typealias Reading = (nonce: UUID, opening: Task<FolderResultsReader, Error>)

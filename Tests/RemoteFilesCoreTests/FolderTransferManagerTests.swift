@@ -4845,8 +4845,7 @@ extension FolderTransferManagerTests {
 
     func testReadingResultsCorrectsARowThatIsOlderThanItsLedger() async throws {
         let directory = temporaryURL()
-        let (queue, stopped, _) = try await mixedUpload(in: directory)
-        XCTAssertEqual(queue.activeID, nil)
+        let (_, stopped, server) = try await mixedUpload(in: directory)
         // A live row leaves out unconfirmed files, and can be the last one saved before iOS ends the app.
         var stale = stopped
         stale.unacknowledged = nil
@@ -4864,6 +4863,14 @@ extension FolderTransferManagerTests {
         XCTAssertEqual(after, stopped)
         _ = try await reopened.results(stopped.id)
         XCTAssertEqual(reopened.items.first, after)
+        // A retry that can't be saved changes the row while its reader stays open.
+        reopened.writeList = { _, _ in throw POSIXError(.ENOSPC) }
+        XCTAssertThrowsError(try start(stopped, in: reopened, service: server))
+        let refused = try XCTUnwrap(reopened.items.first)
+        XCTAssertNotEqual(refused.message, after.message)
+        XCTAssertNotNil(reopened.openResults[stopped.id])
+        _ = try await reopened.results(stopped.id)
+        XCTAssertEqual(reopened.items.first, refused, "Only the counts come from the ledger")
         let review = try await reopened.reviewUpload(stopped.id)
         XCTAssertEqual(review.entries.map(\.path), ["lost"])
     }
