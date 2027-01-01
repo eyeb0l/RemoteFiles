@@ -90,6 +90,9 @@ struct FolderTransferTiming: Sendable {
         let followUp: Duration
     }
 
+    /// Replies to any of the job's listings. They share one channel, so a server that
+    /// answers in turn can keep some waiting behind the others for a long time.
+    let listings = DeadlineExtension()
     private let state = OSAllocatedUnfairLock(initialState: (first: Sample?.none, lookups: [Duration](), omitsTypes: false))
     var sample: Sample? { state.withLock { $0.first } }
 

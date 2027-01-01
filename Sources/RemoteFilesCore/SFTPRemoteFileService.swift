@@ -552,6 +552,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 // the worker that a short request also incurs a long round trip.
                 let sent = timing.map { _ in ContinuousClock.now }, timed = LockedFlag()
                 let requests = paths.map { sftp.sendRealPath(atPath: $0) }
+                if let timing {
+                    progress.share(timing.listings)
+                    for request in requests { request.whenSuccess { _ in progress.record() } }
+                }
                 let checked = EventLoopFuture.whenAllComplete(requests, on: requests[0].eventLoop).flatMapThrowing { results -> ContinuousClock.Instant? in
                     for (expected, result) in zip(paths, results) {
                         guard try result.get().utf8.elementsEqual(expected.utf8) else { throw RemoteDocumentLinkError.outsideConnection }
@@ -4289,8 +4293,17 @@ private struct SearchRootUnreadable: Error {}
 final class DeadlineExtension: @unchecked Sendable {
     private let lock = NSLock()
     private var last: ContinuousClock.Instant?
-    var latest: ContinuousClock.Instant? { lock.lock(); defer { lock.unlock() }; return last }
-    func record() { let now = ContinuousClock.now; lock.lock(); last = now; lock.unlock() }
+    private var shared: DeadlineExtension?
+    var latest: ContinuousClock.Instant? {
+        let (own, shared) = lock.withLock { (last, shared) }
+        return [own, shared?.latest].compactMap { $0 }.max()
+    }
+    func record() {
+        let now = ContinuousClock.now
+        lock.withLock { last = now; return shared }?.record()
+    }
+    /// From now on, whatever extends one operation extends all that share `other`.
+    func share(_ other: DeadlineExtension) { lock.withLock { shared = other } }
 }
 
 /// Shared by a handshake and the reads waiting for it. The final duration

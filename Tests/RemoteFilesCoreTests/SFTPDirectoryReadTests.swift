@@ -1619,8 +1619,24 @@ final class SFTPDirectoryReadTests: XCTestCase {
         XCTAssertFalse(folder.folderTiming.omitsTypes)
     }
 
-    private func folderDownload(_ directory: FakeDirectory) async throws -> (FolderSFTPService, FakeRecorder) {
-        let (service, profile, recorder) = try await transferWalk(directory)
+    /// The last of them waits for longer than the limit, but the server never falls silent for that long.
+    func testManyFoldersListedTogetherOutlastTheLimitOnAServerThatAnswersInTurn() async throws {
+        let paths = (0..<32).map { "/fake/\($0)" }
+        let (folder, _) = try await folderDownload(FakeDirectory(
+            entries: [], turnMilliseconds: 50, defaultMode: 0o100600,
+            children: Dictionary(uniqueKeysWithValues: paths.map { ($0, ["member"]) })), timeout: 4)
+        let received = LockedList<String>()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for path in paths {
+                group.addTask { try await folder.list(path, reads: 2) { page in for entry in page { received.add(entry.path) } } }
+            }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(Set(received.values), Set(paths.map { $0 + "/member" }))
+    }
+
+    private func folderDownload(_ directory: FakeDirectory, timeout: UInt64 = 15) async throws -> (FolderSFTPService, FakeRecorder) {
+        let (service, profile, recorder) = try await transferWalk(directory, timeout: timeout)
         let keys = await service.trustedHostKeys(for: profile)
         let job = FolderTransfer(profile: profile, name: "fake", remotePath: "/fake", direction: .download, trusted: keys)
         let folder = FolderSFTPService(job, service)
@@ -2372,6 +2388,8 @@ private struct FakeDirectory: Sendable {
     var rawFilenames: [Int: [UInt8]] = [:]
     /// Zero answers each READDIR on arrival; otherwise requests are held this long, then answered together.
     var holdMilliseconds: Int64 = 0
+    /// The time each request takes, one after another. Zero answers on arrival.
+    var turnMilliseconds: Int64 = 0
     var reverseHeld = false
     var rewindAfterEOF = false
     var statusAfterEOF: UInt32?
@@ -2587,6 +2605,7 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
     private var closed = false
     private var readdirCount = 0
     private var held: [Held] = []
+    private var turns: [ByteBuffer] = []
     private var children: [String: ArraySlice<String>] = [:]
     private var heldTypes: [UInt32] = []
     private var lookups = 0
@@ -2613,7 +2632,19 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
               buffer.readableBytes >= 4 + Int(length) {
             buffer.moveReaderIndex(forwardBy: 4)
             var packet = buffer.readSlice(length: Int(length))!
-            handle(&packet, context: context)
+            if directory.turnMilliseconds > 0 {
+                turns.append(packet)
+                if turns.count == 1 { takeTurn(context: context) }
+            } else { handle(&packet, context: context) }
+        }
+    }
+
+    private func takeTurn(context: ChannelHandlerContext) {
+        context.eventLoop.assumeIsolated().scheduleTask(in: .milliseconds(directory.turnMilliseconds)) {
+            var packet = self.turns[0]
+            self.handle(&packet, context: context)
+            self.turns.removeFirst()
+            if !self.turns.isEmpty { self.takeTurn(context: context) }
         }
     }
 

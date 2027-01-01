@@ -1974,14 +1974,15 @@ final class FolderTransferWindowTests: XCTestCase {
     }
 
     private func list(_ server: WalkServer, pausing: Bool = false, timedOut: Bool? = nil,
+                      retrying saved: FolderTransfer? = nil, in root: URL? = nil,
                       _ drive: @MainActor () async throws -> Void) async throws -> FolderTransfer {
         let key = try NIOSSHPublicKey(openSSHPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
         let profile = ConnectionProfile(name: "Folder", host: "folder.invalid", username: "user",
                                         identityID: UUID(), startingDirectory: "/srv")
-        var job = FolderTransfer(profile: profile, name: "Bundle", remotePath: "/srv/Bundle", direction: .download,
-                                 trusted: ServerHostKeys(destination: try HostKeyDetails(publicKey: key)))
+        var job = try saved ?? FolderTransfer(profile: profile, name: "Bundle", remotePath: "/srv/Bundle", direction: .download,
+                                              trusted: ServerHostKeys(destination: HostKeyDetails(publicKey: key)))
         job.timedOut = timedOut
-        let worker = FolderTransferWorker(job: job, locations: FolderLocal(root: try temporaryFolder(), job: job),
+        let worker = FolderTransferWorker(job: job, locations: FolderLocal(root: try root ?? temporaryFolder(), job: job),
                                           service: server, budget: .max, available: { _ in .max }) { _, _ in }
         let task = Task { await worker.run(source: nil) }
         do { try await drive() } catch {
@@ -2027,6 +2028,30 @@ final class FolderTransferWindowTests: XCTestCase {
 
     func testEveryRetryAfterATimeoutListsEightFoldersAtATime() async throws {
         try await expectWalks(8, trip: 150, timedOut: true)
+    }
+
+    func testFilesFromAnEarlierAttemptDoNotHoldBackExtraWalks() async throws {
+        let root = try temporaryFolder()
+        let first = WalkServer(folders: 300, files: 200, holdingWalks: true, holdingClose: true) { _ in .milliseconds(150) }
+        let paused = try await list(first, pausing: true, in: root) {
+            try await waitUntil("every file") {
+                let left = await first.unopened, reading = await first.reading, listed = await first.listed.count
+                return listed > 1 && left == 0 && reading == 0
+            }
+        }
+        // Files that had arrived but were not yet saved are fetched again.
+        XCTAssertGreaterThan(paused.completedFiles, 100)
+        let server = WalkServer(folders: 300, files: 200, holdingWalks: true) { _ in .milliseconds(150) }
+        let result = try await list(server, retrying: paused, in: root) {
+            try await waitUntil("every folder") {
+                await server.releaseWalks(upTo: 32)
+                return await server.finished.count == 301
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        XCTAssertEqual(result.completedFiles, 200)
+        let peak = await server.peakWalks
+        XCTAssertEqual(peak, 16, "As many as a retry's first file allows")
     }
 
     private func expectWalks(_ walks: Int, trip: Int, omitsTypes: Bool = false, timedOut: Bool? = nil) async throws {
@@ -3248,6 +3273,11 @@ private actor WalkServer: FolderTransferService, FolderTransferTimingReporting {
         unopened -= 1
         opened()
         defer { reading -= 1 }
+        // A retry has no root listing to time before its first file.
+        if let trip, folderTiming.sample == nil {
+            let delay = trip(listed.count)
+            folderTiming.record(lookup: delay, followUp: delay)
+        }
         await progress(DownloadProgress(receivedBytes: 0, totalBytes: 1, isComplete: false))
         if holdingFiles { await withCheckedContinuation { waitingFiles.append($0) } }
         try Task.checkCancellation()

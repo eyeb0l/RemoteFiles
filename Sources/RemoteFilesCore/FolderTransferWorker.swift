@@ -1630,7 +1630,7 @@ extension FolderTransferWorker {
         let totals = try database.totals()
         guard totals.listedBytes <= budget else { throw FolderTransferFailure.space }
         admission.discovered(files: totals.files - finishedBefore)
-        filesListed = totals.files
+        filesListed = totals.files - finishedBefore
         if children.contains(where: { $0.kind == .directory }) { foldersWaiting = true }
         walks.opened(parent.id)
         walkOpened(parent.id)
