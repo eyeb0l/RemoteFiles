@@ -30,7 +30,24 @@ One folder runs at a time across windows. Keep a RemoteFiles window in the foreg
 - While RemoteFiles prepares a download or upload, you can only **Cancel**. If preparation stops early, choose the folder again. Use **Remove** first if prompted. Once preparation finishes, **Pause** and **Resume** are available in **Folders**.
 - **Cancel → Cancel Transfer** stops work and keeps downloaded files. Uploaded files, partial files and hidden recovery markers can remain on the server. Leave the markers in place for retry.
 - Once stopped, use **Open Connection** if needed, then **Retry** when offered. A change to the saved connection, server key or jump host key requires a new transfer.
-- Check the failed and skipped counts. **Retry** keeps completed files and tries unfinished work again. A changed source can block a download. Skipped items don’t prevent export. Failed or unfinished downloads stay private.
+- Check the failed and skipped counts. **Retry** or **Retry Failed** keeps completed files and tries failed and unfinished work again. Skipped items don’t prevent export. Failed or unfinished downloads stay private.
+- If a file changed on the server after the folder was listed, retrying can’t download it. Start a new folder transfer to get the current version.
+
+## See what happened to each file
+
+Tap a transfer in **Folders** to open **Transfer Results**, available once preparation finishes. Every file is in one group:
+
+| Group | What it holds |
+| --- | --- |
+| **Failed** | Files and folders that couldn’t be transferred, each with its reason |
+| **Unconfirmed** | Uploaded files the server didn’t confirm. [Review them](#unconfirmed-uploads) before anything else can be sent |
+| **Skipped** | The number of links and special files left out. Their names aren’t recorded |
+| **Not Finished** | Files and folders still waiting or under way |
+| **Completed** | Files that are done |
+
+Folders are listed only until they’re complete. Each group shows 100 items at a time. Tap **Show More** for the rest. While a transfer runs, results refresh every few seconds, and a file waiting for another attempt stays in **Not Finished**.
+
+**Retry Failed** appears once something has failed and no upload is unconfirmed. Results close when the last RemoteFiles window leaves the foreground and load again when you return.
 
 ## Unconfirmed uploads
 
