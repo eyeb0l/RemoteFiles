@@ -105,10 +105,13 @@ struct FolderListing: Sendable {
     let path: String
     let rows: [FolderRow]
     let defaultRows: [FolderRow]
-    init(_ snapshot: DirectorySnapshot) {
-        self.init(path: snapshot.path, rows: Self.sortedByName(snapshot.entries).map(FolderRow.init))
+    /// Wall time of the server answer. Local edits preserve it. Cache expiry still uses ContinuousClock.
+    var loadedAt: Date
+    init(_ snapshot: DirectorySnapshot, loadedAt: Date = .now) {
+        self.init(path: snapshot.path, rows: Self.sortedByName(snapshot.entries).map(FolderRow.init), loadedAt: loadedAt)
     }
-    private init(path: String, rows: [FolderRow]) {
+    private init(path: String, rows: [FolderRow], loadedAt: Date) {
+        self.loadedAt = loadedAt
         self.path = path; self.rows = rows
         // Without hidden names the two arrays share one buffer.
         defaultRows = rows.contains { RemotePath.isHidden($0.entry.name) } ? rows.filter { !RemotePath.isHidden($0.entry.name) } : rows
@@ -116,7 +119,7 @@ struct FolderListing: Sendable {
     /// This listing without the rows at `paths`, in the same order. With nothing to remove it is the same listing.
     func removing(_ paths: Set<RemotePathKey>) -> FolderListing {
         guard !paths.isEmpty, rows.contains(where: { paths.contains(RemotePathKey($0.id)) }) else { return self }
-        return FolderListing(path: path, rows: rows.filter { !paths.contains(RemotePathKey($0.id)) })
+        return FolderListing(path: path, rows: rows.filter { !paths.contains(RemotePathKey($0.id)) }, loadedAt: loadedAt)
     }
     /// This listing with the row at `source` under the name it was just given, where that name sorts. The
     /// folder is listed again after a rename, which confirms it; this is what shows meanwhile.
@@ -125,7 +128,7 @@ struct FolderListing: Sendable {
         var entries = rows.map(\.entry).filter { !$0.path.utf8.elementsEqual(source.utf8) && !$0.path.utf8.elementsEqual(destination.utf8) }
         entries.append(RemoteEntry(name: RemotePath.name(of: destination), path: destination, kind: old.kind, size: old.size,
                                    modifiedAt: old.modifiedAt, link: old.link))
-        return FolderListing(DirectorySnapshot(path: path, entries: entries))
+        return FolderListing(DirectorySnapshot(path: path, entries: entries), loadedAt: loadedAt)
     }
     func destinationFolders(showHidden: Bool) -> [FolderRow] {
         (showHidden ? rows : defaultRows).filter { $0.entry.effectiveKind == .directory }

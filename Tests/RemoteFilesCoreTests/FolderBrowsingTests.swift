@@ -1,5 +1,6 @@
 #if os(iOS)
 import XCTest
+import SwiftUI
 import Foundation
 import Crypto
 import NIOSSH
@@ -801,6 +802,195 @@ final class FolderBrowsingTests: XCTestCase {
                 XCTFail("Both explicit trust resets must persist even when index cleanup fails")
             } catch HostTrustError.unknown { }
         }
+    }
+}
+
+/// Hold revalidation in flight so the test can inspect the cached rows before the answer.
+private actor FolderCheckService: FakeFileService, BackgroundFolderListing {
+    private var check: CheckedContinuation<DirectorySnapshot?, Error>?
+    var checking: Bool { check != nil }
+    private(set) var foregroundReads = 0
+    func listDirectoryInBackground(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot? {
+        try await withCheckedThrowingContinuation { check = $0 }
+    }
+    func answer(_ result: Result<DirectorySnapshot?, Error>) {
+        check?.resume(with: result)
+        check = nil
+    }
+    func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
+        foregroundReads += 1
+        return .init(path: path, entries: [.init(name: "new", path: path + "/new", kind: .file)])
+    }
+}
+
+@MainActor final class FolderControlsAndFreshnessTests: XCTestCase {
+    private let profile = ConnectionProfile(name: "Studio", host: "studio.invalid", username: "reader", identityID: UUID())
+    private let saved = DirectorySnapshot(path: "/p", entries: [.init(name: "old", path: "/p/old", kind: .file)])
+    private let date = Date.now.addingTimeInterval(-180)
+
+    /// As in PlaybackTests, ask SwiftUI to expose the same elements as it does to UI automation.
+    private func describeViews() throws {
+        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
+            ?? dlopen((ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? "") + "/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        let get = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSAutomationEnabled")), to: (@convention(c) () -> Int32).self)
+        let set = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSSetAutomationEnabled")), to: (@convention(c) (Int32) -> Void).self)
+        let before = get()
+        set(1); addTeardownBlock { set(before) }
+    }
+    private func elements(_ window: UIWindow) -> [NSObject] {
+        var visited = Set<ObjectIdentifier>()
+        func walk(_ object: NSObject) -> [NSObject] {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { return [] }
+            var children = (object.accessibilityElements ?? []).compactMap { $0 as? NSObject }
+            let count = object.accessibilityElementCount()
+            if children.isEmpty, count > 0, count < 500 {
+                children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+            }
+            if let view = object as? UIView { children += view.subviews }
+            return [object] + children.flatMap(walk)
+        }
+        return walk(window)
+    }
+    private func show(_ model: AppModel, size: DynamicTypeSize = .large, width: CGFloat = 375) throws -> TestWindow {
+        try describeViews()
+        model.routes = [.folder(profile.id, "/p")]
+        model.markConnected(profile.id)
+        return try TestWindow.show(NavigationStack {
+            FolderView(model: model, profile: profile, requestedPath: "/p")
+        }.dynamicTypeSize(size), width: width, height: 667)
+    }
+    private func element(_ label: String, in window: UIWindow) -> NSObject? {
+        elements(window).first { $0.accessibilityLabel == label }
+    }
+
+    func testFreshFolderHasAccessibleHeaderActionsAtLargestTextSize() async throws {
+        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        await model.load()
+        model.cache(FolderListing(saved), id: profile.id, requestedPath: "/p")
+        let window = try show(model, size: .accessibility5)
+        defer { window.close() }
+        let labels = ["Connection, Connected", "Upload", "Select"]
+        try await waitUntil("header actions among \(self.elements(window).compactMap(\.accessibilityLabel))", within: .seconds(10)) {
+            labels.allSatisfy { self.element($0, in: window) != nil }
+        }
+        let buttons = try labels.map { try XCTUnwrap(element($0, in: window)) }
+        XCTAssertTrue(buttons[0].accessibilityHint?.contains("Disconnect") == true)
+        for button in buttons {
+            XCTAssertTrue(button.accessibilityTraits.contains(.button))
+            XCTAssertTrue(window.bounds.contains(button.accessibilityFrame), "\(button.accessibilityFrame)")
+            XCTAssertGreaterThanOrEqual(button.accessibilityFrame.width, 44)
+        }
+        XCTAssertFalse(buttons[0].accessibilityFrame.intersects(buttons[1].accessibilityFrame))
+        XCTAssertFalse(buttons[1].accessibilityFrame.intersects(buttons[2].accessibilityFrame))
+        XCTAssertFalse(elements(window).contains { $0.accessibilityLabel?.contains("Cached listing") == true })
+        XCTAssertTrue(buttons[2].accessibilityActivate())
+        try await waitUntil("selection mode", within: .seconds(10)) { self.element("Done", in: window) != nil }
+    }
+
+    /// Both header menus use the same actions as Folder actions. SwiftUI won't open a menu
+    /// through accessibilityActivate in a hosted test, so resolve its items as FolderArrivalTests does.
+    private func actions(in element: UIMenuElement) -> [UIAction] {
+        if let action = element as? UIAction { return [action] }
+        if let menu = element as? UIMenu { return menu.children.flatMap(actions) }
+        guard let later = element as? UIDeferredMenuElement,
+              let block = later.value(forKeyPath: "elementProvider._providerBlock") else { return [] }
+        typealias Provider = @convention(block) (@escaping @convention(block) ([UIMenuElement]) -> Void) -> Void
+        var made: [UIMenuElement] = []
+        unsafeBitCast(block as AnyObject, to: Provider.self)({ made = $0 })
+        return made.flatMap(actions)
+    }
+
+    private func folderActions(in window: UIWindow) throws -> [UIAction] {
+        let item = try XCTUnwrap(window.views(UINavigationBar.self).first?.topItem)
+        let menu = try XCTUnwrap(item.trailingItemGroups.flatMap(\.barButtonItems).compactMap(\.menu).first)
+        return actions(in: menu)
+    }
+
+    func testNarrowWorkspaceColumnOffersAllThreeUploadSources() async throws {
+        let model = try AppModel(directory: temporaryURL())
+        await model.load()
+        // A fresh, files-only listing avoids both a connection and any folder prefetch.
+        model.cache(FolderListing(saved), id: profile.id, requestedPath: "/p")
+        let window = try show(model, width: 260)
+        defer { window.close() }
+        try await waitUntil("narrow header") { self.element("Upload", in: window) != nil }
+        let titles = try folderActions(in: window).map(\.title)
+        for title in ["Upload Files…", "Upload Photos…", "Upload Folder…"] {
+            XCTAssertTrue(titles.contains(title), "\(title) among \(titles)")
+        }
+        for title in ["Connection, Connected", "Upload", "Select"] {
+            let button = try XCTUnwrap(element(title, in: window))
+            XCTAssertTrue(window.bounds.contains(button.accessibilityFrame), "\(title) \(button.accessibilityFrame)")
+        }
+    }
+
+    func testSharedHeaderActionsOfferSupportedUploadsAndDisconnectInDemo() async throws {
+        let model = try AppModel(directory: temporaryURL(), fileService: DemoRemoteFileService(delayNanoseconds: 0))
+        await model.load()
+        await model.setDemo(true)
+        model.cache(FolderListing(saved), id: profile.id, requestedPath: "/p")
+        let window = try show(model)
+        defer { window.close() }
+        try await waitUntil("Demo header") {
+            self.element("Connection, Demo", in: window) != nil && self.element("Upload", in: window) != nil
+        }
+        let choices = try folderActions(in: window)
+        let titles = choices.map(\.title)
+        XCTAssertTrue(titles.contains("Upload Files…"), "\(titles)")
+        XCTAssertTrue(titles.contains("Upload Photos…"))
+        XCTAssertFalse(titles.contains("Upload Folder…"))
+        XCTAssertTrue(titles.contains("Connection Details"))
+        let disconnect = try XCTUnwrap(choices.first { $0.title == "Disconnect" })
+        disconnect.performWithSender(nil, target: nil)
+        try await waitUntil("return to Home") { model.routes.isEmpty }
+    }
+
+    func testFailedQuietCheckPreservesAgeAndRetryReplacesTheCachedRows() async throws {
+        let service = FolderCheckService()
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
+        model.cache(FolderListing(saved, loadedAt: date), id: profile.id, requestedPath: "/p")
+        model.itemsChanged(on: profile.id, in: ["/p"])
+        let window = try show(model, size: .accessibility5)
+        defer { window.close() }
+        try await waitUntil("quiet check") { await service.checking }
+        try await waitUntil("cached timestamp among \(self.elements(window).compactMap(\.accessibilityLabel))", within: .seconds(10)) {
+            self.elements(window).contains { $0.accessibilityLabel?.hasPrefix("Cached listing. Updated") == true }
+        }
+        XCTAssertNil(element("Retry", in: window))
+        await service.answer(.failure(RemoteFileError.connectionEnded))
+        let message = "Showing cached listing — couldn’t refresh."
+        try await waitUntil("refresh failure", within: .seconds(10)) {
+            self.element(message, in: window) != nil && self.element("Retry", in: window) != nil
+        }
+        XCTAssertEqual(model.cachedListing(profile.id, path: "/p")?.loadedAt, date)
+        XCTAssertNil(model.errorMessage)
+        let retry = try XCTUnwrap(element("Retry", in: window))
+        XCTAssertTrue(window.bounds.contains(retry.accessibilityFrame), "\(retry.accessibilityFrame)")
+        XCTAssertTrue(retry.accessibilityActivate())
+        try await waitUntil("new listing and cleared failure", within: .seconds(10)) {
+            model.cachedListing(self.profile.id, path: "/p")?.rows.first?.id == "/p/new"
+                && self.element(message, in: window) == nil && self.element("Retry", in: window) == nil
+        }
+        let reads = await service.foregroundReads
+        XCTAssertEqual(reads, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(model.cachedListing(profile.id, path: "/p")).loadedAt, date)
+    }
+
+    func testUnchangedAnswerRenewsTheTimestampAndClearsCachedStatus() async throws {
+        let service = FolderCheckService()
+        let model = try AppModel(directory: temporaryURL(), fileService: service)
+        model.cache(FolderListing(saved, loadedAt: date), id: profile.id, requestedPath: "/p")
+        model.itemsChanged(on: profile.id, in: ["/p"])
+        let window = try show(model)
+        defer { window.close() }
+        try await waitUntil("quiet check") { await service.checking }
+        await service.answer(.success(saved))
+        try await waitUntil("renewed cache") {
+            model.isListingFresh(self.profile.id, path: "/p")
+                && !self.elements(window).contains { $0.accessibilityLabel?.contains("Cached listing") == true }
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(model.cachedListing(profile.id, path: "/p")).loadedAt, date)
+        XCTAssertNil(element("Retry", in: window))
     }
 }
 #endif

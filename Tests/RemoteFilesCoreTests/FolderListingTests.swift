@@ -5,6 +5,16 @@ import Foundation
 
 /// The fast paths must agree with the slower definitions they replace, on every kind of name.
 final class FolderListingTests: XCTestCase {
+    func testOptimisticChangesPreserveTheTimeOfTheServerListing() {
+        let loaded = Date(timeIntervalSince1970: 1_000)
+        let listing = FolderListing(.init(path: "/p", entries: [
+            .init(name: "a", path: "/p/a", kind: .file), .init(name: "b", path: "/p/b", kind: .file)
+        ]), loadedAt: loaded)
+        let edited = listing.renaming("/p/a", to: "/p/c").removing([RemotePathKey("/p/b")])
+        XCTAssertEqual(edited.rows.map(\.id), ["/p/c"])
+        XCTAssertEqual(edited.loadedAt, loaded)
+    }
+
     func testSelectAndDeselectAllOnlyChangeVisibleMarks() {
         let rows = ["café", "cafe\u{301}", "c"].map { FolderRow(.init(name: $0, path: "/" + $0, kind: .file)) }
         var marks = FolderMarks()
