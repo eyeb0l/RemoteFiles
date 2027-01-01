@@ -1703,6 +1703,44 @@ extension FolderUploadRecoveryTests {
         XCTAssertEqual(after.connections, 1)
     }
 
+    func testReviewWindowStartsWithOneAndFollowsTheTimeOfWholeChecks() {
+        func members(_ sizes: [UInt64]) -> ArraySlice<FolderMember> {
+            sizes.enumerated().map { FolderMember(path: "\($0.offset)", kind: .file, size: $0.element) }[...]
+        }
+        let many = members(Array(repeating: 0, count: 160))
+        var window = FolderReviewWindow(removing: false)
+        XCTAssertEqual(window.next(many).count, 1)
+        window.finished(0, in: .zero)
+        XCTAssertEqual(window.width, 1, "Checks cut short prove nothing")
+        window.finished(1, in: .milliseconds(300))
+        XCTAssertEqual(window.next(many).count, 32)
+
+        // 32 together that took as long as 32 in turn. Each must stay far below 60 seconds.
+        window.finished(32, in: .seconds(32))
+        XCTAssertEqual(window.width, 8)
+        window.finished(8, in: .seconds(8))
+        XCTAssertEqual(window.width, 8)
+        window.finished(1, in: .seconds(11))
+        XCTAssertEqual(window.width, 1)
+        // Delay that overlaps, unlike work, leaves room for more.
+        window.finished(8, in: .seconds(1))
+        XCTAssertEqual(window.width, 32)
+
+        let limit: UInt64 = 1 << 20
+        XCTAssertEqual(window.next(members([limit - 1, 1, 0, 1])).count, 3)
+        XCTAssertEqual(window.next(members([limit + 1, 0])).count, 1)
+        XCTAssertEqual(window.next(members([0, limit + 1])).count, 1)
+
+        window.refused(32)
+        window.finished(16, in: .milliseconds(1))
+        XCTAssertEqual(window.width, 16, "A server that refused more must not be asked again")
+
+        // The five seconds a cancelled REMOVE has to settle must cover them all.
+        window = FolderReviewWindow(removing: true)
+        window.finished(1, in: .milliseconds(500))
+        XCTAssertEqual(window.width, 4)
+    }
+
     #if os(macOS)
     private func checkReview(sessions: Int) async throws {
         let (port, _) = try await startLimitedSSHD(sessions: sessions)
@@ -1738,6 +1776,19 @@ extension FolderUploadRecoveryTests {
             }
         }
         func count(_ kind: Kind) throws -> Int { try requests().filter { $0.kind == kind.rawValue }.count }
+        /// The most handles that one channel had asked for and not yet given up.
+        func mostHandles() throws -> Int {
+            var open = [Substring: Int](), most = 0
+            for (channel, kind) in try requests() {
+                switch Kind(rawValue: kind) {
+                case .open, .opendir: open[channel, default: 0] += 1
+                case .close: open[channel, default: 0] -= 1
+                default: continue
+                }
+                most = max(most, open[channel] ?? 0)
+            }
+            return most
+        }
     }
 
     /// `onRemove` is Perl, run with $n as the number of this REMOVE on any channel, counted from 1.
@@ -1770,6 +1821,38 @@ extension FolderUploadRecoveryTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         let (port, _) = try await startLimitedSSHD(sessions: 10, options: ["ForceCommand=" + script.path])
         return SerialServer(port: port, directory: directory)
+    }
+
+    func testReviewComparesSmallFilesTogetherButNeverMoreThan32() async throws {
+        let server = try await startSerialServer(delaying: .open, by: 0.002)
+        let fixture = try await fixture(port: server.port), (members, expected) = try cohort(128, in: fixture)
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        let most = try server.mostHandles()
+        XCTAssertGreaterThan(most, 4)
+        XCTAssertLessThanOrEqual(most, 32)
+    }
+
+    func testReviewKeepsFilesReadTogetherWithinOneMebibyte() async throws {
+        let server = try await startSerialServer(delaying: .open, by: 0.002)
+        let fixture = try await fixture(port: server.port)
+        let (members, expected) = try cohort(8, in: fixture, states: [.final], bytes: 400 * 1024)
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(try server.mostHandles(), 2)
+    }
+
+    /// Only OPEN is slow, and it alone must narrow the window. 32 files would
+    /// each wait for 31 others here, which a slower server turns into a timeout.
+    func testReviewOverlapsLessWhenOnlyOpeningAFileIsSlow() async throws {
+        let server = try await startSerialServer(delaying: .open, by: 0.7)
+        let fixture = try await fixture(port: server.port)
+        let (members, expected) = try cohort(12, in: fixture, states: [.final])
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        let most = try server.mostHandles()
+        XCTAssertGreaterThan(most, 1)
+        XCTAssertLessThanOrEqual(most, 8)
     }
 
     func testReviewSucceedsWhenTheServerAllowsFewOpenFiles() async throws {
@@ -1877,20 +1960,28 @@ extension FolderUploadRecoveryTests {
 
     /// A late REMOVE could take away the temporary file of the next attempt.
     func testCancellingDuringRemovalsReturnsOnlyOnceTheyHaveSettled() async throws {
-        let server = try await startSerialServer(delaying: .remove, by: 0.15)
-        let fixture = try await fixture(port: server.port), (members, _) = try cohort(12, in: fixture, states: [.both])
+        let server = try await startSerialServer(delaying: .remove, by: 0.5)
+        // With a little delay the files of a group send each step together,
+        // so the whole group's REMOVEs queue behind the first of them.
+        let network = try await ChangingNetwork.start(target: server.port)
+        addTeardownBlock { await network.stop() }
+        let fixture = try await fixture(port: network.port), (members, _) = try cohort(24, in: fixture, states: [.both])
+        network.setDelay(oneWay: .milliseconds(10))
         let review = Task { try await fixture.reconcile(members) }
         defer { review.cancel() }
-        try await waitUntil("the second REMOVE", within: .seconds(20)) { ((try? server.count(.remove)) ?? 0) >= 2 }
+        try await waitUntil("the third REMOVE", within: .seconds(20)) { ((try? server.count(.remove)) ?? 0) >= 3 }
         review.cancel()
         do {
             _ = try await review.value
             XCTFail("Cancellation must not return an accepted cohort")
         } catch is CancellationError {}
-        let left = parts(members, in: fixture)
+        let left = parts(members, in: fixture), handled = try server.count(.remove)
+        XCTAssertGreaterThan(handled, 3, "Others were queued behind the third")
+        XCTAssertLessThan(handled, members.count)
         try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(try server.count(.remove), handled, "The server still had a REMOVE to handle")
         XCTAssertEqual(parts(members, in: fixture), left, "A REMOVE ran after the cancelled review returned")
-        XCTAssertEqual(members.filter { FileManager.default.fileExists(atPath: fixture.final($0).path) }.count, 12)
+        XCTAssertEqual(members.filter { FileManager.default.fileExists(atPath: fixture.final($0).path) }.count, members.count)
     }
     #endif
 }

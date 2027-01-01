@@ -7,6 +7,45 @@ enum FolderPublicationResult: Equatable, Sendable {
     case identical, absent, conflict
 }
 
+/// How many members of a review to check together. A server may answer one
+/// request at a time, and an empty file or a removal sends nothing that renews
+/// its idle limit. Begin with one, then allow as many as would take ten seconds
+/// one after another. Removals get a third of that. Cancelling closes the
+/// connection after five seconds, and no REMOVE may still be queued by then.
+struct FolderReviewWindow {
+    private(set) var width = 1
+    private var most = 32
+    private let requests: Int
+    private static let bytes: UInt64 = 1 << 20
+
+    init(removing: Bool) { requests = removing ? 1 : 3 }
+
+    /// A file larger than the byte limit has a turn of its own.
+    func next(_ waiting: ArraySlice<FolderMember>) -> ArraySlice<FolderMember> {
+        var room = Self.bytes, count = 0
+        for member in waiting.prefix(width) {
+            let size = member.size ?? 0
+            guard size <= room else { break }
+            room -= size
+            count += 1
+        }
+        return waiting.prefix(max(1, count))
+    }
+
+    /// Count only checks that ran to the end, and time all of each one. Any of
+    /// its requests may be the slow one, and a check cut short proves nothing.
+    mutating func finished(_ checks: Int, in elapsed: Duration) {
+        guard checks > 0 else { return }
+        width = min(most, serialProbeLimit(elapsed: elapsed, requests: requests * checks))
+    }
+
+    /// The server may allow fewer open files than this.
+    mutating func refused(_ count: Int) {
+        most = max(1, count / 2)
+        width = min(width, most)
+    }
+}
+
 extension FolderSFTPService {
     static let maximumReviewMembers = 160
 
@@ -26,46 +65,36 @@ extension FolderSFTPService {
         let conflicts = Dictionary(uniqueKeysWithValues: members.map { ($0.id, FolderPublicationResult.conflict) })
         do {
             let before = try await observe(plan, root: root)
-            var verified = [UUID: LocalStamp]()
-            for member in members {
-                try Task.checkCancellation()
-                guard let pair = before.files[member.id] else { continue }
-                do {
-                    let stamp = try LocalStamp(member, in: locations)
-                    let final = RemotePath.appending(member.path, to: job.remotePath)
-                    if let file = pair.final {
-                        try await compare(final, file, against: locations.file(member), stamp: stamp)
-                    }
-                    if let part = pair.part {
-                        try await compare(Self.partial(member, beside: final), part, against: locations.file(member), stamp: stamp)
-                    }
-                    verified[member.id] = stamp
-                } catch where Self.disagrees(error) { continue }
+            let verified = try await together(members.filter { before.files[$0.id] != nil }, removing: false) { member, turn in
+                guard let pair = before.files[member.id] else { throw Mismatch.changed }
+                let stamp = try LocalStamp(member, in: locations)
+                let final = RemotePath.appending(member.path, to: job.remotePath)
+                var checks = 0
+                for (path, file) in [(final, pair.final), (Self.partial(member, beside: final), pair.part)] {
+                    guard let file else { continue }
+                    try await compare(path, file, against: locations.file(member), stamp: stamp, turn: turn)
+                    checks += 1
+                }
+                return (stamp, checks)
             }
 
             // Keep the first observations. A new stable file at the same path
             // must not inherit a comparison made against its predecessor.
             let after = try await observe(plan, root: root)
             guard before.markers == after.markers else { return conflicts }
-            var expected = [UUID: Pair]()
-            var removed = false
-            for member in members {
-                try Task.checkCancellation()
-                guard let stamp = verified[member.id], var pair = before.files[member.id],
-                      after.files[member.id] == pair else { continue }
-                do {
-                    guard try LocalStamp(member, in: locations) == stamp else { continue }
-                    if pair.part != nil {
-                        try await removeVerifiedPart(member, pair: pair, stamp: stamp, in: locations,
-                                                     directories: directories, markers: after.markers)
-                        pair.part = nil
-                        removed = true
-                    }
-                    expected[member.id] = pair
-                } catch where Self.disagrees(error) { continue }
+            let agreed = members.filter { verified[$0.id] != nil && after.files[$0.id] == before.files[$0.id] }
+            let expected = try await together(agreed, removing: true) { member, turn in
+                guard let stamp = verified[member.id], var pair = after.files[member.id],
+                      try LocalStamp(member, in: locations) == stamp else { throw Mismatch.changed }
+                guard pair.part != nil else { return (pair, 0) }
+                try await removeVerifiedPart(member, pair: pair, stamp: stamp, in: locations, directories: directories,
+                                             markers: after.markers, turn: turn)
+                pair.part = nil
+                return (pair, 1)
             }
             // A lost REMOVE reply throws. A later consented pass then observes
             // the names afresh, including an already removed temporary name.
+            let removed = expected.contains { after.files[$0.key] != $0.value }
             let last = removed ? try await observe(plan, root: root) : after
             guard last.markers == before.markers else { return conflicts }
             var results = conflicts
@@ -99,6 +128,64 @@ extension FolderSFTPService {
             return true
         default: return false
         }
+    }
+
+    /// What one member needs to know of those checked beside it.
+    private struct Turn: Sendable {
+        let alone: Bool
+        /// Set when another has failed or the review is cancelled. Send nothing new.
+        let stop = LockedFlag()
+        struct Stopped: Error {}
+
+        func check() throws { if stop.isSet { throw Stopped() } }
+    }
+
+    /// Runs one stage of a review and returns the members that passed it. A
+    /// mismatch leaves out its own member only. After any other error nothing
+    /// new starts, and what was sent is answered before the error is thrown.
+    private func together<T: Sendable>(_ members: [FolderMember], removing: Bool,
+        check: @escaping @Sendable (FolderMember, Turn) async throws -> (value: T, checks: Int)) async throws -> [UUID: T] {
+        var results = [UUID: T](), window = FolderReviewWindow(removing: removing), waiting = members[...]
+        while !waiting.isEmpty {
+            try Task.checkCancellation()
+            let group = window.next(waiting), turn = Turn(alone: group.count == 1)
+            waiting = waiting.dropFirst(group.count)
+            var checks = 0, refused = [FolderMember](), failure: Error?
+            let start = ContinuousClock.now
+            await withTaskCancellationHandler {
+                await withTaskGroup(of: (FolderMember, Result<(value: T, checks: Int), Error>).self) { tasks in
+                    for member in group {
+                        tasks.addTask {
+                            do { return (member, .success(try await check(member, turn))) }
+                            catch {
+                                if !Self.disagrees(error), !(error is CopyOpenRefused) { turn.stop.set() }
+                                return (member, .failure(error))
+                            }
+                        }
+                    }
+                    for await (member, result) in tasks {
+                        switch result {
+                        case .success(let passed):
+                            results[member.id] = passed.value
+                            checks += passed.checks
+                        case .failure(is CopyOpenRefused): refused.append(member)
+                        case .failure(let error) where error is Turn.Stopped || Self.disagrees(error): break
+                        case .failure(let error): failure = failure ?? error
+                        }
+                    }
+                }
+            } onCancel: { turn.stop.set() }
+            try Task.checkCancellation()
+            if let failure { throw failure }
+            window.finished(checks, in: start.duration(to: .now))
+            if !refused.isEmpty {
+                // Nothing was read. Ask again with fewer files open, until one
+                // refused on its own ends the review.
+                window.refused(group.count)
+                waiting = refused + waiting
+            }
+        }
+        return results
     }
 
     private struct Branch {
@@ -340,15 +427,18 @@ extension FolderSFTPService {
         }
     }
 
-    private func compare(_ path: String, _ observed: RemoteStamp, against url: URL, stamp: LocalStamp) async throws {
-        try Task.checkCancellation()
+    private func compare(_ path: String, _ observed: RemoteStamp, against url: URL, stamp: LocalStamp,
+                         turn: Turn) async throws {
+        try turn.check()
         let reader = try Comparison(url, stamp: stamp)
         // streamFile checks canonical paths, FSTAT before and after, an EOF
         // probe even at size zero, and CLOSE. Compare with the remote version
         // observed in this pass, since setting upload times is only best effort.
-        try await host.streamFile(profile: job.profile, path: path, canonicalRoot: job.remotePath,
-                                  from: 0, expecting: observed.version, batch: batch) { bytes in
-            try await reader.accept(bytes)
+        try await CopyHandleAdmission.$preparing.withValue(turn.alone ? nil : path) {
+            try await host.streamFile(profile: job.profile, path: path, canonicalRoot: job.remotePath,
+                                      from: 0, expecting: observed.version, batch: batch) { bytes in
+                try await reader.accept(bytes)
+            }
         }
         try await reader.finish(stamp, compared: observed.version.size)
     }
@@ -357,7 +447,7 @@ extension FolderSFTPService {
     /// immediately before the one authorised change. A concurrent swap after
     /// those checks cannot be ruled out. Never open a temporary name for writing.
     private func removeVerifiedPart(_ member: FolderMember, pair: Pair, stamp: LocalStamp, in locations: FolderLocal,
-                                    directories: [Data: UUID], markers: [UUID: Marker]) async throws {
+                                    directories: [Data: UUID], markers: [UUID: Marker], turn: Turn) async throws {
         guard let part = pair.part else { throw Mismatch.changed }
         let final = RemotePath.appending(member.path, to: job.remotePath)
         let temporary = Self.partial(member, beside: final)
@@ -377,7 +467,7 @@ extension FolderSFTPService {
         // Unlike a browsing request, a cancelled mutation must drain before
         // the caller can start a new attempt.
         try await host.manage(profile: job.profile, batch: batch) { [expected] sftp in
-            try Task.checkCancellation()
+            try turn.check()
             let canonical = try await sftp.sendRealPath(atPath: temporary).get()
             guard canonical.utf8.elementsEqual(temporary.utf8) else { throw Mismatch.changed }
             let current = try await Self.attributes(paths, on: sftp)
@@ -389,9 +479,8 @@ extension FolderSFTPService {
             guard try RemoteStamp.observe(pair.final?.listing, current[0], size: member.size) == pair.final,
                   try RemoteStamp.observe(part.listing, current[1], size: part.version.size) == part,
                   try LocalStamp(member, in: locations) == stamp else { throw Mismatch.changed }
-            try Task.checkCancellation()
+            try turn.check()
             try await sftp.remove(at: temporary)
-            try Task.checkCancellation()
         }
     }
 }
