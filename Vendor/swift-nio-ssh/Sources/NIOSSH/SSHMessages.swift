@@ -40,6 +40,8 @@ enum SSHMessage: Equatable {
     case userAuthFailure(UserAuthFailureMessage)
     case userAuthSuccess
     case userAuthBanner(UserAuthBannerMessage)
+    case userAuthInfoRequest(NIOSSHKeyboardChallenge)
+    case userAuthInfoResponse(KeyboardResponses)
     case userAuthPKOK(UserAuthPKOKMessage)
     case globalRequest(GlobalRequestMessage)
     case requestSuccess(RequestSuccessMessage)
@@ -160,6 +162,7 @@ extension SSHMessage {
         enum Method: Equatable {
             case none
             case publicKey(PublicKeyAuthType)
+            case keyboardInteractive
             case password(String)
         }
 
@@ -451,7 +454,15 @@ extension ByteBuffer {
                     return nil
                 }
                 return .userAuthBanner(message)
+            case 61:
+                return try .userAuthInfoResponse(self.readKeyboardResponses())
             case SSHMessage.UserAuthPKOKMessage.id:
+                // RFC 4256 shares 60 with PK_OK. The latter is exactly two strings.
+                // The auth state machine also checks the outstanding method.
+                var probe = self
+                if probe.readSSHString() != nil, probe.readSSHString() != nil, probe.readableBytes > 0 {
+                    return try .userAuthInfoRequest(self.readKeyboardChallenge())
+                }
                 guard let message = try self.readUserAuthPKOKMessage() else {
                     return nil
                 }
@@ -682,6 +693,10 @@ extension ByteBuffer {
             switch methodRawValue {
             case "none":
                 method = .none
+            case "keyboard-interactive":
+                _ = try self.readKeyboardText() // language tag
+                _ = try self.readKeyboardText() // submethods
+                method = .keyboardInteractive
             case "password":
                 guard
                     self.readSSHBoolean() == false,
@@ -1184,6 +1199,10 @@ extension ByteBuffer {
         case .userAuthBanner(let message):
             writtenBytes += self.writeInteger(SSHMessage.UserAuthBannerMessage.id)
             writtenBytes += self.writeUserAuthBannerMessage(message)
+        case .userAuthInfoRequest(let challenge):
+            writtenBytes += self.writeKeyboardChallenge(challenge)
+        case .userAuthInfoResponse(let responses):
+            writtenBytes += self.writeKeyboardResponses(responses)
         case .userAuthPKOK(let message):
             writtenBytes += self.writeInteger(SSHMessage.UserAuthPKOKMessage.id)
             writtenBytes += self.writeUserAuthPKOKMessage(message)
@@ -1314,6 +1333,10 @@ extension ByteBuffer {
         switch message.method {
         case .none:
             writtenBytes += self.writeSSHString("none".utf8)
+        case .keyboardInteractive:
+            writtenBytes += self.writeSSHString("keyboard-interactive".utf8)
+            writtenBytes += self.writeSSHString("".utf8)
+            writtenBytes += self.writeSSHString("".utf8)
         case .password(let password):
             writtenBytes += self.writeSSHString("password".utf8)
             writtenBytes += self.writeSSHBoolean(false)

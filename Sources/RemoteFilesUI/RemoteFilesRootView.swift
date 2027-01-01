@@ -299,6 +299,7 @@ struct AppNavigation: View {
                 }
             }
             .tint(RemoteFilesStyle.accent)
+            .signInSheet(model.signIn)
             .modifier(WindowErrorAlert(model: model, onSheet: true))
         }
         // Said once nothing is in front of it: an editor covering the window would hide it, and it waits.
@@ -306,6 +307,7 @@ struct AppNavigation: View {
                                                                      set: { if !$0 { model.files.failure = nil } })) {
             Button("OK") { model.files.failure = nil }
         } message: { Text(model.files.failure?.message ?? "") }
+        .signInSheet(model.signIn, active: model.sheet == nil && !model.editorCovers)
         .modifier(WindowErrorAlert(model: model, onSheet: false))
     }
     static func stackBack(_ model: AppModel) -> (() -> Void)? {

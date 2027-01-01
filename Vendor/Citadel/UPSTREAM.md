@@ -45,7 +45,15 @@ channel when there is none.
 
 ## Local changes
 
-`Sources/Citadel/ClientSession.swift` uses the configured `SSHClientSettings.connectTimeout` for login on direct and
+`SSHAuthenticationMethod.swift` adds asynchronous session password and keyboard-interactive
+providers. It discovers methods with `none`, refuses success on discovery and offers a password
+only once. A partially accepted public key or password can continue with keyboard-interactive.
+The handler receives each zero-prompt notice as its own round and returns an empty response
+after presentation, including when the server waits for out-of-band approval. The separate
+`loginTimeout` in `ClientSession.swift` allows a bounded time for input without changing TCP
+connection timeouts. Covered by `SessionAuthenticationTests` in RemoteFiles.
+
+`Sources/Citadel/ClientSession.swift` defaults to the configured `SSHClientSettings.connectTimeout` for login on direct and
 forwarded channels, replacing the fixed ten-second deadline, and cancels that scheduled timeout task once authentication succeeds, fails, or closes. `SSHClientSettings.onChannelCreated`
 is called by the existing NIO channel initializer. This lets RemoteFiles cancel or time out a connection by
 closing its actual socket before host-key verification or user authentication completes. The handshake

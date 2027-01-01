@@ -146,11 +146,12 @@ extension FolderTransfer {
         self.submit = submit
     }
 
-    convenience init(directory: URL, identities: IdentityStore, trust: HostTrustStore, metadata: MetadataStore) throws {
+    convenience init(directory: URL, identities: IdentityStore, trust: HostTrustStore, metadata: MetadataStore,
+                     credentials: SSHSessionCredentials) throws {
         let manager = try FolderTransferManager.shared(directory: directory.appendingPathComponent("DirectoryTransfers-v1", isDirectory: true))
         self.init(queue: manager) { request, profile, keys in
-            // Pin each run independently of the browser and of earlier runs.
-            let service = MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadata)
+            // Share only this window’s sign-in provider. Each run gets its own SSH session and pins.
+            let service = MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadata, credentials: credentials)
             switch request {
             case .download(let entry):
                 _ = try manager.download(profile: profile, entry: entry, trusted: keys, service: service)

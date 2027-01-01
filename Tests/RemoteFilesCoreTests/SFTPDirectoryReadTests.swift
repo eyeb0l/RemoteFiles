@@ -2355,8 +2355,9 @@ private final class FakeSFTPServer: @unchecked Sendable {
         self.listener = listener; self.recorder = recorder; self.wire = wire; self.hostKey = hostKey
     }
 
-    static func start(_ directory: FakeDirectory) async throws -> FakeSFTPServer {
-        let hostKey = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey())
+    static func start(_ directory: FakeDirectory, hostKey: NIOSSHPrivateKey = .init(ed25519Key: Curve25519.Signing.PrivateKey()),
+                      authentication: NIOSSHServerUserAuthenticationDelegate = AcceptFakeClient(),
+                      classicalOnly: Bool = false) async throws -> FakeSFTPServer {
         let recorder = FakeRecorder(), wire = FakeWire()
         let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .childChannelInitializer { channel in
@@ -2366,8 +2367,12 @@ private final class FakeSFTPServer: @unchecked Sendable {
                     if !directory.linesBeforeVersion.isEmpty {
                         try channel.pipeline.syncOperations.addHandler(LinesBeforeVersion(directory.linesBeforeVersion))
                     }
+                    var config = SSHServerConfiguration(hostKeys: [hostKey], userAuthDelegate: authentication)
+                    if classicalOnly {
+                        config.keyExchangeAlgorithms.removeAll { !$0.keyExchangeAlgorithmNames.contains("curve25519-sha256") }
+                    }
                     try channel.pipeline.syncOperations.addHandler(NIOSSHHandler(
-                        role: .server(.init(hostKeys: [hostKey], userAuthDelegate: AcceptFakeClient())),
+                        role: .server(config),
                         allocator: channel.allocator,
                         inboundChildChannelInitializer: { child, _ in
                             child.eventLoop.makeCompletedFuture {
@@ -2630,7 +2635,13 @@ private final class FakeSFTPHandler: ChannelDuplexHandler {
                     $0.writeInteger(UInt32(4)); $0.writeInteger(UInt32(0o040755))
                 }
             }
-            status(id, code: 4, context: context)
+            guard packet.readFakeString() == "/" else {
+                return status(id, code: 4, context: context)
+            }
+            send(context) {
+                $0.writeInteger(UInt8(105)); $0.writeInteger(id)
+                $0.writeInteger(UInt32(4)); $0.writeInteger(UInt32(0o040755)) // ATTR_PERMISSIONS, directory
+            }
         case 16: // REALPATH
             guard let requested = packet.readFakeString() else { return status(id, code: 5, context: context) }
             recorder.record("realpath " + requested)
@@ -3000,3 +3011,557 @@ private extension ByteBuffer {
         writeString(value)
     }
 }
+
+/// Exercises the real client, host validator, SSH authentication state machines
+/// and SFTP subsystem without a system account, PAM, or an external SSH server.
+private final class SignInServer: NIOSSHServerUserAuthenticationDelegate, @unchecked Sendable {
+    enum Mode { case password, keyOnly, interactive, consecutive, approval, keyThenCode, passwordThenCode, acceptNone, rejectedKey }
+    let mode: Mode
+    let events = LockedList<String>()
+    let rejectPassword = LockedTestFlag()
+    let (approval, releaseApproval) = AsyncStream<Void>.makeStream()
+    init(_ mode: Mode) { self.mode = mode }
+    var supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods {
+        switch mode {
+        case .password, .passwordThenCode, .acceptNone: return .password
+        case .keyOnly, .keyThenCode: return .publicKey
+        case .interactive, .consecutive, .approval: return .keyboardInteractive
+        case .rejectedKey: return [.publicKey, .keyboardInteractive]
+        }
+    }
+    func requestReceived(request: NIOSSHUserAuthenticationRequest, responsePromise promise: EventLoopPromise<NIOSSHUserAuthenticationOutcome>) {
+        guard request.username == "reader" else { return promise.succeed(.failure) }
+        switch request.request {
+        case .none:
+            events.add("discover")
+            promise.succeed(mode == .acceptNone ? .success : .failure)
+        case .password(let input):
+            events.add("password")
+            guard input.password == "fixture-password", !rejectPassword.isSet else { return promise.succeed(.failure) }
+            promise.succeed(mode == .passwordThenCode ? .partialSuccess(remainingMethods: .keyboardInteractive) : .success)
+        case .publicKey:
+            events.add("key")
+            promise.succeed(mode == .keyThenCode ? .partialSuccess(remainingMethods: .keyboardInteractive) : .failure)
+        case .keyboardInteractive:
+            events.add("interactive")
+            if mode == .approval {
+                return promise.succeed(.challenge(.init(name: "Push", instruction: "Open the app.\r\nApprove.\rWait.\nDone.\u{202e}\u{7}", prompts: [])))
+            }
+            promise.succeed(.challenge(.init(name: "Notice", instruction: "Welcome", prompts: [])))
+        case .responses(let values):
+            if values.isEmpty {
+                events.add("banner")
+                if mode == .approval {
+                    promise.completeWithTask { [approval] in
+                        for await _ in approval { return .success }
+                        return .failure
+                    }
+                    return
+                }
+                if mode == .consecutive, events.values.filter({ $0 == "banner" }).count == 1 {
+                    return promise.succeed(.challenge(.init(name: "Next", instruction: "Get your code", prompts: [])))
+                }
+                promise.succeed(.challenge(.init(name: "PAM\u{202e}", instruction: "Verify",
+                    prompts: [.init("Login", echo: true), .init("Code\u{2066}", echo: false)])))
+            } else if values == ["reader", "fixture-code"] {
+                events.add("code")
+                promise.succeed(.challenge(.init(name: "Confirm", instruction: "Final step", prompts: [.init("PIN", echo: false)])))
+            } else {
+                events.add("final")
+                promise.succeed(values == ["fixture-pin"] ? .success : .failure)
+            }
+        default: promise.succeed(.failure)
+        }
+    }
+}
+
+final class SessionAuthenticationTests: XCTestCase {
+    private struct Fixture {
+        let server: SignInServer
+        let network: ChangingNetwork?
+        let service: SFTPRemoteFileService
+        let profile: ConnectionProfile
+        let prompts: LockedList<SSHSignInPrompt>
+        let dismissed: LockedList<UUID>
+        let credentials: SSHSessionCredentials
+        let metadataURL: URL
+
+        func list() async throws {
+            let result = try await service.listDirectory(profile: profile, path: "/")
+            XCTAssertEqual(result.entries.map(\.name), ["file.txt"])
+        }
+    }
+
+    private func fixture(_ mode: SignInServer.Mode, method: ConnectionAuthMethod = .password,
+                         trusted: Bool = true, requirePQ: Bool = false, reconnect: Bool = false,
+                         answer: SSHSessionCredentials.Prompt? = nil) async throws -> Fixture {
+        let directory = temporaryURL()
+        let metadataURL = directory.appendingPathComponent("metadata.json")
+        let store = try MetadataStore(fileURL: metadataURL)
+        let identities = IdentityStore(secretStore: FixtureIdentitySecrets())
+        let trust = try HostTrustStore(fileURL: directory.appendingPathComponent("trust.json"))
+        let hostKey = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey())
+        let server = SignInServer(mode)
+        let listener = try await FakeSFTPServer.start(.init(entries: ["file.txt"]), hostKey: hostKey,
+                                                       authentication: server, classicalOnly: requirePQ)
+        addTeardownBlock { try await listener.stop() }
+        let network = reconnect ? try await ChangingNetwork.start(target: listener.port) : nil
+        if let network { addTeardownBlock { await network.stop() } }
+        var library = AppMetadata()
+        if method == .sshKey { library.identities = [try await identities.generate(name: "Test Key")] }
+        let profile = ConnectionProfile(name: "Files", host: "127.0.0.1", port: network?.port ?? listener.port, username: "reader",
+                                        identityID: library.identities.first?.id, authMethod: method, requiresPostQuantumKeyExchange: requirePQ)
+        library.connections = [profile]
+        try await store.save(library)
+        if trusted {
+            try await trust.trustUnknown(endpoint: .destination(of: profile), key: .init(publicKey: hostKey.publicKey))
+        }
+        let prompts = LockedList<SSHSignInPrompt>()
+        let dismissed = LockedList<UUID>()
+        let credentials = SSHSessionCredentials(dismissNotice: { dismissed.add($0) }, prompt: { request in
+            prompts.add(request)
+            if request.fields.isEmpty { return [] }
+            if let answer { return try await answer(request) }
+            if request.isPassword { return ["fixture-password"] }
+            return request.fields.count == 2 ? ["reader", "fixture-code"] : ["fixture-pin"]
+        })
+        let service = SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: store,
+                                            timeoutSeconds: reconnect ? 1 : 15, credentials: credentials)
+        addTeardownBlock { await service.disconnect() }
+        return Fixture(server: server, network: network, service: service, profile: profile, prompts: prompts,
+                       dismissed: dismissed, credentials: credentials, metadataURL: metadataURL)
+    }
+
+    func testDroppedReadCanWaitForReplacementSignInPastItsDeadline() async throws {
+        try await checkReplacementSignIn(silent: false)
+    }
+
+    func testSilentReadCanWaitForReplacementSignInPastItsDeadline() async throws {
+        try await checkReplacementSignIn(silent: true)
+    }
+
+    func testReplacementSignInRejectionAndCancellationKeepTheirStage() async throws {
+        for silent in [false, true] {
+            for cancel in [false, true] {
+                let codes = LockedCount()
+                let f = try await fixture(.interactive, method: .keyboardInteractive, reconnect: true) { request in
+                    guard request.fields.count == 2 else { return ["fixture-pin"] }
+                    if codes.add(1) == 1 { return ["reader", "fixture-code"] }
+                    if cancel { throw CancellationError() }
+                    return ["reader", "rejected-code"]
+                }
+                let network = try await interruptConnection(f, silent: silent)
+                do {
+                    _ = try await f.service.browseDirectory(profile: f.profile, path: "/", partial: nil)
+                    XCTFail("A second factor is required")
+                } catch let failure as FolderListingFailure {
+                    XCTAssertEqual(failure.stage, .authenticating, "silent=\(silent), cancel=\(cancel)")
+                    XCTAssertFalse(failure.diagnostics.contains("rejected-code"))
+                    if cancel {
+                        XCTAssertTrue(failure.underlying is CancellationError)
+                    } else {
+                        guard case RemoteFileError.authenticationFailed = failure.underlying else { return XCTFail("Lost rejection") }
+                    }
+                }
+                XCTAssertEqual(codes.value, 2)
+                XCTAssertEqual(network.accepted, 2)
+            }
+        }
+    }
+
+    private func checkReplacementSignIn(silent: Bool) async throws {
+        let times = LockedList<ContinuousClock.Instant>()
+        let codes = LockedCount()
+        let f = try await fixture(.interactive, method: .keyboardInteractive, reconnect: true) { request in
+            guard request.fields.count == 2 else { return ["fixture-pin"] }
+            if codes.add(1) == 2 {
+                // Simulate typing a second factor for longer than the one-second read budget.
+                times.add(.now)
+                try await Task.sleep(for: .milliseconds(1400))
+                times.add(.now)
+            }
+            return ["reader", "fixture-code"]
+        }
+        let network = try await interruptConnection(f, silent: silent)
+        let started = ContinuousClock.now
+        do { try await f.list() } catch {
+            let inputs = times.values.map { started.duration(to: $0) }
+            XCTFail("Read failed after \(started.duration(to: .now)), input start/end \(inputs), connections \(network.accepted), events \(f.server.events.values), error \(error)")
+            return
+        }
+        XCTAssertEqual(times.values.count, 2)
+        if let start = times.values.first, let end = times.values.last {
+            XCTAssertGreaterThan(start.duration(to: end), .seconds(1))
+        }
+        XCTAssertEqual(codes.value, 2)
+        XCTAssertEqual(network.accepted, 2)
+        XCTAssertEqual(f.server.events.values.filter { $0 == "final" }.count, 2)
+    }
+
+    private func interruptConnection(_ f: Fixture, silent: Bool) async throws -> ChangingNetwork {
+        let network = try XCTUnwrap(f.network)
+        // REALPATH and STAT both finish before resolveEntry returns. A listing leaves a deferred
+        // CLOSE reply that can arrive during the next read and break connection-wide silence.
+        let root = try await f.service.resolveEntry(profile: f.profile, path: "/")
+        XCTAssertEqual(root.kind, .directory)
+        XCTAssertEqual(network.accepted, 1)
+        if silent {
+            await f.service.setSilenceLimits(beforeProbe: .milliseconds(50), afterProbe: .milliseconds(50))
+            network.forgetConnections()
+        } else {
+            network.endForgottenConnections()
+        }
+        return network
+    }
+
+    func testPasswordReuseDisconnectAndFailureInvalidation() async throws {
+        let f = try await fixture(.password)
+        try await f.list()
+        try await f.list()
+        XCTAssertEqual(f.server.events.values, ["discover", "password"])
+        await f.service.closeSessionPreservingUnlockedIdentities()
+        try await f.list()
+        XCTAssertEqual(f.prompts.values.count, 1)
+        await f.service.disconnect()
+        try await f.list()
+        XCTAssertEqual(f.prompts.values.count, 2)
+        await f.service.closeSessionPreservingUnlockedIdentities()
+        XCTAssertTrue(f.server.rejectPassword.setOnce())
+        do { try await f.list(); XCTFail("Rejected cached password") } catch RemoteFileError.authenticationFailed {}
+        XCTAssertEqual(f.server.events.values.filter { $0 == "password" }.count, 4)
+        XCTAssertEqual(f.prompts.values.count, 2)
+        do { try await f.list(); XCTFail("Rejected new password") } catch RemoteFileError.authenticationFailed {}
+        XCTAssertEqual(f.prompts.values.count, 3)
+        XCTAssertEqual(f.server.events.values.filter { $0 == "password" }.count, 5)
+        XCTAssertFalse(try String(contentsOf: f.metadataURL, encoding: .utf8).contains("fixture-password"))
+    }
+
+    func testWrongPasswordAndUnavailableMethods() async throws {
+        let wrong = try await fixture(.password) { _ in ["incorrect"] }
+        do { try await wrong.list(); XCTFail() } catch RemoteFileError.authenticationFailed {}
+        XCTAssertEqual(wrong.server.events.values, ["discover", "password"])
+        XCTAssertEqual(wrong.prompts.values.count, 1)
+        for mode in [SignInServer.Mode.keyOnly, .acceptNone] {
+            let disabled = try await fixture(mode)
+            do { try await disabled.list(); XCTFail() }
+            catch RemoteFileError.securityFailure(let message) {
+                if mode == .keyOnly { XCTAssertTrue(message.contains("does not offer password")) }
+            }
+            XCTAssertTrue(disabled.prompts.values.isEmpty)
+            XCTAssertEqual(disabled.server.events.values, ["discover"])
+        }
+    }
+
+    func testRejectedKeyDoesNotOfferAnotherFactorAndInteractiveNeverDowngrades() async throws {
+        let key = try await fixture(.rejectedKey, method: .sshKey)
+        do { try await key.list(); XCTFail() } catch RemoteFileError.authenticationFailed {}
+        XCTAssertEqual(key.server.events.values, ["key"])
+        XCTAssertTrue(key.prompts.values.isEmpty)
+        let interactive = try await fixture(.password, method: .keyboardInteractive)
+        do { try await interactive.list(); XCTFail() }
+        catch RemoteFileError.securityFailure(let message) { XCTAssertTrue(message.contains("does not offer keyboard-interactive")) }
+        XCTAssertEqual(interactive.server.events.values, ["discover"])
+        XCTAssertTrue(interactive.prompts.values.isEmpty)
+    }
+
+    func testInteractiveFallbackAndSecondFactors() async throws {
+        for (mode, method, prefix) in [(SignInServer.Mode.interactive, ConnectionAuthMethod.keyboardInteractive, ["discover"]),
+                                     (.interactive, .password, ["discover"]), (.keyThenCode, .sshKey, ["key"]),
+                                     (.passwordThenCode, .password, ["discover", "password"])] {
+            let f = try await fixture(mode, method: method)
+            try await f.list()
+            XCTAssertEqual(f.server.events.values, prefix + ["interactive", "banner", "code", "final"])
+            let notices = f.prompts.values.filter { $0.fields.isEmpty }
+            XCTAssertEqual(notices.map(\.instruction), ["Welcome"])
+            let rounds = f.prompts.values.filter { !$0.isPassword && !$0.fields.isEmpty }
+            XCTAssertEqual(rounds.count, 2)
+            let first = try XCTUnwrap(rounds.first)
+            XCTAssertEqual(first.name, "PAM�")
+            XCTAssertEqual(first.instruction, "Verify")
+            XCTAssertEqual(first.fields.map(\.echo), [true, false])
+            XCTAssertEqual(first.fields.map(\.label), ["Login", "Code�"])
+            XCTAssertEqual(first.endpoint, .destination(of: f.profile))
+            XCTAssertFalse(try String(contentsOf: f.metadataURL, encoding: .utf8).contains("fixture-code"))
+            await f.service.closeSessionPreservingUnlockedIdentities()
+            try await f.list()
+            XCTAssertEqual(f.prompts.values.filter { !$0.isPassword && !$0.fields.isEmpty }.count, 4, "Every code must be requested again")
+            XCTAssertEqual(f.prompts.values.filter(\.isPassword).count, mode == .passwordThenCode ? 1 : 0)
+        }
+    }
+
+    func testConsecutiveNoticesArriveSeparatelyBeforeQuestions() async throws {
+        let f = try await fixture(.consecutive, method: .keyboardInteractive)
+        try await f.list()
+        XCTAssertEqual(f.server.events.values, ["discover", "interactive", "banner", "banner", "code", "final"])
+        XCTAssertEqual(f.prompts.values.map(\.instruction), ["Welcome", "Get your code", "Verify", "Final step"])
+        XCTAssertEqual(f.prompts.values.map { $0.fields.count }, [0, 0, 2, 1])
+    }
+
+    func testTerminalNoticeWaitsForApprovalAndCanBeCancelled() async throws {
+        for cancel in [false, true] {
+            let f = try await fixture(.approval, method: .keyboardInteractive)
+            defer { f.server.releaseApproval.finish() }
+            let operation = Task { try await f.list() }
+            // The server has received the zero-response packet but cannot yet sign us in.
+            try await waitUntil { f.server.events.values.contains("banner") }
+            let notice = try XCTUnwrap(f.prompts.values.first)
+            XCTAssertTrue(notice.fields.isEmpty)
+            XCTAssertEqual(notice.name, "Push")
+            XCTAssertEqual(notice.instruction, "Open the app.\nApprove.\nWait.\nDone.��")
+            XCTAssertTrue(f.dismissed.values.isEmpty)
+            if cancel {
+                f.credentials.cancelNotice(notice)
+                do { try await operation.value; XCTFail("Approval was cancelled") } catch is CancellationError {}
+            } else {
+                f.server.releaseApproval.yield()
+                try await operation.value
+                XCTAssertEqual(f.dismissed.values, [notice.id])
+                f.credentials.cancelNotice(notice) // A stale Cancel cannot close the authenticated session.
+                try await f.list()
+            }
+            XCTAssertEqual(f.server.events.values, ["discover", "interactive", "banner"])
+            XCTAssertEqual(f.prompts.values.count, 1)
+        }
+    }
+
+    func testCodeRejectionAndCancellationDoNotRetry() async throws {
+        let wrong = try await fixture(.interactive, method: .keyboardInteractive) { _ in ["reader", "wrong"] }
+        do { try await wrong.list(); XCTFail() } catch RemoteFileError.authenticationFailed {}
+        XCTAssertEqual(wrong.server.events.values, ["discover", "interactive", "banner", "final"])
+        XCTAssertEqual(wrong.prompts.values.map { $0.fields.count }, [0, 2])
+        let dismissed = try await fixture(.interactive, method: .keyboardInteractive) { _ in throw CancellationError() }
+        do { try await dismissed.list(); XCTFail() } catch is CancellationError {}
+        XCTAssertEqual(dismissed.server.events.values, ["discover", "interactive", "banner"])
+        let cancelled = LockedTestFlag()
+        let f = try await fixture(.interactive, method: .keyboardInteractive) { _ in
+            defer { _ = cancelled.setOnce() }
+            try await Task.sleep(for: .seconds(60))
+            return []
+        }
+        let operation = Task { try await f.list() }
+        try await waitUntil { f.prompts.values.last?.fields.count == 2 }
+        operation.cancel()
+        do { try await operation.value; XCTFail() } catch is CancellationError {}
+        try await waitUntil { cancelled.isSet }
+        XCTAssertEqual(f.server.events.values, ["discover", "interactive", "banner"])
+    }
+
+    func testBrowsingDistinguishesSignInRejectionAndCancellationFromListingFailure() async throws {
+        for method in [ConnectionAuthMethod.password, .keyboardInteractive] {
+            let mode: SignInServer.Mode = method == .password ? .password : .interactive
+            for cancel in [false, true] {
+                let f = try await fixture(mode, method: method) { request in
+                    if cancel { throw CancellationError() }
+                    return Array(repeating: "rejected-secret", count: request.fields.count)
+                }
+                do {
+                    _ = try await f.service.browseDirectory(profile: f.profile, path: "/private", partial: nil)
+                    XCTFail("Expected sign-in to stop")
+                } catch let failure as FolderListingFailure {
+                    XCTAssertEqual(failure.stage, .authenticating)
+                    XCTAssertFalse(failure.canOpenHome)
+                    XCTAssertFalse(failure.diagnostics.contains("rejected-secret"))
+                    XCTAssertFalse(failure.diagnostics.contains("Verify"))
+                    if cancel {
+                        XCTAssertTrue(failure.underlying is CancellationError)
+                        XCTAssertTrue(failure.diagnostics.contains("Sign-in cancelled"))
+                    } else if case RemoteFileError.authenticationFailed = failure.underlying {
+                        XCTAssertTrue(failure.diagnostics.contains("SSH authentication failed"))
+                    } else { XCTFail("Lost the rejection") }
+                }
+            }
+            let signedIn = try await fixture(mode, method: method)
+            do {
+                _ = try await signedIn.service.browseDirectory(profile: signedIn.profile, path: "~/../private", partial: nil)
+                XCTFail("Expected invalid home-relative path")
+            } catch let failure as FolderListingFailure {
+                XCTAssertEqual(failure.stage, .listingDirectory)
+                XCTAssertTrue(failure.canOpenHome)
+                guard case RemoteFileError.invalidPath = failure.underlying else { return XCTFail("Lost the path error") }
+            }
+        }
+    }
+
+    func testTrustAndRequiredHybridExchangePrecedeAnyCredentials() async throws {
+        for method in [ConnectionAuthMethod.password, .keyboardInteractive] {
+            let mode: SignInServer.Mode = method == .password ? .password : .interactive
+            let unknown = try await fixture(mode, method: method, trusted: false)
+            do { try await unknown.list(); XCTFail() } catch HostTrustError.unknown {}
+            XCTAssertTrue(unknown.server.events.values.isEmpty)
+            XCTAssertTrue(unknown.prompts.values.isEmpty)
+            let classical = try await fixture(mode, method: method, requirePQ: true)
+            do { try await classical.list(); XCTFail() }
+            catch RemoteFileError.securityFailure(let message) { XCTAssertTrue(message.contains("post-quantum")) }
+            XCTAssertTrue(classical.server.events.values.isEmpty)
+            XCTAssertTrue(classical.prompts.values.isEmpty)
+        }
+    }
+}
+
+#if os(iOS)
+import UIKit
+@testable import RemoteFilesUI
+
+extension FolderTransferUITests {
+    private func folderLogin(_ mode: SignInServer.Mode, method: ConnectionAuthMethod) async throws
+        -> (AppModel, ConnectionProfile, SignInServer) {
+        let server = SignInServer(mode)
+        let listener = try await FakeSFTPServer.start(.init(entries: ["file.txt"]), authentication: server)
+        addTeardownBlock { try await listener.stop() }
+        let model = try AppModel(directory: temporaryURL())
+        addTeardownBlock { await model.disconnect() }
+        await model.load()
+        let profile = ConnectionProfile(name: "Files", host: "127.0.0.1", port: listener.port, username: "reader",
+                                        authMethod: method, startingDirectory: "/")
+        let saved = await model.saveConnection(profile)
+        XCTAssertTrue(saved)
+        try await model.trust.trustUnknown(endpoint: .destination(of: profile), key: .init(publicKey: listener.hostKey))
+        model.markConnected(profile.id)
+        return (model, profile, server)
+    }
+
+    func testPrivateFolderLoginReusesBrowserPasswordOnceAndStopsOnRejection() async throws {
+        let (model, profile, server) = try await folderLogin(.password, method: .password)
+        let browsing = Task { try await model.service.listDirectory(profile: profile, path: "/") }
+        try await waitUntil { model.signIn.request?.isPassword == true }
+        model.signIn.finish(try XCTUnwrap(model.signIn.request).id, answers: ["fixture-password"])
+        _ = try await browsing.value
+
+        XCTAssertTrue(server.rejectPassword.setOnce())
+        let entry = RemoteEntry(name: "Notes", path: "/Notes", kind: .directory)
+        await model.startFolderTransfer(.download(entry), to: model.folderTransferTarget(profile))
+        let queue = try XCTUnwrap(model.folderTransfers)
+        try await waitUntil { queue.activeID == nil || model.signIn.request != nil }
+        XCTAssertNil(model.signIn.request)
+        XCTAssertEqual(queue.items.first?.state, .failed)
+        XCTAssertEqual(server.events.values, ["discover", "password", "discover", "password"])
+    }
+
+    func testFolderChallengeQueuesBehindBrowserAndClearsOnBackground() async throws {
+        let (model, profile, server) = try await folderLogin(.interactive, method: .keyboardInteractive)
+        let browsing = Task { try await model.service.listDirectory(profile: profile, path: "/") }
+        let signIn = model.signIn
+        try await waitUntil { signIn.request?.fields.isEmpty == true }
+        let browser = try XCTUnwrap(signIn.request)
+        let entry = RemoteEntry(name: "Notes", path: "/Notes", kind: .directory)
+        await model.startFolderTransfer(.download(entry), to: model.folderTransferTarget(profile))
+        let queue = try XCTUnwrap(model.folderTransfers)
+        try await waitUntil { signIn.queuedCount == 1 || queue.activeID == nil }
+        XCTAssertEqual(signIn.queuedCount, 1)
+        XCTAssertEqual(signIn.request?.id, browser.id)
+        signIn.noticeAppeared(browser.id)
+        try await waitUntil { signIn.request?.fields.count == 2 }
+        signIn.finish(try XCTUnwrap(signIn.request).id, answers: ["reader", "fixture-code"])
+        try await waitUntil { signIn.request?.fields.count == 1 }
+        signIn.finish(try XCTUnwrap(signIn.request).id, answers: ["fixture-pin"])
+        _ = try await browsing.value
+
+        try await waitUntil { signIn.request != nil || queue.activeID == nil }
+        let folder = try XCTUnwrap(signIn.request)
+        XCTAssertNotEqual(folder.login, browser.login)
+        XCTAssertTrue(folder.fields.isEmpty)
+        signIn.noticeAppeared(folder.id)
+        try await waitUntil { signIn.request?.fields.count == 2 }
+        let challenge = try XCTUnwrap(signIn.request)
+        await model.background()
+        try await waitUntil { queue.activeID == nil }
+        XCTAssertNil(signIn.request)
+        XCTAssertEqual(signIn.queuedCount, 0)
+        signIn.finish(challenge.id, answers: ["reader", "fixture-code"])
+        XCTAssertEqual(server.events.values.filter { $0 == "code" }.count, 1)
+    }
+}
+
+extension ConnectionEditorTests {
+    private func inlineTest(_ mode: SignInServer.Mode, method: ConnectionAuthMethod) async throws -> (AppModel, ConnectionTest) {
+        let model = try AppModel(directory: temporaryURL())
+        model.sheet = .connection(nil)
+        let hostKey = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey())
+        let listener = try await FakeSFTPServer.start(.init(entries: ["file.txt"], redirects: [".": "/"]), hostKey: hostKey,
+                                                       authentication: SignInServer(mode))
+        addTeardownBlock { try await listener.stop() }
+        let profile = ConnectionProfile(name: "Unsaved", host: "127.0.0.1", port: listener.port, username: "reader",
+                                        authMethod: method, startingDirectory: "~")
+        try await model.trust.trustUnknown(endpoint: .destination(of: profile), key: .init(publicKey: hostKey.publicKey))
+        let test = ConnectionTest(profile: profile, model: model)
+        addTeardownBlock { await test.cancel() }
+        test.start()
+        return (model, test)
+    }
+
+    private func nextPrompt(_ test: ConnectionTest, fields: Int) async throws -> SSHSignInPrompt {
+        try await waitUntil("inline sign-in prompt") { !test.running || test.signIn.request?.fields.count == fields }
+        let prompt = try XCTUnwrap(test.signIn.request, test.failure?.message ?? "Missing prompt")
+        XCTAssertEqual(prompt.profile, test.profile)
+        return prompt
+    }
+
+    func testInlinePasswordAndSecondFactorListWithoutSavingOrSharingCredentials() async throws {
+        let (model, test) = try await inlineTest(.passwordThenCode, method: .password)
+        let password = try await nextPrompt(test, fields: 1)
+        XCTAssertTrue(password.isPassword)
+        XCTAssertNil(model.signIn.request)
+        test.signIn.finish(password.id, answers: ["fixture-password"])
+        let notice = try await nextPrompt(test, fields: 0)
+        test.signIn.noticeAppeared(notice.id)
+        let code = try await nextPrompt(test, fields: 2)
+        XCTAssertEqual(code.fields.map(\.echo), [true, false])
+        test.signIn.finish(code.id, answers: ["reader", "fixture-code"])
+        let pin = try await nextPrompt(test, fields: 1)
+        XCTAssertFalse(pin.isPassword)
+        test.signIn.finish(pin.id, answers: ["fixture-pin"])
+        await test.operation?.value
+        XCTAssertEqual(test.success?.count, 1)
+        XCTAssertEqual(test.success?.path, "/")
+        XCTAssertNil(test.signIn.request)
+        XCTAssertFalse(test.signIn.foreground)
+        XCTAssertTrue(test.signIn.credentials !== model.signIn.credentials)
+        let saved = await model.metadataStore.snapshot()
+        XCTAssertTrue(saved.connections.isEmpty)
+        XCTAssertEqual(model.sheet?.id, "connection")
+    }
+
+    func testInlineRejectedPasswordAndCodeKeepCopiedDiagnosticsRedacted() async throws {
+        let clipboard = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: clipboard.name) }
+        for method in [ConnectionAuthMethod.password, .keyboardInteractive] {
+            let (model, test) = try await inlineTest(method == .password ? .password : .interactive, method: method)
+            if method == .keyboardInteractive {
+                let notice = try await nextPrompt(test, fields: 0)
+                test.signIn.noticeAppeared(notice.id)
+            }
+            let prompt = try await nextPrompt(test, fields: method == .password ? 1 : 2)
+            test.signIn.finish(prompt.id, answers: Array(repeating: "private-response", count: prompt.fields.count))
+            await test.operation?.value
+            let failure = try XCTUnwrap(test.failure)
+            failure.copyDiagnostics(to: clipboard)
+            let copied = try XCTUnwrap(clipboard.string)
+            XCTAssertTrue(copied.contains("SSH authentication failed"))
+            for secret in ["private-response", "Verify", "PAM", "Welcome", "reader", test.profile.host] {
+                XCTAssertFalse(copied.contains(secret))
+            }
+            XCTAssertNil(test.signIn.request)
+            XCTAssertNil(model.signIn.request)
+            XCTAssertFalse(test.running)
+        }
+    }
+
+    func testInlineCancellationReleasesThePendingPromptAndIgnoresLateSubmission() async throws {
+        let (model, test) = try await inlineTest(.interactive, method: .keyboardInteractive)
+        let notice = try await nextPrompt(test, fields: 0)
+        test.signIn.noticeAppeared(notice.id)
+        let question = try await nextPrompt(test, fields: 2)
+        let operation = test.operation
+        test.cancel()
+        XCTAssertNil(test.signIn.request)
+        test.signIn.finish(question.id, answers: ["reader", "fixture-code"])
+        await test.operation?.value
+        await operation?.value
+        XCTAssertFalse(test.running)
+        XCTAssertNil(test.success)
+        XCTAssertNil(test.failure)
+        XCTAssertEqual(model.sheet?.id, "connection")
+        XCTAssertTrue(model.metadata.connections.isEmpty)
+    }
+}
+#endif

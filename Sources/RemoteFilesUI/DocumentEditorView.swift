@@ -202,6 +202,7 @@ struct DocumentEditorView: View {
         .sheet(isPresented: $preview) {
             EditorPreview(text: session.text, filename: entry.name)
         }
+        .signInSheet(model.signIn)
         // A key to unlock or a host to verify is asked for here: nothing beneath this cover can show it.
         .sheet(item: Binding(get: { model.sheet.flatMap { $0.isSecurityPrompt ? $0 : nil } }, set: { if $0 == nil { model.sheet = nil } })) { sheet in
             NavigationStack {

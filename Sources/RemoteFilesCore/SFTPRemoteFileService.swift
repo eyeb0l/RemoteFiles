@@ -16,6 +16,7 @@ import os
 public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, HostKeyAttesting,
     SnapshotBatchDownloading, OverlappedRemoteFileDownloading {
     private let identityStore: IdentityStore
+    private let credentials: SSHSessionCredentials
     private let trustStore: HostTrustStore
     private let metadataStore: MetadataStore
     private let timeoutSeconds: UInt64
@@ -110,7 +111,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private var transferWindowFloor = transferReadWindow
 
     public init(identityStore: IdentityStore, trustStore: HostTrustStore,
-                metadataStore: MetadataStore, timeoutSeconds: UInt64 = 15) {
+                metadataStore: MetadataStore, timeoutSeconds: UInt64 = 15,
+                credentials: SSHSessionCredentials = .init()) {
+        self.credentials = credentials
         self.identityStore = identityStore
         self.trustStore = trustStore
         self.metadataStore = metadataStore
@@ -478,8 +481,6 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         do {
             return try await listDirectory(profile: profile, path: path, partial: partial, resolvesLinks: true,
                                            role: .foreground, browsing: attempt)
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
             try Task.checkCancellation()
             let progress = attempt.value
@@ -489,6 +490,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             case is IdentityError, is ConnectionIdentityUnlockRequired: stage = .authenticating
             default: stage = progress?.stage.value ?? progress?.verifying.value?.stage ?? .connecting
             }
+            // Declining a sign-in sheet ends authentication. Cancelling the browsing task
+            // itself (above), or abandoning an unrelated request, remains plain cancellation.
+            if error is CancellationError, stage != .authenticating { throw error }
             throw FolderListingFailure(profile: profile, path: path, stage: stage, underlying: error,
                                        destinationKEX: progress?.destination.value, jumpKEX: progress?.jump?.value)
         }
@@ -1309,6 +1313,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     public func disconnect() async {
+        credentials.clear()
         closeTransport()
         await identityStore.clearSession()
     }
@@ -1334,7 +1339,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     /// With `silent`, opens the connection that may take its place, leaving it in use meanwhile.
     private func session(for profile: ConnectionProfile, replacing silent: (session: LiveSession, since: ContinuousClock.Instant)? = nil,
-                         browsing: ListingAttempt? = nil) async throws -> LiveSession {
+                         readBudget: ReadBudget? = nil, browsing: ListingAttempt? = nil) async throws -> LiveSession {
         try Task.checkCancellation()
         // A queued member must not start another login after the private
         // folder's speculative SSH channel timed out. Retry owns a new host.
@@ -1344,6 +1349,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
         if silent == nil, let active, active.profile == profile, !active.control.isCancelled, active.client.isConnected { return active }
         if let pending, pending.profile == profile, pending.join() {
+            readBudget?.follow(pending.input)
             browsing?.set(pending.progress)
             return try await session(from: pending)
         }
@@ -1362,7 +1368,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         progress.verifying.set(jumpHostKey ?? destinationKey)
         browsing?.set(progress)
         let arrivals = ConnectionArrivals()
+        let credentials = self.credentials
+        let input = SignInTime()
+        readBudget?.follow(input)
+        let login = credentials.begin(profile.id, input: input, cancel: { control.close() })
         let connecting = Task<LiveSession, Error> {
+            var accepted = false
+            defer { credentials.finish(login, success: accepted) }
             // Unlock both keys before opening sockets. Each error carries the identity needing UI.
             func key(_ id: UUID) async throws -> IdentityPrivateKey {
                 let metadata: IdentityMetadata
@@ -1377,16 +1389,37 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
             let jumpKey: IdentityPrivateKey?
             if let hop = profile.jumpHost { jumpKey = try await key(hop.identityID) } else { jumpKey = nil }
-            let privateKey = try await key(profile.identityID)
-            return try await Self.deadline(seconds: timeout, close: { control.close() }) {
-                func settings(host: String, port: Int, username: String, key: IdentityPrivateKey, trusted: HostEndpoint,
+            let privateKey: IdentityPrivateKey?
+            if let id = profile.identityID { privateKey = try await key(id) } else { privateKey = nil }
+            let session = try await Self.deadline(seconds: timeout, inputTime: { input.elapsed }, close: { control.close() }) {
+                func settings(host: String, port: Int, username: String, key: IdentityPrivateKey?, trusted: HostEndpoint,
                               verified: VerifiedHostKey?, expected: HostKeyDetails?, exchange: AgreedKeyExchange?) -> SSHClientSettings {
+                    @Sendable func answer(_ challenge: NIOSSHKeyboardChallenge?) async throws -> [String] {
+                        guard !control.isCancelled, let hostKey = verified?.value else { throw CancellationError() }
+                        if profile.requiresPostQuantumKeyExchange, exchange?.value.map(KeyExchangeAlgorithm.isPostQuantum) != true {
+                            throw RemoteFileError.securityFailure(Self.noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
+                        }
+                        let request = SSHSignInPrompt(profile: profile, endpoint: trusted, username: username, challenge: challenge, login: login)
+                        let keys = ServerHostKeys(destination: hostKey, jumpHost: jumpHostKey?.value)
+                        let answers = try await credentials.answer(request, attempt: login, keys: keys)
+                        guard !control.isCancelled, verified?.value == hostKey else { throw CancellationError() }
+                        return answers
+                    }
                     var value = SSHClientSettings(
                         host: host, port: port,
-                        authenticationMethod: { key.authentication(username: username) },
+                        authenticationMethod: {
+                            if let key {
+                                return key.authentication(username: username).withSecondFactor(username: username) { try await answer($0) }
+                            }
+                            if profile.authMethod == .password {
+                                return .sessionPassword(username: username, password: { try await answer(nil)[0] }) { try await answer($0) }
+                            }
+                            return .keyboardInteractive(username: username) { try await answer($0) }
+                        },
                         hostKeyValidator: .custom(TrustValidator(store: trustStore, endpoint: trusted, verified: verified, expected: expected))
                     )
                     value.connectTimeout = .seconds(Int64(timeout))
+                    value.loginTimeout = .seconds(Int64(timeout) + 120)
                     // NIOSSH also uses this as its receive window, which has to hold a full transfer window.
                     value.protocolOptions = [.maximumPacketSize(1 << 23)]
                     value.onChannelCreated = { control.install($0) }
@@ -1406,6 +1439,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                         let jump = try await SSHClient.connect(to: settings(host: hop.host, port: hop.port, username: hop.username, key: jumpKey,
                                                                             trusted: HostEndpoint(host: hop.host, port: hop.port), verified: jumpHostKey, expected: folderKeys?.jumpHost,
                                                                             exchange: jumpExchange))
+                        try credentials.endNotice(login)
                         bastion = jump
                         progress.verifying.set(destinationKey)
                         try Task.checkCancellation()
@@ -1420,18 +1454,25 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                        !hops.allSatisfy({ $0.value.map(KeyExchangeAlgorithm.isPostQuantum) ?? false }) {
                         throw RemoteFileError.securityFailure(Self.noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
                     }
+                    try credentials.endNotice(login)
+                    guard !control.isCancelled else { throw CancellationError() }
                     arrivals.connected()
                     return LiveSession(profile: profile, client: client, control: control, bastion: bastion, arrivals: arrivals,
                                        destinationKey: destinationKey, jumpHostKey: jumpHostKey,
                                        destinationExchange: destinationExchange, jumpExchange: jumpExchange)
                 } catch {
+                    if control.isCancelled { throw CancellationError() }
                     control.close()
                     throw error
                 }
             }
+            try Task.checkCancellation()
+            accepted = true
+            return session
         }
 
-        let attempt = ConnectionAttempt(profile: profile, control: control, connecting: connecting, arrivals: arrivals, progress: progress, replacing: silent)
+        let attempt = ConnectionAttempt(profile: profile, control: control, connecting: connecting, arrivals: arrivals,
+                                        input: input, progress: progress, replacing: silent)
         pending = attempt
         return try await session(from: attempt)
     }
@@ -1541,7 +1582,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             let observe = ForegroundAdmission.observer
             if let observe { await observe(false) }
             return try await Self.sharedDeadline(seconds: timeoutSeconds, from: budget?.start(waited: asked.duration(to: .now)),
-                extending: progress, grace: dedicatedCloseGrace,
+                extending: progress, readBudget: budget, grace: dedicatedCloseGrace,
                 closeChannel: { channel.close(); return repeats || channel.hasClient }, closeSession: { session.control.close() }) {
                 let shared: SharedSFTPChannel
                 do { shared = try await self.acquireSFTP(for: session, role: role) } catch {
@@ -1622,7 +1663,27 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let outcome = FirstOutcome<ReadAttempt<T>>()
         let first = Task { try await self.attemptRead(on: session, budget: budget, browsing: browsing, operation: operation) }
         let watch = Task {
-            if try await self.replaceIfSilent(session, since: started) { outcome.resolve(.success(.repeatable(nil))) }
+            let replacement = ListingAttempt()
+            do {
+                if try await self.replaceIfSilent(session, since: started, budget: budget, browsing: replacement) {
+                    outcome.resolve(.success(.repeatable(nil)))
+                }
+            } catch {
+                // A speculative network or trust failure still leaves the original read in charge.
+                // If the user was asked to sign in, don't hide rejection or cancellation behind
+                // the old socket's timeout. Keep the two attempts' progress separate until one wins.
+                guard !Task.isCancelled, closings == requestedClosings, active === session,
+                      session.arrivals.areSilent(since: started), let progress = replacement.value,
+                      progress.verifying.value?.stage == .authenticating else { return }
+                switch error {
+                case RemoteFileError.authenticationFailed, RemoteFileError.securityFailure, is CancellationError:
+                    if outcome.resolve(.failure(error)) {
+                        browsing?.set(progress)
+                        retire(session)
+                    }
+                default: break
+                }
+            }
         }
         Task {
             switch await first.result {
@@ -1652,11 +1713,11 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let original = browsing?.value
         let connecting = Task {
             guard closings == requestedClosings else { throw RemoteFileError.connectionEnded }
-            return try await self.session(for: session.profile, browsing: browsing)
+            return try await self.session(for: session.profile, readBudget: budget, browsing: browsing)
         }
         let replacement: LiveSession
         do {
-            replacement = try await Self.detachedDeadline(seconds: timeoutSeconds, from: budget.start(), onTimeout: {}) { try await connecting.value }
+            replacement = try await Self.detachedDeadline(seconds: timeoutSeconds, from: budget.start(), readBudget: budget, onTimeout: {}) { try await connecting.value }
         } catch RemoteFileError.timedOut {
             if !isConnecting(to: session.profile) { connecting.cancel() }
             // If reporting the first failure, keep that attempt's stage and exchange too.
@@ -1715,11 +1776,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     /// Whether another connection has taken the place of `session`, which had sent nothing since `started`.
-    private func replaceIfSilent(_ session: LiveSession, since started: ContinuousClock.Instant) async throws -> Bool {
+    private func replaceIfSilent(_ session: LiveSession, since started: ContinuousClock.Instant, budget: ReadBudget,
+                                 browsing: ListingAttempt) async throws -> Bool {
         guard try await isSilent(session, since: started) else { return false }
         if active === session {
             guard pending != nil || session.mayBeReplaced() else { return false }
-            _ = try await self.session(for: session.profile, replacing: (session, started))
+            _ = try await self.session(for: session.profile, replacing: (session, started), readBudget: budget, browsing: browsing)
         }
         return active.map { $0 !== session && $0.profile == session.profile } ?? false
     }
@@ -1816,10 +1878,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// The caller can return before the request drains, including on cancellation. Only the
     /// operation itself can disarm the fallback, never the caller leaving detachedDeadline.
     nonisolated static func sharedDeadline<T: Sendable>(seconds: UInt64, from start: ContinuousClock.Instant? = nil, extending progress: DeadlineExtension? = nil,
-        grace: Duration, closeChannel: @escaping @Sendable () -> Bool, closeSession: @escaping @Sendable () -> Void,
+        readBudget: ReadBudget? = nil, grace: Duration, closeChannel: @escaping @Sendable () -> Bool, closeSession: @escaping @Sendable () -> Void,
         operation: @escaping @Sendable () async throws -> T) async throws -> T {
         let drained = LockedFlag()
-        return try await detachedDeadline(seconds: seconds, from: start, extending: progress, onTimeout: {
+        return try await detachedDeadline(seconds: seconds, from: start, extending: progress, readBudget: readBudget, onTimeout: {
             guard closeChannel() else { closeSession(); return }
             drained.closeIfStalled(after: grace, closeSession)
         }) {
@@ -2587,6 +2649,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             return RemoteFileError.operationFailed("The server doesn’t support the required SFTP version.")
         case is SFTPError:
             return RemoteFileError.operationFailed("The server sent an invalid SFTP response.")
+        case SessionAuthenticationError.passwordUnavailable:
+            return RemoteFileError.securityFailure("This server does not offer password or keyboard-interactive sign-in. Choose SSH Key or contact the server administrator.")
+        case SessionAuthenticationError.interactiveUnavailable:
+            return RemoteFileError.securityFailure("This server does not offer keyboard-interactive sign-in. Check the authentication method.")
         case is AuthenticationFailed, CitadelError.unauthorized, is SSHClientError:
             return RemoteFileError.authenticationFailed
         case CitadelError.unsupported, CitadelError.commandOutputTooLarge:
@@ -2721,7 +2787,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// `onTimeout` runs before the caller sees the timeout, and once it has run the result is
     /// `timedOut` even if the work fails first because of what `onTimeout` closed.
     nonisolated static func detachedDeadline<T: Sendable>(seconds: UInt64, from start: ContinuousClock.Instant? = nil, extending progress: DeadlineExtension? = nil,
-                                                          onTimeout: @escaping @Sendable () -> Void,
+                                                          readBudget: ReadBudget? = nil, onTimeout: @escaping @Sendable () -> Void,
                                                           operation: @escaping @Sendable () async throws -> T) async throws -> T {
         let outcome = FirstOutcome<T>()
         let finished = LockedFlag()
@@ -2729,12 +2795,14 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let work = Task { try await operation() }
         let timer = Task {
             let interval = Duration.seconds(Int64(seconds))
-            var deadline = (start ?? .now) + interval
-            while true {
+            let origin = start ?? .now
+            var deadline = origin + interval
+            repeat {
                 try await Task.sleep(until: deadline, clock: .continuous)
-                guard let latest = progress?.latest, latest + interval > ContinuousClock.now else { break }
-                deadline = latest + interval
-            }
+                // Never add input time to the idle deadline of a later reply.
+                let adjusted = origin + (readBudget?.inputTime ?? .zero)
+                deadline = max(adjusted, progress?.latest ?? origin) + interval
+            } while deadline > .now
             guard !finished.isSet else { return }
             fired.set()
             onTimeout(); work.cancel()
@@ -2753,7 +2821,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
-    nonisolated static func deadline<T: Sendable>(seconds: UInt64,
+    nonisolated static func deadline<T: Sendable>(seconds: UInt64, inputTime: @escaping @Sendable () -> Duration = { .zero },
                                                          close: @escaping @Sendable () -> Void,
                                                          operation: @escaping @Sendable () async throws -> T) async throws -> T {
         let deadline = LockedFlag()
@@ -2762,7 +2830,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 return try await withThrowingTaskGroup(of: T.self) { group in
                     group.addTask { try await operation() }
                     group.addTask {
-                        try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                        let limit = ContinuousClock.now + .seconds(Int64(seconds))
+                        var next = limit
+                        repeat {
+                            try await Task.sleep(until: next, clock: .continuous)
+                            next = limit + inputTime()
+                        } while next > .now
                         deadline.set()
                         close()
                         throw RemoteFileError.timedOut
@@ -4202,10 +4275,43 @@ final class DeadlineExtension: @unchecked Sendable {
     func record() { let now = ContinuousClock.now; lock.lock(); last = now; lock.unlock() }
 }
 
+/// Shared by a handshake and the reads waiting for it. The final duration
+/// survives removal of the login's credentials, never its answers.
+final class SignInTime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var began: ContinuousClock.Instant?
+    private var total = Duration.zero
+
+    func start() { lock.withLock { if began == nil { began = .now } } }
+    func stop() {
+        lock.withLock {
+            if let began { total += began.duration(to: .now) }
+            began = nil
+        }
+    }
+    var elapsed: Duration {
+        lock.withLock { min(.seconds(120), total + (began?.duration(to: .now) ?? .zero)) }
+    }
+}
+
 /// When the one deadline of a read and its repeat began to run (see `performRead`).
 final class ReadBudget: @unchecked Sendable {
     private let lock = NSLock()
     private var started: ContinuousClock.Instant?
+    private var input: SignInTime?
+    private var baseline = Duration.zero
+
+    /// A read can join an existing replacement. Exclude only the part of
+    /// its sign-in wait that this read actually sees.
+    func follow(_ clock: SignInTime) {
+        lock.withLock {
+            guard input !== clock else { return }
+            baseline = clock.elapsed
+            input = clock
+        }
+    }
+    var inputTime: Duration { lock.withLock { (input?.elapsed ?? .zero) - baseline } }
+
     /// Begins it, or moves it on by what the repeat `waited` for a transfer, which counts for neither.
     @discardableResult func start(waited: Duration = .zero) -> ContinuousClock.Instant {
         lock.withLock {
@@ -4969,6 +5075,7 @@ private final class ConnectionAttempt: @unchecked Sendable {
     let progress: SFTPRemoteFileService.ListingProgress
     let started = Date()
     let arrivals: ConnectionArrivals
+    let input: SignInTime
     /// The connection this one takes the place of if it stays silent until this one is ready.
     let replacing: (session: LiveSession, since: ContinuousClock.Instant)?
     private let control: SocketControl
@@ -4977,7 +5084,9 @@ private final class ConnectionAttempt: @unchecked Sendable {
     private var finished = false
     private var abandoned = false
     init(profile: ConnectionProfile, control: SocketControl, connecting: Task<LiveSession, Error>, arrivals: ConnectionArrivals,
-         progress: SFTPRemoteFileService.ListingProgress, replacing: (session: LiveSession, since: ContinuousClock.Instant)?) {
+         input: SignInTime, progress: SFTPRemoteFileService.ListingProgress,
+         replacing: (session: LiveSession, since: ContinuousClock.Instant)?) {
+        self.input = input
         self.progress = progress
         self.profile = profile; self.control = control; self.connecting = connecting; self.arrivals = arrivals; self.replacing = replacing
     }
@@ -5321,6 +5430,195 @@ enum BoundedPreviewReader {
                     consumed += buffer.readableBytes
                 }
             }
+        }
+    }
+}
+
+/// Only display data crosses into the presentation layer. Neither prompts nor
+/// answers are part of a connection profile, a transfer record or a diagnostic.
+public struct SSHSignInPrompt: Identifiable, Sendable {
+    public struct Field: Sendable {
+        public let label: String
+        public let echo: Bool
+    }
+    public let id = UUID()
+    public let login: UUID
+    public let profile: ConnectionProfile
+    public let endpoint: HostEndpoint
+    public let username: String
+    public let isJumpHost: Bool
+    public let isPassword: Bool
+    public let name: String
+    public let instruction: String
+    public let fields: [Field]
+
+    init(profile: ConnectionProfile, endpoint: HostEndpoint, username: String, challenge: NIOSSHKeyboardChallenge?, login: UUID = UUID()) {
+        self.login = login
+        self.profile = profile
+        self.endpoint = endpoint
+        self.username = Self.safe(username)
+        isJumpHost = endpoint == HostEndpoint.jumpHost(of: profile)
+        isPassword = challenge == nil
+        name = Self.safe(challenge?.name ?? "")
+        let lines = (challenge?.instruction ?? "").replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        instruction = Self.safe(lines, multiline: true)
+        fields = challenge?.prompts.map { Field(label: Self.safe($0.text), echo: $0.echo) }
+            ?? [Field(label: "Account password", echo: false)]
+    }
+
+    private static func safe(_ value: String, multiline: Bool = false) -> String {
+        let limit = multiline ? 2048 : 512
+        var result = String.UnicodeScalarView()
+        for scalar in value.unicodeScalars.prefix(limit) {
+            if multiline && scalar == "\n" { result.append(scalar); continue }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: result.append("�")
+            default: result.append(scalar)
+            }
+        }
+        if value.unicodeScalars.count > limit { result.append("…") }
+        return String(result)
+    }
+}
+
+/// One foreground window shares accepted passwords across browsing, downloads and transfers.
+/// A password is checked out to just one login at a time and returned only on success.
+/// Clearing also invalidates late UI answers and late authentication successes.
+public final class SSHSessionCredentials: @unchecked Sendable {
+    public typealias Prompt = @Sendable (SSHSignInPrompt) async throws -> [String]
+    private let prompt: Prompt
+    private let dismissNotice: @Sendable (UUID) -> Void
+    private let loginEnded: @Sendable (UUID) -> Void
+    private let lock = NSLock()
+    private struct Password {
+        let profile: ConnectionProfile
+        let keys: ServerHostKeys
+        let value: String
+    }
+    private struct Pending {
+        let connection: UUID
+        let cancel: @Sendable () -> Void
+        // During a handoff either the old or the incoming sheet can still be visible.
+        var notices: Set<UUID> = []
+        var task: Task<[String], Error>?
+        var password: Password?
+        let input: SignInTime
+    }
+    private var attempts: [UUID: Pending] = [:]
+    private var passwords: [UUID: Password] = [:]
+
+    public init(dismissNotice: @escaping @Sendable (UUID) -> Void = { _ in },
+                loginEnded: @escaping @Sendable (UUID) -> Void = { _ in },
+                prompt: @escaping Prompt = { _ in throw RemoteFileError.authenticationFailed }) {
+        self.dismissNotice = dismissNotice
+        self.loginEnded = loginEnded
+        self.prompt = prompt
+    }
+
+    public func clear(connection: UUID? = nil) {
+        let cleared = lock.withLock {
+            if let connection { passwords[connection] = nil } else { passwords.removeAll() }
+            let ids = attempts.keys.filter { connection == nil || attempts[$0]?.connection == connection }
+            return ids.compactMap { id in attempts.removeValue(forKey: id).map { (id, $0) } }
+        }
+        for (id, pending) in cleared {
+            pending.input.stop()
+            pending.task?.cancel()
+            if !pending.notices.isEmpty { pending.cancel() }
+            pending.notices.forEach(dismissNotice)
+            loginEnded(id)
+        }
+    }
+
+    public func isSigningIn(_ login: UUID) -> Bool { lock.withLock { attempts[login] != nil } }
+
+    func begin(_ connection: UUID, input: SignInTime = .init(), cancel: @escaping @Sendable () -> Void = {}) -> UUID {
+        let id = UUID()
+        lock.withLock { attempts[id] = Pending(connection: connection, cancel: cancel, input: input) }
+        return id
+    }
+
+    /// Once the empty response is on its way there is no prompt task left to
+    /// cancel. Close only the socket still waiting on this particular notice.
+    public func cancelNotice(_ request: SSHSignInPrompt) {
+        let pending = lock.withLock { () -> Pending? in
+            guard attempts[request.login]?.notices.contains(request.id) == true else { return nil }
+            passwords[request.profile.id] = nil
+            return attempts.removeValue(forKey: request.login)
+        }
+        pending?.input.stop()
+        pending?.task?.cancel()
+        pending?.cancel()
+        if pending != nil { loginEnded(request.login) }
+    }
+
+    /// Approval is scoped to a single hop. Never display a jump host notice
+    /// during the destination handshake.
+    func endNotice(_ id: UUID) throws {
+        let notices = try lock.withLock { () -> Set<UUID> in
+            guard var pending = attempts[id] else { throw CancellationError() }
+            let notices = pending.notices
+            pending.notices.removeAll()
+            pending.input.stop()
+            attempts[id] = pending
+            return notices
+        }
+        notices.forEach(dismissNotice)
+    }
+
+    func finish(_ id: UUID, success: Bool) {
+        let finished = lock.withLock { () -> Pending? in
+            guard let pending = attempts.removeValue(forKey: id) else { return nil }
+            if !success { passwords[pending.connection] = nil }
+            else if let password = pending.password { passwords[pending.connection] = password }
+            return pending
+        }
+        finished?.input.stop()
+        finished?.task?.cancel()
+        finished?.notices.forEach(dismissNotice)
+        if finished != nil { loginEnded(id) }
+    }
+
+    func answer(_ request: SSHSignInPrompt, attempt: UUID, keys: ServerHostKeys?) async throws -> [String] {
+        let task: Task<[String], Error> = try lock.withLock {
+            guard var pending = attempts[attempt], pending.connection == request.profile.id,
+                  pending.task == nil else { throw CancellationError() }
+            if request.isPassword, let saved = passwords.removeValue(forKey: pending.connection),
+               saved.profile == request.profile, saved.keys == keys {
+                pending.password = saved
+                attempts[attempt] = pending
+                return Task { [saved.value] }
+            }
+            let task = Task { [prompt] in
+                try Task.checkCancellation()
+                return try await prompt(request)
+            }
+            pending.task = task
+            if request.fields.isEmpty { pending.notices.insert(request.id) }
+            pending.input.start()
+            attempts[attempt] = pending
+            return task
+        }
+        let result = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        try Task.checkCancellation()
+        return try lock.withLock {
+            guard var pending = attempts[attempt] else { throw CancellationError() }
+            guard result.count == request.fields.count, result.allSatisfy({ $0.utf8.count <= 2048 }) else {
+                throw RemoteFileError.authenticationFailed
+            }
+            if request.isPassword, let keys {
+                pending.password = Password(profile: request.profile, keys: keys, value: result[0])
+            }
+            pending.task = nil
+            pending.notices = request.fields.isEmpty ? [request.id] : []
+            if pending.notices.isEmpty { pending.input.stop() }
+            attempts[attempt] = pending
+            return result
         }
     }
 }

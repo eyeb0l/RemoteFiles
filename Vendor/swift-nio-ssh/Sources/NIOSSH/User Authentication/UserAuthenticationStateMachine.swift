@@ -16,6 +16,8 @@ import NIOCore
 
 struct UserAuthenticationStateMachine {
     private var state: State
+    private var interactiveUser: String?
+    private var expectedResponses: Int?
     private var delegate: UserAuthDelegate
     private let loop: EventLoop
     private var sessionID: ByteBuffer
@@ -118,6 +120,11 @@ extension UserAuthenticationStateMachine {
             throw NIOSSHError.protocolViolation(protocolName: Self.protocolName, violation: "requested unsupported service: \(message.service)")
         }
 
+        if case .awaitingResponses = state, interactiveUser != nil || message.method == .keyboardInteractive {
+            throw NIOSSHError.invalidPacketFormat
+        }
+        interactiveUser = message.method == .keyboardInteractive ? message.username : nil
+        expectedResponses = nil
         switch (self.delegate, self.state) {
         case (.server(let delegate), .awaitingNextRequest):
             self.state = .awaitingResponses(1)
@@ -149,7 +156,8 @@ extension UserAuthenticationStateMachine {
     /// If this method completes without throwing, user auth has completed.
     mutating func receiveUserAuthSuccess() throws {
         switch (self.delegate, self.state) {
-        case (.client, .awaitingResponses):
+        case (.client(let client), .awaitingResponses):
+            guard client.acceptsAuthenticationSuccess else { throw NIOSSHError.invalidPacketFormat }
             // Great, we got a response, and it's a success! Disregard all future responses
             self.state = .authenticationSucceeded
         case (.client, .authenticationSucceeded):
@@ -173,7 +181,7 @@ extension UserAuthenticationStateMachine {
             // Ok, the server didn't like that much. Let's try another one.
             self.state = .awaitingNextRequest
             precondition(responseCount == 1, "We don't support parallel authentication attempts yet!")
-            return self.requestNextAuthRequest(methods: .init(message), delegate: delegate)
+            return self.requestNextAuthRequest(methods: .init(message), partialSuccess: message.partialSuccess, delegate: delegate)
         case (.client, .authenticationSucceeded):
             // We should ignore all further auth messages in this state.
             return nil
@@ -241,7 +249,8 @@ extension UserAuthenticationStateMachine {
         }
     }
 
-    mutating func sendUserAuthRequest(_: SSHMessage.UserAuthRequestMessage) {
+    mutating func sendUserAuthRequest(_ message: SSHMessage.UserAuthRequestMessage) {
+        interactiveUser = message.method == .keyboardInteractive ? message.username : nil
         switch (self.delegate, self.state) {
         case (.client, .awaitingNextRequest):
             self.state = .awaitingResponses(1)
@@ -380,9 +389,9 @@ extension UserAuthenticationStateMachine {
 // MARK: Interacting with client delegate
 
 private extension UserAuthenticationStateMachine {
-    func requestNextAuthRequest(methods: NIOSSHAvailableUserAuthenticationMethods, delegate: NIOSSHClientUserAuthenticationDelegate) -> EventLoopFuture<SSHMessage.UserAuthRequestMessage?> {
+    func requestNextAuthRequest(methods: NIOSSHAvailableUserAuthenticationMethods, partialSuccess: Bool = false, delegate: NIOSSHClientUserAuthenticationDelegate) -> EventLoopFuture<SSHMessage.UserAuthRequestMessage?> {
         let promise = self.loop.makePromise(of: NIOSSHUserAuthenticationOffer?.self)
-        delegate.nextAuthenticationType(availableMethods: methods, nextChallengePromise: promise)
+        delegate.nextAuthenticationType(availableMethods: methods, partialSuccess: partialSuccess, nextChallengePromise: promise)
 
         // The explicit capture list is here to force a copy of the buffer, rather than capturing self.
         return promise.futureResult.flatMapThrowing { [sessionID = self.sessionID] request in
@@ -396,6 +405,8 @@ private extension UserAuthenticationStateMachine {
 private extension UserAuthenticationStateMachine {
     func nextAuthResponse(request: SSHMessage.UserAuthRequestMessage, delegate: NIOSSHServerUserAuthenticationDelegate) -> EventLoopFuture<NIOSSHUserAuthenticationResponseMessage> {
         switch request.method {
+        case .keyboardInteractive:
+            return interactiveResponse(username: request.username, request: .keyboardInteractive, delegate: delegate)
         case .password(let password):
             let request = NIOSSHUserAuthenticationRequest(username: request.username, serviceName: request.service, request: .password(.init(password: password)))
             let promise = self.loop.makePromise(of: NIOSSHUserAuthenticationOutcome.self)
@@ -489,5 +500,56 @@ private extension UserAuthenticationStateMachine {
                 .init(outcome, supportedMethods: supportedMethods)
             }
         }
+    }
+}
+
+// MARK: RFC 4256
+
+extension UserAuthenticationStateMachine {
+    mutating func receiveChallenge(_ challenge: NIOSSHKeyboardChallenge) throws -> EventLoopFuture<SSHMultiMessage?> {
+        guard case .client(let client) = delegate, case .awaitingResponses(1) = state,
+              interactiveUser != nil, challenge.isValid else { throw NIOSSHError.invalidPacketFormat }
+        // No other challenge or final result is legal until this round is answered.
+        state = .awaitingNextRequest
+        expectedResponses = challenge.prompts.count
+        let promise = loop.makePromise(of: [String].self)
+        client.respond(to: challenge, promise: promise)
+        return promise.futureResult.map { SSHMultiMessage(.userAuthInfoResponse(.init(values: $0))) }
+    }
+
+    mutating func sendResponses(_ responses: KeyboardResponses) throws {
+        guard case .client = delegate, case .awaitingNextRequest = state,
+              expectedResponses == responses.values.count,
+              responses.values.allSatisfy({ $0.utf8.count <= NIOSSHKeyboardChallenge.maxBytes }) else {
+            throw NIOSSHError.invalidPacketFormat
+        }
+        expectedResponses = nil
+        state = .awaitingResponses(1)
+    }
+
+    mutating func sendChallenge(_ challenge: NIOSSHKeyboardChallenge) throws {
+        guard case .server = delegate, case .awaitingResponses(1) = state,
+              interactiveUser != nil, challenge.isValid else { throw NIOSSHError.invalidPacketFormat }
+        expectedResponses = challenge.prompts.count
+        state = .awaitingNextRequest
+    }
+
+    mutating func receiveResponses(_ responses: KeyboardResponses) throws -> (String, EventLoopFuture<NIOSSHUserAuthenticationResponseMessage>) {
+        guard case .server(let server) = delegate, case .awaitingNextRequest = state,
+              let username = interactiveUser, expectedResponses == responses.values.count else {
+            throw NIOSSHError.invalidPacketFormat
+        }
+        expectedResponses = nil
+        state = .awaitingResponses(1)
+        return (username, interactiveResponse(username: username, request: .responses(responses.values), delegate: server))
+    }
+
+    private func interactiveResponse(username: String, request: NIOSSHUserAuthenticationRequest.Request,
+                                     delegate: NIOSSHServerUserAuthenticationDelegate) -> EventLoopFuture<NIOSSHUserAuthenticationResponseMessage> {
+        let promise = loop.makePromise(of: NIOSSHUserAuthenticationOutcome.self)
+        let methods = delegate.supportedAuthenticationMethods
+        delegate.requestReceived(request: .init(username: username, serviceName: Self.nextServiceName, request: request),
+                                 responsePromise: promise)
+        return promise.futureResult.map { .init($0, supportedMethods: methods) }
     }
 }

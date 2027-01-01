@@ -6,6 +6,7 @@ import RemoteFilesCore
 struct ConnectionDraft: Equatable {
     var id = UUID()
     var name = "", host = "", username = "", port = "22", directory = ""
+    var authMethod = ConnectionAuthMethod.sshKey
     var identityID: UUID?
     var useJumpHost = false, jumpHost = "", jumpPort = "22", jumpUsername = ""
     var jumpIdentityID: UUID?
@@ -16,6 +17,7 @@ struct ConnectionDraft: Equatable {
         identityID = existing?.identityID ?? defaultIdentity
         jumpIdentityID = existing?.jumpHost?.identityID ?? identityID
         guard let existing else { return }
+        authMethod = existing.authMethod
         id = existing.id
         name = existing.name; host = existing.host; username = existing.username
         port = String(existing.port); directory = existing.startingDirectory
@@ -48,7 +50,7 @@ struct ConnectionDraft: Equatable {
     }
 
     var connection: ConnectionProfile? {
-        guard let identityID, let targetPort = Int(port), Self.directoryProblem(directory) == nil else { return nil }
+        guard authMethod != .sshKey || identityID != nil, let targetPort = Int(port), Self.directoryProblem(directory) == nil else { return nil }
         let hop: JumpHost?
         if useJumpHost {
             guard let jumpIdentityID, let hopPort = Int(jumpPort) else { return nil }
@@ -58,7 +60,7 @@ struct ConnectionDraft: Equatable {
         var profile = ConnectionProfile(id: id, name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                                  host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: targetPort,
                                  username: username.trimmingCharacters(in: .whitespacesAndNewlines), identityID: identityID,
-                                 usesTailscale: tailscale, jumpHost: hop,
+                                 authMethod: authMethod, usesTailscale: tailscale, jumpHost: hop,
                                  requiresPostQuantumKeyExchange: requirePostQuantum)
         // The initializer turns blank into ".". Keep the draft spelling for both Test and Save.
         // Only the remote SFTP server can resolve the account's home directory.
@@ -129,7 +131,8 @@ struct ConnectionEditor: View {
 
     static func problems(name: String, host: String, username: String, identityID: UUID?, port: String,
                          useJumpHost: Bool, jumpHost: String, jumpUsername: String, jumpIdentityID: UUID?,
-                         jumpPort: String, identities: [IdentityMetadata], directory: String = "") -> [Field: String] {
+                         jumpPort: String, identities: [IdentityMetadata], directory: String = "",
+                         authMethod: ConnectionAuthMethod = .sshKey) -> [Field: String] {
         var result: [Field: String] = [:]
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result[.name] = "Enter a display name." }
         result[.directory] = ConnectionDraft.directoryProblem(directory)
@@ -138,7 +141,7 @@ struct ConnectionEditor: View {
             if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || username.contains("\0") {
                 result[jump ? .jumpUsername : .username] = jump ? "Enter the jump account username." : "Enter the account username."
             }
-            if !identities.contains(where: { $0.id == identity }) {
+            if (jump || authMethod == .sshKey), !identities.contains(where: { $0.id == identity }) {
                 result[jump ? .jumpIdentity : .identity] = jump ? "Choose an available key for the jump host." : "Choose an available SSH key."
             }
             if !(1...65535).contains(Int(port) ?? 0) {
@@ -167,7 +170,7 @@ struct ConnectionEditor: View {
         let problems = Self.problems(name: draft.name, host: draft.host, username: draft.username, identityID: draft.identityID, port: draft.port,
                                     useJumpHost: draft.useJumpHost, jumpHost: draft.jumpHost, jumpUsername: draft.jumpUsername,
                                     jumpIdentityID: draft.jumpIdentityID, jumpPort: draft.jumpPort, identities: model.metadata.identities,
-                                    directory: draft.directory)
+                                    directory: draft.directory, authMethod: draft.authMethod)
         let showHints = edited || existing != nil || installWhenSaving
         Form {
             Section {
@@ -187,29 +190,48 @@ struct ConnectionEditor: View {
                 Text("Leave the directory blank to start in the account’s home folder, or enter a full path such as /srv/files.")
             }
             .disabled(testing)
-            Section("SSH identity") {
-                if model.metadata.identities.isEmpty {
-                    Text("Generate a new key, or import one you already use.").font(.footnote).foregroundStyle(.secondary)
-                } else {
-                    Picker("Choose Existing Key", selection: $draft.identityID) {
-                        Text("Choose a key").tag(nil as UUID?)
-                        ForEach(model.metadata.identities) { key in Text(key.name).tag(Optional(key.id)) }
-                    }
-                    .accessibilityHint(showHints ? (problems[.identity] ?? "") : "")
+            Section {
+                Picker("Authentication", selection: $draft.authMethod) {
+                    Text("SSH Key").tag(ConnectionAuthMethod.sshKey)
+                    Text("Password").tag(ConnectionAuthMethod.password)
+                    Text("Interactive (2FA)").tag(ConnectionAuthMethod.keyboardInteractive)
                 }
-                if showHints { hint(problems[.identity]) }
-                NavigationLink("Generate or Import Key") {
-                    KeyManagerView(model: model) { draft.createdKey($0) }
-                }
-                if !draft.useJumpHost {
-                    Toggle("Install Public Key When Saving", isOn: $installWhenSaving)
-                    if installWhenSaving {
-                        Text("You’ll enter the account’s password once to add the key to the server. The connection is saved after that.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
+            } footer: {
+                switch draft.authMethod {
+                case .sshKey:
+                    Text("If the server requires a second factor, you’ll be asked after the key is accepted.")
+                case .password:
+                    Text("Your account password is never saved. Browsing can reuse it during this foreground session. Test Connection asks separately.")
+                case .keyboardInteractive:
+                    Text("Answer the server’s questions when you connect. Passwords and codes entered here are never saved or reused.")
                 }
             }
             .disabled(testing)
+            if draft.authMethod == .sshKey {
+                Section("SSH identity") {
+                    if model.metadata.identities.isEmpty {
+                        Text("Generate a new key, or import one you already use.").font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Picker("Choose Existing Key", selection: $draft.identityID) {
+                            Text("Choose a key").tag(nil as UUID?)
+                            ForEach(model.metadata.identities) { key in Text(key.name).tag(Optional(key.id)) }
+                        }
+                        .accessibilityHint(showHints ? (problems[.identity] ?? "") : "")
+                    }
+                    if showHints { hint(problems[.identity]) }
+                    NavigationLink("Generate or Import Key") {
+                        KeyManagerView(model: model) { draft.createdKey($0) }
+                    }
+                    if !draft.useJumpHost {
+                        Toggle("Install Public Key When Saving", isOn: $installWhenSaving)
+                        if installWhenSaving {
+                            Text("You’ll enter the account’s password once to add the key to the server. The connection is saved after that.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .disabled(testing)
+            }
             Section {
                 DisclosureGroup("Advanced", isExpanded: $advancedExpanded) {
                     LabeledContent("SSH port") {
@@ -238,6 +260,11 @@ struct ConnectionEditor: View {
                         }
                         .accessibilityHint(problems[.jumpIdentity] ?? "")
                         hint(problems[.jumpIdentity])
+                        if draft.authMethod != .sshKey {
+                            NavigationLink("Generate or Import Jump Key") {
+                                KeyManagerView(model: model) { draft.jumpIdentityID = $0.id }
+                            }
+                        }
                         Text("Connects through another SSH server first. It must allow TCP forwarding and look up the hostname above.")
                             .font(.footnote).foregroundStyle(.secondary)
                         if existing?.jumpHost != nil {
@@ -259,9 +286,11 @@ struct ConnectionEditor: View {
                 DisclosureGroup("Before you connect") {
                     Group {
                         Text("The account needs SSH access with SFTP. Browsing and searching are read-only. RemoteFiles changes files only when you ask.")
-                        Text(draft.useJumpHost
-                             ? "Add the key to each server from SSH Keys → Install Public Key on Server."
-                             : "To set up the key, turn on Install Public Key When Saving, or add the public key to the account’s ~/.ssh/authorized_keys yourself.")
+                        if draft.authMethod == .sshKey {
+                            Text(draft.useJumpHost
+                                 ? "Add the key to each server from SSH Keys → Install Public Key on Server."
+                                 : "To set up the key, turn on Install Public Key When Saving, or add the public key to the account’s ~/.ssh/authorized_keys yourself.")
+                        }
                         Text("Using Tailscale? Enter the server’s MagicDNS name or Tailscale IP address.")
                     }
                     .font(.footnote).foregroundStyle(.secondary)
@@ -271,6 +300,7 @@ struct ConnectionEditor: View {
         .scrollDismissesKeyboard(.interactively)
         .onChange(of: [draft.name, draft.host, draft.username, draft.directory, draft.port]) { edited = true }
         .onChange(of: nameFocused) { if !nameFocused { edited = true } }
+        .onChange(of: draft.authMethod) { installWhenSaving = false }
         .onChange(of: draft.identityID) { previous, _ in if previous != nil { edited = true } }
         .navigationTitle(existing == nil ? "Add Connection" : "Edit Connection")
         .navigationBarTitleDisplayMode(.inline)
@@ -279,7 +309,7 @@ struct ConnectionEditor: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") {
                     guard let value = connection, valid, !saving, !testing else { return }
-                    if installWhenSaving && !draft.useJumpHost,
+                    if value.authMethod == .sshKey && installWhenSaving && !draft.useJumpHost,
                        let identity = model.metadata.identities.first(where: { $0.id == value.identityID }) {
                         installation = ConnectionKeySetup(profile: value, identity: identity)
                     } else {
@@ -292,6 +322,7 @@ struct ConnectionEditor: View {
                onDismiss: { test?.promptDismissed() }) { prompt in
             if let test { ConnectionTestPrompt(model: model, test: test, prompt: prompt) }
         }
+        .signInSheet(test?.signIn)
         .sheet(item: $installation, onDismiss: {
             if let profile = pendingInstallSave {
                 pendingInstallSave = nil
@@ -304,10 +335,11 @@ struct ConnectionEditor: View {
                     installation = nil
                 }
             }
+            .coversKeyboardCommands()
         }
         .onChange(of: draft) { cancelTest() }
         .onChange(of: scenePhase) { if scenePhase == .background { cancelTest() } }
-        .onDisappear { if test?.prompt == nil { cancelTest() } }
+        .onDisappear { if test?.prompt == nil, test?.signIn.request == nil { cancelTest() } }
         .confirmationDialog("Forget this jump host’s trusted key?", isPresented: $resetJumpTrust, titleVisibility: .visible) {
             Button("Reset Jump Host Trust", role: .destructive) {
                 guard let existing else { return }
@@ -414,6 +446,7 @@ struct ConnectionTestPrompt: View {
     typealias Service = RemoteFileService & KeyExchangeReporting & RemoteFileSessionClosing
     let profile: ConnectionProfile
     let identities: IdentityStore
+    let signIn: SSHSignInCoordinator
     private let service: any Service
     private(set) var operation: Task<Void, Never>?
     private(set) var running = false
@@ -426,11 +459,14 @@ struct ConnectionTestPrompt: View {
          service: (any Service)? = nil) {
         self.profile = profile
         self.identities = identities
+        let signIn = SSHSignInCoordinator()
+        self.signIn = signIn
         self.service = service ?? SFTPRemoteFileService(identityStore: identities, trustStore: model.trust,
-                                                        metadataStore: model.metadataStore)
+                                                        metadataStore: model.metadataStore, credentials: signIn.makeCredentials())
     }
 
     func start() {
+        signIn.foreground = true
         running = true
         operation = Task {
             do {
@@ -454,6 +490,8 @@ struct ConnectionTestPrompt: View {
                 guard !Task.isCancelled else { return }
                 if !(error is CancellationError) { failure = Failure(error, profile: profile) }
             }
+            signIn.foreground = false
+            signIn.cancel()
             running = false
         }
     }
@@ -484,6 +522,8 @@ struct ConnectionTestPrompt: View {
     func cancel() {
         guard running else { return }
         operation?.cancel()
+        signIn.foreground = false
+        signIn.cancel()
         running = false
         prompt = nil
         // Don't wait for a blocked listing or system prompt to cooperate with cancellation.

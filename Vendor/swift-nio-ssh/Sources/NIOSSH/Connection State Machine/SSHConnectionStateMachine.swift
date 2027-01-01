@@ -345,6 +345,16 @@ struct SSHConnectionStateMachine {
                 self.state = .userAuthentication(state)
                 return result
 
+            case .userAuthInfoRequest(let challenge):
+                let future = try state.userAuthStateMachine.receiveChallenge(challenge)
+                self.state = .userAuthentication(state)
+                return .possibleFutureMessage(future)
+
+            case .userAuthInfoResponse(let responses):
+                let result = try state.receiveResponses(responses)
+                self.state = .userAuthentication(state)
+                return result
+
             case .userAuthRequest(let message):
                 let result = try state.receiveUserAuthRequest(message)
                 self.state = .userAuthentication(state)
@@ -899,6 +909,16 @@ struct SSHConnectionStateMachine {
 
             case .userAuthFailure(let message):
                 try state.writeUserAuthFailure(message, into: &buffer)
+                self.state = .userAuthentication(state)
+
+            case .userAuthInfoRequest(let challenge):
+                try state.userAuthStateMachine.sendChallenge(challenge)
+                try state.serializer.serialize(message: message, to: &buffer)
+                self.state = .userAuthentication(state)
+
+            case .userAuthInfoResponse(let responses):
+                try state.userAuthStateMachine.sendResponses(responses)
+                try state.serializer.serialize(message: message, to: &buffer)
                 self.state = .userAuthentication(state)
 
             case .userAuthPKOK(let message):

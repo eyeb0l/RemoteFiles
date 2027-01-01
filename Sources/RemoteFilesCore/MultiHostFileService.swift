@@ -25,8 +25,9 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
 
     public init(make: @escaping @Sendable () -> SFTPRemoteFileService) { self.make = make }
 
-    public convenience init(identityStore: IdentityStore, trustStore: HostTrustStore, metadataStore: MetadataStore) {
-        self.init { SFTPRemoteFileService(identityStore: identityStore, trustStore: trustStore, metadataStore: metadataStore) }
+    public convenience init(identityStore: IdentityStore, trustStore: HostTrustStore, metadataStore: MetadataStore,
+                            credentials: SSHSessionCredentials = .init()) {
+        self.init { SFTPRemoteFileService(identityStore: identityStore, trustStore: trustStore, metadataStore: metadataStore, credentials: credentials) }
     }
 
     /// A folder has its own session and pins. It must never borrow the connection

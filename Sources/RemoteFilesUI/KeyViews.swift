@@ -424,6 +424,104 @@ enum BiometricUnlock {
     static var orPasscode: String { name.map { "\($0) or the device passcode" } ?? "The device passcode" }
 }
 
+extension View {
+    func signInSheet(_ coordinator: SSHSignInCoordinator?, active: Bool = true) -> some View {
+        sheet(item: Binding(get: { active ? coordinator?.request : nil }, set: { _ in })) { request in
+            NavigationStack {
+                if let coordinator { SSHSignInView(coordinator: coordinator, request: request).id(request.id) }
+            }
+            .interactiveDismissDisabled()
+            .privacySensitive()
+            .coversKeyboardCommands()
+        }
+    }
+}
+
+private struct SSHSignInView: View {
+    let coordinator: SSHSignInCoordinator
+    let request: SSHSignInPrompt
+    @Environment(\.scenePhase) private var phase
+    @State private var answers: [String]
+
+    init(coordinator: SSHSignInCoordinator, request: SSHSignInPrompt) {
+        self.coordinator = coordinator
+        self.request = request
+        _answers = State(initialValue: Array(repeating: "", count: request.fields.count))
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                if request.isJumpHost { Label("Jump Host", systemImage: "arrow.triangle.branch") }
+                LabeledContent("Account", value: request.username)
+                LabeledContent("Server", value: request.endpoint.displayName)
+            } footer: {
+                Text("Only enter account sign-in details here. Never enter an SSH private-key passphrase.")
+            }
+            if request.isPassword {
+                Section {
+                    SecureField("Account password", text: $answers[0])
+                } footer: {
+                    Text("Your account password is never saved. It stays in memory for this foreground session.")
+                }
+            } else {
+                Section {
+                    if !request.name.isEmpty { Text(verbatim: request.name).font(.headline) }
+                    if !request.instruction.isEmpty { Text(verbatim: request.instruction) }
+                    if request.fields.isEmpty {
+                        ProgressView("Waiting for the server…")
+                    }
+                    ForEach(request.fields.indices, id: \.self) { index in
+                        let field = request.fields[index]
+                        let label = field.label.isEmpty ? "Response \(index + 1)" : field.label
+                        VStack(alignment: .leading) {
+                            Text(verbatim: label)
+                            if field.echo {
+                                TextField("Visible response", text: $answers[index])
+                                    .accessibilityLabel(label + ", visible response")
+                            } else {
+                                SecureField("Private response", text: $answers[index]).accessibilityLabel(label)
+                            }
+                        }
+                    }
+                } header: { Text("Challenge from server") } footer: {
+                    Text("The server supplies these instructions and chooses which responses are visible. Responses are never saved or reused.")
+                }
+                if !coordinator.earlierNotices.isEmpty {
+                    Section("Earlier notices") {
+                        ForEach(coordinator.earlierNotices) { round in
+                            if !round.name.isEmpty { Text(verbatim: round.name).font(.headline) }
+                            if !round.instruction.isEmpty { Text(verbatim: round.instruction) }
+                        }
+                    }
+                }
+            }
+            if oversized { Text("Each response must fit in 2,048 UTF-8 bytes.").foregroundStyle(.red) }
+        }
+        .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+        .navigationTitle(request.isPassword ? "Sign In to \(request.endpoint.host)" : "Interactive Sign-In (2FA)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel") { finish(nil) } }
+            if !request.fields.isEmpty {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(request.isPassword ? "Sign In" : "Continue") { finish(answers) }
+                        .disabled(oversized || (request.isPassword && answers[0].isEmpty))
+                }
+            }
+        }
+        .onAppear { coordinator.noticeAppeared(request.id) }
+        .onDisappear { finish(nil) }
+        .onChange(of: phase) { _, phase in if phase == .background { finish(nil) } }
+    }
+
+    private var oversized: Bool { answers.contains { $0.utf8.count > 2048 } }
+    private func finish(_ value: [String]?) {
+        answers = Array(repeating: "", count: request.fields.count)
+        coordinator.finish(request.id, answers: value)
+    }
+}
+
 struct UnlockKeyView: View {
     let model: AppModel
     let identity: IdentityMetadata

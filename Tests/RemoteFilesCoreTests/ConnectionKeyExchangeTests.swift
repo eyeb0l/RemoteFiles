@@ -11,12 +11,27 @@ final class ConnectionKeyExchangeTests: XCTestCase {
          "identityID":"\#(UUID().uuidString)","startingDirectory":".","usesTailscale":false}
         """#
         let profile = try JSONDecoder().decode(ConnectionProfile.self, from: Data(older.utf8))
+        XCTAssertEqual(profile.authMethod, .sshKey)
+        XCTAssertEqual(profile.identityIDs, [try XCTUnwrap(profile.identityID)])
         XCTAssertFalse(profile.requiresPostQuantumKeyExchange)
         XCTAssertNil(profile.jumpHost)
 
         var required = profile; required.requiresPostQuantumKeyExchange = true
         required.jumpHost = JumpHost(host: "bastion.example", username: "iris", identityID: UUID())
         XCTAssertEqual(try JSONDecoder().decode(ConnectionProfile.self, from: JSONEncoder().encode(required)), required)
+    }
+
+    func testSessionMethodsSaveNoKeyAndKeepJumpIdentitySeparate() throws {
+        let hop = JumpHost(host: "jump.example", username: "jump", identityID: UUID())
+        for method in [ConnectionAuthMethod.password, .keyboardInteractive] {
+            let profile = ConnectionProfile(name: "Files", host: "files.example", username: "reader", authMethod: method, jumpHost: hop)
+            XCTAssertTrue(profile.hasValidSSHEndpoints)
+            XCTAssertEqual(profile.identityIDs, [hop.identityID])
+            let data = try JSONEncoder().encode(profile)
+            XCTAssertNil(try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])["identityID"])
+            XCTAssertEqual(try JSONDecoder().decode(ConnectionProfile.self, from: data), profile)
+        }
+        XCTAssertFalse(ConnectionProfile(name: "Files", host: "files.example", username: "reader").hasValidSSHEndpoints)
     }
 
     /// Installing a key from a connection keeps its requirement while the target is that server, however its

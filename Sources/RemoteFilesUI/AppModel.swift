@@ -47,6 +47,139 @@ private final class DownloadSceneRegistration {
     }
 }
 
+/// One sheet per window. Keep a login's rounds together, then offer the
+/// next waiting transport its turn. Each cancellation belongs to one request.
+@MainActor @Observable
+final class SSHSignInCoordinator {
+    var foreground = false
+    private(set) var request: SSHSignInPrompt?
+    private(set) var earlierNotices: [SSHSignInPrompt] = []
+    @ObservationIgnored weak var credentials: SSHSessionCredentials?
+    @ObservationIgnored private var waiting: CheckedContinuation<[String], Error>?
+
+    private struct Waiter {
+        let prompt: SSHSignInPrompt
+        let continuation: CheckedContinuation<[String], Error>
+    }
+    @ObservationIgnored private var queue: [Waiter] = []
+    @ObservationIgnored private var owner: (login: UUID, connection: UUID)?
+    var queuedCount: Int { queue.count }
+
+    func makeCredentials() -> SSHSessionCredentials {
+        let credentials = SSHSessionCredentials(dismissNotice: { [weak signIn = self] id in
+            Task { @MainActor in signIn?.dismissNotice(id) }
+        }, loginEnded: { [weak signIn = self] id in
+            Task { @MainActor in signIn?.loginEnded(id) }
+        }) { [weak signIn = self] request in
+            guard let signIn else { throw CancellationError() }
+            return try await signIn.ask(request)
+        }
+        self.credentials = credentials
+        return credentials
+    }
+
+    func ask(_ request: SSHSignInPrompt) async throws -> [String] {
+        guard foreground else { throw CancellationError() }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation {
+                let waiter = Waiter(prompt: request, continuation: $0)
+                if waiting == nil, (self.request?.login ?? owner?.login ?? request.login) == request.login {
+                    present(waiter)
+                } else {
+                    queue.append(waiter)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.finish(request.id, answers: nil) }
+        }
+    }
+
+    private func present(_ waiter: Waiter) {
+        let prompt = waiter.prompt
+        if let previous = request, previous.endpoint == prompt.endpoint {
+            if earlierNotices.count == 8 { earlierNotices.removeFirst() }
+            earlierNotices.append(previous)
+        } else {
+            earlierNotices.removeAll()
+        }
+        waiting = waiter.continuation
+        request = prompt
+    }
+
+    private func presentNext() {
+        guard foreground, request == nil, owner == nil, !queue.isEmpty else { return }
+        present(queue.removeFirst())
+    }
+
+    func loginEnded(_ id: UUID) {
+        guard owner?.login == id else { return }
+        owner = nil
+        presentNext()
+    }
+
+    /// Reply once the notice is visible. Keep it on screen, with Cancel, even
+    /// when the server is waiting for approval and never sends another question.
+    func noticeAppeared(_ id: UUID) {
+        guard let request, request.id == id, request.fields.isEmpty, foreground, let waiting else { return }
+        self.waiting = nil
+        waiting.resume(returning: [])
+    }
+
+    func dismissNotice(_ id: UUID) {
+        guard request?.id == id, request?.fields.isEmpty == true else { return }
+        request = nil
+        earlierNotices.removeAll()
+        let continuation = waiting
+        waiting = nil
+        continuation?.resume(throwing: CancellationError())
+        presentNext()
+    }
+
+    func finish(_ id: UUID, answers: [String]?) {
+        if let index = queue.firstIndex(where: { $0.prompt.id == id }) {
+            queue.remove(at: index).continuation.resume(throwing: CancellationError())
+            return
+        }
+        guard let current = request, current.id == id else { return }
+        if current.fields.isEmpty {
+            owner = nil
+            credentials?.cancelNotice(current)
+            dismissNotice(id)
+            return
+        }
+        guard let waiting else { return }
+        self.waiting = nil
+        request = nil
+        earlierNotices.removeAll()
+        if let answers, foreground {
+            // A submitted password can be followed immediately by another factor.
+            if credentials?.isSigningIn(current.login) == true {
+                owner = (current.login, current.profile.id)
+            }
+            waiting.resume(returning: answers)
+        } else {
+            owner = nil
+            waiting.resume(throwing: CancellationError())
+        }
+        presentNext()
+    }
+
+    func cancel(connection: UUID? = nil) {
+        queue.removeAll { waiter in
+            guard connection == nil || waiter.prompt.profile.id == connection else { return false }
+            waiter.continuation.resume(throwing: CancellationError())
+            return true
+        }
+        if connection == nil || owner?.connection == connection { owner = nil }
+        if let request, connection == nil || connection == request.profile.id {
+            finish(request.id, answers: nil)
+        } else {
+            presentNext()
+        }
+    }
+}
+
 /// The decision belongs to the window that asked it. Keep what the buttons
 /// and message refer to, even if a sibling edits the library or the queue.
 struct ConnectionRemoval: Identifiable, Sendable {
@@ -143,6 +276,8 @@ final class AppModel {
             }
         }
     }
+    let signIn: SSHSignInCoordinator
+    let credentials: SSHSessionCredentials
     let metadataStore: MetadataStore
     let readingPositions: ReadingPositionStore
     let searchIndexDirectory: URL
@@ -494,7 +629,9 @@ final class AppModel {
     var isForeground = true {
         didSet {
             guard isForeground != oldValue else { return }
+            signIn.foreground = isForeground
             if !isForeground {
+                clearCredentials()
                 // The scene relay calls this synchronously. No worker may hand
                 // a slot to its next file while the background close is queued.
                 downloads?.setForeground(false, sceneID: downloadSceneRegistration?.id)
@@ -504,6 +641,11 @@ final class AppModel {
             guard !demo else { return }
             folderSession?.foregroundChanged(isForeground)
         }
+    }
+
+    func clearCredentials(_ connection: UUID? = nil) {
+        credentials.clear(connection: connection)
+        signIn.cancel(connection: connection)
     }
     private(set) var isDisconnecting = false
     private var disconnectWork: Task<Void, Never>?
@@ -530,6 +672,10 @@ final class AppModel {
          preferences: UserDefaults = .standard, identities suppliedStore: IdentityStore? = nil,
          initiallyForeground: Bool = true, folderSession suppliedFolderSession: FolderTransferSession? = nil) throws {
         let identities = suppliedStore ?? IdentityStore.shared(directory: directory)
+        let signIn = SSHSignInCoordinator()
+        signIn.foreground = initiallyForeground
+        self.signIn = signIn
+        self.credentials = signIn.makeCredentials()
         self.isForeground = initiallyForeground
         searchIndexDirectory = directory.appendingPathComponent("SearchIndexes-v1", isDirectory: true)
         sortStore = FolderSortStore.shared(directory: directory, preferences: preferences)
@@ -548,18 +694,18 @@ final class AppModel {
         trust = try HostTrustStore.shared(fileURL: directory.appendingPathComponent("known-hosts-v1.json"))
         self.publicKeyInstaller = publicKeyInstaller ?? SSHPublicKeyInstaller(trust: trust)
         // One session for each server, so opening a second leaves the first connected.
-        connectionService = fileService ?? CoalescingFileService(base: MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore))
+        connectionService = fileService ?? CoalescingFileService(base: MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore, credentials: credentials))
         service = connectionService
-        downloadTransport = fileService ?? SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore)
+        downloadTransport = fileService ?? SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore, credentials: credentials)
         transferTransport = fileService.map { $0 as? any RemoteFileUploading }
-            ?? MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore)
+            ?? MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore, credentials: credentials)
         if fileService != nil {
             // An injected browser must never gain a route to a real server.
             folderSession = suppliedFolderSession
             folderTransferError = nil
         } else {
             do {
-                folderSession = try FolderTransferSession(directory: directory, identities: identities, trust: trust, metadata: metadataStore)
+                folderSession = try FolderTransferSession(directory: directory, identities: identities, trust: trust, metadata: metadataStore, credentials: credentials)
                 folderTransferError = nil
             } catch {
                 folderSession = nil
@@ -575,6 +721,7 @@ final class AppModel {
         Self.windows.add(self)
     }
     deinit {
+        credentials.clear()
         // A scene may be discarded without a background callback. Selectively lock any keys
         // no surviving foreground window is using or unlocking, or clear all when none remain.
         Task { @MainActor [identities, metadataStore, folderSession] in
@@ -651,6 +798,7 @@ final class AppModel {
         // A connection edited or removed elsewhere is treated as one edited or removed here: what
         // was read through its old settings isn't shown under the new ones, and its session ends.
         guard !affected.isEmpty else { return }
+        for id in affected { clearCredentials(id) }
         // Its downloads stop as they did in the window that changed it. That window stopped those it knew of;
         // these are any this one started on the connection as it was, before it heard. A download started on the
         // connection as it is now goes on, however late this window hears.
@@ -1377,6 +1525,11 @@ final class AppModel {
     /// Every way of resetting trust comes through here. Returns whether the key was forgotten.
     /// `profile` is the connection it was asked from, whose indexes go whether or not it is saved.
     @discardableResult func resetTrust(endpoint: HostEndpoint, of profile: ConnectionProfile? = nil) async -> Bool {
+        for window in Self.windows.allObjects where window.trust === trust {
+            for connection in window.metadata.connections where HostEndpoint.all(of: connection).contains(endpoint) {
+                window.clearCredentials(connection.id)
+            }
+        }
         let release = holdTransfers(includingFiles: true) { HostEndpoint.all(of: $0).contains(endpoint) }
         defer { release() }
         let reason = "This server's trusted key was forgotten. Retry to check it again and continue."
@@ -1524,7 +1677,9 @@ final class AppModel {
         connectionFailureRevisions[profile.id, default: 0] += 1
         connectionStates[profile.id] = Self.disconnectedState
         if folderUploadReview?.request.item.profile.id == profile.id { folderUploadReview = nil }
-        if (error as? IdentityError) == .hardwareKeyDeclined {
+        if case RemoteFileError.authenticationFailed = error {
+            declinedConfirmations.insert(profile.id)
+        } else if (error as? IdentityError) == .hardwareKeyDeclined {
             declinedConfirmations.insert(profile.id)
         } else {
             declinedConfirmations.remove(profile.id)
@@ -1615,6 +1770,7 @@ final class AppModel {
     /// does, and keeps new folder transfers out of every window until the worker has drained.
     private func closeConnections(preservingDownloads: Bool, preservingTransfers: Bool?, preservingFolders: Bool?,
                                   keepingListings: Bool, keepingKeys: Bool) async -> Task<Void, Never>? {
+        clearCredentials()
         folderUploadReview = nil
         let stopFolders = !(preservingFolders ?? preservingDownloads)
         let stoppingFolder = stopFolders ? activeFolder : nil
@@ -1711,6 +1867,7 @@ final class AppModel {
         await identities.clearSession(keeping: retained)
     }
     private func endBrowsing(_ id: UUID) {
+        clearCredentials(id)
         indexUpdates.cancel(connection: id)
         routes.removeAll { $0.connectionID == id }
         parkedRoutes[id] = nil; hostOrder.removeAll { $0 == id }
@@ -1820,7 +1977,7 @@ final class AppModel {
         // shown; an explicit disconnect forgets them.
         if keepingListings {
             documents.removeAll(); documentOrder.removeAll()
-            for profile in metadata.connections where profile.identityIDs.contains(where: { id in
+            for profile in metadata.connections where profile.authMethod != .sshKey || profile.identityIDs.contains(where: { id in
                 metadata.identities.contains { $0.id == id && $0.needsInteractiveUnlock }
             }) { forgetListings(of: profile.id) }
             for key in directories.keys { directories[key]?.storedAt = nil }

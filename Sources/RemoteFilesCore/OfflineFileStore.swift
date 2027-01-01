@@ -27,7 +27,7 @@ public struct OfflinePin: Identifiable, Codable, Hashable, Sendable {
     /// Display names and setup tips do not change a route. Accounts, keys, roots and bastions do.
     public static func routeKey(_ profile: ConnectionProfile) -> String {
         var parts = [profile.id.uuidString, profile.host.lowercased(), String(profile.port), profile.username,
-                     profile.identityID.uuidString, profile.startingDirectory]
+                     profile.authenticationScope, profile.startingDirectory]
         if let hop = profile.jumpHost {
             parts += ["jump", hop.host.lowercased(), String(hop.port), hop.username, hop.identityID.uuidString]
         }
