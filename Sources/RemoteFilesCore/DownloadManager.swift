@@ -226,6 +226,12 @@ struct SmallDownloadPacing {
         default: reset(inconsistent: id)
         }
     }
+    /// Grouping starts only helps a lane whose round trips could earn a wider window. Without an accepted
+    /// sample, including after a reset, this file cannot count towards one either.
+    func couldEarnWidening(_ id: UUID, in window: Window) -> Bool {
+        guard case .arrived(let sample)? = reads[id] else { return false }
+        return sample.latency >= window.minimumLatency
+    }
     /// Arrival evidence can only veto a refill. Retain it across CLOSEs so the fastest
     /// sixteen finishes cannot hide a slower tail. Timestamps precede the main-actor hop.
     private mutating func recordArrival(_ sample: Sample, in window: Window) {
@@ -441,6 +447,11 @@ public final class DownloadManager {
         var runs: [UUID: Task<Void, Never>] = [:]
         var reserved: [UUID: Int] = [:]
         var pacing = SmallDownloadPacing()
+        /// A final progress report follows CLOSE, but the worker still owns its reservation.
+        /// Only a validated return can join FinishingTurns or contribute a completed sample.
+        /// Files on short round trips are left out, so their refills never wait for the group.
+        var acknowledgedCloses: [UUID: SmallDownloadPacing.Window] = [:]
+        var refillAfterYield: UUID?
         var takesMore = true
         /// OPENs can race. Any of the participants in a wider window could be the one refused by the server.
         var widened: Set<UUID> = []
@@ -871,12 +882,21 @@ public final class DownloadManager {
         return true
     }
     /// The caller saves the new running set synchronously, before any of its workers can run.
-    private func fill(after drained: Lane?) -> Bool {
+    private func fill(after drained: Lane?, finishing: UUID? = nil) -> Bool {
         var changed = false, deviceBudget: Int?
         while isForeground, !stopped, cleanupBlockedIDs.isEmpty, let item = items.first(where: { $0.state == .queued }) {
             if let lane, lane !== drained {
                 guard lane.overlapped, lane.takesMore, lane.serves(item, by: contexts[item.id]?.service),
                       let share = share(of: item), fits(item, share: share, in: lane, deviceBudget: &deviceBudget) else { break }
+                // Don't send one file ahead of its group while the other closed workers are
+                // returning to this actor. Never wait for an outstanding READ or CLOSE.
+                // Sixteen files of at most 12 KiB fit the ordinary listed-byte budget.
+                if !changed, let finishing, canAdapt, !lane.reserved.isEmpty, lane.reserved.count < Self.filesAtOnce,
+                   let window = lane.acknowledgedCloses[finishing], SmallDownloadPacing.Window(item.expectedBytes) == window,
+                   lane.reserved.keys.allSatisfy({ lane.acknowledgedCloses[$0] == window }) {
+                    lane.refillAfterYield = finishing
+                    break
+                }
                 begin(item, limit: share, deviceCapped: false, in: lane)
             } else if let share = share(of: item), fits(item, share: share, in: nil, deviceBudget: &deviceBudget),
                       let service = contexts[item.id]?.service {
@@ -947,6 +967,14 @@ public final class DownloadManager {
             await self?.transfer(item, limit: limit, deviceCapped: deviceCapped, onFailure: onFailure, in: lane)
             // Whatever else is waiting for the main actor goes first, and files that arrived meanwhile join the line.
             await Task.yield()
+            if lane.refillAfterYield == item.id {
+                lane.refillAfterYield = nil
+                // A validated waiter will refill on its own turn. Otherwise recheck everything
+                // now, even if every remaining worker is still inside the transport.
+                if let self, self.lane === lane, lane.finishing.received.isEmpty, self.fill(after: nil) {
+                    self.saveCompletion(refilled: true)
+                }
+            }
             lane.finishing.nextTurn(after: item.id)
         }
     }
@@ -958,13 +986,15 @@ public final class DownloadManager {
             try FileManager.default.createTransferDirectory(at: jobDirectory(item.id))
             let target = fileURL(item)
             let clock = lane.overlapped && canAdapt ? pacingClock : nil
-            let progress: DownloadProgressHandler = { [weak self] progress in
+            let progress: DownloadProgressHandler = { [weak self, weak lane] progress in
                 // Timestamp data before waiting on the main actor, which may be busy saving other files.
                 let arrival = clock?()
-                await self?.updateProgress(progress, id: item.id, at: arrival)
+                guard let lane else { return }
+                await self?.updateProgress(progress, id: item.id, at: arrival, in: lane)
             }
-            let started: ManagedDownloadStartHandler = { [weak self] version, offset in
-                await self?.recordStart(version: version, offset: offset, id: item.id)
+            let started: ManagedDownloadStartHandler = { [weak self, weak lane] version, offset in
+                guard let lane else { return }
+                await self?.recordStart(version: version, offset: offset, id: item.id, in: lane)
             }
             let remote: RemoteEntry
             if lane.overlapped, let batch = lane.batch, let sharing = service as? any OverlappedRemoteFileDownloading {
@@ -1117,13 +1147,9 @@ public final class DownloadManager {
         // While others wait their turn to finish, the last of them fills every place at once: one look at the free
         // storage and one save, rather than one of each per file.
         let next = state == .completed && !removeWhenFinished.contains(item.id)
-            && lane.finishing.received.isEmpty && fill(after: nil)
-        if state == .completed {
-            persist()
-            // A refill used to make a second save. Keep that chance to recover a failed write.
-            if next, persistenceError != nil { persist() }
-            if next { updateStatus(); didChange?() }
-        }
+            && lane.finishing.received.isEmpty && fill(after: nil, finishing: item.id)
+        lane.acknowledgedCloses.removeValue(forKey: item.id)
+        if state == .completed { saveCompletion(refilled: next) }
         if !lane.reserved.isEmpty {
             lane.runs.removeValue(forKey: item.id)
             leave(item.id)
@@ -1147,6 +1173,13 @@ public final class DownloadManager {
         lane.takesMore = false
         updateStatus()
         return true
+    }
+    private func saveCompletion(refilled: Bool) {
+        persist()
+        // Keep the refill's second chance to save a completion before yielding,
+        // even when the next worker will start on a later turn.
+        if persistenceError != nil, refilled || lane?.refillAfterYield != nil { persist() }
+        if refilled { updateStatus(); didChange?() }
     }
     private func close(_ item: ManagedDownload, in lane: Lane) async {
         let service = lane.service
@@ -1225,10 +1258,12 @@ public final class DownloadManager {
     /// Persist which remote version the destination now holds before any of its bytes arrive,
     /// so bytes kept after an interruption are never attributed to a different version.
     /// Files opened together share one save, which each waits for.
-    private func recordStart(version: RemoteFileVersion?, offset: UInt64, id: UUID) async {
-        guard let index = index(id), isActive(id), items[index].state == .downloading || items[index].state == .paused else { return }
-        lane?.opened.insert(id)
-        if let lane, lane.overlapped, canAdapt {
+    private func recordStart(version: RemoteFileVersion?, offset: UInt64, id: UUID, in lane: Lane) async {
+        // A retry reuses the row ID, never the old lane's callbacks.
+        guard self.lane === lane, lane.reserved[id] != nil, let index = index(id), isActive(id),
+              items[index].state == .downloading || items[index].state == .paused else { return }
+        lane.opened.insert(id)
+        if lane.overlapped, canAdapt {
             lane.pacing.opened(id, version: version, offset: offset, listed: items[index].expectedBytes, at: pacingClock())
         }
         items[index].partialVersion = version; items[index].receivedBytes = offset
@@ -1244,17 +1279,26 @@ public final class DownloadManager {
         default: return true
         }
     }
-    private func updateProgress(_ progress: DownloadProgress, id: UUID, at arrival: ContinuousClock.Instant?) {
-        guard let index = index(id), items[index].state == .downloading else { return }
+    private func updateProgress(_ progress: DownloadProgress, id: UUID, at arrival: ContinuousClock.Instant?, in lane: Lane) {
+        guard self.lane === lane, lane.reserved[id] != nil, let index = index(id), items[index].state == .downloading else { return }
         let listed = items[index].expectedBytes
         let beforeRead = arrival != nil && !progress.isComplete && progress.receivedBytes == 0
             && progress.totalBytes == listed && SmallDownloadPacing.Window(listed) != nil
-        if let arrival, !beforeRead { lane?.pacing.observe(progress, id: id, listed: listed, at: arrival) }
+        if let arrival, !beforeRead {
+            lane.pacing.observe(progress, id: id, listed: listed, at: arrival)
+            // Match the opened version and the preceding payload report. Reaching the
+            // listed size alone still leaves the EOF probe and CLOSE outstanding.
+            if progress.isComplete, progress.totalBytes == listed, progress.receivedBytes == listed,
+               items[index].partialVersion?.size == listed, items[index].receivedBytes == listed,
+               let window = SmallDownloadPacing.Window(listed), lane.pacing.couldEarnWidening(id, in: window) {
+                lane.acknowledgedCloses[id] = window
+            }
+        }
         items[index].receivedBytes = progress.receivedBytes
         // Keep progress out of disk writes: persist at state transitions only.
         didChange?()
         // The transport has to wait for this callback before it can even issue the READ.
-        if beforeRead { lane?.pacing.observe(progress, id: id, listed: listed, at: pacingClock()) }
+        if beforeRead { lane.pacing.observe(progress, id: id, listed: listed, at: pacingClock()) }
     }
     private func updateStatus() {
         let pending = items.contains { $0.state == .queued || $0.state == .downloading }

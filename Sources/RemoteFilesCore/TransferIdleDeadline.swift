@@ -31,6 +31,8 @@ protocol ManagedRemoteFileDownloading: Sendable {
 /// Cancelling one leaves the others running: it stops asking, waits for its own replies and closes its own handle.
 /// Each still has its own path and version checks. The idle deadline is the channel's: bytes arriving for any of
 /// them count for all, since a server answers in turn and one file's first byte can wait behind the others'.
+/// Report `isComplete` only after EOF and a successful remote CLOSE. The queue can group its next
+/// starts using that hint. It still waits for the return and checks the local file before accepting it.
 protocol OverlappedRemoteFileDownloading: ManagedRemoteFileDownloading {
     /// `canonical` is for saved index results, whose root and path must remain exact canonical names.
     func downloadOverlappedFile(profile: ConnectionProfile, path: String, root: String, canonical: Bool, destination: URL, limit: Int,
