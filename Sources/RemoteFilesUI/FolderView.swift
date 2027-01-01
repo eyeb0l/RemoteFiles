@@ -167,6 +167,7 @@ struct FolderView: View {
     let profile: ConnectionProfile
     let requestedPath: String
     @State private var listing: FolderListing?
+    @State private var freshness = FolderFreshness.current
     @State private var displayedListingGeneration: Int
     @State private var visible: [FolderRow]
     /// Changes with `visible`, so its list compares in constant time.
@@ -181,7 +182,7 @@ struct FolderView: View {
     @State private var sort: FolderSortSelection
     @State private var applied = VisibleWork()
     @State private var refreshID = 0
-    @State private var requestID = UUID()
+    @State private var requestID = 0
     @State private var sortID = UUID()
     @State private var lastSessionRevision: Int
     @State private var lastRefreshID = 0
@@ -269,9 +270,38 @@ struct FolderView: View {
         filter.isEmpty ? ("This folder is empty", "folder", "Pull down to check for new files.")
             : ("No matching names", "magnifyingglass", "Filtering names in this folder only.")
     }
+    @ViewBuilder private var uploadActions: some View {
+        if model.supportsTransfers {
+            Button("Upload Files…", systemImage: "arrow.up.doc") { choosingUploads = true }
+                .disabled(listing == nil || !model.canTransfer)
+            Button("Upload Photos…", systemImage: "photo.on.rectangle") { choosingPhotos = true }
+                .disabled(listing == nil || !model.canTransfer || preparingPhotos)
+        }
+        if model.supportsFolderTransfers {
+            Button("Upload Folder…", systemImage: "folder.badge.plus") { chooseFolder() }
+                .disabled(listing == nil || !model.isForeground)
+                .accessibilityIdentifier("upload-folder")
+        }
+    }
+    @ViewBuilder private var connectionActions: some View {
+        Button("Connection Details", systemImage: "lock.shield") { showingConnectionDetails = true }
+        Button("Disconnect", systemImage: "network.slash") { Task { await model.disconnect(profile) } }
+    }
+    private var canSelect: Bool { listing != nil && !visible.isEmpty && !searchingSubfolders }
+    private var folderControls: some View {
+        FolderControls(status: model.demo ? "Demo" : model.connectionStates[profile.id] ?? "Disconnected",
+                       supportsUpload: model.supportsTransfers || model.supportsFolderTransfers,
+                       select: model.fileManager == nil ? nil : { startSelecting() }, canSelect: canSelect,
+                       connection: { connectionActions }, upload: { uploadActions })
+    }
     private var folderContent: some View {
         // One view, not a Group: a Group's lifecycle modifiers would run per branch.
         VStack(spacing: 0) {
+            // Keep controls outside the list's scrolling insets as its sections are replaced.
+            if !selecting && !searchPresented { folderControls }
+            if let listing, freshness != .current, !searchingSubfolders {
+                FolderListingAge(loadedAt: listing.loadedAt)
+            }
             if loading && listing == nil {
                 LoadingPlaceholder(label: "Connecting and opening folder…")
             } else if listing == nil {
@@ -297,9 +327,7 @@ struct FolderView: View {
             } else {
                 FolderRowList(rows: visible, revision: visibleRevision, selection: keyboardSelection, resolving: resolving,
                               marks: markRevision, empty: visible.isEmpty ? folderEmpty : nil, drop: fileDrop, refresh: {
-                    pullRefreshing = true
-                    await reload()
-                    pullRefreshing = false
+                    await reload(pulling: true)
                 }) { row in
                     link(for: row, subtitle: row.subtitle, manageable: true)
                 }
@@ -339,7 +367,7 @@ struct FolderView: View {
         // A failed first load explains itself in place.
         // Pulling to refresh has its own spinner.
         .contentStatus(progress: preparingPhotos ? "Preparing photos…" : listing != nil && loading && !pullRefreshing ? "Updating…" : nil,
-                       failure: listing == nil ? nil : error.map { "Couldn’t update this folder · \($0)" },
+                       failure: listing == nil ? nil : freshness.failure ?? error.map { "Couldn’t update this folder · \($0)" },
                        retry: { refreshID += 1 })
         .navigationTitle(RemotePath.displayName(RemotePath.name(of: path)))
         .navigationSubtitle(profile.name)
@@ -389,21 +417,13 @@ struct FolderView: View {
                                     .disabled(!canManage || !model.canEditFiles)
                             }
                             Button("Select", systemImage: "checkmark.circle") { startSelecting() }
-                                .disabled(listing == nil || visible.isEmpty || searchingSubfolders)
+                                .disabled(!canSelect)
                         }
                     }
                     if model.supportsTransfers || model.supportsFolderTransfers {
                         Section {
-                            if model.supportsTransfers {
-                                Button("Upload Files…", systemImage: "arrow.up.doc") { choosingUploads = true }
-                                    .disabled(listing == nil || !model.canTransfer)
-                                Button("Upload Photos…", systemImage: "photo.on.rectangle") { choosingPhotos = true }
-                                    .disabled(listing == nil || !model.canTransfer || preparingPhotos)
-                            }
+                            uploadActions
                             if model.supportsFolderTransfers {
-                                Button("Upload Folder…", systemImage: "folder.badge.plus") { chooseFolder() }
-                                    .disabled(listing == nil || !model.isForeground)
-                                    .accessibilityIdentifier("upload-folder")
                                 Button("Folder Transfers", systemImage: "folder") { model.sheet = .folderTransfers }
                                     .accessibilityIdentifier("folder-transfers")
                             }
@@ -430,8 +450,7 @@ struct FolderView: View {
                         }
                     }
                     Section {
-                        Button("Connection Details", systemImage: "lock.shield") { showingConnectionDetails = true }
-                        Button("Disconnect", systemImage: "network.slash") { Task { await model.disconnect(profile) } }
+                        connectionActions
                     }
                 } label: { Label("Folder actions", systemImage: "ellipsis") }
             }
@@ -1142,6 +1161,9 @@ struct FolderView: View {
     /// lists still show as they come, no two listings run at once, and the last always began after the last
     /// arrival. A listing that stalls holds up the next only until the transport's deadline ends it.
     private func keepListed() async {
+        // Disconnect changes the session while removing the route. Don't start an arrival
+        // observer whose initial value could reopen the folder once the close finishes.
+        guard !model.isDisconnecting else { return }
         await reloadIfNeeded()
         let arrivals = Observations { model.folderArrivalCount(profile.id, path: path) }
         for await _ in arrivals where model.folderChangeCount(profile.id, path: path) != lastChangeCount {
@@ -1160,8 +1182,6 @@ struct FolderView: View {
             // An upload or copy that has just arrived shows without a spinner, as any quiet check does.
             await revalidateQuietly(forArrivals: forArrivals)
         }
-        // One cut short covered nothing. One that failed isn't tried again until something else changes.
-        if !Task.isCancelled { lastChangeCount = changes }
     }
     /// Waits for a moment without another arrival, but no more than half a second for that. Replacing the rows
     /// takes the main thread, which the transfers need too: small files over a fast link would otherwise wait
@@ -1179,51 +1199,81 @@ struct FolderView: View {
     private var rowsAreHeld: Bool {
         preparingSelection || review != nil || reviewedAction != nil || deleteRequest != nil || folderChoice != nil
     }
-    /// Checks a folder that's already on screen. Nothing shows unless its rows actually changed, and
-    /// failing changes nothing; Refresh or the next connection reports what's wrong.
-    private func revalidateQuietly(forArrivals: Bool) async {
-        let token = requestID, revision = model.sessionRevision
-        guard !model.isDisconnecting else { return }
+    /// A pull runs outside keepListed's task. Either can supersede the other, even when
+    /// neither has been cancelled. Compare edits too, before SwiftUI restarts keepListed.
+    private struct ListingRequest {
+        let id: Int, session: Int, generation: Int
+        let path: String, edits: Int, changes: Int
+    }
+    private enum ListingMode { case quiet, pull, foreground }
+    private func beginListing(_ mode: ListingMode) -> ListingRequest {
+        requestID += 1
+        loading = mode != .quiet
+        pullRefreshing = mode == .pull
         model.noteForegroundConnection(profile.id)
-        let generation = model.listingGeneration(profile.id), edits = model.folderEditCount(profile.id, path: path)
-        func isCurrent() -> Bool {
-            !Task.isCancelled && token == requestID && !model.isDisconnecting && model.sessionRevision == revision
-        }
-        /// The edits are compared as well as cancelling: SwiftUI cancels this task a moment after one is counted.
-        func isRight() -> Bool {
-            isCurrent() && model.listingGeneration(profile.id) == generation && model.folderEditCount(profile.id, path: path) == edits
-        }
+        return ListingRequest(id: requestID, session: model.sessionRevision, generation: model.listingGeneration(profile.id),
+                              path: path, edits: model.folderEditCount(profile.id, path: path),
+                              changes: model.folderChangeCount(profile.id, path: path))
+    }
+    private func isCurrent(_ request: ListingRequest) -> Bool {
+        request.id == requestID && model.isForeground && !model.isDisconnecting
+            && model.sessionRevision == request.session && model.listingGeneration(profile.id) == request.generation
+            && model.folderEditCount(profile.id, path: request.path) == request.edits
+    }
+    private func finishListing(_ request: ListingRequest) {
+        guard request.id == requestID else { return }
+        loading = false
+        pullRefreshing = false
+        // One cut short covered nothing. One that failed isn't tried again until something else changes.
+        if !Task.isCancelled, isCurrent(request) { lastChangeCount = request.changes }
+    }
+    /// Keep the rows on screen. A failed check offers a foreground retry without interrupting
+    /// browsing or opening a connection prompt from a background operation.
+    private func revalidateQuietly(forArrivals: Bool) async {
+        guard !Task.isCancelled, model.isForeground, !model.isDisconnecting else { return }
+        let request = beginListing(.quiet)
+        defer { finishListing(request) }
         let found: DirectorySnapshot?
+        if !forArrivals, freshness == .current { freshness = .cached }
         do { found = try await model.quietListing(profile, path: requestedPath) }
-        catch { return }
-        guard isCurrent() else { return }
+        catch {
+            guard !Task.isCancelled, isCurrent(request), !(error is CancellationError) else { return }
+            freshness = .refreshFailed
+            return
+        }
+        guard !Task.isCancelled, isCurrent(request) else { return }
         // No session to check it over yet, so this is the moment to connect.
         guard let found else { await reload(); return }
-        while isRight() {
+        let loadedAt = Date.now
+        while !Task.isCancelled, isCurrent(request) {
             if forArrivals, rowsAreHeld {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
                 continue
             }
             let current = listing, pending = pendingDeletion, work = wanted
             let prepared = await Task.detached(priority: .utility) { () -> FolderListing? in
-                let value = FolderListing(found).removing(pending)
+                let value = FolderListing(found, loadedAt: loadedAt).removing(pending)
                 return value.path == current?.path && value.rows.map(\.entry) == current?.rows.map(\.entry) ? nil : value
             }.value
             let rows = if let prepared { await Task.detached(priority: .userInitiated) { work.rows(of: prepared) }.value } else { [FolderRow]() }
-            guard isRight() else { return }
+            guard !Task.isCancelled, isCurrent(request) else { return }
             // Rows filtered, sorted, deleted or asked about meanwhile: prepare the same answer again to suit.
             guard work == wanted, pending == pendingDeletion, !(forArrivals && rowsAreHeld) else { continue }
-            guard let prepared else {
-                if let current { model.cache(current, id: profile.id, requestedPath: requestedPath) }
-                return
+            freshness = .current
+            error = nil
+            if let prepared {
+                sortID = UUID()
+                listing = prepared; setVisible(rows, for: work)
+            } else {
+                // Renew the date without replacing the buffers shared with the visible rows.
+                listing?.loadedAt = loadedAt
             }
-            sortID = UUID()
-            listing = prepared; setVisible(rows, for: work)
-            model.cache(prepared, id: profile.id, requestedPath: requestedPath)
+            if let listing { model.cache(listing, id: profile.id, requestedPath: requestedPath) }
             return
         }
     }
-    private func reload() async {
+    private func reload(pulling: Bool = false) async {
+        guard !Task.isCancelled else { return }
         recovery = nil
         guard !model.isDisconnecting else { loading = false; return }
         // Going to the background isn't a failure of a folder still on screen.
@@ -1232,34 +1282,34 @@ struct FolderView: View {
             if listing == nil { error = "Connection paused while the app is in the background." }
             return
         }
-        let token = UUID(); requestID = token
-        let revision = model.sessionRevision
-        let generation = model.listingGeneration(profile.id)
-        lastSessionRevision = model.sessionRevision; lastRefreshID = refreshID
-        loading = true; error = nil
-        model.noteForegroundConnection(profile.id)
+        let request = beginListing(pulling ? .pull : .foreground)
+        defer { finishListing(request) }
+        lastSessionRevision = request.session; lastRefreshID = refreshID
+        error = nil
+        if listing != nil { freshness = .cached }
         // A check over a live connection isn't connecting again; don't flash the state on Home.
         if model.connectionStates[profile.id] != "Connected" { model.connectionStates[profile.id] = "Connecting…" }
         do {
-            let value = try await listShowingPartialRows(token: token)
+            let value = try await listShowingPartialRows(request: request)
+            try Task.checkCancellation()
+            guard isCurrent(request) else { return }
             let pending = pendingDeletion
             let prepared = await Task.detached(priority: .userInitiated) { FolderListing(value).removing(pending) }.value
             var work = wanted
             work.order = sort.orderForListing(at: prepared.path)
             let rows = await Task.detached(priority: .userInitiated) { [work] in work.rows(of: prepared) }.value
             try Task.checkCancellation()
-            guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
-            // This connection failed verification while the listing was on its way.
-            guard model.listingGeneration(profile.id) == generation else { loading = false; return }
+            guard isCurrent(request) else { return }
             sortID = UUID() // Supersede a filter task based on the previous listing.
             sort.receiveListing(at: prepared.path)
-            displayedListingGeneration = generation
+            displayedListingGeneration = request.generation
+            freshness = .current
             listing = prepared; setVisible(rows, for: work)
             model.cache(prepared, id: profile.id, requestedPath: requestedPath)
-            model.didListFolder(on: profile, generation: generation)
+            model.didListFolder(on: profile, generation: request.generation)
             await updateVisible() // For anything typed or chosen meanwhile.
         } catch {
-            guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
+            guard isCurrent(request) else { return }
             if !Task.isCancelled && !(error is CancellationError) {
                 self.error = error.localizedDescription
                 let failure = error as? FolderListingFailure
@@ -1271,11 +1321,10 @@ struct FolderView: View {
                 model.connectionStates[profile.id] = nil
             }
         }
-        if token == requestID { loading = false }
     }
     /// With nothing on screen yet, shows rows as they arrive rather than a spinner until the last one.
     /// A folder already on screen keeps its complete rows until the new ones are complete.
-    private func listShowingPartialRows(token: UUID) async throws -> DirectorySnapshot {
+    private func listShowingPartialRows(request: ListingRequest) async throws -> DirectorySnapshot {
         guard listing == nil else {
             return try await model.service.browseDirectory(profile: profile, path: requestedPath, partial: nil)
         }
@@ -1283,12 +1332,12 @@ struct FolderView: View {
         // Rows overtaken while the previous ones were being prepared are skipped.
         let (partial, continuation) = AsyncStream<DirectorySnapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
         defer { continuation.finish() }
-        Task { for await snapshot in partial { await showPartialRows(snapshot, token: token) } }
+        Task { for await snapshot in partial { await showPartialRows(snapshot, request: request) } }
         return try await model.service.browseDirectory(profile: profile, path: requestedPath) { snapshot in
             if gate.shouldShow(count: snapshot.entries.count) { continuation.yield(snapshot) }
         }
     }
-    private func showPartialRows(_ snapshot: DirectorySnapshot, token: UUID) async {
+    private func showPartialRows(_ snapshot: DirectorySnapshot, request: ListingRequest) async {
         let asked = wanted, pending = pendingDeletion
         var work = asked
         work.order = sort.orderForListing(at: snapshot.path)
@@ -1296,7 +1345,7 @@ struct FolderView: View {
             let value = FolderListing(snapshot).removing(pending)
             return (value, work.rows(of: value))
         }.value
-        guard !Task.isCancelled, token == requestID, loading, !model.isDisconnecting, asked == wanted,
+        guard !Task.isCancelled, isCurrent(request), loading, asked == wanted,
               prepared.rows.count > listing?.rows.count ?? 0 else { return }
         sort.receiveListing(at: prepared.path)
         sortID = UUID() // Supersede a filter task based on the previous rows.
