@@ -1486,6 +1486,57 @@ final class RemoteFilesUITests: XCTestCase {
         XCTAssertTrue(projects.waitForExistence(timeout: 5))
     }
 
+    func testFolderActivityOpensBeforeConnectingAndDemoKeepsFolderTransfersUnavailable() {
+        let app = XCUIApplication.underTest()
+        app.launch()
+        let downloads = app.buttons["download-manager"]
+        waitUntilHittable(app.buttons["Explore Demo"])
+        tapInBar(downloads)
+        let folders = app.buttons["Folders"]
+        waitUntilHittable(folders)
+        folders.tap()
+        let list = app.collectionViews["folder-transfer-items"]
+        XCTAssertTrue(list.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(folders.waitForSelection(timeout: 5))
+        XCTAssertTrue(list.staticTexts["No Folder Transfers"].waitForExistence(timeout: 10), list.debugDescription)
+        app.navigationBars["Folder Transfers"].buttons["Done"].tap()
+        XCTAssertTrue(list.waitForNonExistence(timeout: 5))
+
+        // Switching the same window to Demo must hide the real folder queue.
+        let demo = app.buttons["Explore Demo"]
+        waitUntilHittable(demo)
+        demo.tap()
+        XCTAssertTrue(demo.waitForNonExistence(timeout: 10))
+        tapInBar(downloads)
+        XCTAssertTrue(app.buttons["Uploads & Copies"].waitForExistence(timeout: 10))
+        XCTAssertFalse(folders.exists)
+        app.navigationBars["Downloads"].buttons["Done"].tap()
+
+        // A single direct folder would offer Download Folder on a connected server.
+        openProjects(in: app)
+        let folder = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Empty, Folder")).firstMatch
+        waitUntilHittable(folder)
+        app.choose("Select", fromMenuOf: folder)
+        XCTAssertTrue(folder.waitForSelection(timeout: 10))
+        let review = app.buttons["review-selection"]
+        waitUntilHittable(review)
+        XCTAssertEqual(review.label, "Review & Transfer")
+        review.tap()
+        let download = app.buttons["Download Selected (0)"]
+        XCTAssertTrue(download.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(download.isEnabled)
+        XCTAssertFalse(app.buttons["download-selected-folder"].exists)
+        XCTAssertTrue(app.staticTexts["Move or delete only"].exists)
+        app.navigationBars["Review Selection"].buttons["Cancel"].tap()
+        XCTAssertTrue(download.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(folder.waitForSelection(timeout: 5), "Cancelling review keeps the folder marked")
+        app.buttons["selection-done"].tap()
+        XCTAssertTrue(app.buttons["Folder actions"].waitForExistence(timeout: 5))
+        folder.tap()
+        XCTAssertTrue(app.navigationBars["Empty"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["This folder is empty"].waitForExistence(timeout: 5))
+    }
+
     func testNormalLaunchOffersUsableConnectionSetup() throws {
         let app = XCUIApplication.underTest()
         app.launch()
@@ -1837,6 +1888,18 @@ final class RemoteFilesUITests: XCTestCase {
             if XCTWaiter.wait(for: [changed], timeout: 10) == .completed { return }
             print("UI SWITCH \(name) ignored press \(attempt)")
         }
+    }
+
+    /// After a launch the bottom bar's containers can keep an infinite frame, so a button
+    /// drawn in the right place never counts as hittable. Tap the place it is drawn.
+    private func tapInBar(_ button: XCUIElement) {
+        let drawn = expectation(for: NSPredicate { _, _ in
+            guard button.exists else { return false }
+            let frame = button.frame
+            return frame.origin.x.isFinite && frame.origin.y.isFinite && frame.width > 0 && frame.height > 0
+        }, evaluatedWith: button)
+        wait(for: [drawn], timeout: 15)
+        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
     private func waitUntilHittable(_ element: XCUIElement, _ message: String = "", timeout: TimeInterval = 15) {

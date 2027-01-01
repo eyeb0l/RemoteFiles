@@ -2,10 +2,11 @@
 import XCTest
 import Foundation
 import UIKit
+import enum SwiftUI.ScenePhase
 import UniformTypeIdentifiers
 import Crypto
 import NIOSSH
-import RemoteFilesCore
+@testable import RemoteFilesCore
 @testable import RemoteFilesUI
 
 private actor BackgroundExportService: RemoteFileService {
@@ -1399,7 +1400,9 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         try await waitUntil { model.pinningName == nil }
         let pin = try XCTUnwrap(model.offlinePins.first)
         XCTAssertEqual(model.offlinePin(profile: profile, path: pin.path), pin)
-        profile.host = "another.invalid"; model.metadata.connections = [profile]
+        profile.host = "another.invalid"
+        let saved = await model.saveConnection(profile)
+        XCTAssertTrue(saved)
         XCTAssertNil(model.offlinePin(profile: profile, path: pin.path))
         model.refreshOfflinePin(pin)
         XCTAssertNotNil(model.errorMessage); XCTAssertNil(model.pinningName)
@@ -2024,5 +2027,3241 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         XCTAssertEqual(finished, ["/first.bin", "/second.bin"])
     }
 
+}
+
+// MARK: - Folder transfers
+
+/// Ordinary transfers use their real queues but only this synthetic service.
+/// A suspended stream lets both explicit release and cancellation wake a file.
+private actor FolderTransferBrowser: FakeFileService, HostSessionClosing, RemoteFileSessionClosing, RemoteFileUploading {
+    private var held: [String: (stream: AsyncStream<Void>, continuation: AsyncStream<Void>.Continuation)] = [:]
+    private(set) var startedFiles: [String] = []
+    private(set) var cancelledFiles = Set<String>()
+    private(set) var closedHosts: [UUID] = []
+    private(set) var sessionCloses = 0
+    private var conflicts = Set<String>()
+    private var closeGate: AsyncStream<Void>?
+    func holdClose(until gate: AsyncStream<Void>) { closeGate = gate }
+    func closeSession(of id: UUID) async {
+        closedHosts.append(id)
+        if let closeGate { for await _ in closeGate {} }
+    }
+    func closeSessionPreservingUnlockedIdentities() { sessionCloses += 1 }
+    func hold(_ name: String) { held[name] = AsyncStream<Void>.makeStream() }
+    func release(_ name: String) { held.removeValue(forKey: name)?.continuation.finish() }
+    func conflict(_ name: String) { conflicts.insert(name) }
+    private func begin(_ name: String) async throws {
+        startedFiles.append(name)
+        if let gate = held[name] { for await _ in gate.stream {} }
+        if Task.isCancelled { cancelledFiles.insert(name); throw CancellationError() }
+    }
+    func downloadSnapshotFile(profile: ConnectionProfile, path: String, canonicalRoot: String, destination: URL, limit: Int,
+                              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        guard RemotePath.parent(of: path).utf8.elementsEqual(canonicalRoot.utf8), limit >= 1 else { throw RemoteFileError.invalidPath }
+        try await begin(path)
+        try Data([1]).write(to: destination)
+        return .init(name: RemotePath.name(of: path), path: path, kind: .file, size: 1)
+    }
+    func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
+                    started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        let version = try await source.describe()
+        await started(version, 0)
+        try await begin(request.name)
+        if conflicts.contains(request.name) { throw RemoteUploadError.destinationExists(request.name) }
+        try await source.send(from: 0, expecting: version) { _ in }
+        return .init(name: request.name, path: request.directory + "/" + request.name, kind: .file, size: version.size)
+    }
+    func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {}
+}
+
+/// Keep a real manager's slot occupied through cancellation, as a Files read
+/// can do. The first listing is beyond the durable preparation checkpoint.
+private actor FolderControlService: FolderTransferService {
+    enum Phase { case preparation, listing }
+    private var holds: Set<Phase> = [.preparation, .listing]
+    private var waiter: CheckedContinuation<Void, Never>?
+    private(set) var waiting: Phase?
+
+    private func wait(_ phase: Phase) async throws {
+        if holds.remove(phase) != nil {
+            waiting = phase
+            await withCheckedContinuation { waiter = $0 }
+        }
+        try Task.checkCancellation()
+    }
+    func proceed() {
+        waiting = nil
+        waiter?.resume()
+        waiter = nil
+    }
+    func releaseAll() {
+        holds.removeAll()
+        proceed()
+    }
+    func prepare(_ job: FolderTransfer) async throws { try await wait(.preparation) }
+    func list(_ path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        try await wait(.listing)
+    }
+    func finish() async {}
+    func create(_ path: String) async throws { throw RemoteFileError.unsupportedFile }
+    func establish(_ path: String, id: UUID) async throws { throw RemoteFileError.unsupportedFile }
+    func confirm(_ path: String, id: UUID) async throws -> Bool { throw RemoteFileError.unsupportedFile }
+    func release(_ path: String, id: UUID) async throws { throw RemoteFileError.unsupportedFile }
+    func details(_ path: String) async throws -> TransferSourceVersion { throw RemoteFileError.unsupportedFile }
+    func get(_ path: String, into url: URL, size: UInt64?, date: Date?, limit: Int, resume: RemoteFileVersion?,
+             attempt: FolderDownloadAttempt?, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        throw RemoteFileError.unsupportedFile
+    }
+    func put(_ path: String, from url: URL, id: UUID, version: TransferSourceVersion, resume: Bool,
+             attempt: FolderUploadAttempt, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
+        throw RemoteFileError.unsupportedFile
+    }
+    func reconcile(_ members: [FolderMember], in locations: FolderLocal,
+                   directories: [Data: UUID]) async throws -> [UUID: FolderPublicationResult] {
+        throw RemoteFileError.unsupportedFile
+    }
+}
+
+/// One queue, separate scene registrations. No method opens the URLs it receives
+/// or has a transport, including when retrying from another window.
+@MainActor private final class FolderQueueFixture: FolderTransferQueue {
+    var items: [FolderTransfer] = []
+    var activeID: UUID?
+    var persistenceError: String?
+    private(set) var scenes = Set<UUID>()
+    var isForeground: Bool { !scenes.isEmpty }
+    var requests: [FolderTransferRequest] = []
+    var submittedKeys: [ServerHostKeys] = []
+    var reviewRequests: [UUID] = []
+    var reviewResult: FolderUploadReview?
+    var reviewGate: AsyncStream<Void>?
+    private(set) var inspecting: UUID?
+    private var inspectionWaiters: [CheckedContinuation<Void, Never>] = []
+    var drainingInspection: Bool { !inspectionWaiters.isEmpty }
+    var refuseRemoval = false
+    private(set) var outstandingReview: FolderUploadReview?
+    private(set) var discardedReviews: [(jobID: UUID, reviewID: UUID?)] = []
+    var refuseSubmission = false
+    var interrupted: [UUID] = []
+    var removed: [UUID] = []
+    var arrival: (UUID, RemotePathKey)?
+    var export: URL?
+    var holdStop = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func activate(_ id: UUID, on profile: ConnectionProfile) {
+        activeID = id
+        items = [FolderTransfer(id: id, profile: profile, name: "Notes", remotePath: "/srv/Notes", direction: .download,
+                                state: .running, prepared: true)]
+    }
+    func session() -> FolderTransferSession {
+        FolderTransferSession(queue: self) { [self] request, _, keys in
+            requests.append(request)
+            submittedKeys.append(keys)
+            if case .recover(let review) = request { XCTAssertEqual(outstandingReview?.id, review.id) }
+            if refuseSubmission { throw RemoteFileError.unavailable("This review expired.") }
+            outstandingReview = nil
+        }
+    }
+    func reviewUpload(_ id: UUID) async throws -> FolderUploadReview {
+        reviewRequests.append(id)
+        let result = reviewResult
+        outstandingReview = result
+        if let reviewGate {
+            inspecting = id
+            defer {
+                inspecting = nil
+                for waiter in inspectionWaiters { waiter.resume() }
+                inspectionWaiters = []
+            }
+            for await _ in reviewGate {}
+        }
+        guard let result else { throw RemoteFileError.unavailable("Couldn’t read the protected copy.") }
+        return result
+    }
+    func discardUploadReview(_ jobID: UUID, reviewID: UUID?) {
+        discardedReviews.append((jobID, reviewID))
+        guard outstandingReview?.jobID == jobID, reviewID == nil || outstandingReview?.id == reviewID else { return }
+        outstandingReview = nil
+    }
+    func setForeground(_ foreground: Bool, sceneID: UUID) {
+        if foreground { scenes.insert(sceneID) }
+        else { removeScene(sceneID) }
+    }
+    func removeScene(_ sceneID: UUID) {
+        // The real manager records the interruption synchronously. Its slot
+        // stays occupied until interrupt() finishes waiting for the worker.
+        guard scenes.remove(sceneID) != nil, scenes.isEmpty, let activeID else { return }
+        recordInterruption(activeID, reason: FolderTransferFailure.interrupted.localizedDescription)
+    }
+    private func recordInterruption(_ id: UUID, reason: String) {
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              items[index].state == .preparing || items[index].state == .running else { return }
+        items[index].recordStop(.interrupted, reason: reason)
+    }
+    func pause(_ id: UUID) { XCTFail("Unexpected pause") }
+    func cancel(_ id: UUID) { XCTFail("Unexpected cancellation") }
+    func interrupt(reason: String) async {
+        guard let id = activeID else { return }
+        XCTAssertFalse(reason.isEmpty)
+        interrupted.append(id)
+        // Key-lifetime tests can hold the request before the worker observes
+        // it. Never free the slot while leaving a running row behind.
+        if holdStop { await withCheckedContinuation { waiters.append($0) } }
+        guard activeID == id else { return }
+        recordInterruption(id, reason: reason)
+        activeID = nil
+    }
+    func finishStop() {
+        holdStop = false
+        for waiter in waiters { waiter.resume() }
+        waiters = []
+    }
+    func drainUploadInspection(for jobs: Set<UUID>) async {
+        guard let inspecting, jobs.contains(inspecting) else { return }
+        await withCheckedContinuation { inspectionWaiters.append($0) }
+    }
+    func remove(_ id: UUID) throws { try remove([id]) }
+    func remove(_ ids: Set<UUID>) throws {
+        if let activeID, ids.contains(activeID) { throw FolderTransferFailure.busy }
+        if let inspecting, ids.contains(inspecting) { throw FolderTransferFailure.busy }
+        if refuseRemoval { throw CocoaError(.fileWriteOutOfSpace) }
+        removed += items.map(\.id).filter { ids.contains($0) }
+        items.removeAll { ids.contains($0.id) }
+    }
+    func completedURL(_ id: UUID) throws -> URL { try XCTUnwrap(export) }
+    func changes(on connection: UUID, in directory: String) -> Int {
+        guard let arrival, connection == arrival.0, RemotePathKey(directory) == arrival.1 else { return 0 }
+        return 1
+    }
+}
+
+@MainActor final class FolderTransferUITests: XCTestCase {
+    private let server = ConnectionProfile(name: "Archive", host: "archive.invalid", username: "reader",
+                                           identityID: UUID(), startingDirectory: "/srv")
+    private let folder = RemoteEntry(name: "Notes", path: "/srv/Notes", kind: .directory)
+
+    private func window(_ queue: FolderQueueFixture, directory: URL? = nil, foreground: Bool = true,
+                        identities: IdentityStore? = nil, browser: FolderTransferBrowser = FolderTransferBrowser(),
+                        installer: DisconnectKeyInstaller = DisconnectKeyInstaller()) throws -> AppModel {
+        try AppModel(directory: directory ?? temporaryURL(), fileService: browser, publicKeyInstaller: installer, identities: identities,
+                     initiallyForeground: foreground, folderSession: queue.session())
+    }
+
+    private func managedWindow(_ queue: FolderTransferManager, directory: URL,
+                               browser: FolderTransferBrowser = FolderTransferBrowser()) throws -> AppModel {
+        let session = FolderTransferSession(queue: queue) { _, _, _ in XCTFail("Unexpected folder submission") }
+        return try AppModel(directory: directory, fileService: browser, folderSession: session)
+    }
+
+    private func grantShortTime(_ model: AppModel) {
+        model.downloads?.protectedDataAvailable = { true }
+        for coordinator in [model.backgroundDownloads, model.backgroundTransfers] {
+            coordinator.beginShortTime = { _, _ in UIBackgroundTaskIdentifier(rawValue: 41) }
+            coordinator.endShortTime = { _ in }
+            coordinator.pause = { _ in
+                let gate = AsyncStream<Void>.makeStream()
+                defer { gate.continuation.finish() }
+                for await _ in gate.stream {}
+                try Task.checkCancellation()
+            }
+            coordinator.askedForTask = { _ in XCTFail("A one-byte fixture shouldn't request continued processing") }
+        }
+    }
+
+    private func file(_ name: String) throws -> URL {
+        let url = try temporaryFolder().appendingPathComponent(name)
+        try Data([1]).write(to: url)
+        return url
+    }
+
+    private func download(_ name: String) -> RemoteEntry {
+        .init(name: name, path: "/srv/" + name, kind: .file, size: 1)
+    }
+
+    private func holdPreparation(_ job: FolderTransfer, on queue: FolderTransferManager) async throws -> FolderControlService {
+        let service = FolderControlService()
+        let source = job.direction == .upload ? try temporaryFolder() : nil
+        try queue.start(job, source: source, service: service)
+        addTeardownBlock { @MainActor in
+            if let active = queue.activeID { queue.cancel(active) }
+            await service.releaseAll()
+            try await waitUntil("the folder control fixture to drain") { queue.activeID == nil }
+        }
+        try await waitUntil("the worker to enter preflight") { await service.waiting == .preparation }
+        return service
+    }
+
+    @discardableResult private func connect(_ model: AppModel, to profile: ConnectionProfile) async throws -> ServerHostKeys {
+        model.metadata.connections = [profile]
+        model.metadata.identities = profile.identityIDs.map {
+            IdentityMetadata(id: $0, name: "Fixture", publicKey: "fixture", fingerprint: "fixture",
+                             requiresPassphrase: false, keychainReference: "fixture")
+        }
+        try await model.metadataStore.save(model.metadata)
+        for endpoint in HostEndpoint.all(of: profile) {
+            let key = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
+            try await model.trust.trustUnknown(endpoint: endpoint, key: HostKeyDetails(publicKey: key))
+        }
+        model.markConnected(profile.id)
+        let trusted = await model.trust.trustedKeys(for: profile)
+        return try XCTUnwrap(trusted)
+    }
+
+    private func pendingReview(_ queue: FolderQueueFixture, in model: AppModel, profile: ConnectionProfile? = nil) async throws
+        -> (FolderTransfer, FolderUploadReview) {
+        let profile = profile ?? server
+        let trusted = try await connect(model, to: profile)
+        var item = FolderTransfer(profile: profile, name: folder.name, remotePath: folder.path, direction: .upload,
+                                  state: .interrupted, files: 3, completedFiles: 1, bytes: 2, totalBytes: 14,
+                                  discoveryComplete: true, prepared: true, trusted: trusted)
+        item.unacknowledged = 2
+        let review = FolderUploadReview(jobID: item.id, entries: [
+            .init(id: UUID(), path: "Plans/Caf\u{E9}.txt", size: 5),
+            .init(id: UUID(), path: "Plans/Cafe\u{301}.txt", size: 7)
+        ])
+        queue.items = [item]
+        queue.reviewResult = review
+        return (item, review)
+    }
+
+    func testOnlyExplicitConsentSubmitsTheReviewedNamesAndKeysOnce() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        var profile = server
+        profile.jumpHost = JumpHost(host: "jump.invalid", port: 2200, username: "hop", identityID: UUID())
+        let (item, review) = try await pendingReview(queue, in: model, profile: profile)
+        model.reviewFolderTransfers()
+        XCTAssertNil(model.folderTransferNotice)
+        XCTAssertTrue(model.canReviewFolderUpload(item))
+        XCTAssertTrue(queue.reviewRequests.isEmpty, "Rendering the row must not open the journal")
+        await model.reviewFolderUpload(item)
+        let page = try XCTUnwrap(model.folderUploadReview?.confirmation)
+        XCTAssertEqual(page.id, review.id)
+        XCTAssertEqual(page.destination, "Archive\nreader@archive.invalid:22\nVia hop@jump.invalid:2200\n/srv/Notes")
+        XCTAssertTrue(page.readLimit.contains("\(review.maximumReadBytes.formatted()) bytes"))
+        XCTAssertEqual(item.uploadReviewLabel, "Review 2 unconfirmed files for Notes")
+        XCTAssertTrue(page.checksFinals)
+        XCTAssertFalse(page.checksTemporaryPrefixes)
+        XCTAssertEqual(page.review.maximumReadBytes, 28)
+        XCTAssertTrue(page.readLimit.contains("check for file growth"))
+        XCTAssertTrue(page.consent.contains("even if someone else wrote them"))
+        XCTAssertTrue(page.consent.contains("only the listed temporary files that match"))
+        XCTAssertTrue(FolderUploadConfirmation.finalCheck.contains("modification times"))
+        XCTAssertTrue(FolderUploadConfirmation.finalCheck.contains("every byte"))
+        XCTAssertEqual(page.review.entries.map { Data($0.path.utf8) }, review.entries.map { Data($0.path.utf8) })
+        XCTAssertEqual(Set(page.review.entries.map(\.temporaryPath)).count, 2)
+        XCTAssertTrue(page.review.entries.allSatisfy { $0.temporaryPath.hasPrefix("Plans/.") })
+        for entry in page.review.entries {
+            let label = "Check final file. Protected copy, \(entry.size.formatted()) bytes. Final file, \(entry.path). Temporary file, full match required, \(entry.temporaryPath)"
+            XCTAssertTrue(entry.reviewLabel.utf8.elementsEqual(label.utf8))
+        }
+        await model.confirmFolderUpload(review.id, acceptingMatches: false)
+        await model.confirmFolderUpload(UUID(), acceptingMatches: true)
+        await model.startFolderTransfer(.recover(review), to: model.folderTransferTarget(profile))
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertEqual(model.folderUploadReview?.confirmation?.id, review.id)
+        model.errorMessage = nil
+        let first = Task.immediate { await model.confirmFolderUpload(review.id, acceptingMatches: true) }
+        await model.confirmFolderUpload(review.id, acceptingMatches: true)
+        await first.value
+        await model.confirmFolderUpload(review.id, acceptingMatches: true)
+        guard case .recover(let accepted) = queue.requests.first else { return XCTFail("Missing explicit recovery") }
+        XCTAssertEqual(accepted.id, review.id)
+        XCTAssertEqual(accepted.jobID, item.id)
+        XCTAssertEqual(accepted.entries.map(\.id), review.entries.map(\.id))
+        XCTAssertEqual(queue.requests.count, 1)
+        XCTAssertEqual(queue.submittedKeys, [try XCTUnwrap(item.trusted)])
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.folderTransferNotice, item)
+    }
+
+    func testTemporaryOnlyReviewCanRemoveAMatchingPrefixButNeverAcceptAFinal() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (item, original) = try await pendingReview(queue, in: model)
+        let entries = original.entries.map {
+            FolderUploadReview.Entry(id: $0.id, path: $0.path, size: $0.size, canAcceptFinal: false)
+        }
+        queue.reviewResult = .init(jobID: item.id, entries: entries)
+        await model.reviewFolderUpload(item)
+        let page = try XCTUnwrap(model.folderUploadReview?.confirmation)
+        XCTAssertFalse(page.checksFinals)
+        XCTAssertTrue(page.checksTemporaryPrefixes)
+        XCTAssertEqual(page.review.maximumReadBytes, 14)
+        XCTAssertTrue(page.readLimit.contains("\(page.review.maximumReadBytes.formatted()) bytes"))
+        XCTAssertTrue(page.consent.contains("match the beginning"))
+        XCTAssertTrue(page.consent.contains("No existing final file will count"))
+        XCTAssertFalse(page.consent.contains("count identical files"))
+        XCTAssertTrue(page.confirmationHint.contains("never accepted"))
+        XCTAssertTrue(FolderUploadConfirmation.prefixCheck.contains("empty or shorter"))
+        XCTAssertTrue(FolderUploadConfirmation.prefixCheck.contains("even if identical"))
+        XCTAssertTrue(FolderUploadConfirmation.consequence.contains("without replacing"))
+        XCTAssertTrue(FolderUploadConfirmation.consequence.contains("may refuse cleanup or resending"))
+        for entry in page.review.entries {
+            let label = "Temporary file only. Protected copy, \(entry.size.formatted()) bytes. Final file must be absent, \(entry.path). Temporary file, matching prefix only, \(entry.temporaryPath)"
+            XCTAssertTrue(entry.reviewLabel.utf8.elementsEqual(label.utf8))
+        }
+        await model.confirmFolderUpload(page.id, acceptingMatches: true)
+        guard case .recover(let submitted) = queue.requests.first else { return XCTFail("Missing temporary-file check") }
+        XCTAssertEqual(submitted.id, page.id)
+        XCTAssertEqual(submitted.entries.map(\.canAcceptFinal), [false, false])
+    }
+
+    func testMixedReviewNamesTheFinalEligibleForAcceptanceAndBoundsEachRead() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (item, original) = try await pendingReview(queue, in: model)
+        let part = original.entries[1]
+        queue.reviewResult = .init(jobID: item.id, entries: [
+            original.entries[0], .init(id: part.id, path: part.path, size: part.size, canAcceptFinal: false)
+        ])
+        await model.reviewFolderUpload(item)
+        let page = try XCTUnwrap(model.folderUploadReview?.confirmation)
+        XCTAssertTrue(page.checksFinals && page.checksTemporaryPrefixes)
+        XCTAssertEqual(page.review.maximumReadBytes, 20)
+        XCTAssertTrue(page.readLimit.contains("\(page.review.maximumReadBytes.formatted()) bytes"))
+        XCTAssertEqual(page.review.entries.map(\.scopeLabel), ["Check final file", "Temporary file only"])
+        XCTAssertTrue(page.consent.contains("marked “Check final file” even if someone else wrote them"))
+        XCTAssertTrue(page.consent.contains("for “Temporary file only”, match the beginning"))
+        await model.confirmFolderUpload(page.id, acceptingMatches: true)
+        guard case .recover(let submitted) = queue.requests.first else { return XCTFail("Missing mixed review") }
+        XCTAssertEqual(submitted.entries.map(\.canAcceptFinal), [true, false])
+        XCTAssertEqual(submitted.entries.map(\.id), original.entries.map(\.id))
+    }
+
+    func testReviewUnavailableForUnpreparedBusyUntrustedAndUnrelatedRows() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (item, _) = try await pendingReview(queue, in: model)
+        var unprepared = item, incomplete = item, noPending = item, retiring = item, running = item
+        unprepared.prepared = false
+        incomplete.discoveryComplete = false
+        noPending.unacknowledged = 0
+        retiring.retiring = true
+        running.state = .running
+        var download = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                                      state: .paused, discoveryComplete: true, prepared: true, trusted: item.trusted)
+        var missingKeys = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .upload,
+                                         state: .failed, discoveryComplete: true, prepared: true)
+        download.unacknowledged = 1
+        missingKeys.unacknowledged = 1
+        for unavailable in [unprepared, incomplete, noPending, retiring, running, download, missingKeys] {
+            queue.items = [unavailable]
+            XCTAssertFalse(model.canReviewFolderUpload(unavailable))
+            await model.reviewFolderUpload(unavailable)
+        }
+        XCTAssertTrue(missingKeys.recoveryLabel?.contains("host keys") == true)
+        XCTAssertTrue(incomplete.recoveryLabel?.contains("file list is incomplete") == true)
+        queue.items = [item]
+        queue.activeID = UUID()
+        await model.reviewFolderUpload(item)
+        queue.activeID = nil
+        model.isForeground = false
+        await model.reviewFolderUpload(item)
+        model.isForeground = true
+        model.demo = true
+        await model.reviewFolderUpload(item)
+        model.demo = false
+        model.connectionStates[server.id] = nil
+        await model.reviewFolderUpload(item)
+        XCTAssertTrue(queue.reviewRequests.isEmpty)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testLateReviewCannotReplaceANewerReviewAfterWindowBackgroundsAndReturns() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let model = try window(queue, directory: directory), sibling = try window(queue, directory: directory)
+        let (item, first) = try await pendingReview(queue, in: model)
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        queue.reviewGate = gate.stream
+        let reading = Task.immediate { await model.reviewFolderUpload(item) }
+        try await waitUntil("Reading the first local review") { queue.reviewRequests == [item.id] }
+        queue.reviewGate = nil
+        await model.reviewFolderUpload(item)
+        XCTAssertEqual(queue.reviewRequests, [item.id])
+        model.isForeground = false
+        XCTAssertTrue(sibling.isForeground && queue.isForeground)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertEqual(queue.discardedReviews.count, 1)
+        XCTAssertEqual(queue.discardedReviews.first?.jobID, item.id)
+        XCTAssertNil(queue.discardedReviews.first?.reviewID, "No manager nonce was available during inspection")
+        XCTAssertNil(queue.outstandingReview)
+        model.isForeground = true
+        let second = FolderUploadReview(jobID: item.id, entries: first.entries)
+        queue.reviewResult = second
+        await model.reviewFolderUpload(item)
+        gate.continuation.finish()
+        await reading.value
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, first.id, "The late result must be revoked by nonce")
+        XCTAssertEqual(queue.outstandingReview?.id, second.id)
+        await model.confirmFolderUpload(first.id, acceptingMatches: true)
+        await sibling.confirmFolderUpload(second.id, acceptingMatches: true)
+        XCTAssertEqual(model.folderUploadReview?.confirmation?.id, second.id)
+        model.isForeground = false
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, second.id)
+        XCTAssertNil(queue.outstandingReview)
+        model.isForeground = true
+        await model.confirmFolderUpload(second.id, acceptingMatches: true)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testScopedIdleInterruptAndParentSheetDismissalRevokeTheManagerReview() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let model = try window(queue, directory: directory), sibling = try window(queue, directory: directory)
+        let (item, first) = try await pendingReview(queue, in: model)
+        model.sheet = .folderTransfers
+        await model.reviewFolderUpload(item)
+        XCTAssertEqual(queue.outstandingReview?.id, first.id)
+        XCTAssertNil(queue.activeID)
+        await sibling.interruptFolderTransfer(reason: "Another route") { $0.id != item.profile.id }
+        XCTAssertTrue(queue.discardedReviews.isEmpty)
+        XCTAssertEqual(model.folderUploadReview?.confirmation?.id, first.id)
+        await sibling.interruptFolderTransfer(reason: "Route closed") { $0.id == item.profile.id }
+        XCTAssertEqual(queue.discardedReviews.last?.jobID, item.id)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, first.id)
+        XCTAssertNil(queue.outstandingReview)
+        XCTAssertNil(model.folderUploadReview)
+        let next = FolderUploadReview(jobID: item.id, entries: first.entries)
+        queue.reviewResult = next
+        await model.reviewFolderUpload(item)
+        XCTAssertEqual(queue.outstandingReview?.id, next.id)
+        model.sheet = nil
+        XCTAssertNil(queue.outstandingReview)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, next.id)
+        await model.confirmFolderUpload(next.id, acceptingMatches: true)
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testLateSceneRetirementCanOnlyRevokeItsOwnManagerNonce() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let model = try window(queue, directory: directory), sibling = try window(queue, directory: directory)
+        let (item, first) = try await pendingReview(queue, in: model)
+        await model.reviewFolderUpload(item)
+        let oldRequestID = try XCTUnwrap(model.folderUploadReview?.request.id)
+        // The old scene can retire after the manager has issued another
+        // window a fresh review, even when both requests are for this job.
+        let next = FolderUploadReview(jobID: item.id, entries: first.entries)
+        queue.reviewResult = next
+        _ = try await queue.reviewUpload(item.id)
+        _ = model.folderSession?.leave()
+        model.cancelFolderUploadReview(oldRequestID)
+        XCTAssertTrue(sibling.isForeground && queue.isForeground)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertEqual(queue.discardedReviews.count, 1)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, first.id)
+        XCTAssertEqual(queue.outstandingReview?.id, next.id)
+    }
+
+    func testCancelledConfirmationRevokesManagerPermissionBeforeSubmission() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (item, review) = try await pendingReview(queue, in: model)
+        await model.reviewFolderUpload(item)
+        XCTAssertEqual(queue.outstandingReview?.id, review.id)
+        let confirming = Task { await model.confirmFolderUpload(review.id, acceptingMatches: true) }
+        confirming.cancel()
+        await confirming.value
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertNil(queue.outstandingReview)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, review.id)
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testStrictRetryAnotherReviewAndRemovalInvalidateSiblingConsent() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let model = try window(queue, directory: directory), other = try window(queue, directory: directory)
+        let (item, review) = try await pendingReview(queue, in: model)
+        other.metadata = model.metadata
+        other.markConnected(server.id)
+        await model.reviewFolderUpload(item)
+        XCTAssertNotNil(model.folderUploadReview?.confirmation)
+        let retiredRequest = try XCTUnwrap(model.folderUploadReview?.request.id)
+        let second = FolderUploadReview(jobID: item.id, entries: review.entries)
+        queue.reviewResult = second
+        await other.reviewFolderUpload(item)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertEqual(other.folderUploadReview?.confirmation?.id, second.id)
+        model.cancelFolderUploadReview(retiredRequest)
+        XCTAssertEqual(queue.discardedReviews.count, 1)
+        XCTAssertEqual(queue.discardedReviews.first?.reviewID, review.id)
+        XCTAssertEqual(queue.outstandingReview?.id, second.id)
+        await model.confirmFolderUpload(review.id, acceptingMatches: true)
+        await model.startFolderTransfer(.retry(item.id), to: model.folderTransferTarget(server))
+        XCTAssertNil(other.folderUploadReview)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, second.id)
+        await other.confirmFolderUpload(second.id, acceptingMatches: true)
+        guard case .retry(let id) = queue.requests.first else { return XCTFail("Retry must stay strict") }
+        XCTAssertEqual(id, item.id)
+        XCTAssertEqual(queue.reviewRequests.count, 2)
+        queue.reviewResult = .init(jobID: item.id, entries: review.entries)
+        await model.reviewFolderUpload(item)
+        let third = try XCTUnwrap(model.folderUploadReview?.confirmation)
+        other.removeFolderTransfer(item.id)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, third.id)
+        await model.confirmFolderUpload(third.id, acceptingMatches: true)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertEqual(queue.removed, [item.id])
+        XCTAssertEqual(queue.requests.count, 1)
+    }
+
+    func testRemovingAnotherRowPreservesTheSameUploadReviewThroughReadingAndConfirmation() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let owner = try window(queue, directory: directory), removing = try window(queue, directory: directory)
+        let (upload, review) = try await pendingReview(queue, in: owner)
+        removing.metadata = owner.metadata
+        let downloads = ["One", "Two"].map {
+            FolderTransfer(profile: server, name: $0, remotePath: "/srv/" + $0, direction: .download,
+                           state: .completed, discoveryComplete: true, prepared: true)
+        }
+        queue.items += downloads
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        queue.reviewGate = gate.stream
+        let reading = Task.immediate { await owner.reviewFolderUpload(upload) }
+        try await waitUntil("the upload journal to open") { queue.inspecting == upload.id }
+        let requestID = try XCTUnwrap(owner.folderUploadReview?.request.id)
+
+        for download in downloads {
+            queue.refuseRemoval = true
+            removing.removeFolderTransfer(download.id)
+            XCTAssertNotNil(removing.errorMessage)
+            XCTAssertTrue(queue.items.contains(download))
+            XCTAssertEqual(owner.folderUploadReview?.request.id, requestID)
+            XCTAssertEqual(queue.outstandingReview?.id, review.id)
+            removing.errorMessage = nil
+            queue.refuseRemoval = false
+            removing.removeFolderTransfer(download.id)
+            XCTAssertNil(removing.errorMessage)
+            XCTAssertFalse(queue.items.contains(download))
+            XCTAssertEqual(owner.folderUploadReview?.request.id, requestID)
+            XCTAssertTrue(queue.discardedReviews.isEmpty)
+            if download.id == downloads[0].id {
+                XCTAssertEqual(queue.inspecting, upload.id)
+                gate.continuation.finish()
+                await reading.value
+            }
+            XCTAssertEqual(owner.folderUploadReview?.confirmation?.id, review.id)
+            XCTAssertEqual(queue.outstandingReview?.id, review.id)
+        }
+        XCTAssertEqual(queue.reviewRequests, [upload.id])
+        XCTAssertEqual(queue.removed, downloads.map(\.id))
+        await owner.confirmFolderUpload(review.id, acceptingMatches: true)
+        await owner.confirmFolderUpload(review.id, acceptingMatches: true)
+        XCTAssertEqual(queue.requests.count, 1)
+        guard case .recover(let accepted) = queue.requests.first else { return XCTFail("The original review must still work") }
+        XCTAssertEqual(accepted.jobID, upload.id)
+        XCTAssertEqual(accepted.id, review.id)
+        XCTAssertNil(owner.folderUploadReview)
+        XCTAssertNil(queue.outstandingReview)
+    }
+
+    func testConfirmationRechecksBothHostKeysEvenWhenTheirReplacementsAreTrusted() async throws {
+        var profile = server
+        profile.jumpHost = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+        for endpoint in HostEndpoint.all(of: profile) {
+            let queue = FolderQueueFixture(), model = try window(queue)
+            let (item, review) = try await pendingReview(queue, in: model, profile: profile)
+            await model.reviewFolderUpload(item)
+            XCTAssertEqual(model.folderUploadReview?.confirmation?.id, review.id)
+            let replacement = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
+            try await model.trust.reset(endpoint: endpoint)
+            try await model.trust.trustUnknown(endpoint: endpoint, key: HostKeyDetails(publicKey: replacement))
+            model.markConnected(profile.id)
+            await model.confirmFolderUpload(review.id, acceptingMatches: true)
+            XCTAssertNil(model.folderUploadReview)
+            XCTAssertTrue(model.errorMessage?.contains("no longer matches") == true, endpoint.displayName)
+            model.errorMessage = nil
+            await model.reviewFolderUpload(item)
+            XCTAssertTrue(model.errorMessage?.contains("no longer matches") == true, endpoint.displayName)
+            XCTAssertEqual(queue.reviewRequests, [item.id])
+            XCTAssertTrue(queue.requests.isEmpty)
+        }
+    }
+
+    func testSiblingTrustResetDiscardsConfirmationEvenIfTheSameJumpKeyReturns() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let model = try window(queue, directory: directory), resetting = try window(queue, directory: directory)
+        var profile = server
+        profile.jumpHost = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+        let (item, review) = try await pendingReview(queue, in: model, profile: profile)
+        resetting.metadata = model.metadata
+        await model.reviewFolderUpload(item)
+        XCTAssertEqual(model.folderUploadReview?.confirmation?.id, review.id)
+        await resetting.resetJumpHostTrust(for: profile)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertFalse(model.canReviewFolderUpload(item))
+        let endpoint = try XCTUnwrap(HostEndpoint.jumpHost(of: profile))
+        try await model.trust.trustUnknown(endpoint: endpoint, key: XCTUnwrap(item.trusted?.jumpHost))
+        model.didListFolder(on: profile, generation: model.listingGeneration(profile.id))
+        XCTAssertTrue(model.canReviewFolderUpload(item))
+        await model.confirmFolderUpload(review.id, acceptingMatches: true)
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testConfirmationRequiresTheExactSavedRouteAndOriginalIdentities() async throws {
+        var profile = server
+        let hop = JumpHost(host: "jump.invalid", username: "Jos\u{E9}", identityID: UUID())
+        profile.jumpHost = hop
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (item, review) = try await pendingReview(queue, in: model, profile: profile)
+        for change in 0..<3 {
+            let current = FolderUploadReview(jobID: item.id, entries: review.entries)
+            queue.reviewResult = current
+            model.errorMessage = nil
+            await model.reviewFolderUpload(item)
+            XCTAssertEqual(model.folderUploadReview?.confirmation?.id, current.id)
+            var library = model.metadata
+            switch change {
+            case 0:
+                library.connections[0].jumpHost?.username = "Jose\u{301}"
+                XCTAssertEqual(library.connections[0], profile)
+            case 1: library.identities.removeAll { $0.id == hop.identityID }
+            default: library.identities.removeAll { $0.id == profile.identityID }
+            }
+            try await model.metadataStore.save(library)
+            await model.confirmFolderUpload(current.id, acceptingMatches: true)
+            XCTAssertNil(model.folderUploadReview)
+            XCTAssertTrue(model.errorMessage?.contains("changed") == true)
+            XCTAssertTrue(queue.requests.isEmpty)
+            try await model.metadataStore.save(model.metadata)
+        }
+    }
+
+    func testReviewCancellationRevisionAndBackgroundWhileSubmittingConsumeNoConsent() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let model = try window(queue, directory: directory), other = try window(queue, directory: directory)
+        let (item, first) = try await pendingReview(queue, in: model)
+        await model.reviewFolderUpload(item)
+        let cancelled = try XCTUnwrap(model.folderUploadReview?.request.id)
+        model.cancelFolderUploadReview(cancelled)
+        XCTAssertNil(queue.outstandingReview)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, first.id)
+        await model.confirmFolderUpload(first.id, acceptingMatches: true)
+        let second = FolderUploadReview(jobID: item.id, entries: first.entries)
+        queue.reviewResult = second
+        await model.reviewFolderUpload(item)
+        model.cancelFolderUploadReview(cancelled)
+        XCTAssertEqual(model.folderUploadReview?.confirmation?.id, second.id)
+        model.sessionRevision += 1
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, second.id)
+        await model.confirmFolderUpload(second.id, acceptingMatches: true)
+        let third = FolderUploadReview(jobID: item.id, entries: first.entries)
+        queue.reviewResult = third
+        await model.reviewFolderUpload(item)
+        let confirming = Task.immediate { await model.confirmFolderUpload(third.id, acceptingMatches: true) }
+        model.isForeground = false
+        XCTAssertTrue(other.isForeground && queue.isForeground)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, third.id)
+        XCTAssertNil(queue.outstandingReview)
+        model.isForeground = true
+        await confirming.value
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testInvalidChangedOrRejectedReviewsDoNotAuthoriseAnotherAttempt() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (item, first) = try await pendingReview(queue, in: model)
+        let bad: [FolderUploadReview?] = [
+            nil, .init(jobID: UUID(), entries: first.entries),
+            .init(jobID: item.id, entries: [first.entries[0]]),
+            .init(jobID: item.id, entries: [first.entries[0], first.entries[0]])
+        ]
+        for invalid in bad {
+            queue.reviewResult = invalid
+            model.errorMessage = nil
+            await model.reviewFolderUpload(item)
+            XCTAssertNotNil(model.errorMessage)
+            XCTAssertNil(model.folderUploadReview)
+        }
+        queue.reviewResult = first
+        await model.reviewFolderUpload(item)
+        queue.items[0].unacknowledged = 1
+        await model.confirmFolderUpload(first.id, acceptingMatches: true)
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertTrue(queue.requests.isEmpty)
+        queue.items = [item]
+        let retry = FolderUploadReview(jobID: item.id, entries: first.entries)
+        queue.reviewResult = retry
+        await model.reviewFolderUpload(item)
+        queue.refuseSubmission = true
+        await model.confirmFolderUpload(retry.id, acceptingMatches: true)
+        XCTAssertEqual(model.errorMessage, "This review expired.")
+        XCTAssertNil(model.folderUploadReview)
+        XCTAssertEqual(queue.discardedReviews.last?.reviewID, retry.id)
+        XCTAssertNil(queue.outstandingReview)
+        queue.refuseSubmission = false
+        await model.confirmFolderUpload(retry.id, acceptingMatches: true)
+        XCTAssertEqual(queue.requests.count, 1)
+    }
+
+    func testActivitySeparatesUploadedFilesFromVerifiedMatchesAndUnconfirmedFiles() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (initial, _) = try await pendingReview(queue, in: model)
+        var item = initial
+        item.state = .cancelled
+        queue.items = [item]
+        XCTAssertTrue(item.needsAttention)
+        XCTAssertEqual(model.folderTransferNotice, item)
+        XCTAssertTrue(item.activityLabel.contains("2 unconfirmed"))
+        XCTAssertTrue(item.activityLabel.contains("Retry alone can’t accept existing files"))
+        item.state = .running
+        item.unacknowledged = 1
+        item.matching = 1
+        item.completedFiles = 2
+        item.bytes = 7
+        queue.items = [item]
+        queue.activeID = item.id
+        let label = FolderActivityStatus(model: model, queue: queue).label
+        XCTAssertTrue(label.contains("1 uploaded"))
+        XCTAssertTrue(label.contains("1 verified match"))
+        XCTAssertTrue(label.contains("1 unconfirmed"))
+        XCTAssertFalse(label.contains("transferred"))
+        XCTAssertEqual(item.fileFraction, 2.0 / 3.0)
+        item.state = .completed
+        item.unacknowledged = 0
+        item.matching = 2
+        item.completedFiles = 3
+        item.bytes = item.totalBytes
+        XCTAssertEqual(item.stateLabel, "Upload complete")
+        XCTAssertTrue(item.activityLabel.contains("1 uploaded"))
+        XCTAssertTrue(item.activityLabel.contains("2 verified matches"))
+        XCTAssertFalse(item.activityLabel.contains("unconfirmed"))
+        XCTAssertEqual(item.fileFraction, 1)
+        queue.activeID = nil
+    }
+
+    func testOnlyOneDirectFolderOffersASeparateDownload() throws {
+        let file = RemoteEntry(name: "one", path: "/srv/one", kind: .file)
+        let link = RemoteEntry(name: "alias", path: "/srv/alias", kind: .symlink, link: .target(folder))
+        let second = RemoteEntry(name: "Two", path: "/srv/Two", kind: .directory)
+        func review(_ entries: [RemoteEntry]) -> SelectionReview {
+            let rows = entries.map(FolderRow.init)
+            var marks = FolderMarks()
+            marks.setVisible(rows, selected: true)
+            return SelectionReview(marks: marks, rows: rows, visible: rows, revision: 1, generation: 1)
+        }
+        XCTAssertEqual(review([folder]).singleFolder, folder)
+        XCTAssertTrue(review([folder]).downloads.isEmpty)
+        XCTAssertNil(review([folder, second]).singleFolder)
+        XCTAssertNil(review([folder, file]).singleFolder)
+        XCTAssertEqual(review([folder, file]).downloads, [file])
+        XCTAssertNil(review([link]).singleFolder)
+        XCTAssertFalse(try XCTUnwrap(link.followingLink()).isTransferFolder)
+        XCTAssertNil(review([file]).singleFolder)
+    }
+
+    func testPickerCancellationAndDuplicateCallbacksNeverSelectExtraFolders() throws {
+        let first = temporaryURL(), other = temporaryURL()
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        var received = [URL?]()
+        let cancelled = UploadFolderPicker { received.append($0) }.makeCoordinator()
+        cancelled.documentPickerWasCancelled(picker)
+        cancelled.documentPicker(picker, didPickDocumentsAt: [first])
+        XCTAssertEqual(received, [nil])
+        let picked = UploadFolderPicker { received.append($0) }.makeCoordinator()
+        picked.documentPicker(picker, didPickDocumentsAt: [first])
+        picked.documentPicker(picker, didPickDocumentsAt: [other])
+        XCTAssertEqual(received, [nil, first])
+        let extra = UploadFolderPicker { received.append($0) }.makeCoordinator()
+        extra.documentPicker(picker, didPickDocumentsAt: [first, other])
+        XCTAssertEqual(received, [nil, first, nil])
+        XCTAssertTrue(try XCTUnwrap(UploadDrop.message(skipped: 1, unread: 0, supportsFolders: true)).contains("Upload Folder"))
+        XCTAssertFalse(try XCTUnwrap(UploadDrop.message(skipped: 1, unread: 0, supportsFolders: true)).contains("can’t be uploaded"))
+    }
+
+    func testCaptureHasNoCountUntilThePreparedUploadReplacesIt() throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        // The worker publishes no intermediate row for batches in its private journal.
+        let staging = FolderTransfer(profile: server, name: "Photos", remotePath: "/srv/Photos", direction: .upload)
+        queue.activeID = staging.id
+        queue.items = [staging]
+        let capturing = FolderActivityStatus(model: model, queue: queue)
+        XCTAssertNil(staging.fileFraction)
+        XCTAssertEqual(staging.stateLabel, "Preparing a protected copy")
+        XCTAssertTrue(staging.progressLabel.contains("local copy"))
+        XCTAssertTrue(capturing.label.contains(staging.progressLabel))
+        XCTAssertTrue(capturing.label.contains(staging.stateLabel))
+        XCTAssertFalse(capturing.label.contains("0 files"))
+        XCTAssertFalse(capturing.label.contains("transferred"))
+        let prepared = FolderTransfer(id: staging.id, profile: server, name: staging.name, remotePath: staging.remotePath,
+                                      direction: .upload, state: .running, files: 3, skipped: 2, totalBytes: 1024,
+                                      discoveryComplete: true, prepared: true)
+        queue.items = [prepared]
+        let uploading = FolderActivityStatus(model: model, queue: queue)
+        XCTAssertEqual(prepared.fileFraction, 0)
+        XCTAssertEqual(prepared.stateLabel, "Uploading")
+        XCTAssertTrue(uploading.label.contains("0 of 3 files"))
+        XCTAssertTrue(uploading.label.contains("2 skipped"))
+        XCTAssertTrue(uploading.label.contains(prepared.progressLabel))
+        XCTAssertFalse(uploading.label.contains("local copy"))
+        let interrupted = FolderTransfer(id: staging.id, profile: server, name: staging.name, remotePath: staging.remotePath,
+                                         direction: .upload, state: .interrupted, files: 3, discoveryComplete: true)
+        XCTAssertNil(interrupted.fileFraction)
+        XCTAssertFalse(interrupted.activityLabel.contains("3 files"), "A committed batch is not the whole selection")
+        XCTAssertTrue(interrupted.progressLabel.contains("incomplete"))
+        XCTAssertEqual(interrupted.action(activeID: nil), .none)
+    }
+
+    func testDiscoveryNeverClaimsAnUnverifiedTotal() {
+        let scanning = FolderTransfer(profile: server, name: "Notes", remotePath: folder.path, direction: .download, state: .running,
+                                      files: 2, completedFiles: 2, bytes: 1024, totalBytes: 1024)
+        XCTAssertNil(scanning.fileFraction, "All files seen so far have finished, but another page can still arrive")
+        XCTAssertTrue(scanning.progressLabel.contains("2 finished"))
+        let final = FolderTransfer(profile: server, name: "Notes", remotePath: folder.path, direction: .download, state: .running,
+                                   files: 4, completedFiles: 2, failed: 1, bytes: 1024, totalBytes: 1024, discoveryComplete: true)
+        XCTAssertEqual(final.fileFraction, 0.5, "A file without a known size can still be outstanding")
+        XCTAssertTrue(final.activityLabel.contains("2 of 4 files"))
+        XCTAssertTrue(final.activityLabel.contains("1 failed"))
+        XCTAssertTrue(final.activityLabel.contains("Folder download"))
+    }
+
+    func testStoppedCaptureOffersRemovalOnlyOnceItsReservationSurvivesDrain() throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        var item = FolderTransfer(profile: server, name: "Photos", remotePath: "/srv/Photos", direction: .upload)
+        item.reservation = 1
+        item.recordStop(.cancelled, reason: nil)
+        queue.items = [item]
+        queue.activeID = item.id
+        let draining = FolderActivityStatus(model: model, queue: queue)
+        XCTAssertTrue(draining.label.contains("finishing up"))
+        XCTAssertFalse(draining.label.contains("Remove this transfer"))
+        XCTAssertNil(model.folderTransferNotice)
+        queue.activeID = nil
+        XCTAssertEqual(model.folderTransferNotice, item)
+        XCTAssertTrue(item.recoveryLabel?.hasPrefix("Remove this transfer") == true)
+        XCTAssertTrue(item.activityLabel.contains("Remove this transfer"))
+        item.reservation = 0
+        item.recordStop(.cancelled, reason: nil)
+        queue.items = [item]
+        XCTAssertNil(model.folderTransferNotice)
+        XCTAssertFalse(item.activityLabel.contains("Remove this transfer"))
+        XCTAssertTrue(item.activityLabel.contains("Choose the folder again"))
+    }
+
+    func testDownloadOffersPauseOnlyAfterTheWorkerHasSavedAResumableCheckpoint() async throws {
+        let directory = try temporaryFolder(), queue = try FolderTransferManager(directory: directory)
+        queue.setForeground(true, sceneID: UUID())
+        let key = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
+        let job = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                                 trusted: ServerHostKeys(destination: try HostKeyDetails(publicKey: key)))
+        let service = try await holdPreparation(job, on: queue)
+        let preparing = try XCTUnwrap(queue.activeItem)
+        XCTAssertFalse(preparing.prepared)
+        XCTAssertEqual(preparing.action(activeID: queue.activeID), .cancelPreparation)
+        await service.proceed()
+        try await waitUntil("the prepared download's first listing") { await service.waiting == .listing }
+        let running = try XCTUnwrap(queue.activeItem)
+        XCTAssertTrue(running.prepared)
+        XCTAssertFalse(running.discoveryComplete)
+        XCTAssertEqual(running.action(activeID: queue.activeID), .stop)
+        queue.pause(job.id)
+        XCTAssertEqual(queue.activeID, job.id)
+        XCTAssertEqual(try XCTUnwrap(queue.activeItem).action(activeID: queue.activeID), .none)
+        await service.proceed()
+        try await waitUntil("the paused download to drain") { queue.activeID == nil }
+        let restored = try FolderTransferManager(directory: directory)
+        let paused = try XCTUnwrap(restored.items.first)
+        XCTAssertEqual(paused.id, job.id)
+        XCTAssertEqual(paused.action(activeID: nil), .resume)
+        try queue.start(paused, source: nil, service: service)
+        try await waitUntil("the resumed download to complete") { queue.activeID == nil }
+        XCTAssertEqual(try XCTUnwrap(queue.items.first).action(activeID: nil), .save)
+        XCTAssertNoThrow(try queue.completedURL(job.id))
+    }
+
+    func testControlsWaitForDrainAndExportOnlyCompleteDownloads() {
+        func action(_ state: FolderTransfer.State, _ direction: FolderTransfer.Direction = .download,
+                    active: Bool = false, prepared: Bool = true, discovered: Bool = true,
+                    files: Int = 1, completed: Int = 1, failed: Int = 0) -> FolderTransfer.Action {
+            let item = FolderTransfer(profile: server, name: "Notes", remotePath: folder.path, direction: direction, state: state,
+                                      files: files, completedFiles: completed, skipped: 1, failed: failed,
+                                      discoveryComplete: discovered, prepared: prepared)
+            return item.action(activeID: active ? item.id : nil)
+        }
+        XCTAssertEqual(action(.preparing, .upload, active: true, discovered: false), .cancelPreparation)
+        XCTAssertEqual(action(.preparing, active: true, prepared: false, discovered: false), .cancelPreparation)
+        XCTAssertEqual(action(.preparing, active: true, discovered: false), .cancelPreparation)
+        XCTAssertEqual(action(.running, active: true, discovered: false), .stop)
+        XCTAssertEqual(action(.running, .upload, active: true), .stop)
+        for state: FolderTransfer.State in [.paused, .cancelled, .failed, .interrupted, .completed] {
+            XCTAssertEqual(action(state, active: true), .none, "No new work until the service drains")
+        }
+        XCTAssertEqual(action(.paused), .resume)
+        XCTAssertEqual(action(.interrupted), .retry)
+        XCTAssertEqual(action(.cancelled, prepared: true), .retry)
+        XCTAssertEqual(action(.failed, .upload, prepared: false), .none)
+        XCTAssertEqual(action(.completed, .upload), .none)
+        XCTAssertEqual(action(.completed, discovered: false), .none)
+        XCTAssertEqual(action(.completed, completed: 0), .none)
+        XCTAssertEqual(action(.completed, failed: 1), .none)
+        XCTAssertEqual(action(.completed), .save, "Skipped links do not prevent saving the regular files")
+        XCTAssertEqual(action(.completed, files: 0, completed: 0), .save)
+    }
+
+    func testToolbarCombinesActiveFolderWithFileSuccessExpiryAndConflict() async throws {
+        let queue = FolderQueueFixture(), browser = FolderTransferBrowser()
+        let model = try window(queue, browser: browser)
+        try await connect(model, to: server)
+        await model.load()
+        grantShortTime(model)
+        let transfers = try XCTUnwrap(model.transfers)
+        let id = UUID()
+        queue.activate(id, on: server)
+        let (expiry, expire) = AsyncStream<Void>.makeStream()
+        defer { expire.finish() }
+        model.transferNoticePause = { for await _ in expiry {} }
+        await model.enqueueUploads(try [file("sent.txt")], to: server, directory: "/srv")
+        try await waitUntil("the completed file's toolbar notice") {
+            transfers.activeID == nil && model.transferNotice != nil
+        }
+        let success = FolderActivityStatus(model: model, queue: queue)
+        XCTAssertEqual(success.item?.id, id)
+        XCTAssertEqual(success.badge, .success)
+        XCTAssertTrue(success.label.contains("Uploaded sent.txt"))
+        XCTAssertTrue(success.label.contains("Folder download, Notes"))
+        success.open(in: model)
+        XCTAssertEqual(model.sheet?.id, "transfers")
+        model.sheet = nil
+        expire.finish()
+        try await waitUntil("the simulated four-second notice to expire") { model.transferNotice == nil }
+        let after = FolderActivityStatus(model: model, queue: queue)
+        XCTAssertNil(after.badge)
+        XCTAssertFalse(after.label.contains("sent.txt"))
+        XCTAssertTrue(after.label.contains("Folder download, Notes"))
+        after.open(in: model)
+        XCTAssertEqual(model.sheet?.id, "folderTransfers")
+        model.sheet = nil
+        await browser.conflict("taken.txt")
+        await model.enqueueUploads(try [file("taken.txt")], to: server, directory: "/srv")
+        try await waitUntil("the last upload to need a conflict decision") {
+            transfers.activeID == nil && model.unseenTransferProblems == 1
+        }
+        XCTAssertTrue(transfers.items.contains { $0.nameTaken && $0.filename == "taken.txt" })
+        let conflict = FolderActivityStatus(model: model, queue: queue)
+        XCTAssertEqual(conflict.item?.id, id)
+        XCTAssertEqual(conflict.badge, .attention)
+        XCTAssertTrue(conflict.label.contains("one needs attention"))
+        XCTAssertTrue(conflict.label.contains("Folder download, Notes"))
+        conflict.open(in: model)
+        XCTAssertEqual(model.sheet?.id, "transfers")
+        model.transferProblemsSeen()
+        XCTAssertNil(FolderActivityStatus(model: model, queue: queue).badge)
+        XCTAssertEqual(queue.activeID, id)
+    }
+
+    func testClearingEachFileListLeavesFolderHistoryExportAndRunningUploadIntact() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        try await connect(model, to: server)
+        await model.load()
+        grantShortTime(model)
+        let downloads = try XCTUnwrap(model.downloads), transfers = try XCTUnwrap(model.transfers)
+        let saved = FolderTransfer(profile: server, name: "Notes", remotePath: folder.path, direction: .download,
+                                   state: .completed, files: 1, completedFiles: 1, discoveryComplete: true, prepared: true)
+        let active = FolderTransfer(profile: server, name: "New", remotePath: "/srv/New", direction: .upload,
+                                    state: .running, files: 1, discoveryComplete: true, prepared: true)
+        queue.items = [saved, active]
+        queue.activeID = active.id
+        let exported = temporaryURL().appendingPathComponent("Notes", isDirectory: true)
+        queue.export = exported
+        model.enqueueDownload(profile: server, entry: download("one"))
+        await model.enqueueUploads(try [file("sent")], to: server, directory: "/srv")
+        try await waitUntil("both individual lists to contain completed files") {
+            downloads.activeID == nil && downloads.items.first?.state == .completed
+                && transfers.activeID == nil && transfers.items.first?.state == .completed
+        }
+        let delete = DownloadsView(model: model).deleteAllAction
+        XCTAssertTrue(delete.isAvailable)
+        XCTAssertTrue(delete.title.contains("individual downloads"))
+        XCTAssertTrue(delete.message.contains("this list only"))
+        XCTAssertTrue(delete.message.contains("Folder downloads stay in Folders"))
+        try await delete.remove()
+        XCTAssertTrue(downloads.items.isEmpty)
+        XCTAssertEqual(transfers.items.count, 1)
+        XCTAssertEqual(queue.items, [saved, active])
+        let clear = TransfersView(model: model).deleteAllAction
+        XCTAssertTrue(clear.isAvailable)
+        XCTAssertTrue(clear.title.contains("uploads and copies in this list"))
+        XCTAssertTrue(clear.message.contains("managed separately in Folders"))
+        try await clear.remove()
+        XCTAssertTrue(transfers.items.isEmpty)
+        XCTAssertEqual(queue.items, [saved, active])
+        XCTAssertEqual(queue.activeID, active.id)
+        XCTAssertTrue(queue.interrupted.isEmpty)
+        XCTAssertTrue(queue.removed.isEmpty)
+        XCTAssertEqual(try model.prepareFolderExport(saved.id), exported)
+    }
+
+    func testStagedUploadAloneNeedsAReversibleConnectionDeletionQuestion() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let reviewing = try window(queue, directory: directory), asking = try window(queue, directory: directory)
+        let (item, review) = try await pendingReview(queue, in: reviewing)
+        asking.metadata = reviewing.metadata
+        await reviewing.reviewFolderUpload(item)
+        let question = asking.connectionRemoval(for: server)
+        XCTAssertTrue(question.requiresConfirmation)
+        XCTAssertFalse(question.hasDownloads)
+        XCTAssertTrue(question.message.contains("staged folder uploads"))
+        XCTAssertTrue(question.message.contains("can’t recover"))
+        XCTAssertTrue(question.message.contains("partial files and hidden recovery markers stay on the server"))
+        let cancelled = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await asking.removeConnection(question)
+        }
+        await cancelled.value
+        XCTAssertEqual(reviewing.folderUploadReview?.confirmation?.id, review.id)
+        XCTAssertEqual(queue.outstandingReview?.id, review.id)
+        XCTAssertEqual(queue.items, [item])
+        XCTAssertTrue(queue.removed.isEmpty)
+        XCTAssertEqual(asking.profile(server.id), server)
+
+        await reviewing.removeConnection(question)
+        XCTAssertNotNil(reviewing.errorMessage, "Another window cannot consume this question")
+        XCTAssertEqual(queue.outstandingReview?.id, review.id)
+        let fresh = asking.connectionRemoval(for: server)
+        XCTAssertNotEqual(fresh.id, question.id)
+        await asking.removeConnection(fresh)
+        XCTAssertNil(asking.profile(server.id))
+        XCTAssertNil(reviewing.folderUploadReview)
+        XCTAssertNil(queue.outstandingReview)
+        XCTAssertEqual(queue.removed, [item.id])
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testStaleDeleteCannotRemoveAnotherWindowsEditedConnectionOrNewFolderCopy() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let asking = try window(queue, directory: directory), editing = try window(queue, directory: directory)
+        try await connect(asking, to: server)
+        editing.metadata = asking.metadata
+        let original = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                                      state: .completed, discoveryComplete: true)
+        queue.items = [original]
+        let question = asking.connectionRemoval(for: server)
+        var edited = server
+        edited.username = "different"
+        edited.name = "Renamed"
+        let saved = await editing.saveConnection(edited)
+        XCTAssertTrue(saved)
+        let replacement = FolderTransfer(profile: edited, name: folder.name, remotePath: folder.path, direction: .download,
+                                         state: .completed, discoveryComplete: true)
+        queue.items.append(replacement)
+        // This window hasn't subscribed yet. Both the original question and
+        // a decision based on its stale local profile must be refused.
+        XCTAssertEqual(asking.profile(server.id), server)
+        await asking.removeConnection(question, removingDownloads: true)
+        XCTAssertNotNil(asking.errorMessage)
+        asking.errorMessage = nil
+        await asking.removeConnection(server, removingDownloads: true)
+        XCTAssertNotNil(asking.errorMessage)
+        await asking.load()
+        XCTAssertEqual(asking.profile(server.id), edited)
+        await asking.removeConnection(server, removingDownloads: true)
+        let library = await asking.metadataStore.snapshot()
+        XCTAssertEqual(library.connections, [edited])
+        XCTAssertEqual(queue.items, [original, replacement])
+        XCTAssertTrue(queue.removed.isEmpty)
+    }
+
+    func testDeletingARenamedConnectionIncludesEarlierCopiesAndHonoursBothChoicesAfterReopening() async throws {
+        for removeDownloads in [false, true] {
+            let directory = try temporaryFolder(), browser = FolderTransferBrowser()
+            let setup = try AppModel(directory: directory, fileService: browser)
+            let trusted = try await connect(setup, to: server)
+            let root = directory.appendingPathComponent("DirectoryTransfers-v1", isDirectory: true)
+            try FileManager.default.createTransferDirectory(at: root)
+            var copy = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                                      state: .completed, files: 1, completedFiles: 1, bytes: 1, totalBytes: 1,
+                                      discoveryComplete: true, prepared: true, trusted: trusted)
+            var stage = FolderTransfer(profile: server, name: "Stage", remotePath: "/srv/Stage", direction: .upload,
+                                       state: .interrupted, files: 1, totalBytes: 1, discoveryComplete: true,
+                                       prepared: true, trusted: trusted)
+            copy.reservation = 1
+            stage.reservation = 1
+            for item in [copy, stage] {
+                let local = FolderLocal(root: root, job: item)
+                try local.create()
+                try FileManager.default.createDirectory(at: local.payload, withIntermediateDirectories: false)
+                try Data([7]).write(to: local.payload.appendingPathComponent("member"))
+            }
+            try JSONEncoder().encode(SavedQueue(revision: 1, items: [copy, stage]))
+                .write(to: root.appendingPathComponent("folders.json"), options: [.atomic, .protected])
+            let queue = try FolderTransferManager(directory: root)
+            let session = FolderTransferSession(queue: queue) { _, _, _ in XCTFail("A rename must not authorise retry") }
+            let model = try AppModel(directory: directory, fileService: browser, folderSession: session)
+            await model.load()
+            grantShortTime(model)
+            let downloads = try XCTUnwrap(model.downloads), transfers = try XCTUnwrap(model.transfers)
+            model.enqueueDownload(profile: server, entry: download("old"))
+            await model.enqueueUploads(try [file("old-put")], to: server, directory: "/srv")
+            try await waitUntil("the original file transfers to finish") {
+                downloads.activeID == nil && downloads.items.first?.state == .completed &&
+                    transfers.activeID == nil && transfers.items.first?.state == .completed
+            }
+            let oldFile = try XCTUnwrap(downloads.items.first)
+            let stale = model.connectionRemoval(for: server)
+            var renamed = server
+            renamed.name = "Renamed"
+            let saved = await model.saveConnection(renamed)
+            XCTAssertTrue(saved)
+            await model.removeConnection(stale, removingDownloads: true)
+            XCTAssertNotNil(model.errorMessage)
+            XCTAssertEqual(model.profile(server.id), renamed)
+            XCTAssertEqual(queue.items, [copy, stage])
+            model.errorMessage = nil
+            model.markConnected(renamed.id)
+            await model.startFolderTransfer(.retry(stage.id), to: model.folderTransferTarget(renamed))
+            XCTAssertTrue(model.errorMessage?.contains("can’t be retried") == true)
+            model.errorMessage = nil
+
+            let earlier = model.connectionRemoval(for: renamed)
+            XCTAssertTrue(earlier.requiresConfirmation && earlier.hasDownloads && earlier.hasFolderUploads)
+            XCTAssertTrue(earlier.message.contains("1 folder and 1 individual file"))
+            XCTAssertEqual(model.downloads(from: renamed).map(\.id), [oldFile.id])
+            XCTAssertEqual(model.folders(from: renamed), [copy, stage])
+            if removeDownloads {
+                model.enqueueDownload(profile: renamed, entry: download("new"))
+                try await waitUntil("the new download to finish") {
+                    downloads.activeID == nil && downloads.items.count == 2 && downloads.items.allSatisfy { $0.state == .completed }
+                }
+            }
+            let question = model.connectionRemoval(for: renamed)
+            XCTAssertTrue(question.message.contains(removeDownloads ? "1 folder and 2 individual files" : "1 folder and 1 individual file"))
+            XCTAssertTrue(question.message.contains("staged folder uploads"))
+            await model.removeConnection(question, removingDownloads: removeDownloads)
+            XCTAssertNil(model.errorMessage)
+            XCTAssertNil(model.profile(renamed.id))
+            try await waitUntil("the selected private directories to retire") { !queue.items.contains { $0.isRetiring } }
+            let reopened = try FolderTransferManager(directory: root)
+            XCTAssertEqual(reopened.items, removeDownloads ? [] : [copy])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: FolderLocal(root: root, job: stage).directory.path))
+            let files = try DownloadManager(directory: model.downloadDirectory)
+            XCTAssertEqual(files.items.map(\.id), removeDownloads ? [] : [oldFile.id])
+            XCTAssertTrue(try TransferManager(directory: model.transferDirectory).items.isEmpty)
+            if removeDownloads {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: FolderLocal(root: root, job: copy).directory.path))
+                XCTAssertThrowsError(try files.completedURL(oldFile.id))
+            } else {
+                XCTAssertEqual(files.items.first?.profile, server)
+                XCTAssertEqual(try Data(contentsOf: files.completedURL(oldFile.id)), Data([1]))
+                XCTAssertEqual(try Data(contentsOf: reopened.completedURL(copy.id).appendingPathComponent("member")), Data([7]))
+            }
+        }
+    }
+
+    func testRemovalIgnoresOnlyTheDisplayNameEvenWhenRouteStringsCompareEqual() throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        var previous = server
+        previous.host = "caf\u{E9}.invalid"
+        previous.username = "Jos\u{E9}"
+        previous.startingDirectory = "/Caf\u{E9}"
+        previous.jumpHost = JumpHost(host: "entr\u{E9}e.invalid", username: "Ren\u{E9}", identityID: UUID())
+        let item = FolderTransfer(profile: previous, name: folder.name, remotePath: folder.path, direction: .upload,
+                                  state: .interrupted, prepared: true)
+        queue.items = [item]
+        var renamed = previous
+        renamed.name = "New label"
+        XCTAssertTrue(model.connectionRemoval(for: renamed).hasFolderUploads)
+        XCTAssertFalse(FolderTransferTarget.matches(previous, renamed))
+        func excludes(_ edit: (inout ConnectionProfile) -> Void, line: UInt = #line) {
+            var changed = renamed
+            edit(&changed)
+            XCTAssertFalse(model.connectionRemoval(for: changed).requiresConfirmation, line: line)
+        }
+        excludes { $0.id = UUID() }
+        excludes { $0.host = "cafe\u{301}.invalid" }
+        excludes { $0.username = "Jose\u{301}" }
+        excludes { $0.startingDirectory = "/Cafe\u{301}" }
+        excludes { $0.port += 1 }
+        excludes { $0.identityID = UUID() }
+        excludes { $0.jumpHost?.host = "entre\u{301}e.invalid" }
+        excludes { $0.jumpHost?.username = "Rene\u{301}" }
+        excludes { $0.jumpHost?.port += 1 }
+        excludes { $0.jumpHost?.identityID = UUID() }
+        excludes { $0.requiresPostQuantumKeyExchange.toggle() }
+        excludes { $0.usesTailscale.toggle() }
+        XCTAssertEqual(queue.items, [item])
+    }
+
+    func testFreshDeleteKeepsSameIDTransfersForAByteDistinctAccount() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        var previous = server
+        previous.username = "Jos\u{E9}"
+        var current = previous
+        current.username = "Jose\u{301}"
+        XCTAssertEqual(previous, current, "Swift equality alone cannot authorise deletion")
+        try await connect(model, to: previous)
+        await model.load()
+        grantShortTime(model)
+        model.enqueueDownload(profile: previous, entry: download("old"))
+        await model.enqueueUploads(try [file("old-put")], to: previous, directory: "/srv")
+        try await waitUntil {
+            model.downloads?.items.first?.state == .completed && model.transfers?.items.first?.state == .completed
+        }
+        let saved = await model.saveConnection(current)
+        XCTAssertTrue(saved)
+        let oldDownload = FolderTransfer(profile: previous, name: folder.name, remotePath: folder.path, direction: .download,
+                                         state: .completed, discoveryComplete: true)
+        let oldUpload = FolderTransfer(profile: previous, name: folder.name, remotePath: folder.path, direction: .upload,
+                                       state: .interrupted, prepared: true)
+        let currentDownload = FolderTransfer(profile: current, name: folder.name, remotePath: folder.path, direction: .download,
+                                             state: .completed, discoveryComplete: true)
+        let currentUpload = FolderTransfer(profile: current, name: folder.name, remotePath: folder.path, direction: .upload,
+                                           state: .interrupted, prepared: true)
+        queue.items = [oldDownload, oldUpload]
+        XCTAssertFalse(model.connectionRemoval(for: current).requiresConfirmation)
+        queue.items += [currentDownload, currentUpload]
+        let question = model.connectionRemoval(for: current)
+        XCTAssertTrue(question.hasDownloads && question.hasFolderUploads)
+        XCTAssertTrue(question.message.contains("1 folder"))
+        XCTAssertTrue(question.message.contains("staged folder uploads"))
+        await model.removeConnection(question, removingDownloads: true)
+        XCTAssertNil(model.profile(current.id))
+        XCTAssertEqual(queue.items, [oldDownload, oldUpload])
+        XCTAssertEqual(Set(queue.removed), [currentDownload.id, currentUpload.id])
+        XCTAssertEqual(model.downloads?.items.map(\.filename), ["old"])
+        XCTAssertEqual(model.transfers?.items.map(\.filename), ["old-put"])
+    }
+
+    func testDeleteRechecksFolderIdentityPathAndRecoveryEvidenceBeforeStopping() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        try await connect(model, to: server)
+        let empty = model.connectionRemoval(for: server)
+        XCTAssertFalse(empty.requiresConfirmation)
+        func upload(_ name: String, id: UUID = UUID()) -> FolderTransfer {
+            FolderTransfer(id: id, profile: server, name: name, remotePath: "/srv/" + name, direction: .upload,
+                           state: .interrupted, files: 1, discoveryComplete: true, prepared: true)
+        }
+        let item = upload("Caf\u{E9}")
+        queue.items = [item]
+        await model.removeConnection(empty)
+        XCTAssertNotNil(model.errorMessage, "A new upload now needs confirmation")
+        let question = model.connectionRemoval(for: server)
+        var changed = item
+        changed.unacknowledged = 1
+        let renamed = upload("Cafe\u{301}", id: item.id)
+        XCTAssertEqual(renamed, item)
+        for replacement in [upload(item.name), changed, renamed] {
+            model.errorMessage = nil
+            queue.items = [replacement]
+            await model.removeConnection(question)
+            XCTAssertNotNil(model.errorMessage)
+            XCTAssertEqual(model.profile(server.id), server)
+            XCTAssertEqual(queue.items, [replacement])
+            XCTAssertTrue(queue.removed.isEmpty)
+            XCTAssertTrue(queue.interrupted.isEmpty)
+        }
+    }
+
+    func testDeleteRechecksSavedAccountAndFolderEvidenceAfterTheDrain() async throws {
+        enum Change: CaseIterable { case none, account, label, key, folder, cancellation }
+        for change in Change.allCases {
+            let queue = FolderQueueFixture(), model = try window(queue), id = UUID()
+            var profile = server
+            profile.username = "Jos\u{E9}"
+            if change == .label { profile.name = "Caf\u{E9}" }
+            try await connect(model, to: profile)
+            queue.activate(id, on: profile)
+            // Join an existing interruption. The stop itself must not invalidate
+            // this question or it would mask a missing account, label or key check.
+            queue.items[0].recordStop(.interrupted, reason: AppModel.changedConnectionTransferMessage)
+            let stopped = queue.items
+            queue.holdStop = true
+            defer { queue.finishStop() }
+            let question = model.connectionRemoval(for: profile)
+            let operation = Task.immediate { await model.removeConnection(question, removingDownloads: true) }
+            try await waitUntil("delete to request a stop") { queue.interrupted == [id] }
+            switch change {
+            case .none: break
+            case .account:
+                // The store changes before this window receives a notification.
+                try await model.metadataStore.update { $0.connections[0].username = "Jose\u{301}" }
+            case .label:
+                try await model.metadataStore.update { $0.connections[0].name = "Cafe\u{301}" }
+            case .key:
+                try await model.metadataStore.update { library in
+                    library.identities[0] = IdentityMetadata(id: library.identities[0].id, name: "Replacement", publicKey: "other",
+                                                             fingerprint: "other", requiresPassphrase: false, keychainReference: "other")
+                }
+            case .folder:
+                queue.items[0].state = .completed
+                queue.items[0].discoveryComplete = true
+            case .cancellation: operation.cancel()
+            }
+            queue.finishStop()
+            await operation.value
+            let library = await model.metadataStore.snapshot()
+            if change == .none {
+                XCTAssertNil(model.errorMessage)
+                XCTAssertTrue(library.connections.isEmpty)
+                XCTAssertTrue(queue.items.isEmpty)
+                XCTAssertEqual(queue.removed, [id])
+                continue
+            }
+            if change != .folder { XCTAssertEqual(queue.items, stopped) }
+            let kept = try XCTUnwrap(library.connections.first)
+            XCTAssertEqual(Data(kept.username.utf8), Data((change == .account ? "Jose\u{301}" : profile.username).utf8))
+            XCTAssertEqual(Data(kept.name.utf8), Data((change == .label ? "Cafe\u{301}" : profile.name).utf8))
+            XCTAssertEqual(queue.items.map(\.id), [id])
+            XCTAssertTrue(queue.removed.isEmpty)
+            if change != .cancellation { XCTAssertNotNil(model.errorMessage) }
+            XCTAssertTrue(model.canStartFolderTransfer(on: profile), "The admission hold must be released")
+        }
+    }
+
+    func testConnectionDeletionDrainsTheRevokedInspectionAndRechecksItsDecision() async throws {
+        enum Change: CaseIterable { case none, edit, evidence, cancel }
+        for change in Change.allCases {
+            let queue = FolderQueueFixture(), directory = temporaryURL()
+            let owner = try window(queue, directory: directory), deleting = try window(queue, directory: directory)
+            let (item, review) = try await pendingReview(queue, in: owner)
+            deleting.metadata = owner.metadata
+            let gate = AsyncStream<Void>.makeStream()
+            defer { gate.continuation.finish() }
+            queue.reviewGate = gate.stream
+            let reading = Task.immediate { await owner.reviewFolderUpload(item) }
+            try await waitUntil("held local inspection") { queue.inspecting == item.id }
+            let question = deleting.connectionRemoval(for: server)
+            let operation = Task.immediate { await deleting.removeConnection(question) }
+            try await waitUntil("connection removal to join the inspection") { queue.drainingInspection }
+            XCTAssertNil(owner.folderUploadReview)
+            XCTAssertNil(queue.outstandingReview)
+            XCTAssertThrowsError(try queue.remove(item.id), "Revoking consent hasn't closed the local reader")
+            XCTAssertFalse(owner.canStartFolderTransfer(on: server))
+            XCTAssertTrue(queue.removed.isEmpty)
+            let before = await deleting.metadataStore.snapshot()
+            XCTAssertEqual(before.connections, [server])
+            var expected = server
+            switch change {
+            case .none: break
+            case .edit:
+                expected.username = "edited"
+                let saved = await owner.saveConnection(expected)
+                XCTAssertTrue(saved)
+            case .evidence: queue.items[0].unacknowledged = 1
+            case .cancel: operation.cancel()
+            }
+            gate.continuation.finish()
+            await reading.value
+            await operation.value
+            await owner.confirmFolderUpload(review.id, acceptingMatches: true)
+            XCTAssertNil(owner.folderUploadReview)
+            XCTAssertNil(queue.outstandingReview)
+            XCTAssertTrue(queue.requests.isEmpty)
+            XCTAssertNil(queue.inspecting)
+            let after = await deleting.metadataStore.snapshot()
+            if change == .none {
+                XCTAssertEqual(queue.removed, [item.id])
+                XCTAssertTrue(queue.items.isEmpty)
+                XCTAssertTrue(after.connections.isEmpty)
+                XCTAssertNil(deleting.errorMessage)
+            } else {
+                XCTAssertTrue(queue.removed.isEmpty)
+                XCTAssertEqual(queue.items.map(\.id), [item.id])
+                XCTAssertEqual(after.connections, [expected])
+                XCTAssertTrue(owner.canStartFolderTransfer(on: expected))
+            }
+        }
+    }
+
+    func testDeletingAnotherConnectionLeavesAHeldUploadReviewAlone() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let owner = try window(queue, directory: directory), deleting = try window(queue, directory: directory)
+        let (item, review) = try await pendingReview(queue, in: owner)
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: UUID())
+        owner.metadata.connections.append(other)
+        try await owner.metadataStore.save(owner.metadata)
+        deleting.metadata = owner.metadata
+        let stage = FolderTransfer(profile: other, name: folder.name, remotePath: folder.path, direction: .upload,
+                                   state: .paused, prepared: true)
+        queue.items.append(stage)
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        queue.reviewGate = gate.stream
+        let reading = Task.immediate { await owner.reviewFolderUpload(item) }
+        try await waitUntil { queue.inspecting == item.id }
+        let operation = Task.immediate { await deleting.removeConnection(other) }
+        try await waitUntil("unrelated stage to retire before releasing the reader") { queue.removed == [stage.id] }
+        await operation.value
+        XCTAssertNil(deleting.profile(other.id))
+        XCTAssertEqual(queue.inspecting, item.id)
+        XCTAssertTrue(queue.discardedReviews.isEmpty)
+        gate.continuation.finish()
+        await reading.value
+        XCTAssertEqual(owner.folderUploadReview?.confirmation?.id, review.id)
+        XCTAssertEqual(queue.outstandingReview?.id, review.id)
+    }
+
+    func testFailedFolderRetirementKeepsTheConnectionAndBothFileListsForRetry() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (upload, _) = try await pendingReview(queue, in: model)
+        await model.load()
+        grantShortTime(model)
+        let copy = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                                  state: .completed, discoveryComplete: true)
+        queue.items.append(copy)
+        model.enqueueDownload(profile: server, entry: download("keep"))
+        await model.enqueueUploads(try [file("keep-put")], to: server, directory: "/srv")
+        try await waitUntil {
+            model.downloads?.activeID == nil && model.transfers?.activeID == nil
+                && model.downloads?.items.first?.state == .completed && model.transfers?.items.first?.state == .completed
+        }
+        queue.refuseRemoval = true
+        await model.removeConnection(server, removingDownloads: true)
+        XCTAssertTrue(model.errorMessage?.contains("connection was kept") == true)
+        let saved = await model.metadataStore.snapshot()
+        XCTAssertEqual(saved.connections, [server])
+        XCTAssertEqual(model.profile(server.id), server)
+        XCTAssertEqual(queue.items, [upload, copy])
+        XCTAssertTrue(queue.removed.isEmpty)
+        XCTAssertEqual(model.downloads?.items.map(\.filename), ["keep"])
+        XCTAssertEqual(model.transfers?.items.map(\.filename), ["keep-put"])
+        XCTAssertTrue(model.canStartFolderTransfer(on: server))
+        queue.refuseRemoval = false
+        model.errorMessage = nil
+        await model.removeConnection(server, removingDownloads: true)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.profile(server.id))
+        XCTAssertEqual(queue.removed, [upload.id, copy.id])
+        XCTAssertTrue(model.downloads?.items.isEmpty == true)
+        XCTAssertTrue(model.transfers?.items.isEmpty == true)
+    }
+
+    func testRemovalWaitsForTheWorkerAndAnyOtherWindowsFilesPicker() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL(), id = UUID()
+        let saving = try window(queue, directory: directory), removing = try window(queue, directory: directory)
+        try await connect(removing, to: server)
+        queue.items = [FolderTransfer(id: id, profile: server, name: folder.name, remotePath: folder.path,
+                                      direction: .download, state: .completed, discoveryComplete: true)]
+        let url = temporaryURL()
+        queue.export = url
+        queue.activeID = id
+        XCTAssertNil(try saving.prepareFolderExport(id))
+        removing.removeFolderTransfer(id)
+        XCTAssertTrue(queue.removed.isEmpty)
+        XCTAssertNotNil(removing.errorMessage)
+        queue.activeID = nil
+        XCTAssertEqual(try saving.prepareFolderExport(id), url)
+        XCTAssertEqual(saving.exportingFolder, id)
+        removing.removeFolderTransfer(id)
+        XCTAssertTrue(removing.errorMessage?.contains("Files") == true)
+        await removing.removeConnection(server, removingDownloads: true)
+        XCTAssertEqual(removing.profile(server.id), server, "A delete-all request cannot split the connection and its downloads")
+        XCTAssertTrue(queue.removed.isEmpty)
+        saving.exportingFolder = nil
+        await removing.removeConnection(server, removingDownloads: true)
+        XCTAssertNil(removing.profile(server.id))
+        XCTAssertEqual(queue.removed, [id])
+    }
+
+    func testKeepingDownloadsOnConnectionRemovalDropsStagingButAllowsOfflineExport() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        try await connect(model, to: server)
+        let download = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                                      state: .completed, files: 2, completedFiles: 2, discoveryComplete: true)
+        let upload = FolderTransfer(profile: server, name: "Scan", remotePath: "/srv/Scan", direction: .upload,
+                                    state: .paused, prepared: true)
+        queue.items = [download, upload]
+        let url = temporaryURL()
+        queue.export = url
+        XCTAssertNil(try model.prepareFolderExport(upload.id))
+        XCTAssertEqual(model.folderDownloads(from: server), [download])
+        await model.removeConnection(server)
+        XCTAssertNil(model.profile(server.id))
+        XCTAssertEqual(queue.removed, [upload.id])
+        XCTAssertEqual(try model.prepareFolderExport(download.id), url)
+        model.exportingFolder = nil
+        model.removeFolderTransfer(download.id)
+        XCTAssertTrue(queue.items.isEmpty)
+    }
+
+    func testFailedLocalRemovalNotifiesSharingWindowsAfterConnectionDeletionAndAnotherRemove() async throws {
+        let directory = try temporaryFolder(), root = try temporaryFolder()
+        let setup = try AppModel(directory: directory, fileService: FolderTransferBrowser())
+        let trusted = try await connect(setup, to: server)
+        let kept = FolderTransfer(profile: server, name: "Keep", remotePath: "/srv/Keep", direction: .download,
+                                  state: .interrupted, prepared: true, trusted: trusted)
+        var upload = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .upload,
+                                    state: .completed, files: 1, completedFiles: 1, bytes: 1, totalBytes: 1,
+                                    discoveryComplete: true, prepared: true, trusted: trusted)
+        upload.reservation = 1
+        try JSONEncoder().encode(SavedQueue(revision: 1, items: [kept, upload]))
+            .write(to: root.appendingPathComponent("folders.json"), options: [.atomic, .protected])
+        // The primary save can succeed, but detached cleanup must refuse a regular file at this UUID.
+        let unexpected = root.appendingPathComponent(upload.id.uuidString)
+        try Data([9]).write(to: unexpected)
+        let queue = try FolderTransferManager(directory: root)
+        let model = try managedWindow(queue, directory: directory), sibling = try managedWindow(queue, directory: directory)
+        await model.load()
+        await sibling.load()
+        let separate = FolderQueueFixture()
+        separate.items = [upload]
+        let otherQueue = try window(separate, directory: directory)
+        let otherLibrary = try managedWindow(queue, directory: temporaryURL())
+        for scene in [model, sibling, otherQueue, otherLibrary] {
+            scene.sheet = .folderTransfers
+            scene.reviewFolderTransfers()
+            scene.sheet = nil
+            XCTAssertFalse(TransferStatusButton.isShown(scene, whenListed: false))
+        }
+
+        let write = queue.writeList
+        queue.writeList = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+        model.removeFolderTransfer(upload.id)
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertNotNil(queue.persistenceError)
+        model.errorMessage = nil
+        for scene in [model, sibling] { XCTAssertNil(scene.folderTransferNotice) }
+        await model.removeConnection(model.connectionRemoval(for: server))
+        XCTAssertTrue(model.errorMessage?.contains("connection was kept") == true)
+        XCTAssertEqual(model.profile(server.id), server)
+        XCTAssertEqual(queue.items, [kept, upload])
+        for scene in [model, sibling] { XCTAssertNil(scene.folderTransferNotice) }
+        queue.writeList = write
+        model.errorMessage = nil
+
+        @MainActor func checkFailure() async throws {
+            try await waitUntil("the local removal to fail") { queue.items.last?.state == .failed }
+            let failed = try XCTUnwrap(queue.items.last)
+            XCTAssertEqual(failed.id, upload.id)
+            XCTAssertTrue(failed.isRetiring)
+            XCTAssertEqual(failed.reservation, 1)
+            XCTAssertEqual(queue.items, [kept, failed])
+            XCTAssertEqual(try Data(contentsOf: unexpected), Data([9]))
+            XCTAssertNil(otherQueue.folderTransferNotice)
+            XCTAssertNil(otherLibrary.folderTransferNotice)
+            for scene in [model, sibling] {
+                XCTAssertTrue(TransferStatusButton.isShown(scene, whenListed: false))
+                let notice = try XCTUnwrap(scene.folderTransferNotice)
+                XCTAssertEqual(notice, failed, "The kept download was already reviewed")
+                XCTAssertTrue(notice.needsAttention)
+                XCTAssertTrue(notice.activityLabel.contains("Folder upload, Notes, Local removal didn’t finish"))
+                XCTAssertTrue(notice.activityLabel.contains("Remove this transfer again to finish deleting its local files."))
+                scene.reviewFolderTransfers()
+                XCTAssertFalse(TransferStatusButton.isShown(scene, whenListed: false))
+            }
+        }
+
+        let question = model.connectionRemoval(for: server)
+        XCTAssertTrue(question.hasDownloads && question.hasFolderUploads)
+        await model.removeConnection(question)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.profile(server.id))
+        try await checkFailure()
+
+        model.sheet = .folderTransfers
+        model.removeFolderTransfer(upload.id)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(try XCTUnwrap(queue.items.last).removingLocalFiles)
+        // The sheet can review the list and disappear before finishRemoval gets the main actor.
+        model.reviewFolderTransfers()
+        model.sheet = nil
+        for scene in [model, sibling] { XCTAssertNil(scene.folderTransferNotice) }
+        try await checkFailure()
+        XCTAssertEqual(try FolderTransferManager(directory: root).items, queue.items)
+    }
+
+    func testUnconfirmedUploadAwaitsLocalRemovalResultBeforeReview() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (initial, _) = try await pendingReview(queue, in: model)
+        var removing = initial
+        removing.retiring = true
+        removing.prepared = false
+        removing.state = .cancelled
+        queue.items = [removing]
+        XCTAssertGreaterThan(removing.awaitingConfirmation, 0)
+        XCTAssertNil(model.folderTransferNotice, "Removal is still in progress")
+        model.reviewFolderTransfers()
+        queue.items[0].state = .failed
+        XCTAssertEqual(model.folderTransferNotice, queue.items[0])
+        model.reviewFolderTransfers()
+        XCTAssertNil(model.folderTransferNotice)
+    }
+
+    func testRetryRequiresDrainedPreparedWorkAndPublishesTheNewResultAcrossWindows() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let model = try window(queue, directory: directory), other = try window(queue, directory: directory)
+        let trusted = try await connect(model, to: server)
+        let target = model.folderTransferTarget(server)
+        let paused = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path,
+                                    direction: .download, state: .paused, prepared: true, trusted: trusted)
+        let incomplete = FolderTransfer(profile: server, name: "Scan", remotePath: "/srv/Scan",
+                                        direction: .upload, state: .failed, message: "Choose the folder again.")
+        queue.items = [paused, incomplete]
+        XCTAssertEqual(model.folderTransferNotice, incomplete, "A failure has priority over a paused job")
+        for scene in [model, other] {
+            XCTAssertTrue(TransferStatusButton.isShown(scene, whenListed: false))
+            scene.reviewFolderTransfers()
+            XCTAssertFalse(TransferStatusButton.isShown(scene, whenListed: false))
+            XCTAssertTrue(TransferStatusButton.isShown(scene, whenListed: true))
+        }
+        await model.startFolderTransfer(.retry(incomplete.id), to: target)
+        queue.activeID = paused.id
+        await model.startFolderTransfer(.retry(paused.id), to: target)
+        XCTAssertTrue(queue.requests.isEmpty)
+        queue.activeID = nil
+        await model.startFolderTransfer(.retry(paused.id), to: target)
+        guard case .retry(let id) = queue.requests.first else { return XCTFail("Expected a resume") }
+        XCTAssertEqual(id, paused.id)
+        XCTAssertEqual(queue.requests.count, 1)
+        XCTAssertEqual(queue.submittedKeys, [trusted])
+        let done = FolderTransfer(id: id, profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                                  state: .completed, skipped: 1, discoveryComplete: true)
+        queue.items = [done, incomplete]
+        XCTAssertTrue(done.needsAttention)
+        XCTAssertEqual(model.folderTransferNotice, done)
+        model.reviewFolderTransfers()
+        XCTAssertNil(model.folderTransferNotice)
+        XCTAssertEqual(other.folderTransferNotice, done, "Review is local to each window")
+        XCTAssertNil(other.sheet)
+    }
+
+    func testAdmissionPinsCanonicalSelectionAndOriginalUploadDestination() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let trusted = try await connect(model, to: server)
+        let target = model.folderTransferTarget(server)
+        let entry = RemoteEntry(name: folder.name, path: folder.path, kind: .directory, canonicalRoot: "/srv")
+        await model.startFolderTransfer(.download(entry), to: target)
+        guard case .download(let selected) = queue.requests.first else { return XCTFail("Missing folder download") }
+        XCTAssertEqual(selected.canonicalRoot, "/srv")
+        XCTAssertEqual(selected.path, entry.path)
+        let picked = temporaryURL().appendingPathComponent("Photos", isDirectory: true)
+        let location = FolderTransferLocation(target: target, directory: "/srv/Cafe\u{301}")
+        let choice = FolderTransferChoice(location: location, source: .local(picked))
+        XCTAssertTrue(choice.message.contains("hidden files"))
+        XCTAssertTrue(choice.message.contains("won’t be merged or replaced"))
+        XCTAssertTrue(choice.message.contains("hidden recovery markers"))
+        XCTAssertTrue(choice.message.contains("partial files"))
+        await model.startFolderTransfer(choice.request, to: location.target)
+        guard case .upload(let url, let path) = queue.requests.last else { return XCTFail("Missing folder upload") }
+        XCTAssertEqual(url, picked)
+        XCTAssertTrue(path.utf8.elementsEqual(location.directory.utf8))
+        XCTAssertEqual(queue.requests.count, 2)
+        XCTAssertEqual(queue.submittedKeys, [trusted, trusted])
+        XCTAssertNil(model.sheet, "Folder work must not replace browsing with Activity")
+        XCTAssertNil(model.errorMessage)
+    }
+
+    func testStalePickerMissingTrustAndUnreviewedConnectionAreRefused() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        var profile = server
+        profile.username = "Jos\u{E9}"
+        try await connect(model, to: profile)
+        let original = model.folderTransferTarget(profile)
+        var changed = profile
+        changed.username = "Jose\u{301}"
+        XCTAssertEqual(profile, changed, "Swift text equality alone would pass")
+        XCTAssertFalse(FolderTransferTarget.matches(profile, changed))
+        var library = model.metadata
+        library.connections = [changed]
+        try await model.metadataStore.save(library)
+        await model.startFolderTransfer(.download(folder), to: original)
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertNotNil(model.errorMessage)
+        try await model.metadataStore.save(model.metadata)
+        model.errorMessage = nil
+        model.sessionRevision += 1
+        await model.startFolderTransfer(.upload(source: temporaryURL(), directory: "/srv"), to: original)
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertNotNil(model.errorMessage)
+        model.errorMessage = nil
+        try await model.trust.reset(endpoint: .destination(of: profile))
+        await model.startFolderTransfer(.download(folder), to: model.folderTransferTarget(profile))
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertTrue(model.errorMessage?.contains("host keys") == true)
+        changed = profile
+        changed.requiresPostQuantumKeyExchange.toggle()
+        XCTAssertFalse(FolderTransferTarget.matches(profile, changed))
+    }
+
+    func testRetryRejectsChangedKeysJumpRoutesAndMissingJumpTrust() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        var profile = server
+        let hop = JumpHost(host: "jump.invalid", username: "Jos\u{E9}", identityID: UUID())
+        profile.jumpHost = hop
+        let trusted = try await connect(model, to: profile)
+        let target = model.folderTransferTarget(profile)
+        let id = UUID()
+        func interrupted(_ connection: ConnectionProfile) -> FolderTransfer {
+            FolderTransfer(id: id, profile: connection, name: folder.name, remotePath: folder.path,
+                           direction: .upload, state: .interrupted, prepared: true, trusted: trusted)
+        }
+        var changed = profile
+        changed.identityID = UUID()
+        queue.items = [interrupted(changed)]
+        await model.startFolderTransfer(.retry(id), to: target)
+        changed = profile
+        changed.jumpHost?.username = "Jose\u{301}"
+        XCTAssertEqual(profile, changed)
+        queue.items = [interrupted(changed)]
+        await model.startFolderTransfer(.retry(id), to: target)
+        changed = profile
+        changed.jumpHost?.identityID = UUID()
+        queue.items = [interrupted(changed)]
+        await model.startFolderTransfer(.retry(id), to: target)
+        queue.items = [interrupted(profile)]
+        try await model.metadataStore.update { $0.identities.removeAll { $0.id == hop.identityID } }
+        await model.startFolderTransfer(.retry(id), to: target)
+        try await model.metadataStore.save(model.metadata)
+        try await model.trust.reset(endpoint: XCTUnwrap(HostEndpoint.jumpHost(of: profile)))
+        await model.startFolderTransfer(.retry(id), to: target)
+        XCTAssertTrue(model.errorMessage?.contains("host keys") == true)
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testRetryRejectsAReplacedDestinationOrBastionEvenAfterTheNewKeyWasTrusted() async throws {
+        var profile = server
+        profile.jumpHost = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+        for endpoint in HostEndpoint.all(of: profile) {
+            let queue = FolderQueueFixture(), model = try window(queue)
+            let trusted = try await connect(model, to: profile)
+            XCTAssertNotNil(trusted.jumpHost)
+            let missing = FolderTransfer(profile: profile, name: folder.name, remotePath: folder.path, direction: .download,
+                                         state: .interrupted, prepared: true)
+            let original = FolderTransfer(profile: profile, name: folder.name, remotePath: folder.path, direction: .download,
+                                          state: .interrupted, prepared: true, trusted: trusted)
+            queue.items = [missing, original]
+            await model.startFolderTransfer(.retry(missing.id), to: model.folderTransferTarget(profile))
+            XCTAssertTrue(queue.requests.isEmpty)
+            await model.startFolderTransfer(.retry(original.id), to: model.folderTransferTarget(profile))
+            XCTAssertEqual(queue.submittedKeys, [trusted])
+            let replacement = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
+            try await model.trust.reset(endpoint: endpoint)
+            try await model.trust.trustUnknown(endpoint: endpoint, key: HostKeyDetails(publicKey: replacement))
+            model.markConnected(profile.id)
+            model.errorMessage = nil
+            await model.startFolderTransfer(.retry(original.id), to: model.folderTransferTarget(profile))
+            XCTAssertTrue(model.errorMessage?.contains("no longer matches") == true, endpoint.displayName)
+            XCTAssertEqual(queue.submittedKeys, [trusted], endpoint.displayName)
+        }
+    }
+
+    func testOtherWindowResettingTheJumpKeyInvalidatesAnOutstandingPickerEvenIfTheSameKeyReturns() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let picker = try window(queue, directory: directory), resetting = try window(queue, directory: directory)
+        var profile = server
+        profile.jumpHost = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+        let trusted = try await connect(picker, to: profile)
+        resetting.metadata = picker.metadata
+        let target = picker.folderTransferTarget(profile)
+        let source = temporaryURL().appendingPathComponent("Reports", isDirectory: true)
+        await resetting.resetJumpHostTrust(for: profile)
+        let endpoint = try XCTUnwrap(HostEndpoint.jumpHost(of: profile))
+        try await picker.trust.trustUnknown(endpoint: endpoint, key: XCTUnwrap(trusted.jumpHost))
+        picker.didListFolder(on: profile, generation: picker.listingGeneration(profile.id))
+        await picker.startFolderTransfer(.upload(source: source, directory: "/srv"), to: target)
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertNotEqual(picker.folderTransferTarget(profile).revision, target.revision)
+        await picker.startFolderTransfer(.upload(source: source, directory: "/srv"), to: picker.folderTransferTarget(profile))
+        XCTAssertEqual(queue.submittedKeys, [trusted])
+    }
+
+    func testReplacingEitherHostKeyRetiresOnlyTheAffectedSiblingListingUntilRelisted() async throws {
+        var profile = server
+        profile.jumpHost = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: profile.identityID)
+        for endpoint in HostEndpoint.all(of: profile) {
+            let queue = FolderQueueFixture(), directory = temporaryURL(), browser = FolderTransferBrowser()
+            let picker = try window(queue, directory: directory, browser: browser)
+            let resetting = try window(queue, directory: directory)
+            let original = try await connect(picker, to: profile)
+            picker.metadata.connections.append(other)
+            try await picker.metadataStore.save(picker.metadata)
+            try await picker.trust.trustUnknown(endpoint: .destination(of: other), key: original.destination)
+            picker.markConnected(other.id)
+            resetting.metadata = picker.metadata
+            picker.routes = [.folder(profile.id, "/srv")]
+            let listing = FolderListing(.init(path: "/srv", entries: [folder]))
+            for id in [profile.id, other.id] { picker.cache(listing, id: id, requestedPath: "/srv") }
+            let generation = picker.listingGeneration(profile.id)
+            let unaffected = picker.folderTransferTarget(other)
+            let (closeGate, releaseClose) = AsyncStream<Void>.makeStream()
+            defer { releaseClose.finish() }
+            await browser.holdClose(until: closeGate)
+            let resettingKey = Task { await resetting.resetTrust(endpoint: endpoint) }
+            try await waitUntil("the affected session to begin closing") { await browser.closedHosts == [profile.id] }
+            let whileClosing = picker.listingGeneration(profile.id)
+            picker.cache(listing, id: profile.id, requestedPath: "/srv")
+            picker.didListFolder(on: profile, generation: whileClosing)
+            XCTAssertNil(picker.connectionStates[profile.id])
+            releaseClose.finish()
+            let reset = await resettingKey.value
+            XCTAssertTrue(reset)
+            let closed = await browser.closedHosts
+            XCTAssertEqual(closed, [profile.id])
+            XCTAssertTrue(picker.routes.isEmpty)
+            XCTAssertNil(picker.cachedListing(profile.id, path: "/srv"))
+            XCTAssertNil(picker.connectionStates[profile.id])
+            XCTAssertNotNil(picker.cachedListing(other.id, path: "/srv"))
+            XCTAssertEqual(picker.connectionStates[other.id], "Connected")
+            let replacement = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
+            try await resetting.trust.trustUnknown(endpoint: endpoint, key: HostKeyDetails(publicKey: replacement))
+            let pair = await resetting.trust.trustedKeys(for: profile)
+            let verified = try XCTUnwrap(pair)
+            XCTAssertNotEqual(original, verified)
+            let target = picker.folderTransferTarget(profile)
+            let upload = FolderTransferRequest.upload(source: temporaryURL().appendingPathComponent("Photos"), directory: "/srv")
+            await picker.startFolderTransfer(upload, to: target)
+            await picker.startFolderTransfer(.download(folder), to: target)
+            XCTAssertTrue(queue.requests.isEmpty, endpoint.displayName)
+            XCTAssertTrue(picker.errorMessage?.contains("refresh") == true)
+            picker.didListFolder(on: profile, generation: generation)
+            picker.didListFolder(on: profile, generation: whileClosing)
+            XCTAssertNil(picker.connectionStates[profile.id], "A late K1 listing cannot mark the new route connected")
+            picker.markConnected(profile.id)
+            await picker.startFolderTransfer(upload, to: picker.folderTransferTarget(profile))
+            XCTAssertTrue(queue.requests.isEmpty, "A preview alone cannot validate the displayed listing")
+            await picker.startFolderTransfer(.download(folder), to: unaffected)
+            XCTAssertEqual(queue.submittedKeys, [ServerHostKeys(destination: original.destination)])
+            picker.cache(listing, id: profile.id, requestedPath: "/srv")
+            picker.didListFolder(on: profile, generation: picker.listingGeneration(profile.id))
+            await picker.startFolderTransfer(upload, to: target)
+            XCTAssertEqual(queue.requests.count, 1, "A selection made before the new listing must stay invalid")
+            let current = picker.folderTransferTarget(profile)
+            await picker.startFolderTransfer(upload, to: current)
+            await picker.startFolderTransfer(.download(folder), to: current)
+            XCTAssertEqual(Array(queue.submittedKeys.dropFirst()), [verified, verified], endpoint.displayName)
+        }
+    }
+
+    func testInjectedBrowserAndDemoHaveNoFolderTransport() async throws {
+        let injected = try AppModel(directory: temporaryURL(), fileService: FolderTransferBrowser())
+        XCTAssertFalse(injected.supportsFolderTransfers)
+        XCTAssertNil(injected.folderTransfers)
+        let queue = FolderQueueFixture(), model = try window(queue)
+        try await connect(model, to: server)
+        let target = model.folderTransferTarget(server)
+        await model.setDemo(true)
+        XCTAssertFalse(model.supportsFolderTransfers)
+        XCTAssertNil(model.folderTransfers)
+        XCTAssertTrue(queue.scenes.isEmpty)
+        await model.startFolderTransfer(.download(folder), to: target)
+        await model.setDemo(false)
+        XCTAssertTrue(model.supportsFolderTransfers)
+        XCTAssertTrue(queue.isForeground)
+        model.markConnected(server.id)
+        await model.startFolderTransfer(.download(folder), to: target)
+        XCTAssertTrue(queue.requests.isEmpty, "Leaving Demo must not revive a pending real picker")
+    }
+
+    func testAdmissionRequiresOneAvailableWorkerAndAConnectedDirectSelection() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        try await connect(model, to: server)
+        let target = model.folderTransferTarget(server)
+        queue.activate(UUID(), on: server)
+        await model.startFolderTransfer(.download(folder), to: target)
+        XCTAssertTrue(model.errorMessage?.contains("stopping") == true)
+        queue.activeID = nil
+        model.connectionStates[server.id] = "Connecting…"
+        await model.startFolderTransfer(.download(folder), to: target)
+        XCTAssertTrue(model.errorMessage?.contains("unlock") == true)
+        model.markConnected(server.id)
+        let link = RemoteEntry(name: "alias", path: "/srv/alias", kind: .symlink, link: .target(folder))
+        await model.startFolderTransfer(.download(try XCTUnwrap(link.followingLink())), to: target)
+        XCTAssertTrue(model.errorMessage?.contains("symbolic links") == true)
+        await model.startFolderTransfer(.upload(source: temporaryURL(), directory: "relative"), to: target)
+        await model.startFolderTransfer(.retry(UUID()), to: target)
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    private func windowWithFailedFolderQueue(in directory: URL, installer: DisconnectKeyInstaller = DisconnectKeyInstaller()) async throws -> AppModel {
+        let obstacle = directory.appendingPathComponent("DirectoryTransfers-v1")
+        try Data([7]).write(to: obstacle, options: .withoutOverwriting)
+        let model = try AppModel(directory: directory, publicKeyInstaller: installer)
+        await model.load()
+        XCTAssertNotNil(model.folderTransferError)
+        XCTAssertNil(model.folderSession)
+        XCTAssertEqual(try Data(contentsOf: obstacle), Data([7]))
+        try FileManager.default.removeItem(at: obstacle)
+        return model
+    }
+
+    func testFailedFolderOpenStillDrainsTheLibraryWorkerBeforeEditingResettingOrDisconnecting() async throws {
+        enum Change: CaseIterable { case edit, destination, jump, disconnect, disconnectAll }
+        for change in Change.allCases {
+            let directory = try temporaryFolder()
+            let changing = try await windowWithFailedFolderQueue(in: directory)
+            var profile = server
+            profile.jumpHost = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+            let trusted = try await connect(changing, to: profile)
+            let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: profile.identityID)
+            changing.metadata.connections.append(other)
+            try await changing.metadataStore.save(changing.metadata)
+            changing.markConnected(other.id)
+            let working = try AppModel(directory: directory)
+            await working.load()
+            let queue = try XCTUnwrap(working.folderTransfers as? FolderTransferManager)
+            let job = FolderTransfer(profile: profile, name: folder.name, remotePath: folder.path, direction: .upload, trusted: trusted)
+            let service = try await holdPreparation(job, on: queue)
+            await changing.load()
+            XCTAssertNil(changing.folderTransfers)
+            XCTAssertNil(changing.folderTransferNotice)
+            XCTAssertTrue(changing.folders(from: profile).isEmpty)
+            XCTAssertNotNil(changing.folderTransferError)
+            XCTAssertEqual(changing.folderTransferProblem(for: profile), changing.folderTransferError)
+            let target = working.folderTransferTarget(profile)
+
+            var finished = false
+            let operation = Task.immediate {
+                switch change {
+                case .edit:
+                    var edited = profile
+                    edited.username = "new"
+                    let saved = await changing.saveConnection(edited)
+                    XCTAssertTrue(saved)
+                case .destination: await changing.resetTrust(for: profile)
+                case .jump: await changing.resetJumpHostTrust(for: profile)
+                case .disconnect: await changing.disconnect(profile)
+                case .disconnectAll: await changing.disconnectAndGoHome()
+                }
+                finished = true
+            }
+            try await waitUntil("the failed-open window to signal \(change)") {
+                queue.activeItem?.state == .interrupted || finished
+            }
+            let before = await changing.metadataStore.snapshot()
+            let keys = await changing.trust.trustedKeys(for: profile)
+            XCTAssertEqual(before.connections, [profile, other], "\(change)")
+            XCTAssertEqual(keys, trusted, "\(change)")
+            XCTAssertFalse(finished, "\(change) returned while the worker was held")
+            XCTAssertEqual(queue.activeID, job.id)
+            XCTAssertEqual(queue.activeItem?.state, .interrupted)
+            XCTAssertFalse(working.canStartFolderTransfer(on: profile))
+            XCTAssertEqual(working.canStartFolderTransfer(on: other), change != .disconnectAll)
+            XCTAssertNotEqual(working.folderTransferTarget(profile).revision, target.revision)
+            if change == .disconnect { XCTAssertEqual(changing.connectionStates[other.id], "Connected") }
+            // Only the call waits for the worker. The window is usable once browsing has closed.
+            try await waitUntil("the window to be usable during \(change)") { !changing.isDisconnecting }
+            XCTAssertFalse(finished, "\(change) returned while the worker was held")
+
+            await service.releaseAll()
+            await operation.value
+            XCTAssertTrue(finished)
+            XCTAssertNil(queue.activeID, "\(change) must wait for the worker")
+            XCTAssertEqual(queue.items.first?.state, .interrupted)
+            let after = await changing.metadataStore.snapshot()
+            let remainingKeys = await changing.trust.trustedKeys(for: profile)
+            XCTAssertEqual(after.connections.first { $0.id == profile.id }?.username, change == .edit ? "new" : profile.username)
+            XCTAssertTrue(after.connections.contains(other))
+            XCTAssertEqual(remainingKeys, change == .destination || change == .jump ? nil : trusted)
+            XCTAssertFalse(changing.isDisconnecting)
+            XCTAssertTrue(working.isForeground)
+        }
+    }
+
+    func testFailedFolderOpenKeepsOtherRoutesLibrariesAndDemoSeparate() async throws {
+        let directory = try temporaryFolder()
+        let failed = try await windowWithFailedFolderQueue(in: directory)
+        let trusted = try await connect(failed, to: server)
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: server.identityID)
+        failed.metadata.connections.append(other)
+        try await failed.metadataStore.save(failed.metadata)
+        failed.markConnected(other.id)
+        let working = try AppModel(directory: directory)
+        let queue = try XCTUnwrap(working.folderTransfers as? FolderTransferManager)
+        let elsewhere = try AppModel(directory: temporaryURL())
+        let unrelated = try XCTUnwrap(elsewhere.folderTransfers as? FolderTransferManager)
+        let job = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .upload, trusted: trusted)
+        let service = try await holdPreparation(job, on: queue)
+        let independent = try await holdPreparation(job, on: unrelated)
+        let injected = try AppModel(directory: directory, fileService: FolderTransferBrowser())
+        var finished = false
+        let controls = Task.immediate {
+            await failed.disconnect(other)
+            await failed.resetTrust(for: other)
+            await failed.setDemo(true)
+            await failed.disconnectAndGoHome()
+            await failed.setDemo(false)
+            await injected.disconnectAndGoHome()
+            finished = true
+        }
+        try await waitUntil("unrelated operations to leave both workers running") {
+            finished || queue.activeItem?.state != .preparing || unrelated.activeItem?.state != .preparing
+        }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(queue.activeItem?.state, .preparing)
+        XCTAssertEqual(unrelated.activeItem?.state, .preparing)
+        if finished {
+            let endpoint = HostEndpoint.destination(of: server)
+            let replacement = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
+            failed.handle(HostTrustError.changed(endpoint: endpoint, previous: trusted.destination,
+                                                  current: try HostKeyDetails(publicKey: replacement)), profile: server)
+            XCTAssertFalse(working.canStartFolderTransfer(on: server))
+            try await waitUntil("a verification failure to interrupt only this library") {
+                queue.activeItem?.state == .interrupted || working.canStartFolderTransfer(on: server)
+            }
+            XCTAssertEqual(queue.activeItem?.state, .interrupted)
+            XCTAssertEqual(unrelated.activeItem?.state, .preparing)
+        }
+        unrelated.cancel(job.id)
+        await independent.releaseAll()
+        await service.releaseAll()
+        await controls.value
+        try await waitUntil("both local workers to drain") { queue.activeID == nil && unrelated.activeID == nil }
+        XCTAssertTrue(failed.isForeground && working.isForeground && elsewhere.isForeground)
+    }
+
+    func testFailedFolderOpenJoinsTheDrainEvenAfterTheOwningSceneWasDiscarded() async throws {
+        let directory = try temporaryFolder(), installer = DisconnectKeyInstaller()
+        let failed = try await windowWithFailedFolderQueue(in: directory, installer: installer)
+        let trusted = try await connect(failed, to: server)
+        var owner: AppModel? = try AppModel(directory: directory)
+        weak var discarded = owner
+        let queue = try XCTUnwrap(owner?.folderTransfers as? FolderTransferManager)
+        let job = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .upload, trusted: trusted)
+        let service = try await holdPreparation(job, on: queue)
+        owner = nil
+        try await waitUntil("the last eligible window to leave") {
+            discarded == nil && !queue.isForeground && queue.activeItem?.state == .interrupted
+        }
+        let closing = Task.immediate { await failed.disconnectAndGoHome() }
+        try await waitUntil("browsing to close independently of the provider") { await installer.cancellations > 0 }
+        let arriving = try AppModel(directory: directory)
+        await arriving.load()
+        XCTAssertTrue(arriving.folderTransfers === queue)
+        XCTAssertEqual(queue.activeID, job.id)
+        try await waitUntil("the closed window to be usable") { !failed.isDisconnecting }
+        XCTAssertEqual(queue.activeID, job.id)
+        XCTAssertFalse(arriving.canStartFolderTransfer(on: server))
+        await service.releaseAll()
+        await closing.value
+        XCTAssertNil(queue.activeID)
+        XCTAssertFalse(failed.isDisconnecting)
+        XCTAssertTrue(arriving.canStartFolderTransfer(on: server))
+        XCTAssertTrue(arriving.isForeground)
+    }
+
+    func testAProfileEditFencesOldSelectionsInEveryWindowUntilTheWorkerDrains() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let picker = try window(queue, directory: directory), editing = try window(queue, directory: directory)
+        try await connect(picker, to: server)
+        editing.metadata = picker.metadata
+        let target = picker.folderTransferTarget(server)
+        let id = UUID()
+        queue.activate(id, on: server)
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "other", identityID: UUID())
+        let added = await editing.saveConnection(other)
+        XCTAssertTrue(added)
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertEqual(picker.folderTransferTarget(server).revision, target.revision)
+        var changed = server
+        changed.requiresPostQuantumKeyExchange.toggle()
+        queue.holdStop = true
+        defer { queue.finishStop() }
+        let save = Task { await editing.saveConnection(changed) }
+        try await waitUntil("profile edit to request a stop") { queue.interrupted == [id] }
+        XCTAssertFalse(picker.canStartFolderTransfer(on: server))
+        XCTAssertTrue(picker.canStartFolderTransfer(on: other))
+        XCTAssertNotEqual(picker.folderTransferTarget(server).revision, target.revision)
+        let before = await picker.metadataStore.snapshot()
+        XCTAssertTrue(before.connections.contains(server), "The edit must wait for the old worker")
+        queue.finishStop()
+        let saved = await save.value
+        XCTAssertTrue(saved)
+        XCTAssertNil(queue.activeID)
+        XCTAssertTrue(picker.canStartFolderTransfer(on: server))
+        await picker.startFolderTransfer(.download(folder), to: target)
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testObservedAccountChangeWithEquivalentUnicodeStillRetiresTheOldWorker() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        var original = server
+        original.username = "Jos\u{E9}"
+        try await connect(model, to: original)
+        await model.load()
+        let id = UUID()
+        queue.activate(id, on: original)
+        let target = model.folderTransferTarget(original)
+        try await model.metadataStore.update { $0.connections[0].username = "Jose\u{301}" }
+        try await waitUntil("the saved account change to retire the old folder worker") {
+            queue.interrupted == [id] && model.profile(original.id)?.username.utf8.elementsEqual("Jose\u{301}".utf8) == true
+        }
+        XCTAssertNil(queue.activeID)
+        XCTAssertNotEqual(model.folderTransferTarget(original).revision, target.revision)
+        await model.startFolderTransfer(.download(folder), to: target)
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testJumpHostResetAndVerificationFailureStopOnlyAffectedWork() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        var profile = server
+        profile.jumpHost = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+        try await connect(model, to: profile)
+        let id = UUID()
+        queue.activate(id, on: profile)
+        let endpoint = try XCTUnwrap(HostEndpoint.jumpHost(of: profile))
+        let old = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
+        let new = try HostKeyDetails(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey)
+        model.handle(HostTrustError.changed(endpoint: HostEndpoint(host: "other.invalid"), previous: old, current: new), profile: profile)
+        XCTAssertEqual(queue.activeID, id)
+        model.handle(HostTrustError.changed(endpoint: endpoint, previous: old, current: new), profile: profile)
+        try await waitUntil("changed bastion key to interrupt the folder") { queue.activeID == nil }
+        XCTAssertEqual(queue.interrupted, [id])
+        let next = UUID()
+        queue.activate(next, on: profile)
+        await model.resetJumpHostTrust(for: profile)
+        XCTAssertEqual(queue.interrupted, [id, next])
+        let keys = await model.trust.trustedKeys(for: profile)
+        XCTAssertNil(keys)
+    }
+
+    func testDisconnectStopsTheSelectedConnectionAndDisconnectAllDrainsTheRest() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "other", identityID: UUID())
+        model.metadata.connections = [server, other]
+        model.markConnected(server.id)
+        model.markConnected(other.id)
+        let first = UUID()
+        queue.activate(first, on: server)
+        await model.disconnect(other)
+        XCTAssertTrue(queue.interrupted.isEmpty)
+        model.markConnected(other.id)
+        await model.disconnect(server)
+        XCTAssertEqual(queue.interrupted, [first])
+        let next = UUID()
+        queue.activate(next, on: other)
+        await model.disconnectAndGoHome()
+        XCTAssertEqual(queue.interrupted, [first, next])
+        XCTAssertNil(queue.activeID)
+    }
+
+    private enum RouteChange { case edit, deletion, destination, jump }
+
+    func testEditingARouteStopsItsFilesBeforeFolderDrain() async throws {
+        try await checkScopedStops(.edit)
+    }
+
+    func testDeletingARouteStopsItsFilesBeforeFolderDrain() async throws {
+        try await checkScopedStops(.deletion)
+    }
+
+    func testStoppingAPreparedFolderDownloadRequiresANewConnectionDeletionDecision() async throws {
+        let root = try temporaryFolder(), queue = try FolderTransferManager(directory: root)
+        let model = try managedWindow(queue, directory: temporaryURL())
+        let trusted = try await connect(model, to: server)
+        let job = FolderTransfer(profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                                 trusted: trusted)
+        let service = try await holdPreparation(job, on: queue)
+        await service.proceed()
+        try await waitUntil("the prepared download to hold its first listing") { await service.waiting == .listing }
+        XCTAssertTrue(try XCTUnwrap(queue.activeItem).prepared)
+        XCTAssertEqual(queue.activeItem?.state, .running)
+        let question = model.connectionRemoval(for: server)
+        XCTAssertTrue(question.hasDownloads)
+        var finished = false
+        let operation = Task.immediate {
+            await model.removeConnection(question)
+            finished = true
+        }
+        try await waitUntil("deletion to stop the live worker") { queue.activeItem?.state == .interrupted || finished }
+        XCTAssertFalse(finished)
+        XCTAssertEqual(queue.activeID, job.id)
+        XCTAssertEqual(model.profile(server.id), server)
+        XCTAssertFalse(model.canStartFolderTransfer(on: server))
+        await service.proceed()
+        await operation.value
+        XCTAssertNil(queue.activeID)
+        XCTAssertTrue(model.errorMessage?.contains("choose Delete Connection again") == true)
+        let kept = await model.metadataStore.snapshot()
+        XCTAssertEqual(kept.connections, [server])
+        let stopped = try XCTUnwrap(queue.items.first)
+        XCTAssertEqual(stopped.id, job.id)
+        XCTAssertEqual(stopped.state, .interrupted)
+        XCTAssertTrue(stopped.canRetry)
+        XCTAssertEqual(try FolderTransferManager(directory: root).items, [stopped])
+        let local = FolderLocal(root: root, job: stopped)
+        XCTAssertNoThrow(try local.validateContainer())
+
+        model.errorMessage = nil
+        let fresh = model.connectionRemoval(for: server)
+        XCTAssertTrue(fresh.hasDownloads)
+        await model.removeConnection(fresh)
+        XCTAssertNil(model.errorMessage)
+        let deleted = await model.metadataStore.snapshot()
+        XCTAssertTrue(deleted.connections.isEmpty)
+        XCTAssertEqual(queue.items, [stopped])
+        XCTAssertEqual(try FolderTransferManager(directory: root).items, [stopped])
+        XCTAssertNoThrow(try local.validateContainer())
+    }
+
+    func testDeletingAConnectionStopsAFolderThatKeepsMovingAndThenAsksAgain() async throws {
+        for asked in [FolderTransfer.State.preparing, .running] {
+            let queue = FolderQueueFixture(), model = try window(queue), id = UUID()
+            try await connect(model, to: server)
+            func moving(_ state: FolderTransfer.State, files: Int, completed: Int) -> FolderTransfer {
+                FolderTransfer(id: id, profile: server, name: folder.name, remotePath: folder.path, direction: .download,
+                               state: state, files: files, completedFiles: completed, bytes: UInt64(completed),
+                               totalBytes: UInt64(files), prepared: state == .running)
+            }
+            queue.items = [moving(asked, files: 3, completed: 0)]
+            queue.activeID = id
+            let question = model.connectionRemoval(for: server)
+            // The worker reports up to ten times a second, so the dialog is always behind it.
+            queue.items = [moving(.running, files: 9, completed: 4)]
+            await model.removeConnection(question, removingDownloads: true)
+            XCTAssertEqual(queue.interrupted, [id], "The first answer must stop the worker")
+            XCTAssertNil(queue.activeID)
+            XCTAssertTrue(model.errorMessage?.contains("choose Delete Connection again") == true)
+            XCTAssertEqual(model.profile(server.id), server)
+            XCTAssertEqual(queue.items.map(\.state), [.interrupted])
+            XCTAssertTrue(queue.removed.isEmpty)
+            XCTAssertTrue(model.canStartFolderTransfer(on: server))
+
+            model.errorMessage = nil
+            await model.removeConnection(question, removingDownloads: true)
+            XCTAssertNotNil(model.errorMessage, "The first question never described the stopped result")
+            XCTAssertTrue(queue.removed.isEmpty)
+            model.errorMessage = nil
+            await model.removeConnection(model.connectionRemoval(for: server), removingDownloads: true)
+            XCTAssertNil(model.errorMessage)
+            XCTAssertNil(model.profile(server.id))
+            XCTAssertEqual(queue.removed, [id])
+        }
+    }
+
+    func testDeletingAConnectionNeverStopsAFolderItsQuestionDidNotDescribe() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue), id = UUID()
+        let trusted = try await connect(model, to: server)
+        func row(_ name: String = "Caf\u{E9}", id: UUID, direction: FolderTransfer.Direction = .download,
+                 state: FolderTransfer.State = .running, completed: Int = 2, keys: ServerHostKeys? = nil) -> FolderTransfer {
+            FolderTransfer(id: id, profile: server, name: name, remotePath: "/srv/" + name, direction: direction, state: state,
+                           files: 3, completedFiles: completed, prepared: true, trusted: keys)
+        }
+        @MainActor func refuses(_ asked: FolderTransfer, then current: FolderTransfer, active: Bool = true, line: UInt = #line) async {
+            queue.items = [asked]
+            queue.activeID = asked.transferring ? asked.id : nil
+            let question = model.connectionRemoval(for: server)
+            queue.items = [current]
+            queue.activeID = active ? current.id : nil
+            model.errorMessage = nil
+            await model.removeConnection(question, removingDownloads: true)
+            XCTAssertNotNil(model.errorMessage, line: line)
+            XCTAssertTrue(queue.interrupted.isEmpty, line: line)
+            XCTAssertTrue(queue.removed.isEmpty, line: line)
+            XCTAssertEqual(queue.items, [current], line: line)
+            XCTAssertEqual(model.profile(server.id), server, line: line)
+        }
+        let asked = row(id: id, completed: 1)
+        await refuses(asked, then: row(id: UUID()))
+        await refuses(asked, then: row("Other", id: id))
+        await refuses(asked, then: row("Cafe\u{301}", id: id))
+        await refuses(asked, then: row(id: id, direction: .upload))
+        await refuses(asked, then: row(id: id, keys: trusted))
+        await refuses(asked, then: row(id: id, state: .completed, completed: 3), active: false)
+        // Retry is a later decision than a question asked about the stopped row.
+        await refuses(row(id: id, state: .interrupted, completed: 1), then: row(id: id))
+    }
+
+    func testResettingDestinationTrustStopsItsFilesBeforeFolderDrain() async throws {
+        try await checkScopedStops(.destination)
+    }
+
+    func testResettingJumpTrustStopsItsFilesBeforeFolderDrain() async throws {
+        try await checkScopedStops(.jump)
+    }
+
+    private func checkScopedStops(_ change: RouteChange) async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let browser = FolderTransferBrowser(), files = FolderTransferBrowser()
+        let changing = try window(queue, directory: directory, browser: browser)
+        let working = try window(queue, directory: directory, browser: files)
+        var profile = server
+        profile.jumpHost = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader",
+                                      identityID: profile.identityID, startingDirectory: "/srv")
+        let trusted = try await connect(changing, to: profile)
+        changing.metadata.connections.append(other)
+        try await changing.metadataStore.save(changing.metadata)
+        await changing.load()
+        await working.load()
+        grantShortTime(working)
+        let downloads = try XCTUnwrap(working.downloads), transfers = try XCTUnwrap(working.transfers)
+        XCTAssertTrue(downloads === changing.downloads)
+        XCTAssertTrue(transfers === changing.transfers)
+        let id = UUID()
+        queue.activate(id, on: profile)
+        queue.holdStop = true
+        let (gate, releaseClose) = AsyncStream<Void>.makeStream()
+        defer { queue.finishStop(); releaseClose.finish() }
+        await browser.holdClose(until: gate)
+        await files.hold("/srv/one")
+        await files.hold("upload")
+        working.enqueueDownload(profile: profile, entry: download("one"))
+        working.enqueueDownload(profile: profile, entry: download("two"))
+        working.enqueueDownload(profile: other, entry: download("safe"))
+        await working.enqueueUploads(try [file("upload"), file("later")], to: profile, directory: "/srv")
+        await working.enqueueUploads(try [file("safe-put")], to: other, directory: "/srv")
+        try await waitUntil("one active file in each ordinary queue") {
+            Set(await files.startedFiles) == ["/srv/one", "upload"]
+        }
+        let operation = Task.immediate {
+            switch change {
+            case .edit:
+                var edited = profile
+                edited.username = "updated"
+                let saved = await changing.saveConnection(edited)
+                XCTAssertTrue(saved)
+            case .deletion: await changing.removeConnection(profile)
+            case .destination: await changing.resetTrust(for: profile)
+            case .jump: await changing.resetJumpHostTrust(for: profile)
+            }
+        }
+        // The operation has not yielded the main actor to a finishing file yet.
+        let stoppedDownloads = downloads.items.filter { $0.profile.id == profile.id }
+        let stoppedUploads = transfers.items.filter { $0.destination.id == profile.id }
+        XCTAssertEqual(stoppedDownloads.count, 2)
+        XCTAssertEqual(stoppedUploads.count, 2)
+        XCTAssertTrue(stoppedDownloads.allSatisfy { $0.state == .interrupted })
+        XCTAssertTrue(stoppedUploads.allSatisfy { $0.state == .interrupted })
+        try await waitUntil("matching cancellations, scoped browsing close and both unaffected successors") {
+            let cancelled = await files.cancelledFiles
+            let closed = await browser.closedHosts
+            return cancelled == ["/srv/one", "upload"] && closed == [profile.id] && queue.interrupted == [id]
+                && downloads.items.contains { $0.profile.id == other.id && $0.state == .completed }
+                && transfers.items.contains { $0.destination.id == other.id && $0.state == .completed }
+        }
+        releaseClose.finish()
+        let saved = await changing.metadataStore.snapshot()
+        let keys = await changing.trust.trustedKeys(for: profile)
+        XCTAssertEqual(keys, trusted)
+        XCTAssertTrue(saved.connections.contains(profile))
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertFalse(working.canStartFolderTransfer(on: profile))
+        XCTAssertTrue(working.canStartFolderTransfer(on: other))
+        // A second window cannot recreate matching work during the drain.
+        working.enqueueDownload(profile: profile, entry: download("fresh"))
+        working.enqueueDownloads(profile: profile, entries: [download("selection")])
+        working.retryDownload(try XCTUnwrap(stoppedDownloads.first))
+        working.retryTransfer(try XCTUnwrap(stoppedUploads.first))
+        working.enqueueCopies([download("source")], from: profile, to: other, directory: "/srv")
+        working.enqueueCopies([download("target")], from: other, to: profile, directory: "/srv")
+        await working.enqueueUploads(try [file("fresh-put")], to: profile, directory: "/srv")
+        XCTAssertEqual(downloads.items.count, 3)
+        XCTAssertEqual(transfers.items.count, 3)
+        XCTAssertTrue(working.errorMessage?.contains("connection is changing") == true)
+        working.enqueueDownload(profile: other, entry: download("more"))
+        await working.enqueueUploads(try [file("more-put")], to: other, directory: "/srv")
+        try await waitUntil("fresh work on the unaffected route to finish") {
+            downloads.activeID == nil && transfers.activeID == nil
+                && downloads.items.contains { $0.path == "/srv/more" && $0.state == .completed }
+                && transfers.items.contains { $0.filename == "more-put" && $0.state == .completed }
+        }
+        let started = await files.startedFiles
+        XCTAssertEqual(started.sorted(), ["/srv/one", "upload", "/srv/safe", "safe-put", "/srv/more", "more-put"].sorted())
+        XCTAssertEqual(queue.activeID, id)
+        queue.finishStop()
+        await operation.value
+        XCTAssertNil(queue.activeID)
+        let after = await changing.metadataStore.snapshot()
+        switch change {
+        case .edit: XCTAssertEqual(after.connections.first { $0.id == profile.id }?.username, "updated")
+        case .deletion:
+            XCTAssertTrue(after.connections.contains(profile))
+            XCTAssertEqual(changing.profile(profile.id), profile)
+            XCTAssertTrue(changing.errorMessage?.contains("choose Delete Connection again") == true)
+            let retained = queue.items
+            XCTAssertEqual(retained.map(\.id), [id])
+            XCTAssertEqual(retained.first?.state, .interrupted)
+            XCTAssertEqual(downloads.items.filter { $0.profile.id == profile.id }.map(\.id), stoppedDownloads.map(\.id))
+            XCTAssertEqual(transfers.items.filter { $0.destination.id == profile.id }.map(\.id), stoppedUploads.map(\.id))
+            let fresh = changing.connectionRemoval(for: profile)
+            XCTAssertTrue(fresh.message.contains("1 folder and 2 individual files"))
+            changing.errorMessage = nil
+            await changing.removeConnection(fresh)
+            XCTAssertNil(changing.errorMessage)
+            let deleted = await changing.metadataStore.snapshot()
+            XCTAssertFalse(deleted.connections.contains { $0.id == profile.id })
+            XCTAssertTrue(deleted.connections.contains(other))
+            XCTAssertEqual(queue.items, retained)
+            XCTAssertEqual(downloads.items.filter { $0.profile.id == profile.id }.map(\.id), stoppedDownloads.map(\.id))
+            XCTAssertFalse(transfers.items.contains { $0.destination.id == profile.id })
+        case .destination, .jump:
+            let reset = await changing.trust.trustedKeys(for: profile)
+            XCTAssertNil(reset)
+        }
+        XCTAssertTrue(after.connections.contains(other))
+    }
+
+    func testSingleDisconnectClosesAndLocksOnlyUnusedKeysWhileTheFolderDrains() async throws {
+        for ordinaryUsesRoute in [false, true] {
+            let queue = FolderQueueFixture(), browser = FolderTransferBrowser(), store = EncryptedKeyFixture.makeStore()
+            let key = try await EncryptedKeyFixture.importKey(into: store)
+            let otherKey = try await EncryptedKeyFixture.importKey(into: store)
+            let unused = try await EncryptedKeyFixture.importKey(into: store)
+            var profile = server
+            profile.identityID = key.id
+            let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader",
+                                          identityID: otherKey.id, startingDirectory: "/srv")
+            let model = try window(queue, identities: store, browser: browser)
+            model.metadata.connections = [profile, other]
+            model.metadata.identities = [key, otherKey, unused]
+            try await model.metadataStore.save(model.metadata)
+            await model.load()
+            grantShortTime(model)
+            for identity in [key, otherKey, unused] { try await EncryptedKeyFixture.unlock(identity, in: store) }
+            model.markConnected(profile.id)
+            model.markConnected(other.id)
+            let id = UUID()
+            queue.activate(id, on: profile)
+            queue.holdStop = true
+            defer { queue.finishStop() }
+            await browser.hold("/srv/one")
+            model.enqueueDownload(profile: ordinaryUsesRoute ? profile : other, entry: download("one"))
+            try await waitUntil { await browser.startedFiles == ["/srv/one"] }
+            let closing = Task { await model.disconnect(profile) }
+            try await waitUntil("the browser and unused keys to close before the folder drains") {
+                let closed = await browser.closedHosts
+                let kept = try await EncryptedKeyFixture.isUnlocked(unused, in: store)
+                return !kept && closed == [profile.id] && queue.interrupted == [id]
+            }
+            XCTAssertEqual(queue.activeID, id)
+            let selectedUnlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+            let otherUnlocked = try await EncryptedKeyFixture.isUnlocked(otherKey, in: store)
+            XCTAssertEqual(selectedUnlocked, ordinaryUsesRoute)
+            XCTAssertTrue(otherUnlocked)
+            XCTAssertEqual(model.connectionStates[other.id], "Connected")
+            let cancelled = await browser.cancelledFiles
+            XCTAssertTrue(cancelled.isEmpty, "A single-host disconnect preserves ordinary jobs")
+            await browser.release("/srv/one")
+            try await waitUntil { model.downloads?.activeID == nil && model.downloads?.items.first?.state == .completed }
+            queue.finishStop()
+            await closing.value
+            let remaining = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+            XCTAssertFalse(remaining)
+        }
+    }
+
+    func testDisconnectAllLocksBothKeysBeforeAProviderReturnsUnlessASiblingUsesThem() async throws {
+        enum Scenario: CaseIterable { case idle, joiningEdit, connected, unlockingHop }
+        for scenario in Scenario.allCases {
+            let store = EncryptedKeyFixture.makeStore(), queue = FolderQueueFixture(), browser = FolderTransferBrowser()
+            let key = try await EncryptedKeyFixture.importKey(into: store)
+            let hop = try await EncryptedKeyFixture.importKey(into: store)
+            let unused = try await EncryptedKeyFixture.importKey(into: store)
+            let directory = temporaryURL()
+            let first = try window(queue, directory: directory, identities: store, browser: browser)
+            let sibling = try window(queue, directory: directory, identities: store)
+            var profile = server
+            profile.identityID = key.id
+            profile.jumpHost = .init(host: "jump.invalid", username: "hop", identityID: hop.id)
+            first.metadata.connections = [profile]
+            first.metadata.identities = [key, hop, unused]
+            sibling.metadata = first.metadata
+            first.markConnected(profile.id)
+            if scenario == .connected { sibling.markConnected(profile.id) }
+            if scenario == .unlockingHop { sibling.sheet = .unlock(hop) }
+            let id = UUID()
+            queue.items = [FolderTransfer(id: id, profile: profile, name: "Notes", remotePath: folder.path,
+                                          direction: .upload, state: .preparing)]
+            queue.activeID = id
+            queue.holdStop = true
+            defer { queue.finishStop() }
+            for identity in [key, hop, unused] { try await EncryptedKeyFixture.unlock(identity, in: store) }
+
+            // Start both calls on this actor before the edit's close task can run.
+            let edit = scenario == .joiningEdit ? Task.immediate {
+                await first.disconnect(preservingDownloads: true, keepingKeys: true)
+            } : nil
+            let closing = Task.immediate { await first.disconnect(profile) }
+            try await waitUntil("the first key lock during \(scenario)") {
+                let closed = await browser.sessionCloses
+                let kept = try await EncryptedKeyFixture.isUnlocked(unused, in: store)
+                return !kept && closed == 1 && queue.interrupted == [id]
+            }
+            try await waitUntil("the window to be usable during \(scenario)") { !first.isDisconnecting }
+            XCTAssertEqual(queue.activeID, id)
+            let destinationUnlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+            let jumpUnlocked = try await EncryptedKeyFixture.isUnlocked(hop, in: store)
+            XCTAssertEqual(destinationUnlocked, scenario == .connected, "\(scenario)")
+            XCTAssertEqual(jumpUnlocked, scenario == .connected || scenario == .unlockingHop, "\(scenario)")
+
+            sibling.sheet = nil
+            queue.finishStop()
+            await closing.value
+            await edit?.value
+            XCTAssertNil(queue.activeID)
+            XCTAssertTrue(sibling.isForeground)
+            for identity in [key, hop] {
+                let unlocked = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
+                XCTAssertEqual(unlocked, scenario == .connected, "After the provider returned during \(scenario)")
+            }
+        }
+    }
+
+    func testSiblingDisconnectLocksTheLastSharedKeyBeforeTheStoppedFolderDrains() async throws {
+        for disconnectAll in [true, false] {
+            let store = EncryptedKeyFixture.makeStore(), queue = FolderQueueFixture(), directory = temporaryURL()
+            let key = try await EncryptedKeyFixture.importKey(into: store)
+            let hop = try await EncryptedKeyFixture.importKey(into: store)
+            let otherKey = try await EncryptedKeyFixture.importKey(into: store)
+            let browser = FolderTransferBrowser(), siblingBrowser = FolderTransferBrowser()
+            let first = try window(queue, directory: directory, identities: store, browser: browser)
+            let sibling = try window(queue, directory: directory, identities: store, browser: siblingBrowser)
+            var profile = server
+            profile.identityID = key.id
+            profile.jumpHost = .init(host: "jump.invalid", username: "hop", identityID: hop.id)
+            let shared = ConnectionProfile(name: "Shared", host: "shared.invalid", username: "reader", identityID: key.id)
+            let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: otherKey.id)
+            first.metadata.connections = [profile, shared, other]
+            first.metadata.identities = [key, hop, otherKey]
+            sibling.metadata = first.metadata
+            first.markConnected(profile.id)
+            if !disconnectAll { first.markConnected(other.id) }
+            sibling.markConnected(shared.id)
+            sibling.markConnected(other.id)
+            let id = UUID()
+            queue.items = [FolderTransfer(id: id, profile: profile, name: "Notes", remotePath: folder.path,
+                                          direction: .upload, state: .preparing)]
+            queue.activeID = id
+            queue.holdStop = true
+            defer { queue.finishStop() }
+            for identity in [key, hop, otherKey] { try await EncryptedKeyFixture.unlock(identity, in: store) }
+
+            let closing = Task.immediate { await first.disconnect(profile) }
+            try await waitUntil("the first browser close to lock the unused jump key") {
+                let closed: Bool
+                if disconnectAll { closed = await browser.sessionCloses == 1 }
+                else { closed = await browser.closedHosts == [profile.id] }
+                let hopUnlocked = try await EncryptedKeyFixture.isUnlocked(hop, in: store)
+                return closed && !hopUnlocked && queue.interrupted == [id]
+            }
+            let retained = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+            XCTAssertTrue(retained, "The sibling is still using this key for a different server")
+            await sibling.disconnect(shared)
+            let closed = await siblingBrowser.closedHosts
+            XCTAssertEqual(closed, [shared.id])
+            XCTAssertNil(sibling.connectionStates[shared.id])
+            XCTAssertEqual(sibling.connectionStates[other.id], "Connected")
+            try await waitUntil("the first window to be usable") { !first.isDisconnecting }
+            XCTAssertEqual(queue.activeID, id)
+            XCTAssertEqual(queue.interrupted, [id])
+            let stillUnlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+            let otherUnlocked = try await EncryptedKeyFixture.isUnlocked(otherKey, in: store)
+            XCTAssertFalse(stillUnlocked, "The cancelled transfer is no longer a use of this key")
+            XCTAssertTrue(otherUnlocked)
+
+            queue.finishStop()
+            await closing.value
+            XCTAssertNil(queue.activeID)
+            // A later retry owns its keys again even though it has the same job ID.
+            queue.items[0].prepared = true
+            queue.items[0].state = .running
+            queue.activeID = id
+            try await EncryptedKeyFixture.unlock(key, in: store)
+            await sibling.cancelUnlock(key)
+            let retryUnlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+            XCTAssertTrue(retryUnlocked)
+            await queue.interrupt(reason: "End the retried transfer")
+        }
+    }
+
+    func testActiveFolderRetainsBothKeysForAnotherWindowUntilLastBackground() async throws {
+        let store = EncryptedKeyFixture.makeStore()
+        let key = try await EncryptedKeyFixture.importKey(into: store)
+        let hop = try await EncryptedKeyFixture.importKey(into: store)
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let first = try window(queue, directory: directory, identities: store)
+        let other = try window(queue, directory: directory, identities: store)
+        var profile = server
+        profile.identityID = key.id
+        profile.jumpHost = .init(host: "jump.invalid", username: "hop", identityID: hop.id)
+        queue.activate(UUID(), on: profile)
+        for identity in [key, hop] { try await EncryptedKeyFixture.unlock(identity, in: store) }
+        await first.background()
+        await other.cancelUnlock(hop)
+        for identity in [key, hop] {
+            let unlocked = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
+            XCTAssertTrue(unlocked, "The folder is the remaining window’s only use of either key")
+        }
+        await other.background()
+        try await waitUntil("last-window cancellation to finish") { queue.activeID == nil }
+        XCTAssertNil(queue.activeID)
+        for identity in [key, hop] {
+            let unlocked = try await EncryptedKeyFixture.isUnlocked(identity, in: store)
+            XCTAssertFalse(unlocked)
+        }
+    }
+
+    func testSlowFolderDoesNotDelayLastSceneCloseOrLetTheNextFileStartInBackground() async throws {
+        let queue = FolderQueueFixture(), browser = FolderTransferBrowser(), installer = DisconnectKeyInstaller()
+        let relay = ScenePhaseRelay(), store = EncryptedKeyFixture.makeStore()
+        let key = try await EncryptedKeyFixture.importKey(into: store)
+        var profile = server
+        profile.identityID = key.id
+        let model = try window(queue, identities: store, browser: browser, installer: installer)
+        try await connect(model, to: profile)
+        await model.load()
+        grantShortTime(model)
+        let downloads = try XCTUnwrap(model.downloads), transfers = try XCTUnwrap(model.transfers)
+        let id = UUID()
+        queue.activate(id, on: profile)
+        queue.holdStop = true
+        defer { queue.finishStop() }
+        try await EncryptedKeyFixture.unlock(key, in: store)
+        await browser.hold("/srv/one")
+        model.enqueueDownload(profile: profile, entry: download("one"))
+        model.enqueueDownload(profile: profile, entry: download("two"))
+        try await waitUntil("a download and a queued successor") {
+            let started = await browser.startedFiles
+            return started == ["/srv/one"] && downloads.items.contains { $0.path == "/srv/two" && $0.state == .queued }
+        }
+        XCTAssertTrue(model.backgroundDownloads.canContinue)
+        let leaving = relay.changed(to: .background, model: model)
+        XCTAssertFalse(queue.isForeground)
+        XCTAssertFalse(downloads.isForeground)
+        XCTAssertFalse(transfers.isForeground)
+        try await waitUntil("the browser and key to close independently of the Files provider") {
+            let cancelled = await installer.cancellations
+            let unlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+            return queue.interrupted == [id] && cancelled > 0 && !unlocked
+        }
+        XCTAssertEqual(queue.activeID, id)
+        await browser.release("/srv/one")
+        try await waitUntil("the granted download to finish and release its lane") {
+            downloads.activeID == nil && downloads.items.contains { $0.path == "/srv/one" && $0.state == .completed }
+        }
+        let started = await browser.startedFiles
+        XCTAssertEqual(started, ["/srv/one"])
+        XCTAssertTrue(downloads.items.contains { $0.path == "/srv/two" && $0.state == .queued })
+        let returning = relay.changed(to: .active, model: model)
+        try await waitUntil("return to browsing while the folder is still draining") {
+            model.isForeground && downloads.isForeground && transfers.isForeground && queue.isForeground
+        }
+        XCTAssertEqual(queue.activeID, id)
+        queue.finishStop()
+        await leaving?.value
+        await returning?.value
+        try await waitUntil("the old worker to finish and the next foreground download to run") {
+            queue.activeID == nil && downloads.activeID == nil && downloads.items.allSatisfy { $0.state == .completed }
+        }
+        XCTAssertEqual(queue.interrupted, [id])
+        XCTAssertTrue(queue.requests.isEmpty)
+    }
+
+    func testOtherForegroundSceneKeepsOrdinaryHandoffAndFolderCredentials() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL(), browser = FolderTransferBrowser()
+        let store = EncryptedKeyFixture.makeStore()
+        let key = try await EncryptedKeyFixture.importKey(into: store)
+        var profile = server
+        profile.identityID = key.id
+        let first = try window(queue, directory: directory, identities: store, browser: browser)
+        let other = try window(queue, directory: directory, identities: store)
+        try await connect(first, to: profile)
+        await first.load()
+        await other.load()
+        grantShortTime(first)
+        let downloads = try XCTUnwrap(first.downloads), transfers = try XCTUnwrap(first.transfers)
+        XCTAssertTrue(downloads === other.downloads)
+        XCTAssertTrue(transfers === other.transfers)
+        let id = UUID()
+        queue.activate(id, on: profile)
+        try await EncryptedKeyFixture.unlock(key, in: store)
+        await browser.hold("/srv/one")
+        first.enqueueDownload(profile: profile, entry: download("one"))
+        first.enqueueDownload(profile: profile, entry: download("two"))
+        try await waitUntil("the first window's held file") { await browser.startedFiles == ["/srv/one"] }
+        await first.background()
+        XCTAssertTrue(downloads.isForeground)
+        XCTAssertTrue(transfers.isForeground)
+        XCTAssertTrue(queue.isForeground)
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertTrue(queue.interrupted.isEmpty)
+        let unlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+        XCTAssertTrue(unlocked)
+        await browser.release("/srv/one")
+        try await waitUntil("a successor admitted by the foreground sibling") {
+            downloads.activeID == nil && downloads.items.count == 2 && downloads.items.allSatisfy { $0.state == .completed }
+        }
+        let started = await browser.startedFiles
+        XCTAssertEqual(started, ["/srv/one", "/srv/two"])
+        XCTAssertEqual(queue.activeID, id)
+        await other.background()
+        try await waitUntil("the last sibling to stop folder work") { queue.activeID == nil }
+    }
+
+    func testDisconnectAllCancelsBothQueuesAndClosesBrowsingBeforeTheFolderDrains() async throws {
+        try await checkFileStopsBeforeFolderDrain(disconnectAll: true)
+    }
+
+    func testLastBackgroundWithoutTimeCancelsBothQueuesBeforeTheFolderDrains() async throws {
+        try await checkFileStopsBeforeFolderDrain(disconnectAll: false)
+    }
+
+    private func checkFileStopsBeforeFolderDrain(disconnectAll: Bool) async throws {
+        let queue = FolderQueueFixture(), browser = FolderTransferBrowser(), installer = DisconnectKeyInstaller()
+        let model = try window(queue, browser: browser, installer: installer)
+        try await connect(model, to: server)
+        await model.load()
+        grantShortTime(model)
+        let downloads = try XCTUnwrap(model.downloads), transfers = try XCTUnwrap(model.transfers)
+        let id = UUID()
+        queue.activate(id, on: server)
+        queue.holdStop = true
+        defer { queue.finishStop() }
+        await browser.hold("/srv/one")
+        await browser.hold("upload")
+        model.enqueueDownload(profile: server, entry: download("one"))
+        model.enqueueDownload(profile: server, entry: download("two"))
+        await model.enqueueUploads(try [file("upload"), file("later")], to: server, directory: "/srv")
+        try await waitUntil("an active file in each queue") { await browser.startedFiles.count == 2 }
+        if !disconnectAll {
+            model.backgroundDownloads.finish(success: false)
+            model.backgroundTransfers.finish(success: false)
+        }
+        let close = Task {
+            if disconnectAll { await model.disconnectAndGoHome() }
+            else { await model.background() }
+        }
+        try await waitUntil("both file cancellations and browser close before folder drain") {
+            let cancelled = await browser.cancelledFiles
+            let closed = await installer.cancellations
+            return cancelled == ["/srv/one", "upload"] && closed > 0 && queue.interrupted == [id]
+        }
+        try await waitUntil("the window to stop waiting for the provider") { !model.isDisconnecting }
+        XCTAssertFalse(model.canStartFolderTransfer(on: server))
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertEqual(downloads.items.count, 2)
+        XCTAssertEqual(transfers.items.count, 2)
+        XCTAssertTrue(downloads.items.allSatisfy { $0.state == .interrupted })
+        XCTAssertTrue(transfers.items.allSatisfy { $0.state == .interrupted })
+        let started = await browser.startedFiles
+        XCTAssertEqual(started.count, 2)
+        XCTAssertFalse(model.backgroundDownloads.canContinue)
+        XCTAssertFalse(model.backgroundTransfers.canContinue)
+        queue.finishStop()
+        await close.value
+        // Only Disconnect waits for the worker. Leaving the foreground just tells it to stop.
+        if !disconnectAll { try await waitUntil("the stopped folder to drain") { queue.activeID == nil } }
+        XCTAssertNil(queue.activeID)
+        XCTAssertFalse(model.isDisconnecting)
+    }
+
+    func testDisconnectLeavesTheWindowUsableWhileAProviderHoldsTheFolder() async throws {
+        let store = EncryptedKeyFixture.makeStore(), queue = FolderQueueFixture()
+        let key = try await EncryptedKeyFixture.importKey(into: store)
+        let otherKey = try await EncryptedKeyFixture.importKey(into: store)
+        let model = try window(queue, identities: store)
+        var profile = server
+        profile.identityID = key.id
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: otherKey.id)
+        try await connect(model, to: profile)
+        let id = UUID()
+        queue.activate(id, on: profile)
+        queue.holdStop = true
+        defer { queue.finishStop() }
+        try await EncryptedKeyFixture.unlock(key, in: store)
+        let earlier = model.folderTransferTarget(profile)
+        let closing = Task.immediate { await model.disconnect(profile) }
+        try await waitUntil("the window to be usable while the provider holds the folder") {
+            !model.isDisconnecting && queue.interrupted == [id]
+        }
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertNil(model.connectionStates[profile.id])
+        let kept = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+        XCTAssertFalse(kept)
+        XCTAssertFalse(model.canStartFolderTransfer(on: profile))
+
+        // A host can be added and the same server opened again straight away.
+        let added = await model.saveConnection(other)
+        XCTAssertTrue(added)
+        for identity in [key, otherKey] { try await EncryptedKeyFixture.unlock(identity, in: store) }
+        model.didListFolder(on: profile, generation: model.listingGeneration(profile.id))
+        XCTAssertEqual(model.connectionStates[profile.id], "Connected")
+        for connection in [profile, other] { XCTAssertFalse(model.canStartFolderTransfer(on: connection)) }
+        await model.startFolderTransfer(.download(folder), to: model.folderTransferTarget(profile))
+        XCTAssertTrue(model.errorMessage?.contains("still running or stopping") == true)
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertEqual(queue.activeID, id)
+
+        queue.finishStop()
+        await closing.value
+        XCTAssertNil(queue.activeID)
+        XCTAssertEqual(model.connectionStates[profile.id], "Connected")
+        let reconnected = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+        let unused = try await EncryptedKeyFixture.isUnlocked(otherKey, in: store)
+        XCTAssertTrue(reconnected, "The late drain must not lock a key the new session uses")
+        XCTAssertFalse(unused)
+        await model.startFolderTransfer(.download(folder), to: earlier)
+        XCTAssertTrue(queue.requests.isEmpty, "A selection from before Disconnect stays invalid")
+        await model.startFolderTransfer(.download(folder), to: model.folderTransferTarget(profile))
+        XCTAssertEqual(queue.requests.count, 1)
+    }
+
+    func testRouteChangesWaitForAFolderStillDrainingAfterDisconnect() async throws {
+        for editing in [true, false] {
+            let queue = FolderQueueFixture(), model = try window(queue), id = UUID()
+            let trusted = try await connect(model, to: server)
+            queue.activate(id, on: server)
+            queue.holdStop = true
+            defer { queue.finishStop() }
+            let closing = Task.immediate { await model.disconnectAndGoHome() }
+            try await waitUntil("the window to be usable before the folder drains") {
+                !model.isDisconnecting && queue.interrupted == [id]
+            }
+            await model.removeConnection(server, removingDownloads: true)
+            XCTAssertNotNil(model.errorMessage)
+            XCTAssertEqual(queue.interrupted, [id])
+            var edited = server
+            edited.username = "edited"
+            var finished = false
+            let changing = Task.immediate {
+                if editing {
+                    let saved = await model.saveConnection(edited)
+                    XCTAssertTrue(saved)
+                } else { await model.resetTrust(for: server) }
+                finished = true
+            }
+            try await waitUntil("the change to join the stop") { queue.interrupted == [id, id] }
+            let before = await model.metadataStore.snapshot()
+            let keys = await model.trust.trustedKeys(for: server)
+            XCTAssertEqual(before.connections, [server])
+            XCTAssertEqual(keys, trusted)
+            XCTAssertFalse(finished)
+            XCTAssertEqual(queue.activeID, id)
+            queue.finishStop()
+            await changing.value
+            await closing.value
+            XCTAssertNil(queue.activeID)
+            XCTAssertTrue(queue.removed.isEmpty)
+            let after = await model.metadataStore.snapshot()
+            let remaining = await model.trust.trustedKeys(for: server)
+            XCTAssertEqual(after.connections, [editing ? edited : server])
+            XCTAssertEqual(remaining, editing ? trusted : nil)
+        }
+    }
+
+    func testAHostTrustedAgainConnectsWhileAnotherServersFolderDrains() async throws {
+        let queue = FolderQueueFixture(), model = try window(queue), id = UUID()
+        try await connect(model, to: server)
+        let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: UUID())
+        let added = await model.saveConnection(other)
+        XCTAssertTrue(added)
+        queue.activate(id, on: other)
+        await model.resetTrust(for: server)
+        XCTAssertTrue(queue.interrupted.isEmpty)
+        XCTAssertTrue(model.foldersAwaitingListing.contains(server.id))
+        queue.holdStop = true
+        defer { queue.finishStop() }
+        let closing = Task.immediate { await model.disconnectAndGoHome() }
+        try await waitUntil("the window to be usable before the folder drains") {
+            !model.isDisconnecting && queue.interrupted == [id]
+        }
+        let key = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey
+        try await model.trust.trustUnknown(endpoint: .destination(of: server), key: HostKeyDetails(publicKey: key))
+        model.didListFolder(on: server, generation: model.listingGeneration(server.id))
+        XCTAssertEqual(model.connectionStates[server.id], "Connected")
+        XCTAssertFalse(model.foldersAwaitingListing.contains(server.id))
+        XCTAssertFalse(model.canStartFolderTransfer(on: server))
+        queue.finishStop()
+        await closing.value
+        XCTAssertTrue(model.canStartFolderTransfer(on: server))
+    }
+
+    func testDisconnectKeepsTheWindowBusyUntilBrowsingHasClosed() async throws {
+        let queue = FolderQueueFixture(), browser = NestedDisconnectService(), id = UUID()
+        let model = try AppModel(directory: temporaryURL(), fileService: browser, publicKeyInstaller: DisconnectKeyInstaller(),
+                                 folderSession: queue.session())
+        try await connect(model, to: server)
+        queue.activate(id, on: server)
+        let closing = Task.immediate { await model.disconnectAndGoHome() }
+        try await waitUntil("the folder to drain while browsing is still closing") {
+            let held = await browser.closing()
+            return held && queue.activeID == nil
+        }
+        XCTAssertTrue(model.isDisconnecting)
+        XCTAssertFalse(model.canStartFolderTransfer(on: server))
+        await browser.finishClose()
+        await closing.value
+        XCTAssertEqual(queue.interrupted, [id])
+        XCTAssertFalse(model.isDisconnecting)
+        XCTAssertTrue(model.canStartFolderTransfer(on: server))
+    }
+
+    func testForegroundBelongsToTheLibraryAndTheLastDepartureKeepsTheSlotUntilDrain() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let first = try window(queue, directory: directory), other = try window(queue, directory: directory)
+        let background = try window(queue, directory: directory, foreground: false)
+        let id = UUID()
+        queue.activate(id, on: server)
+        queue.arrival = (server.id, RemotePathKey("/srv/Cafe\u{301}"))
+        for model in [first, other] {
+            XCTAssertEqual(model.folderArrivalCount(server.id, path: "/srv/Cafe\u{301}"), 1)
+            XCTAssertEqual(model.folderArrivalCount(server.id, path: "/srv/Caf\u{E9}"), 0)
+            XCTAssertEqual(model.folderArrivalCount(UUID(), path: "/srv/Cafe\u{301}"), 0)
+            XCTAssertTrue(TransferStatusButton.isShown(model, whenListed: false))
+        }
+        XCTAssertFalse(background.isForeground)
+        await first.background()
+        XCTAssertTrue(queue.isForeground)
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertTrue(queue.interrupted.isEmpty)
+        queue.holdStop = true
+        defer { queue.finishStop() }
+        let leaving = Task { await other.background() }
+        try await waitUntil("the last foreground scene to stop the folder") { !queue.interrupted.isEmpty }
+        XCTAssertFalse(queue.isForeground)
+        XCTAssertEqual(queue.activeID, id, "Still draining")
+        first.sceneBecameActive()
+        queue.finishStop()
+        await leaving.value
+        try await waitUntil("the held worker to release its slot") { queue.activeID == nil }
+        XCTAssertTrue(queue.isForeground)
+        XCTAssertEqual(queue.interrupted, [id])
+        XCTAssertNil(queue.activeID)
+        XCTAssertTrue(queue.requests.isEmpty, "Returning to the foreground must not restart work")
+        XCTAssertTrue(first.isForeground)
+        XCTAssertFalse(other.isForeground)
+        XCTAssertFalse(background.isForeground)
+    }
+
+    func testAnotherWindowArrivingBeforeTheCloseTaskRunsStillDrainsThePreviousJob() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL(), relay = ScenePhaseRelay()
+        let first = try window(queue, directory: directory), second = try window(queue, directory: directory, foreground: false)
+        let id = UUID()
+        queue.activate(id, on: server)
+        let leaving = relay.changed(to: .background, model: first)
+        XCTAssertFalse(queue.isForeground)
+        second.sceneBecameActive()
+        XCTAssertTrue(queue.isForeground)
+        await leaving?.value
+        try await waitUntil("the interrupted folder to drain") { queue.activeID == nil }
+        XCTAssertTrue(queue.isForeground)
+        XCTAssertEqual(queue.interrupted, [id])
+        XCTAssertNil(queue.activeID)
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertTrue(second.isForeground)
+        XCTAssertFalse(first.isForeground)
+    }
+
+    func testLoadingWindowCannotHideTheLastDepartureByReturningBeforeAttachment() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let first = try window(queue, directory: directory)
+        let firstRelay = ScenePhaseRelay(), relay = ScenePhaseRelay()
+        let id = UUID()
+        queue.activate(id, on: server)
+        queue.holdStop = true
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish(); queue.finishStop() }
+        relay.changed(to: .active, model: nil)
+        let second = try window(queue, directory: directory, foreground: relay.latestPhase == .active)
+        let loading = Task.immediate {
+            relay.loadingModel = second
+            for await _ in gate.stream {}
+            await second.load()
+            await relay.attach(second, fallbackPhase: .background)?.value
+        }
+        XCTAssertTrue(relay.loadingModel === second)
+        XCTAssertEqual(queue.scenes.count, 2)
+        let secondClose = try XCTUnwrap(relay.changed(to: .background, model: nil))
+        XCTAssertFalse(second.isForeground)
+        XCTAssertTrue(queue.isForeground, "The first window still owns the running transfer")
+        XCTAssertEqual(queue.activeItem?.state, .running)
+        let firstClose = try XCTUnwrap(firstRelay.changed(to: .background, model: first))
+        XCTAssertFalse(queue.isForeground)
+        XCTAssertEqual(queue.activeItem?.state, .interrupted, "The stop must be recorded before another scene can arrive")
+        let returned = try XCTUnwrap(relay.changed(to: .active, model: nil))
+        var finished = false
+        let closes = Task { await firstClose.value; await secondClose.value; await returned.value; finished = true }
+        try await waitUntil("both closes and the return while loading is suspended") {
+            finished && queue.interrupted == [id]
+        }
+        await closes.value
+        XCTAssertTrue(second.isForeground)
+        XCTAssertEqual(second.sessionRevision, 1)
+        XCTAssertTrue(queue.isForeground)
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertNil(second.downloads)
+        gate.continuation.finish()
+        await loading.value
+        XCTAssertNil(relay.loadingModel)
+        XCTAssertEqual(second.sessionRevision, 1, "Attachment must not repeat a return already handled by the relay")
+        XCTAssertTrue(second.downloads?.isForeground == true)
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertEqual(queue.activeItem?.state, .interrupted)
+        queue.finishStop()
+        try await waitUntil("the interrupted job to drain after attachment") { queue.activeID == nil }
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertEqual(queue.interrupted, [id])
+        XCTAssertEqual(queue.scenes.count, 1)
+        XCTAssertTrue(second.isForeground)
+        XCTAssertFalse(first.isForeground)
+    }
+
+    func testTemporaryInactivityAtAttachmentKeepsTheLastActiveWindowAndRunningFolder() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        let first = try window(queue, directory: directory), firstRelay = ScenePhaseRelay()
+        let id = UUID(), relay = ScenePhaseRelay()
+        queue.activate(id, on: server)
+        relay.changed(to: .inactive, model: nil)
+        let second = try window(queue, directory: directory, foreground: relay.latestPhase == .active)
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        let loading = Task.immediate {
+            relay.loadingModel = second
+            for await _ in gate.stream {}
+            await second.load()
+            await relay.attach(second, fallbackPhase: .active)?.value
+        }
+        XCTAssertFalse(second.isForeground)
+        XCTAssertEqual(queue.scenes.count, 1)
+        let activated = try XCTUnwrap(relay.changed(to: .active, model: nil))
+        await activated.value
+        XCTAssertEqual(queue.scenes.count, 2)
+        let revision = second.sessionRevision
+        XCTAssertEqual(revision, 1)
+        await firstRelay.changed(to: .background, model: first)?.value
+        XCTAssertEqual(queue.scenes.count, 1)
+        XCTAssertEqual(queue.activeItem?.state, .running)
+
+        // Control Centre covers the only foreground scene as loading finishes.
+        XCTAssertNil(relay.changed(to: .inactive, model: nil))
+        XCTAssertTrue(second.isForeground)
+        gate.continuation.finish()
+        await loading.value
+        XCTAssertNil(relay.loadingModel)
+        XCTAssertTrue(second.isForeground)
+        XCTAssertTrue(second.downloads?.isForeground == true)
+        XCTAssertTrue(second.transfers?.isForeground == true)
+        XCTAssertEqual(queue.scenes.count, 1)
+        XCTAssertEqual(queue.activeItem?.state, .running)
+        await relay.changed(to: .active, model: second)?.value
+        XCTAssertEqual(second.sessionRevision, revision)
+        XCTAssertEqual(queue.activeID, id)
+        XCTAssertEqual(queue.activeItem?.state, .running)
+        XCTAssertTrue(queue.interrupted.isEmpty)
+        XCTAssertTrue(queue.requests.isEmpty)
+        XCTAssertFalse(first.isForeground)
+
+        let close = try XCTUnwrap(relay.changed(to: .background, model: second))
+        XCTAssertFalse(queue.isForeground)
+        XCTAssertEqual(queue.activeItem?.state, .interrupted)
+        await close.value
+        try await waitUntil("the genuine last departure to interrupt the job") { queue.activeID == nil }
+        XCTAssertEqual(queue.interrupted, [id])
+        XCTAssertFalse(second.isForeground)
+    }
+
+    func testInactiveAttachmentDoesNotActivateANewOrBackgroundedWindow() async throws {
+        let queue = FolderQueueFixture(), first = ScenePhaseRelay(), directory = temporaryURL()
+        let initial = try window(queue, directory: directory)
+        XCTAssertNil(first.attach(initial, fallbackPhase: .inactive))
+        XCTAssertFalse(initial.isForeground)
+        XCTAssertFalse(queue.isForeground)
+
+        let relay = ScenePhaseRelay(), installer = DisconnectKeyInstaller()
+        let leaving = try window(queue, directory: directory, installer: installer)
+        relay.loadingModel = leaving
+        let close = try XCTUnwrap(relay.changed(to: .background, model: nil))
+        XCTAssertNil(relay.changed(to: .inactive, model: nil))
+        await leaving.load()
+        await relay.attach(leaving, fallbackPhase: .active)?.value
+        await close.value
+        XCTAssertFalse(leaving.isForeground)
+        XCTAssertFalse(queue.isForeground)
+        XCTAssertEqual(leaving.downloads?.isForeground, false)
+        XCTAssertEqual(leaving.transfers?.isForeground, false)
+        XCTAssertEqual(leaving.sessionRevision, 0)
+        let closes = await installer.cancellations
+        XCTAssertEqual(closes, 1)
+        XCTAssertFalse(initial.isForeground)
+    }
+
+    func testLoadingModelHonoursInitialPhasesAndClosesOnlyOnceOnBackground() async throws {
+        let cases: [(ScenePhase, ScenePhase?)] = [
+            (.active, nil), (.inactive, nil), (.background, nil), (.active, .background), (.inactive, .active)
+        ]
+        for (initial, change) in cases {
+            let relay = ScenePhaseRelay(), queue = FolderQueueFixture(), installer = DisconnectKeyInstaller()
+            XCTAssertNil(relay.changed(to: initial, model: nil))
+            let model = try window(queue, foreground: relay.latestPhase == .active, installer: installer)
+            relay.loadingModel = model
+            XCTAssertEqual(model.isForeground, initial == .active)
+            XCTAssertEqual(queue.isForeground, initial == .active)
+            let forwarded = change.flatMap { relay.changed(to: $0, model: nil) }
+            await model.load()
+            let attached = relay.attach(model, fallbackPhase: initial)
+            await forwarded?.value
+            await attached?.value
+            let final = change ?? initial
+            XCTAssertNil(relay.loadingModel)
+            XCTAssertEqual(model.isForeground, final == .active)
+            XCTAssertEqual(queue.isForeground, final == .active)
+            XCTAssertEqual(model.downloads?.isForeground, final == .active)
+            XCTAssertEqual(model.transfers?.isForeground, final == .active)
+            let closes = await installer.cancellations
+            XCTAssertEqual(closes, final == .background ? 1 : 0)
+            XCTAssertEqual(model.sessionRevision, initial == .inactive && final == .active ? 1 : 0)
+        }
+    }
+
+    func testLastBackgroundLocksInterruptedFolderKeysWhenAnotherWindowArrivesBeforeClose() async throws {
+        for connected in [false, true] {
+            let store = EncryptedKeyFixture.makeStore(), queue = FolderQueueFixture(), directory = temporaryURL()
+            let key = try await EncryptedKeyFixture.importKey(into: store)
+            let hop = try await EncryptedKeyFixture.importKey(into: store)
+            let first = try window(queue, directory: directory, identities: store)
+            let second = try window(queue, directory: directory, foreground: false, identities: store)
+            var profile = server
+            profile.identityID = key.id
+            profile.jumpHost = .init(host: "jump.invalid", username: "hop", identityID: hop.id)
+            let other = ConnectionProfile(name: "Other", host: "other.invalid", username: "reader", identityID: key.id)
+            first.metadata.connections = [profile, other]
+            first.metadata.identities = [key, hop]
+            second.metadata = first.metadata
+            first.markConnected(profile.id)
+            let id = UUID(), relay = ScenePhaseRelay()
+            queue.items = [FolderTransfer(id: id, profile: profile, name: "Notes", remotePath: folder.path,
+                                          direction: .upload, state: .preparing)]
+            queue.activeID = id
+            queue.holdStop = true
+            defer { queue.finishStop() }
+            for identity in [key, hop] { try await EncryptedKeyFixture.unlock(identity, in: store) }
+
+            let leaving = try XCTUnwrap(relay.changed(to: .background, model: first))
+            XCTAssertFalse(queue.isForeground)
+            XCTAssertEqual(queue.activeItem?.state, .interrupted)
+            second.sceneBecameActive()
+            if connected { second.markConnected(other.id) }
+            var closed = false
+            let waitForClose = Task { await leaving.value; closed = true }
+            try await waitUntil("background close while the interrupted upload is still draining") {
+                closed && queue.interrupted == [id]
+            }
+            await waitForClose.value
+            XCTAssertEqual(queue.activeID, id)
+            for draining in [true, false] {
+                if !draining {
+                    queue.finishStop()
+                    try await waitUntil("the provider to release the folder slot") { queue.activeID == nil }
+                }
+                let destinationUnlocked = try await EncryptedKeyFixture.isUnlocked(key, in: store)
+                let jumpUnlocked = try await EncryptedKeyFixture.isUnlocked(hop, in: store)
+                XCTAssertEqual(destinationUnlocked, connected, "Only a genuine sibling session retains the destination key")
+                XCTAssertFalse(jumpUnlocked, "The interrupted transfer cannot retain the jump key")
+            }
+            XCTAssertTrue(queue.requests.isEmpty)
+            XCTAssertFalse(first.isForeground)
+            XCTAssertTrue(second.isForeground)
+        }
+    }
+
+    func testDiscardWithoutBackgroundAndDemoReleaseOnlyTheirOwnScene() async throws {
+        let queue = FolderQueueFixture(), directory = temporaryURL()
+        var windowToDiscard: AppModel? = try window(queue, directory: directory)
+        weak var discarded = windowToDiscard
+        let remaining = try window(queue, directory: directory)
+        let id = UUID()
+        queue.activate(id, on: server)
+        windowToDiscard = nil
+        try await waitUntil("discarded scene released") { discarded == nil && queue.scenes.count == 1 }
+        XCTAssertEqual(queue.activeID, id)
+        await remaining.setDemo(true)
+        XCTAssertTrue(queue.scenes.isEmpty)
+        XCTAssertEqual(queue.interrupted, [id])
+        XCTAssertNil(queue.activeID)
+    }
 }
 #endif

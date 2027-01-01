@@ -4,7 +4,7 @@ RemoteFiles is an iPhone and iPad app for browsing and reading files on a Mac or
 
 Connect to a server you already control, choose a folder, and open files in a reader or preview. You can also save selected files or complete folders on the device for reading without a connection, upload files, copy a file from one server to another, rename, move and delete files and folders, and edit text files.
 
-> **Read-only browsing:** browsing, reading, searching and downloading never write to a server. RemoteFiles writes only when you ask: an [upload or a copy between servers](docs/TRANSFERS.md), which never replaces a file without asking; a [rename, move, deletion or saved edit](docs/FILE_MANAGEMENT.md), where a deletion always asks first and an edit never replaces a file that changed since you opened it without asking; and the optional public-key installer. See [connections and security](docs/CONNECTIONS.md).
+> **Browsing, reading, searching and downloading never write to a server.** RemoteFiles writes only when you ask for an [upload or a copy between servers](docs/TRANSFERS.md), a [rename, move, deletion or saved edit](docs/FILE_MANAGEMENT.md), or public-key installation. It asks before every deletion and before saving an edit over a changed file. See [what happens when an upload name is taken](docs/TRANSFERS.md#names-that-are-already-taken) and [connections and security](docs/CONNECTIONS.md).
 
 ## A look inside
 
@@ -36,7 +36,7 @@ To try the demo on a [Revyl cloud simulator](docs/DEVELOPMENT.md#revyl-cloud-sim
 
 ## Using RemoteFiles
 
-Press **⌘P** or choose **Quick Open** in the library to find a recent file, favourite, cached name or offline copy. In a folder, **Select** and **Review & Transfer** let you download or copy multiple files.
+Press **⌘P** or choose **Quick Open** in the library to find a recent file, favourite, cached name or offline copy. In a folder, **Select** and **Review & Transfer** let you download or copy multiple files. In builds with **Folder Transfers**, you can also [download or upload a whole folder](docs/FOLDER_TRANSFERS.md).
 
 - **Find a file:** search names or file contents, with case, whole-word and file-type filters. Enable PDF text or on-device OCR in **Folder actions → Search Options**. Build a **Saved Search Index** to search a persistent local text snapshot without rereading remote files. [Folder browsing](docs/FOLDER_BROWSING.md) explains scopes, index freshness and limits.
 - **Read and preview:** open Markdown, text and source code, images, PDFs, audio, video, static HTML/SVG, or a summary of a certificate file. Markdown supports Mermaid diagrams, mathematical notation and static embedded HTML, with rendered and source views; text readers provide Find and reading-position history. Format support and size limits are in [reader and previews](docs/READER.md).

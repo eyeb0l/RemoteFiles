@@ -3,6 +3,9 @@ import Foundation
 import NIOSSH
 import XCTest
 @testable import RemoteFilesCore
+#if os(iOS)
+@testable import RemoteFilesUI
+#endif
 
 /// A single synthetic upload destination. The preparation gate stays closed
 /// after cancellation, like a Files provider inside a coordinated read.
@@ -128,6 +131,11 @@ private actor RecoveryUploadService: FolderTransferService {
             XCTAssertNil(restored.activeID)
             XCTAssertFalse(stopped.canRetry)
             XCTAssertThrowsError(try restored.start(stopped, source: nil, service: service))
+            #if os(iOS)
+            XCTAssertTrue(stopped.recoveryLabel?.hasPrefix("Remove this transfer") == true)
+            XCTAssertTrue(stopped.activityLabel.contains("Remove this transfer"))
+            XCTAssertEqual(stopped.action(activeID: nil), .none)
+            #endif
             await service.releasePreparation()
             await stopping.value
             try await waitUntil { queue.activeID == nil }
@@ -206,6 +214,16 @@ private actor RecoveryUploadService: FolderTransferService {
             XCTAssertEqual(row.bytes, 1)
             XCTAssertEqual(row.reservation, 1)
             XCTAssertEqual(row.removalGuidance != nil, row.state == .failed)
+            #if os(iOS)
+            XCTAssertEqual(row.removingLocalFiles, row.state == .cancelled)
+            XCTAssertEqual(row.fileFraction, 1)
+            XCTAssertTrue(row.progressLabel.contains("1 of 1 file"))
+            XCTAssertTrue(row.activityLabel.contains("1 of 1 file"))
+            XCTAssertFalse(row.activityLabel.contains("No files were uploaded"))
+            XCTAssertFalse(row.activityLabel.contains("Choose the folder again"))
+            XCTAssertEqual(row.recoveryLabel, row.removalGuidance)
+            XCTAssertEqual(row.action(activeID: nil), .none)
+            #endif
         }
         try files.removeItem(at: unexpected)
         try files.moveItem(at: held, to: owned)
