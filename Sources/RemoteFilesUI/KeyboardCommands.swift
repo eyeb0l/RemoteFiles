@@ -37,6 +37,10 @@ struct ReaderCommandActions: Equatable {
     }
 }
 
+enum FolderFileCommand: CaseIterable {
+    case selectAll, newFolder, upload, download, rename, delete, copyPath, transfers
+}
+
 /// What the visible folder can do from the menu bar or a hardware keyboard.
 struct FolderCommandActions: Equatable {
     /// Identifies the folder the closures act on.
@@ -50,9 +54,14 @@ struct FolderCommandActions: Equatable {
     var moveSelection: ((Int) -> Void)?
     /// Opens the selected row, as tapping it would.
     var openSelection: (() -> Void)?
+    var cancelSelection: (() -> Void)?
+    var fileCommands: Set<FolderFileCommand> = []
+    var performFileCommand: ((FolderFileCommand) -> Void)?
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.context == rhs.context && lhs.showsHidden == rhs.showsHidden
-            && available([lhs.enclosingFolder, lhs.openSelection]) == available([rhs.enclosingFolder, rhs.openSelection])
+            && lhs.fileCommands == rhs.fileCommands
+            && available([lhs.enclosingFolder, lhs.openSelection, lhs.cancelSelection])
+            == available([rhs.enclosingFolder, rhs.openSelection, rhs.cancelSelection])
             && (lhs.moveSelection == nil) == (rhs.moveSelection == nil)
     }
 }
@@ -110,7 +119,7 @@ public struct RemoteFilesCommands: Commands {
         if let reader, let toggle = reader.toggleFullScreen { return FullScreenCommand(isOn: reader.isFullScreen, toggle: toggle) }
         return editorFullScreen
     }
-    private var folder: FolderCommandActions? { covered == true || keys.offlineFilesShows ? nil : publishedFolder }
+    private var folder: FolderCommandActions? { keys.frontmostFolder(publishedFolder, covered: covered) }
     private var navigation: NavigationCommandActions? {
         guard covered != true else { return nil }
         return keys.offlineFilesShows
@@ -118,6 +127,16 @@ public struct RemoteFilesCommands: Commands {
             : publishedNavigation
     }
     public init() {}
+
+    private func fileButton(_ command: FolderFileCommand, _ title: LocalizedStringKey, _ image: String,
+                            _ key: KeyEquivalent, _ modifiers: EventModifiers) -> some View {
+        let enabled = folder?.fileCommands.contains(command) == true && keys.allowsFileCommands
+        return Button(title, systemImage: image) { keys.performFileCommand(command) }
+            // Leave the shortcut itself (including Underline and Delete to Beginning of Line)
+            // with the text system while editing.
+            .keyboardShortcut(enabled ? KeyboardShortcut(key, modifiers: modifiers) : nil)
+            .disabled(!enabled)
+    }
 
     public var body: some Commands {
         // On Mac, each scene can retain a key UIWindow. Scene focus, rather than the last
@@ -129,7 +148,20 @@ public struct RemoteFilesCommands: Commands {
         // Escape, Up, Down and Return are UIKit key commands instead; see PlainKeyCommands.
         let _ = PlainKeyCommands.shared.folder = folder
         let _ = PlainKeyCommands.shared.closeFind = reader?.escape
-        let _ = PlainKeyCommands.shared.escape.title = reader?.closeFind == nil && reader?.isFullScreen == true ? "Exit Full Screen" : "Close Find"
+        let _ = keys.escape.title = reader?.escape == nil && folder?.cancelSelection != nil ? "Cancel Selection"
+            : reader?.closeFind == nil && reader?.isFullScreen == true ? "Exit Full Screen" : "Close Find"
+        // Edit › Select All already owns ⌘A. The app delegate answers selectAll: only when
+        // the folder can take it, leaving text selection to the responder ahead of it.
+        CommandGroup(after: .newItem) {
+            fileButton(.newFolder, "New Folder…", "folder.badge.plus", "n", [.command, .shift])
+            fileButton(.upload, "Upload Files…", "arrow.up.doc", "u", .command)
+            fileButton(.download, "Download", "arrow.down.circle", "d", [.command, .option])
+            Divider()
+            // ⌘R and ⇧⌘R refresh the document and folder. Return opens the focused row.
+            fileButton(.rename, "Rename…", "pencil", "r", [.command, .option])
+            fileButton(.delete, "Delete…", "trash", .delete, .command)
+            fileButton(.copyPath, "Copy Path", "doc.on.doc", "c", [.command, .option])
+        }
         CommandGroup(after: .textEditing) {
             Button("Search Folder", systemImage: "folder.badge.questionmark") { folder?.search() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
@@ -174,6 +206,7 @@ public struct RemoteFilesCommands: Commands {
             Button("Downloads", systemImage: "arrow.down.circle") { navigation?.downloads?() }
                 .keyboardShortcut("l", modifiers: [.command, .option])
                 .disabled(navigation?.downloads == nil)
+            fileButton(.transfers, "Transfers", "arrow.up.arrow.down", "t", [.command, .shift])
             Button("Offline Files", systemImage: "pin") { navigation?.offlineFiles?() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(navigation?.offlineFiles == nil)
@@ -286,6 +319,20 @@ public struct RemoteFilesCommands: Commands {
     }
     /// Set while the scene's commands update.
     var folder: FolderCommandActions?
+    func frontmostFolder(_ published: FolderCommandActions?, covered: Bool?) -> FolderCommandActions? {
+        covered == true || offlineFilesShows ? nil : published
+    }
+    var allowsFileCommands: Bool { editingField == nil && editingTextView == nil && !userMovedFocus }
+    // Recheck when the key arrives. Native alerts and popovers need not publish focused
+    // values, and a menu may still be holding the command from before presentation.
+    func canPerformFileCommand(_ command: FolderFileCommand) -> Bool {
+        guard let root, root.presentedViewController == nil, !offlineFilesShows, allowsFileCommands else { return false }
+        return folder?.fileCommands.contains(command) == true
+    }
+    func performFileCommand(_ command: FolderFileCommand) {
+        guard canPerformFileCommand(command) else { return }
+        folder?.performFileCommand?(command)
+    }
     var closeFind: (() -> Void)?
     let escape = command("Close Find", UIKeyCommand.inputEscape, [], #selector(RemoteFilesAppDelegate.closeReaderFind(_:)))
     let next = command("Select Next", UIKeyCommand.inputDownArrow, [], #selector(RemoteFilesAppDelegate.selectNextFolderRow(_:)))
@@ -306,11 +353,20 @@ public struct RemoteFilesCommands: Commands {
         NotificationCenter.default.addObserver(self, selector: #selector(focusChanged(_:)), name: UIFocusSystem.didUpdateNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(editingChanged(_:)), name: UITextField.textDidBeginEditingNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(editingChanged(_:)), name: UITextField.textDidEndEditingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(editingChanged(_:)), name: UITextView.textDidBeginEditingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(editingChanged(_:)), name: UITextView.textDidEndEditingNotification, object: nil)
     }
     /// The text field being edited keeps the arrows and Return; a search field keeps Escape too,
     /// while Escape still closes Find from the Find field itself.
     private(set) weak var editingField: UITextField?
+    private weak var editingTextView: UITextView?
     @objc private func editingChanged(_ notification: Notification) {
+        objectWillChange.send()
+        if let view = notification.object as? UITextView {
+            if notification.name == UITextView.textDidBeginEditingNotification { editingTextView = view }
+            else if editingTextView === view { editingTextView = nil }
+            return
+        }
         guard let field = notification.object as? UITextField else { return }
         if notification.name == UITextField.textDidBeginEditingNotification { editingField = field }
         else if editingField === field { editingField = nil }
@@ -333,7 +389,7 @@ public struct RemoteFilesCommands: Commands {
         if let host = frontmostPresentation { return host.escape }
         if offlineFilesShows { return frontmostOfflineReader?.closeFind }
         guard let root, root.presentedViewController == nil else { return nil }
-        return closeFind
+        return closeFind ?? (allowsFileCommands ? folder?.cancelSelection : nil)
     }
 
     /// Whether the key for `action` acts now, checked as it arrives.
@@ -344,7 +400,7 @@ public struct RemoteFilesCommands: Commands {
             return frontmostOfflineReader.flatMap(sheetKey.action) != nil
         }
         guard let root, root.presentedViewController == nil else { return false }
-        guard editingField == nil, !userMovedFocus else { return false }
+        guard allowsFileCommands else { return false }
         if action == next.action || action == previous.action { return folder?.moveSelection != nil }
         if action == open.action { return folder?.openSelection != nil }
         return false
@@ -353,7 +409,9 @@ public struct RemoteFilesCommands: Commands {
     /// The user moved keyboard focus with Tab, into the library sidebar say, so the arrows and
     /// Return keep acting on it until focus leaves. Only Tab starts this: focus the system restores
     /// after an alert, or an arrow that reached the focus engine while a folder loaded, doesn't.
-    private(set) var userMovedFocus = false
+    private(set) var userMovedFocus = false {
+        willSet { if newValue != userMovedFocus { objectWillChange.send() } }
+    }
     private var lastTab = Date.distantPast
     func tabPressed() { lastTab = .now }
     @objc private func focusChanged(_ notification: Notification) {
@@ -395,6 +453,7 @@ public final class RemoteFilesAppDelegate: UIResponder, UIApplicationDelegate {
     /// and an alert or menu over the window keeps Escape, Return and the arrows.
     override public func responds(to aSelector: Selector!) -> Bool {
         let keys = PlainKeyCommands.shared
+        if aSelector == #selector(selectAll(_:)) { return keys.canPerformFileCommand(.selectAll) }
         if aSelector == #selector(performPresentationKey(_:)) { return keys.frontmostPresentation != nil }
         if aSelector == #selector(noticeTab(_:)) { keys.tabPressed(); return false }
         if ([keys.escape, keys.next, keys.previous, keys.open, keys.sheetBack] + keys.sheetReader.map(\.key)).contains(where: { $0.action == aSelector }) {
@@ -402,6 +461,7 @@ public final class RemoteFilesAppDelegate: UIResponder, UIApplicationDelegate {
         }
         return super.responds(to: aSelector)
     }
+    override public func selectAll(_ sender: Any?) { PlainKeyCommands.shared.performFileCommand(.selectAll) }
     override public func find(_ sender: Any?) { PlainKeyCommands.shared.frontmostReader?.find?() }
     override public func findNext(_ sender: Any?) { PlainKeyCommands.shared.frontmostReader?.findNext?() }
     override public func findPrevious(_ sender: Any?) { PlainKeyCommands.shared.frontmostReader?.findPrevious?() }
