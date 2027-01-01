@@ -116,25 +116,27 @@ private struct DeleteConfirmation: ViewModifier {
     }
 }
 
-/// Asks for a new name in the system's own alert. The name is checked as it is typed, so Rename is
+/// Asks for a new name. The name is checked as it is typed, so Rename is
 /// offered only for one the server could take and the folder doesn't already show.
-private struct RenamePrompt: ViewModifier {
+struct RenamePrompt: ViewModifier {
     @Binding var entry: RemoteEntry?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let taken: (String) -> Bool
     let rename: (RemoteEntry, String) -> Void
     @State private var name = ""
     @State private var shown: RemoteEntry?
+    @State private var confirmed: (RemoteEntry, String)?
     /// The entry whose name has had its stem selected, so that it is done once for each time it is asked.
     @State private var selectedFor: RemoteEntry?
-    private var problem: String? {
-        guard let current = entry ?? shown, name != current.name, !name.isEmpty else { return nil }
-        if !UploadRequest.isValidName(name) { return Self.reason(against: name) }
-        if taken(name) { return "“\(RemotePath.displayName(name))” is already in this folder." }
+    private static func problem(for name: String, current: RemoteEntry, taken: (String) -> Bool, at size: DynamicTypeSize) -> String? {
+        guard name != current.name, !name.isEmpty else { return nil }
+        if !UploadRequest.isValidName(name) { return reason(against: name) }
+        if taken(name) { return message(for: name, taken: true, at: size) }
         return nil
     }
-    private var canRename: Bool {
-        guard let current = entry ?? shown else { return false }
-        return !name.isEmpty && name != current.name && problem == nil
+    static func message(for name: String, taken: Bool, at size: DynamicTypeSize) -> String {
+        let shown = RemotePath.compactDisplayName(name, maxCharacters: size.isAccessibilitySize ? 16 : 24)
+        return taken ? "“\(shown)” is already in this folder." : "Enter a new name for “\(shown)”."
     }
     /// Why the server could not take `name`, in the terms of the rule it breaks.
     static func reason(against name: String) -> String {
@@ -151,7 +153,17 @@ private struct RenamePrompt: ViewModifier {
         let stem = name.deletingPathExtension as NSString
         return stem.length > 0 && stem.length < name.length ? stem.length : name.length
     }
+    private static func field(_ name: Binding<String>) -> some View {
+        TextField("Name", text: name)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .accessibilityIdentifier("rename-field")
+    }
+    private var problem: String? {
+        (entry ?? shown).flatMap { Self.problem(for: name, current: $0, taken: taken, at: dynamicTypeSize) }
+    }
     func body(content: Content) -> some View {
+        let large = dynamicTypeSize.isAccessibilitySize
         content
             .onChange(of: entry) { _, new in
                 guard let new else { return }
@@ -170,19 +182,60 @@ private struct RenamePrompt: ViewModifier {
                     field.selectedTextRange = field.textRange(from: field.beginningOfDocument, to: end)
                 }
             }
-            .alert("Rename", isPresented: Binding(get: { entry != nil }, set: { if !$0 { entry = nil } })) {
-                TextField("Name", text: $name)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("rename-field")
+            .alert("Rename", isPresented: Binding(get: { !large && entry != nil }, set: { if !$0 { entry = nil } })) {
+                Self.field($name)
                 Button("Rename") {
                     if let current = entry ?? shown { rename(current, name) }
                 }
-                .disabled(!canRename)
+                .disabled(name.isEmpty || name == (entry ?? shown)?.name || problem != nil)
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(problem ?? "Enter a new name for “\(RemotePath.displayName((entry ?? shown)?.name ?? ""))”.")
+                Text(problem ?? Self.message(for: (entry ?? shown)?.name ?? "", taken: false, at: dynamicTypeSize))
             }
+            // On a small phone the keyboard can leave too little of the alert for even the field.
+            // Keep the field and both actions above it and let the instructions or error scroll.
+            .sheet(item: Binding(get: { large ? entry : nil }, set: { entry = $0 }), onDismiss: {
+                if let confirmed { self.confirmed = nil; rename(confirmed.0, confirmed.1) }
+            }) { target in
+                Question(target: target, taken: taken, confirm: { confirmed = (target, $0); entry = nil },
+                         cancel: { entry = nil })
+                    .coversKeyboardCommands()
+            }
+    }
+
+    struct Question: View {
+        let target: RemoteEntry
+        let taken: (String) -> Bool
+        let confirm: (String) -> Void
+        let cancel: () -> Void
+        @State private var name: String
+        @FocusState private var focused: Bool
+        @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+        init(target: RemoteEntry, taken: @escaping (String) -> Bool, confirm: @escaping (String) -> Void, cancel: @escaping () -> Void) {
+            self.target = target; self.taken = taken; self.confirm = confirm; self.cancel = cancel
+            _name = State(initialValue: target.name)
+        }
+
+        var body: some View {
+            let error = RenamePrompt.problem(for: name, current: target, taken: taken, at: dynamicTypeSize)
+            VStack(spacing: 8) {
+                ScrollView {
+                    Text(error ?? RenamePrompt.message(for: target.name, taken: false, at: dynamicTypeSize))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                RenamePrompt.field($name).textFieldStyle(.roundedBorder).focused($focused)
+                    .onAppear { focused = true }
+                Button { confirm(name) } label: {
+                    Text("Rename").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+                .disabled(name.isEmpty || name == target.name || error != nil)
+                Button(role: .cancel, action: cancel) {
+                    Text("Cancel").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+            }
+            .padding()
+        }
     }
 }
 
@@ -212,7 +265,7 @@ struct MoveDestinationPicker: View {
     }
 
     private var title: String {
-        entries.count == 1 ? "Move “\(RemotePath.displayName(entries[0].name))”" : "Move \(entries.count.formatted()) Items"
+        entries.count == 1 ? "Move “\(RemotePath.compactDisplayName(entries[0].name))”" : "Move \(entries.count.formatted()) Items"
     }
 
     var body: some View {
