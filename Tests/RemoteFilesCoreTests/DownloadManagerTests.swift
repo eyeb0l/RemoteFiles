@@ -11,8 +11,8 @@ import UIKit
 @MainActor
 final class DownloadManagerTests: XCTestCase {
     private let profile = ConnectionProfile(name: "Fixture", host: "fixture.invalid", username: "reader", identityID: UUID(), startingDirectory: "/safe")
-    private func entry(_ name: String = "archive.zip", size: UInt64? = nil) -> RemoteEntry {
-        .init(name: name, path: "/safe/" + name, kind: .file, size: size)
+    private func entry(_ name: String = "archive.zip", size: UInt64? = nil, modifiedAt: Date? = nil) -> RemoteEntry {
+        .init(name: name, path: "/safe/" + name, kind: .file, size: size, modifiedAt: modifiedAt)
     }
     func testPausePreservesBytesAcrossRelaunchAndResumeWaitsForForeground() async throws {
         let directory = temporaryURL()
@@ -159,18 +159,21 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(reopened.items.first?.state, .completed)
     }
 
-    func testOlderDownloadManifestWithoutCanonicalRootRetainsOrdinaryBehavior() async throws {
+    func testOlderDownloadManifestWithoutCanonicalRootOrModificationDateRetainsOrdinaryBehavior() async throws {
         let directory = temporaryURL()
         let service = DownloadFixture(bytes: Data([1]))
         let manager = try DownloadManager(service: service, directory: directory)
         manager.setForeground(false)
-        let id = try manager.enqueue(profile: profile, entry: entry())
+        let id = try manager.enqueue(profile: profile, entry: entry(modifiedAt: Date(timeIntervalSince1970: 1_600_000_000)))
         let manifest = directory.appendingPathComponent("downloads.json")
         var records = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(manager.items)) as? [[String: Any]])
         records[0].removeValue(forKey: "canonicalRoot")
+        XCTAssertNotNil(records[0].removeValue(forKey: "remoteModifiedAt"))
         try JSONSerialization.data(withJSONObject: records).write(to: manifest)
         let restored = try DownloadManager(service: service, directory: directory)
         XCTAssertNil(restored.items.first?.canonicalRoot)
+        XCTAssertNil(restored.items.first?.remoteModifiedAt)
+        restored.setModificationDate = { _, _ in XCTFail("Missing dates must leave the local timestamp alone") }
         try restored.retry(id, profile: profile)
         try await waitUntil { restored.activeID == nil }
         XCTAssertEqual(try Data(contentsOf: restored.completedURL(id)), Data([1]))
@@ -252,18 +255,61 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(requests, 1, "Finalization must not download again")
     }
 
+    func testCompletedDownloadPrefersReturnedModificationDateThenListing() async throws {
+        let listed = Date(timeIntervalSince1970: 1_600_000_000)
+        for returned in [Date(timeIntervalSince1970: 1_700_000_000), nil] {
+            let service = DownloadFixture(bytes: Data([1]), modifiedAt: returned)
+            let manager = try DownloadManager(service: service, directory: temporaryURL())
+            let id = try manager.enqueue(profile: profile, entry: entry(modifiedAt: listed))
+            try await waitUntil { manager.activeID == nil }
+            let url = try manager.completedURL(id)
+            XCTAssertEqual(try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, returned ?? listed)
+        }
+    }
+
+    func testModificationDateFailureStillProtectsAndCompletesDownload() async throws {
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        let service = DownloadFixture(bytes: Data([1]), modifiedAt: modified)
+        let manager = try DownloadManager(service: service, directory: temporaryURL())
+        let protect = manager.protectCompletedFile
+        var attempted: URL?, protected: URL?
+        manager.setModificationDate = { date, url in
+            XCTAssertEqual(date, modified)
+            attempted = url
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        manager.protectCompletedFile = { url in
+            XCTAssertEqual(attempted, url)
+            try protect(url)
+            protected = url
+        }
+        let id = try manager.enqueue(profile: profile, entry: entry())
+        try await waitUntil { manager.activeID == nil }
+        let url = try manager.completedURL(id)
+        XCTAssertEqual(protected, url)
+        XCTAssertEqual(try Data(contentsOf: url), Data([1]))
+    }
+
     func testPersistedPendingFinalizationSurvivesReopenAndFinishesOnForeground() async throws {
         let directory = temporaryURL()
-        let service = DownloadFixture(bytes: Data([1, 2]))
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        let service = DownloadFixture(bytes: Data([1, 2]), modifiedAt: modified)
         let manager = try DownloadManager(service: service, directory: directory)
         manager.protectedDataAvailable = { false }
+        manager.setModificationDate = { _, _ in XCTFail("Wait for unlock before updating metadata") }
         let id = try manager.enqueue(profile: profile, entry: entry())
         try await waitUntil { manager.activeID == nil }
         let reopened = try DownloadManager(service: service, directory: directory)
         XCTAssertEqual(reopened.items.first?.state, .pendingFinalization)
+        XCTAssertEqual(reopened.items.first?.remoteModifiedAt, modified)
         XCTAssertThrowsError(try reopened.completedURL(id))
         var protectionCalls = 0
-        reopened.protectCompletedFile = { _ in protectionCalls += 1 }
+        let protect = reopened.protectCompletedFile
+        reopened.protectCompletedFile = { url in
+            XCTAssertEqual(try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, modified)
+            try protect(url)
+            protectionCalls += 1
+        }
         reopened.setForeground(true)
         XCTAssertEqual(protectionCalls, 1)
         XCTAssertEqual(try Data(contentsOf: reopened.completedURL(id)), Data([1, 2]))
@@ -656,7 +702,8 @@ final class DownloadManagerTests: XCTestCase {
         let service = ResumableDownloadFixture(content: content)
         await service.failNext(after: 4)
         let manager = try DownloadManager(service: service, directory: directory)
-        let id = try manager.enqueue(profile: profile, entry: entry(size: 10))
+        manager.setModificationDate = { _, _ in XCTFail("Never update a partial file") }
+        let id = try manager.enqueue(profile: profile, entry: entry(size: 10, modifiedAt: Date(timeIntervalSince1970: 1_600_000_000)))
         try await waitUntil { manager.activeID == nil }
         let version = await service.version
         XCTAssertEqual(manager.items.first?.state, .failed)
@@ -670,7 +717,9 @@ final class DownloadManagerTests: XCTestCase {
         try restored.retry(id, profile: profile)
         try await waitUntil { restored.activeID == nil }
         XCTAssertEqual(restored.items.first?.state, .completed)
-        XCTAssertEqual(try Data(contentsOf: restored.completedURL(id)), content)
+        let url = try restored.completedURL(id)
+        XCTAssertEqual(try Data(contentsOf: url), content)
+        XCTAssertEqual(try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, version.modifiedAt)
         XCTAssertNil(restored.items.first?.partialVersion)
         let starts = await service.starts, resumes = await service.resumeVersions
         XCTAssertEqual(starts, [0, 4], "Retry continues from the kept bytes")
@@ -873,6 +922,7 @@ private actor HeldDownloadFixture: FakeFileService, RemoteFileSessionClosing {
 private actor DownloadFixture: FakeFileService, RemoteFileSessionClosing {
     struct Request { let root: String; let limit: Int }
     let bytes: Data
+    let modifiedAt: Date?
     let holdFirst: Bool
     let ignoreLimit: Bool
     let fails: Bool
@@ -882,7 +932,8 @@ private actor DownloadFixture: FakeFileService, RemoteFileSessionClosing {
     private(set) var sessionCloses = 0
     private(set) var maximumConcurrent = 0
     private var concurrent = 0
-    init(bytes: Data, holdFirst: Bool = false, ignoreLimit: Bool = false, fails: Bool = false) {
+    init(bytes: Data, holdFirst: Bool = false, ignoreLimit: Bool = false, fails: Bool = false, modifiedAt: Date? = nil) {
+        self.modifiedAt = modifiedAt
         self.bytes = bytes; self.holdFirst = holdFirst; self.ignoreLimit = ignoreLimit; self.fails = fails
     }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
@@ -893,7 +944,7 @@ private actor DownloadFixture: FakeFileService, RemoteFileSessionClosing {
         if fails { throw IdentityError.missingPassphrase }
         if !ignoreLimit, bytes.count > limit { throw RemoteFileError.tooLarge(limit) }
         try bytes.write(to: destination)
-        return .init(name: "original.bin", path: path, kind: .file)
+        return .init(name: "original.bin", path: path, kind: .file, modifiedAt: modifiedAt)
     }
     func resume() { continuation?.resume(); continuation = nil }
     func disconnect() { disconnects += 1 }
