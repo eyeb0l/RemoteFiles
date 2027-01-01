@@ -207,6 +207,8 @@ final class DownloadManagerTests: XCTestCase {
         try check([second, changed])
         changed.receivedBytes = 4
         try check([second, changed])
+        changed.remoteModifiedAt = Date(timeIntervalSince1970: 1_700_000_001)
+        try check([second, changed])
         changed.state = .interrupted
         try check([second, changed])
         changed.message = first.filename
