@@ -203,7 +203,7 @@ struct FolderSFTPService: FolderMarkerRetirementReporting, FolderTransferTimingR
     }
 
     func details(_ path: String) async throws -> TransferSourceVersion {
-        try await host.transferVersion(profile: job.profile, path: path, canonicalRoot: job.remotePath)
+        try await host.transferVersion(profile: job.profile, path: path, canonicalRoot: job.remotePath, listings: folderTiming.listings)
     }
 
     // SFTP v3 does not supply a persistent directory identifier. Keep an

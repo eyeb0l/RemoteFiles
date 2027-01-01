@@ -1630,6 +1630,12 @@ final class SFTPDirectoryReadTests: XCTestCase {
             for path in paths {
                 group.addTask { try await folder.list(path, reads: 2) { page in for entry in page { received.add(entry.path) } } }
             }
+            // A size check waits behind them on the same channel. This server answers it with a refusal.
+            try await Task.sleep(for: .milliseconds(100))
+            do {
+                _ = try await folder.details("/fake/0/member")
+                XCTFail("The server refuses every STAT")
+            } catch RemoteFileError.timedOut { XCTFail("The size check must outlast the limit too") } catch {}
             try await group.waitForAll()
         }
         XCTAssertEqual(Set(received.values), Set(paths.map { $0 + "/member" }))

@@ -3988,14 +3988,21 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
     }
 
     public func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
+        try await transferVersion(profile: profile, path: path, canonicalRoot: canonicalRoot, listings: nil)
+    }
+
+    /// A folder download's request waits behind its `listings` on the same channel.
+    func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String,
+                         listings: DeadlineExtension?) async throws -> TransferSourceVersion {
         let session = try await session(for: profile)
-        do { return try await describeSource(session: session, path: path, canonicalRoot: canonicalRoot) }
+        do { return try await describeSource(session: session, path: path, canonicalRoot: canonicalRoot, listings: listings) }
         catch { throw Self.sourceFailure(error) }
     }
 
-    private func describeSource(session: LiveSession, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
+    private func describeSource(session: LiveSession, path: String, canonicalRoot: String,
+                                listings: DeadlineExtension? = nil) async throws -> TransferSourceVersion {
         let folder = folderKeys != nil
-        return try await perform(session: session) { sftp in
+        return try await perform(session: session, progress: listings) { sftp, _ in
             let rootName = try Self.validated(canonicalRoot), targetName = try Self.validated(path)
             let rootPath = sftp.sendRealPath(atPath: rootName)
             let targetPath = sftp.sendRealPath(atPath: targetName)

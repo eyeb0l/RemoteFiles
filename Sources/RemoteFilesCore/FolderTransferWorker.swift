@@ -597,6 +597,7 @@ actor FolderTransferWorker {
                 }
                 finishedBefore = job.completedFiles
                 admission.discovered(files: job.files - finishedBefore)
+                filesListed = job.files - finishedBefore
                 do { try await transfer() }
                 catch RemoteFileError.timedOut {
                     job.timedOut = true
