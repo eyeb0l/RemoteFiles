@@ -53,7 +53,7 @@ protocol FolderTransferService: Sendable {
 }
 
 /// Only a transfer that observed the existing root requests can opt into a
-/// larger file window. A restored job may have no directory work left.
+/// larger file window. A restored upload observes the first marker it confirms.
 protocol FolderTransferTimingReporting: Sendable {
     var folderTiming: FolderTransferTiming { get }
     /// True while a file whose check failed still waits for other replies.
@@ -213,14 +213,18 @@ struct FolderSFTPService: FolderMarkerRetirementReporting, FolderTransferTimingR
 
     private func check(_ path: String, id: UUID, removal: FolderMarkerRemoval?) async throws -> Bool {
         let name = try marker(path, id: id)
-        return try await host.manage(profile: job.profile) { sftp in
+        return try await host.manage(profile: job.profile) { [folderTiming] sftp in
+            let start = ContinuousClock.now
             let current = try await sftp.sendRealPath(atPath: path).get()
             guard current.utf8.elementsEqual(path.utf8) else { throw RemoteMoveError.locationMoved }
+            let checked = ContinuousClock.now
             let attributes: SFTPFileAttributes
             do { attributes = try await sftp.sendLinkAttributes(at: name).get() }
             catch let status as SFTPMessage.Status where status.errorCode == .noSuchFile { return false }
             guard let permissions = attributes.permissions, permissions & 0o170000 == 0o040000
             else { throw FolderTransferFailure.conflict }
+            // A retried upload confirms its first marker alone, and may create no folder.
+            folderTiming.record(lookup: start.duration(to: checked), followUp: checked.duration(to: .now))
             if let removal {
                 // RMDIR can remove only this exact empty marker. Never remove a
                 // file, a link or a nonempty folder to make cleanup succeed.

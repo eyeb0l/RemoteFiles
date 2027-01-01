@@ -4,7 +4,7 @@ import os
 
 /// Root probes select the first window. A fresh job then follows the delay of
 /// its own small READs or WRITEs: wider while they come straight back and
-/// narrower once they queue. Restored jobs only ever narrow.
+/// narrower once they queue. Restored downloads only ever narrow.
 struct FolderFileWindow {
     static let ordinary = 32
     // At most 128 active publication intents and one file fewer than a
@@ -510,11 +510,12 @@ actor FolderTransferWorker {
         self.update = update
         let sampling = service is FolderSFTPService ? nil : Self.sampling
         draining = sampling?.draining
+        let restoring = job.prepared && job.direction == .download
         if let sampling {
-            admission = FolderFileWindow(restoring: job.prepared, activity: .init(), clock: sampling.clock,
+            admission = FolderFileWindow(restoring: restoring, activity: .init(), clock: sampling.clock,
                                          capacity: sampling.capacity)
         } else {
-            admission = FolderFileWindow(restoring: job.prepared)
+            admission = FolderFileWindow(restoring: restoring)
         }
         #if REMOTEFILES_SFTP_BENCHMARK
         if let window = Self.window {
@@ -557,7 +558,7 @@ actor FolderTransferWorker {
                         guard job.awaitingConfirmation == 0 else { throw FolderTransferFailure.publication }
                     }
                     try await uploadDirectories()
-                    admission.discovered(files: job.files)
+                    admission.discovered(files: job.files - job.completedFiles)
                     discoveryFinished = true
                 }
                 try await transfer()
@@ -1425,6 +1426,8 @@ extension FolderTransferWorker {
         var member: FolderMember
         let limit: UInt64
         let resume: Bool
+        /// May need more than one READ before its new bytes. An upload always starts its file again.
+        let continues: Bool
         var retriedOpen = false
         var credit: UInt64 { member.size ?? limit }
     }
@@ -1522,7 +1525,7 @@ extension FolderTransferWorker {
                     if refused.isEmpty, openingWalks.isEmpty || active.count < FolderFileWindow.distantFiles,
                        width > FolderFileWindow.ordinary || active.count < width,
                        let next = ready.first,
-                       admission.admit(size: next.credit, resume: next.resume, active: active.count, reserved: credit) {
+                       admission.admit(size: next.credit, resume: next.continues, active: active.count, reserved: credit) {
                         ready.removeFirst()
                         active[next.member.id] = 0
                         #if REMOTEFILES_SFTP_BENCHMARK
@@ -1692,7 +1695,7 @@ extension FolderTransferWorker {
             member.versionSize = member.size
             member.versionDate = member.modifiedAt
             changed.append(member)
-            staged.append(File(member: member, limit: limit, resume: resume))
+            staged.append(File(member: member, limit: limit, resume: resume, continues: resume && downloading))
         }
         try Task.checkCancellation()
         if let fatal { throw fatal }
@@ -1826,7 +1829,7 @@ extension FolderTransferWorker {
         defer {
             uploadPhases.removeValue(forKey: id)
             downloads.removeValue(forKey: id)
-            admission.finish(id, size: file.credit, resume: file.resume)
+            admission.finish(id, size: file.credit, resume: file.continues)
             inFlight -= active.removeValue(forKey: id) ?? 0
             credit -= file.credit
             if let waiting = walkDrain, active.count <= FolderFileWindow.distantFiles {
