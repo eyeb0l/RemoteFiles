@@ -977,7 +977,7 @@ struct FolderUploadDirectoryWindow {
 }
 
 /// Folders a download lists at once: eight, and up to 32 while the server
-/// answers promptly and no file is waiting. Their READDIRs and type lookups in
+/// keeps up and no file is waiting. Their READDIRs and type lookups in
 /// flight never exceed the 64 that eight walks always had. Each walk opens with
 /// three smaller requests, so 32 that open together briefly have 96.
 ///
@@ -991,6 +991,8 @@ struct FolderWalkWindow {
     /// The requests each walk may have in flight.
     private var walks: [UUID: Int] = [:]
     private var earned = 0
+    /// Late replies since the last prompt one.
+    private var late = 0
     private var base: Duration?
     private var draining = false
     /// Folders have opened that whole waves of eight would have held back.
@@ -1084,15 +1086,20 @@ struct FolderWalkWindow {
 
     /// Each walk's first request waits behind whatever the server still has to
     /// answer. As with files, allow that queue half a round trip, or 40 ms.
+    /// A server that falls behind delays nearly every reply, but uneven Wi-Fi
+    /// only some, so it takes eight late ones in a row to give up half of the
+    /// extra walks.
     mutating func answered(_ delays: [Duration], trip: Duration) {
         for delay in delays {
             let shortest = min(base ?? trip, delay)
             base = shortest
             if delay > shortest + min(.milliseconds(40), shortest / 2) {
-                earned /= 2
-            } else if count > Self.ordinary / 2 {
+                late += 1
+                if late == Self.ordinary { (earned, late) = (earned / 2, 0) }
+            } else {
+                late = 0
                 // A walk or two at a time says nothing about eight.
-                earned = min(Self.maximum - Self.ordinary, earned + 1)
+                if count > Self.ordinary / 2 { earned = min(Self.maximum - Self.ordinary, earned + 1) }
             }
         }
     }
