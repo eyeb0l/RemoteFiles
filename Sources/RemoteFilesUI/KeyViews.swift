@@ -7,6 +7,7 @@ import RemoteFilesCore
 
 struct KeyManagerView: View {
     let model: AppModel
+    var onCreated: ((IdentityMetadata) -> Void)? = nil
     @State private var creation: KeyCreationMode?
     @State private var createdIdentity: IdentityMetadata?
     @State private var selectedIdentity: IdentityMetadata?
@@ -39,7 +40,12 @@ struct KeyManagerView: View {
         .sheet(item: $creation, onDismiss: {
             if let createdIdentity { selectedIdentity = createdIdentity; self.createdIdentity = nil }
         }) { mode in
-            NavigationStack { KeyCreationView(model: model, mode: mode) { createdIdentity = $0 } }
+            NavigationStack {
+                KeyCreationView(model: model, mode: mode) { identity in
+                    createdIdentity = identity
+                    onCreated?(identity)
+                }
+            }
         }
         .navigationDestination(item: $selectedIdentity) { IdentityDetailsView(model: model, identity: $0) }
     }
@@ -305,6 +311,7 @@ struct TrustView: View {
     let model: AppModel
     let endpoint: HostEndpoint
     let key: HostKeyDetails
+    var connectionTest: ConnectionTest? = nil
     @State private var message: String?
     @State private var isWorking = false
 
@@ -326,7 +333,8 @@ struct TrustView: View {
                     Task {
                         do {
                             try await model.trust.trustUnknown(endpoint: endpoint, key: key)
-                            model.sheet = nil; model.sessionRevision += 1
+                            if let connectionTest { connectionTest.resolvedPrompt() }
+                            else { model.sheet = nil; model.sessionRevision += 1 }
                         } catch { message = error.localizedDescription }
                         isWorking = false
                     }
@@ -335,7 +343,13 @@ struct TrustView: View {
         }
         .navigationTitle("Verify Host Key")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { model.sheet = nil } } }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") {
+                    if let connectionTest { connectionTest.cancel() } else { model.sheet = nil }
+                }
+            }
+        }
     }
 }
 
@@ -344,6 +358,7 @@ struct ChangedHostView: View {
     let endpoint: HostEndpoint
     let previous: HostKeyDetails
     let current: HostKeyDetails
+    var connectionTest: ConnectionTest? = nil
     @State private var showReset = false
     @State private var message: String?
 
@@ -364,14 +379,21 @@ struct ChangedHostView: View {
         }
         .navigationTitle("Host Key Changed")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { model.sheet = nil } } }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Close") {
+                    if let connectionTest { connectionTest.cancel() } else { model.sheet = nil }
+                }
+            }
+        }
         .confirmationDialog("Remove saved trust for \(endpoint.host)?", isPresented: $showReset, titleVisibility: .visible) {
             Button("Reset Saved Trust", role: .destructive) {
                 Task {
                     // The same reset as from a connection's settings: a changed key is the case in
                     // which what was kept from the server before must not carry over.
                     if await model.resetTrust(endpoint: endpoint) {
-                        model.sheet = nil; model.sessionRevision += 1
+                        if let connectionTest { connectionTest.resolvedPrompt() }
+                        else { model.sheet = nil; model.sessionRevision += 1 }
                     } else { message = model.errorMessage; model.errorMessage = nil }
                 }
             }
@@ -405,7 +427,9 @@ enum BiometricUnlock {
 struct UnlockKeyView: View {
     let model: AppModel
     let identity: IdentityMetadata
+    var connectionTest: ConnectionTest? = nil
     @Environment(\.scenePhase) private var scenePhase
+    private var identities: IdentityStore { connectionTest?.identities ?? model.identities }
     @State private var passphrase = ""
     @State private var message: String?
     @State private var isWorking = false
@@ -431,7 +455,7 @@ struct UnlockKeyView: View {
             } header: { Text(identity.name) } footer: {
                 Text("The identity stays unlocked only for this foreground connection session. The passphrase is never saved.")
             }
-            if !hasBiometricUnlock, let biometryName, identity.requiresPassphrase {
+            if connectionTest == nil, !hasBiometricUnlock, let biometryName, identity.requiresPassphrase {
                 Section {
                     Toggle("Use \(biometryName) next time", isOn: $rememberWithBiometrics)
                 } footer: {
@@ -451,7 +475,7 @@ struct UnlockKeyView: View {
         .onDisappear { stopUnlock() }
         .onChange(of: scenePhase) { _, phase in if phase == .background { cancel() } }
         .task {
-            hasBiometricUnlock = await model.identities.hasBiometricUnlock(identity)
+            hasBiometricUnlock = await identities.hasBiometricUnlock(identity)
             if hasBiometricUnlock, biometryName != nil { unlockWithBiometrics() }
         }
     }
@@ -462,7 +486,13 @@ struct UnlockKeyView: View {
         let remember = rememberWithBiometrics && !hasBiometricUnlock ? biometryName : nil
         operation = Task {
             do {
-                try await model.unlockAndConnect(identity, passphrase: passphrase, rememberWith: remember)
+                if let connectionTest {
+                    _ = try await identities.unlock(identity, passphrase: passphrase)
+                    try Task.checkCancellation()
+                    connectionTest.resolvedPrompt()
+                } else {
+                    try await model.unlockAndConnect(identity, passphrase: passphrase, rememberWith: remember)
+                }
                 completedUnlock = true; passphrase = ""
             } catch is CancellationError { passphrase = "" }
             catch { passphrase = ""; message = error.localizedDescription }
@@ -475,10 +505,11 @@ struct UnlockKeyView: View {
         isWorking = true; message = nil
         operation = Task {
             do {
-                _ = try await model.identities.unlockWithBiometrics(identity, reason: "Unlock “\(identity.name)” to connect.")
+                _ = try await identities.unlockWithBiometrics(identity, reason: "Unlock “\(identity.name)” to connect.")
                 try Task.checkCancellation()
                 completedUnlock = true
-                model.sheet = nil; model.sessionRevision += 1
+                if let connectionTest { connectionTest.resolvedPrompt() }
+                else { model.sheet = nil; model.sessionRevision += 1 }
             } catch is CancellationError {
             } catch IdentityError.biometricsDeclined {
                 // Cancelled or not recognised: the passphrase field stays available.
@@ -491,7 +522,8 @@ struct UnlockKeyView: View {
     }
 
     private func cancel() {
-        stopUnlock(); model.sheet = nil
+        stopUnlock()
+        if let connectionTest { connectionTest.cancel() } else { model.sheet = nil }
     }
 
     private func stopUnlock() {
@@ -499,7 +531,7 @@ struct UnlockKeyView: View {
         guard let operation, !completedUnlock else { return }
         operation.cancel(); self.operation = nil
         // Cancellation can race with caching the key, for example while enabling Face ID.
-        Task { await model.cancelUnlock(identity) }
+        if connectionTest == nil { Task { await model.cancelUnlock(identity) } }
     }
 }
 
