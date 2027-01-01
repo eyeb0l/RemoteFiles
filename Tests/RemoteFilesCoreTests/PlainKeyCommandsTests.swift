@@ -632,11 +632,45 @@ import RemoteFilesCore
         keys.folder?.toggleHidden()
         try await waitUntil("the hidden file to become visible") { self.keys.canPerformFileCommand(.selectAll) }
         keys.performFileCommand(.selectAll)
-        try await waitUntil("only the visible file to remain marked") { self.keys.canPerformFileCommand(.rename) }
+        try await waitUntil("only the visible file to remain marked and downloadable") {
+            self.keys.canPerformFileCommand(.rename) && self.keys.canPerformFileCommand(.download)
+        }
         keys.performFileCommand(.download)
         try await waitUntil("the marked file to be queued") { model.downloads?.items.count == 1 }
         XCTAssertEqual(model.downloads?.items.map(\.path), ["/Projects/.config"])
         try await waitUntil("selection mode to end") { self.keys.folder?.cancelSelection == nil }
+    }
+
+    func testFolderOnlyMarksDisableDownloadAndSurviveARetainedCommand() async throws {
+        let (model, window) = try await show("/Projects/Reports")
+        defer { window.close() }
+        keys.performFileCommand(.selectAll)
+        try await waitUntil("the original mixed selection to allow Download") { self.keys.canPerformFileCommand(.download) }
+        let retained = try XCTUnwrap(keys.folder?.performFileCommand)
+
+        let bar = try XCTUnwrap(window.views(UISearchBar.self).first)
+        bar.text = "2026"
+        bar.delegate?.searchBar?(bar, textDidChange: "2026")
+        try await waitUntil("only the 2026 directory visible, with the marked files hidden") {
+            self.keys.canPerformFileCommand(.selectAll) && self.keys.canPerformFileCommand(.download)
+                && window.views(UICollectionView.self).contains { list in
+                    list.focusGroupIdentifier == "dev.iris.RemoteFiles.folder-rows"
+                        && (0..<list.numberOfSections).reduce(0) { $0 + list.numberOfItems(inSection: $1) } == 1
+                }
+        }
+        keys.performFileCommand(.selectAll)
+        try await waitUntil("only the directory marked") { self.keys.canPerformFileCommand(.rename) }
+        XCTAssertFalse(keys.canPerformFileCommand(.download))
+        keys.performFileCommand(.download)
+        retained(.download)
+
+        // Select All clears the cursor. Rename can only get this name from the surviving mark.
+        keys.performFileCommand(.rename)
+        let alert = try await presentedAlert(in: window)
+        XCTAssertEqual(alert.title, "Rename")
+        XCTAssertEqual(alert.textFields?.first?.text, "2026")
+        XCTAssertTrue(try XCTUnwrap(model.downloads).items.isEmpty)
+        await dismiss(alert)
     }
 
     func testDownloadSkipsDirectoriesAndKeepsTheCanonicalFolderForEachFile() async throws {

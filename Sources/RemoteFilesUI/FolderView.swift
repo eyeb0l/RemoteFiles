@@ -535,6 +535,7 @@ struct FolderView: View {
             try? await Task.sleep(for: .seconds(1))
             if !Task.isCancelled { ReaderWarmUp.start() }
         }
+        .task(id: markRevision) { await updateDownloadCommand() }
         .focusedSceneValue(\.folderCommands, isFrontmost ? commands : nil)
         .sensoryFeedback(.selection, trigger: favouriteToggles)
         // A search left empty returns to this folder, rather than keeping a wider scope in reserve.
@@ -660,6 +661,19 @@ struct FolderView: View {
         guard keyboardSelectionIsListed else { return nil }
         return searchingSubfolders ? search.rows[cursor.offset].row.entry : visible[cursor.offset].entry
     }
+    /// A sparse selection can require checking the whole listing. Do that once per mark
+    /// change, off the main actor, using the same rows and eligibility as SelectionReview.
+    @State private var downloadableMarkRevision: Int?
+    private func updateDownloadCommand() async {
+        guard marked.count > 0, let listing else { return }
+        let revision = markRevision, snapshot = marked
+        let rows = snapshot.hidden == 0 ? visible : listing.rows
+        let eligible = await Task.detached {
+            rows.contains { snapshot.contains($0.pathKey) && DownloadManager.acceptsSelection($0.entry) }
+        }.value
+        guard !Task.isCancelled, revision == markRevision else { return }
+        downloadableMarkRevision = eligible ? revision : nil
+    }
     private var fileCommands: Set<FolderFileCommand> {
         guard isFrontmost, !model.editorCovers, !searchFocused, !rowsAreHeld, !newFolder, !newFile,
               renaming == nil, uploadConflict == nil, !choosingUploads, !choosingPhotos, choosingFolder == nil,
@@ -684,7 +698,7 @@ struct FolderView: View {
         }
         // Reading downloadSlots here would redraw the folder on every progress update.
         // The queue checks capacity at submission and SelectionReview filters marked files off-main.
-        let canDownload = count > 0 ? canManage && model.files.deletion == nil
+        let canDownload = count > 0 ? canManage && model.files.deletion == nil && downloadableMarkRevision == markRevision
             : focus.map(DownloadManager.acceptsSelection) == true
         if model.downloads != nil, canDownload { result.insert(.download) }
         return result
@@ -963,6 +977,7 @@ struct FolderView: View {
         case .move: model.sheet = .move(profile, listing.path, value.entries, showHidden)
         case .delete: askToDelete(value.entries)
         case .download:
+            guard !value.downloads.isEmpty else { return }
             guard value.downloads.count <= model.downloadSlots else { model.errorMessage = "The download queue changed. Review your selection."; return }
             model.enqueueDownloads(profile: profile, entries: value.downloads); stopSelecting()
         case .downloadFolder:
