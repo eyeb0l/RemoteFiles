@@ -7,9 +7,8 @@ import XCTest
 
 @MainActor
 final class FolderTransferWindowTests: XCTestCase {
-    private func window(_ first: Int, _ second: Int, direction: FolderTransfer.Direction = .download,
-                        restoring: Bool = false) -> FolderFileWindow {
-        var result = FolderFileWindow(restoring: restoring)
+    private func window(_ first: Int, _ second: Int, direction: FolderTransfer.Direction = .download) -> FolderFileWindow {
+        var result = FolderFileWindow()
         result.configure(.init(lookup: .milliseconds(first), followUp: .milliseconds(second)), direction: direction)
         return result
     }
@@ -50,13 +49,10 @@ final class FolderTransferWindowTests: XCTestCase {
             mixed.finish(UUID(), size: size + 1, resume: false)
             XCTAssertTrue(mixed.admit(size: size, resume: false, active: 32, reserved: 32 * size))
         }
-        // Only a window that follows its own delay takes 8 KiB files at 40 ms.
-        for (restoring, size) in [(false, UInt64(8192)), (true, 4096)] {
-            var medium = window(40, 43, restoring: restoring)
-            XCTAssertTrue(medium.admit(size: size, resume: false, active: 63, reserved: 63 * size))
-            XCTAssertFalse(medium.admit(size: size + 1, resume: false, active: 63, reserved: 63 * size))
-            XCTAssertFalse(medium.admit(size: 0, resume: false, active: 64, reserved: 64 * size))
-        }
+        var medium = window(40, 43)
+        XCTAssertTrue(medium.admit(size: 8192, resume: false, active: 63, reserved: 63 * 8192))
+        XCTAssertFalse(medium.admit(size: 8193, resume: false, active: 63, reserved: 63 * 8192))
+        XCTAssertFalse(medium.admit(size: 0, resume: false, active: 64, reserved: 64 * 8192))
         var fixed = FolderFileWindow(fixed: (128, 1024))
         fixed.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(150)), direction: .download)
         XCTAssertTrue(fixed.admit(size: 1, resume: false, active: 127, reserved: 1023))
@@ -66,27 +62,54 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertFalse(fixed.admit(size: 0, resume: false, active: 1, reserved: 4096))
     }
 
-    func testSlowPayloadOrWriteAcknowledgementStopsWiderRefillsWithoutWaitingForClose() {
+    func testSlowWriteAcknowledgementStopsWiderRefillsWithoutWaitingForClose() {
+        // After a refusal an upload returns to the width it grew from, and no longer follows its own delay.
         let start = ContinuousClock.now
-        for direction in [FolderTransfer.Direction.download, .upload] {
-            var wide = window(150, 160, direction: direction, restoring: true)
-            let id = UUID()
-            wide.observe(.init(totalBytes: 1024), id: id, size: 1024, at: start)
-            var fast = wide
-            let arrival = DownloadProgress(receivedBytes: 1024, totalBytes: 1024)
-            fast.observe(arrival, id: id, size: 1024, at: start + .milliseconds(155))
-            XCTAssertEqual(fast.files, 100)
-            wide.observe(arrival, id: id, size: 1024, at: start + .milliseconds(210))
-            XCTAssertEqual(wide.files, 32)
-            XCTAssertFalse(wide.admit(size: 1, resume: false, active: 90, reserved: 90 * 1024))
-            XCTAssertTrue(wide.admit(size: 1, resume: false, active: 31, reserved: 31 * 1024))
-            wide.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(150)), direction: direction)
-            XCTAssertEqual(wide.files, 32, "A later page cannot erase an observed stall")
-            let empty = UUID()
-            fast.observe(.init(totalBytes: 0), id: empty, size: 0, at: start)
-            fast.observe(.init(totalBytes: 0, isComplete: true), id: empty, size: 0, at: start + .seconds(2))
-            XCTAssertEqual(fast.files, 100, "An empty file provides no payload timing")
+        var wide = candidate(direction: .upload)
+        for i in 0..<2 { burst(&wide, at: start + .seconds(i)) }
+        XCTAssertEqual(wide.files, 128)
+        XCTAssertTrue(wide.deferOpen(UUID(), retried: false))
+        wide.drained()
+        XCTAssertEqual(wide.files, 100)
+        XCTAssertFalse(wide.adaptive)
+        let id = UUID()
+        wide.observe(.init(totalBytes: 1024), id: id, size: 1024, at: start)
+        var fast = wide
+        let arrival = DownloadProgress(receivedBytes: 1024, totalBytes: 1024)
+        fast.observe(arrival, id: id, size: 1024, at: start + .milliseconds(155))
+        XCTAssertEqual(fast.files, 100)
+        wide.observe(arrival, id: id, size: 1024, at: start + .milliseconds(210))
+        XCTAssertEqual(wide.files, 32)
+        XCTAssertFalse(wide.admit(size: 1, resume: false, active: 90, reserved: 90 * 1024))
+        XCTAssertTrue(wide.admit(size: 1, resume: false, active: 31, reserved: 31 * 1024))
+        wide.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(150)), direction: .upload)
+        XCTAssertEqual(wide.files, 32, "A later page cannot erase an observed stall")
+        let empty = UUID()
+        fast.observe(.init(totalBytes: 0), id: empty, size: 0, at: start)
+        fast.observe(.init(totalBytes: 0, isComplete: true), id: empty, size: 0, at: start + .seconds(2))
+        XCTAssertEqual(fast.files, 100, "An empty file provides no payload timing")
+    }
+
+    func testTheFileThatTimedTheRouteHoldsWiderSlotsUntilItReturns() {
+        for (size, resume, holds) in [(UInt64(1024), true, true), (8193, false, true), (1024, false, false)] {
+            var window = FolderFileWindow()
+            let first = UUID()
+            XCTAssertTrue(window.admit(size: size, resume: resume, active: 0, reserved: 0))
+            window.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(155)), direction: .download,
+                             first: (size, resume))
+            XCTAssertEqual(window.files, 100)
+            XCTAssertEqual(window.admit(size: 1024, resume: false, active: 32, reserved: 0), !holds)
+            window.finish(first, size: size, resume: resume)
+            XCTAssertTrue(window.admit(size: 1024, resume: false, active: 32, reserved: 0))
+            // Later files are counted as before.
+            XCTAssertTrue(window.admit(size: 1024, resume: true, active: 31, reserved: 0))
+            XCTAssertFalse(window.admit(size: 1024, resume: false, active: 32, reserved: 0))
         }
+        // A first file that failed for good has already narrowed the job.
+        var failed = FolderFileWindow()
+        failed.fileFailed(lasting: true)
+        failed.configure(.init(lookup: .milliseconds(150), followUp: .milliseconds(155)), direction: .download)
+        XCTAssertEqual(failed.files, 32)
     }
 
     func testRefusalUsesOnlyProvenConcurrentHandlesAndNeverDefersASecondAttempt() {
@@ -108,12 +131,12 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
-    private func candidate(total: Int = 10_000, restoring: Bool = false,
+    private func candidate(total: Int = 10_000,
                            direction: FolderTransfer.Direction = .download, trip: Int = 150,
                            capacity: @escaping @Sendable () -> Int = { 512 }) -> FolderFileWindow {
         let activity = FolderFileWindow.Activity()
         activity.enter()
-        var result = FolderFileWindow(restoring: restoring, activity: activity, capacity: capacity)
+        var result = FolderFileWindow(activity: activity, capacity: capacity)
         result.discovered(files: total)
         result.configure(.init(lookup: .milliseconds(trip), followUp: .milliseconds(trip + 3)), direction: direction)
         return result
@@ -155,11 +178,10 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(window.files, 512, "A larger file waits for its turn without undoing the width")
     }
 
-    func testOnlyAFullWindowOfALargeFreshDownloadGrows() {
+    func testOnlyAFullWindowOfALargeFolderGrows() {
         let now = ContinuousClock.now
         for (direction, grown) in [(FolderTransfer.Direction.download, 400), (.upload, 128)] {
             for (shape, expected) in [(candidate(total: 511, direction: direction), 100),
-                                      (candidate(restoring: true, direction: direction), 100),
                                       (candidate(total: 512, direction: direction), grown)] {
                 var window = shape
                 // No upload widens in its first burst, before a file is published.
@@ -798,11 +820,9 @@ final class FolderTransferWindowTests: XCTestCase {
         window.fileFailed(lasting: true)
         XCTAssertEqual(window.files, 32)
         XCTAssertFalse(window.adaptive)
-        for direction in [FolderTransfer.Direction.download, .upload] {
-            var fixed = candidate(restoring: direction == .download, direction: direction)
-            fixed.fileFailed(lasting: false)
-            XCTAssertEqual(fixed.files, 32, "Uploads and restored jobs keep the narrow window")
-        }
+        var upload = candidate(direction: .upload)
+        upload.fileFailed(lasting: false)
+        XCTAssertEqual(upload.files, 32, "Uploads keep the narrow window")
     }
 
     private func start(_ server: WindowServer, direction: FolderTransfer.Direction = .download,

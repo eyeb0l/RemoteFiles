@@ -2,9 +2,9 @@ import Darwin
 import Foundation
 import os
 
-/// Root probes select the first window. A fresh job then follows the delay of
-/// its own small READs or WRITEs: wider while they come straight back and
-/// narrower once they queue. Restored downloads only ever narrow.
+/// Root probes select the first window, or a retried download's first file. A
+/// job then follows the delay of its own small READs or WRITEs: wider while
+/// they come straight back and narrower once they queue.
 struct FolderFileWindow {
     static let ordinary = 32
     // At most 128 active publication intents and one file fewer than a
@@ -32,26 +32,29 @@ struct FolderFileWindow {
     private(set) var expanded = false
     var adaptive: Bool { queueing != nil }
 
-    init(fixed: (files: Int, bytes: Int)? = nil, restoring: Bool = false, activity: Activity = .shared,
+    init(fixed: (files: Int, bytes: Int)? = nil, activity: Activity = .shared,
          clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, capacity: (@Sendable () -> Int)? = nil) {
         self.clock = clock
         self.activity = activity
         self.capacity = capacity ?? { FolderFileWindow.localCapacity() }
-        if !restoring && fixed == nil { queueing = Queueing() }
         if let fixed {
             precondition((1...Self.maximum).contains(fixed.files) && (1...(4 << 20)).contains(fixed.bytes))
             files = fixed.files
             bytes = UInt64(fixed.bytes)
             configured = true
+        } else {
+            queueing = Queueing()
         }
     }
 
-    mutating func configure(_ sample: FolderTransferTiming.Sample?, direction: FolderTransfer.Direction) {
+    /// `first` is a file already in flight, admitted before these limits applied.
+    mutating func configure(_ sample: FolderTransferTiming.Sample?, direction: FolderTransfer.Direction,
+                            first: (size: UInt64, resume: Bool)? = nil) {
         guard !configured else { return }
         configured = true
         uploading = direction == .upload
         defer { if latency == nil { queueing = nil } }
-        guard let sample else { return }
+        guard let sample, adaptive else { return }
         let shortest = min(sample.lookup, sample.followUp)
         let spread = max(sample.lookup, sample.followUp) - shortest
         // Require delay on both the short lookup and its dependent operation.
@@ -60,7 +63,7 @@ struct FolderFileWindow {
         // The first page or marker also carries the server's work on the folder.
         // A window that times its own files can start narrow and earn the rest.
         // Under 10 ms, half a round trip of queue is too small to tell from jitter.
-        let earns = adaptive && shortest >= .milliseconds(10)
+        let earns = shortest >= .milliseconds(10)
         guard shortest <= .seconds(1), steady || earns else { return }
         latency = shortest
         queueing?.base = shortest
@@ -69,7 +72,9 @@ struct FolderFileWindow {
         if steady { files = distant ? Self.distantFiles : 64 }
         // Extra slots require a whole cohort of small, fresh files. At most
         // 800 KiB GET or 100 KiB PUT, with no increase to the ordinary 1 MiB.
-        smallLimit = direction == .upload ? 1024 : (distant || adaptive ? 8192 : 4096)
+        smallLimit = direction == .upload ? 1024 : 8192
+        // `finish` will take it off this count.
+        if let first, first.resume || first.size > smallLimit { ordinaryOnly = 1 }
     }
 
     mutating func discovered(files: Int) { queueing?.listed = files }
@@ -463,6 +468,8 @@ actor FolderTransferWorker {
     private var dirty: [FolderMember] = []
     private var downloads: [UUID: FolderDownloadAttempt] = [:]
     private let restored: Bool
+    /// Files saved by earlier attempts do not count towards a large folder.
+    private var finishedBefore = 0
     private var unrecordedDownloadChanges = Set<UUID>()
     private var intents: [(FolderMember, CheckedContinuation<Void, Error>)] = []
     private var intentTimer: Task<Void, Never>?
@@ -510,12 +517,10 @@ actor FolderTransferWorker {
         self.update = update
         let sampling = service is FolderSFTPService ? nil : Self.sampling
         draining = sampling?.draining
-        let restoring = job.prepared && job.direction == .download
         if let sampling {
-            admission = FolderFileWindow(restoring: restoring, activity: .init(), clock: sampling.clock,
-                                         capacity: sampling.capacity)
+            admission = FolderFileWindow(activity: .init(), clock: sampling.clock, capacity: sampling.capacity)
         } else {
-            admission = FolderFileWindow(restoring: restoring)
+            admission = FolderFileWindow()
         }
         #if REMOTEFILES_SFTP_BENCHMARK
         if let window = Self.window {
@@ -558,9 +563,10 @@ actor FolderTransferWorker {
                         guard job.awaitingConfirmation == 0 else { throw FolderTransferFailure.publication }
                     }
                     try await uploadDirectories()
-                    admission.discovered(files: job.files - job.completedFiles)
                     discoveryFinished = true
                 }
+                finishedBefore = job.completedFiles
+                admission.discovered(files: job.files - finishedBefore)
                 try await transfer()
                 try snapshot()
                 if job.direction == .upload, job.discoveryComplete, job.files == job.completedFiles, job.failed == 0 {
@@ -1415,7 +1421,7 @@ extension FolderTransferWorker {
         try database.discover(children, in: parent, pass: pass)
         let totals = try database.totals()
         guard totals.listedBytes <= budget else { throw FolderTransferFailure.space }
-        admission.discovered(files: totals.files)
+        admission.discovered(files: totals.files - finishedBefore)
         walkOpened(parent.id)
         events.continuation.yield()
     }
@@ -1469,6 +1475,7 @@ extension FolderTransferWorker {
             var cursor: Int64 = 0
             var ready = ArraySlice<File>()
             let timing = service as? any FolderTransferTimingReporting
+            var first: File?
             do {
                 while true {
                     try Task.checkCancellation()
@@ -1481,10 +1488,10 @@ extension FolderTransferWorker {
                         }
                     } else if ready.isEmpty {
                         let page = try database.page(kind: .file, after: cursor, limit: 128)
-                        if cursor == 0, job.direction == .download {
+                        if cursor == 0, restored, job.direction == .download, timing?.folderTiming.sample == nil {
                             // A retry can inherit all the checked sizes but
                             // none of the observations that earned its width.
-                            qualifyRead = page.contains { $0.member.state != .pending && $0.member.size != nil }
+                            qualifyRead = page.contains { $0.member.size != nil }
                         }
                         if let last = page.last {
                             cursor = last.sequence
@@ -1509,8 +1516,10 @@ extension FolderTransferWorker {
                         discoveryStarted = true
                         group.addTask { [self] in await discover() }
                     }
-                    if !ready.isEmpty, !admission.configured {
-                        admission.configure(timing?.folderTiming.sample, direction: job.direction)
+                    // A retried download's first GET also times the route.
+                    if !ready.isEmpty, !qualifying, !admission.configured {
+                        admission.configure(timing?.folderTiming.sample, direction: job.direction,
+                                            first: active.isEmpty ? nil : first.map { ($0.credit, $0.continues) })
                         #if REMOTEFILES_SFTP_BENCHMARK
                         stats.width = admission.files
                         #endif
@@ -1523,11 +1532,12 @@ extension FolderTransferWorker {
                     // about 20 s of work before their 60 s byte-idle limit.
                     let width = measuredDownloadWidth ?? (qualifying ? 1 : .max)
                     if refused.isEmpty, openingWalks.isEmpty || active.count < FolderFileWindow.distantFiles,
-                       width > FolderFileWindow.ordinary || active.count < width,
+                       width >= FolderFileWindow.ordinary || active.count < width,
                        let next = ready.first,
                        admission.admit(size: next.credit, resume: next.continues, active: active.count, reserved: credit) {
                         ready.removeFirst()
                         active[next.member.id] = 0
+                        if qualifying { first = next }
                         #if REMOTEFILES_SFTP_BENCHMARK
                         stats.width = max(stats.width, admission.files)
                         stats.peak = max(stats.peak, active.count)

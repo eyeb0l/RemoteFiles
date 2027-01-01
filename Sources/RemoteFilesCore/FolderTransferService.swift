@@ -53,7 +53,8 @@ protocol FolderTransferService: Sendable {
 }
 
 /// Only a transfer that observed the existing root requests can opt into a
-/// larger file window. A restored upload observes the first marker it confirms.
+/// larger file window. A restored upload observes the first marker it confirms,
+/// and a restored download the first file it opens.
 protocol FolderTransferTimingReporting: Sendable {
     var folderTiming: FolderTransferTiming { get }
     /// True while a file whose check failed still waits for other replies.
@@ -239,7 +240,8 @@ struct FolderSFTPService: FolderMarkerRetirementReporting, FolderTransferTimingR
              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try await host.downloadFolderMember(profile: job.profile, path: path, canonicalRoot: job.remotePath,
                                             destination: url, limit: limit, expectedSize: size, expectedDate: date,
-                                            resumeVersion: resume, batch: batch, attempt: attempt, progress: progress)
+                                            resumeVersion: resume, batch: batch, attempt: attempt,
+                                            timing: folderTiming.sample == nil ? folderTiming : nil, progress: progress)
     }
 
     func put(_ path: String, from url: URL, id: UUID, version: TransferSourceVersion, resume: Bool,
