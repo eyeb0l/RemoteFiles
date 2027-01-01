@@ -49,8 +49,8 @@ DOCKER_SCENARIOS = {
     "proftpdwrite-10": ("proftpd", 10, "/files"),
     "sftpgowrite-default": ("sftpgo", 0, "/"),
 }
-# Reproduce documented incompatibilities only when named: this Dropbear offers no AES-GCM, the only ciphers
-# the app's SSH stack implements, and ProFTPD disconnects the whole session when SFTPMaxChannels is exceeded.
+# Keep these opt-in until verified: Dropbear awaits a rerun with ChaCha20-Poly1305, and
+# ProFTPD disconnects the whole session when SFTPMaxChannels is exceeded.
 KNOWN_INCOMPATIBLE = ("proftpd-1", "dropbear-default")
 DOCKER_PORTS = range(22364, 22370)
 VERSION_COMMANDS = {

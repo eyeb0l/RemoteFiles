@@ -86,19 +86,24 @@ public actor CoalescingFileService: RemoteFileService, ProgressiveFolderListing,
     public init(base: any RemoteFileService) { self.base = base }
 
     public func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
-        try await waiting(lists, key: Key(profile: profile, path: path, limit: 0)) { [base] in
-            try await base.listDirectory(profile: profile, path: path)
-        }
+        do { return try await browseDirectory(profile: profile, path: path, partial: nil) }
+        catch let failure as FolderListingFailure { throw failure.underlying }
     }
-    /// Whoever joins a listing already under way gets only its result.
     public func listDirectory(profile: ConnectionProfile, path: String,
                               partial: @escaping @Sendable (DirectorySnapshot) -> Void) async throws -> DirectorySnapshot {
-        guard let progressive = base as? any ProgressiveFolderListing else { return try await listDirectory(profile: profile, path: path) }
+        do { return try await browseDirectory(profile: profile, path: path, partial: partial) }
+        catch let failure as FolderListingFailure { throw failure.underlying }
+    }
+    /// Share the stage as well as the result, even if the first waiter only wants a plain listing.
+    /// Whoever joins a listing already under way gets only its result.
+    public func browseDirectory(profile: ConnectionProfile, path: String,
+                                partial: (@Sendable (DirectorySnapshot) -> Void)?) async throws -> DirectorySnapshot {
         let key = Key(profile: profile, path: path, limit: 0), waiter = UUID()
-        return try await waiting(lists, key: key, waiter: waiter) { [lists] in
-            try await progressive.listDirectory(profile: profile, path: path) { snapshot in
-                if lists.contains(waiter, for: key) { partial(snapshot) }
-            }
+        return try await waiting(lists, key: key, waiter: waiter) { [base, lists] in
+            let report = partial.map { receive in { @Sendable (snapshot: DirectorySnapshot) in
+                if lists.contains(waiter, for: key) { receive(snapshot) }
+            } }
+            return try await base.browseDirectory(profile: profile, path: path, partial: report)
         }
     }
     public func readFile(profile: ConnectionProfile, path: String, limit: Int) async throws -> Data {

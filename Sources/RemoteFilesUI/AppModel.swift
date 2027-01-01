@@ -65,6 +65,19 @@ final class SSHSignInCoordinator {
     @ObservationIgnored private var owner: (login: UUID, connection: UUID)?
     var queuedCount: Int { queue.count }
 
+    func makeCredentials() -> SSHSessionCredentials {
+        let credentials = SSHSessionCredentials(dismissNotice: { [weak signIn = self] id in
+            Task { @MainActor in signIn?.dismissNotice(id) }
+        }, loginEnded: { [weak signIn = self] id in
+            Task { @MainActor in signIn?.loginEnded(id) }
+        }) { [weak signIn = self] request in
+            guard let signIn else { throw CancellationError() }
+            return try await signIn.ask(request)
+        }
+        self.credentials = credentials
+        return credentials
+    }
+
     func ask(_ request: SSHSignInPrompt) async throws -> [String] {
         guard foreground else { throw CancellationError() }
         return try await withTaskCancellationHandler {
@@ -437,16 +450,7 @@ final class AppModel {
         let signIn = SSHSignInCoordinator()
         signIn.foreground = initiallyForeground
         self.signIn = signIn
-        let credentials = SSHSessionCredentials(dismissNotice: { [weak signIn] id in
-            Task { @MainActor in signIn?.dismissNotice(id) }
-        }, loginEnded: { [weak signIn] id in
-            Task { @MainActor in signIn?.loginEnded(id) }
-        }) { [weak signIn] request in
-            guard let signIn else { throw CancellationError() }
-            return try await signIn.ask(request)
-        }
-        self.credentials = credentials
-        signIn.credentials = credentials
+        self.credentials = signIn.makeCredentials()
         self.isForeground = initiallyForeground
         searchIndexDirectory = directory.appendingPathComponent("SearchIndexes-v1", isDirectory: true)
         sortStore = FolderSortStore.shared(directory: directory, preferences: preferences)

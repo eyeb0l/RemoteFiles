@@ -41,8 +41,8 @@ public enum IdentityError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .publicKeyOnly: return "This is a public key. Import its OpenSSH private-key file instead."
-        case .malformedKey: return "This private key is malformed or damaged. Choose a complete OpenSSH Ed25519, RSA or ECDSA private key."
+        case .publicKeyOnly: return "This is a public key. Import its private-key file instead."
+        case .malformedKey: return "This private key is malformed or damaged. Choose a complete OpenSSH or PEM Ed25519, RSA or ECDSA private key."
         case .unsupportedFormat(let reason): return "This key format is not supported in the preview. \(reason)"
         case .missingPassphrase: return "Enter the passphrase for this encrypted private key."
         case .decryptionFailed: return "The private key could not be unlocked. Check its passphrase; a damaged encrypted key can cause the same error."
@@ -303,7 +303,8 @@ public actor IdentityStore {
         // A session ending meanwhile is no reason to stop: nothing here is unlocked for one.
         try Task.checkCancellation()
         let metadata = try makeMetadata(name: name, key: parsed.key, requiresPassphrase: parsed.encrypted)
-        let secret = StoredSecret(version: 1, format: .importedOpenSSH, bytes: SecretMemory.data(copying: openSSH.utf8))
+        let bytes = parsed.convertedOpenSSH ?? SecretMemory.data(copying: openSSH.utf8)
+        let secret = StoredSecret(version: 1, format: .importedOpenSSH, bytes: bytes)
         try secretStore.save(secret.encoded(), reference: metadata.keychainReference)
         // Import validation must not create a long-lived unlocked session.
         return metadata
@@ -359,6 +360,7 @@ public actor IdentityStore {
                 }
             }
         } else {
+            try Task.checkCancellation()
             key = try await Task.detached(priority: .userInitiated) {
                 switch secret.format {
                 case .generatedEd25519:
@@ -609,7 +611,12 @@ public enum PrivateKeyFile {
 /// Reads only the bounded OpenSSH container header to give useful errors and constrain the
 /// supported matrix. Citadel performs all private-key parsing, KDF work, and decryption.
 enum OpenSSHIdentityParser {
-    struct Parsed { let key: IdentityPrivateKey; let encrypted: Bool }
+    struct Parsed {
+        let key: IdentityPrivateKey
+        let encrypted: Bool
+        /// Only unencrypted PEM is converted. Encrypted files must retain their original bytes.
+        var convertedOpenSSH: Data?
+    }
 
     /// Checks the public envelope without decrypting an imported original for export.
     static func validateExport(_ bytes: Data, metadata: IdentityMetadata) throws {
@@ -670,8 +677,28 @@ enum OpenSSHIdentityParser {
             text.hasPrefix("-----BEGIN PUBLIC KEY-----") || text.hasPrefix("---- BEGIN SSH2 PUBLIC KEY ----") {
             throw IdentityError.publicKeyOnly
         }
+        if text.hasPrefix("PuTTY-User-Key-File-") {
+            throw IdentityError.unsupportedFormat("Convert the PuTTY key with puttygen key.ppk -O private-openssh -o key and import the resulting file.")
+        }
         guard text.hasPrefix(begin) else {
-            if text.hasPrefix("-----BEGIN") { throw IdentityError.unsupportedFormat("Use an OpenSSH Ed25519, RSA or ECDSA private key.") }
+            let encryptedPEM = IdentityError.unsupportedFormat("Convert a copy of this encrypted PEM key with ssh-keygen -p -o -f <key> and set a passphrase when prompted.")
+            if text.hasPrefix("-----BEGIN ENCRYPTED PRIVATE KEY-----") { throw encryptedPEM }
+            for format in PEMPrivateKeyFormat.allCases {
+                let header = "-----BEGIN \(format.rawValue)-----", footer = "-----END \(format.rawValue)-----"
+                guard text.hasPrefix(header) else { continue }
+                let body = text.dropFirst(header.count).drop(while: \.isWhitespace)
+                if body.hasPrefix("Proc-Type:") { throw encryptedPEM }
+                guard body.hasSuffix(footer),
+                      let der = SecretMemory.data(base64Encoded: body.dropLast(footer.count)) else {
+                    throw IdentityError.unsupportedFormat("Choose a complete PEM file with a valid base64 body.")
+                }
+                guard let file = try? format.openSSHRepresentation(der: der) else { throw IdentityError.malformedKey }
+                // Validate the actual bytes that will be stored through the same parser as a later unlock.
+                var parsed = try parse(stored: file, passphrase: nil)
+                parsed.convertedOpenSSH = file
+                return parsed
+            }
+            if text.hasPrefix("-----BEGIN") { throw IdentityError.unsupportedFormat("Use an OpenSSH or unencrypted PEM Ed25519, RSA or ECDSA private key.") }
             throw IdentityError.malformedKey
         }
         guard let data = container(text) else { throw IdentityError.malformedKey }
@@ -686,7 +713,7 @@ enum OpenSSHIdentityParser {
         let kdf = try reader.string()
         let options = try reader.field()
         guard ["none", "aes128-ctr", "aes256-ctr"].contains(cipher) else {
-            throw IdentityError.unsupportedFormat("Supported encryption is AES-128-CTR or AES-256-CTR with 1 to 32 bcrypt rounds.")
+            throw IdentityError.unsupportedFormat("Supported encryption is AES-128-CTR or AES-256-CTR with 1 to 128 bcrypt rounds.")
         }
         let encrypted = cipher != "none"
         if encrypted {
@@ -695,8 +722,8 @@ enum OpenSSHIdentityParser {
             let salt = try kdfReader.field()
             let rounds = try kdfReader.integer()
             // The same range as Citadel's parser. OpenSSH 10.6p2 encrypts with 32 rounds by default.
-            guard !salt.isEmpty, kdfReader.remaining == 0, (1...32).contains(rounds) else {
-                throw IdentityError.unsupportedFormat("Encrypted keys are supported with 1 to 32 bcrypt rounds. Re-encrypt a copy with ssh-keygen -p -a 32 -f <key>, or generate a dedicated app identity instead.")
+            guard !salt.isEmpty, kdfReader.remaining == 0, (1...128).contains(rounds) else {
+                throw IdentityError.unsupportedFormat("Encrypted keys are supported with 1 to 128 bcrypt rounds. Re-encrypt a copy with ssh-keygen -p -a 128 -f <key>, or generate a dedicated app identity instead.")
             }
         } else {
             guard kdf == "none", options.isEmpty else { throw IdentityError.malformedKey }

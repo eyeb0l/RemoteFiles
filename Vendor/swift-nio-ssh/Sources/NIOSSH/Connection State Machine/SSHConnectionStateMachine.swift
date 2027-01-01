@@ -71,6 +71,7 @@ struct SSHConnectionStateMachine {
 
     static let bundledTransportProtectionSchemes: [NIOSSHTransportProtection.Type] = [
         AES256GCMOpenSSHTransportProtection.self, AES128GCMOpenSSHTransportProtection.self,
+        ChaCha20Poly1305OpenSSHTransportProtection.self,
     ]
 
     init(role: SSHConnectionRole) {

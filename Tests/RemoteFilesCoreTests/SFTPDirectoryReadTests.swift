@@ -841,6 +841,35 @@ final class SessionAuthenticationTests: XCTestCase {
         try await checkReplacementSignIn(silent: true)
     }
 
+    func testReplacementSignInRejectionAndCancellationKeepTheirStage() async throws {
+        for silent in [false, true] {
+            for cancel in [false, true] {
+                let codes = LockedCount()
+                let f = try await fixture(.interactive, method: .keyboardInteractive, reconnect: true) { request in
+                    guard request.fields.count == 2 else { return ["fixture-pin"] }
+                    if codes.add(1) == 1 { return ["reader", "fixture-code"] }
+                    if cancel { throw CancellationError() }
+                    return ["reader", "rejected-code"]
+                }
+                let network = try await interruptConnection(f, silent: silent)
+                do {
+                    _ = try await f.service.browseDirectory(profile: f.profile, path: "/", partial: nil)
+                    XCTFail("A second factor is required")
+                } catch let failure as FolderListingFailure {
+                    XCTAssertEqual(failure.stage, .authenticating, "silent=\(silent), cancel=\(cancel)")
+                    XCTAssertFalse(failure.diagnostics.contains("rejected-code"))
+                    if cancel {
+                        XCTAssertTrue(failure.underlying is CancellationError)
+                    } else {
+                        guard case RemoteFileError.authenticationFailed = failure.underlying else { return XCTFail("Lost rejection") }
+                    }
+                }
+                XCTAssertEqual(codes.value, 2)
+                XCTAssertEqual(network.accepted, 2)
+            }
+        }
+    }
+
     private func checkReplacementSignIn(silent: Bool) async throws {
         let times = LockedList<ContinuousClock.Instant>()
         let codes = LockedCount()
@@ -854,18 +883,7 @@ final class SessionAuthenticationTests: XCTestCase {
             }
             return ["reader", "fixture-code"]
         }
-        let network = try XCTUnwrap(f.network)
-        // REALPATH and STAT both finish before resolveEntry returns. A listing leaves a deferred
-        // CLOSE reply that can arrive during the next read and break connection-wide silence.
-        let root = try await f.service.resolveEntry(profile: f.profile, path: "/")
-        XCTAssertEqual(root.kind, .directory)
-        XCTAssertEqual(network.accepted, 1)
-        if silent {
-            await f.service.setSilenceLimits(beforeProbe: .milliseconds(50), afterProbe: .milliseconds(50))
-            network.forgetConnections()
-        } else {
-            network.endForgottenConnections()
-        }
+        let network = try await interruptConnection(f, silent: silent)
         let started = ContinuousClock.now
         do { try await f.list() } catch {
             let inputs = times.values.map { started.duration(to: $0) }
@@ -879,6 +897,22 @@ final class SessionAuthenticationTests: XCTestCase {
         XCTAssertEqual(codes.value, 2)
         XCTAssertEqual(network.accepted, 2)
         XCTAssertEqual(f.server.events.values.filter { $0 == "final" }.count, 2)
+    }
+
+    private func interruptConnection(_ f: Fixture, silent: Bool) async throws -> ChangingNetwork {
+        let network = try XCTUnwrap(f.network)
+        // REALPATH and STAT both finish before resolveEntry returns. A listing leaves a deferred
+        // CLOSE reply that can arrive during the next read and break connection-wide silence.
+        let root = try await f.service.resolveEntry(profile: f.profile, path: "/")
+        XCTAssertEqual(root.kind, .directory)
+        XCTAssertEqual(network.accepted, 1)
+        if silent {
+            await f.service.setSilenceLimits(beforeProbe: .milliseconds(50), afterProbe: .milliseconds(50))
+            network.forgetConnections()
+        } else {
+            network.endForgottenConnections()
+        }
+        return network
     }
 
     func testPasswordReuseDisconnectAndFailureInvalidation() async throws {
@@ -1013,6 +1047,42 @@ final class SessionAuthenticationTests: XCTestCase {
         XCTAssertEqual(f.server.events.values, ["discover", "interactive", "banner"])
     }
 
+    func testBrowsingDistinguishesSignInRejectionAndCancellationFromListingFailure() async throws {
+        for method in [ConnectionAuthMethod.password, .keyboardInteractive] {
+            let mode: SignInServer.Mode = method == .password ? .password : .interactive
+            for cancel in [false, true] {
+                let f = try await fixture(mode, method: method) { request in
+                    if cancel { throw CancellationError() }
+                    return Array(repeating: "rejected-secret", count: request.fields.count)
+                }
+                do {
+                    _ = try await f.service.browseDirectory(profile: f.profile, path: "/private", partial: nil)
+                    XCTFail("Expected sign-in to stop")
+                } catch let failure as FolderListingFailure {
+                    XCTAssertEqual(failure.stage, .authenticating)
+                    XCTAssertFalse(failure.canOpenHome)
+                    XCTAssertFalse(failure.diagnostics.contains("rejected-secret"))
+                    XCTAssertFalse(failure.diagnostics.contains("Verify"))
+                    if cancel {
+                        XCTAssertTrue(failure.underlying is CancellationError)
+                        XCTAssertTrue(failure.diagnostics.contains("Sign-in cancelled"))
+                    } else if case RemoteFileError.authenticationFailed = failure.underlying {
+                        XCTAssertTrue(failure.diagnostics.contains("SSH authentication failed"))
+                    } else { XCTFail("Lost the rejection") }
+                }
+            }
+            let signedIn = try await fixture(mode, method: method)
+            do {
+                _ = try await signedIn.service.browseDirectory(profile: signedIn.profile, path: "~/../private", partial: nil)
+                XCTFail("Expected invalid home-relative path")
+            } catch let failure as FolderListingFailure {
+                XCTAssertEqual(failure.stage, .listingDirectory)
+                XCTAssertTrue(failure.canOpenHome)
+                guard case RemoteFileError.invalidPath = failure.underlying else { return XCTFail("Lost the path error") }
+            }
+        }
+    }
+
     func testTrustAndRequiredHybridExchangePrecedeAnyCredentials() async throws {
         for method in [ConnectionAuthMethod.password, .keyboardInteractive] {
             let mode: SignInServer.Mode = method == .password ? .password : .interactive
@@ -1028,3 +1098,101 @@ final class SessionAuthenticationTests: XCTestCase {
         }
     }
 }
+
+#if os(iOS)
+import UIKit
+@testable import RemoteFilesUI
+
+extension ConnectionEditorTests {
+    private func inlineTest(_ mode: SignInServer.Mode, method: ConnectionAuthMethod) async throws -> (AppModel, ConnectionTest) {
+        let model = try AppModel(directory: temporaryURL())
+        model.sheet = .connection(nil)
+        let hostKey = NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey())
+        let listener = try await FakeSFTPServer.start(.init(entries: ["file.txt"]), hostKey: hostKey,
+                                                       authentication: SignInServer(mode))
+        addTeardownBlock { try await listener.stop() }
+        let profile = ConnectionProfile(name: "Unsaved", host: "127.0.0.1", port: listener.port, username: "reader",
+                                        authMethod: method, startingDirectory: "~")
+        try await model.trust.trustUnknown(endpoint: .destination(of: profile), key: .init(publicKey: hostKey.publicKey))
+        let test = ConnectionTest(profile: profile, model: model)
+        addTeardownBlock { await test.cancel() }
+        test.start()
+        return (model, test)
+    }
+
+    private func nextPrompt(_ test: ConnectionTest, fields: Int) async throws -> SSHSignInPrompt {
+        try await waitUntil("inline sign-in prompt") { !test.running || test.signIn.request?.fields.count == fields }
+        let prompt = try XCTUnwrap(test.signIn.request, test.failure?.message ?? "Missing prompt")
+        XCTAssertEqual(prompt.profile, test.profile)
+        return prompt
+    }
+
+    func testInlinePasswordAndSecondFactorListWithoutSavingOrSharingCredentials() async throws {
+        let (model, test) = try await inlineTest(.passwordThenCode, method: .password)
+        let password = try await nextPrompt(test, fields: 1)
+        XCTAssertTrue(password.isPassword)
+        XCTAssertNil(model.signIn.request)
+        test.signIn.finish(password.id, answers: ["fixture-password"])
+        let notice = try await nextPrompt(test, fields: 0)
+        test.signIn.noticeAppeared(notice.id)
+        let code = try await nextPrompt(test, fields: 2)
+        XCTAssertEqual(code.fields.map(\.echo), [true, false])
+        test.signIn.finish(code.id, answers: ["reader", "fixture-code"])
+        let pin = try await nextPrompt(test, fields: 1)
+        XCTAssertFalse(pin.isPassword)
+        test.signIn.finish(pin.id, answers: ["fixture-pin"])
+        await test.operation?.value
+        XCTAssertEqual(test.success?.count, 1)
+        XCTAssertEqual(test.success?.path, "/")
+        XCTAssertNil(test.signIn.request)
+        XCTAssertFalse(test.signIn.foreground)
+        XCTAssertTrue(test.signIn.credentials !== model.signIn.credentials)
+        let saved = await model.metadataStore.snapshot()
+        XCTAssertTrue(saved.connections.isEmpty)
+        XCTAssertEqual(model.sheet?.id, "connection")
+    }
+
+    func testInlineRejectedPasswordAndCodeKeepCopiedDiagnosticsRedacted() async throws {
+        let clipboard = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: clipboard.name) }
+        for method in [ConnectionAuthMethod.password, .keyboardInteractive] {
+            let (model, test) = try await inlineTest(method == .password ? .password : .interactive, method: method)
+            if method == .keyboardInteractive {
+                let notice = try await nextPrompt(test, fields: 0)
+                test.signIn.noticeAppeared(notice.id)
+            }
+            let prompt = try await nextPrompt(test, fields: method == .password ? 1 : 2)
+            test.signIn.finish(prompt.id, answers: Array(repeating: "private-response", count: prompt.fields.count))
+            await test.operation?.value
+            let failure = try XCTUnwrap(test.failure)
+            failure.copyDiagnostics(to: clipboard)
+            let copied = try XCTUnwrap(clipboard.string)
+            XCTAssertTrue(copied.contains("SSH authentication failed"))
+            for secret in ["private-response", "Verify", "PAM", "Welcome", "reader", test.profile.host] {
+                XCTAssertFalse(copied.contains(secret))
+            }
+            XCTAssertNil(test.signIn.request)
+            XCTAssertNil(model.signIn.request)
+            XCTAssertFalse(test.running)
+        }
+    }
+
+    func testInlineCancellationReleasesThePendingPromptAndIgnoresLateSubmission() async throws {
+        let (model, test) = try await inlineTest(.interactive, method: .keyboardInteractive)
+        let notice = try await nextPrompt(test, fields: 0)
+        test.signIn.noticeAppeared(notice.id)
+        let question = try await nextPrompt(test, fields: 2)
+        let operation = test.operation
+        test.cancel()
+        XCTAssertNil(test.signIn.request)
+        test.signIn.finish(question.id, answers: ["reader", "fixture-code"])
+        await test.operation?.value
+        await operation?.value
+        XCTAssertFalse(test.running)
+        XCTAssertNil(test.success)
+        XCTAssertNil(test.failure)
+        XCTAssertEqual(model.sheet?.id, "connection")
+        XCTAssertTrue(model.metadata.connections.isEmpty)
+    }
+}
+#endif

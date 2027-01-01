@@ -256,25 +256,22 @@ import RemoteFilesCore
         let started = ContinuousClock.now
         let rules = try await SVGResourceBlocker.rules()
         let compiled = ContinuousClock.now
-        // This is normally the test host's first WebKit navigation. On a freshly
-        // booted, loaded CI simulator the GPU and WebContent processes took over
-        // eight seconds to launch, so start WebKit with an inert document under a
-        // cold-start bound first (docs/CI.md). The attack document then loads in a
-        // responsive renderer within the production fifteen-second SVG deadline.
-        let warmUp = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 320), configuration: StaticSVGWebView.configuration(rules: rules))
-        let warmUpProbe = SVGAttackProbe()
-        warmUp.navigationDelegate = warmUpProbe
-        warmUp.loadHTMLString(StaticSVGWebView.html("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"), baseURL: nil)
-        let warmUpDeadline = ContinuousClock.now + .seconds(60)
-        while !warmUpProbe.finished && ContinuousClock.now < warmUpDeadline { try await Task.sleep(for: .milliseconds(20)) }
-        let warmed = ContinuousClock.now
-        XCTAssertTrue(warmUpProbe.finished, "WebKit must start before its renderer defenses can be checked (\(warmed - compiled))")
         let config = StaticSVGWebView.configuration(rules: rules)
         let probe = SVGAttackProbe()
         config.setURLSchemeHandler(probe, forURLScheme: "fixture")
         config.userContentController.add(probe, name: "securityProbe")
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 320), configuration: config)
         view.navigationDelegate = probe
+        // Each web view starts a WebContent process of its own, which has taken 40 seconds on
+        // a loaded CI simulator. Start this view's with an inert document under a cold-start
+        // bound (docs/CI.md), so that the attack document loads in a running renderer within
+        // the production fifteen-second SVG deadline.
+        view.loadHTMLString(StaticSVGWebView.html("<svg xmlns=\"http://www.w3.org/2000/svg\"/>"), baseURL: nil)
+        let warmUpDeadline = ContinuousClock.now + .seconds(60)
+        while !probe.finished && ContinuousClock.now < warmUpDeadline { try await Task.sleep(for: .milliseconds(20)) }
+        let warmed = ContinuousClock.now
+        XCTAssertTrue(probe.finished, "WebKit must start before its renderer defenses can be checked (\(warmed - compiled))")
+        probe.finished = false
         // Deliberately bypass the XML allowlist to check the renderer's independent
         // defenses. All URLs are owned inert custom-scheme probes, never a real server.
         let attack = """
@@ -295,7 +292,6 @@ import RemoteFilesCore
         XCTAssertEqual(probe.scripts, 0)
         XCTAssertEqual(probe.resources, 0)
         view.stopLoading(); view.navigationDelegate = nil
-        warmUp.stopLoading(); warmUp.navigationDelegate = nil
         config.userContentController.removeScriptMessageHandler(forName: "securityProbe")
     }
 }

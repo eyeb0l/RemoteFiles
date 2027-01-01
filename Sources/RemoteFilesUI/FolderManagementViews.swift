@@ -65,30 +65,87 @@ struct FileActivityBar: View {
 struct DeleteRequest: Identifiable {
     let id = UUID()
     let entries: [RemoteEntry]
+    let profile: ConnectionProfile
+    let folder: String
+
+    /// Check the original paths, including hidden rows. A link to a folder is still a link.
+    func matches(_ listing: FolderListing, on server: ConnectionProfile) -> Bool {
+        guard profile == server, RemotePathKey(folder) == RemotePathKey(listing.path), !entries.isEmpty else { return false }
+        if entries.count == 1 {
+            let path = RemotePathKey(entries[0].path)
+            return listing.rows.first { $0.pathKey == path }?.entry.kind == entries[0].kind
+        }
+        // One pass over the listing, with space only for the selection.
+        var remaining: [RemotePathKey: RemoteEntry.Kind] = [:]
+        for entry in entries { remaining[RemotePathKey(entry.path)] = entry.kind }
+        guard remaining.count == entries.count else { return false }
+        for row in listing.rows {
+            guard let kind = remaining.removeValue(forKey: row.pathKey) else { continue }
+            guard row.entry.kind == kind else { return false }
+            if remaining.isEmpty { return true }
+        }
+        return false
+    }
+
+    /// Bound the alert even at large text sizes. Keep both ends of the name separately from
+    /// the folder so a deep path never costs the filename its stem or extension.
+    private static let nameLimit = 26
+    private static let pathLimit = 52
+    private static func singleLine(_ value: String) -> String {
+        var result = String.UnicodeScalarView()
+        for scalar in RemotePath.displayName(value).unicodeScalars {
+            let unsafe = scalar.properties.generalCategory == .control || CharacterSet.newlines.contains(scalar)
+            result.append(unsafe ? "\u{FFFD}" : scalar)
+        }
+        return String(result)
+    }
+    private static func abbreviated(_ value: String, limit: Int) -> String {
+        let text = singleLine(value)
+        guard text.count > limit else { return text }
+        // Reserve a leading character and the ellipsis, then keep the longest compound
+        // extension that fits, even when it needs more than half of the available space.
+        var tail = (limit - 1) / 2
+        let ending = text.suffix(limit - 2)
+        if let dot = ending.firstIndex(of: "."), !ending[dot...].contains("/") {
+            tail = max(tail, ending[dot...].count)
+        }
+        return "\(text.prefix(limit - 1 - tail))…\(text.suffix(tail))"
+    }
     var title: String {
-        entries.count == 1 ? "Delete “\(RemotePath.displayName(entries[0].name))”?" : "Delete \(entries.count.formatted()) Items?"
+        entries.count == 1 ? "Delete “\(Self.abbreviated(entries[0].name, limit: Self.nameLimit))”?" : "Delete \(entries.count.formatted()) Items?"
+    }
+    private var location: String {
+        guard entries.count == 1 else { return Self.abbreviated(folder, limit: Self.pathLimit) }
+        let entry = entries[0]
+        let path = Self.singleLine(entry.path)
+        if path.count <= Self.pathLimit { return path }
+        let name = Self.abbreviated(entry.name, limit: Self.nameLimit)
+        let prefix = RemotePath.childPrefix(of: folder)
+        return Self.abbreviated(prefix, limit: Self.pathLimit - name.count) + name
     }
     var message: String {
-        let folders = entries.filter { $0.kind == .directory }.count
-        let links = entries.filter { $0.kind == .symlink }.count
-        var said: [String] = []
+        var scope: String
         if entries.count == 1 {
-            if folders == 1 { said.append("This folder and everything in it will be deleted from the server.") }
-            else if links == 1 { said.append("This deletes the link from the server, not what it leads to.") }
-            else { said.append("This file will be deleted from the server.") }
+            switch entries[0].kind {
+            case .directory: scope = "This folder and everything in it will be deleted."
+            case .symlink: scope = "Only this symbolic link will be deleted. Its target stays."
+            case .file, .other: scope = "This file will be deleted."
+            }
         } else {
-            said.append(folders > 0 ? "These items, and everything in the folders among them, will be deleted from the server."
-                        : "These items will be deleted from the server.")
-            if links > 0 { said.append("A link is deleted as a link: what it leads to stays.") }
+            let folders = entries.count { $0.kind == .directory }
+            scope = "\(entries.count.formatted()) items will be deleted"
+            if folders == 1 { scope += ", including 1 folder and everything in it" }
+            if folders > 1 { scope += ", including \(folders.formatted()) folders and everything in them" }
+            scope += "."
+            if entries.contains(where: { $0.kind == .symlink }) { scope += " Symbolic links aren’t followed." }
         }
-        said.append("This can’t be undone.")
-        return said.joined(separator: " ")
+        return "On “\(Self.singleLine(profile.name))”\n\(location)\n\n\(scope) This can’t be undone."
     }
     var confirm: String { entries.count == 1 ? "Delete" : "Delete \(entries.count.formatted()) Items" }
 }
 
 extension View {
-    func deleteConfirmation(_ request: Binding<DeleteRequest?>, delete: @escaping ([RemoteEntry]) -> Void) -> some View {
+    func deleteConfirmation(_ request: Binding<DeleteRequest?>, delete: @escaping (DeleteRequest) -> Void) -> some View {
         modifier(DeleteConfirmation(request: request, delete: delete))
     }
     func renamePrompt(_ entry: Binding<RemoteEntry?>, taken: @escaping (String) -> Bool, rename: @escaping (RemoteEntry, String) -> Void) -> some View {
@@ -96,45 +153,86 @@ extension View {
     }
 }
 
-/// An alert, not a sheet of actions: it is the same wherever Delete was chosen from, a row, a menu or the
-/// selection bar, and nothing about it can be taken back.
-private struct DeleteConfirmation: ViewModifier {
+/// The same question for a row, a menu or the selection bar.
+struct DeleteConfirmation: ViewModifier {
     @Binding var request: DeleteRequest?
-    let delete: ([RemoteEntry]) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let delete: (DeleteRequest) -> Void
     /// Kept while the alert closes, when the binding is already nil.
     @State private var shown: DeleteRequest?
+    @State private var confirmed: DeleteRequest?
     func body(content: Content) -> some View {
+        let target = request ?? shown
+        let large = dynamicTypeSize.isAccessibilitySize
         content
             .onChange(of: request?.id) { if let request { shown = request } }
-            .alert((request ?? shown)?.title ?? "", isPresented: Binding(get: { request != nil }, set: { if !$0 { request = nil } })) {
-                Button((request ?? shown)?.confirm ?? "Delete", role: .destructive) {
-                    if let entries = (request ?? shown)?.entries { delete(entries) }
+            .alert(target?.title ?? "", isPresented: Binding(get: { !large && request != nil }, set: { if !$0 { request = nil } })) {
+                Button(target?.confirm ?? "Delete", role: .destructive) {
+                    if let target { delete(target) }
                 }
                 .accessibilityIdentifier("confirm-delete")
                 Button("Cancel", role: .cancel) {}
-            } message: { Text((request ?? shown)?.message ?? "") }
+            } message: { Text(target?.message ?? "") }
+            // At the largest sizes even a short system alert scrolls Cancel out of view on
+            // a small phone. Let only the question scroll, keeping both answers in reach.
+            .sheet(item: Binding(get: { large ? request : nil }, set: { request = $0 }), onDismiss: {
+                // A refusal can present its own alert once the sheet has left the screen.
+                if let confirmed { self.confirmed = nil; delete(confirmed) }
+            }) { target in
+                Question(target: target, confirm: { confirmed = target; request = nil }, cancel: { request = nil })
+            }
+    }
+
+    struct Question: View {
+        let target: DeleteRequest
+        let confirm: () -> Void
+        let cancel: () -> Void
+
+        var body: some View {
+            VStack(spacing: 12) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(target.title).font(.headline).accessibilityAddTraits(.isHeader)
+                        Text(target.message)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Divider()
+                Button(role: .destructive) { confirm() } label: {
+                    Text("Delete").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("confirm-delete")
+                Button(role: .cancel) { cancel() } label: {
+                    Text("Cancel").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+            }
+            .padding()
+            .coversKeyboardCommands()
+        }
     }
 }
 
-/// Asks for a new name in the system's own alert. The name is checked as it is typed, so Rename is
+/// Asks for a new name. The name is checked as it is typed, so Rename is
 /// offered only for one the server could take and the folder doesn't already show.
-private struct RenamePrompt: ViewModifier {
+struct RenamePrompt: ViewModifier {
     @Binding var entry: RemoteEntry?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let taken: (String) -> Bool
     let rename: (RemoteEntry, String) -> Void
     @State private var name = ""
     @State private var shown: RemoteEntry?
+    @State private var confirmed: (RemoteEntry, String)?
     /// The entry whose name has had its stem selected, so that it is done once for each time it is asked.
     @State private var selectedFor: RemoteEntry?
-    private var problem: String? {
-        guard let current = entry ?? shown, name != current.name, !name.isEmpty else { return nil }
-        if !UploadRequest.isValidName(name) { return Self.reason(against: name) }
-        if taken(name) { return "“\(RemotePath.displayName(name))” is already in this folder." }
+    private static func problem(for name: String, current: RemoteEntry, taken: (String) -> Bool, at size: DynamicTypeSize) -> String? {
+        guard name != current.name, !name.isEmpty else { return nil }
+        if !UploadRequest.isValidName(name) { return reason(against: name) }
+        if taken(name) { return message(for: name, taken: true, at: size) }
         return nil
     }
-    private var canRename: Bool {
-        guard let current = entry ?? shown else { return false }
-        return !name.isEmpty && name != current.name && problem == nil
+    static func message(for name: String, taken: Bool, at size: DynamicTypeSize) -> String {
+        let shown = RemotePath.compactDisplayName(name, maxCharacters: size.isAccessibilitySize ? 16 : 24)
+        return taken ? "“\(shown)” is already in this folder." : "Enter a new name for “\(shown)”."
     }
     /// Why the server could not take `name`, in the terms of the rule it breaks.
     static func reason(against name: String) -> String {
@@ -151,7 +249,17 @@ private struct RenamePrompt: ViewModifier {
         let stem = name.deletingPathExtension as NSString
         return stem.length > 0 && stem.length < name.length ? stem.length : name.length
     }
+    private static func field(_ name: Binding<String>) -> some View {
+        TextField("Name", text: name)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .accessibilityIdentifier("rename-field")
+    }
+    private var problem: String? {
+        (entry ?? shown).flatMap { Self.problem(for: name, current: $0, taken: taken, at: dynamicTypeSize) }
+    }
     func body(content: Content) -> some View {
+        let large = dynamicTypeSize.isAccessibilitySize
         content
             .onChange(of: entry) { _, new in
                 guard let new else { return }
@@ -170,19 +278,60 @@ private struct RenamePrompt: ViewModifier {
                     field.selectedTextRange = field.textRange(from: field.beginningOfDocument, to: end)
                 }
             }
-            .alert("Rename", isPresented: Binding(get: { entry != nil }, set: { if !$0 { entry = nil } })) {
-                TextField("Name", text: $name)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("rename-field")
+            .alert("Rename", isPresented: Binding(get: { !large && entry != nil }, set: { if !$0 { entry = nil } })) {
+                Self.field($name)
                 Button("Rename") {
                     if let current = entry ?? shown { rename(current, name) }
                 }
-                .disabled(!canRename)
+                .disabled(name.isEmpty || name == (entry ?? shown)?.name || problem != nil)
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(problem ?? "Enter a new name for “\(RemotePath.displayName((entry ?? shown)?.name ?? ""))”.")
+                Text(problem ?? Self.message(for: (entry ?? shown)?.name ?? "", taken: false, at: dynamicTypeSize))
             }
+            // On a small phone the keyboard can leave too little of the alert for even the field.
+            // Keep the field and both actions above it and let the instructions or error scroll.
+            .sheet(item: Binding(get: { large ? entry : nil }, set: { entry = $0 }), onDismiss: {
+                if let confirmed { self.confirmed = nil; rename(confirmed.0, confirmed.1) }
+            }) { target in
+                Question(target: target, taken: taken, confirm: { confirmed = (target, $0); entry = nil },
+                         cancel: { entry = nil })
+                    .coversKeyboardCommands()
+            }
+    }
+
+    struct Question: View {
+        let target: RemoteEntry
+        let taken: (String) -> Bool
+        let confirm: (String) -> Void
+        let cancel: () -> Void
+        @State private var name: String
+        @FocusState private var focused: Bool
+        @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+        init(target: RemoteEntry, taken: @escaping (String) -> Bool, confirm: @escaping (String) -> Void, cancel: @escaping () -> Void) {
+            self.target = target; self.taken = taken; self.confirm = confirm; self.cancel = cancel
+            _name = State(initialValue: target.name)
+        }
+
+        var body: some View {
+            let error = RenamePrompt.problem(for: name, current: target, taken: taken, at: dynamicTypeSize)
+            VStack(spacing: 8) {
+                ScrollView {
+                    Text(error ?? RenamePrompt.message(for: target.name, taken: false, at: dynamicTypeSize))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                RenamePrompt.field($name).textFieldStyle(.roundedBorder).focused($focused)
+                    .onAppear { focused = true }
+                Button { confirm(name) } label: {
+                    Text("Rename").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+                .disabled(name.isEmpty || name == target.name || error != nil)
+                Button(role: .cancel, action: cancel) {
+                    Text("Cancel").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+            }
+            .padding()
+        }
     }
 }
 
@@ -212,7 +361,7 @@ struct MoveDestinationPicker: View {
     }
 
     private var title: String {
-        entries.count == 1 ? "Move “\(RemotePath.displayName(entries[0].name))”" : "Move \(entries.count.formatted()) Items"
+        entries.count == 1 ? "Move “\(RemotePath.compactDisplayName(entries[0].name))”" : "Move \(entries.count.formatted()) Items"
     }
 
     var body: some View {

@@ -195,7 +195,9 @@ private actor GrowingFolderService: FakeFileService {
         try await waitUntil("\(name) to land") { screen.model.folderChangeCount(self.profile.id, path: directory) == before + 1 }
     }
     private func waitForCheck(_ number: Int, on screen: Screen, line: UInt = #line) async throws {
-        try await waitUntil("check \(number), had \(screen.service.count)", within: .seconds(20), line: line) { screen.service.count.checks == number }
+        try await waitUntil("check \(number), had \(screen.service.count)", within: .seconds(20), line: line) {
+            screen.service.count.checks == number && screen.service.canAnswerEveryCheck
+        }
     }
     /// Long enough for anything already on its way to the screen, or to the server, to have got there.
     private func settle() async throws { try await Task.sleep(for: .milliseconds(300)) }
@@ -484,9 +486,11 @@ private final class ArrivalService: FakeFileService, BackgroundFolderListing, Re
     private struct Check { let id: Int; let answer: CheckedContinuation<DirectorySnapshot, Error>; let snapshot: DirectorySnapshot }
     private let lock = NSLock()
     private var held: [String], order: [String], waiting: [Check] = [], running: Set<Int> = []
-    private var counted = Count(), most = 0, deletionsWait = false, answersNow = false
+    private var counted = Count(), ready = 0, most = 0, deletionsWait = false, answersNow = false
     init(_ names: [String]) { held = names; order = names }
     var count: Count { lock.withLock { counted } }
+    /// A check is counted a moment before it can be answered. An answer in between would be lost.
+    var canAnswerEveryCheck: Bool { lock.withLock { ready == counted.checks } }
     /// Checks under way together, leaving out any that had been cancelled.
     var mostAtOnce: Int { lock.withLock { most } }
     var holdsDeletions: Bool {
@@ -519,11 +523,11 @@ private final class ArrivalService: FakeFileService, BackgroundFolderListing, Re
     func listDirectoryInBackground(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot? {
         guard path == "/in" else { return snapshot(path) }
         let before = snapshot(path)
-        if answersAtOnce { lock.withLock { counted.checks += 1 }; return before }
+        if answersAtOnce { lock.withLock { counted.checks += 1; ready += 1 }; return before }
         let id = lock.withLock { counted.checks += 1; running.insert(counted.checks); most = max(most, running.count); return counted.checks }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                lock.withLock { waiting.append(.init(id: id, answer: continuation, snapshot: before)) }
+                lock.withLock { waiting.append(.init(id: id, answer: continuation, snapshot: before)); ready += 1 }
             }
         } onCancel: { lock.withLock { if running.remove(id) != nil { counted.cancelled += 1 } } }
     }

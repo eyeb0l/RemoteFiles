@@ -27,6 +27,8 @@ public struct ManagedDownload: Identifiable, Codable, Sendable {
     /// received. Nil means no partial bytes are kept and Retry starts at byte zero.
     /// Missing in older manifests.
     public var partialVersion: RemoteFileVersion?
+    /// The listing date until the transfer supplies a better one. Kept across unlock and relaunch.
+    public var remoteModifiedAt: Date?
     /// Fully received files retain their storage reservation while protection is pending.
     public var retainsDownloadedBytes: Bool { state == .completed || state == .pendingFinalization }
     public var isPending: Bool { state == .queued || state == .downloading }
@@ -170,6 +172,7 @@ public final class DownloadManager {
     }
     /// The app supplies the protected-data state; deterministic fixtures can inject lock races.
     public var protectedDataAvailable: () -> Bool = { true }
+    var setModificationDate: (Date, URL) throws -> Void = setDownloadedModificationDate
     var protectCompletedFile: (URL) throws -> Void = { url in
         try FileManager.default.protect(url)
     }
@@ -243,7 +246,7 @@ public final class DownloadManager {
         let id = UUID()
         items.append(.init(id: id, profile: profile, path: entry.path, canonicalRoot: entry.canonicalRoot,
                            filename: filename, expectedBytes: entry.size,
-                           state: .queued, receivedBytes: 0, message: nil))
+                           state: .queued, receivedBytes: 0, message: nil, remoteModifiedAt: entry.modifiedAt))
         contexts[id] = .init(service: transport, onFailure: onFailure)
         stopped = false
         if !startNext() { publish() }
@@ -596,6 +599,7 @@ public final class DownloadManager {
             }
             if let index = index(item.id), items[index].state == .downloading || items[index].state == .paused {
                 items[index].receivedBytes = size.uint64Value
+                items[index].remoteModifiedAt = remote.modifiedAt ?? items[index].partialVersion?.modifiedAt ?? item.remoteModifiedAt
                 await lane.finishing.turnToFinish(item.id)
             }
             if let index = index(item.id),
@@ -770,12 +774,16 @@ public final class DownloadManager {
         let waiting = "Download received. Unlock this device to finish securing the file."
         guard protectedDataAvailable() else { items[index].message = waiting; return }
         do {
-            let url = fileURL(items[index])
+            var url = fileURL(items[index])
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             guard attributes[.type] as? FileAttributeType == .typeRegular,
                   let size = attributes[.size] as? NSNumber,
                   size.uint64Value == items[index].receivedBytes,
                   size.uint64Value <= UInt64(fileLimit) else { throw DownloadManagerError.unavailable }
+            if let modifiedAt = items[index].remoteModifiedAt {
+                try? setModificationDate(modifiedAt, url)
+                url.removeCachedResourceValue(forKey: .contentModificationDateKey)
+            }
             try protectCompletedFile(url)
             items[index].state = .completed; items[index].message = nil
         } catch {

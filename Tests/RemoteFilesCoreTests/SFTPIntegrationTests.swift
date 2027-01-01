@@ -11,6 +11,163 @@ import Citadel
 /// A skip without that fixture must never be reported as an authentication pass.
 final class SFTPIntegrationTests: XCTestCase {
     #if os(macOS)
+    func testBrowsingConnectionStagesBeforeSignInAndAfterFolderRefusal() async throws {
+        let fixture = try OpenSSHFixture(), stores = try OpenSSHStores(fixture: fixture)
+        let identity = try await stores.identity.generate(name: "Not authorised yet")
+        let profile = try await stores.profile(identity: identity)
+        let service = CoalescingFileService(base: MultiHostFileService { stores.service() })
+        addTeardownBlock { await service.disconnect() }
+        func failure(_ profile: ConnectionProfile, _ path: String) async throws -> FolderListingFailure {
+            do {
+                _ = try await service.browseDirectory(profile: profile, path: path) { _ in XCTFail("No partial rows") }
+                XCTFail("Expected the request to fail")
+                throw RemoteFileError.connectionEnded
+            } catch let failure as FolderListingFailure { return failure }
+        }
+
+        let reservation = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .bind(host: "127.0.0.1", port: 0).get()
+        var refused = profile
+        refused.port = try XCTUnwrap(reservation.localAddress?.port)
+        try await reservation.close()
+        let connecting = try await failure(refused, fixture.files)
+        XCTAssertEqual(connecting.stage, .connecting)
+        XCTAssertTrue(SFTPRemoteFileService.isTransportFailure(connecting.underlying))
+        XCTAssertFalse(connecting.diagnostics.contains("KEX:"))
+
+        let trust = try await failure(profile, fixture.files)
+        XCTAssertEqual(trust.stage, .hostKeyVerification)
+        guard case HostTrustError.unknown = trust.underlying else { return XCTFail("Lost the trust prompt") }
+        try await stores.trustFixtureHost()
+        let authentication = try await failure(profile, fixture.files)
+        XCTAssertEqual(authentication.stage, .authenticating)
+        guard case RemoteFileError.authenticationFailed = authentication.underlying else { return XCTFail("Expected rejected identity") }
+        XCTAssertTrue(authentication.diagnostics.contains("KEX: "))
+        XCTAssertFalse(authentication.canOpenHome)
+
+        try fixture.authorize(identity.publicKey)
+        let locked = fixture.files + "/denied-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: locked, withIntermediateDirectories: false, attributes: [.posixPermissions: 0])
+        defer { try? FileManager.default.removeItem(atPath: locked) }
+        let denied = try await failure(profile, locked)
+        XCTAssertEqual(denied.stage, .listingDirectory)
+        XCTAssertEqual(denied.localizedDescription, "Signed in to OpenSSH fixture. Could not list \(locked): Permission denied.")
+        XCTAssertTrue(denied.canOpenHome)
+        let missing = try await failure(profile, locked + "-missing")
+        XCTAssertEqual(missing.stage, .listingDirectory)
+        XCTAssertTrue(missing.localizedDescription.hasSuffix("Folder not found."))
+        let exchange = await service.keyExchange(of: profile.id)
+        XCTAssertTrue(missing.diagnostics.contains("KEX: " + (try XCTUnwrap(exchange)).destination))
+        do {
+            _ = try await service.listDirectory(profile: profile, path: locked)
+            XCTFail("Plain callers must still get the original typed cause")
+        } catch RemoteFileError.permissionDenied {}
+    }
+
+    func testBrowsingConnectionStagesWhenSFTPChannelIsRefused() async throws {
+        let server = try await limitedServer(sessions: 0)
+        do {
+            _ = try await server.service.browseDirectory(profile: server.profile, path: server.fixture.files, partial: nil)
+            XCTFail("MaxSessions 0 must refuse the subsystem")
+        } catch let failure as FolderListingFailure {
+            XCTAssertEqual(failure.stage, .openingSFTP)
+            XCTAssertTrue(failure.localizedDescription.hasPrefix("Signed in to \(server.profile.name). Could not open SFTP:"))
+            XCTAssertTrue(failure.diagnostics.contains("KEX: "))
+        }
+    }
+
+    func testBrowsingTimeoutAfterSignInStillReportsListingAndNegotiatedKEX() async throws {
+        let (fixture, proxy, service, profile) = try await connectingThroughProxy(name: "Listing timeout", timeoutSeconds: 5)
+        proxy.resumeReplies()
+        _ = try await service.listDirectory(profile: profile, path: fixture.files)
+        // Hold the listing itself, without a speculative second connection racing its deadline.
+        await service.setSilenceLimits(beforeProbe: .seconds(60), afterProbe: .seconds(60))
+        proxy.stallReplies()
+        do {
+            _ = try await service.browseDirectory(profile: profile, path: fixture.files + "/docs", partial: nil)
+            XCTFail("The server replies are held")
+        } catch let failure as FolderListingFailure {
+            guard case RemoteFileError.timedOut = failure.underlying else { return XCTFail("Expected a listing timeout") }
+            XCTAssertGreaterThan(proxy.heldReplyBytes, 0)
+            XCTAssertEqual(failure.stage, .listingDirectory)
+            XCTAssertTrue(failure.localizedDescription.hasPrefix("Signed in to OpenSSH fixture. Could not list "))
+            XCTAssertTrue(failure.diagnostics.contains("KEX: "))
+        }
+    }
+
+    func testBrowsingConnectionStagesThroughJumpHost() async throws {
+        let (fixture, stores, profile) = try await jumpFixture()
+        let service = stores.service()
+        addTeardownBlock { await service.disconnect() }
+        let hop = try await stores.trustJumpHost(of: profile)
+        do {
+            _ = try await service.browseDirectory(profile: profile, path: fixture.files, partial: nil)
+            XCTFail("Destination trust is still required")
+        } catch let failure as FolderListingFailure {
+            XCTAssertEqual(failure.stage, .hostKeyVerification)
+            XCTAssertFalse(failure.canOpenHome)
+            XCTAssertTrue(failure.diagnostics.contains("Jump host: " + hop.displayName))
+            XCTAssertTrue(failure.diagnostics.contains("\nJump KEX: "))
+            XCTAssertTrue(failure.diagnostics.contains("\nKEX: "))
+        }
+    }
+
+    func testBrowsingExpandsOnlyRemoteHomeAndKeepsDocumentLinksConfined() async throws {
+        let fixture = try OpenSSHFixture()
+        let server = try await limitedServer(sessions: 2, options: ["ForceCommand=/usr/libexec/sftp-server -d " + fixture.files])
+        let service = server.service
+        var profile = server.profile
+        profile.startingDirectory = "~/docs"
+        for path in ["", "~", "~/"] {
+            let home = try await service.browseDirectory(profile: profile, path: path, partial: nil)
+            XCTAssertEqual(home.path, fixture.files)
+            XCTAssertTrue(home.entries.contains { $0.name == "report.md" })
+        }
+        let docs = try await service.listDirectory(profile: profile, path: profile.startingDirectory)
+        XCTAssertEqual(docs.path, fixture.files + "/docs")
+        let source = docs.path + "/source.md"
+        let linked = try await service.resolveDocumentLink(profile: profile, documentPath: source, reference: "source.md")
+        XCTAssertEqual(linked.navigationRoot, docs.path)
+        do {
+            _ = try await service.resolveDocumentLink(profile: profile, documentPath: source, reference: "../report.md")
+            XCTFail("The home-relative starting folder must still bound document links")
+        } catch RemoteDocumentLinkError.outsideConnection {}
+        for path in ["~other", "~other/docs", "~//docs", "~/./docs", "~/../files", "~/docs/..",
+                     "~/a\u{600}/../docs", "~/docs\0extra", "~/line\nbreak", "~/tab\tname", "~/\u{7F}",
+                     "~/\u{80}name", "~/name\u{85}", "~/\u{9F}/docs"] {
+            do {
+                _ = try await service.listDirectory(profile: profile, path: path)
+                XCTFail("Rejected home path was accepted: \(path)")
+            } catch RemoteFileError.invalidPath {}
+        }
+    }
+
+    func testBrowsingRejectsControlsInTheHomeReturnedByOpenSSH() async throws {
+        let fixture = try OpenSSHFixture()
+        for control in ["\t", "\u{85}"] {
+            // Keep sshd_config free of control characters. REALPATH "." follows the
+            // alias and returns the actual working directory with the offending scalar.
+            let alias = fixture.directory + "/" + UUID().uuidString
+            let home = alias + control + "home"
+            try FileManager.default.createDirectory(atPath: home + "/docs", withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: home)
+            let server = try await limitedServer(sessions: 2, options: ["ForceCommand=/usr/libexec/sftp-server -d " + alias])
+            let actual = try await server.service.listDirectory(profile: server.profile, path: ".")
+            XCTAssertEqual(actual.path, home)
+            for path in ["~", "~/", "~/docs"] {
+                do {
+                    _ = try await server.service.browseDirectory(profile: server.profile, path: path) { _ in
+                        XCTFail("Invalid home must not publish partial rows")
+                    }
+                    XCTFail("Accepted a control character in the server's home")
+                } catch let failure as FolderListingFailure {
+                    XCTAssertEqual(failure.stage, .listingDirectory)
+                    guard case RemoteFileError.invalidPath = failure.underlying else { return XCTFail("Expected invalidPath") }
+                }
+            }
+        }
+    }
+
     func testSameServerCopyStreamsWhenOpenSSHOmitsCopyData() async throws {
         let server = try await limitedServer(sessions: 2, options: ["ForceCommand=/usr/libexec/sftp-server -P copy-data"])
         let root = server.fixture.files, path = root + "/report.md"
@@ -294,16 +451,155 @@ final class SFTPIntegrationTests: XCTestCase {
         XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually exercise channel refusal")
     }
 
+    /// A search whose helper can't run falls back to SFTP while the helper's channel is closing. The refusal of
+    /// browsing's channel must be asked again even when that close arrives before the refusal is handled. sshd
+    /// holds the close until the observer has seen the refusal.
+    func testOneChannelSearchRefusedAfterItsHelperClosedAsksAgain() async throws {
+        let (server, leave) = try await oneChannelServerHoldingSessions()
+        let (service, profile) = (server.service, server.profile)
+        let tree = try Self.offlineTree(in: server.fixture, folders: 4, files: 24)
+        let refusedAfterClose = LockedCount()
+        let found = try await BrowsingChannelRefusal.$observer.withValue({ helpers in
+            _ = FileManager.default.createFile(atPath: leave.path, contents: nil)
+            if await helpers.closed(within: .seconds(60)) { refusedAfterClose.increment() }
+        }) {
+            try await RemoteFolderSearch.names(matching: "file-23", below: tree, profile: profile, service: service, includeHidden: false)
+                .reduce(into: [String]()) { $0 += $1.matches.map(\.name) }
+        }
+        XCTAssertEqual(found.count, 4)
+        XCTAssertEqual(refusedAfterClose.value, 1, "Browsing must be refused once, while the helper's channel is closing")
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+        XCTAssertTrue(try server.log().contains("no more sessions"), "The fixture must actually exercise channel refusal")
+    }
+
+    /// The same refusal, but a download takes the slot as the helper gives it up. Its SFTP server doesn't start
+    /// until `start` exists, so the server stays full: browsing must report the refusal soon, not keep asking.
+    func testOneChannelSearchStillReportsARefusalWhenTheServerStaysFull() async throws {
+        let folder = try temporaryFolder()
+        let held = folder.appendingPathComponent("held"), start = folder.appendingPathComponent("start")
+        let (server, leave) = try await oneChannelServerHoldingSessions(
+            later: "touch '\(held.path)'; wait_for '\(start.path)'")
+        addTeardownBlock { _ = FileManager.default.createFile(atPath: start.path, contents: nil) }
+        let (service, profile, root) = (server.service, server.profile, server.fixture.files)
+        let destination = folder.appendingPathComponent("copy"), helperClosed = LockedTestFlag()
+        let download = Task {
+            try await waitUntil("The helper's channel never closed") { helperClosed.isSet }
+            _ = try await service.downloadSnapshotFile(profile: profile, path: root + "/report.md", canonicalRoot: root,
+                                                       destination: destination, limit: 1024, progress: { _ in })
+        }
+        defer { download.cancel() }
+        let refused = LockedList<ContinuousClock.Instant>(), opened = LockedCount()
+        try await BrowsingChannelRefusal.$observer.withValue({ helpers in
+            _ = FileManager.default.createFile(atPath: leave.path, contents: nil)
+            guard await helpers.closed(within: .seconds(60)) else { return }
+            _ = helperClosed.setOnce()
+            try? await waitUntil("The download never took the slot") { FileManager.default.fileExists(atPath: held.path) }
+            opened.add(await service.metrics().sftpChannels)
+            refused.add(.now)
+        }) {
+            do {
+                for try await _ in RemoteFolderSearch.names(matching: "report", below: root, profile: profile, service: service, includeHidden: false) { }
+                XCTFail("The server has no room for the search")
+            } catch RemoteFileError.unavailable(let message) {
+                XCTAssertTrue(message.contains("refused an SSH channel"), message)
+            }
+        }
+        XCTAssertEqual(refused.values.count, 1)
+        // Asking stops a second after the helper's channel closed; the rest is for a loaded host.
+        XCTAssertLessThan(try XCTUnwrap(refused.values.first).duration(to: .now), .seconds(10))
+        var metrics = await service.metrics()
+        XCTAssertLessThanOrEqual(metrics.sftpChannels - opened.value, 1, "Browsing makes at most one more attempt")
+        _ = FileManager.default.createFile(atPath: start.path, contents: nil)
+        try await download.value
+        XCTAssertEqual(try Data(contentsOf: destination), try Data(contentsOf: URL(fileURLWithPath: root + "/report.md")))
+        metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+    }
+
+    /// A one-channel server whose sessions stay after their SFTP server has exited, until the file `leave` exists.
+    /// Sessions started after that run `later` first. Each wait ends after a minute or so, in case the test never
+    /// makes its file.
+    private func oneChannelServerHoldingSessions(later: String = ":") async throws -> (server: LimitedServer, leave: URL) {
+        let folder = try temporaryFolder()
+        let script = folder.appendingPathComponent("sftp"), leave = folder.appendingPathComponent("leave")
+        try """
+            #!/bin/sh
+            wait_for() { for _ in $(seq 1200); do [ -e "$1" ] && return; sleep 0.05; done; }
+            if [ -e '\(leave.path)' ]; then \(later); fi
+            /usr/libexec/sftp-server
+            exec </dev/null >/dev/null 2>&1
+            wait_for '\(leave.path)'
+
+            """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let server = try await limitedServer(sessions: 1, options: ["ForceCommand=" + script.path])
+        addTeardownBlock { _ = FileManager.default.createFile(atPath: leave.path, contents: nil) }
+        return (server, leave)
+    }
+
     private static func waitForLoan(_ service: SFTPRemoteFileService) async throws {
         // Often, because the tests act while a short transfer still has the channel.
         try await waitUntil("No transfer borrowed browsing's channel", every: .milliseconds(1)) { await service.metrics().foregroundLoans > 0 }
     }
 
-    /// Stock Dropbear offers only ChaCha20-Poly1305 and AES-CTR. A server like it must be refused with a message
-    /// that says why, not a generic connection failure, and nothing weaker may be tried instead.
-    func testServerWithoutAESGCMReportsNoCommonAlgorithms() async throws {
-        try await assertNoCommonAlgorithms(
-            options: ["Ciphers=chacha20-poly1305@openssh.com,aes128-ctr,aes256-ctr"], serverLog: "no matching cipher found")
+    func testOpenSSHChaCha20Poly1305TransfersAcrossRekeys() async throws {
+        let cipher = "chacha20-poly1305@openssh.com"
+        let server = try await limitedServer(sessions: 10, options: [
+            "Ciphers=" + cipher, "LogLevel=DEBUG3", "RekeyLimit=32K", "KexAlgorithms=mlkem768x25519-sha256",
+            // No overlap with the client's MAC list. OpenSSH AEAD has its own authentication.
+            "MACs=hmac-sha2-512"
+        ])
+        let (service, profile) = (server.service, server.profile)
+        let root = server.fixture.files
+        let name = UUID().uuidString + ".bin"
+        let local = URL(fileURLWithPath: server.directory).appendingPathComponent(name)
+        var bytes = Data()
+        for _ in 0..<2048 { bytes.append(contentsOf: UInt8.min...UInt8.max) }
+        bytes.append(42)
+        try bytes.write(to: local)
+        defer { try? FileManager.default.removeItem(at: local) }
+        let before = try await service.listDirectory(profile: profile, path: root)
+        XCTAssertFalse(before.entries.contains { $0.name == name })
+        let initial = try server.log().components(separatedBy: "SSH2_MSG_NEWKEYS received").count - 1
+        XCTAssertGreaterThanOrEqual(initial, 1)
+
+        let entry = try await service.uploadFile(profile: profile,
+            request: .init(directory: root, name: name, conflict: .fail,
+                           partialName: UploadRequest.partialName(for: UUID()), limit: UInt64(bytes.count)),
+            source: LocalFileTransferSource(url: local), started: { _, _ in }, progress: { _ in })
+        defer { try? FileManager.default.removeItem(atPath: entry.path) }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes)
+        let download = try await service.readFile(profile: profile, path: entry.path, limit: bytes.count)
+        XCTAssertEqual(download, bytes)
+        let after = try await service.listDirectory(profile: profile, path: root)
+        XCTAssertTrue(after.entries.contains { $0.name == name })
+        let log = try server.log()
+        XCTAssertTrue(log.contains("will use strict KEX ordering"))
+        XCTAssertTrue(log.contains("server->client cipher: " + cipher))
+        XCTAssertTrue(log.contains("client->server cipher: " + cipher))
+        XCTAssertGreaterThan(log.components(separatedBy: "SSH2_MSG_NEWKEYS received").count - 1, initial)
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+    }
+
+    func testDropbearCipherOfferWithCurve25519AgreesOnChaCha20() async throws {
+        try await assertKeyExchange("curve25519-sha256", options: [
+            "KexAlgorithms=curve25519-sha256", "Ciphers=chacha20-poly1305@openssh.com,aes128-ctr,aes256-ctr"
+        ])
+    }
+
+    func testOpenSSHChaCha20WithSHA384AndSHA512KeyExchange() async throws {
+        // SHA-384 needs a partial second digest. SHA-512 fills the key in one.
+        for algorithm in ["ecdh-sha2-nistp384", "sntrup761x25519-sha512"] {
+            try await assertKeyExchange(algorithm, options: [
+                "KexAlgorithms=" + algorithm, "Ciphers=chacha20-poly1305@openssh.com"
+            ])
+        }
+    }
+
+    func testServerWithOnlyCTRCiphersReportsNoCommonAlgorithms() async throws {
+        try await assertNoCommonAlgorithms(options: ["Ciphers=aes128-ctr,aes256-ctr"], serverLog: "no matching cipher found")
     }
 
     /// A key-exchange mismatch fails negotiation with the same error while AES-GCM is on offer, so the message
@@ -409,11 +705,11 @@ final class SFTPIntegrationTests: XCTestCase {
 
     /// The requirement explains only a key-exchange mismatch; a missing cipher still gets the general message.
     func testRequirementLeavesOtherMismatchesWithTheGeneralMessage() async throws {
-        let server = try await limitedServer(sessions: 10, options: ["Ciphers=chacha20-poly1305@openssh.com,aes128-ctr"])
+        let server = try await limitedServer(sessions: 10, options: ["Ciphers=aes128-ctr"])
         var profile = server.profile; profile.requiresPostQuantumKeyExchange = true
         do {
             _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
-            XCTFail("A server without AES-GCM must not connect")
+            XCTFail("A CTR-only server must not connect")
         } catch RemoteFileError.securityFailure(let message) {
             XCTAssertEqual(message, SFTPRemoteFileService.noCommonAlgorithms(jumpHost: false))
         }
@@ -896,6 +1192,43 @@ final class SFTPIntegrationTests: XCTestCase {
         catch let error as ConnectionIdentityUnlockRequired { XCTAssertEqual(error.identity.id, encrypted.id) }
         let measured = await service.metrics(); XCTAssertEqual(measured.connections, 0)
     }
+
+    #if os(macOS)
+    func testPEMImportsExportAndAuthenticateWithOpenSSH() async throws {
+        let fixture = try OpenSSHFixture()
+        let folder = URL(fileURLWithPath: fixture.directory).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("export")
+        for key in try PEMFixture.all(in: folder) {
+            let stores = try OpenSSHStores(fixture: fixture)
+            let identity = try await stores.identity.importKey(name: key.name, openSSH: key.text)
+            XCTAssertFalse(identity.requiresPassphrase)
+            XCTAssertEqual(identity.publicKey, key.publicKey, key.name)
+            let exported = try await stores.identity.exportOpenSSH(identity)
+            XCTAssertTrue(exported.starts(with: "-----BEGIN OPENSSH PRIVATE KEY-----".utf8))
+            try exported.write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            let publicKey = try GeneratedKey.keygen(["-y", "-f", file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
+            XCTAssertEqual(publicKey, key.publicKey, key.name)
+            let fingerprint = try GeneratedKey.keygen(["-lf", file.path, "-E", "sha256"]).split(separator: " ")
+            XCTAssertEqual(try XCTUnwrap(fingerprint.dropFirst().first).description, identity.fingerprint, key.name)
+
+            try fixture.authorize(key.publicKey)
+            let profile = try await stores.profile(identity: identity)
+            try await stores.trustFixtureHost()
+            let service = stores.service()
+            addTeardownBlock { await service.disconnect() }
+            do {
+                let bytes = try await service.readFile(profile: profile, path: fixture.files + "/report.md", limit: 4096)
+                XCTAssertTrue(String(decoding: bytes, as: UTF8.self).contains("Fixture report"), key.name)
+            } catch {
+                XCTFail("\(key.name): \(error)")
+            }
+            await service.disconnect()
+        }
+    }
+    #endif
 
     func testRSAAndECDSAAuthenticateAndReadUsingOpenSSH() async throws {
         let fixture = try OpenSSHFixture()
@@ -1432,6 +1765,8 @@ final class SFTPIntegrationTests: XCTestCase {
             try fm.createDirectory(atPath: tree + "/" + folder, withIntermediateDirectories: true)
             try Data(folder.utf8).write(to: URL(fileURLWithPath: tree + "/" + folder + "/report.bin"))
         }
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        try fm.setAttributes([.modificationDate: modified], ofItemAtPath: tree + "/private/report.bin")
         try fm.createSymbolicLink(atPath: alias, withDestinationPath: tree + "/projects")
         profile.startingDirectory = alias
         let root = try await managed.resolveEntry(profile: profile, path: tree).path
@@ -1448,7 +1783,9 @@ final class SFTPIntegrationTests: XCTestCase {
             for canonicalRoot in [root, root + "/private"] {
                 let outside = RemoteEntry(name: "report.bin", path: root + "/private/report.bin", kind: .file, canonicalRoot: canonicalRoot)
                 let id = try await run(outside)
-                XCTAssertEqual(try Data(contentsOf: manager.completedURL(id)), Data("private".utf8))
+                let url = try manager.completedURL(id)
+                XCTAssertEqual(try Data(contentsOf: url), Data("private".utf8))
+                XCTAssertEqual(try fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date, modified)
             }
             // The index root still bounds its results.
             let escaped = RemoteEntry(name: "report.bin", path: root + "/projects/report.bin", kind: .file, canonicalRoot: root + "/private")
@@ -1478,6 +1815,8 @@ final class SFTPIntegrationTests: XCTestCase {
             try fm.createDirectory(atPath: tree + "/" + folder, withIntermediateDirectories: true)
             try Data(folder.utf8).write(to: URL(fileURLWithPath: tree + "/" + folder + "/report.txt"))
         }
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        try fm.setAttributes([.modificationDate: modified], ofItemAtPath: tree + "/private/report.txt")
         try fm.createSymbolicLink(atPath: alias, withDestinationPath: tree + "/projects")
         profile.startingDirectory = alias
         let root = try await service.resolveEntry(profile: profile, path: tree).path
@@ -1491,6 +1830,7 @@ final class SFTPIntegrationTests: XCTestCase {
         for entry in [listed, saved] {
             let result = try await exporter.prepare(profile: profile, entry: entry, allowedRoot: entry.selectionRoot)
             XCTAssertEqual(try Data(contentsOf: result.url), Data("private".utf8))
+            XCTAssertEqual(try fm.attributesOfItem(atPath: result.url.path)[.modificationDate] as? Date, modified)
             await exporter.release(result.id)
         }
         let offline = try OfflineFileStore(directory: local.appendingPathComponent("offline"))

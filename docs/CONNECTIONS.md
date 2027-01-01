@@ -32,7 +32,9 @@ Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.
 
 3. **Check the network route.** For example, to use Tailscale away from home, install and sign in independently on both devices, then use the server's MagicDNS hostname or Tailscale IP. Tailnet policy must permit the SSH port (22 by default). This is ordinary OpenSSH over Tailscale, not the separate Tailscale SSH service; no router port forwarding is needed. RemoteFiles uses the network path iOS provides to the hostname you enter.
 
-4. **Enter connection details.** Enter a display name, the hostname or IP address alone, the account username and your authentication method. Leave out URL schemes and `user@`. Set the SSH port (1–65535) and any jump host under **Advanced**. If **Save** is unavailable, check the hints beside the fields and below **Advanced**. The optional starting directory takes an absolute path. An empty starting directory uses the server's default directory; literal `~` is not expanded locally.
+4. **Enter connection details.** Enter a display name, the hostname or IP address alone, the account username and your authentication method. Leave out URL schemes and `user@`. Set the SSH port (1–65535) and any jump host under **Advanced**. If **Save** is unavailable, check the hints beside the fields and below **Advanced**. Leave the starting directory blank for the server’s default directory, enter an absolute path, or use a home-relative path such as `~/Projects`.
+
+   RemoteFiles resolves `~` and `~/` on the server to open its default directory. For `~/Projects`, RemoteFiles asks the SFTP server for the account's home with `REALPATH "."` and opens `Projects` there. It rejects other accounts’ names such as `~alex`, doubled slashes and `.` or `..` components in a home-relative path. It also rejects control characters in the home-relative path or in the home directory returned by the server.
 
 5. **Verify the host.** Compare the displayed server SHA-256 fingerprint through a trusted channel before accepting it. For example, on an OpenSSH server:
 
@@ -42,7 +44,9 @@ Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.
 
    Choose the public file for the algorithm presented and the server's configured host-key location. Accept trust only when the fingerprints match.
 
-6. **Open a file.** Open a folder and choose **Folder actions → Add Favourite**. Open a `.md` report and try **Rendered / Source**, **Copy Source** and **Refresh** from its actions menu.
+6. **Test or save.** Choose **Test Connection** to sign in and list the starting directory before saving. The test uses its own connection and asks separately for any password, key passphrase or second factor. When the test ends, its credentials are discarded. Accepting a host key records your trust decision. Testing leaves your draft unsaved and your browsing session alone. Choose **Save** when ready. You can also save without testing.
+
+7. **Open a file.** Open a folder and choose **Folder actions → Add Favourite**. Open a `.md` report and try **Rendered / Source**, **Copy Source** and **Refresh** from its actions menu.
 
 ## Choose Authentication
 
@@ -56,11 +60,17 @@ An accepted account password can be reused in the same foreground window for the
 
 SSH login uses the configured connection timeout, including when connecting through a jump host. Time spent answering sign-in prompts adds up to two minutes in total. The first connection on a local network may require iOS Local Network permission. A timeout alone does not tell you what failed. Check that the server is awake, SSH and SFTP are running, the hostname and port are correct, any VPN or tunnel is connected, network policy permits access, and the app has Local Network permission if needed. If you declined it, turn RemoteFiles on in Settings → Privacy & Security → Local Network.
 
-If the app says it and the server have no secure connection method in common, the server lacks at least one of the algorithm types RemoteFiles needs: AES-GCM encryption (`aes128-gcm@openssh.com` or `aes256-gcm@openssh.com`), Curve25519 or elliptic-curve Diffie-Hellman key exchange, or an Ed25519 or ECDSA host key. The message lists all of them, and RemoteFiles does not fall back to weaker algorithms. A missing cipher is the usual cause: some servers, including Dropbear on routers and small storage devices, don't offer AES-GCM. The server's administrator has to enable what is missing. See [server compatibility](SERVER_COMPATIBILITY.md#nas-stand-ins-9-november-2026).
+If the app says it and the server have no secure connection method in common, ask the administrator to check the server's encryption, key exchange and host key. RemoteFiles supports AES-GCM (`aes256-gcm@openssh.com` or `aes128-gcm@openssh.com`) or ChaCha20-Poly1305 (`chacha20-poly1305@openssh.com`) with strict key exchange. It also needs Curve25519 or elliptic-curve Diffie-Hellman key exchange and an Ed25519 or ECDSA host key. It does not fall back to weaker algorithms. See [server compatibility](SERVER_COMPATIBILITY.md#nas-stand-ins-9-november-2026).
 
 If a host key changes, stop and verify the new fingerprint through a trusted channel before resetting trust. A changed key can be legitimate, but can also mean you reached a different server.
 
 If the connection requires a post-quantum key exchange and the server, or its jump host, has none, the message says so and names the OpenSSH versions that have one (9.9 for `mlkem768x25519-sha256`, 8.5 for `sntrup761x25519-sha512`). Update the server, or turn off **Require Post-Quantum Key Exchange** under **Advanced**.
+
+The folder screen distinguishes connecting, checking the host key, signing in, opening SFTP and listing a folder. If sign-in succeeded but the starting folder is missing or unreadable, **Open Home** opens the server's default directory without changing the saved path. Use **Edit Connection** to change that path or **Try Again** to repeat the request.
+
+In **Test Connection**, **Copy Diagnostics** reports the port category, whether a jump host and a custom starting directory are configured, and a short error category. It redacts both hostnames.
+
+On the folder screen, **Copy Diagnostics** copies the host and port, any jump host and port, the type of path requested, the failed stage, known key exchange algorithms and a short error summary. Check the hostnames before sharing. Both reports omit connection names, path components, accounts, passwords, interactive prompts and answers, key material and raw server messages. Copies stay on this device and expire after ten minutes.
 
 ## Keys and trust
 

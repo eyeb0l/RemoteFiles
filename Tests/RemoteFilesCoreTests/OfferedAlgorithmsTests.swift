@@ -6,12 +6,12 @@ import NIOPosix
 
 /// What the app offers a server before any key is agreed, read from its first key-exchange packet.
 ///
-/// AES-GCM remains required on every connection, including peers without strict key exchange.
+/// Both directions prefer AES-GCM and offer only authenticated encryption.
 final class OfferedAlgorithmsTests: XCTestCase {
-    private static let ciphers = ["aes256-gcm@openssh.com", "aes128-gcm@openssh.com"]
+    private static let ciphers = ["aes256-gcm@openssh.com", "aes128-gcm@openssh.com", "chacha20-poly1305@openssh.com"]
     private static let strictMarkers = ["kex-strict-c", "kex-strict-c-v00@openssh.com"]
 
-    func testBrowsingOffersOnlyAESGCM() async throws {
+    func testBrowsingOffersOnlyAEAD() async throws {
         assertPinned(try await browsingOffer(requiresPostQuantum: false))
     }
 
@@ -26,7 +26,7 @@ final class OfferedAlgorithmsTests: XCTestCase {
         XCTAssertEqual(offer.ciphersToClient, Self.ciphers)
     }
 
-    func testPublicKeyInstallationOffersOnlyAESGCM() async throws {
+    func testPublicKeyInstallationOffersOnlyAEAD() async throws {
         let trust = try HostTrustStore(fileURL: temporaryURL().appendingPathComponent("trust.json"))
         let identity = try await IdentityStore(secretStore: FixtureIdentitySecrets()).generate(name: "Offer")
         let installer = SSHPublicKeyInstaller(trust: trust, timeoutSeconds: 60)

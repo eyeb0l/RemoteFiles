@@ -64,6 +64,107 @@ final class KeyboardInteractiveWireTests: XCTestCase {
     }
 }
 
+final class ChaCha20Poly1305TransportTests: XCTestCase {
+    private typealias Protection = ChaCha20Poly1305OpenSSHTransportProtection
+
+    private func keys(_ start: UInt8 = 0, count: Int = 64) -> NIOSSHSessionKeys {
+        let key = SymmetricKey(data: (0..<count).map { start &+ UInt8($0) })
+        let unused = SymmetricKey(data: [UInt8]())
+        return .init(initialInboundIV: [], initialOutboundIV: [], inboundEncryptionKey: key, outboundEncryptionKey: key,
+                     inboundMACKey: unused, outboundMACKey: unused)
+    }
+
+    func testOpenSSHWireVector() throws {
+        // Independently computed with libsodium crypto_stream_chacha20_xor_ic and
+        // crypto_onetimeauth_poly1305. Key 00..3f, nonce 0000000081234567,
+        // plaintext 00000008 06 15 000102030405 (NEWKEYS and six bytes of padding).
+        var wire = ByteBuffer(bytes: [
+            0xb2, 0xe0, 0x5f, 0x37, 0x2e, 0xa7, 0x7c, 0x64, 0x03, 0x66, 0x63, 0x1c,
+            0x48, 0xd5, 0x7b, 0x1b, 0x47, 0xa3, 0x3c, 0x9f, 0x7e, 0x53, 0x1d, 0x7d, 0x4e, 0xc6, 0x31, 0x45
+        ])
+        let protection = try Protection(initialKeys: keys(), mac: nil)
+        XCTAssertEqual(try protection.decryptFirstBlock(&wire, sequenceNumber: 0x81234567), 8)
+        XCTAssertEqual(try protection.decryptAndVerifyRemainingPacket(&wire, sequenceNumber: 0x81234567), ByteBuffer(bytes: [21]))
+        XCTAssertEqual(wire.readableBytes, 0)
+    }
+
+    func testParserWaitsForTheWholeTagAndPreservesTheNextHeader() throws {
+        var parser = SSHPacketParser(allocator: .init())
+        var greeting = ByteBuffer(string: "SSH-2.0-Fixture\r\n")
+        try parser.append(bytes: &greeting)
+        XCTAssertEqual(try parser.nextPacket(), .version("SSH-2.0-Fixture"))
+        parser.strictKeyExchange = true
+        parser.addEncryption(try Protection(initialKeys: keys(), mac: nil))
+        let sender = try Protection(initialKeys: keys(), mac: nil)
+        var bytes = ByteBuffer()
+        try sender.encryptPacket(.init(message: .newKeys), to: &bytes, sequenceNumber: 0)
+        for count in [4, 4, bytes.readableBytes - 9] {
+            var part = try XCTUnwrap(bytes.readSlice(length: count))
+            try parser.append(bytes: &part)
+            XCTAssertNil(try parser.nextPacket())
+        }
+        XCTAssertEqual(bytes.readableBytes, 1)
+        try sender.encryptPacket(.init(message: .newKeys), to: &bytes, sequenceNumber: 1)
+        try parser.append(bytes: &bytes)
+        XCTAssertEqual(try parser.nextPacket(), .newKeys)
+        XCTAssertEqual(try parser.nextPacket(), .newKeys)
+        XCTAssertNil(try parser.nextPacket())
+    }
+
+    func testRoundTripAndNoSequenceWrapUntilRekey() throws {
+        XCTAssertThrowsError(try Protection(initialKeys: keys(count: 32), mac: nil))
+        let protection = try Protection(initialKeys: keys(), mac: nil)
+        func roundTrip(_ sequence: UInt32) throws {
+            var buffer = ByteBuffer(string: "prefix")
+            buffer.moveReaderIndex(forwardBy: 1)
+            try protection.encryptPacket(.init(message: .newKeys), to: &buffer, sequenceNumber: sequence)
+            XCTAssertEqual(buffer.readString(length: 5), "refix")
+            let length = try protection.decryptFirstBlock(&buffer, sequenceNumber: sequence)
+            XCTAssertEqual(Int(length), buffer.readableBytes - 4 - protection.macBytes)
+            let body = try protection.decryptAndVerifyRemainingPacket(&buffer, sequenceNumber: sequence)
+            XCTAssertEqual(body, ByteBuffer(bytes: [21]))
+            XCTAssertEqual(buffer.readableBytes, 0)
+        }
+        for sequence: UInt32 in [0, 1, 0x80000000, .max - 1, .max] { try roundTrip(sequence) }
+        XCTAssertThrowsError(try protection.updateKeys(keys(count: 63)))
+        try protection.updateKeys(keys())
+        var wire = ByteBuffer()
+        XCTAssertThrowsError(try protection.encryptPacket(.init(message: .newKeys), to: &wire, sequenceNumber: 0))
+        XCTAssertEqual(wire.readableBytes, 0)
+        let sender = try Protection(initialKeys: keys(), mac: nil)
+        try sender.encryptPacket(.init(message: .newKeys), to: &wire, sequenceNumber: 0)
+        XCTAssertThrowsError(try protection.decryptFirstBlock(&wire, sequenceNumber: 0))
+        try protection.updateKeys(keys(1))
+        try roundTrip(0)
+    }
+
+    func testRejectsTamperingTruncationAndWrongSequenceBeforeReleasingPlaintext() throws {
+        let protection = try Protection(initialKeys: keys(), mac: nil)
+        var packet = ByteBuffer()
+        try protection.encryptPacket(.init(message: .newKeys), to: &packet, sequenceNumber: 5)
+        func reject(_ input: ByteBuffer, sequence: UInt32 = 5, line: UInt = #line) {
+            var bytes = input
+            XCTAssertThrowsError(try protection.decryptAndVerifyRemainingPacket(&bytes, sequenceNumber: sequence), line: line)
+            XCTAssertEqual(bytes, input, line: line)
+        }
+        for index in [0, 3, 4, 5, packet.writerIndex - 16, packet.writerIndex - 1] {
+            var altered = packet
+            altered.setInteger(packet.readableBytesView[index] ^ 1, at: index)
+            reject(altered)
+        }
+        for size in 0..<packet.readableBytes {
+            reject(try XCTUnwrap(packet.getSlice(at: 0, length: size)))
+        }
+        reject(packet, sequence: 6)
+        // A changed header with its length adjusted to match the bytes present must still fail the tag.
+        var extended = packet
+        extended.setInteger(packet.readableBytesView[3] ^ 0x18, at: 3) // length 8 -> 16
+        extended.writeRepeatingByte(0, count: 8)
+        XCTAssertEqual(try protection.decryptFirstBlock(&extended, sequenceNumber: 5), 16)
+        reject(extended)
+    }
+}
+
 final class StrictKeyExchangeTests: XCTestCase {
     func testMarkersMustMatchByFamilyAndRole() {
         let client = SSHKeyExchangeStateMachine.strictClientMarkers
@@ -78,6 +179,23 @@ final class StrictKeyExchangeTests: XCTestCase {
         XCTAssertFalse(negotiate([client[1]], [server[0]]))
         XCTAssertFalse(negotiate(client, client))
         XCTAssertFalse(negotiate(client, []))
+    }
+
+    func testChaCha20RequiresStrictKeyExchangeEvenOnRekey() throws {
+        let role = SSHConnectionRole.client(.init(userAuthDelegate: SimplePasswordDelegate(username: "fixture", password: "fixture"),
+                                                  serverAuthDelegate: FixtureHostAuthentication()))
+        for previous: ByteBuffer? in [nil, ByteBuffer(string: "session")] {
+            var exchange = SSHKeyExchangeStateMachine(allocator: .init(), loop: EmbeddedEventLoop(), role: role,
+                remoteVersion: Constants.version, keyExchangeAlgorithms: role.keyExchangeAlgorithms,
+                transportProtectionSchemes: role.transportProtectionSchemes, previousSessionIdentifier: previous)
+            exchange.send(keyExchange: exchange.createKeyExchangeMessage())
+            var peer = try XCTUnwrap(Self.keyExchangeOffer)
+            peer.encryptionAlgorithmsClientToServer = ["chacha20-poly1305@openssh.com"]
+            peer.encryptionAlgorithmsServerToClient = peer.encryptionAlgorithmsClientToServer
+            XCTAssertThrowsError(try exchange.handle(keyExchange: peer, strictKeyExchange: false)) {
+                XCTAssertEqual(($0 as? NIOSSHError)?.type, .keyExchangeNegotiationFailure)
+            }
+        }
     }
 
     func testIdentificationAndPreambleDoNotCountAsPackets() throws {
@@ -412,7 +530,9 @@ private class SequenceRecordingAESGCM: NIOSSHTransportProtection {
     }
 
     func updateKeys(_ newKeys: NIOSSHSessionKeys) throws { try self.aes.updateKeys(newKeys) }
-    func decryptFirstBlock(_ source: inout ByteBuffer) throws { try self.aes.decryptFirstBlock(&source) }
+    func decryptFirstBlock(_ source: inout ByteBuffer, sequenceNumber: UInt32) throws -> UInt32 {
+        try self.aes.decryptFirstBlock(&source, sequenceNumber: sequenceNumber)
+    }
 
     func decryptAndVerifyRemainingPacket(_ source: inout ByteBuffer, sequenceNumber: UInt32) throws -> ByteBuffer {
         var packet = try self.aes.decryptAndVerifyRemainingPacket(&source, sequenceNumber: sequenceNumber)

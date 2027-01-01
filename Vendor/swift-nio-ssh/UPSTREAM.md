@@ -36,7 +36,7 @@ Checked 14 November 2026 against the three repositories.
 
 Neither Apple's `main` (0.15.3 on 2 December 2026) nor the pinned fork implements strict key
 exchange. The local implementation is described below. `OfferedAlgorithmsTests` pins the offered ciphers
-to AES-GCM on every connection.
+to AES-256-GCM, AES-128-GCM and OpenSSH ChaCha20-Poly1305 in that order.
 
 ### Checking the local changes
 
@@ -77,8 +77,22 @@ with `ssh-rsa` public keys. Built-in keys keep their existing algorithm. No host
 legacy RSA verification or algorithm defaults are changed. Regression coverage includes an
 independent OpenSSH server with SHA-1 RSA authentication explicitly disabled.
 
-The manifest accepts swift-crypto below 6.0.0 where the fork stopped at 4.0.0; Apple's package
-widened its own range the same way (#233, #259). No source change was needed for swift-crypto 5.1.1.
+Local addition: `ChaCha20Poly1305OpenSSHTransportProtection` follows OpenSSH's
+[packet format](https://github.com/openssh/openssh-portable/blob/V_9_6_P1/PROTOCOL.chacha20poly1305)
+and [key order](https://github.com/openssh/openssh-portable/blob/V_9_6_P1/cipher-chachapoly.c).
+The first 32 bytes key the payload and one-time Poly1305 key, the second 32 the packet length.
+The parser supplies its receive sequence to `decryptFirstBlock`, which now returns the length
+without overwriting its ciphertext. The tag covers both ciphertexts and is checked before payload
+decryption. Negotiation ignores the separate MAC lists for AEAD and requires strict key exchange
+for ChaCha20-Poly1305, including when switching ciphers on rekey. Sequence wrap under the same
+key is refused. Both classical and hybrid exchanges now share [RFC 4253 §7.2](https://www.rfc-editor.org/rfc/rfc4253#section-7.2)
+key expansion to derive all 64 bytes even with SHA-256 and SHA-384.
+
+The manifest follows Citadel's swift-crypto range (5.1.1 up to, excluding, 5.3.0). Its
+`CryptoExtras` product makes `CCryptoBoringSSL` available for raw ChaCha20, Poly1305,
+constant-time comparison and clearing temporary key buffers. CryptoKit's combined ChaChaPoly
+uses a different authentication format. `ChaCha20Poly1305TransportTests` checks an independent
+wire vector and packet failures. `SFTPIntegrationTests` checks OpenSSH transfers and rekeys.
 
 Local security hardening validates encrypted packet-length arithmetic before sizing a read,
 rejects a peer channel maximum packet size of zero while preserving small nonzero values, and

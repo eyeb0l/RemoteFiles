@@ -1,25 +1,32 @@
 # SSH identity and server-key support
 
-RemoteFiles generates dedicated Ed25519 keys with Swift Crypto, or ECDSA P-256 keys in the [Secure Enclave](#secure-enclave-keys), and imports single-key OpenSSH Ed25519, RSA and ECDSA private files. Private-key decryption uses Citadel; the app's small container-header reader only identifies formats and rejects unsupported configurations before decryption. File extensions are not used to identify keys.
+RemoteFiles generates dedicated Ed25519 keys with Swift Crypto, or ECDSA P-256 keys in the [Secure Enclave](#secure-enclave-keys), and imports single-key OpenSSH and unencrypted PEM private files. The app checks the file format and encryption limits before Citadel decrypts an OpenSSH key. File extensions are not used to identify keys.
 
-The implementation extends [Citadel's pinned OpenSSH parser](https://github.com/orlandos-nl/Citadel/blob/ae8562f895de06ccb86fdb1cbb65fd99c8976e12/Sources/Citadel/OpenSSHKey.swift). Encrypted keys are read with 1 to 32 bcrypt rounds, which takes in what `ssh-keygen` writes by default (32 in OpenSSH 10.6, fewer in earlier releases). The upper bound is the app's limit on the work an imported file can ask for, not a recommendation for choosing protection on existing keys.
+The implementation extends [Citadel's pinned OpenSSH parser](https://github.com/orlandos-nl/Citadel/blob/ae8562f895de06ccb86fdb1cbb65fd99c8976e12/Sources/Citadel/OpenSSHKey.swift). Encrypted keys are read with 1 to 128 bcrypt rounds, which takes in what `ssh-keygen` writes by default (32 in OpenSSH 10.6, fewer in earlier releases). The upper bound is the app's limit on the work an imported file can ask for, not a recommendation for choosing protection on existing keys.
 
 | Identity format | Preview behaviour |
 | --- | --- |
 | Generated Ed25519 | Supported; private seed stored only in Keychain |
 | Generated Secure Enclave ECDSA P-256 | Supported where the device has a Secure Enclave (not the Simulator); the private key never leaves it, and Keychain holds only its device-bound handle |
 | OpenSSH Ed25519, RSA 2048–8192 bits, ECDSA P-256/P-384/P-521, unencrypted (`none`) | Supported; original private representation stored only in Keychain |
-| Any supported OpenSSH key above, AES-256-CTR + bcrypt 1–32 rounds | Supported, including a key encrypted by `ssh-keygen` with its default rounds |
-| Any supported OpenSSH key above, AES-128-CTR + bcrypt 1–32 rounds | Supported |
-| bcrypt rounds 0, or 33 or greater | Rejected with an unsupported-configuration message before any key is derived (re-encrypt a copy with `ssh-keygen -p -a 32 -f <key>` if needed) |
+| Any supported OpenSSH key above, AES-256-CTR + bcrypt 1–128 rounds | Supported, including a key encrypted by `ssh-keygen` with its default rounds |
+| Any supported OpenSSH key above, AES-128-CTR + bcrypt 1–128 rounds | Supported |
+| bcrypt rounds 0, or 129 or greater | Rejected with an unsupported-configuration message before any key is derived (re-encrypt a copy with `ssh-keygen -p -a 128 -f <key>` if needed) |
+| Unencrypted PKCS#8 (`PRIVATE KEY`) | Ed25519, RSA 2048–8192 bits and ECDSA P-256/P-384/P-521 |
+| Unencrypted PKCS#1 (`RSA PRIVATE KEY`) or SEC1 (`EC PRIVATE KEY`) | RSA 2048–8192 bits or ECDSA P-256/P-384/P-521 |
+| Encrypted PEM, PuTTY PPK | Convert a copy to OpenSSH before importing |
 | AES-CBC, other encryption/KDF formats | Rejected |
-| RSA below 2048 or above 8192 bits, DSA, security-key identities, PEM/PKCS#8, multiple keys | Rejected |
+| RSA below 2048 or above 8192 bits, DSA, security-key identities, multiple keys | Rejected |
 | OpenSSH `ssh-mldsa44-ed25519` (ML-DSA-44 + Ed25519, OpenSSH 10.6) and `ssh-mldsa44-ed25519@openssh.com` (OpenSSH 10.4 and 10.5) | Rejected |
 | Public key only | Explicitly identified; cannot authenticate without its private identity |
 
 RSA authentication uses [RFC 8332](https://www.rfc-editor.org/rfc/rfc8332) `rsa-sha2-512`, then `rsa-sha2-256` if the first offer is rejected; SHA-1 `ssh-rsa` signatures are never offered. Its public key still starts with `ssh-rsa`, so existing authorized keys and fingerprints stay valid. The exact pinned NIOSSH source is vendored with a narrow authentication-algorithm patch; see [provenance](../Vendor/swift-nio-ssh/UPSTREAM.md).
 
-The host's installed `ssh-keygen` generates temporary test keys at runtime. Tests cover RSA 2048/4096, each ECDSA curve, unencrypted import, encrypted import with 1, 31 and 32 bcrypt rounds and with the installed release's default, AES-128-CTR, missing/wrong passphrases, a cancelled unlock, unsupported round counts (0, 33 and far larger, refused by the app's check and by Citadel's parser alike) and AES-CBC, malformed/public-only input, public-key/fingerprint parity with `ssh-keygen`, encrypted representation preservation, and foreground session clearing. Portable ECDSA regressions reject mismatched curves/points, non-canonical scalars, extra public data and damaged padding. RSA component corruption is also rejected. The isolated OpenSSH fixture authenticates every imported algorithm and reads a document, with SHA-1 RSA explicitly disabled. Set `REMOTEFILES_TEST_PUBKEY_ALGORITHMS=ssh-ed25519,rsa-sha2-256,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521` to exercise SHA-256 fallback.
+The host's installed `ssh-keygen` generates temporary test keys at runtime. Tests cover RSA 2048/4096, each ECDSA curve, unencrypted import, encrypted import with 1, 31, 32, 64, 100 and 128 bcrypt rounds and with the installed release's default, AES-128-CTR, missing/wrong passphrases, a cancelled unlock, unsupported round counts (0, 129 and far larger, refused by the app's check and by Citadel's parser alike) and AES-CBC, malformed/public-only input, public-key/fingerprint parity with `ssh-keygen`, encrypted representation preservation, and foreground session clearing. Portable ECDSA regressions reject mismatched curves/points, non-canonical scalars, extra public data and damaged padding. RSA component corruption is also rejected. The isolated OpenSSH fixture authenticates every imported algorithm and reads a document, with SHA-1 RSA explicitly disabled. Set `REMOTEFILES_TEST_PUBKEY_ALGORITHMS=ssh-ed25519,rsa-sha2-256,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521` to exercise SHA-256 fallback.
+
+PEM imports are converted in memory to unencrypted OpenSSH files before being saved. For ECDSA, named or explicit parameters must match a supported NIST curve. Any supplied public point must be uncompressed and match the private key. It checks the exact RSA modulus size and verifies the RSA components before conversion. The converted file passes the same validation as an OpenSSH import. Tests use temporary `ssh-keygen -m PEM` and OpenSSL keys, compare exported keys and fingerprints with `ssh-keygen`, and read a file over SFTP with each format.
+
+To convert an encrypted PEM file, run `ssh-keygen -p -o -f key` on a **copy** named `key`. Enter the old passphrase and set a passphrase for the converted file. For PuTTY, run `puttygen key.ppk -O private-openssh -o key`. Check the protection of the resulting file before importing it.
 
 The preview does not ask users to remove protection from existing keys or silently substitute account passwords. If an existing encrypted key is unsupported, generate a dedicated app identity and manually authorise its public key instead.
 
@@ -41,7 +48,9 @@ Choose **Settings → SSH Keys → Import Key**, then choose a file or use the n
 
 The [authentication picker](CONNECTIONS.md#choose-authentication) also supports SSH password login and RFC 4256 keyboard-interactive challenges. Host-key verification and any required hybrid exchange precede account authentication on each hop. A partially accepted key or password can be followed by keyboard-interactive verification. The app never retries a rejected password or code automatically.
 
-Only the sign-in method is added to the saved profile. An accepted password lives in memory for that connection, account and verified route in one foreground window. Disconnect, backgrounding, changes to the connection or trust, and login failure discard it. Server questions and notices are bounded and displayed as plain text. Instructions preserve line breaks. Other control characters and direction overrides are replaced. Answers to those questions are never cached. As with a typed passphrase, Swift strings and framework copies cannot be reliably wiped.
+Password and interactive profiles store the authentication method without a destination identity. A jump host still requires its own key. An accepted password lives in memory for that connection, account and verified route in one foreground window. Disconnect, backgrounding, changes to the connection or trust, and login failure discard it. Server questions and notices are bounded and displayed as plain text. Instructions preserve line breaks. Other control characters and direction overrides are replaced. Answers to those questions are never cached. As with a typed passphrase, Swift strings and framework copies cannot be reliably wiped.
+
+**Test Connection** has a separate in-memory credential store. Ending or cancelling a test discards its password and unlocked keys. The test and folder diagnostics exclude all sign-in responses and server-supplied messages.
 
 ## Secret lifecycle
 
@@ -55,7 +64,7 @@ Importing, unlocking and exporting a key leave copies of it in memory for a mome
 
 - the passphrase's bytes, and the AES key and IV derived from them;
 - the decrypted private section, and the parts of the key taken from it;
-- the decoded file of an unencrypted key, and the bytes read from a chosen key file;
+- the decoded file of an unencrypted key, the PEM conversion buffers, and the bytes read from a chosen key file;
 - the stored form of a key while it is saved or read, and an exported file once the app releases it.
 
 Some copies are outside the app's control and are not wiped:
@@ -70,7 +79,8 @@ So an encrypted key gains the most. The wiping reduces what is left behind, and 
 
 Choose **Settings → SSH Keys → identity → Export Private Key**. Review the protection status, acknowledge the warning, then choose **Authenticate & Save to Files**. Device-owner authentication requires Face ID, Touch ID or the device passcode before Keychain is read. The native Files picker chooses the destination; private bytes are never placed on the clipboard or sent to a sharing service by the app.
 
-- **Imported identities:** export preserves the original OpenSSH file byte-for-byte, including its encryption and passphrase. It does not decrypt the original, export a biometric copy, change the passphrase, or unlock the connection session.
+- **Imported OpenSSH identities:** export preserves the original OpenSSH file byte-for-byte, including its encryption and passphrase. It does not decrypt the original, export a biometric copy, change the passphrase, or unlock the connection session.
+- **Imported PEM identities:** export returns the converted unencrypted OpenSSH file with the same public key and fingerprint.
 - **Generated Ed25519 identities:** export creates a standard **unencrypted** OpenSSH private-key file. RemoteFiles currently does not add a passphrase during export. The acknowledgement explicitly identifies the unencrypted file.
 - **Lifecycle:** the prepared document exists in memory until the native exporter finishes or is cancelled. Backgrounding or dismissing the view cancels authentication and drops the app's document reference. The native exporter manages its own staging; the app requests owner-only permissions and complete file protection on its file wrapper. A chosen Files provider controls protection and synchronization of the destination copy.
 
@@ -152,11 +162,14 @@ On 1 December 2026 an iPhone 17 Pro signed in with each, to two OpenSSH 10.2 ser
 
 **Connection Details**, in a folder's actions menu beside **Disconnect**, shows the key exchange of the open connection, as **Post-quantum** or **Classical**, by its readable and its SSH name. Behind a jump host it shows both hops. A classical jump hop exposes only the outer tunnel, because the server's session inside it has its own key exchange, but it is still shown as classical. The name is the one the SSH stack agreed with the server, recorded for each hop when the connection was set up, and again at any later re-key.
 
-**Require Post-Quantum Key Exchange**, under **Advanced** in the connection form, makes that connection offer only the hybrids, to the server and to its jump host. A server with neither is refused before anything is signed, with a message naming the OpenSSH versions that have them. A server refused for another reason, such as no AES-GCM cipher, gets the usual message, because the SSH stack now says when negotiation failed on the key exchange specifically. **Install Public Key on Server** follows the setting of the connection it was opened for while its server is the target, so the account password is never sent over a classical exchange. The setting is off by default: RemoteFiles always prefers a hybrid, and turning it on only refuses servers that have none.
+**Require Post-Quantum Key Exchange**, under **Advanced** in the connection form, makes that connection offer only the hybrids, to the server and to its jump host. A server with neither is refused before anything is signed, with a message naming the OpenSSH versions that have them. A server refused for another reason, such as no shared cipher, gets the usual message, because the SSH stack now says when negotiation failed on the key exchange specifically. **Install Public Key on Server** follows the setting of the connection it was opened for while its server is the target, so the account password is never sent over a classical exchange. The setting is off by default: RemoteFiles always prefers a hybrid, and turning it on only refuses servers that have none.
 
 RemoteFiles advertises both strict key exchange marker families from the
 [IETF draft](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-strict-kex-03#section-3).
 With a matching peer it checks initial packet order and resets the packet sequence after each
-direction's `NEWKEYS`, including on rekey. The AES-GCM policy applies to every peer.
+direction's `NEWKEYS`, including on rekey. RemoteFiles prefers AES-256-GCM, then AES-128-GCM,
+then `chacha20-poly1305@openssh.com`. ChaCha20-Poly1305 relies on the SSH packet sequence for
+authentication, so RemoteFiles requires strict key exchange for that cipher to prevent prefix
+truncation. Peers without strict key exchange can still use AES-GCM.
 
 ML-KEM-1024 hybrids such as the draft's `mlkem1024nistp384-sha384` give a higher security level, but OpenSSH 10.6 doesn't offer one, so a server would rarely agree.
