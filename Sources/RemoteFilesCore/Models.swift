@@ -481,6 +481,23 @@ public enum RemotePath {
         for scalar in name.unicodeScalars { shown.append(isDirectionControl(scalar) ? "\u{FFFD}" : scalar) }
         return String(shown)
     }
+
+    /// For prompts with limited space, never for a path or an editable field. Count whole Characters,
+    /// including the ellipsis, and don't let a server-supplied line break force an extra line.
+    public static func compactDisplayName(_ name: String, maxCharacters: Int = 24) -> String {
+        let shown = String(displayName(name).map { $0.isNewline ? "\u{FFFD}" : $0 })
+        guard maxCharacters > 0 else { return "" }
+        guard shown.count > maxCharacters else { return shown }
+        guard maxCharacters > 1 else { return "…" }
+        // Reserve half for the ending (including compound extensions like .tar.gz). Give a longer
+        // extension more room if it still leaves a recognisable prefix. A leading dot belongs to it.
+        var tail = maxCharacters / 2
+        if let dot = shown.lastIndex(of: "."), dot != shown.startIndex {
+            let length = shown[dot...].count
+            if length <= maxCharacters - 4 { tail = max(tail, length) }
+        }
+        return "\(shown.prefix(maxCharacters - tail - 1))…\(shown.suffix(tail))"
+    }
 }
 
 /// A path as a dictionary key that tells apart names differing only in Unicode normalisation.

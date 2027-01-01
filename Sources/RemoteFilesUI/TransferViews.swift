@@ -130,17 +130,24 @@ private struct TransferRow: View {
                     .frame(width: iconColumn).accessibilityHidden(true)
                     .contentTransition(.symbolEffect(.replace))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(RemotePath.displayName(item.filename)).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    Text(RemotePath.displayName(item.filename))
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 2).truncationMode(.middle)
                     Text("\(stateText) · \(route)")
                         .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
                     if let origin {
                         Text(origin).font(.footnote).foregroundStyle(.secondary)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1).truncationMode(.middle)
                     }
                 }
-                Spacer(minLength: 8)
-                trailingAction
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer(minLength: 8)
+                    trailingAction
+                }
+            }
+            if dynamicTypeSize.isAccessibilitySize, item.state != .completed {
+                HStack(spacing: 12) { trailingAction }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
             if item.state == .transferring { ThinProgress(fraction: item.progress.fraction) }
             if item.keepsPartialBytes, !item.nameTaken {
@@ -434,14 +441,40 @@ struct TransferConflictPrompt: Identifiable {
     /// Whether what holds a name can give way to what was chosen. A folder never does, and never takes
     /// another's place.
     var canReplace = true
+
+    func title(at size: DynamicTypeSize) -> String {
+        if names.count == 1 {
+            let name = RemotePath.compactDisplayName(names[0], maxCharacters: size.isAccessibilitySize ? 16 : 24)
+            return size.isAccessibilitySize ? "“\(name)” already exists" : "“\(name)” is already in this folder"
+        }
+        let noun = moving ? "items" : "files"
+        return size.isAccessibilitySize ? "\(names.count) \(noun) already exist"
+            : "\(names.count) of these \(noun) are already in this folder"
+    }
+
+    func message(at size: DynamicTypeSize) -> String {
+        // Leave room for all four actions. The title already names a single conflict.
+        var summary = ""
+        if names.count > 1 {
+            let examples = names.prefix(size.isAccessibilitySize ? 1 : 3)
+            summary = examples.map { RemotePath.compactDisplayName($0, maxCharacters: size.isAccessibilitySize ? 16 : 20) }
+                .joined(separator: ", ")
+            if names.count > examples.count { summary += " and \(names.count - examples.count) more" }
+            summary += ". "
+        }
+        if !canReplace { return summary + "Folders can’t replace other items or be replaced. Keep Both adds a number." }
+        return summary + "Replace overwrites existing files. Keep Both adds a number to the name."
+    }
 }
 
 private struct TransferConflictDialog: ViewModifier {
     @Binding var prompt: TransferConflictPrompt?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// Kept while the dialog closes, when the binding is already nil.
     @State private var shown: TransferConflictPrompt?
     @State private var answered = false
     func body(content: Content) -> some View {
+        let title = (prompt ?? shown)?.title(at: dynamicTypeSize) ?? ""
         content
             .onChange(of: prompt?.id) { old, _ in
                 guard let asked = prompt else { return }
@@ -473,25 +506,12 @@ private struct TransferConflictDialog: ViewModifier {
                     Button(shown.names.count == 1 ? "Skip This \(noun)" : "Skip These \(noun)s") { answer { $0.resolve(nil) } }
                 }
                 Button("Cancel", role: .cancel) { answer { $0.cancel() } }
-            } message: { Text(message) }
+            } message: { Text((prompt ?? shown)?.message(at: dynamicTypeSize) ?? "") }
     }
     private func answer(_ act: (TransferConflictPrompt) -> Void) {
         guard !answered, let current = prompt ?? shown else { return }
         answered = true
         act(current)
-    }
-    private var title: String {
-        guard let shown = prompt ?? shown else { return "" }
-        return shown.names.count == 1 ? "“\(RemotePath.displayName(shown.names[0]))” is already in this folder"
-            : "\(shown.names.count) of these \(shown.moving ? "items" : "files") are already in this folder"
-    }
-    private var message: String {
-        guard let shown = prompt ?? shown else { return "" }
-        let listed = shown.names.prefix(3).map { RemotePath.displayName($0) }.joined(separator: ", ")
-        let names = shown.names.count > 1 ? listed + (shown.names.count > 3 ? " and \(shown.names.count - 3) more. " : ". ") : ""
-        guard shown.moving else { return names + "Replace overwrites what is on the server. Keep Both adds a number to the new name." }
-        return names + (shown.canReplace ? "Replace deletes what is there now. Keep Both adds a number to the name of what you move."
-                        : "Keep Both adds a number to the name of what you move. A folder is never replaced, and never takes another item’s place.")
     }
 }
 
@@ -538,7 +558,7 @@ struct TransferDestinationPicker: View {
         return count == 1 ? "Copy Here puts the file in this folder." : "Copy Here puts the files in this folder."
     }
     private var title: String {
-        entries.count == 1 ? "Copy “\(RemotePath.displayName(entries[0].exportFilename ?? entries[0].name))”" : "Copy \(entries.count) Files"
+        entries.count == 1 ? "Copy “\(RemotePath.compactDisplayName(entries[0].exportFilename ?? entries[0].name))”" : "Copy \(entries.count) Files"
     }
     var body: some View {
         NavigationStack(path: $path) { servers }
@@ -632,6 +652,7 @@ private struct TransferDestinationFolder: View {
                     }
                     .padding(.horizontal, 20).padding(.vertical, 10)
                     .background(.bar)
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility2)
                 }
             } else if let error {
                 ContentUnavailableView {

@@ -377,6 +377,45 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         }
     }
 
+    func testLongRenameAndSingleConflictPromptsBoundOnlyTheDisplayedName() {
+        let name = "backup-\u{202E}" + String(repeating: "x", count: 236) + "ab.tar.gz"
+        XCTAssertEqual(name.utf8.count, 255)
+        let prompt = TransferConflictPrompt(names: [name], total: 2, resolve: { _ in }, cancel: {})
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            let display = RemotePath.compactDisplayName(name, maxCharacters: size.isAccessibilitySize ? 16 : 24)
+            let title = prompt.title(at: size)
+            XCTAssertTrue(title.contains("“\(display)”"))
+            XCTAssertLessThanOrEqual(title.count, size.isAccessibilitySize ? 34 : 52)
+            XCTAssertFalse(RemotePath.hasDirectionControl(title))
+            XCTAssertFalse(prompt.message(at: size).contains(display))
+            XCTAssertEqual(RenamePrompt.message(for: name, taken: false, at: size), "Enter a new name for “\(display)”.")
+            XCTAssertEqual(RenamePrompt.message(for: name, taken: true, at: size), "“\(display)” is already in this folder.")
+        }
+        XCTAssertEqual(Array(prompt.names[0].utf8), Array(name.utf8))
+    }
+
+    func testBatchConflictPromptsBoundExamplesAndKeepTheDecisionVisibleInTheText() {
+        let names = ["a", "b", "c"].map { $0 + String(repeating: "x", count: 250) + ".pdf" }
+        var prompt = TransferConflictPrompt(names: names, total: 4, resolve: { _ in }, cancel: {})
+        XCTAssertEqual(prompt.title(at: .large), "3 of these files are already in this folder")
+        let regular = prompt.message(at: .large)
+        for name in names { XCTAssertTrue(regular.contains(RemotePath.compactDisplayName(name, maxCharacters: 20))) }
+        XCTAssertLessThanOrEqual(regular.count, 140)
+        let large = prompt.message(at: .accessibility5)
+        XCTAssertTrue(large.hasPrefix(RemotePath.compactDisplayName(names[0], maxCharacters: 16) + " and 2 more. "))
+        XCTAssertTrue(large.contains("Replace overwrites"))
+        XCTAssertTrue(large.contains("Keep Both"))
+        XCTAssertLessThanOrEqual(large.count, 105)
+
+        prompt.moving = true
+        prompt.canReplace = false
+        XCTAssertEqual(prompt.title(at: .accessibility5), "3 items already exist")
+        let move = prompt.message(at: .accessibility5)
+        XCTAssertTrue(move.contains("Keep Both"))
+        XCTAssertFalse(move.contains("Replace overwrites"))
+        XCTAssertLessThanOrEqual(move.count, 105)
+    }
+
     func testRevealingQuickOpenAndLinkedFilesRespectsBothRoots() async throws {
         let model = try await makeModel(HostService())
         let file = RemoteEntry(name: "note", path: "/srv/sub/note", kind: .file)

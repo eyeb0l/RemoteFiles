@@ -118,8 +118,9 @@ private struct DeleteConfirmation: ViewModifier {
 
 /// Asks for a new name in the system's own alert. The name is checked as it is typed, so Rename is
 /// offered only for one the server could take and the folder doesn't already show.
-private struct RenamePrompt: ViewModifier {
+struct RenamePrompt: ViewModifier {
     @Binding var entry: RemoteEntry?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let taken: (String) -> Bool
     let rename: (RemoteEntry, String) -> Void
     @State private var name = ""
@@ -129,8 +130,12 @@ private struct RenamePrompt: ViewModifier {
     private var problem: String? {
         guard let current = entry ?? shown, name != current.name, !name.isEmpty else { return nil }
         if !UploadRequest.isValidName(name) { return Self.reason(against: name) }
-        if taken(name) { return "“\(RemotePath.displayName(name))” is already in this folder." }
+        if taken(name) { return Self.message(for: name, taken: true, at: dynamicTypeSize) }
         return nil
+    }
+    static func message(for name: String, taken: Bool, at size: DynamicTypeSize) -> String {
+        let shown = RemotePath.compactDisplayName(name, maxCharacters: size.isAccessibilitySize ? 16 : 24)
+        return taken ? "“\(shown)” is already in this folder." : "Enter a new name for “\(shown)”."
     }
     private var canRename: Bool {
         guard let current = entry ?? shown else { return false }
@@ -181,7 +186,7 @@ private struct RenamePrompt: ViewModifier {
                 .disabled(!canRename)
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(problem ?? "Enter a new name for “\(RemotePath.displayName((entry ?? shown)?.name ?? ""))”.")
+                Text(problem ?? Self.message(for: (entry ?? shown)?.name ?? "", taken: false, at: dynamicTypeSize))
             }
     }
 }
@@ -212,7 +217,7 @@ struct MoveDestinationPicker: View {
     }
 
     private var title: String {
-        entries.count == 1 ? "Move “\(RemotePath.displayName(entries[0].name))”" : "Move \(entries.count.formatted()) Items"
+        entries.count == 1 ? "Move “\(RemotePath.compactDisplayName(entries[0].name))”" : "Move \(entries.count.formatted()) Items"
     }
 
     var body: some View {
