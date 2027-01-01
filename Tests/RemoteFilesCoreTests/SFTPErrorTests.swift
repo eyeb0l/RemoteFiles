@@ -8,6 +8,63 @@ import NIOPosix
 final class SFTPErrorTests: XCTestCase {
     private let profile = ConnectionProfile(name: "Files", host: "files.invalid", username: "test", identityID: UUID())
 
+    func testListingFailureKeepsSignInAndOffersHomeOnlyForAnotherPath() {
+        for (cause, reason) in [(RemoteFileError.permissionDenied, "Permission denied."), (.notFound, "Folder not found."),
+                                (.timedOut, "timed out"), (.operationFailed("sign in again"), "could not complete"),
+                                (.authenticationFailed, "could not complete")] {
+            let failure = FolderListingFailure(profile: profile, path: "/projects", stage: .listingDirectory, underlying: cause)
+            XCTAssertTrue(failure.localizedDescription.hasPrefix("Signed in to Files. Could not list /projects: "))
+            XCTAssertTrue(failure.localizedDescription.contains(reason))
+            XCTAssertTrue(failure.canOpenHome)
+            XCTAssertFalse(failure.localizedDescription.contains("authentication"))
+            XCTAssertFalse(failure.localizedDescription.contains("sign in again"))
+        }
+        for path in ["", ".", "./", "~", "~/"] {
+            XCTAssertFalse(FolderListingFailure(profile: profile, path: path, stage: .listingDirectory,
+                                                underlying: RemoteFileError.timedOut).canOpenHome)
+        }
+        for stage in [ConnectionStage.connecting, .hostKeyVerification, .authenticating] {
+            let failure = FolderListingFailure(profile: profile, path: "/projects", stage: stage, underlying: RemoteFileError.timedOut)
+            XCTAssertFalse(failure.canOpenHome)
+            XCTAssertFalse(failure.localizedDescription.contains("Signed in"))
+        }
+    }
+
+    func testListingDiagnosticsIncludeOnlyConnectionFieldsAndControlledErrorSummaries() {
+        var server = profile
+        server.username = "destination-account"
+        server.jumpHost = JumpHost(host: "2001:db8::2", port: 2200, username: "relay-account", identityID: UUID())
+        let secret = "password=hunter2 passphrase=secret -----BEGIN OPENSSH PRIVATE KEY-----"
+        let failure = FolderListingFailure(profile: server, path: "~/Projects", stage: .listingDirectory,
+            underlying: RemoteFileError.operationFailed(secret), destinationKEX: "curve25519-sha256", jumpKEX: "mlkem768x25519-sha256")
+        XCTAssertEqual(failure.diagnostics, """
+        Server: Files
+        Host: files.invalid:22
+        Jump host: [2001:db8::2]:2200
+        Requested path: ~/Projects
+        Stage: listingDirectory
+        KEX: curve25519-sha256
+        Jump KEX: mlkem768x25519-sha256
+        Error: The server could not complete the request.
+        """)
+        XCTAssertFalse(failure.localizedDescription.contains(secret))
+        server.name = "Server\nError: forged"
+        server.host = "sftp://name:hunter2@host"
+        server.jumpHost = nil
+        for error: Error in [IdentityError.unsupportedFormat(secret), RemoteFileError.unavailable(secret),
+                             RemoteFileError.securityFailure(secret), NSError(domain: secret, code: 1)] {
+            let failure = FolderListingFailure(profile: server, path: "/passphrase=secret", stage: .connecting,
+                                               underlying: error)
+            let text = failure.diagnostics
+            XCTAssertFalse(failure.localizedDescription.contains("hunter2"))
+            XCTAssertEqual(text.split(separator: "\n").count, 5)
+            XCTAssertTrue(text.hasPrefix("Server: [redacted]\nHost: [redacted]\nRequested path: [redacted]\nStage: connecting\n"))
+            for privateValue in ["forged", "hunter2", "secret", "PRIVATE KEY", "destination-account", "KEX:", "Jump host:"] {
+                XCTAssertFalse(text.contains(privateValue))
+            }
+        }
+    }
+
     private func status(_ code: SFTPStatusCode) -> SFTPMessage.Status {
         .init(requestId: 1, errorCode: code, message: "raw server diagnostic", languageTag: "")
     }

@@ -347,6 +347,38 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// listing's deadline on slow connections. Lookups already sent still finish.
     static let linkResolutionBudget: Duration = .seconds(3)
 
+    /// A shared SSH attempt may have several waiters. Each read then owns its own stage,
+    /// including a fresh record for a retry so late replies cannot advance the new attempt.
+    fileprivate struct ListingProgress: Sendable {
+        let stage = LockedBox<ConnectionStage>()
+        let verifying = LockedBox<VerifiedHostKey>()
+        let destination: AgreedKeyExchange
+        let jump: AgreedKeyExchange?
+    }
+    private typealias ListingAttempt = LockedBox<ListingProgress>
+
+    public func browseDirectory(profile: ConnectionProfile, path: String,
+                                partial: (@Sendable (DirectorySnapshot) -> Void)?) async throws -> DirectorySnapshot {
+        let attempt = ListingAttempt()
+        do {
+            return try await listDirectory(profile: profile, path: path, partial: partial, resolvesLinks: true,
+                                           role: .foreground, browsing: attempt)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            let progress = attempt.value
+            let stage: ConnectionStage
+            switch error {
+            case is HostTrustError: stage = .hostKeyVerification
+            case is IdentityError, is ConnectionIdentityUnlockRequired: stage = .authenticating
+            default: stage = progress?.stage.value ?? progress?.verifying.value?.stage ?? .connecting
+            }
+            throw FolderListingFailure(profile: profile, path: path, stage: stage, underlying: error,
+                                       destinationKEX: progress?.destination.value, jumpKEX: progress?.jump?.value)
+        }
+    }
+
     public func listDirectory(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         try await listDirectory(profile: profile, path: path, partial: nil, resolvesLinks: true, role: .foreground)
     }
@@ -370,12 +402,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     private func listDirectory(profile: ConnectionProfile, path: String, partial: (@Sendable (DirectorySnapshot) -> Void)?,
-                               resolvesLinks: Bool, role: SFTPChannelRole) async throws -> DirectorySnapshot {
-        let session = try await session(for: profile)
+                               resolvesLinks: Bool, role: SFTPChannelRole, browsing: ListingAttempt? = nil) async throws -> DirectorySnapshot {
+        let session = try await session(for: profile, browsing: browsing)
         // Only the latest run reports rows: `performRead` may give one up and start again on another connection.
         let latestRun = LockedBox<UUID>()
         // A very large folder may take longer than one deadline: `progress` makes it run out only when replies stop.
-        let result = try await performRead(session: session, role: role) { sftp, closes, progress in
+        let result = try await performRead(session: session, role: role, browsing: browsing) { sftp, closes, progress in
             let run = UUID()
             latestRun.set(run)
             let partial = partial.map { report in { @Sendable (rows: DirectorySnapshot) in if latestRun.value == run { report(rows) } } }
@@ -414,7 +446,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private nonisolated static func snapshot(_ path: String, sftp: SFTPClient, readWindow: Int, metadataLimit: Int,
                                              progress: DeadlineExtension?, closes: DeferredCloses?,
                                              partial: (@Sendable (DirectorySnapshot) -> Void)?, resolvesLinks: Bool) async throws -> DirectorySnapshot {
-        let requested = try validated(path)
+        let requested = try await directoryPath(path, sftp: sftp)
         // The server resolves both requests from the same path. If REALPATH fails, the listing still
         // drains and closes its handle.
         let resolved = sftp.sendRealPath(atPath: requested)
@@ -813,7 +845,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         return try await performRead(session: session) { sftp, _, _ in
             // Two round trips: the root and the document are asked for together, then the target and what it is.
             // Each answer is judged in the order that makes it safe, the boundary first.
-            let rootPath = sftp.sendRealPath(atPath: try Self.validated(profile.startingDirectory))
+            let rootPath = sftp.sendRealPath(atPath: try await Self.directoryPath(profile.startingDirectory, sftp: sftp))
             let documentCanonical = sftp.sendRealPath(atPath: try Self.validated(documentPath))
             let root = try await rootPath.get()
             let document = try await documentCanonical.get()
@@ -881,13 +913,17 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     /// With `silent`, opens the connection that may take its place, leaving it in use meanwhile.
-    private func session(for profile: ConnectionProfile, replacing silent: (session: LiveSession, since: ContinuousClock.Instant)? = nil) async throws -> LiveSession {
+    private func session(for profile: ConnectionProfile, replacing silent: (session: LiveSession, since: ContinuousClock.Instant)? = nil,
+                         browsing: ListingAttempt? = nil) async throws -> LiveSession {
         try Task.checkCancellation()
         guard profile.hasValidSSHEndpoints else {
             throw RemoteFileError.operationFailed("Enter a valid hostname, username, and port from 1 to 65535 for both endpoints.")
         }
         if silent == nil, let active, active.profile == profile, !active.control.isCancelled, active.client.isConnected { return active }
-        if let pending, pending.profile == profile, pending.join() { return try await session(from: pending) }
+        if let pending, pending.profile == profile, pending.join() {
+            browsing?.set(pending.progress)
+            return try await session(from: pending)
+        }
         // Retire a previous endpoint without clearing an identity the UI has just
         // unlocked for this attempt. Explicit disconnect/backgrounding clears it.
         if silent == nil { closeTransport(reconnecting: profile) }
@@ -898,6 +934,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let timeout = timeoutSeconds
         let destinationKey = VerifiedHostKey(), jumpHostKey = profile.jumpHost == nil ? nil : VerifiedHostKey()
         let destinationExchange = AgreedKeyExchange(), jumpExchange = profile.jumpHost == nil ? nil : AgreedKeyExchange()
+        let progress = ListingProgress(destination: destinationExchange, jump: jumpExchange)
+        progress.verifying.set(jumpHostKey ?? destinationKey)
+        browsing?.set(progress)
         let arrivals = ConnectionArrivals()
         let connecting = Task<LiveSession, Error> {
             // Unlock both keys before opening sockets. Each error carries the identity needing UI.
@@ -938,6 +977,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                                                                             trusted: HostEndpoint(host: hop.host, port: hop.port), verified: jumpHostKey,
                                                                             exchange: jumpExchange))
                         bastion = jump
+                        progress.verifying.set(destinationKey)
                         try Task.checkCancellation()
                         client = try await jump.jump(to: destination)
                     } else {
@@ -961,7 +1001,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
         }
 
-        let attempt = ConnectionAttempt(profile: profile, control: control, connecting: connecting, arrivals: arrivals, replacing: silent)
+        let attempt = ConnectionAttempt(profile: profile, control: control, connecting: connecting, arrivals: arrivals, progress: progress, replacing: silent)
         pending = attempt
         return try await session(from: attempt)
     }
@@ -1119,13 +1159,13 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     ///
     /// Both attempts, and connecting in between, share one deadline. When it runs out, a connection still opening
     /// carries on for the next request, if the server is answering it.
-    private func performRead<T: Sendable>(session: LiveSession, role: SFTPChannelRole = .foreground,
+    private func performRead<T: Sendable>(session: LiveSession, role: SFTPChannelRole = .foreground, browsing: ListingAttempt? = nil,
                                           operation: @escaping @Sendable (SFTPClient, DeferredCloses, DeadlineExtension) async throws -> T) async throws -> T {
         let budget = ReadBudget()
         guard role == .foreground else { return try await attemptRead(on: session, role: role, budget: budget, operation: operation) }
         let started = ContinuousClock.now, closings = requestedClosings
         let outcome = FirstOutcome<ReadAttempt<T>>()
-        let first = Task { try await self.attemptRead(on: session, budget: budget, operation: operation) }
+        let first = Task { try await self.attemptRead(on: session, budget: budget, browsing: browsing, operation: operation) }
         let watch = Task {
             if try await self.replaceIfSilent(session, since: started) { outcome.resolve(.success(.repeatable(nil))) }
         }
@@ -1154,15 +1194,18 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             throw RemoteFileError.timedOut
         }
         // The replacement, now in use, or a connection opened because the old one ended. Once: it isn't raced again.
+        let original = browsing?.value
         let connecting = Task {
             guard closings == requestedClosings else { throw RemoteFileError.connectionEnded }
-            return try await self.session(for: session.profile)
+            return try await self.session(for: session.profile, browsing: browsing)
         }
         let replacement: LiveSession
         do {
             replacement = try await Self.detachedDeadline(seconds: timeoutSeconds, from: budget.start(), onTimeout: {}) { try await connecting.value }
         } catch RemoteFileError.timedOut {
             if !isConnecting(to: session.profile) { connecting.cancel() }
+            // If reporting the first failure, keep that attempt's stage and exchange too.
+            if reason != nil, let original { browsing?.set(original) }
             throw reason ?? RemoteFileError.timedOut
         } catch {
             connecting.cancel()
@@ -1172,7 +1215,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let listening = Task { if try await self.isSilent(replacement, since: again) { silent.set() } }
         defer { listening.cancel() }
         do {
-            return try await attemptRead(on: replacement, budget: budget, repeats: true, operation: operation)
+            return try await attemptRead(on: replacement, budget: budget, repeats: true, browsing: browsing, operation: operation)
         } catch RemoteFileError.timedOut {
             // Dead too, so the next request connects at once.
             if silent.isSet, replacement.arrivals.areSilent(since: again), active === replacement { retire(replacement) }
@@ -1184,9 +1227,19 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private enum ReadAttempt<T: Sendable>: Sendable { case answered(T), repeatable(Error?) }
 
     private func attemptRead<T: Sendable>(on session: LiveSession, role: SFTPChannelRole = .foreground, budget: ReadBudget, repeats: Bool = false,
+                                          browsing: ListingAttempt? = nil,
                                           operation: @escaping @Sendable (SFTPClient, DeferredCloses, DeadlineExtension) async throws -> T) async throws -> T {
         let progress = DeadlineExtension()
-        return try await perform(session: session, role: role, progress: progress, budget: budget, repeats: repeats) { try await operation($0, $1, progress) }
+        let listing = browsing.map { attempt in
+            let current = ListingProgress(destination: session.destinationExchange, jump: session.jumpExchange)
+            current.stage.set(.openingSFTP)
+            attempt.set(current)
+            return current
+        }
+        return try await perform(session: session, role: role, progress: progress, budget: budget, repeats: repeats) {
+            listing?.stage.set(.listingDirectory)
+            return try await operation($0, $1, progress)
+        }
     }
 
     /// Whether a connection is being opened that the server answered lately. One that has gone silent as well would
@@ -1788,6 +1841,22 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             // A connection already being opened to replace it is what the next request needs.
             if pending == nil { closeTransport(reconnecting: session.profile) } else { active = nil; session.control.close() }
         }
+    }
+
+    /// Only the remote SFTP working directory defines home. Split on separator bytes
+    /// so a combining mark next to a slash cannot hide a parent component.
+    private nonisolated static func directoryPath(_ path: String, sftp: SFTPClient) async throws -> String {
+        let requested = try validated(path)
+        guard requested.utf8.first == 0x7E else { return requested }
+        let names = RemotePath.components(of: requested)
+        guard names.first == "~", !RemotePath.hasDoubledSeparator(requested),
+              !names.dropFirst().contains(where: RemotePath.isDotName) else { throw RemoteFileError.invalidPath }
+        // For bare ~ the caller can issue REALPATH "." alongside OPENDIR or the document lookup.
+        if names.count == 1 { return "." }
+        let home = try await sftp.sendRealPath(atPath: ".").get()
+        guard RemotePath.isAbsolute(home), !home.utf8.contains(0), !RemotePath.hasDoubledSeparator(home),
+              !RemotePath.components(of: home).contains(where: RemotePath.isDotName) else { throw RemoteFileError.invalidPath }
+        return RemotePath.appending(names.dropFirst().joined(separator: "/"), to: home)
     }
 
     nonisolated static func validated(_ path: String) throws -> String {
@@ -3032,6 +3101,7 @@ struct TrustValidator: NIOSSHClientServerAuthenticationDelegate {
     func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
         // The event loop receives a promise immediately. Key lookup never blocks it,
         // and unknown/changed keys fail before NIOSSH can offer user authentication.
+        verified?.beginVerification()
         validationCompletePromise.completeWithTask {
             let accepted = try await store.validate(endpoint: endpoint, publicKey: hostKey)
             verified?.record(accepted)
@@ -3046,6 +3116,12 @@ final class VerifiedHostKey: @unchecked Sendable {
     private let lock = NSLock()
     private var key: HostKeyDetails?
     private var conflicting = false
+    private var checking = false
+    func beginVerification() { lock.withLock { checking = true } }
+    /// Only consulted during login, for the hop currently being opened.
+    var stage: ConnectionStage {
+        lock.withLock { key != nil ? .authenticating : checking ? .hostKeyVerification : .connecting }
+    }
     var value: HostKeyDetails? { lock.withLock { conflicting ? nil : key } }
     func record(_ accepted: HostKeyDetails) {
         lock.withLock {
@@ -3113,6 +3189,7 @@ final class SocketControl: @unchecked Sendable {
 private final class ConnectionAttempt: @unchecked Sendable {
     let profile: ConnectionProfile
     let connecting: Task<LiveSession, Error>
+    let progress: SFTPRemoteFileService.ListingProgress
     let started = Date()
     let arrivals: ConnectionArrivals
     /// The connection this one takes the place of if it stays silent until this one is ready.
@@ -3123,7 +3200,8 @@ private final class ConnectionAttempt: @unchecked Sendable {
     private var finished = false
     private var abandoned = false
     init(profile: ConnectionProfile, control: SocketControl, connecting: Task<LiveSession, Error>, arrivals: ConnectionArrivals,
-         replacing: (session: LiveSession, since: ContinuousClock.Instant)?) {
+         progress: SFTPRemoteFileService.ListingProgress, replacing: (session: LiveSession, since: ContinuousClock.Instant)?) {
+        self.progress = progress
         self.profile = profile; self.control = control; self.connecting = connecting; self.arrivals = arrivals; self.replacing = replacing
     }
     var waiterCount: Int { lock.withLock { waiters } }

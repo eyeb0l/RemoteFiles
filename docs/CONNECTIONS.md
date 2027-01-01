@@ -32,7 +32,7 @@ Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.
 
 3. **Check the network route.** For example, to use Tailscale away from home, install and sign in independently on both devices, then use the server's MagicDNS hostname or Tailscale IP. Tailnet policy must permit the SSH port (22 by default). This is ordinary OpenSSH over Tailscale, not the separate Tailscale SSH service; no router port forwarding is needed. RemoteFiles uses the network path iOS provides to the hostname you enter.
 
-4. **Enter connection details.** Enter a display name, the hostname or IP address alone, the account username and an SSH key. Leave out URL schemes and `user@`. Set the SSH port (1–65535) and any jump host under **Advanced**. If **Save** is unavailable, check the hints beside the fields and below **Advanced**. The optional starting directory takes an absolute path. An empty starting directory uses the server's default directory; literal `~` is not expanded locally.
+4. **Enter connection details.** Enter a display name, the hostname or IP address alone, the account username and an SSH key. Leave out URL schemes and `user@`. Set the SSH port (1–65535) and any jump host under **Advanced**. If **Save** is unavailable, check the hints beside the fields and below **Advanced**. Use an absolute path for the starting directory, or leave it empty to open the server's default directory. `~` and `~/` also open that directory. For `~/Projects`, RemoteFiles asks the SFTP server for the account's home with `REALPATH "."` and opens `Projects` there. It rejects other accounts’ names such as `~alex`, doubled slashes and `.` or `..` components in a home-relative path.
 
 5. **Verify the host.** Compare the displayed server SHA-256 fingerprint through a trusted channel before accepting it. For example, on an OpenSSH server:
 
@@ -45,6 +45,10 @@ Browsing is read only; [renaming, moving, deleting and editing](FILE_MANAGEMENT.
 6. **Open a file.** Open a folder and choose **Folder actions → Add Favourite**. Open a `.md` report and try **Rendered / Source**, **Copy Source** and **Refresh** from its actions menu.
 
 ## If a connection fails
+
+The folder screen distinguishes connecting, checking the host key, signing in, opening SFTP and listing a folder. If sign-in succeeded but the starting folder is missing or unreadable, **Open Home** opens the server's default directory without changing the saved path. Use **Edit Connection** to change that path or **Try Again** to repeat the request.
+
+**Copy Diagnostics** copies the server name, host and port, any jump host and port, requested path, failed stage, known key exchange algorithms and a short error summary. Check the server names and path before sharing. The report omits account fields, credentials, key material and raw server messages.
 
 SSH login uses the configured connection timeout, including when connecting through a jump host. The first connection on a local network may require iOS Local Network permission. A timeout alone does not tell you what failed. Check that the server is awake, SSH and SFTP are running, the hostname and port are correct, any VPN or tunnel is connected, network policy permits access, and the app has Local Network permission if needed. If you declined it, turn RemoteFiles on in Settings → Privacy & Security → Local Network.
 

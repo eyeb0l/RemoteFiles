@@ -243,6 +243,23 @@ struct FolderView: View {
         _lastSessionRevision = State(initialValue: model.sessionRevision)
     }
     var path: String { listing?.path ?? requestedPath }
+    @State private var recovery: Recovery?
+
+    /// Keep only presentation data in the view. The original cause still drives the
+    /// trust and unlock sheets, listing invalidation and transport failure handling.
+    struct Recovery {
+        let home: AppModel.Route?
+        let diagnostics: String
+
+        @MainActor init(_ failure: FolderListingFailure, model: AppModel, profile: ConnectionProfile) {
+            home = failure.canOpenHome ? .folder(profile.id, "") : nil
+            diagnostics = failure.diagnostics
+            if failure.stage.signedIn { model.markConnected(profile.id) }
+            else if model.connectionStates[profile.id] == "Connecting…" { model.connectionStates[profile.id] = nil }
+            model.handle(failure.underlying, profile: profile)
+        }
+    }
+
     private var sortOrder: FolderSortOrder { sort.order }
     private var folderEmpty: (title: String, symbol: String, detail: String) {
         filter.isEmpty ? ("This folder is empty", "folder", "Pull down to check for new files.")
@@ -257,7 +274,20 @@ struct FolderView: View {
                 ContentUnavailableView {
                     Label("Couldn’t open folder", systemImage: "folder.badge.questionmark")
                 } description: { Text(error ?? "Check the connection, then try again.") }
-                actions: { Button("Try Again") { refreshID += 1 }.buttonStyle(.bordered) }
+                actions: {
+                    VStack {
+                        Button("Try Again") { refreshID += 1 }.buttonStyle(.borderedProminent)
+                        if let home = recovery?.home {
+                            Button("Open Home") {
+                                if let workspaceNavigate { workspaceNavigate(home) } else { model.routes.append(home) }
+                            }
+                        }
+                        if !model.demo { Button("Edit Connection") { model.sheet = .connection(profile.id) } }
+                        if let diagnostics = recovery?.diagnostics {
+                            Button("Copy Diagnostics") { UIPasteboard.general.string = diagnostics }
+                        }
+                    }.buttonStyle(.bordered)
+                }
             } else if searchingSubfolders {
                 subfolderResults
             } else {
@@ -1063,6 +1093,7 @@ struct FolderView: View {
         }
     }
     private func reload() async {
+        recovery = nil
         guard !model.isDisconnecting else { loading = false; return }
         // Going to the background isn't a failure of a folder still on screen.
         guard model.isForeground else {
@@ -1099,8 +1130,10 @@ struct FolderView: View {
             guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }
             if !Task.isCancelled && !(error is CancellationError) {
                 self.error = error.localizedDescription
-                if model.isSecurityError(error) { listing = nil; setVisible([]) }
-                model.handle(error, profile: profile)
+                let failure = error as? FolderListingFailure
+                if model.isSecurityError(failure?.underlying ?? error) { listing = nil; setVisible([]) }
+                if let failure { recovery = Recovery(failure, model: model, profile: profile) }
+                else { model.handle(error, profile: profile) }
             } else if model.connectionStates[profile.id] == "Connecting…" {
                 // Leaving a folder cancels its connection, so don't keep saying one is under way.
                 model.connectionStates[profile.id] = nil
@@ -1111,15 +1144,15 @@ struct FolderView: View {
     /// With nothing on screen yet, shows rows as they arrive rather than a spinner until the last one.
     /// A folder already on screen keeps its complete rows until the new ones are complete.
     private func listShowingPartialRows(token: UUID) async throws -> DirectorySnapshot {
-        guard listing == nil, let progressive = model.service as? any ProgressiveFolderListing else {
-            return try await model.service.listDirectory(profile: profile, path: requestedPath)
+        guard listing == nil else {
+            return try await model.service.browseDirectory(profile: profile, path: requestedPath, partial: nil)
         }
         let gate = PartialListingGate()
         // Rows overtaken while the previous ones were being prepared are skipped.
         let (partial, continuation) = AsyncStream<DirectorySnapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
         defer { continuation.finish() }
         Task { for await snapshot in partial { await showPartialRows(snapshot, token: token) } }
-        return try await progressive.listDirectory(profile: profile, path: requestedPath) { snapshot in
+        return try await model.service.browseDirectory(profile: profile, path: requestedPath) { snapshot in
             if gate.shouldShow(count: snapshot.entries.count) { continuation.yield(snapshot) }
         }
     }
