@@ -894,7 +894,7 @@ protocol FolderMarkerDrainObserver: Sendable {
 /// confirmation uses two, but retirement or conflict diagnosis can use three.
 /// Include setup and queueing in the observation. A whole warm cohort can
 /// subsequently show that the first call paid a one-off connection cost.
-private func serialProbeLimit(elapsed: Duration, requests: Int) -> Int {
+func serialProbeLimit(elapsed: Duration, requests: Int) -> Int {
     [64, 32, 16, 8, 4, 2].first { elapsed <= .seconds(10) * requests / (3 * $0) } ?? 1
 }
 

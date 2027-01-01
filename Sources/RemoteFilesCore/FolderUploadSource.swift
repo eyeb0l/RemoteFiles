@@ -43,8 +43,13 @@ struct FolderUploadPath: Sendable {
             // would only protect its final component.
             let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | options)
             guard fd >= 0 else {
-                if errno == ELOOP || errno == ENOTDIR { throw RemoteUploadError.sourceChanged }
-                throw RemoteUploadError.sourceUnavailable
+                switch errno {
+                case ELOOP, ENOTDIR: throw RemoteUploadError.sourceChanged
+                // Too many open files is no evidence about this one.
+                case EMFILE: throw POSIXError(.EMFILE)
+                case ENFILE: throw POSIXError(.ENFILE)
+                default: throw RemoteUploadError.sourceUnavailable
+                }
             }
             return fd
         }

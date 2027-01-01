@@ -1668,3 +1668,429 @@ extension FolderUploadRecoveryTests {
     }
     #endif
 }
+
+// Review a whole cohort, as after a folder upload that stopped with many files in doubt.
+extension FolderUploadRecoveryTests {
+    private enum State: CaseIterable { case final, part, both, absent }
+
+    /// Small files in every state. Returns what a review must report for each.
+    private func cohort(_ count: Int, in fixture: Fixture, states: [State] = State.allCases,
+                        bytes: Int = 3) throws -> (members: [FolderMember], expected: [UUID: FolderPublicationResult]) {
+        var members = [FolderMember](), expected = [UUID: FolderPublicationResult]()
+        for index in 0..<count {
+            let state = states[index % states.count], data = Data(repeating: UInt8(index), count: bytes)
+            let member = try fixture.member("file \(index)", data)
+            if state == .final || state == .both { try data.write(to: fixture.final(member)) }
+            if state == .part || state == .both { try data.write(to: fixture.part(member)) }
+            members.append(member)
+            expected[member.id] = state == .final || state == .both ? .identical : .absent
+        }
+        return (members, expected)
+    }
+
+    private func parts(_ members: [FolderMember], in fixture: Fixture) -> Set<UUID> {
+        Set(members.filter { FileManager.default.fileExists(atPath: fixture.part($0).path) }.map(\.id))
+    }
+
+    func testReviewReadsAndRemovesEveryNameOnOneFileChannel() async throws {
+        let fixture = try await fixture(), (members, expected) = try cohort(40, in: fixture)
+        let before = await fixture.service.host.metrics()
+        let result = try await fixture.reconcile(members)
+        let after = await fixture.service.host.metrics()
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+        XCTAssertEqual(after.sftpChannels - before.sftpChannels, 1)
+        XCTAssertEqual(after.connections, 1)
+    }
+
+    private func files(_ sizes: [UInt64]) -> [FolderMember] {
+        sizes.enumerated().map { FolderMember(path: "\($0.offset)", kind: .file, size: $0.element) }
+    }
+
+    func testReviewWindowFollowsTheTimeOfWholeChecks() {
+        let many = files(Array(repeating: 0, count: 160))[...]
+        var window = FolderReviewWindow(removing: false)
+        XCTAssertEqual(window.next(many).count, 1)
+        window.finished(files: 0, checks: 0, bytes: 0, in: .zero)
+        XCTAssertEqual(window.width, 1, "Checks cut short prove nothing")
+        for width in [2, 4, 8, 16, 16] {
+            window.finished(files: window.width, checks: window.width, bytes: 0, in: .milliseconds(300))
+            XCTAssertEqual(window.next(many).count, width)
+        }
+        window.finished(files: 1, checks: 1, bytes: 0, in: .milliseconds(1))
+        XCTAssertEqual(window.width, 16, "A short last group is no reason to narrow")
+        // 16 together that took as long as 16 in turn.
+        window.finished(files: 16, checks: 16, bytes: 0, in: .seconds(16))
+        XCTAssertEqual(window.width, 8)
+        window.finished(files: 8, checks: 8, bytes: 0, in: .seconds(8))
+        XCTAssertEqual(window.width, 8)
+        window.finished(files: 1, checks: 1, bytes: 0, in: .seconds(11))
+        XCTAssertEqual(window.width, 1)
+
+        window = FolderReviewWindow(removing: false)
+        for _ in 0..<5 { window.finished(files: window.width, checks: window.width, bytes: 0, in: .zero) }
+        window.refused(16)
+        window.finished(files: 8, checks: 8, bytes: 0, in: .zero)
+        XCTAssertEqual(window.width, 8, "A server that refused more must not be asked again")
+
+        // The five seconds a cancelled REMOVE has to settle must cover them all.
+        window = FolderReviewWindow(removing: true)
+        for _ in 0..<4 { window.finished(files: window.width, checks: window.width, bytes: 0, in: .milliseconds(500) * window.width) }
+        XCTAssertEqual(window.width, 4)
+    }
+
+    func testReviewWindowEarnsItsBytesAndReadsALargerFileAlone() {
+        var window = FolderReviewWindow(removing: false)
+        func widen() { for _ in 0..<5 { window.finished(files: window.width, checks: window.width, bytes: 0, in: .zero) } }
+        widen()
+        func together(_ sizes: [UInt64]) -> Int { window.next(files(sizes)[...]).count }
+        let start: UInt64 = 64 << 10, most: UInt64 = 1 << 20
+        XCTAssertEqual(together([start - 1, 1, 0, 1]), 3)
+        XCTAssertEqual(together([start + 1, 0]), 1)
+        XCTAssertEqual(together([0, start + 1]), 1)
+        window.finished(files: 16, checks: 16, bytes: start / 2 - 1, in: .seconds(1))
+        XCTAssertEqual(together([start, 1]), 1, "Fewer bytes than half prove nothing about more")
+        for _ in 0..<6 {
+            window.finished(files: 16, checks: 16, bytes: most, in: .seconds(1))
+        }
+        XCTAssertEqual(together([most, 1]), 1)
+        XCTAssertEqual(together([most - 1, 1, 1]), 2)
+        window.finished(files: 16, checks: 16, bytes: most, in: .seconds(11))
+        widen()
+        XCTAssertEqual(together([most / 2, 1]), 1)
+        XCTAssertEqual(together([most / 2 - 1, 1, 1]), 2)
+    }
+
+    /// The longest that any file waits on a server, or a route, that handles
+    /// one file at a time and takes `cost` for each.
+    private func longestWait(_ sizes: [UInt64], cost: (_ index: Int, _ size: UInt64) -> Duration) -> Duration {
+        var window = FolderReviewWindow(removing: false), waiting = files(sizes)[...], index = 0, longest = Duration.zero
+        while !waiting.isEmpty {
+            let group = window.next(waiting)
+            waiting = waiting.dropFirst(group.count)
+            var elapsed = Duration.zero, bytes: UInt64 = 0
+            for file in group {
+                elapsed += cost(index, file.size ?? 0)
+                bytes += file.size ?? 0
+                index += 1
+            }
+            longest = max(longest, elapsed)
+            window.finished(files: group.count, checks: group.count, bytes: bytes, in: elapsed)
+        }
+        return longest
+    }
+
+    func testReviewWindowKeepsEveryFileFarFromTheIdleLimit() {
+        // A fast route limited to 16 KiB a second.
+        func throttled(_ index: Int, _ size: UInt64) -> Duration { .milliseconds(5) + .seconds(1) * Double(size) / 16384 }
+        for small in [1, 2, 3, 31, 63, 96] {
+            let sizes = Array(repeating: UInt64(3), count: small) + Array(repeating: UInt64(32 << 10), count: 32)
+            XCTAssertLessThan(longestWait(sizes, cost: throttled), .seconds(25), "After \(small) small files")
+        }
+        // Only the first files open quickly.
+        for quick in 1...3 {
+            let wait = longestWait(Array(repeating: 3, count: 33)) { index, _ in index < quick ? .milliseconds(5) : .seconds(2) }
+            XCTAssertLessThan(wait, .seconds(25), "After \(quick) quick files")
+        }
+        // The widest group can be the first to meet a server that has turned slow.
+        for quick in [31, 32, 63, 96] {
+            let wait = longestWait(Array(repeating: 3, count: quick + 64)) { index, _ in index < quick ? .milliseconds(5) : .seconds(2) }
+            XCTAssertLessThan(wait, .seconds(35), "After \(quick) quick files")
+        }
+    }
+
+    #if os(macOS)
+    /// Leaves this process room for only a few more descriptors. Those already
+    /// open stay open, whatever their number.
+    private func withSpareDescriptors<T>(_ spare: Int, _ body: () async throws -> T) async throws -> T {
+        var original = rlimit()
+        XCTAssertEqual(getrlimit(RLIMIT_NOFILE, &original), 0)
+        var limits = original, free = 0, limit: Int32 = 0
+        while free < spare || fcntl(limit, F_GETFD) != -1 {
+            if fcntl(limit, F_GETFD) == -1 { free += 1 }
+            limit += 1
+        }
+        limits.rlim_cur = rlim_t(limit)
+        XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &limits), 0)
+        defer { XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &original), 0) }
+        return try await body()
+    }
+
+    func testReviewUsesFewerFilesWhenThisDeviceHasFewDescriptorsLeft() async throws {
+        let fixture = try await fixture(), (members, expected) = try cohort(60, in: fixture, states: [.both])
+        let result = try await withSpareDescriptors(7) { try await fixture.reconcile(members) }
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    func testNoDescriptorsLeftStopsTheReviewWithoutAConflict() async throws {
+        let fixture = try await fixture(), (members, expected) = try cohort(3, in: fixture, states: [.both])
+        do {
+            _ = try await withSpareDescriptors(0) { try await fixture.reconcile(members) }
+            XCTFail("A file that could not be opened here was compared")
+        } catch let error as POSIXError { XCTAssertEqual(error.code, .EMFILE) }
+        XCTAssertEqual(parts(members, in: fixture).count, members.count)
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+    }
+
+    private func checkReview(sessions: Int) async throws {
+        let (port, _) = try await startLimitedSSHD(sessions: sessions)
+        let fixture = try await fixture(port: port), (members, expected) = try cohort(24, in: fixture)
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+        // The channel must also serve the uploads that follow a review.
+        let member = try XCTUnwrap(members.last), trace = UploadTrace(fixture.part(member), reviewed: true)
+        XCTAssertEqual(expected[member.id], .absent)
+        _ = try await fixture.put(member, resume: false, trace: trace)
+        trace.check(.publication, after: [.writing, .publishing], completed: true)
+        let connections = await fixture.service.host.metrics().connections
+        XCTAssertEqual(connections, 1)
+    }
+
+    func testReviewOfManyFilesOnAServerWithOneChannel() async throws { try await checkReview(sessions: 1) }
+    func testReviewOfManyFilesOnAServerWithTwoChannels() async throws { try await checkReview(sessions: 2) }
+
+    /// An SFTP server that takes one request at a time, in order, and records each as it does.
+    private struct SerialServer {
+        enum Kind: UInt8 { case open = 3, close = 4, read = 5, opendir = 11, remove = 13 }
+        let port: Int, directory: URL
+        private var log: URL { directory.appendingPathComponent("requests") }
+        var paused: Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent("paused").path) }
+        func resume() { _ = FileManager.default.createFile(atPath: directory.appendingPathComponent("go").path, contents: nil) }
+
+        /// Each row is the server process, one for a channel, and the request.
+        func requests() throws -> [(channel: Substring, kind: UInt8)] {
+            try String(contentsOf: log, encoding: .utf8).split(separator: "\n").compactMap { line in
+                let fields = line.split(separator: " ")
+                return fields.count == 2 ? UInt8(fields[1]).map { (fields[0], $0) } : nil
+            }
+        }
+        func count(_ kind: Kind) throws -> Int { try requests().filter { $0.kind == kind.rawValue }.count }
+        /// The most handles that one channel had asked for and not yet given up.
+        func mostHandles() throws -> Int {
+            var open = [Substring: Int](), most = 0
+            for (channel, kind) in try requests() {
+                switch Kind(rawValue: kind) {
+                case .open, .opendir: open[channel, default: 0] += 1
+                case .close: open[channel, default: 0] -= 1
+                default: continue
+                }
+                most = max(most, open[channel] ?? 0)
+            }
+            return most
+        }
+    }
+
+    /// `onRemove` is Perl, run with $n as the number of this REMOVE on any channel, counted
+    /// from 1, and $behind as the number of those that already wait behind it.
+    private func startSerialServer(delaying kind: SerialServer.Kind? = nil, by delay: Double = 0,
+                                   onRemove: String = "", setup: String = "") async throws -> SerialServer {
+        let directory = URL(fileURLWithPath: try OpenSSHFixture().directory)
+            .appendingPathComponent("serial-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let filter = directory.appendingPathComponent("filter.pl"), script = directory.appendingPathComponent("sftp")
+        try """
+        use strict; use Time::HiRes qw(sleep time);
+        my $dir = "\(directory.path)";
+        $SIG{PIPE} = "IGNORE";
+        open(my $log, ">>", "$dir/requests") or die; select($log); $| = 1;
+        open(my $server, "|-", "/usr/libexec/sftp-server") or die; binmode $server; binmode STDIN;
+        select($server); $| = 1;
+        my ($data, $ended, @queue) = ("", 0);
+        # Take requests as they come, until a time or until there is one, to know what waits behind each.
+        sub receive { my $until = shift;
+          while (!$ended) {
+            my $left = defined $until ? $until - time() : @queue ? 0 : undef;
+            my $ready = ""; vec($ready, 0, 1) = 1;
+            last if !select($ready, undef, undef, defined $left && $left < 0 ? 0 : $left);
+            $ended = !sysread(STDIN, $data, 65536, length($data));
+            while (length($data) >= 4 && length($data) >= 4 + unpack("N", $data)) {
+              push @queue, substr($data, 0, 4 + unpack("N", $data), ""); }
+          } }
+        while (1) {
+          receive(); exit if !@queue;
+          my $request = shift(@queue); my $kind = ord(substr($request, 4));
+          print $log "$$ $kind\\n";
+          if ($kind == \(kind?.rawValue ?? 0)) {
+            my $until = time() + \(delay); receive($until);
+            # A closed channel ends the wait for requests, not the server's work on this one.
+            my $left = $until - time(); sleep($left) if $left > 0;
+          }
+          if ($kind == 13) {
+            open(my $seen, "<", "$dir/requests"); my $n = grep { / 13$/ } <$seen>;
+            my $behind = grep { ord(substr($_, 4)) == 13 } @queue;
+            \(onRemove)
+          }
+          print $server $request;
+        }
+        """.write(to: filter, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n\(setup)\nexec /usr/bin/perl '\(filter.path)'\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let (port, _) = try await startLimitedSSHD(sessions: 10, options: ["ForceCommand=" + script.path])
+        return SerialServer(port: port, directory: directory)
+    }
+
+    func testReviewComparesSmallFilesTogetherButNeverMoreThan16() async throws {
+        let server = try await startSerialServer(delaying: .open, by: 0.002)
+        let fixture = try await fixture(port: server.port), (members, expected) = try cohort(128, in: fixture)
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        let most = try server.mostHandles()
+        XCTAssertGreaterThan(most, 4)
+        XCTAssertLessThanOrEqual(most, 16)
+    }
+
+    func testReviewKeepsFilesReadTogetherWithinOneMebibyte() async throws {
+        let server = try await startSerialServer(delaying: .open, by: 0.002)
+        let fixture = try await fixture(port: server.port)
+        let (members, expected) = try cohort(8, in: fixture, states: [.final], bytes: 400 * 1024)
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(try server.mostHandles(), 2)
+    }
+
+    /// Only OPEN is slow. Two files together could take longer than ten seconds.
+    func testReviewKeepsToOneFileWhenOnlyOpeningItIsSlow() async throws {
+        let server = try await startSerialServer(delaying: .open, by: 5.1)
+        let fixture = try await fixture(port: server.port)
+        let (members, expected) = try cohort(3, in: fixture, states: [.final])
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(try server.mostHandles(), 1)
+    }
+
+    func testReviewSucceedsWhenTheServerAllowsFewOpenFiles() async throws {
+        // Three standard descriptors and the log leave room for a few handles.
+        let server = try await startSerialServer(delaying: .open, by: 0.002, setup: "ulimit -n 9")
+        let fixture = try await fixture(port: server.port), (members, expected) = try cohort(40, in: fixture)
+        let result = try await fixture.reconcile(members)
+        XCTAssertEqual(result, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    func testOneUnreadableFileAmongManyPreventsEveryRemoval() async throws {
+        let server = try await startSerialServer()
+        let fixture = try await fixture(port: server.port), (members, expected) = try cohort(40, in: fixture, states: [.both])
+        let unreadable = fixture.final(members[20]), all = Set(members.map(\.id))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+        do {
+            _ = try await fixture.reconcile(members)
+            XCTFail("A file that could not be compared was accepted")
+        } catch RemoteFileError.permissionDenied {}
+        XCTAssertEqual(try server.count(.remove), 0)
+        XCTAssertEqual(parts(members, in: fixture), all)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path)
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    func testARefusedRemovalAmongManyCommitsNothingAndASecondReviewSucceeds() async throws {
+        let fixture = try await fixture(folders: ["locked"])
+        var (members, expected) = try cohort(20, in: fixture, states: [.both])
+        let locked = try fixture.member("locked/file", Data([1])), folder = fixture.final(locked).deletingLastPathComponent()
+        try Data([1]).write(to: fixture.part(locked))
+        members.insert(locked, at: 10)
+        expected[locked.id] = .absent
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        do {
+            _ = try await fixture.reconcile(members)
+            XCTFail("A refused REMOVE must not leave an acknowledged match")
+        } catch RemoteFileError.permissionDenied {}
+        XCTAssertTrue(parts(members, in: fixture).contains(locked.id))
+        for member in members where member.id != locked.id {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.final(member).path))
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    func testAChannelLostDuringRemovalsCommitsNothingAndASecondReviewSucceeds() async throws {
+        let server = try await startSerialServer(onRemove: #"exit if $n == 5 && mkdir("$dir/lost");"#)
+        let fixture = try await fixture(port: server.port), (members, expected) = try cohort(20, in: fixture, states: [.both])
+        do {
+            _ = try await fixture.reconcile(members)
+            XCTFail("A lost REMOVE must not leave an acknowledged match")
+        } catch is CancellationError { XCTFail("Nobody cancelled this review") } catch {}
+        XCTAssertEqual(try server.count(.remove), 5)
+        XCTAssertFalse(parts(members, in: fixture).isEmpty)
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+        XCTAssertEqual(parts(members, in: fixture), [])
+    }
+
+    /// The last look has passed for every file when the first REMOVE is sent.
+    func testNamesReplacedDuringRemovalsAreKeptAsConflicts() async throws {
+        let server = try await startSerialServer(onRemove: #"""
+            if ($n == 1 && mkdir("$dir/paused")) { sleep(0.02) until -e "$dir/go"; }
+            """#)
+        let fixture = try await fixture(folders: ["moved"], port: server.port), files = FileManager.default
+        var (members, expected) = try cohort(20, in: fixture, states: [.both])
+        let final = members[7], part = members[13], nested = try fixture.member("moved/file", Data([1]))
+        try Data([1]).write(to: fixture.part(nested))
+        members.append(nested)
+        for member in [final, part, nested] { expected[member.id] = .conflict }
+        let marker = try fixture.marker("moved"), members_ = members
+        let review = Task { try await fixture.reconcile(members_) }
+        defer { server.resume(); review.cancel() }
+        try await waitUntil("the first REMOVE", within: .seconds(20)) { server.paused }
+        XCTAssertEqual(parts(members, in: fixture).count, members.count)
+        let other = Data([9, 9, 9])
+        for url in [fixture.final(final), fixture.part(part)] {
+            try files.removeItem(at: url)
+            try other.write(to: url)
+            // SFTP v3 gives whole seconds, and this one may not have passed yet.
+            try files.setAttributes([.modificationDate: Fixture.date], ofItemAtPath: url.path)
+        }
+        try files.moveItem(at: marker, to: marker.appendingPathExtension("moved"))
+        server.resume()
+        let result = try await review.value
+        // A missing marker puts the folder's ownership in doubt, so nothing is accepted.
+        XCTAssertEqual(result, Dictionary(uniqueKeysWithValues: members.map { ($0.id, .conflict) }))
+        XCTAssertEqual(try Data(contentsOf: fixture.final(final)), other)
+        XCTAssertEqual(try Data(contentsOf: fixture.part(part)), other)
+        XCTAssertEqual(parts(members, in: fixture), [final.id, part.id, nested.id])
+
+        // With the marker back, only the replaced names stay in conflict.
+        try files.moveItem(at: marker.appendingPathExtension("moved"), to: marker)
+        expected[nested.id] = .absent
+        let retried = try await fixture.reconcile(members)
+        XCTAssertEqual(retried, expected)
+        XCTAssertEqual(parts(members, in: fixture), [final.id, part.id])
+    }
+
+    /// A late REMOVE could take away the temporary file of the next attempt.
+    func testCancellingDuringRemovalsReturnsOnlyOnceTheyHaveSettled() async throws {
+        // Say once that a REMOVE has another behind it, which cancelling can no longer take back.
+        let server = try await startSerialServer(delaying: .remove, by: 0.5, onRemove: #"""
+            if ($behind && mkdir("$dir/noted")) { open(my $note, ">", "$dir/behind"); print $note "$n\n"; }
+            """#)
+        let fixture = try await fixture(port: server.port), (members, _) = try cohort(24, in: fixture, states: [.both])
+        func noted() -> Int? {
+            let text = try? String(contentsOf: server.directory.appendingPathComponent("behind"), encoding: .utf8)
+            return text.flatMap { $0.hasSuffix("\n") ? Int($0.dropLast()) : nil }
+        }
+        let review = Task { try await fixture.reconcile(members) }
+        defer { review.cancel() }
+        try await waitUntil("a REMOVE queued behind another", within: .seconds(20)) { noted() != nil }
+        review.cancel()
+        do {
+            _ = try await review.value
+            XCTFail("Cancellation must not return an accepted cohort")
+        } catch is CancellationError {}
+        let left = parts(members, in: fixture), handled = try server.count(.remove)
+        XCTAssertGreaterThan(handled, try XCTUnwrap(noted()))
+        XCTAssertLessThan(handled, members.count)
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(try server.count(.remove), handled, "The server still had a REMOVE to handle")
+        XCTAssertEqual(parts(members, in: fixture), left, "A REMOVE ran after the cancelled review returned")
+        XCTAssertEqual(members.filter { FileManager.default.fileExists(atPath: fixture.final($0).path) }.count, members.count)
+    }
+    #endif
+}
