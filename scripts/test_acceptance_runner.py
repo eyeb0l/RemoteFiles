@@ -487,6 +487,14 @@ class LogResultTests(unittest.TestCase):
             self.assertEqual(acceptance.log_tests(log), {"AppModelTransferTests/testReveal": "passed",
                                                          "AppModelTransferTests/testNext": "failed"})
 
+    def test_a_result_inside_a_diagnostic_keeps_the_result_waiting_before_it(self):
+        diagnostic = "2026-10-21 01:23:18.442121+0000 TestHost[1:2] [player] "
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "test.log"
+            log.write_text(f"Test Case '-[ExampleTests testOne]' failed{diagnostic}first\n"
+                           f"{diagnostic}secTest Case '-[ExampleTests testTwo]' passed (0.001 seconds).\nond\n")
+            self.assertEqual(acceptance.log_tests(log), {"ExampleTests/testOne": "failed", "ExampleTests/testTwo": "passed"})
+
     def test_a_result_at_any_offset_of_a_diagnostic_preserves_every_outcome(self):
         diagnostic = "2026-10-21 01:23:18.442121+0000 TestHost[1:2] [player] diagnostic\n"
         for outcome in ("passed", "failed", "skipped"):

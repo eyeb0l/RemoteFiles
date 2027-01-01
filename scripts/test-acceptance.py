@@ -387,6 +387,9 @@ def expected_tests(root, platform, directories):
     return tests
 
 
+RESULT_PREFIX = "Test Case '-["
+
+
 def xctest_lines(handle):
     # The test host's runtime log records share the output with XCTest and can
     # land at any point inside a result line: in the "Test Case '-[" prefix, in
@@ -394,16 +397,23 @@ def xctest_lines(handle):
     # middle of a line was spliced into other output, so remove it and rejoin
     # the line. Only complete, structured records ending in a newline go; an
     # unknown or unterminated interruption leaves the result unreadable, and
-    # the inventory fails.
+    # the inventory fails. XCTest can interrupt a record in turn, so a result
+    # that begins inside one is kept.
     diagnostic = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+[+-]\d{4} "
                             r"[\w.-]+\[\d+:\d+\] \[[^\]\n]+\] [^\n]*\n")
     parts = []
     for line in handle:
         # Only a second consecutive diagnostic can start in column zero.
         match = diagnostic.search(line, 0 if parts else 1) if "] [" in line else None
-        if match:
+        while match:
             if match.start():
                 parts.append(line[:match.start()])
+            result = line.find(RESULT_PREFIX, match.start())
+            if result < 0:
+                break
+            line = line[result:]
+            match = diagnostic.search(line, 1)
+        if match:
             continue
         if parts:
             line = "".join(parts) + line
@@ -416,14 +426,13 @@ def xctest_lines(handle):
 def log_tests(path):
     tests = {}
     pattern = re.compile(r"Test Case '-\[(?:[\w]+\.)?(\w+) (test\w+)\]' (passed|failed|skipped)(?=\s|$|\d{4}-\d{2}-\d{2} )")
-    prefix = "Test Case '-["
     with path.open(errors="replace") as handle:
         for line in xctest_lines(handle):
             # A second result can follow the first without even a space between them.
-            if prefix not in line:
+            if RESULT_PREFIX not in line:
                 continue
-            for fragment in line.split(prefix)[1:]:
-                match = pattern.match(prefix + fragment)
+            for fragment in line.split(RESULT_PREFIX)[1:]:
+                match = pattern.match(RESULT_PREFIX + fragment)
                 if not match:
                     continue
                 identifier = match[1] + "/" + match[2]
