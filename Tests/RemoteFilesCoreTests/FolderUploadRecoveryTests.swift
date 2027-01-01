@@ -1217,6 +1217,72 @@ extension FolderUploadRecoveryTests {
         assertAbsent(final)
     }
 
+    func testPutThatWaitedForAPeerChecksItsNamesAgainBeforeTheFinalIntent() async throws {
+        for change in [Replacement.final, .part, .parent] {
+            let fixture = try await fixture(), files = FileManager.default
+            let bytes = Data([1, 2, 3]), other = Data([9])
+            let member = try fixture.member("waited", bytes, state: .started)
+            let part = fixture.part(member), final = fixture.final(member)
+            let moved = fixture.remote.deletingLastPathComponent().appendingPathComponent("moved")
+            let trace = UploadTrace(part, reviewed: false)
+            let host = fixture.service.host, profile = fixture.service.job.profile
+            let source = try FolderUploadSource(url: fixture.locations.file(member),
+                                                version: .init(size: 3, modifiedAt: Fixture.date))
+            let request = UploadRequest(directory: fixture.remote.path, name: member.path, conflict: .fail,
+                                        partialName: UploadRequest.partialName(for: member.id), resumeVersion: nil, limit: 3)
+            let batch = SnapshotTransferBatch(overlappingTransfers: true, waitForChannelClose: true)
+            let gate = try XCTUnwrap(batch.publication), occupied = ListingGate(), release = ListingGate()
+            let peer = Task {
+                try await gate.perform(exclusive: true) { _ in
+                    await occupied.open()
+                    await release.wait()
+                }
+            }
+            await occupied.wait()
+            let upload = Task {
+                try await host.uploadFile(profile: profile, request: request, source: source, batch: batch,
+                                          folderUpload: FolderUploadPublication(attempt: trace.attempt, source: source),
+                                          started: { _, _ in }, progress: { trace.progress.add($0) })
+            }
+            do {
+                // The checks sent with CLOSE have passed. Change what they saw.
+                try await waitUntil("the upload to wait for its peer", within: .seconds(10)) { await gate.waiterCount == 1 }
+                switch change {
+                case .final: try other.write(to: final, options: .withoutOverwriting)
+                case .part:
+                    try files.moveItem(at: part, to: moved)
+                    try other.write(to: part, options: .withoutOverwriting)
+                case .parent:
+                    try files.moveItem(at: fixture.remote, to: moved)
+                    try files.createSymbolicLink(atPath: fixture.remote.path, withDestinationPath: moved.path)
+                }
+            } catch {
+                upload.cancel()
+                await release.open()
+                _ = await upload.result
+                await host.endSnapshotBatch(batch)
+                throw error
+            }
+            await release.open()
+            let result = await upload.result
+            await host.endSnapshotBatch(batch)
+            try await peer.value
+            do {
+                _ = try result.get()
+                XCTFail("Checks from before the wait allowed publication: \(change)")
+            } catch RemoteUploadError.destinationExists(let name) where change == .final {
+                XCTAssertEqual(name, member.path)
+            } catch FolderTransferFailure.conflict where change == .part {
+            } catch RemoteUploadError.destinationMoved where change == .parent {}
+            // Without a new look, the final intent would already be saved.
+            trace.check(.temporary, after: [.writing])
+            XCTAssertTrue(trace.refusals.values.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: part), change == .part ? other : bytes)
+            if change == .part { XCTAssertEqual(try Data(contentsOf: moved), bytes) }
+            if change == .final { XCTAssertEqual(try Data(contentsOf: final), other) } else { assertAbsent(final) }
+        }
+    }
+
     func testDirectPublicationChecksBothNamesBeforeGrantingReview() async throws {
         try await checkPrivatePreflight(fixture(), fallback: false)
     }
@@ -1324,13 +1390,79 @@ extension FolderUploadRecoveryTests {
         return try await fixture(port: port)
     }
 
-    func testPutFallbackNeverRequestsRenameOverADanglingFinalWithoutReadlink() async throws {
+    /// The server logs each request before it replies.
+    private func startLoggingSSHD(options: String = "") async throws -> (port: Int, log: URL) {
         let root = try OpenSSHFixture().directory
         let log = URL(fileURLWithPath: root).appendingPathComponent("requests-" + UUID().uuidString)
         let quoted = "'" + log.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let (port, _) = try await startLimitedSSHD(sessions: 2, options: [
-            "ForceCommand=/usr/libexec/sftp-server -P hardlink,readlink -e -l DEBUG3 2>>" + quoted
+            "ForceCommand=/usr/libexec/sftp-server \(options) -e -l DEBUG3 2>>" + quoted
         ])
+        return (port, log)
+    }
+
+    func testPutLooksAtItsNamesOnceBetweenTheWriteAndTheHardLink() async throws {
+        let (port, log) = try await startLoggingSSHD()
+        let fixture = try await fixture(port: port), bytes = Data([1, 2, 3])
+        var logged = 0, requests = [String: Int]()
+        // The first file also opens the channel, so count only the second.
+        for name in ["first", "second"] {
+            let member = try fixture.member(name, bytes, state: .started)
+            let trace = UploadTrace(fixture.part(member), reviewed: false)
+            _ = try await fixture.put(member, resume: false, trace: trace)
+            trace.check(.publication, after: [.writing, .publishing], completed: true)
+            XCTAssertEqual(try Data(contentsOf: fixture.final(member)), bytes)
+            let lines = try String(contentsOf: log, encoding: .utf8).split(whereSeparator: \.isNewline)
+            requests = [:]
+            for line in lines.dropFirst(logged) {
+                // Such as "request 7: lstat". Its reply is "request 7: sent status 0".
+                guard let range = line.range(of: "request [0-9]+: [a-z-]+", options: .regularExpression),
+                      let kind = line[range].split(separator: " ").last, kind != "sent" else { continue }
+                requests[String(kind), default: 0] += 1
+            }
+            logged = lines.count
+        }
+        // Look at the folder and both names before OPEN, with CLOSE and before REMOVE.
+        XCTAssertEqual(requests, ["realpath": 3, "stat": 1, "lstat": 6, "open": 1, "write": 1, "fsetstat": 1,
+                                  "fstat": 1, "close": 1, "hardlink": 1, "remove": 1])
+    }
+
+    func testPutAsksAboutTheFinalNameWithoutWaitingForItsClose() async throws {
+        let (port, log) = try await startLoggingSSHD()
+        let proxy = try await ReplyStallingProxy.start(target: port)
+        addTeardownBlock { await proxy.stop() }
+        let fixture = try await fixture(port: proxy.port), bytes = Data([1, 2, 3])
+        let member = try fixture.member("asked", bytes, state: .started)
+        let part = fixture.part(member), final = fixture.final(member)
+        let trace = UploadTrace(part, reviewed: false), done = LockedTestFlag()
+        let upload = Task {
+            defer { _ = done.setOnce() }
+            return try await fixture.put(member, resume: false, trace: trace) { update in
+                // Every WRITE is answered. Hold all the replies after it.
+                if !update.isComplete, update.receivedBytes == 3 { proxy.stallReplies() }
+            }
+        }
+        defer { proxy.resumeReplies(); upload.cancel() }
+        let look = "lstat name \"\(final.path)\""
+        // The first look came before OPEN.
+        try await waitUntil("a second look at the final name beside the unanswered CLOSE", within: .seconds(15)) {
+            let lines = try String(contentsOf: log, encoding: .utf8).split(whereSeparator: \.isNewline)
+            return done.isSet || lines.filter { $0.contains(look) }.count == 2
+        }
+        XCTAssertFalse(done.isSet)
+        XCTAssertEqual(trace.phases.values, [.writing])
+        XCTAssertEqual(trace.attempt.outcome, .temporary)
+        assertAbsent(final)
+        proxy.resumeReplies()
+        let entry = try await upload.value
+        XCTAssertEqual(entry.path, final.path)
+        trace.check(.publication, after: [.writing, .publishing], completed: true)
+        XCTAssertEqual(try Data(contentsOf: final), bytes)
+        assertAbsent(part)
+    }
+
+    func testPutFallbackNeverRequestsRenameOverADanglingFinalWithoutReadlink() async throws {
+        let (port, log) = try await startLoggingSSHD(options: "-P hardlink,readlink")
         let fixture = try await fixture(port: port), bytes = Data([3, 4, 5])
         let member = try fixture.member("occupied", bytes, state: .started)
         let part = fixture.part(member), final = fixture.final(member)

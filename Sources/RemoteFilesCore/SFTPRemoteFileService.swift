@@ -2957,6 +2957,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                     guard writer.offset == version.size else { throw RemoteUploadError.sourceChanged }
                 }
                 try Task.checkCancellation()
+                if folderUpload != nil { try UploadPublicationGate.willCheckNames?() }
                 let timed = Self.uploadTimes(for: version.modifiedAt).map { file.sendSetAttributes(to: $0) }
                 let handleCheck = folderUpload == nil ? nil : file.sendReadAttributes()
                 let closed = file.sendClose()
@@ -2966,6 +2967,7 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 let recheck = sftp.sendRealPath(atPath: directory)
                 // Replacing needs to know what is there; asked with the close, it costs no round trip of its own.
                 let nameTaken = request.conflict == .replace ? PendingOccupant(of: finalPath, sftp: sftp) : nil
+                let finalCheck = folderUpload == nil ? nil : sftp.sendLinkAttributes(at: finalPath)
                 // Record a definite CLOSE refusal even if the earlier, best-effort FSETSTAT is silent.
                 do { try await closed.get() }
                 catch {
@@ -2977,8 +2979,10 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                 try Task.checkCancellation()
                 let verified: FolderUploadPublication?
                 if let folderUpload {
-                    guard let handleCheck, let partCheck else { throw FolderTransferFailure.invalid }
+                    guard let handleCheck, let partCheck, let finalCheck else { throw FolderTransferFailure.invalid }
                     verified = try await folderUpload.checked(handle: handleCheck.get(), named: partCheck.get(), size: version.size)
+                    // Before the final intent, so that a name already taken is never eligible for review.
+                    try await Self.requireAbsent(finalCheck, name: request.name)
                 } else { verified = nil }
                 let published = try await Self.publish(partialPath, in: directory, request: request, atomicReplace: atomicReplace,
                                                        hardLinks: hardLinks, asked: nameTaken, sftp: sftp, gate: batch?.publication,
@@ -3202,10 +3206,12 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
         /// False if the name is taken, and `source` is then untouched.
         mutating func move(_ source: String, to destination: String) async throws -> Bool {
             guard usesHardLinks else { return try await rename(source, to: destination) }
-            let link: @Sendable () async throws -> Void = { [sftp, folderUpload] in
+            let link: @Sendable (_ waited: Bool) async throws -> Void = { [sftp, folderUpload] waited in
                 if let folderUpload {
                     try await folderUpload.perform(recheck: {
-                        try await Self.recheckPart(source, destination, on: sftp, upload: folderUpload)
+                        // The folder and both names were checked with CLOSE. Ask
+                        // again only if a peer has held this file up since.
+                        if waited { try await Self.recheckPart(source, destination, on: sftp, upload: folderUpload) }
                     }) {
                         UploadPublicationGate.willLink?()
                         try await sftp.hardLink(at: source, to: destination)
@@ -3220,10 +3226,10 @@ extension SFTPRemoteFileService: OverlappedRemoteFileUploading, ManagedUploadCle
                         if waited && folderUpload == nil {
                             try await Self.recheckFolder(of: destination, sftp: sftp)
                         }
-                        try await link()
+                        try await link(waited)
                     }
                 } else {
-                    try await link()
+                    try await link(false)
                 }
             }
             catch let status as SFTPMessage.Status {
