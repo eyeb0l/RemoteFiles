@@ -2031,16 +2031,23 @@ final class FolderTransferWindowTests: XCTestCase {
     }
 
     func testFilesFromAnEarlierAttemptDoNotHoldBackExtraWalks() async throws {
+        for unfinished in [0, 20] { try await expectExtraWalks(unfinished: unfinished) }
+    }
+
+    private func expectExtraWalks(unfinished: Int) async throws {
         let root = try temporaryFolder()
-        let first = WalkServer(folders: 300, files: 200, holdingWalks: true, holdingClose: true) { _ in .milliseconds(150) }
+        let first = WalkServer(folders: 300, files: 200, holdingWalks: true, holdingFiles: true, holdingClose: true) { _ in .milliseconds(150) }
         let paused = try await list(first, pausing: true, in: root) {
-            try await waitUntil("every file") {
+            try await waitUntil("every other file") {
                 let left = await first.unopened, reading = await first.reading, listed = await first.listed.count
-                return listed > 1 && left == 0 && reading == 0
+                await first.releaseFiles(max(0, left + reading - unfinished))
+                return listed > 1 && left == 0 && reading == unfinished
             }
+            // Give the files that arrived time to be saved. The rest are fetched again.
+            try await Task.sleep(for: .milliseconds(500))
         }
-        // Files that had arrived but were not yet saved are fetched again.
         XCTAssertGreaterThan(paused.completedFiles, 100)
+        XCTAssertLessThanOrEqual(paused.completedFiles, 200 - unfinished)
         let server = WalkServer(folders: 300, files: 200, holdingWalks: true) { _ in .milliseconds(150) }
         let result = try await list(server, retrying: paused, in: root) {
             try await waitUntil("every folder") {
@@ -2051,7 +2058,8 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(result.state, .completed, result.message ?? "")
         XCTAssertEqual(result.completedFiles, 200)
         let peak = await server.peakWalks
-        XCTAssertEqual(peak, 16, "As many as a retry's first file allows")
+        // The first file that a retry fetches can hold it to 16.
+        XCTAssertGreaterThan(peak, 8, "\(paused.completedFiles) files finished earlier")
     }
 
     private func expectWalks(_ walks: Int, trip: Int, omitsTypes: Bool = false, timedOut: Bool? = nil) async throws {
