@@ -14,11 +14,18 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         await server.service.setProgressInterval(.zero)
         for enabled in [true, false] {
             await server.service.setUsesServerCopyData(enabled)
+            let routes = LockedList<CopyRoute>()
+            source.reportRoute = { routes.add($0) }
             let before = await server.service.metrics(), progress = ProgressRecorder()
             let copy = try await server.service.uploadFile(profile: server.profile,
                 request: .init(directory: server.folder, name: "copy-\(enabled).bin", conflict: .fail,
                                partialName: UploadRequest.partialName(for: UUID()), limit: UInt64(bytes.count)),
-                source: source, started: { _, _ in }, progress: { await progress.record($0) })
+                source: source, started: { _, _ in }, progress: { update in
+                    if update.receivedBytes > 0 {
+                        XCTAssertEqual(routes.values, [enabled ? .directOnServer : .relayedThroughDevice])
+                    }
+                    await progress.record(update)
+                })
             let after = await server.service.metrics(), reports = await progress.values
             XCTAssertEqual(after.serverSideCopies - before.serverSideCopies, enabled ? 1 : 0)
             XCTAssertEqual(after.bytesSent - before.bytesSent, enabled ? 0 : bytes.count)
@@ -2104,6 +2111,9 @@ final class SFTPUploadIntegrationTests: XCTestCase {
         XCTAssertEqual(metrics.connections, 1)
         if withoutRemove { XCTAssertEqual(metrics.linkedPublishes, 0) }
         let serverCopy = copyData && !copyDataDenied
+        for index in copied {
+            XCTAssertEqual(manager.items[index].copyRoute, serverCopy ? .directOnServer : .relayedThroughDevice)
+        }
         XCTAssertEqual(metrics.serverSideCopies, serverCopy ? copied.count : 0)
         let streamed = serverCopy ? 0 : copied.reduce(0) { $0 + data[$1].count }
         XCTAssertEqual(metrics.bytesSent, streamed)
@@ -2436,6 +2446,10 @@ final class SFTPUploadIntegrationTests: XCTestCase {
             XCTAssertEqual(written.connections, 1)
             XCTAssertGreaterThanOrEqual(read.foregroundLoans, 1)
             XCTAssertEqual(written.serverSideCopies, copyData ? count - 1 : 0)
+            for item in manager.items {
+                let expectedRoute: CopyRoute? = item.sentBytes == 0 ? nil : (copyData ? .directOnServer : .relayedThroughDevice)
+                XCTAssertEqual(item.copyRoute, expectedRoute)
+            }
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder).sorted(), expected.keys.sorted())
             for (name, bytes) in expected {
                 XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: folder + "/" + name)), bytes)

@@ -95,8 +95,11 @@ final class TransferManagerTests: XCTestCase {
         try await manager.enqueueUpload(consuming: file("c"), named: "c", to: profile, directory: "/srv", service: service)
         manager.pause(queued)
         try await waitUntil { await service.waiting == ["a"] }
+        XCTAssertEqual(manager.telemetry(for: id)?.snapshot().remainingBytes, 1_000)
+        XCTAssertNil(manager.items.first?.copyRoute)
         manager.pause(id)
         try await waitUntil { manager.activeID == nil }
+        XCTAssertNil(manager.telemetry(for: id))
         XCTAssertEqual(manager.items.map(\.state), [.paused, .paused, .completed])
         let version = try XCTUnwrap(manager.items.first?.partialVersion)
         XCTAssertTrue(manager.items[0].keepsPartialBytes)
@@ -613,6 +616,19 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(manager.items.first?.progress.totalBytes, UInt64(bytes.count))
     }
 
+    func testOlderManifestWithoutRouteOpensAndNewRoutesRoundTrip() throws {
+        let legacy = row("legacy", .completed, copied: true)
+        let encoded = try JSONEncoder().encode(legacy)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(object["copyRoute"])
+        var direct = row("direct", .completed, copied: true)
+        direct.copyRoute = .directOnServer
+        var relayed = row("relayed", .completed, copied: true)
+        relayed.copyRoute = .relayedThroughDevice
+        let (queue, _) = try openQueue(of: [legacy, direct, relayed])
+        XCTAssertEqual(queue.items.map(\.copyRoute), [nil, .directOnServer, .relayedThroughDevice])
+    }
+
     func testACopyReadsFromItsSourceConnectionAndIsBoundedByTheFolderItWasChosenFrom() async throws {
         let directory = temporaryURL()
         let bytes = Data((0..<70_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
@@ -626,6 +642,8 @@ final class TransferManagerTests: XCTestCase {
         XCTAssertEqual(queued.profiles, [profile, other])
         try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed)
+        XCTAssertEqual(manager.items.first?.copyRoute, .relayedThroughDevice)
+        XCTAssertEqual(try TransferManager(directory: directory).items.first?.copyRoute, .relayedThroughDevice)
         let received = await service.received["dump.sql"]
         XCTAssertEqual(received, bytes)
         let request = try await XCTUnwrapAsync(await service.requests.first)
@@ -2392,5 +2410,80 @@ extension TransferManagerTests {
         XCTAssertTrue(manager.items.isEmpty)
         XCTAssertEqual(calls.count, TransferManager.filesAtOnce)
         XCTAssertEqual(removed.sorted(), ids.dropLast(2).map { UploadRequest.partialName(for: $0) }.sorted())
+    }
+}
+
+final class TransferTelemetryTests: XCTestCase {
+    private let start = ContinuousClock.now
+    private let locale = Locale(identifier: "en_GB")
+
+    func testRequiresElapsedTimeAndSeveralAdvancesBeforeEstimating() {
+        var tracker = TransferTelemetry(.init(receivedBytes: 40_000, totalBytes: 50_000), at: start)
+        for step in 1...4 {
+            let now = start + .milliseconds(step * 500)
+            tracker.record(.init(receivedBytes: 40_000 + UInt64(step * 500), totalBytes: 50_000), at: now)
+            let value = tracker.snapshot(at: now)
+            XCTAssertEqual(value.bytesPerSecond, 1_000, "The resumed prefix is not new traffic")
+            XCTAssertEqual(value.secondsRemaining, step == 4 ? 8 : nil)
+        }
+        let now = start + .seconds(2)
+        let labels = tracker.snapshot(at: now).labels(locale: locale)
+        XCTAssertEqual(labels.prefix(2), ["1.0 KB/s", "8.0 KB left"])
+        XCTAssertTrue(labels.last?.hasPrefix("About 8") == true)
+        XCTAssertNil(tracker.snapshot(at: now, isActive: false).secondsRemaining)
+        XCTAssertNil(tracker.snapshot(at: now, isActive: false).bytesPerSecond)
+
+        var sparse = TransferTelemetry(.init(totalBytes: 10_000), at: start)
+        sparse.record(.init(receivedBytes: 1_000, totalBytes: 10_000), at: now)
+        XCTAssertNil(sparse.snapshot(at: now).secondsRemaining)
+    }
+
+    func testDuplicatesCannotPreventStallOrReviveOldEstimate() {
+        var tracker = TransferTelemetry(.init(totalBytes: 10_000), at: start)
+        for step in 1...3 {
+            tracker.record(.init(receivedBytes: UInt64(step * 1_000), totalBytes: 10_000), at: start + .seconds(step))
+        }
+        XCTAssertEqual(tracker.snapshot(at: start + .seconds(3)).secondsRemaining, 7)
+        tracker.record(tracker.progress, at: start + .seconds(5))
+        let stalled = tracker.snapshot(at: start + .seconds(6))
+        XCTAssertNil(stalled.bytesPerSecond)
+        XCTAssertNil(stalled.secondsRemaining)
+        XCTAssertEqual(stalled.remainingBytes, 7_000)
+        tracker.record(.init(receivedBytes: 5_000, totalBytes: 10_000), at: start + .seconds(7))
+        XCTAssertNil(tracker.snapshot(at: start + .seconds(7)).bytesPerSecond)
+        tracker.record(.init(receivedBytes: 6_000, totalBytes: 10_000), at: start + .seconds(8))
+        XCTAssertNil(tracker.snapshot(at: start + .seconds(8)).secondsRemaining)
+        tracker.record(.init(receivedBytes: 0, totalBytes: 10_000), at: start + .seconds(9))
+        XCTAssertNil(tracker.snapshot(at: start + .seconds(9)).bytesPerSecond)
+    }
+
+    func testUnknownAndOutgrownTotalsNeverEstimateAndBurstsAreSmoothed() throws {
+        var tracker = TransferTelemetry(.init(), at: start)
+        tracker.record(.init(receivedBytes: 900_000), at: start + .milliseconds(10))
+        XCTAssertNil(tracker.snapshot(at: start + .milliseconds(10)).bytesPerSecond)
+        for step in 1...3 {
+            tracker.record(.init(receivedBytes: UInt64(step * 1_000_000)), at: start + .seconds(step))
+        }
+        let unknown = tracker.snapshot(at: start + .seconds(3))
+        XCTAssertEqual(unknown.labels(locale: locale), ["1.0 MB/s"])
+        XCTAssertNil(unknown.remainingBytes)
+        XCTAssertNil(unknown.secondsRemaining)
+        tracker.record(.init(receivedBytes: 7_000_000, totalBytes: 6_000_000), at: start + .seconds(4))
+        let grown = tracker.snapshot(at: start + .seconds(4))
+        XCTAssertNil(grown.secondsRemaining)
+        XCTAssertNil(grown.remainingBytes)
+        let rate = try XCTUnwrap(grown.bytesPerSecond)
+        XCTAssertGreaterThan(rate, 1_000_000)
+        XCTAssertLessThan(rate, 4_000_000)
+        tracker.record(.init(receivedBytes: 7_000_000, totalBytes: 7_000_000, isComplete: true), at: start + .seconds(5))
+        XCTAssertTrue(tracker.snapshot(at: start + .seconds(5)).labels().isEmpty)
+    }
+
+    func testLargeRatesUseDecimalUnitsWithoutOverflow() {
+        var tracker = TransferTelemetry(.init(totalBytes: .max), at: start)
+        tracker.record(.init(receivedBytes: 1_500_000_000, totalBytes: .max), at: start + .seconds(1))
+        let value = tracker.snapshot(at: start + .seconds(1))
+        XCTAssertEqual(value.remainingBytes, UInt64.max - 1_500_000_000)
+        XCTAssertEqual(value.labels(locale: locale).first, "1.5 GB/s")
     }
 }

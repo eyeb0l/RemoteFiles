@@ -174,6 +174,65 @@ private actor HostService: RemoteFileService, HostSessionClosing, RemoteFileSess
         try await model.saveAndLoad()
         return model
     }
+    func testCopyDisclosureNamesTheDeviceOnlyForRelays() {
+        var copy = ManagedTransfer(id: UUID(), destination: first, directory: "/srv", filename: "a",
+                                   source: .remote(profile: first, path: "/data/a", canonicalRoot: "/data"),
+                                   expectedBytes: 10, conflict: .fail, state: .transferring, sentBytes: 3, nameTaken: false)
+        XCTAssertNil(copy.copyRouteLabel(idiom: .phone))
+        copy.copyRoute = .directOnServer
+        XCTAssertEqual(copy.copyRouteLabel(idiom: .phone), "Copying directly on server")
+        copy.state = .completed
+        XCTAssertEqual(copy.copyRouteLabel(idiom: .pad), "Copied directly on server")
+        copy.copyRoute = .relayedThroughDevice
+        XCTAssertEqual(copy.copyRouteLabel(idiom: .phone), "Relayed through this iPhone")
+        XCTAssertEqual(copy.copyRouteLabel(idiom: .pad), "Relayed through this iPad")
+        copy.state = .transferring
+        XCTAssertEqual(copy.copyRouteLabel(idiom: .pad), "Relaying through this iPad")
+        copy.state = .paused
+        XCTAssertNil(copy.copyRouteLabel(idiom: .phone))
+    }
+
+    func testTransferRowsFitSEWidthAndStackTelemetryAtAX5() async throws {
+        let download = ManagedDownload(id: UUID(), profile: first, path: "/srv/a", canonicalRoot: nil,
+                                       filename: "a", expectedBytes: 10_000_000, state: .downloading, receivedBytes: 3_000_000)
+        let copy = ManagedTransfer(id: UUID(), destination: first, directory: "/srv", filename: "a",
+                                   source: .remote(profile: first, path: "/data/a", canonicalRoot: "/data"),
+                                   expectedBytes: 10_000_000, conflict: .fail, state: .transferring, sentBytes: 3_000_000,
+                                   copyRoute: .relayedThroughDevice, nameTaken: false)
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            for isCopy in [false, true] {
+                let now = ContinuousClock.now
+                var telemetry = TransferTelemetry(.init(totalBytes: 10_000_000), at: now - .seconds(3))
+                for step in 1...3 {
+                    telemetry.record(.init(receivedBytes: UInt64(step * 1_000_000), totalBytes: 10_000_000),
+                                     at: now - .seconds(3 - step))
+                }
+                XCTAssertEqual(telemetry.snapshot(at: now).labels().count, 3)
+                var layouts: [Text.LayoutKey.AnchoredLayout] = []
+                let row = Group {
+                    if isCopy {
+                        TransferRow(item: copy, telemetry: telemetry, isActive: true, canRetry: true,
+                                    pause: {}, cancel: {}, retry: { _ in }, remove: {})
+                    } else {
+                        DownloadRow(item: download, telemetry: telemetry, isActive: true, canRetry: true,
+                                    save: {}, finish: {}, pause: {}, cancel: {}, retry: {}, remove: {})
+                    }
+                }
+                .onPreferenceChange(Text.LayoutKey.self) { layouts = $0 }
+                .padding(.horizontal, 20)
+                .dynamicTypeSize(size)
+                let window = try TestWindow.show(ScrollView { row }, width: 375, height: 667)
+                defer { window.close() }
+                // Name and progress, one disclosure for copies, and a separate line per metric at AX sizes.
+                let minimum = 2 + (isCopy ? 1 : 0) + (size.isAccessibilitySize ? 3 : 1)
+                try await waitUntil("transfer text at \(size), copy=\(isCopy), found \(layouts.count)") {
+                    layouts.count >= minimum
+                }
+                XCTAssertFalse(layouts.contains { $0.layout.isTruncated })
+            }
+        }
+    }
+
     func testRepeatedConnectionSuccessAndServiceCachesDoNotInvalidateViews() async throws {
         let model = try await makeModel(HostService())
         model.markConnected(first.id)
