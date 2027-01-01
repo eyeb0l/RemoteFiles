@@ -1490,8 +1490,8 @@ final class RemoteFilesUITests: XCTestCase {
         let app = XCUIApplication.underTest()
         app.launch()
         let downloads = app.buttons["download-manager"]
-        waitUntilHittable(downloads)
-        downloads.tap()
+        waitUntilHittable(app.buttons["Explore Demo"])
+        tapInBar(downloads)
         let folders = app.buttons["Folders"]
         waitUntilHittable(folders)
         folders.tap()
@@ -1507,7 +1507,7 @@ final class RemoteFilesUITests: XCTestCase {
         waitUntilHittable(demo)
         demo.tap()
         XCTAssertTrue(demo.waitForNonExistence(timeout: 10))
-        downloads.tap()
+        tapInBar(downloads)
         XCTAssertTrue(app.buttons["Uploads & Copies"].waitForExistence(timeout: 10))
         XCTAssertFalse(folders.exists)
         app.navigationBars["Downloads"].buttons["Done"].tap()
@@ -1888,6 +1888,18 @@ final class RemoteFilesUITests: XCTestCase {
             if XCTWaiter.wait(for: [changed], timeout: 10) == .completed { return }
             print("UI SWITCH \(name) ignored press \(attempt)")
         }
+    }
+
+    /// After a launch the bottom bar's containers can keep an infinite frame, so a button
+    /// drawn in the right place never counts as hittable. Tap the place it is drawn.
+    private func tapInBar(_ button: XCUIElement) {
+        let drawn = expectation(for: NSPredicate { _, _ in
+            guard button.exists else { return false }
+            let frame = button.frame
+            return frame.origin.x.isFinite && frame.origin.y.isFinite && frame.width > 0 && frame.height > 0
+        }, evaluatedWith: button)
+        wait(for: [drawn], timeout: 15)
+        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
     private func waitUntilHittable(_ element: XCUIElement, _ message: String = "", timeout: TimeInterval = 15) {
