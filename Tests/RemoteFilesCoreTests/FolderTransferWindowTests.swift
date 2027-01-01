@@ -1460,7 +1460,7 @@ final class FolderTransferWindowTests: XCTestCase {
 
     func testPartiallyDeliveredRootFailureKeepsTheWindowWithoutRepeatingTheListing() async throws {
         let timeline = WindowTimeline()
-        let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline, failListing: true)
+        let server = WindowServer(count: 512, bytes: 1024, handles: 192, timeline: timeline, listingFailure: .permissionDenied)
         let (manager, _) = try start(server)
         try await waitUntil("first wave under a failed listing") { await server.held == 100 }
         await server.releaseHeld()
@@ -1705,24 +1705,24 @@ final class FolderTransferWindowTests: XCTestCase {
     }
 
     /// Some servers open the first files at once and later ones slowly, which no window can foresee.
-    func testARetryAfterATimeoutKeepsTheOrdinaryWindowOnce() async throws {
+    func testEveryRetryAfterATimeoutKeepsTheOrdinaryWindow() async throws {
         let directory = temporaryURL(), first = WindowServer(count: 900, bytes: 1024, timeline: WindowTimeline())
         let (manager, _) = try start(first, directory: directory)
-        // Each attempt but the last ends in the fault after it.
-        for (fault, width) in [(WindowServer.Fault.timedOut, 100), (.connectionEnded, 32), (.timedOut, 64), (nil, 32)] {
+        // Each attempt but the last ends in its fault.
+        for (attempt, fault, width) in [(0, WindowServer.Fault.connectionEnded, 100), (1, .timedOut, 64),
+                                        (2, .connectionEnded, 32), (3, nil, 32)] {
             var server = first
-            if width != 100 {
+            if attempt > 0 {
                 server = WindowServer(count: 900, bytes: 1024, handles: 512, timeline: WindowTimeline())
                 try run(XCTUnwrap(manager.items.first), on: server, using: manager)
             }
             if let fault {
-                // By now a window that may widen has done so.
-                try await releaseWaves(server, "the width before \(fault)") {
-                    let held = await server.held, attempts = await server.attempts.count
-                    return held > 0 && attempts >= (width == 100 ? 100 : 180)
+                // By the second hundred files, a window that may widen has done so.
+                try await releaseWaves(server, "the width before the fault in attempt \(attempt)") {
+                    let held = await server.held, most = await server.mostHeld, sent = await server.attempts.count
+                    return held > 0 && most >= width && sent >= (attempt == 0 ? 100 : 180)
                 }
                 await server.releaseFault(fault)
-                try await waitUntil("the failed file") { await server.failedIndex != nil }
                 try await waitUntil("the other files stopped") { server.timeline?.cancelled == true }
                 await server.releaseAll()
             } else {
@@ -1730,13 +1730,22 @@ final class FolderTransferWindowTests: XCTestCase {
             }
             try await waitUntil { manager.activeID == nil }
             let job = try XCTUnwrap(manager.items.first), most = await server.mostHeld
-            if width == 64 { XCTAssertGreaterThanOrEqual(most, 64) } else { XCTAssertEqual(most, width, "before \(String(describing: fault))") }
+            if attempt != 1 { XCTAssertEqual(most, width, "attempt \(attempt)") }
             XCTAssertEqual(job.state, fault == nil ? .completed : .failed, job.message ?? "")
-            XCTAssertEqual(job.timedOut, fault == .timedOut ? true : nil)
+            XCTAssertEqual(job.timedOut, attempt == 0 ? nil : true, "attempt \(attempt)")
             let saved = try JSONDecoder().decode(FolderTransfer.self, from: JSONEncoder().encode(job))
             XCTAssertEqual(saved.timedOut, job.timedOut)
         }
         XCTAssertEqual(manager.items.first?.completedFiles, 900)
+    }
+
+    func testAListingThatTimesOutKeepsTheRetryNarrowToo() async throws {
+        let server = WindowServer(count: 40, bytes: 1024, listingFailure: .timedOut)
+        let (manager, _) = try start(server)
+        await server.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        XCTAssertEqual(manager.items.first?.state, .failed)
+        XCTAssertEqual(manager.items.first?.timedOut, true)
     }
 
     func testARestoredUploadWithoutATimedMarkerKeepsTheOrdinaryWindow() async throws {
@@ -2242,7 +2251,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     private let handles: Int
     private let errors: Bool
     private let child: Bool
-    private let failListing: Bool
+    private let listingFailure: RemoteFileError?
     private var holding = true
     private var waiting: [CheckedContinuation<Void, Never>] = []
     private var rootClose, childOpen: CheckedContinuation<Void, Never>?
@@ -2288,7 +2297,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     var refusalsHeld: Int { heldRefusals.count }
 
     init(count: Int, bytes: Int, handles: Int = 100, errors: Bool = false, timeline: WindowTimeline? = nil,
-         child: Bool = false, denyChild: Bool = false, failListing: Bool = false, sizeQueue: SizeProbeQueue? = nil,
+         child: Bool = false, denyChild: Bool = false, listingFailure: RemoteFileError? = nil, sizeQueue: SizeProbeQueue? = nil,
          refusing: [Int: SFTPStatusCode] = [:], leavesNames: Bool = false, holding folder: Folder? = nil,
          timesRequests: Bool = true, date: Date? = nil) {
         self.count = count
@@ -2298,7 +2307,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         self.timeline = timeline
         self.child = child
         self.denyChild = denyChild
-        self.failListing = failListing
+        self.listingFailure = listingFailure
         self.sizeQueue = sizeQueue
         self.refusing = refusing
         self.leavesNames = leavesNames
@@ -2383,7 +2392,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
             try await receive(Array(entries.prefix(98)))
             if count > 98 { try await receive(Array(entries.dropFirst(98))) }
         }
-        if failListing { throw RemoteFileError.permissionDenied }
+        if let listingFailure { throw listingFailure }
         if child {
             try await receive([RemoteEntry(name: "child", path: path + "/child", kind: .directory)])
             // The server has freed this handle. Delay the CLOSE reply so the

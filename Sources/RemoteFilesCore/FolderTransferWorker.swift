@@ -492,7 +492,6 @@ actor FolderTransferWorker {
     private let restored: Bool
     /// Files saved by earlier attempts do not count towards a large folder.
     private var finishedBefore = 0
-    private var fileTimedOut = false
     private var unrecordedDownloadChanges = Set<UUID>()
     private var intents: [(FolderMember, CheckedContinuation<Void, Error>)] = []
     private var intentTimer: Task<Void, Never>?
@@ -591,8 +590,11 @@ actor FolderTransferWorker {
                 }
                 finishedBefore = job.completedFiles
                 admission.discovered(files: job.files - finishedBefore)
-                // `transfer` returns or throws only once every file has settled.
-                do { defer { job.timedOut = fileTimedOut ? true : nil }; try await transfer() }
+                do { try await transfer() }
+                catch RemoteFileError.timedOut {
+                    job.timedOut = true
+                    throw RemoteFileError.timedOut
+                }
                 try snapshot()
                 if job.direction == .upload, job.discoveryComplete, job.files == job.completedFiles, job.failed == 0 {
                     job.sealing = true
@@ -1928,7 +1930,7 @@ extension FolderTransferWorker {
             member.state = .complete
         } catch {
             retryingPublication.remove(id)
-            if case RemoteFileError.timedOut = error { fileTimedOut = true }
+            if case RemoteFileError.timedOut = error { job.timedOut = true }
             // With no other handle open, a refusal says nothing about their limit.
             let alone = active.count == 1 && !discoveryStarted
             if downloading, !Self.stopsJob(error) {
